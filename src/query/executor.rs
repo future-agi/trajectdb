@@ -4275,10 +4275,9 @@ fn role_has_any_rls_policy(db: &TrajectDb, active_role: Option<&str>) -> bool {
     if role.is_superuser {
         return false;
     }
-    guard.all_policies_effective().is_ok_and(|pols| {
-        pols.iter()
-            .any(|p| p.role_name.eq_ignore_ascii_case(role_name))
-    })
+    guard
+        .has_policy_for_role_effective(role_name)
+        .unwrap_or(false)
 }
 
 /// Push exact `String`-column RLS equality policies into `ct_preds` so invisible rows are
@@ -5950,19 +5949,19 @@ fn check_table_and_rls(
     let case_insensitive_role = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
     );
-    for p in guard.all_policies_effective()? {
-        let role_matches = if case_insensitive_role {
-            p.role_name.eq_ignore_ascii_case(role_name)
-        } else {
-            p.role_name == role_name
-        };
+    let role_pols = if case_insensitive_role {
+        guard.policies_for_role_effective(role_name)?
+    } else {
+        guard.policies_for_role_exact_effective(role_name)?
+    };
+    for p in role_pols {
         let table_matches = p.table_name == table_lower
             || p.table_name == "*"
             || (is_builtin_span_table_alias(&table_lower)
                 && is_builtin_span_table_alias(&p.table_name))
             || (is_builtin_score_table_alias(&table_lower)
                 && is_builtin_score_table_alias(&p.table_name));
-        if role_matches && table_matches {
+        if table_matches {
             pols.push(p);
         }
     }
@@ -7791,10 +7790,7 @@ fn enforce_explain_table_access(
             && !crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
             )
-            && guard
-                .all_policies_effective()?
-                .iter()
-                .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+            && guard.has_policy_for_role_effective(&role.role_name)?
         {
             return Err(DbError::PermissionDenied(format!(
                 "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
@@ -7900,10 +7896,7 @@ fn enforce_explain_table_access(
                     | "pg_stats"
                     | "system.table_stats"
             ))
-        && guard
-            .all_policies_effective()?
-            .iter()
-            .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+        && guard.has_policy_for_role_effective(&role.role_name)?
     {
         return Err(DbError::PermissionDenied(format!(
             "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
@@ -7946,10 +7939,8 @@ fn enforce_explain_table_access(
     // Enforce custom `.ctseg` table & incremental MV owner/tenant access checks BEFORE planning
     // or `EXPLAIN ESTIMATE` (closes cross-tenant custom-table row-count leaks!).
     let mut caller_tenant: Option<String> = None;
-    for p in guard.all_policies_effective()? {
-        if p.role_name.eq_ignore_ascii_case(role_name)
-            && (p.table_name == "*" || p.table_name == effective_lower || p.table_name == table_lower)
-        {
+    for p in guard.policies_for_role_effective(role_name)? {
+        if p.table_name == "*" || p.table_name == effective_lower || p.table_name == table_lower {
             caller_tenant = Some(p.filter_value);
             break;
         }
@@ -13948,7 +13939,7 @@ fn execute_statement_inner_body(
                             .inner
                             .read()
                             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                        !g.all_policies_effective()?.is_empty()
+                        g.has_any_policy_effective()?
                     };
                     if db_has_rls {
                         return Err(DbError::PermissionDenied(format!(
@@ -14757,11 +14748,10 @@ fn execute_statement_inner_body(
                         .read()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     guard
-                        .all_policies_effective()?
+                        .policies_for_role_effective(rn)?
                         .into_iter()
                         .filter(|p| {
-                            p.role_name.eq_ignore_ascii_case(rn)
-                                && matches!(p.table_name.as_str(), "*" | "spans" | "observations" | "traces")
+                            matches!(p.table_name.as_str(), "*" | "spans" | "observations" | "traces")
                         })
                         .collect()
                 };
@@ -14835,25 +14825,29 @@ fn execute_statement_inner_body(
         }
         Statement::AnalyzeVoice { target_id } => {
             let rep = db.analyze_voice(&target_id)?;
+            let fmt_ms = |v: Option<f64>| {
+                v.map(|x| format!("{x:.1}ms"))
+                    .unwrap_or_else(|| "N/A".into())
+            };
             let summary_txt = format!(
                 "=== TrajectDB Voice Diagnostics: {} ===\n\
                  Turns: {} (user={}, agent={})\n\
-                 Voice-to-Voice Latency: P50={:.1}ms | P95={:.1}ms | Bottleneck={}\n\
-                 Waterfall Avg: VAD/EOU={:.1}ms | STT={:.1}ms | LLM_TTFT={:.1}ms | TTS_TTFB={:.1}ms\n\
+                 Voice-to-Voice Latency: P50={} | P95={} | Bottleneck={}\n\
+                 Waterfall Avg: VAD/EOU={} | STT={} | LLM_TTFT={} | TTS_TTFB={}\n\
                  Barge-Ins: {} (rate={:.1}%, false={}, overlap={}ms, unspoken_tail={} chars)\n\
-                 Dead-Air Max: {}ms | Talk/Listen={:.2}x | ASR Conf={:.2} | Clipping={} | MOS={} | Loss={:.1}%\n\
+                 Dead-Air Max: {}ms | Talk/Listen={:.2}x | ASR Conf={} | Clipping={} | MOS={} | Loss={}\n\
                  Anomalies: {}",
                 rep.target_id,
                 rep.total_turns,
                 rep.user_turns,
                 rep.agent_turns,
-                rep.p50_v2v_ms,
-                rep.p95_v2v_ms,
+                fmt_ms(rep.p50_v2v_ms),
+                fmt_ms(rep.p95_v2v_ms),
                 rep.primary_bottleneck,
-                rep.avg_vad_eou_ms,
-                rep.avg_stt_ms,
-                rep.avg_llm_ttft_ms,
-                rep.avg_tts_ttfb_ms,
+                fmt_ms(rep.avg_vad_eou_ms),
+                fmt_ms(rep.avg_stt_ms),
+                fmt_ms(rep.avg_llm_ttft_ms),
+                fmt_ms(rep.avg_tts_ttfb_ms),
                 rep.barge_in_count,
                 rep.barge_in_rate * 100.0,
                 rep.false_interruption_count,
@@ -14861,12 +14855,16 @@ fn execute_statement_inner_body(
                 rep.total_unspoken_tail_chars,
                 rep.longest_dead_air_ms,
                 rep.talk_to_listen_ratio,
-                rep.avg_asr_confidence,
+                rep.avg_asr_confidence
+                    .map(|c| format!("{c:.2}"))
+                    .unwrap_or_else(|| "N/A".into()),
                 rep.total_clipping_samples,
                 rep.mos_score
                     .map(|m| format!("{m:.2}"))
                     .unwrap_or_else(|| "N/A".into()),
-                rep.packet_loss_pct,
+                rep.packet_loss_pct
+                    .map(|l| format!("{l:.1}%"))
+                    .unwrap_or_else(|| "N/A".into()),
                 if rep.anomalies.is_empty() {
                     "NONE".to_string()
                 } else {
@@ -14887,8 +14885,12 @@ fn execute_statement_inner_body(
                 ],
                 rows: vec![vec![
                     JsonValue::String(rep.target_id.clone()),
-                    JsonValue::Float(rep.p50_v2v_ms),
-                    JsonValue::Float(rep.p95_v2v_ms),
+                    rep.p50_v2v_ms
+                        .map(JsonValue::Float)
+                        .unwrap_or(JsonValue::Null),
+                    rep.p95_v2v_ms
+                        .map(JsonValue::Float)
+                        .unwrap_or(JsonValue::Null),
                     JsonValue::String(rep.primary_bottleneck.clone()),
                     JsonValue::Int(rep.barge_in_count as i64),
                     JsonValue::Int(rep.total_unspoken_tail_chars as i64),
@@ -20800,10 +20802,8 @@ fn resolve_caller_identity(db: &TrajectDb, active_role: Option<&str>) -> Result<
             .config_snapshot()
             .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        for p in guard.all_policies_effective()? {
-            if p.role_name.eq_ignore_ascii_case(role_name)
-                && (p.table_name == "spans" || p.table_name == "*")
-            {
+        for p in guard.policies_for_role_effective(role_name)? {
+            if p.table_name == "spans" || p.table_name == "*" {
                 let col_low = p.filter_column.trim().to_ascii_lowercase();
                 let prio = match col_low.as_str() {
                     "tenant_id" => 0,
@@ -20878,7 +20878,7 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
         )));
     }
 
-    let all_policies = guard.all_policies_effective()?;
+    let role_policies = guard.policies_for_role_effective(role_name)?;
     let oidc_col = db
         .oidc_verifier()
         .config_snapshot()
@@ -20887,10 +20887,8 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
 
     let mut scoped_tenants: Vec<(usize, String)> = Vec::new();
     let mut other_col_preds: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for p in &all_policies {
-        if p.role_name.eq_ignore_ascii_case(role_name)
-            && (p.table_name == "spans" || p.table_name == "*")
-        {
+    for p in &role_policies {
+        if p.table_name == "spans" || p.table_name == "*" {
             let col_low = p.filter_column.trim().to_ascii_lowercase();
             let val = p.filter_value.trim().to_string();
             if val.is_empty() {
@@ -20945,7 +20943,7 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
 
     // RT2-06 / RT4-P0-3: Fail closed for non-superuser/non-admin roles lacking a tenant RLS scope
     // whenever RLS policies exist in the deployment (multi-tenant mode)!
-    if !role.can_admin && !all_policies.is_empty() {
+    if !role.can_admin && guard.has_any_policy_effective()? {
         return Err(DbError::PermissionDenied(format!(
             "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
             role.role_name
@@ -21000,7 +20998,7 @@ pub(crate) fn resolve_alert_tenant_scope_candidates(
         )));
     }
 
-    let all_policies = guard.all_policies_effective()?;
+    let role_policies = guard.policies_for_role_effective(role_name)?;
     let oidc_col = db
         .oidc_verifier()
         .config_snapshot()
@@ -21008,7 +21006,7 @@ pub(crate) fn resolve_alert_tenant_scope_candidates(
         .filter(|s| !s.is_empty());
 
     let mut policy_pairs: Vec<(&str, &str)> = Vec::new();
-    for p in &all_policies {
+    for p in &role_policies {
         let table_matches = matches!(
             p.table_name.as_str(),
             "*" | "spans"
@@ -21016,7 +21014,7 @@ pub(crate) fn resolve_alert_tenant_scope_candidates(
                 | "tracer_observation_span"
                 | "tracer_observation_span_v2"
         );
-        if p.role_name.eq_ignore_ascii_case(role_name) && table_matches {
+        if table_matches {
             let col = p.filter_column.trim();
             let val = p.filter_value.trim();
             if !val.is_empty() {
@@ -21050,7 +21048,7 @@ pub(crate) fn resolve_alert_tenant_scope_candidates(
     // to a tenant scope (including non-superuser `can_admin` roles), matching
     // `span_alert_tenant_id` skipping alert evaluation for stamped spans whose scope resolves to
     // no tenant.
-    if has_role_alert_policies || (!role.can_admin && !all_policies.is_empty()) {
+    if has_role_alert_policies || (!role.can_admin && guard.has_any_policy_effective()?) {
         return Err(DbError::PermissionDenied(format!(
             "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
             role.role_name
@@ -21249,13 +21247,10 @@ pub(crate) fn resolve_branch_tenant_scope_full(
         )));
     }
 
-    let all_policies = guard.all_policies_effective()?;
-    let durable_policies = guard.eval_lsm.all_policies()?;
+    let role_policies = guard.policies_for_role_effective(role_name)?;
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for p in &all_policies {
-        if p.role_name.eq_ignore_ascii_case(role_name)
-            && (p.table_name == "spans" || p.table_name == "*")
-        {
+    for p in &role_policies {
+        if p.table_name == "spans" || p.table_name == "*" {
             let col_low = p.filter_column.trim().to_ascii_lowercase();
             let val = p.filter_value.trim().to_string();
             if !val.is_empty() {
@@ -21288,6 +21283,7 @@ pub(crate) fn resolve_branch_tenant_scope_full(
                 )));
             }
         }
+        let durable_policies = guard.eval_lsm.all_policies()?;
         let legacy_bare = legacy_bare_branch_tenant_if_unambiguous(
             &durable_policies,
             &raw_canonical,
@@ -21301,7 +21297,7 @@ pub(crate) fn resolve_branch_tenant_scope_full(
         }));
     }
 
-    if !role.can_admin && !all_policies.is_empty() {
+    if !role.can_admin && guard.has_any_policy_effective()? {
         return Err(DbError::PermissionDenied(format!(
             "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
             role.role_name
@@ -21390,7 +21386,7 @@ pub(crate) fn resolve_lake_tenant_scope_locked(
         }
     }
 
-    let all_policies = guard.all_policies_effective()?;
+    let role_policies = guard.policies_for_role_effective(role_name)?;
     let oidc_col = db
         .oidc_verifier()
         .config_snapshot()
@@ -21399,11 +21395,11 @@ pub(crate) fn resolve_lake_tenant_scope_locked(
 
     let mut scoped_tenants: Vec<(usize, String)> = Vec::new();
     let mut other_col_preds: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for p in &all_policies {
+    for p in &role_policies {
         let table_matches = p.table_name == "*"
             || p.table_name == "spans"
             || target_table.is_some_and(|t| p.table_name.eq_ignore_ascii_case(t));
-        if p.role_name.eq_ignore_ascii_case(role_name) && table_matches {
+        if table_matches {
             let col_low = p.filter_column.trim().to_ascii_lowercase();
             let val = p.filter_value.trim().to_string();
             if val.is_empty() {
@@ -30429,7 +30425,7 @@ fn caller_masks_media_track_stats_locked(
         return Ok(true);
     }
     Ok(guard
-        .all_policies_effective()?
+        .policies_for_role_effective(role_name)?
         .iter()
         .any(|p| policy_scopes_media_track_stats(p, role_name)))
 }
@@ -40548,10 +40544,7 @@ fn execute_select_leaf_inner(
                 && !crate::cluster::apply_level::replicated_apply_below(
                     crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
                 )
-                && guard
-                    .all_policies_effective()?
-                    .iter()
-                    .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+                && guard.has_policy_for_role_effective(&role.role_name)?
             {
                 return Err(DbError::PermissionDenied(format!(
                     "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
@@ -40631,10 +40624,7 @@ fn execute_select_leaf_inner(
                         | "pg_stats"
                         | "system.table_stats"
                 ))
-            && guard
-                .all_policies_effective()?
-                .iter()
-                .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+            && guard.has_policy_for_role_effective(&role.role_name)?
         {
             return Err(DbError::PermissionDenied(format!(
                 "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
@@ -40647,28 +40637,26 @@ fn execute_select_leaf_inner(
                 .config_snapshot()
                 .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
-            for p in guard.all_policies_effective()? {
-                if p.role_name.eq_ignore_ascii_case(role_name) {
-                    if p.table_name == table_name_lower || p.table_name == "*" {
-                        let col_low = p.filter_column.trim().to_ascii_lowercase();
-                        if caller_tenant_scope.is_none()
-                            && (matches!(
-                                col_low.as_str(),
-                                "project_id"
-                                    | "tenant_id"
-                                    | "org_id"
-                                    | "workspace_id"
-                                    | "customer_id"
-                                    | "user_id"
-                            ) || oidc_col.as_deref() == Some(col_low.as_str()))
-                        {
-                            caller_tenant_scope = Some(p.filter_value.clone());
-                        }
-                        rls_policies.push(p.clone());
+            for p in guard.policies_for_role_effective(role_name)? {
+                if p.table_name == table_name_lower || p.table_name == "*" {
+                    let col_low = p.filter_column.trim().to_ascii_lowercase();
+                    if caller_tenant_scope.is_none()
+                        && (matches!(
+                            col_low.as_str(),
+                            "project_id"
+                                | "tenant_id"
+                                | "org_id"
+                                | "workspace_id"
+                                | "customer_id"
+                                | "user_id"
+                        ) || oidc_col.as_deref() == Some(col_low.as_str()))
+                    {
+                        caller_tenant_scope = Some(p.filter_value.clone());
                     }
-                    if p.table_name == "spans" || p.table_name == "*" {
-                        span_rls_policies.push(p);
-                    }
+                    rls_policies.push(p.clone());
+                }
+                if p.table_name == "spans" || p.table_name == "*" {
+                    span_rls_policies.push(p);
                 }
             }
             if !rls_policies.is_empty() || !span_rls_policies.is_empty() {
@@ -45167,7 +45155,20 @@ fn execute_select_leaf_inner(
                     r.insert("llm_model".into(), JsonValue::String(s.llm_model));
                     r.insert("tts_provider".into(), JsonValue::String(s.tts_provider));
                     r.insert("voice_id".into(), JsonValue::String(s.voice_id));
-                    r.insert("language".into(), JsonValue::String(s.language));
+                    let legacy_voice =
+                        crate::multimodal::voice::legacy_voice_telemetry_defaults_active();
+                    r.insert(
+                        "language".into(),
+                        if s.language.is_empty() {
+                            if legacy_voice {
+                                JsonValue::String("en-US".into())
+                            } else {
+                                JsonValue::Null
+                            }
+                        } else {
+                            JsonValue::String(s.language)
+                        },
+                    );
                     r.insert("start_ns".into(), JsonValue::Int(s.start_ns as i64));
                     r.insert("end_ns".into(), JsonValue::Int(s.end_ns as i64));
                     r.insert("duration_ms".into(), JsonValue::Int(s.duration_ms as i64));
@@ -45184,16 +45185,60 @@ fn execute_select_leaf_inner(
                     );
                     r.insert(
                         "packet_loss_pct".into(),
-                        JsonValue::Float(s.packet_loss_pct),
+                        if s.packet_loss_pct.is_finite() {
+                            JsonValue::Float(s.packet_loss_pct)
+                        } else if legacy_voice {
+                            JsonValue::Float(0.0)
+                        } else {
+                            JsonValue::Null
+                        },
                     );
-                    r.insert("jitter_ms".into(), JsonValue::Float(s.jitter_ms));
-                    r.insert("rtt_ms".into(), JsonValue::Float(s.rtt_ms));
+                    r.insert(
+                        "jitter_ms".into(),
+                        if s.jitter_ms.is_finite() {
+                            JsonValue::Float(s.jitter_ms)
+                        } else if legacy_voice {
+                            JsonValue::Float(0.0)
+                        } else {
+                            JsonValue::Null
+                        },
+                    );
+                    r.insert(
+                        "rtt_ms".into(),
+                        if s.rtt_ms.is_finite() {
+                            JsonValue::Float(s.rtt_ms)
+                        } else if legacy_voice {
+                            JsonValue::Float(0.0)
+                        } else {
+                            JsonValue::Null
+                        },
+                    );
                     r.insert(
                         "mos_score".into(),
                         s.mos_score.map(JsonValue::Float).unwrap_or(JsonValue::Null),
                     );
-                    r.insert("snr_db".into(), JsonValue::Float(s.snr_db));
-                    r.insert("hangup_reason".into(), JsonValue::String(s.hangup_reason));
+                    r.insert(
+                        "snr_db".into(),
+                        if s.snr_db.is_finite() {
+                            JsonValue::Float(s.snr_db)
+                        } else if legacy_voice {
+                            JsonValue::Float(25.0)
+                        } else {
+                            JsonValue::Null
+                        },
+                    );
+                    r.insert(
+                        "hangup_reason".into(),
+                        if s.hangup_reason.is_empty() {
+                            if legacy_voice {
+                                JsonValue::String("completed".into())
+                            } else {
+                                JsonValue::Null
+                            }
+                        } else {
+                            JsonValue::String(s.hangup_reason)
+                        },
+                    );
                     r.insert("total_cost_usd".into(), JsonValue::Float(s.total_cost_usd));
                     r.insert("attributes".into(), JsonValue::Object(s.attributes));
                     r
@@ -45243,8 +45288,25 @@ fn execute_select_leaf_inner(
             let rows = turns
                 .into_iter()
                 .map(|t| {
+                    let legacy_voice =
+                        crate::multimodal::voice::legacy_voice_telemetry_defaults_active();
                     let unspoken = t.unspoken_tail_chars() as i64;
                     let wcnt = t.words.len() as i64;
+                    let vad_eou = t.known_vad_eou_ms();
+                    let stt_lat = t.known_stt_latency_ms();
+                    let llm_ttft = t.known_llm_ttft_ms();
+                    let tts_ttfb = t.known_tts_ttfb_ms();
+                    let v2v_lat = t.known_v2v_latency_ms();
+                    let asr_conf = t.known_asr_confidence();
+                    let stage_val = |v: Option<f64>| {
+                        v.map(JsonValue::Float).unwrap_or_else(|| {
+                            if legacy_voice {
+                                JsonValue::Float(0.0)
+                            } else {
+                                JsonValue::Null
+                            }
+                        })
+                    };
                     let mut r = BTreeMap::new();
                     r.insert("turn_id".into(), JsonValue::String(t.turn_id));
                     r.insert("session_id".into(), JsonValue::String(t.session_id));
@@ -45259,7 +45321,15 @@ fn execute_select_leaf_inner(
                     r.insert("turn_index".into(), JsonValue::Int(t.turn_index as i64));
                     r.insert(
                         "speaker".into(),
-                        JsonValue::String(t.speaker.as_str().into()),
+                        JsonValue::String(
+                            if legacy_voice
+                                && t.speaker == crate::multimodal::voice::VoiceSpeaker::Unknown
+                            {
+                                "AGENT".into()
+                            } else {
+                                t.speaker.as_str().into()
+                            },
+                        ),
                     );
                     r.insert(
                         "speech_start_ns".into(),
@@ -45269,11 +45339,11 @@ fn execute_select_leaf_inner(
                         "speech_end_ns".into(),
                         JsonValue::Int(t.speech_end_ns as i64),
                     );
-                    r.insert("vad_eou_ms".into(), JsonValue::Float(t.vad_eou_ms));
-                    r.insert("stt_latency_ms".into(), JsonValue::Float(t.stt_latency_ms));
-                    r.insert("llm_ttft_ms".into(), JsonValue::Float(t.llm_ttft_ms));
-                    r.insert("tts_ttfb_ms".into(), JsonValue::Float(t.tts_ttfb_ms));
-                    r.insert("v2v_latency_ms".into(), JsonValue::Float(t.v2v_latency_ms));
+                    r.insert("vad_eou_ms".into(), stage_val(vad_eou));
+                    r.insert("stt_latency_ms".into(), stage_val(stt_lat));
+                    r.insert("llm_ttft_ms".into(), stage_val(llm_ttft));
+                    r.insert("tts_ttfb_ms".into(), stage_val(tts_ttfb));
+                    r.insert("v2v_latency_ms".into(), stage_val(v2v_lat));
                     r.insert("duration_ms".into(), JsonValue::Float(t.duration_ms));
                     r.insert("interrupted".into(), JsonValue::Bool(t.interrupted));
                     r.insert(
@@ -45284,12 +45354,32 @@ fn execute_select_leaf_inner(
                     r.insert("unspoken_tail_chars".into(), JsonValue::Int(unspoken));
                     r.insert("spoken_text".into(), JsonValue::String(t.spoken_text));
                     r.insert("generated_text".into(), JsonValue::String(t.generated_text));
-                    r.insert("asr_confidence".into(), JsonValue::Float(t.asr_confidence));
+                    r.insert(
+                        "asr_confidence".into(),
+                        asr_conf.map(JsonValue::Float).unwrap_or_else(|| {
+                            if legacy_voice {
+                                JsonValue::Float(1.0)
+                            } else {
+                                JsonValue::Null
+                            }
+                        }),
+                    );
                     r.insert(
                         "wer_estimate".into(),
                         t.wer_estimate.map(JsonValue::Float).unwrap_or(JsonValue::Null),
                     );
-                    r.insert("emotion".into(), JsonValue::String(t.emotion));
+                    r.insert(
+                        "emotion".into(),
+                        if t.emotion.is_empty() {
+                            if legacy_voice {
+                                JsonValue::String("neutral".into())
+                            } else {
+                                JsonValue::Null
+                            }
+                        } else {
+                            JsonValue::String(t.emotion)
+                        },
+                    );
                     r.insert(
                         "sentiment_score".into(),
                         JsonValue::Float(t.sentiment_score),
@@ -45780,10 +45870,8 @@ fn execute_select_leaf_inner(
                             if mv_def.source_table == MvSourceTable::Scores
                                 && let Some(role_name) = active_role
                             {
-                                for p in guard.all_policies_effective()? {
-                                    if p.role_name.eq_ignore_ascii_case(role_name)
-                                        && p.table_name == "scores"
-                                    {
+                                for p in guard.policies_for_role_effective(role_name)? {
+                                    if p.table_name == "scores" {
                                         required_mv_policies.push(p);
                                     }
                                 }
@@ -45791,10 +45879,9 @@ fn execute_select_leaf_inner(
                         }
                         MvSourceTable::Custom(src_tbl) => {
                             if let Some(role_name) = active_role {
-                                for p in guard.all_policies_effective()? {
-                                    if p.role_name.eq_ignore_ascii_case(role_name)
-                                        && (p.table_name.eq_ignore_ascii_case(src_tbl)
-                                            || p.table_name == "*")
+                                for p in guard.policies_for_role_effective(role_name)? {
+                                    if p.table_name.eq_ignore_ascii_case(src_tbl)
+                                        || p.table_name == "*"
                                     {
                                         required_mv_policies.push(p);
                                     }
@@ -47462,11 +47549,8 @@ fn execute_select_leaf_inner(
                         )
                         && let Some(role_name) = active_role
                     {
-                        let role_policies: Vec<RlsPolicy> = guard
-                            .all_policies_effective()?
-                            .into_iter()
-                            .filter(|p| p.role_name.eq_ignore_ascii_case(role_name))
-                            .collect();
+                        let role_policies: Vec<RlsPolicy> =
+                            guard.policies_for_role_effective(role_name)?;
                         enforce_snapshot_mv_rls(
                             db,
                             guard,
@@ -48295,10 +48379,8 @@ fn execute_select_leaf_inner(
                     )));
                 }
                 if !role.is_superuser {
-                    for p in r_guard.all_policies_effective()? {
-                        if p.role_name == role_name
-                            && (p.table_name == r_actual_low || p.table_name == "*")
-                        {
+                    for p in r_guard.policies_for_role_exact_effective(role_name)? {
+                        if p.table_name == r_actual_low || p.table_name == "*" {
                             r_rls_policies.push(p);
                         }
                     }
@@ -88192,10 +88274,8 @@ fn try_execute_ctseg_distinct_join_count(
             )));
         }
         if !role.is_superuser {
-            for p in r_guard.all_policies_effective()? {
-                if p.role_name == role_name
-                    && (p.table_name == b_actual_low || p.table_name == "*")
-                {
+            for p in r_guard.policies_for_role_exact_effective(role_name)? {
+                if p.table_name == b_actual_low || p.table_name == "*" {
                     b_rls_policies.push(p);
                 }
             }
@@ -88718,8 +88798,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 "permission denied: unknown role '{role_name}'"
             )));
         };
-        let all_pols = if !role.is_superuser {
-            r_guard.all_policies_effective()?
+        let role_pols = if !role.is_superuser {
+            r_guard.policies_for_role_exact_effective(role_name)?
         } else {
             Vec::new()
         };
@@ -88732,10 +88812,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 )));
             }
             if !role.is_superuser {
-                for p in &all_pols {
-                    if p.role_name == role_name
-                        && (p.table_name == actual_low || p.table_name == "*")
-                    {
+                for p in &role_pols {
+                    if p.table_name == actual_low || p.table_name == "*" {
                         per_rel_rls[idx].push(p.clone());
                     }
                 }
@@ -93375,17 +93453,15 @@ fn compute_ctseg_left_join_key_counts(
             }
             let l_low = left_actual.to_ascii_lowercase();
             let r_low = right_actual.to_ascii_lowercase();
-            for p in r_guard.all_policies_effective()? {
-                if p.role_name.eq_ignore_ascii_case(role_name) {
-                    if p.table_name == l_low || p.table_name == "*" {
-                        left_rls.push(p.clone());
-                    }
-                    if p.table_name == r_low || p.table_name == "*" {
-                        right_rls.push(p.clone());
-                    }
-                    if p.table_name == "spans" {
-                        span_rls.push(p);
-                    }
+            for p in r_guard.policies_for_role_effective(role_name)? {
+                if p.table_name == l_low || p.table_name == "*" {
+                    left_rls.push(p.clone());
+                }
+                if p.table_name == r_low || p.table_name == "*" {
+                    right_rls.push(p.clone());
+                }
+                if p.table_name == "spans" {
+                    span_rls.push(p);
                 }
             }
         }
@@ -94595,10 +94671,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             )));
         }
         if !role.is_superuser {
-            for p in r_guard.all_policies_effective()? {
-                if p.role_name == role_name
-                    && (p.table_name == right_low || p.table_name == "*")
-                {
+            for p in r_guard.policies_for_role_exact_effective(role_name)? {
+                if p.table_name == right_low || p.table_name == "*" {
                     right_rls_policies.push(p);
                 }
             }
@@ -96768,13 +96842,11 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                     role.role_name, tbl_low
                 )));
             }
-            for p in r_guard.all_policies_effective()? {
-                if p.role_name.eq_ignore_ascii_case(role_name) {
-                    if p.table_name == tbl_low || p.table_name == "*" {
-                        table_rls.push(p);
-                    } else if p.table_name == "spans" {
-                        span_rls.push(p);
-                    }
+            for p in r_guard.policies_for_role_effective(role_name)? {
+                if p.table_name == tbl_low || p.table_name == "*" {
+                    table_rls.push(p);
+                } else if p.table_name == "spans" {
+                    span_rls.push(p);
                 }
             }
         }
@@ -124567,16 +124639,14 @@ pub fn extract_entity_shuffle_accumulators_with_exclude(
                     )));
                 }
                 allow_scores_lookup = rdef.allows_table("scores");
-                for p in g.all_policies_effective()? {
-                    if p.role_name.eq_ignore_ascii_case(rn) {
-                        if p.table_name == "spans" || p.table_name == "*" {
-                            s_rls.push(p.clone());
-                        }
-                        if p.table_name == table_name
-                            || (!is_users && p.table_name == "sessions")
-                        {
-                            e_rls.push(p);
-                        }
+                for p in g.policies_for_role_effective(rn)? {
+                    if p.table_name == "spans" || p.table_name == "*" {
+                        s_rls.push(p.clone());
+                    }
+                    if p.table_name == table_name
+                        || (!is_users && p.table_name == "sessions")
+                    {
+                        e_rls.push(p);
                     }
                 }
             }
@@ -125185,16 +125255,14 @@ pub fn extract_trace_entity_lookup(
                         rdef.role_name
                     )));
                 }
-                for p in g.all_policies_effective()? {
-                    if p.role_name.eq_ignore_ascii_case(rn) {
-                        if p.table_name == "spans" || p.table_name == "*" {
-                            s_pols.push(p.clone());
-                        } else if matches!(
-                            p.table_name.as_str(),
-                            "traces" | "users" | "conversations" | "sessions"
-                        ) {
-                            e_pols.push(p);
-                        }
+                for p in g.policies_for_role_effective(rn)? {
+                    if p.table_name == "spans" || p.table_name == "*" {
+                        s_pols.push(p.clone());
+                    } else if matches!(
+                        p.table_name.as_str(),
+                        "traces" | "users" | "conversations" | "sessions"
+                    ) {
+                        e_pols.push(p);
                     }
                 }
             }
@@ -128073,10 +128141,8 @@ fn load_rls_policies_for_table_locked(
         return Ok(Vec::new());
     }
     let mut pols = Vec::new();
-    for p in guard.all_policies_effective()? {
-        if p.role_name.eq_ignore_ascii_case(role_name)
-            && (p.table_name == table_lower || p.table_name == "*")
-        {
+    for p in guard.policies_for_role_effective(role_name)? {
+        if p.table_name == table_lower || p.table_name == "*" {
             pols.push(p);
         }
     }
@@ -130890,14 +130956,15 @@ fn try_execute_cbo_hybrid_search(
     let mut final_rows: Vec<RowMap> = Vec::new();
     let mut rrf_score_map: HashMap<(String, String), f64> = HashMap::new();
     let mut bm25_score_map: HashMap<(String, String), f64> = HashMap::new();
+    let mut cbo_extra_json: Option<JsonValue> = None;
 
     let run_prefilter_rank = |allowed_map: HashMap<(TraceId, SpanId), (Span, RowMap)>,
                               uncovered_ids: &HashSet<(TraceId, SpanId)>,
                               rrf_out: &mut HashMap<(String, String), f64>,
                               bm25_out: &mut HashMap<(String, String), f64>|
-     -> Result<Vec<RowMap>> {
+     -> Result<(Vec<RowMap>, Option<JsonValue>)> {
         if allowed_map.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let allowed_ids_bytes = allowed_map.len().saturating_mul(64);
         qctx.reserve_memory(allowed_ids_bytes)?;
@@ -130988,6 +131055,7 @@ fn try_execute_cbo_hybrid_search(
 
         // 2. Vector leg
         let mut vec_hits: Vec<(TraceId, SpanId, f32)> = Vec::new();
+        let mut prefilter_extra_json: Option<JsonValue> = None;
         if let (Some(qvec), Some(metric)) = (&spec.query_vector, spec.vector_metric) {
             if let Some(ivf) = ivf_usable(qvec, metric)
                 && !lww_dedup
@@ -131084,6 +131152,56 @@ fn try_execute_cbo_hybrid_search(
                         vec_hits.push((id.0, id.1, dist));
                     }
                 }
+            }
+            // Reject wrong-width ranking queries when visible rows have stored embeddings but
+            // none match the query width, computing available dimensions strictly from visible rows.
+            let mut visible_matched_w = 0usize;
+            let mut visible_mismatched_rows = 0usize;
+            let mut visible_mismatched_dims = std::collections::BTreeSet::<usize>::new();
+            for (sp, _) in allowed_map.values() {
+                if let Some(emb) = sp.embedding.as_deref().filter(|e| !e.is_empty()) {
+                    if emb.len() == qvec.len() {
+                        visible_matched_w += 1;
+                    } else {
+                        visible_mismatched_rows += 1;
+                        visible_mismatched_dims.insert(emb.len());
+                    }
+                }
+            }
+            if visible_matched_w == 0 && !visible_mismatched_dims.is_empty() {
+                let dims_list: Vec<String> = visible_mismatched_dims
+                    .iter()
+                    .map(usize::to_string)
+                    .collect();
+                qctx.release_memory(allowed_ids_bytes);
+                return Err(DbError::InvalidArgument(format!(
+                    "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
+                    qvec.len(),
+                    dims_list.join(", ")
+                )));
+            }
+            if visible_matched_w > 0 && visible_mismatched_rows > 0 {
+                let total_with_vec = visible_matched_w.saturating_add(visible_mismatched_rows);
+                let mut meta = std::collections::BTreeMap::new();
+                meta.insert(
+                    "vector_leg_matched_rows".into(),
+                    JsonValue::Int(visible_matched_w as i64),
+                );
+                meta.insert(
+                    "vector_leg_total_rows".into(),
+                    JsonValue::Int(total_with_vec as i64),
+                );
+                meta.insert(
+                    "vector_leg_mismatched_rows".into(),
+                    JsonValue::Int(visible_mismatched_rows as i64),
+                );
+                meta.insert(
+                    "vector_leg_coverage".into(),
+                    JsonValue::String(format!(
+                        "vector leg covered {visible_matched_w} of {total_with_vec} rows"
+                    )),
+                );
+                prefilter_extra_json = Some(JsonValue::Object(meta));
             }
         }
 
@@ -131183,8 +131301,15 @@ fn try_execute_cbo_hybrid_search(
             }
         }
         qctx.release_memory(allowed_ids_bytes.saturating_add(hits_bytes));
-        Ok(rows_out)
+        Ok((rows_out, prefilter_extra_json))
     };
+
+    let has_other_vector_widths = spec.query_vector.as_deref().is_some_and(|qv| {
+        indexes_arc.read().ok().is_some_and(|idx| {
+            idx.vector_partitions.keys().any(|&d| d != qv.len())
+                || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
+        })
+    });
 
     // Disable IndexFirst (fall back to prefilter scan) when:
     // - `needed_k > DEFAULT_HYBRID_MAX_OVERFETCH` (fixes `OFFSET >= 8192`)
@@ -131193,7 +131318,9 @@ fn try_execute_cbo_hybrid_search(
     // - RLS / non-admin caller has a BM25 leg (prevents cross-tenant IDF side-channel & starvation!)
     // - In-memory FullTextIndex is incomplete (`!ft_is_complete`: capped > 250k, field truncated > 2 KiB,
     //   multi-message span, or doc_count != corpus_rows — `TRA-11`)!
+    // - Mixed vector widths are present so exact `vector_leg_coverage` metadata is computed!
     let use_index_first = !hp.push_prefilter
+        && !has_other_vector_widths
         && !matches!(hp.strategy, HybridSearchStrategy::FullScanFallback)
         && needed_k <= DEFAULT_HYBRID_MAX_OVERFETCH
         && !lww_dedup
@@ -131598,12 +131725,14 @@ fn try_execute_cbo_hybrid_search(
             }
         } else {
             let (allowed_map, uncovered_ids) = run_prefilter_scan(ctx)?;
-            final_rows = run_prefilter_rank(
+            let (ranked_rows, ranked_extra) = run_prefilter_rank(
                 allowed_map,
                 &uncovered_ids,
                 &mut rrf_score_map,
                 &mut bm25_score_map,
             )?;
+            final_rows = ranked_rows;
+            cbo_extra_json = ranked_extra;
         }
     }
 
@@ -131659,7 +131788,7 @@ fn try_execute_cbo_hybrid_search(
         segments_scanned: segs_scanned,
         segments_pruned: total_segs.saturating_sub(segs_scanned),
         text_output: None,
-        extra_json: None,
+        extra_json: cbo_extra_json,
     })))
 }
 
