@@ -104035,11 +104035,19 @@ fn try_vectorized_span_aggregation(
                 Expr::Function { name, args }
                     if matches!(name.as_str(), "COALESCE" | "IFNULL") && !args.is_empty() =>
                 {
-                    // All core span numeric columns (`end_time`/`end_ns`, `start_time`/`start_ns`,
-                    // `cost`, `latency_ms`, tokens) are non-null, so `COALESCE(end_time, start_time)`
-                    // reduces directly to `end_ns` on the zero-allocation SIMD path!
+                    // Non-nullable core span numeric columns (`start_time`/`start_ns`, `cost`,
+                    // tokens) reduce directly to the first argument on the zero-allocation SIMD
+                    // path; nullable end/duration columns must retain their fallback arguments on
+                    // the general row evaluator whenever unfinished spans report NULL.
                     if let Some(NumSrc::Core(col)) = parse_inner(&args[0], needed_attrs, col_mask) {
-                        Some(NumSrc::Core(col))
+                        if args.len() > 1
+                            && !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                            && is_vec_end_or_duration_col(&col)
+                        {
+                            None
+                        } else {
+                            Some(NumSrc::Core(col))
+                        }
                     } else {
                         None
                     }
@@ -113541,37 +113549,31 @@ fn try_vectorized_span_aggregation(
             BTreeSet::new()
         };
         for &(orig_seg_idx, seg) in &stream_segs {
-            let mut seg_row_offset: u32 = 0;
-            seg.for_each_row_group(None, None, |spans| {
-                qctx.check()?;
-                let batch_len = spans.len() as u32;
-                for (i, mut sp) in spans.into_iter().enumerate() {
-                    let row_idx = seg_row_offset.saturating_add(i as u32);
-                    let mut hydrated = 0usize;
-                    if !roots.is_empty() {
-                        for &root in &roots {
-                            if let Some(value) = sp.attributes.get_mut(root) {
-                                let bytes =
-                                    crate::engine::hydrate_attr_value(value, merkle_handle)?;
-                                if bytes > 0 {
-                                    qctx.reserve_memory(bytes)?;
-                                    hydrated = hydrated.saturating_add(bytes);
-                                }
+            seg.visit_query_rows(qctx, (None, None), None, |phys_row, mut sp| {
+                let mut hydrated = 0usize;
+                if !roots.is_empty() {
+                    for &root in &roots {
+                        if let Some(value) = sp.attributes.get_mut(root) {
+                            let bytes =
+                                crate::engine::hydrate_attr_value(value, merkle_handle)?;
+                            if bytes > 0 {
+                                qctx.reserve_memory(bytes)?;
+                                hydrated = hydrated.saturating_add(bytes);
                             }
                         }
                     }
-                    accumulate_span(
-                        PayloadSampleLoc::Seg {
-                            seg_idx: orig_seg_idx as u32,
-                            row_idx,
-                        },
-                        &sp,
-                    )?;
-                    if hydrated > 0 {
-                        qctx.release_memory(hydrated);
-                    }
                 }
-                seg_row_offset = seg_row_offset.saturating_add(batch_len);
+                let acc_res = accumulate_span(
+                    PayloadSampleLoc::Seg {
+                        seg_idx: orig_seg_idx as u32,
+                        row_idx: phys_row as u32,
+                    },
+                    &sp,
+                );
+                if hydrated > 0 {
+                    qctx.release_memory(hydrated);
+                }
+                acc_res?;
                 Ok(true)
             })?;
         }
@@ -121838,23 +121840,27 @@ fn execute_join(
                     other_residuals.push(conj);
                 }
             } else {
-                let expr_col_set = |e: &Expr| -> std::collections::BTreeSet<String> {
-                    let mut cols = Vec::new();
-                    let mut wild = false;
-                    expr_collect_col_refs(e, &mut cols, &mut wild);
-                    cols.into_iter()
-                        .filter(|c| {
-                            let (il, ir) = classify_side(c);
-                            il || ir
-                        })
-                        .map(|c| {
-                            c.rsplit('.')
-                                .next()
-                                .unwrap_or(&c)
-                                .to_ascii_lowercase()
-                        })
-                        .collect()
-                };
+                let expr_col_set =
+                    |e: &Expr| -> std::collections::BTreeSet<(bool, bool, String)> {
+                        let mut cols = Vec::new();
+                        let mut wild = false;
+                        expr_collect_col_refs(e, &mut cols, &mut wild);
+                        cols.into_iter()
+                            .filter_map(|c| {
+                                let (il, ir) = classify_side(&c);
+                                if il || ir {
+                                    let bare = c
+                                        .rsplit('.')
+                                        .next()
+                                        .unwrap_or(&c)
+                                        .to_ascii_lowercase();
+                                    Some((il, ir, bare))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    };
                 // Identify cross-table inequality candidates by their index in `residuals` so
                 // every non-chosen residual keeps its exact written evaluation order.
                 let mut candidates: Vec<(usize, Expr, BinOp, Expr)> = Vec::new();

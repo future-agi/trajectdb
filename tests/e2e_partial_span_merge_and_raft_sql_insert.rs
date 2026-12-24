@@ -1529,4 +1529,168 @@ fn per_segment_unfinished_span_preserves_vectorized_agg_fast_path() {
         vec![vec![JsonValue::Int(501)]],
         "SQL 3VL: NOT (NULL < 50) is UNKNOWN and must exclude the unfinished span"
     );
+
+    // COALESCE / IFNULL fallbacks on nullable end/duration columns must not be stripped away
+    // by the vectorized numeric source parser when unfinished spans report NULL.
+    let r_sum_coal = db
+        .query("SELECT SUM(COALESCE(duration_ms, 100)) FROM spans")
+        .unwrap();
+    assert!(
+        (r_sum_coal.rows[0][0].as_f64().unwrap() - 50_200.0).abs() < 1e-6,
+        "SUM(COALESCE(duration_ms, 100)) must include the 100ms fallback for the unfinished span: {:?}",
+        r_sum_coal.rows
+    );
+
+    let r_avg_coal = db
+        .query("SELECT AVG(COALESCE(duration_ms, 0)) FROM spans WHERE model = 'm_a'")
+        .unwrap();
+    assert!(
+        (r_avg_coal.rows[0][0].as_f64().unwrap() - (25_000.0 / 251.0)).abs() < 1e-6,
+        "AVG(COALESCE(duration_ms, 0)) must include the 0ms fallback in denominator: {:?}",
+        r_avg_coal.rows
+    );
+
+    let r_max_ifnull = db
+        .query("SELECT MAX(IFNULL(end_ns, start_ns)) FROM spans WHERE model = 'm_a'")
+        .unwrap();
+    assert_eq!(
+        r_max_ifnull.rows[0][0].as_f64().unwrap() as i64,
+        20_000_000_000,
+        "MAX(IFNULL(end_ns, start_ns)) must use start_ns fallback for the unfinished span: {:?}",
+        r_max_ifnull.rows
+    );
+}
+
+#[test]
+fn dirty_segment_stream_agg_with_deleted_row_uses_physical_row_idx_under_rls() {
+    use trajectdb::query::executor::{execute_statement_with_ctx, QueryExecutionContext};
+    use trajectdb::query::parser::parse_query;
+
+    let dir = TempDirGuard::new("dirty_seg_phys_row_rls");
+    let db = TrajectDb::open_path(dir.path()).unwrap();
+
+    let make_span = |name: &str, model: &str, tenant: &str, out: &str, start: i64, end: Option<i64>| {
+        let mut m = BTreeMap::new();
+        m.insert("trace_id".into(), JsonValue::String(TraceId::new_random().to_hex()));
+        m.insert("span_id".into(), JsonValue::String(SpanId::new_random().to_hex()));
+        m.insert("name".into(), JsonValue::String(name.into()));
+        m.insert("model".into(), JsonValue::String(model.into()));
+        m.insert("output_text".into(), JsonValue::String(out.into()));
+        m.insert("start_ns".into(), JsonValue::Int(start));
+        if let Some(e) = end {
+            m.insert("end_ns".into(), JsonValue::Int(e));
+        }
+        let mut attrs = BTreeMap::new();
+        attrs.insert("project_id".into(), JsonValue::String(tenant.into()));
+        m.insert("attributes".into(), JsonValue::Object(attrs));
+        Span::from_json(&JsonValue::Object(m)).unwrap()
+    };
+
+    // Single flushed segment containing:
+    //  - phys row 0: soft-deleted span (creates .tdv deletion bitmap offset)
+    //  - phys row 1: tenant_a finished span for m1
+    //  - phys row 2: tenant_b unfinished span for m1 (triggers stream_segs path)
+    //  - phys row 3: tenant_b finished span for m1
+    //  - phys row 4: tenant_a finished span for m2
+    //  - phys row 5: tenant_b unfinished-only span for m2
+    let spans = vec![
+        make_span("row_0_del", "m1", "tenant_a", "deleted_row_0", 1_000_000_000, Some(1_010_000_000)),
+        make_span("row_1_a", "m1", "tenant_a", "tenant_a_payload", 1_000_000_001, Some(1_050_000_001)),
+        make_span("row_2_b_unfin", "m1", "tenant_b", "tenant_b_payload", 1_000_000_002, None),
+        make_span("row_3_b_fin", "m1", "tenant_b", "tenant_b_fin_payload", 1_000_000_003, Some(1_120_000_003)),
+        make_span("row_4_a_m2", "m2", "tenant_a", "tenant_a_m2_payload", 1_000_000_004, Some(1_060_000_004)),
+        make_span("row_5_b_m2_unfin", "m2", "tenant_b", "tenant_b_m2_payload", 1_000_000_005, None),
+    ];
+    let del_trace_id = spans[0].trace_id;
+    assert!(spans[2].is_unfinished());
+    assert!(spans[5].is_unfinished());
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+
+    // Soft-delete physical row 0 via trace purge so the flushed segment carries a .tdv deletion
+    // bitmap while vectorized aggregation remains active (no LWW read-dedup fallback).
+    db.purge_trace(&del_trace_id).unwrap();
+    assert_eq!(
+        db.query("SELECT COUNT(*) FROM spans WHERE name = 'row_0_del'")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(0)]]
+    );
+
+    db.query("CREATE ROLE role_b").unwrap();
+    db.query("GRANT SELECT ON spans TO role_b").unwrap();
+    db.query("CREATE POLICY pol_b ON spans FOR role_b USING (project_id = 'tenant_b')")
+        .unwrap();
+
+    let qctx = QueryExecutionContext::new(None, 256 * 1024, None);
+    let res = execute_statement_with_ctx(
+        &db,
+        parse_query(
+            "SELECT model, any(output_text), AVG(duration_ms), COUNT(*), COUNT(duration_ms)              FROM spans GROUP BY model ORDER BY model",
+        )
+        .unwrap(),
+        Some("role_b"),
+        "__default__",
+        &qctx,
+    )
+    .unwrap();
+    assert_eq!(
+        qctx.exec_stats.vectorized_span_aggs(),
+        1,
+        "dirty segment aggregation with payload hydration must stay on try_vectorized_span_aggregation"
+    );
+    assert_eq!(res.rows.len(), 2, "expected m1 and m2 groups: {:?}", res.rows);
+
+    assert_eq!(res.rows[0][0], JsonValue::String("m1".into()));
+    assert_eq!(
+        res.rows[0][1],
+        JsonValue::String("tenant_b_payload".into()),
+        "physical row hydration must return tenant_b row 2, never tenant_a row 1: {:?}",
+        res.rows[0]
+    );
+    assert!((res.rows[0][2].as_f64().unwrap() - 120.0).abs() < 1e-6);
+    assert_eq!(res.rows[0][3], JsonValue::Int(2));
+    assert_eq!(res.rows[0][4], JsonValue::Int(1));
+
+    assert_eq!(res.rows[1][0], JsonValue::String("m2".into()));
+    assert_eq!(
+        res.rows[1][1],
+        JsonValue::String("tenant_b_m2_payload".into()),
+        "physical row hydration must return tenant_b row 5, never tenant_a row 4: {:?}",
+        res.rows[1]
+    );
+    assert_eq!(res.rows[1][2], JsonValue::Null);
+    assert_eq!(res.rows[1][3], JsonValue::Int(1));
+    assert_eq!(res.rows[1][4], JsonValue::Int(0));
+}
+
+#[test]
+fn asof_join_rejects_swapped_side_inequalities_on_shared_column_names() {
+    let dir = TempDirGuard::new("asof_swapped_cols");
+    let db = TrajectDb::open_path(dir.path()).unwrap();
+
+    db.query("CREATE TABLE lhs_asof (k TEXT, a BIGINT, b BIGINT)").unwrap();
+    db.query("CREATE TABLE rhs_asof (k TEXT, a BIGINT, b BIGINT)").unwrap();
+    db.query("INSERT INTO lhs_asof VALUES ('x', 100, 120)").unwrap();
+    db.query("INSERT INTO rhs_asof VALUES ('x', 90, 110)").unwrap();
+
+    // Swapped-side inequalities sharing column names (`j.a >= c.b - 30` vs `c.a <= j.b`)
+    // compare different column pairs across sides and must be rejected as ambiguous.
+    let err = db
+        .query(
+            "SELECT j.k FROM lhs_asof j ASOF JOIN rhs_asof c              ON j.k = c.k AND j.a >= c.b - 30 AND c.a <= j.b",
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("ambiguous ASOF JOIN ON clause"),
+        "expected ambiguous ASOF JOIN error, got: {err}"
+    );
+
+    // Same-side anchor + offset window on the same column pair must succeed.
+    let ok = db
+        .query(
+            "SELECT j.k, j.a, c.a FROM lhs_asof j ASOF JOIN rhs_asof c              ON j.k = c.k AND j.a >= c.a AND j.a <= c.a + 30",
+        )
+        .unwrap();
+    assert_eq!(ok.rows.len(), 1);
 }
