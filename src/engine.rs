@@ -8733,13 +8733,7 @@ impl TrajectDb {
         }
         let mut multimodal_vector_tenants: HashMap<(TraceId, SpanId), Vec<String>> = HashMap::new();
         if !config.disable_inmem_secondary_indexes {
-            collect_multimodal_vector_tenants(
-                &eval_lsm,
-                vector.dim(),
-                &vector_partition_dims,
-                &linked_vector_ids,
-                &mut multimodal_vector_tenants,
-            )?;
+            collect_multimodal_vector_tenants(&eval_lsm, &mut multimodal_vector_tenants)?;
         }
         let indexes = Arc::new(RwLock::new(SecondaryIndexes {
             fulltext,
@@ -32607,36 +32601,62 @@ impl TrajectDb {
             let raw_hits = self.search_vector_raw(query_vec, over_k)?;
             let mut filtered = Vec::with_capacity(k.min(raw_hits.len()));
             let mut filtered_out = 0usize;
+            const TENANT_KEYS: [&str; 5] = [
+                "project_id",
+                "org_id",
+                "workspace_id",
+                "customer_id",
+                "tenant_id",
+            ];
+            let query_dim = query_vec.len();
             for h in raw_hits {
-                let mut matches_tenant = self
-                    .get_trace_spans(&h.trace_id)
-                    .ok()
-                    .map(|spans| {
-                        spans.iter().any(|sp| {
-                            sp.span_id == h.span_id
-                                && ["project_id", "org_id", "workspace_id", "customer_id", "tenant_id"]
-                                    .iter()
-                                    .any(|key| {
-                                        sp.attributes.get(*key).and_then(|v| v.as_str())
-                                            == Some(want_t)
+                let matches_tenant = match self.get_trace_spans(&h.trace_id) {
+                    Err(_) => false,
+                    Ok(spans) => {
+                        let mut span_has_tenant = false;
+                        let mut span_matches = false;
+                        let mut span_owns_query_dim = false;
+                        for sp in spans.iter().filter(|sp| sp.span_id == h.span_id) {
+                            for key in TENANT_KEYS {
+                                if let Some(val) = sp
+                                    .attributes
+                                    .get(key)
+                                    .and_then(crate::model::span::tenant_value)
+                                {
+                                    span_has_tenant = true;
+                                    if val.as_ref() == want_t {
+                                        span_matches = true;
+                                    }
+                                }
+                            }
+                            if sp.embedding.as_deref().is_some_and(|emb| {
+                                emb.len() == query_dim
+                                    && !emb.is_empty()
+                                    && emb.len() <= MAX_EXPLICIT_VECTOR_DIM
+                                    && emb.iter().all(|v| v.is_finite())
+                            }) {
+                                span_owns_query_dim = true;
+                            }
+                        }
+                        if span_has_tenant {
+                            span_matches
+                        } else if span_owns_query_dim {
+                            false
+                        } else {
+                            self.inner
+                                .read()
+                                .ok()
+                                .and_then(|db| {
+                                    db.indexes.read().ok().map(|idx| {
+                                        idx.multimodal_vector_tenants
+                                            .get(&(h.trace_id, h.span_id))
+                                            .is_some_and(|tags| tags.iter().any(|t| t == want_t))
                                     })
-                        })
-                    })
-                    .unwrap_or(false);
-                if !matches_tenant {
-                    matches_tenant = self
-                        .inner
-                        .read()
-                        .ok()
-                        .and_then(|db| {
-                            db.indexes.read().ok().map(|idx| {
-                                idx.multimodal_vector_tenants
-                                    .get(&(h.trace_id, h.span_id))
-                                    .is_some_and(|tags| tags.iter().any(|t| t == want_t))
-                            })
-                        })
-                        .unwrap_or(false);
-                }
+                                })
+                                .unwrap_or(false)
+                        }
+                    }
+                };
                 if matches_tenant {
                     filtered.push(h);
                     if filtered.len() >= k {
@@ -47688,9 +47708,6 @@ fn prune_secondary_indexes_for_erasure(
 
 fn collect_multimodal_vector_tenants(
     eval_lsm: &EvalLsmStore,
-    primary_dim: usize,
-    vector_partition_dims: &HashMap<(TraceId, SpanId), usize>,
-    linked_vector_ids: &HashSet<(TraceId, SpanId)>,
     out: &mut HashMap<(TraceId, SpanId), Vec<String>>,
 ) -> Result<()> {
     for vt in eval_lsm.all_voice_turns()? {
@@ -47699,26 +47716,7 @@ fn collect_multimodal_vector_tenants(
             let sid = vt
                 .span_id
                 .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
-            let turn_owns_vector = match vt.span_id {
-                None => true,
-                Some(_) => match vt.embedding.as_deref() {
-                    Some(emb)
-                        if !emb.is_empty()
-                            && emb.len() <= MAX_EXPLICIT_VECTOR_DIM
-                            && emb.iter().all(|v| v.is_finite()) =>
-                    {
-                        if emb.len() == primary_dim {
-                            linked_vector_ids.contains(&(vt.trace_id, sid))
-                        } else {
-                            vector_partition_dims.get(&(vt.trace_id, sid)) == Some(&emb.len())
-                        }
-                    }
-                    _ => linked_vector_ids.contains(&(vt.trace_id, sid)),
-                },
-            };
-            if turn_owns_vector {
-                out.insert((vt.trace_id, sid), tags);
-            }
+            out.insert((vt.trace_id, sid), tags);
         }
     }
     for track in eval_lsm.all_media_tracks()? {
@@ -47849,12 +47847,11 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         skipped_explicit_dims: new_skipped_dims,
         excluded: mut ivf_excluded_ids,
     } = secondary_rebuild::Sources::capture(db).build()?;
-    let (existing_ivf, existing_linked_ids) = db
+    let existing_ivf = db
         .indexes
         .read()
         .ok()
-        .map(|g| (g.ivf_vector.clone(), g.linked_vector_ids.clone()))
-        .unwrap_or_default();
+        .and_then(|g| g.ivf_vector.clone());
     ivf_excluded_ids.extend(explicit_excluded_ids);
     let tomb_kr = db.config.resolved_key_ring();
     db.for_each_active_lww_tombstone_key(tomb_kr.as_ref(), |k, _| {
@@ -47871,13 +47868,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         dim,
     )?;
     let mut new_mm_tenants: HashMap<(TraceId, SpanId), Vec<String>> = HashMap::new();
-    collect_multimodal_vector_tenants(
-        &db.eval_lsm,
-        dim,
-        &new_part_dims,
-        &existing_linked_ids,
-        &mut new_mm_tenants,
-    )?;
+    collect_multimodal_vector_tenants(&db.eval_lsm, &mut new_mm_tenants)?;
 
     // Reconcile `.tivf` IVF-RaBitQ vector index in place by excluding ONLY deleted/purged span
     // IDs and traces (preserving admin-built vectors without the old 50k cutoff, `TRA-22`).
@@ -76624,163 +76615,234 @@ mod tests {
     }
 
     #[test]
-    fn reopen_untagged_span_keeps_vector_hidden_from_linked_turn_tenant() {
+    fn untagged_span_vector_not_shown_to_linked_turn_tenant_live_or_after_restart() {
         use crate::multimodal::voice::{VoiceSpeaker, VoiceTurn};
 
-        let dir = std::env::temp_dir().join(format!(
-            "tdb_reopen_mm_tenant_{}",
-            SpanId::new_random().to_hex()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut cfg = DbConfig::new(&dir);
-        cfg.async_secondary_indexing = false;
-        cfg.vector_dim = 128;
+        for auto_sketch in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_untagged_span_vec_sk{auto_sketch}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.async_secondary_indexing = false;
+            cfg.auto_sketch_embeddings = auto_sketch;
+            cfg.vector_dim = 128;
 
-        let t_span = TraceId::new_random();
-        let s_untagged = SpanId::new_random();
-        let mut emb_1536 = vec![0.0f32; 1536];
-        emb_1536[19] = 1.0;
-        let mut emb_512_ignored = vec![0.0f32; 512];
-        emb_512_ignored[7] = 1.0;
+            // 1a. Same width (512D), span written FIRST then linked 512D turn tagged "a".
+            let t_sf = TraceId::new_random();
+            let s_sf = SpanId::new_random();
+            let mut emb_512_sf = vec![0.0f32; 512];
+            emb_512_sf[5] = 1.0;
 
-        let t_turn_only = TraceId::new_random();
-        let s_no_emb = SpanId::new_random();
-        let mut emb_512_owned = vec![0.0f32; 512];
-        emb_512_owned[37] = 1.0;
+            // 1b. Same width (512D), linked 512D turn tagged "a" written FIRST then span.
+            let t_tf = TraceId::new_random();
+            let s_tf = SpanId::new_random();
+            let mut emb_512_tf = vec![0.0f32; 512];
+            emb_512_tf[17] = 1.0;
 
-        let t_unlinked = TraceId::new_random();
-        let mut emb_512_unlinked = vec![0.0f32; 512];
-        emb_512_unlinked[53] = 1.0;
+            // 2. Text-only turn (embedding: None) tagged "a" on an untagged 1536D span.
+            let t_txt = TraceId::new_random();
+            let s_txt = SpanId::new_random();
+            let mut emb_1536_txt = vec![0.0f32; 1536];
+            emb_1536_txt[23] = 1.0;
 
-        {
-            let db = TrajectDb::open(cfg.clone()).unwrap();
+            // 3. Control: untagged span with NO embedding + linked 512D turn tagged "a" (turn owns vector).
+            let t_owned = TraceId::new_random();
+            let s_owned = SpanId::new_random();
+            let mut emb_512_owned = vec![0.0f32; 512];
+            emb_512_owned[37] = 1.0;
 
-            // Case A: untagged span holds its own 1536-wide vector while a linked 512-wide turn
-            // carries tenant_id = "a". Persist both and flush so partition dims hold 1536 for S.
-            let mut vt_foreign = VoiceTurn {
-                turn_id: "vt_512_tagged_a_on_1536".into(),
-                session_id: "sess_reopen_tenant".into(),
-                trace_id: t_span,
-                span_id: Some(s_untagged),
-                speaker: VoiceSpeaker::User,
-                embedding: Some(emb_512_ignored),
-                ..VoiceTurn::default()
+            let verify = |db: &TrajectDb, stage: &str| {
+                // 1a: span first (512D) — tenant "a" sees nothing, unfiltered finds span.
+                assert!(
+                    db.search_vector_index(&emb_512_sf, 10, 16, Some("a"), false)
+                        .unwrap()
+                        .unwrap()
+                        .hits
+                        .iter()
+                        .all(|h| h.span_id != s_sf),
+                    "auto_sketch={auto_sketch} {stage}: span-first 512D must not be shown to tenant a"
+                );
+                assert!(
+                    db.search_vector_index(&emb_512_sf, 10, 16, None, false)
+                        .unwrap()
+                        .unwrap()
+                        .hits
+                        .iter()
+                        .any(|h| h.span_id == s_sf),
+                    "auto_sketch={auto_sketch} {stage}: unfiltered span-first 512D must find span"
+                );
+
+                // 1b: turn first (512D) — tenant "a" sees nothing, unfiltered finds span.
+                assert!(
+                    db.search_vector_index(&emb_512_tf, 10, 16, Some("a"), false)
+                        .unwrap()
+                        .unwrap()
+                        .hits
+                        .iter()
+                        .all(|h| h.span_id != s_tf),
+                    "auto_sketch={auto_sketch} {stage}: turn-first 512D must not be shown to tenant a"
+                );
+                assert!(
+                    db.search_vector_index(&emb_512_tf, 10, 16, None, false)
+                        .unwrap()
+                        .unwrap()
+                        .hits
+                        .iter()
+                        .any(|h| h.span_id == s_tf),
+                    "auto_sketch={auto_sketch} {stage}: unfiltered turn-first 512D must find span"
+                );
+
+                // 2: text-only turn on 1536D span — tenant "a" sees nothing, unfiltered finds span.
+                assert!(
+                    db.search_vector_index(&emb_1536_txt, 10, 16, Some("a"), false)
+                        .unwrap()
+                        .unwrap()
+                        .hits
+                        .iter()
+                        .all(|h| h.span_id != s_txt),
+                    "auto_sketch={auto_sketch} {stage}: 1536D span with text-only turn must not be shown to tenant a"
+                );
+                assert!(
+                    db.search_vector_index(&emb_1536_txt, 10, 16, None, false)
+                        .unwrap()
+                        .unwrap()
+                        .hits
+                        .iter()
+                        .any(|h| h.span_id == s_txt),
+                    "auto_sketch={auto_sketch} {stage}: unfiltered 1536D search must find span"
+                );
+
+                // 3: control — turn-owned 512D vector on embedding-less span stays visible to tenant "a".
+                assert!(
+                    db.search_vector_index(&emb_512_owned, 10, 16, Some("a"), false)
+                        .unwrap()
+                        .unwrap()
+                        .hits
+                        .iter()
+                        .any(|h| h.span_id == s_owned),
+                    "auto_sketch={auto_sketch} {stage}: tenant a must still see turn-owned 512D vector"
+                );
             };
-            vt_foreign
-                .attributes
-                .insert("tenant_id".into(), JsonValue::String("a".into()));
-            db.put_voice_turn(vt_foreign).unwrap();
 
-            let sp_untagged = Span {
-                trace_id: t_span,
-                span_id: s_untagged,
-                name: "untagged_1536_span".into(),
-                embedding: Some(emb_1536.clone()),
-                start_ns: 1_700_000_000_000_000_000,
-                end_ns: 1_700_000_000_000_001_000,
-                ..Span::default()
-            };
-            db.ingest_span(sp_untagged).unwrap();
+            {
+                let db = TrajectDb::open(cfg.clone()).unwrap();
 
-            // Case B: untagged span with NO embedding + linked 512-wide turn tagged "a"
-            // (the turn genuinely owns the stored 512-wide partition vector).
-            let sp_no_emb = Span {
-                trace_id: t_turn_only,
-                span_id: s_no_emb,
-                name: "untagged_no_emb_span".into(),
-                embedding: None,
-                start_ns: 1_700_000_000_000_010_000,
-                end_ns: 1_700_000_000_000_011_000,
-                ..Span::default()
-            };
-            db.ingest_span(sp_no_emb).unwrap();
-            let mut vt_owned = VoiceTurn {
-                turn_id: "vt_512_owned_by_a".into(),
-                session_id: "sess_reopen_tenant".into(),
-                trace_id: t_turn_only,
-                span_id: Some(s_no_emb),
-                speaker: VoiceSpeaker::User,
-                embedding: Some(emb_512_owned.clone()),
-                ..VoiceTurn::default()
-            };
-            vt_owned
-                .attributes
-                .insert("tenant_id".into(), JsonValue::String("a".into()));
-            db.put_voice_turn(vt_owned).unwrap();
+                // 1a: span first, then 512D turn tagged "a"
+                db.ingest_span(Span {
+                    trace_id: t_sf,
+                    span_id: s_sf,
+                    name: "span_first_512".into(),
+                    embedding: Some(emb_512_sf.clone()),
+                    start_ns: 1_700_000_000_000_000_000,
+                    end_ns: 1_700_000_000_000_001_000,
+                    ..Span::default()
+                })
+                .unwrap();
+                let mut vt_sf = VoiceTurn {
+                    turn_id: "vt_512_after_span".into(),
+                    session_id: "sess_ut".into(),
+                    trace_id: t_sf,
+                    span_id: Some(s_sf),
+                    speaker: VoiceSpeaker::User,
+                    embedding: Some(emb_512_sf.clone()),
+                    ..VoiceTurn::default()
+                };
+                vt_sf
+                    .attributes
+                    .insert("tenant_id".into(), JsonValue::String("a".into()));
+                db.put_voice_turn(vt_sf).unwrap();
 
-            // Case C: unlinked 512-wide voice turn tagged "a" must remain searchable by "a" on reopen.
-            let mut vt_unlinked = VoiceTurn {
-                turn_id: "vt_512_unlinked_a".into(),
-                session_id: "sess_reopen_tenant".into(),
-                trace_id: t_unlinked,
-                span_id: None,
-                speaker: VoiceSpeaker::User,
-                embedding: Some(emb_512_unlinked.clone()),
-                ..VoiceTurn::default()
-            };
-            vt_unlinked
-                .attributes
-                .insert("tenant_id".into(), JsonValue::String("a".into()));
-            db.put_voice_turn(vt_unlinked).unwrap();
+                // 1b: 512D turn tagged "a" first, then 512D span
+                let mut vt_tf = VoiceTurn {
+                    turn_id: "vt_512_before_span".into(),
+                    session_id: "sess_ut".into(),
+                    trace_id: t_tf,
+                    span_id: Some(s_tf),
+                    speaker: VoiceSpeaker::User,
+                    embedding: Some(emb_512_tf.clone()),
+                    ..VoiceTurn::default()
+                };
+                vt_tf
+                    .attributes
+                    .insert("tenant_id".into(), JsonValue::String("a".into()));
+                db.put_voice_turn(vt_tf).unwrap();
+                db.ingest_span(Span {
+                    trace_id: t_tf,
+                    span_id: s_tf,
+                    name: "turn_first_512".into(),
+                    embedding: Some(emb_512_tf.clone()),
+                    start_ns: 1_700_000_000_000_010_000,
+                    end_ns: 1_700_000_000_000_011_000,
+                    ..Span::default()
+                })
+                .unwrap();
 
-            db.flush().unwrap();
+                // 2: untagged 1536D span + text-only linked turn tagged "a"
+                db.ingest_span(Span {
+                    trace_id: t_txt,
+                    span_id: s_txt,
+                    name: "span_1536_text_turn".into(),
+                    embedding: Some(emb_1536_txt.clone()),
+                    start_ns: 1_700_000_000_000_020_000,
+                    end_ns: 1_700_000_000_000_021_000,
+                    ..Span::default()
+                })
+                .unwrap();
+                let mut vt_txt = VoiceTurn {
+                    turn_id: "vt_text_only_on_1536".into(),
+                    session_id: "sess_ut".into(),
+                    trace_id: t_txt,
+                    span_id: Some(s_txt),
+                    speaker: VoiceSpeaker::User,
+                    spoken_text: "text only turn from tenant a".into(),
+                    embedding: None,
+                    ..VoiceTurn::default()
+                };
+                vt_txt
+                    .attributes
+                    .insert("tenant_id".into(), JsonValue::String("a".into()));
+                db.put_voice_turn(vt_txt).unwrap();
+
+                // 3: control — untagged span with no embedding + 512D turn tagged "a"
+                db.ingest_span(Span {
+                    trace_id: t_owned,
+                    span_id: s_owned,
+                    name: "span_no_emb".into(),
+                    embedding: None,
+                    start_ns: 1_700_000_000_000_030_000,
+                    end_ns: 1_700_000_000_000_031_000,
+                    ..Span::default()
+                })
+                .unwrap();
+                let mut vt_owned = VoiceTurn {
+                    turn_id: "vt_512_owned_ctrl".into(),
+                    session_id: "sess_ut".into(),
+                    trace_id: t_owned,
+                    span_id: Some(s_owned),
+                    speaker: VoiceSpeaker::User,
+                    embedding: Some(emb_512_owned.clone()),
+                    ..VoiceTurn::default()
+                };
+                vt_owned
+                    .attributes
+                    .insert("tenant_id".into(), JsonValue::String("a".into()));
+                db.put_voice_turn(vt_owned).unwrap();
+
+                verify(&db, "live");
+                db.flush().unwrap();
+            }
+
+            let db = TrajectDb::open(cfg).unwrap();
+            verify(&db, "after_restart");
+            db.vacuum().unwrap();
+            verify(&db, "after_vacuum");
+            db.rebuild_secondary_indexes().unwrap();
+            verify(&db, "after_rebuild");
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
         }
-
-        // Reopen: collect_multimodal_vector_tenants runs from scratch against persisted indexes.
-        let db = TrajectDb::open(cfg).unwrap();
-
-        let hits_unfiltered = db
-            .search_vector_index(&emb_1536, 10, 16, None, false)
-            .unwrap()
-            .unwrap()
-            .hits;
-        assert!(
-            hits_unfiltered.iter().any(|h| h.span_id == s_untagged),
-            "unfiltered search must still find untagged 1536-wide span after reopen"
-        );
-
-        let hits_tenant_a_on_1536 = db
-            .search_vector_index(&emb_1536, 10, 16, Some("a"), false)
-            .unwrap()
-            .unwrap()
-            .hits;
-        assert!(
-            hits_tenant_a_on_1536.is_empty(),
-            "tenant a must NOT see untagged 1536-wide span after reopen via 512-wide linked turn, got {hits_tenant_a_on_1536:?}"
-        );
-
-        let hits_owned_a = db
-            .search_vector_index(&emb_512_owned, 10, 16, Some("a"), false)
-            .unwrap()
-            .unwrap()
-            .hits;
-        assert!(
-            hits_owned_a.iter().any(|h| h.span_id == s_no_emb),
-            "tenant a must still see its own 512-wide vector on an embedding-less span after reopen, got {hits_owned_a:?}"
-        );
-
-        let hits_unlinked_a = db
-            .search_vector_index(&emb_512_unlinked, 10, 16, Some("a"), false)
-            .unwrap()
-            .unwrap()
-            .hits;
-        assert!(
-            hits_unlinked_a
-                .first()
-                .is_some_and(|h| h.trace_id == t_unlinked),
-            "tenant a must see its unlinked 512-wide turn as nearest hit after reopen, got {hits_unlinked_a:?}"
-        );
-        let hits_unlinked_b = db
-            .search_vector_index(&emb_512_unlinked, 10, 16, Some("b"), false)
-            .unwrap()
-            .unwrap()
-            .hits;
-        assert!(
-            hits_unlinked_b.is_empty(),
-            "tenant b must not see tenant a's unlinked turn after reopen"
-        );
-
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

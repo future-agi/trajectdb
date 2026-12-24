@@ -2006,7 +2006,7 @@ mod rrf_window_tests {
     }
 
     #[test]
-    fn windowed_rrf_errors_when_lexical_hits_lack_embeddings_and_mixed_store_reports_coverage_with_ivf() {
+    fn windowed_rrf_errors_and_mixed_store_uses_ivf_for_vector_only_and_reports_rrf_coverage() {
         use crate::engine::{DbConfig, TrajectDb};
         use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
 
@@ -2067,8 +2067,9 @@ mod rrf_window_tests {
             "windowed RRF with wrong width must return InvalidArgument listing [4], got {err_rrf:?}"
         );
 
-        // Add 20 spans with 8D embeddings, flush, and build IVF on 8D so `restrict` / index-first
-        // would fire; mixed-width store must still report `vector_leg_coverage` in `extra_json`.
+        // Add 20 spans with 8D embeddings, flush, and build an 8D IVF index. The vector-only
+        // query answers directly from the IVF index without partial-scan coverage metadata, while
+        // the hybrid RRF query scans and reports `vector_leg_coverage` in `extra_json`.
         let mut ivf_items = Vec::with_capacity(20);
         for i in 0..20usize {
             let mut sp = Span::default();
