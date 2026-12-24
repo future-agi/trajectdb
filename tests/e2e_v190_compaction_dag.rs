@@ -1938,3 +1938,153 @@ fn test_branch_rehydrate_preserves_newer_compaction_head_over_stale_span() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_full_lossless_main_and_branch_when_summary_sent_outside_input_messages() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("detached_summary_outside_input_messages");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let tid = TraceId::new_random();
+    let tid_hex = tid.to_hex();
+
+    let pre_u = ChatMessage::new("user", "Initial user question before compaction.");
+    let pre_a = ChatMessage::new("assistant", "Initial assistant answer before compaction.");
+    let summary = ChatMessage::new("system", "[Summary] Condensed initial exchange.");
+    let post_u = ChatMessage::new("user", "Post-compaction prompt sent without summary.");
+    let post_a = ChatMessage::new("assistant", "Second post-compaction follow-up turn.");
+
+    // 1. Ingest two initial turns and compact them into a recorded summary.
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "pre_turns".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![pre_u.clone(), pre_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_head = db.get_trace_spans(&tid).unwrap()[0]
+        .context_dag_head
+        .expect("pre head");
+
+    let helper_tid = TraceId::new_random();
+    db.ingest_span(Span {
+        trace_id: helper_tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "helper_pre0".into(),
+        start_ns: 1_100,
+        end_ns: 1_200,
+        step_index: 1,
+        input_messages: vec![pre_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: helper_tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "helper_summary".into(),
+        start_ns: 2_100,
+        end_ns: 2_200,
+        step_index: 2,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let helper_spans = db.get_trace_spans(&helper_tid).unwrap();
+    let pre_turn0_hash = helper_spans
+        .iter()
+        .find(|s| s.step_index == 1)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let summary_hash = helper_spans
+        .iter()
+        .find(|s| s.step_index == 2)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+
+    let edge = CompactionEdge::new(
+        &tid_hex,
+        "default",
+        1,
+        pre_head.0,
+        vec![pre_turn0_hash.0, pre_head.0],
+        summary_hash.0,
+        None,
+        64,
+        16,
+        3_000,
+        "summary",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+    db.record_compaction_trace_head(&tid_hex, "default", summary_hash.0)
+        .unwrap();
+
+    // 2. Send a post-compaction prompt WITHOUT the summary in input_messages, then one more turn.
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "post_turn_1".into(),
+        start_ns: 4_000,
+        end_ns: 5_000,
+        step_index: 2,
+        input_messages: vec![post_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "post_turn_2".into(),
+        start_ns: 6_000,
+        end_ns: 7_000,
+        step_index: 3,
+        input_messages: vec![post_u.clone(), post_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+
+    // 3. FULL_LOSSLESS on main MUST return all 4 turns (both compacted turns + both post turns).
+    let main_full = db
+        .rehydrate_trajectory(&tid_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let main_contents: Vec<&str> = main_full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(
+        main_contents,
+        vec![
+            "Initial user question before compaction.",
+            "Initial assistant answer before compaction.",
+            "Post-compaction prompt sent without summary.",
+            "Second post-compaction follow-up turn.",
+        ],
+        "FULL_LOSSLESS on main must preserve compacted turns and later detached turns"
+    );
+
+    // 4. Mirror check on a branch as well.
+    db.create_branch("detached_br", Some("main"), "default", "detached test")
+        .unwrap();
+    let branch_full = db
+        .rehydrate_trajectory_on_branch(&tid_hex, "detached_br", "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let branch_contents: Vec<&str> = branch_full
+        .turns
+        .iter()
+        .map(|t| t.content.as_str())
+        .collect();
+    assert_eq!(
+        branch_contents, main_contents,
+        "FULL_LOSSLESS on branch must match main for detached post-compaction turns"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

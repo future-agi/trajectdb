@@ -2438,3 +2438,277 @@ fn test_rehydrate_trajectory_is_read_only_and_never_halts_followers() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_prepared_rehydrate_replay_explain_analyze_and_unreadable_tool_payload_prechecked() {
+    use trajectdb::codec::base64;
+    use trajectdb::{Span, SpanId, SpanKind, SpanStatus, TraceId};
+
+    let dir = make_temp_dir("prepared_replay_rehydrate_precheck");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+    let admin_key = "tdb_prepared_replay_admin_key_001";
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let mut db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())));
+        db_cfg.api_keys = vec![admin_key.to_string()];
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+        node.add_shard(0, peers, Arc::clone(&db), None)
+            .expect("add shard");
+        dbs.push(db);
+    }
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+    // Wait for apply level 3 adoption so level-3 unreadable tool payload check is active.
+    let adopt_deadline = Instant::now() + Duration::from_secs(10);
+    while nodes[leader_idx].shard_status(0).unwrap().apply_level < APPLY_LEVEL_MAX {
+        assert!(Instant::now() < adopt_deadline, "apply level 3 adoption timed out");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let propose_sql = |sql: &str| {
+        let sql_body = JsonValue::Object(BTreeMap::from([(
+            "query".to_string(),
+            JsonValue::String(sql.to_string()),
+        )]))
+        .to_canonical_string();
+        leader_group.propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64::base64_encode(sql_body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: Some(admin_key.into()),
+                principal: None,
+            },
+            None,
+        )
+    };
+
+    // Prepare unknown-trace REHYDRATE and REPLAY statements on the cluster.
+    for prep in [
+        "PREPARE p_rehyd AS REHYDRATE TRAJECTORY '00000000000000000000000000000099' FULL_LOSSLESS",
+        "PREPARE p_replay AS REPLAY '00000000000000000000000000000099' FROM STEP 1",
+    ] {
+        let (idx, term, _) = propose_sql(prep).unwrap().unwrap();
+        leader_group
+            .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+            .unwrap();
+    }
+    // Wait until leader has applied both PREPARE statements locally.
+    let status_before = nodes[leader_idx].shard_status(0).unwrap();
+    let wait_prep = Instant::now() + Duration::from_secs(5);
+    while nodes
+        .iter()
+        .any(|n| n.shard_status(0).unwrap().last_applied < status_before.commit_index)
+    {
+        assert!(Instant::now() < wait_prep);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let commit_before_rejects = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+
+    // 1. EXECUTE p_rehyd, EXECUTE p_replay, and EXPLAIN ANALYZE REPLAY must ALL be rejected on
+    //    the leader BEFORE entering the Raft log!
+    for bad_sql in [
+        "EXECUTE p_rehyd",
+        "EXECUTE p_replay",
+        "EXPLAIN ANALYZE REPLAY '00000000000000000000000000000099' FROM STEP 1",
+    ] {
+        let res = propose_sql(bad_sql);
+        assert!(
+            res.is_err(),
+            "`{bad_sql}` must be rejected on leader before Raft log, got: {res:?}"
+        );
+    }
+
+    assert_eq!(
+        nodes[leader_idx].shard_status(0).unwrap().commit_index,
+        commit_before_rejects,
+        "rejected prepared REHYDRATE/REPLAY and EXPLAIN ANALYZE REPLAY must not advance Raft log"
+    );
+
+    // 2. At level 3, REPLAY of a trace whose tool span references a missing/unreadable offloaded
+    //    tool payload blob must be rejected on the leader BEFORE entering the Raft log!
+    let bad_tid = TraceId::new_random();
+    let missing_blob_hash = trajectdb::model::ids::Hash256::of(b"missing_offloaded_tool_payload_blob");
+    let bad_span = Span {
+        trace_id: bad_tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Tool,
+        tool_name: "broken_tool".into(),
+        tool_args: String::new(),
+        tool_args_ref: Some(missing_blob_hash),
+        status: SpanStatus::Ok,
+        start_ns: 10_000,
+        end_ns: 11_000,
+        step_index: 1,
+        ..Span::default()
+    };
+    for db in &dbs {
+        db.ingest_span(bad_span.clone()).unwrap();
+        db.flush().unwrap();
+    }
+    let commit_after_ingest = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+
+    let replay_bad_blob = propose_sql(&format!("REPLAY '{}' FROM STEP 1", bad_tid.to_hex()));
+    assert!(
+        replay_bad_blob.is_err(),
+        "level-3 REPLAY with unreadable offloaded tool payload must be rejected before Raft log, got: {replay_bad_blob:?}"
+    );
+    assert_eq!(
+        nodes[leader_idx].shard_status(0).unwrap().commit_index,
+        commit_after_ingest,
+        "rejected unreadable-payload REPLAY must not enter the Raft log"
+    );
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            !db.is_multi_raft_apply_halted(),
+            "replica {i} must remain healthy after pre-checked REHYDRATE/REPLAY rejections"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_single_shard_coordinator_analyze_compaction_and_cluster_never_write_raft_log() {
+    use std::io::{Read, Write};
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::server::http::spawn_server;
+
+    let dir = make_temp_dir("coord_analyze_cluster_no_raft");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+    let mut dbs = Vec::new();
+    let mut http_addrs = Vec::new();
+    let mut _servers = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())))).unwrap(),
+        );
+        node.add_shard(0, peers, Arc::clone(&db), None).unwrap();
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).expect("spawn http");
+        http_addrs.push(format!("http://{}", srv.addr));
+        _servers.push(srv);
+        dbs.push(db);
+    }
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+    let mut router_map = HashMap::new();
+    router_map.insert(
+        0u32,
+        nodes
+            .iter()
+            .zip(http_addrs.iter())
+            .map(|(n, addr)| ShardReplicaEndpoint {
+                node_id: n.node_id(),
+                shard_id: 0,
+                raft_addr: n.addr().to_string(),
+                http_addr: addr.clone(),
+            })
+            .collect(),
+    );
+    let router = Arc::new(ShardLeaderRouter::with_replicas(
+        router_map,
+        None,
+        "localhost",
+    ));
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, http_addrs.clone());
+    let ccfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router);
+    let coord = spawn_coordinator_with_config(ring, ccfg).expect("spawn coordinator");
+
+    let post_sql = |sql: &str| -> (u16, String) {
+        let mut stream = std::net::TcpStream::connect(&coord.addr).expect("connect coord");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let body = JsonValue::Object(BTreeMap::from([(
+            "query".to_string(),
+            JsonValue::String(sql.to_string()),
+        )]))
+        .to_canonical_string();
+        let req = format!(
+            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            coord.addr,
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let status = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_part = resp
+            .split_once("\r\n\r\n")
+            .or_else(|| resp.split_once("\n\n"))
+            .map(|(_, b)| b)
+            .unwrap_or("");
+        (status, body_part.to_string())
+    };
+
+    // Wait for apply-level adoption / initial no-op commit to stabilize before measuring commit_index.
+    let adopt_deadline = Instant::now() + Duration::from_secs(10);
+    while nodes[leader_idx].shard_status(0).unwrap().apply_level < APPLY_LEVEL_MAX {
+        assert!(Instant::now() < adopt_deadline);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let commit_before = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+
+    // 1. ANALYZE COMPACTION of an unknown trace returns a client read error without advancing Raft log or halting followers.
+    let (st_analyze, body_analyze) =
+        post_sql("ANALYZE COMPACTION '00000000000000000000000000000077'");
+    assert!(
+        (st_analyze == 400 || st_analyze == 404)
+            && body_analyze.to_ascii_lowercase().contains("not found"),
+        "ANALYZE COMPACTION of unknown trace must return a read NotFound error, got {st_analyze} {body_analyze}"
+    );
+    // 2. CLUSTER executes as a read without advancing Raft log.
+    let (st_cluster, body_cluster) = post_sql("CLUSTER FAILURES K = 2");
+    assert_eq!(
+        st_cluster, 200,
+        "CLUSTER FAILURES must succeed as read-only query, got {st_cluster} {body_cluster}"
+    );
+
+    std::thread::sleep(Duration::from_millis(120));
+    let commit_after = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    assert_eq!(
+        commit_after, commit_before,
+        "ANALYZE COMPACTION and CLUSTER must never enter the Raft write log on a single-shard cluster"
+    );
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            !db.is_multi_raft_apply_halted(),
+            "replica {i} must not halt after ANALYZE COMPACTION / CLUSTER"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

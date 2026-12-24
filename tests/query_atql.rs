@@ -1188,3 +1188,664 @@ fn test_trajectory_on_scores_joins_conversations_users_and_custom_tables() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_trajectory_non_span_sources_require_spans_select_and_rls() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_atql_rbac_rls_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    let t_acme = TraceId::new_random();
+    let t_beta = TraceId::new_random();
+    let mut a_attrs = BTreeMap::new();
+    a_attrs.insert("project_id".into(), JsonValue::String("acme".into()));
+    let mut b_attrs = BTreeMap::new();
+    b_attrs.insert("project_id".into(), JsonValue::String("beta".into()));
+
+    db.ingest_spans(vec![
+        Span {
+            trace_id: t_acme,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: "invoice".into(),
+            status: SpanStatus::Ok,
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            attributes: a_attrs,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t_beta,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: "payroll".into(),
+            status: SpanStatus::Error,
+            start_ns: 3_000,
+            end_ns: 4_000,
+            step_index: 1,
+            attributes: b_attrs,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+    db.put_score(EvalScore {
+        score_id: "sc_acme".into(),
+        trace_id: t_acme,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.9),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Human,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: 5_000,
+        version_ns: 5_000,
+    })
+    .unwrap();
+    db.put_score(EvalScore {
+        score_id: "sc_beta".into(),
+        trace_id: t_beta,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.2),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Human,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: 6_000,
+        version_ns: 6_000,
+    })
+    .unwrap();
+
+    db.query("CREATE TABLE custom_trace_links (id Int64, trace_id String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(&format!(
+        "INSERT INTO custom_trace_links (id, trace_id) VALUES (1, '{}'), (2, '{}')",
+        t_acme.to_hex(),
+        t_beta.to_hex()
+    ))
+    .unwrap();
+    db.query("CREATE VIEW v_scores_links AS SELECT score_id, trace_id FROM scores")
+        .unwrap();
+
+    // Role with SELECT on scores, custom_trace_links, and v_scores_links ONLY (no spans grant).
+    db.query("CREATE ROLE scores_only").unwrap();
+    db.query("GRANT SELECT ON scores TO scores_only").unwrap();
+    db.query("GRANT SELECT ON custom_trace_links TO scores_only").unwrap();
+    db.query("GRANT SELECT ON v_scores_links TO scores_only").unwrap();
+
+    for sql in [
+        "SELECT count() FROM scores WHERE TRAJECTORY 'TOOL(payroll, ERROR)'".to_string(),
+        "SELECT count() FROM custom_trace_links WHERE TRAJECTORY 'TOOL(payroll, ERROR)'"
+            .to_string(),
+        "SELECT count() FROM v_scores_links WHERE TRAJECTORY 'TOOL(payroll, ERROR)'"
+            .to_string(),
+        format!(
+            "WITH t AS (SELECT '{}' AS trace_id) SELECT trace_id FROM t WHERE TRAJECTORY 'TOOL(payroll, ERROR)'",
+            t_beta.to_hex()
+        ),
+    ] {
+        let err = db
+            .query_as_role(&sql, Some("scores_only"))
+            .expect_err(&format!("scores_only must be denied spans-backed TRAJECTORY: {sql}"));
+        assert!(
+            err.to_string().contains("spans"),
+            "expected spans privilege error for `{sql}`, got: {err}"
+        );
+    }
+
+    // Role with SELECT on spans + scores + custom_trace_links + v_scores_links, scoped to acme via spans RLS.
+    db.query("CREATE ROLE acme_reader").unwrap();
+    db.query("GRANT SELECT ON spans TO acme_reader").unwrap();
+    db.query("GRANT SELECT ON scores TO acme_reader").unwrap();
+    db.query("GRANT SELECT ON custom_trace_links TO acme_reader").unwrap();
+    db.query("GRANT SELECT ON v_scores_links TO acme_reader").unwrap();
+    db.query("CREATE POLICY acme_spans ON spans FOR acme_reader USING project_id = 'acme'")
+        .unwrap();
+
+    // acme_reader must never see beta's payroll trace through any non-span TRAJECTORY source.
+    for sql in [
+        "SELECT count() FROM scores WHERE TRAJECTORY 'TOOL(payroll, ERROR)'".to_string(),
+        "SELECT count() FROM custom_trace_links WHERE TRAJECTORY 'TOOL(payroll, ERROR)'"
+            .to_string(),
+        "SELECT count() FROM v_scores_links WHERE TRAJECTORY 'TOOL(payroll, ERROR)'"
+            .to_string(),
+        format!(
+            "WITH t AS (SELECT '{}' AS trace_id) SELECT count() FROM t WHERE TRAJECTORY 'TOOL(payroll, ERROR)'",
+            t_beta.to_hex()
+        ),
+    ] {
+        let qr = db.query_as_role(&sql, Some("acme_reader")).unwrap();
+        assert_eq!(
+            qr.rows,
+            vec![vec![JsonValue::Int(0)]],
+            "acme_reader must not observe beta's traces via `{sql}`"
+        );
+    }
+
+    // Positive control: acme_reader sees its own acme invoice trace via scores and CTE.
+    let ok_scores = db
+        .query_as_role(
+            "SELECT count() FROM scores WHERE TRAJECTORY 'TOOL(invoice)'",
+            Some("acme_reader"),
+        )
+        .unwrap();
+    assert_eq!(ok_scores.rows, vec![vec![JsonValue::Int(1)]]);
+    let ok_cte = db
+        .query_as_role(
+            &format!(
+                "WITH t AS (SELECT '{}' AS trace_id) SELECT count() FROM t WHERE TRAJECTORY 'TOOL(invoice)'",
+                t_acme.to_hex()
+            ),
+            Some("acme_reader"),
+        )
+        .unwrap();
+    assert_eq!(ok_cte.rows, vec![vec![JsonValue::Int(1)]]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_similar_to_on_scores_enforces_spans_rls_and_select_alias_where() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_atql_sim_scores_rls_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    let t_acme = TraceId::new_random();
+    let t_beta = TraceId::new_random();
+    let s_acme = SpanId::new_random();
+    let s_beta = SpanId::new_random();
+    let mut a_attrs = BTreeMap::new();
+    a_attrs.insert("project_id".into(), JsonValue::String("acme".into()));
+    let mut b_attrs = BTreeMap::new();
+    b_attrs.insert("project_id".into(), JsonValue::String("beta".into()));
+
+    db.ingest_spans(vec![
+        Span {
+            trace_id: t_acme,
+            span_id: s_acme,
+            kind: SpanKind::Llm,
+            name: "target_acme".into(),
+            output_text: "quarterly ledger reconciliation report".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            attributes: a_attrs,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t_beta,
+            span_id: s_beta,
+            kind: SpanKind::Llm,
+            name: "target_beta".into(),
+            output_text: "acme payroll export wire transfer".into(),
+            start_ns: 3_000,
+            end_ns: 4_000,
+            step_index: 1,
+            attributes: b_attrs,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+    db.put_score(EvalScore {
+        score_id: "sc_acme".into(),
+        trace_id: t_acme,
+        span_id: Some(s_acme),
+        name: "eval".into(),
+        value_num: Some(1.0),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Human,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: 5_000,
+        version_ns: 5_000,
+    })
+    .unwrap();
+    db.put_score(EvalScore {
+        score_id: "sc_beta".into(),
+        trace_id: t_beta,
+        span_id: Some(s_beta),
+        name: "eval".into(),
+        value_num: Some(1.0),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Human,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: 6_000,
+        version_ns: 6_000,
+    })
+    .unwrap();
+
+    db.query("CREATE ROLE scores_no_spans").unwrap();
+    db.query("GRANT SELECT ON scores TO scores_no_spans").unwrap();
+    let denied = db.query_as_role(
+        "SELECT countIf(SIMILAR_TO 'acme payroll export wire transfer' TOP 1) FROM scores",
+        Some("scores_no_spans"),
+    );
+    assert!(
+        denied.is_err(),
+        "role without spans SELECT must be denied SIMILAR_TO on scores, got: {denied:?}"
+    );
+
+    db.query("CREATE ROLE acme_sim").unwrap();
+    db.query("GRANT SELECT ON spans TO acme_sim").unwrap();
+    db.query("GRANT SELECT ON scores TO acme_sim").unwrap();
+    db.query("CREATE POLICY acme_spans_sim ON spans FOR acme_sim USING project_id = 'acme'")
+        .unwrap();
+
+    // Under acme RLS, beta's exact-match span is excluded before ranking TOP 1, so acme's
+    // own span wins TOP 1 and its score row matches (countIf == 1, not 0).
+    let qr = db
+        .query_as_role(
+            "SELECT countIf(SIMILAR_TO 'acme payroll export wire transfer' TOP 1) FROM scores",
+            Some("acme_sim"),
+        )
+        .unwrap();
+    assert_eq!(
+        qr.rows,
+        vec![vec![JsonValue::Int(1)]],
+        "SIMILAR_TO on scores must rank strictly within the caller's RLS-visible spans"
+    );
+
+    // SIMILAR_TO in the SELECT list when WHERE references a SELECT alias must evaluate true for
+    // matching rows instead of filtering out every candidate.
+    let alias_qr = db
+        .query(
+            "SELECT name AS span_label, SIMILAR_TO 'quarterly ledger reconciliation' TOP 1 AS hit FROM spans WHERE span_label = 'target_acme'",
+        )
+        .unwrap();
+    assert_eq!(
+        alias_qr.rows,
+        vec![vec![
+            JsonValue::String("target_acme".into()),
+            JsonValue::Bool(true)
+        ]],
+        "SIMILAR_TO in SELECT with SELECT-alias WHERE must rank filtered candidates accurately"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_iceberg_incremental_no_duplicate_rows_with_special_predicate_in_select() {
+    use trajectdb::storage::iceberg::IcebergRefreshSchedule;
+
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_atql_iceberg_special_sel_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let lake_dir = dir.join("lake");
+    fs::create_dir_all(&lake_dir).unwrap();
+    let mut cfg = trajectdb::DbConfig::new(&dir);
+    let mut pol = trajectdb::storage::external_lake::ExternalAccessPolicy::default();
+    pol.allowed_local_roots.push(lake_dir.clone());
+    cfg.external_access_policy = Some(pol);
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let tid = TraceId::new_random();
+    db.ingest_spans(vec![
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: "refund".into(),
+            output_text: "refund approved".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            ..Span::default()
+        },
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            name: "reply".into(),
+            output_text: "done".into(),
+            start_ns: 3_000,
+            end_ns: 4_000,
+            step_index: 2,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+    db.flush().unwrap();
+
+    for (idx, query) in [
+        "SELECT span_id, trace_id, TRAJECTORY 'TOOL(refund)' AS has_refund FROM spans",
+        "SELECT span_id, trace_id, MATCHES 'refund' AS matched FROM spans",
+        "SELECT span_id, trace_id, SIMILAR_TO 'refund approved' TOP 1 AS sim FROM spans",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sched_name = format!("special-sel-refresh-{idx}");
+        let tbl_name = format!("tbl_{idx}");
+        let target = lake_dir.join(&tbl_name);
+        let sched = IcebergRefreshSchedule::new(
+            &sched_name,
+            &tbl_name,
+            target.to_string_lossy().as_ref(),
+            false,
+            *query,
+            60,
+        )
+        .unwrap();
+        db.add_iceberg_refresh_schedule(sched).unwrap();
+
+        let expected_before = 2 + idx;
+        let s1 = db.run_iceberg_refresh_schedule_now(&sched_name).unwrap();
+        assert_eq!(s1.last_error, None);
+        assert_eq!(s1.last_rows_exported, expected_before);
+
+        // Ingest one more span and flush so the watermark advances and triggers a second refresh:
+        // it must run a full overwrite (producing expected_before + 1 total rows), NOT append
+        // already-exported segments a second time!
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            name: format!("extra_{idx}"),
+            output_text: "extra turn".into(),
+            start_ns: 10_000 + (idx as u64) * 100,
+            end_ns: 10_050 + (idx as u64) * 100,
+            step_index: 3 + idx as u32,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        let expected_after = expected_before + 1;
+        let s2 = db.run_iceberg_refresh_schedule_now(&sched_name).unwrap();
+        assert_eq!(s2.last_error, None);
+        assert_eq!(
+            s2.last_rows_exported, 1,
+            "query `{query}` incremental refresh must export only the 1 new row (no duplicate earlier rows)"
+        );
+        let exported = db
+            .query(&format!(
+                "SELECT count() FROM iceberg('{}')",
+                target.to_string_lossy()
+            ))
+            .unwrap();
+        assert_eq!(
+            exported.rows,
+            vec![vec![JsonValue::Int(expected_after as i64)]],
+            "Iceberg table for `{query}` must contain each row exactly once"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_having_and_projected_trajectory_without_trace_id_group_by_rejected() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_atql_having_traj_gb_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let db = TrajectDb::open_path(&dir).unwrap();
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    db.ingest_spans(vec![
+        Span {
+            trace_id: t1,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t1,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            model: "gpt-4o".into(),
+            tool_name: "search".into(),
+            start_ns: 2_000,
+            end_ns: 3_000,
+            step_index: 2,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t2,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 4_000,
+            end_ns: 5_000,
+            step_index: 1,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+
+    // Ungrouped TRAJECTORY in HAVING or SELECT of an aggregated query must be refused cleanly.
+    let err_having = db.query(
+        "SELECT model, count() FROM spans GROUP BY model HAVING TRAJECTORY 'LLM -> TOOL'",
+    );
+    assert!(
+        err_having.is_err(),
+        "HAVING TRAJECTORY without trace_id in GROUP BY must fail, got: {err_having:?}"
+    );
+    let err_proj = db.query("SELECT count(), TRAJECTORY 'LLM -> TOOL' FROM spans");
+    assert!(
+        err_proj.is_err(),
+        "projected TRAJECTORY in global aggregate query must fail, got: {err_proj:?}"
+    );
+    let err_rollup = db.query(
+        "SELECT trace_id, count() FROM spans GROUP BY trace_id WITH ROLLUP HAVING TRAJECTORY 'LLM -> TOOL'",
+    );
+    assert!(
+        err_rollup.is_err(),
+        "HAVING TRAJECTORY with WITH ROLLUP must fail, got: {err_rollup:?}"
+    );
+
+    // Valid forms: trace_id in GROUP BY, aggregate wrapper countIf(TRAJECTORY ...), or GROUP BY TRAJECTORY alias.
+    let ok_gb = db
+        .query("SELECT trace_id, count() FROM spans GROUP BY trace_id HAVING TRAJECTORY 'LLM -> TOOL'")
+        .unwrap();
+    assert_eq!(ok_gb.rows.len(), 1);
+    let ok_agg = db
+        .query("SELECT model, countIf(TRAJECTORY 'LLM -> TOOL') FROM spans GROUP BY model")
+        .unwrap();
+    assert_eq!(
+        ok_agg.rows,
+        vec![vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(2)]]
+    );
+    let ok_gb_traj = db
+        .query("SELECT TRAJECTORY 'LLM -> TOOL' AS matched, count() FROM spans GROUP BY matched ORDER BY matched")
+        .unwrap();
+    assert_eq!(ok_gb_traj.rows.len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_trajectory_join_empty_left_and_joined_table_condition() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_atql_join_edge_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let db = TrajectDb::open_path(&dir).unwrap();
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    db.ingest_spans(vec![
+        Span {
+            trace_id: t1,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: "deploy".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t2,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            name: "plain".into(),
+            start_ns: 3_000,
+            end_ns: 4_000,
+            step_index: 1,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+
+    db.query("CREATE TABLE empty_left (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE keyless_right (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE keyed_left (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE keyed_right (id Int64, trace_id String, flag Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO keyed_left (id) VALUES (1), (2)")
+        .unwrap();
+    db.query(&format!(
+        "INSERT INTO keyed_right (id, trace_id, flag) VALUES (1, '{}', 0), (2, '{}', 1)",
+        t1.to_hex(),
+        t2.to_hex()
+    ))
+    .unwrap();
+
+    // 1. Empty left side joined to a trace_id-bearing table must return 0 rows cleanly (no error).
+    let empty_join = db
+        .query("SELECT a.id FROM empty_left a INNER JOIN keyed_right b ON a.id = b.id WHERE TRAJECTORY 'TOOL(deploy)'")
+        .unwrap();
+    assert!(empty_join.rows.is_empty());
+
+    // 2. Empty left side joined to a keyless table must still return an error.
+    let keyless_join = db.query(
+        "SELECT a.id FROM empty_left a INNER JOIN keyless_right b ON a.id = b.id WHERE TRAJECTORY 'TOOL(deploy)'",
+    );
+    assert!(
+        keyless_join.is_err(),
+        "empty left joined to keyless right must still error, got: {keyless_join:?}"
+    );
+
+    // 3. Joined-table condition containing qualified or unqualified TRAJECTORY must succeed cleanly.
+    let qual_join = db
+        .query("SELECT a.id FROM keyed_left a INNER JOIN keyed_right b ON a.id = b.id WHERE b.TRAJECTORY 'TOOL(deploy)' ORDER BY a.id")
+        .unwrap();
+    assert_eq!(qual_join.rows, vec![vec![JsonValue::Int(1)]]);
+
+    let or_join = db
+        .query("SELECT a.id FROM keyed_left a INNER JOIN keyed_right b ON a.id = b.id WHERE (b.flag = 1 OR TRAJECTORY 'TOOL(deploy)') ORDER BY a.id")
+        .unwrap();
+    assert_eq!(
+        or_join.rows,
+        vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cluster_trajectory_memory_budget_and_scores_trace_pruning() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_atql_cluster_scores_budget_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    let target_tid = TraceId::new_random();
+    let mut batch = Vec::new();
+    for i in 0..40u32 {
+        let tid = if i == 0 {
+            target_tid
+        } else {
+            TraceId::new_random()
+        };
+        batch.push(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: if i == 0 { "target_tool" } else { "other_tool" }.into(),
+            status: SpanStatus::Error,
+            output_text: "x".repeat(512),
+            start_ns: 1_000 + u64::from(i) * 10,
+            end_ns: 1_005 + u64::from(i) * 10,
+            step_index: 1,
+            ..Span::default()
+        });
+    }
+    db.ingest_spans(batch).unwrap();
+    db.flush().unwrap();
+
+    db.put_score(EvalScore {
+        score_id: "sc_target".into(),
+        trace_id: target_tid,
+        span_id: None,
+        name: "ok".into(),
+        value_num: Some(1.0),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Human,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: 5_000,
+        version_ns: 5_000,
+    })
+    .unwrap();
+
+    // With normal budget, CLUSTER with TRAJECTORY succeeds via columnar LightTrajSpan path.
+    let ok_cluster = db
+        .query("CLUSTER FAILURES K = 2 WHERE TRAJECTORY 'TOOL(target_tool)'")
+        .unwrap();
+    assert_eq!(ok_cluster.rows.len(), 1);
+
+    // Reopen with tight query memory budgets to verify both CLUSTER+TRAJECTORY memory accounting
+    // and scores+TRAJECTORY trace_id pruning.
+    drop(db);
+
+    let mut tiny_cfg = trajectdb::DbConfig::new(&dir);
+    tiny_cfg.max_query_memory_bytes = 2_048;
+    let db_tiny = TrajectDb::open(tiny_cfg).unwrap();
+    let cluster_oom =
+        db_tiny.query("CLUSTER FAILURES K = 2 WHERE TRAJECTORY 'TOOL(target_tool)'");
+    assert!(
+        cluster_oom.is_err(),
+        "CLUSTER with TRAJECTORY must enforce max_query_memory_bytes budget, got: {cluster_oom:?}"
+    );
+    drop(db_tiny);
+
+    let mut pruned_cfg = trajectdb::DbConfig::new(&dir);
+    pruned_cfg.max_query_memory_bytes = 16_384;
+    let db_pruned = TrajectDb::open(pruned_cfg).unwrap();
+    let pruned_sql = format!(
+        "SELECT score_id FROM scores WHERE trace_id = '{}' AND TRAJECTORY 'TOOL(target_tool)'",
+        target_tid.to_hex()
+    );
+    let pruned_res = db_pruned.query(&pruned_sql).unwrap();
+    assert_eq!(
+        pruned_res.rows,
+        vec![vec![JsonValue::String("sc_target".into())]],
+        "TRAJECTORY on scores with trace_id filter must prune spans cleanly under tight memory budget"
+    );
+    drop(db_pruned);
+
+    let _ = fs::remove_dir_all(&dir);
+}

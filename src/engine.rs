@@ -33066,14 +33066,34 @@ impl TrajectDb {
                 &owned_qctx
             }
         };
+        const CLUSTER_MAX_SPANS: usize = 50_000;
         let has_trajectory_where = !trajectory_patterns.is_empty();
+        let mut eval_ctx = crate::query::executor::span_eval_context_for_dialect(false);
+        let span_extensions = self.builtin_table_extensions("spans");
+        // Prefer columnar `LightTrajSpan` evaluation for `CLUSTER ... WHERE TRAJECTORY` so
+        // whole-trace pattern matching does not materialize the entire span store into memory.
+        let traj_evaluated_columnar = if has_trajectory_where {
+            crate::query::executor::evaluate_trajectory_patterns_for_db_columnar(
+                self,
+                &trajectory_patterns,
+                None,
+                &span_rls_policies,
+                &span_extensions,
+                exclude,
+                eff_qctx,
+                &mut eval_ctx,
+            )?
+        } else {
+            false
+        };
+        let needs_full_span_traj = has_trajectory_where && !traj_evaluated_columnar;
         let filter = SpanScanFilter {
-            experiment_ids: if has_trajectory_where {
+            experiment_ids: if needs_full_span_traj {
                 None
             } else {
                 exp_set.as_ref()
             },
-            status: if only_errors && !has_trajectory_where {
+            status: if only_errors && !needs_full_span_traj {
                 Some(SpanStatus::Error)
             } else {
                 None
@@ -33083,27 +33103,42 @@ impl TrajectDb {
             } else {
                 Some(scan_rls_policies.as_slice())
             },
-            // Only cap at 50k AFTER span RLS filtering; if an unpushed entity-only RLS policy or
-            // whole-trace TRAJECTORY predicate exists, do not prematurely cap before evaluation!
-            limit: if has_deferred_entity_rls || exclude.is_some() || has_trajectory_where {
+            // Only cap at 50k AFTER span RLS / WHERE filtering when deferred filters or unindexed
+            // whole-trace TRAJECTORY evaluation are required.
+            limit: if has_deferred_entity_rls
+                || exclude.is_some()
+                || needs_full_span_traj
+                || !fulltext_queries.is_empty()
+                || !vector_queries.is_empty()
+            {
                 None
             } else {
-                Some(50_000)
+                Some(CLUSTER_MAX_SPANS)
             },
             qctx: Some(eff_qctx),
             ..Default::default()
         };
         let raw_spans = self.scan_spans_bounded(&filter)?;
+        // `scan_spans_bounded` releases its transient scratch upon return; charge retained spans
+        // and hydrated payloads here so `CLUSTER` strictly honors `eff_qctx` memory budgets.
+        let mut scan_scratch = crate::query::executor::QueryScratch::new(eff_qctx);
+        for (i, sp) in raw_spans.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                eff_qctx.check()?;
+            }
+            scan_scratch.reserve(512usize.saturating_add(sp.output_text.len()))?;
+        }
 
-        let mut eval_ctx = crate::query::executor::span_eval_context_for_dialect(false);
         let where_needs_payload = where_clause
             .is_some_and(crate::query::executor::span_where_needs_payload_hydration);
-        let candidate_spans: Vec<Span> = if has_trajectory_where
-            || !fulltext_queries.is_empty()
-            || !vector_queries.is_empty()
-        {
+        let need_where_ctx =
+            needs_full_span_traj || !fulltext_queries.is_empty() || !vector_queries.is_empty();
+        let candidate_spans: Vec<Span> = if need_where_ctx {
             let mut rls_visible: Vec<Span> = Vec::with_capacity(raw_spans.len());
-            for s in raw_spans {
+            for (i, s) in raw_spans.into_iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    eff_qctx.check()?;
+                }
                 if let Some(ex) = exclude
                     && ex.should_exclude_span(&s)
                 {
@@ -33117,12 +33152,17 @@ impl TrajectDb {
                 rls_visible.push(s);
             }
             let visible_refs: Vec<&Span> = rls_visible.iter().collect();
+            let pending_traj: &[String] = if needs_full_span_traj {
+                &trajectory_patterns
+            } else {
+                &[]
+            };
             crate::query::executor::populate_cluster_where_context(
                 self,
                 &merkle_handle,
                 dim,
                 only_errors,
-                &trajectory_patterns,
+                pending_traj,
                 &fulltext_queries,
                 &vector_queries,
                 &visible_refs,
@@ -33135,8 +33175,11 @@ impl TrajectDb {
         };
 
         let mut filtered: Vec<Span> = Vec::new();
-        for mut s in candidate_spans {
-            if !has_trajectory_where && fulltext_queries.is_empty() && vector_queries.is_empty() {
+        for (i, mut s) in candidate_spans.into_iter().enumerate() {
+            if i.is_multiple_of(64) {
+                eff_qctx.check()?;
+            }
+            if !need_where_ctx {
                 if let Some(ex) = exclude
                     && ex.should_exclude_span(&s)
                 {
@@ -33159,8 +33202,11 @@ impl TrajectDb {
             if let Some(wc) = where_clause {
                 if where_needs_payload {
                     // Hydrate Merkle payloads lock-free before payload WHERE / text sketch.
-                    let _ = hydrate_span_with_handle(&mut s, &merkle_handle)
+                    let hbytes = hydrate_span_with_handle(&mut s, &merkle_handle)
                         .map_err(map_span_hydration_error)?;
+                    if hbytes > 0 {
+                        scan_scratch.reserve(hbytes)?;
+                    }
                 }
                 if !crate::query::executor::eval_where_on_span_with_ctx_checked(
                     wc, &s, &eval_ctx,
@@ -33169,15 +33215,24 @@ impl TrajectDb {
                 }
                 if !where_needs_payload {
                     // Hydrate surviving spans for clustering text sketches.
-                    let _ = hydrate_span_with_handle(&mut s, &merkle_handle)
+                    let hbytes = hydrate_span_with_handle(&mut s, &merkle_handle)
                         .map_err(map_span_hydration_error)?;
+                    if hbytes > 0 {
+                        scan_scratch.reserve(hbytes)?;
+                    }
                 }
             } else {
                 // Hydrate surviving spans for clustering text sketches.
-                let _ = hydrate_span_with_handle(&mut s, &merkle_handle)
+                let hbytes = hydrate_span_with_handle(&mut s, &merkle_handle)
                     .map_err(map_span_hydration_error)?;
+                if hbytes > 0 {
+                    scan_scratch.reserve(hbytes)?;
+                }
             }
             filtered.push(s);
+            if filtered.len() >= CLUSTER_MAX_SPANS {
+                break;
+            }
         }
 
         if filtered.is_empty() {
@@ -49976,6 +50031,7 @@ fn entity_matches_rls_policies(
 
 #[derive(Default)]
 pub(crate) struct SpanScanFilter<'a> {
+    pub trace_ids: Option<&'a HashSet<TraceId>>,
     pub experiment_ids: Option<&'a HashSet<String>>,
     pub project_id: Option<&'a str>,
     pub status: Option<SpanStatus>,
@@ -50006,6 +50062,16 @@ impl TrajectDb {
                 .segments
                 .iter()
                 .filter(|seg| {
+                    if let Some(tids) = filter.trace_ids {
+                        if tids.is_empty() {
+                            return false;
+                        }
+                        if tids.len() <= 4096
+                            && !tids.iter().any(|tid| seg.zonemap.may_match_trace(tid))
+                        {
+                            return false;
+                        }
+                    }
                     if let Some(st) = filter.status
                         && !seg.zonemap.statuses.contains(&(st as u8))
                     {
@@ -50089,6 +50155,11 @@ impl TrajectDb {
         let mut map: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
         let mut scan_rank = 0u128;
         let row_matches = |sp: &Span| -> bool {
+            if let Some(tids) = filter.trace_ids
+                && !tids.contains(&sp.trace_id)
+            {
+                return false;
+            }
             if let Some(st) = filter.status
                 && sp.status != st
             {
@@ -50202,6 +50273,11 @@ impl TrajectDb {
             let cont = seg.for_each_row_group(rg_min, rg_max, |batch| {
                 qctx.check()?;
                 for sp in batch {
+                    if let Some(tids) = filter.trace_ids
+                        && !tids.contains(&sp.trace_id)
+                    {
+                        continue;
+                    }
                     if !has_lww_local && !row_matches(&sp) {
                         continue;
                     }
@@ -50236,6 +50312,11 @@ impl TrajectDb {
         if early_limit.is_none_or(|lim| map.len() < lim) {
             for sp in memtable {
                 qctx.check()?;
+                if let Some(tids) = filter.trace_ids
+                    && !tids.contains(&sp.trace_id)
+                {
+                    continue;
+                }
                 if !has_lww_local && !row_matches(&sp) {
                     continue;
                 }
@@ -54640,22 +54721,37 @@ impl TrajectDb {
         if self.is_stateless_s3() {
             handle.index_inline_prompts(&mut spans, true);
         }
-        let span_head = spans.iter().rev().find_map(|sp| sp.context_dag_head);
-        let head_override = match (span_head, recorded_head) {
-            (Some(sh), None) => Some(sh),
-            (Some(sh), Some(rh)) => {
-                if sh.0 == rh
-                    || Self::is_span_head_behind_recorded_head(&handle, sh, Hash256(rh), &edges)?
-                {
-                    None
-                } else {
-                    Some(sh)
-                }
-            }
-            (None, _) => None,
-        };
+        let head_override =
+            Self::select_rehydrate_head_override(&handle, &spans, recorded_head, &edges)?;
 
         rehydrate_trajectory_with_handle(&handle, trace_id, tenant_id, head_override, mode)
+    }
+
+    fn select_rehydrate_head_override(
+        handle: &crate::storage::merkle_dag::MerkleReadHandle,
+        spans: &[Span],
+        recorded_head: Option<[u8; 32]>,
+        edges: &[CompactionEdge],
+    ) -> Result<Option<Hash256>> {
+        let span_head = spans.iter().rev().find_map(|sp| sp.context_dag_head);
+        let baseline_head = recorded_head.or_else(|| {
+            edges
+                .last()
+                .map(|e| e.post_compaction_first_hash.unwrap_or(e.summary_node_hash))
+        });
+        match (span_head, baseline_head) {
+            (Some(sh), None) => Ok(Some(sh)),
+            (Some(sh), Some(rh)) => {
+                if sh.0 == rh
+                    || Self::is_span_head_behind_recorded_head(handle, sh, Hash256(rh), edges)?
+                {
+                    Ok(None)
+                } else {
+                    Ok(Some(sh))
+                }
+            }
+            (None, _) => Ok(None),
+        }
     }
 
 /// Returns `true` if `candidate` is an ancestor of (or equal to) `descendant` in the Merkle-DAG.
@@ -55941,20 +56037,8 @@ fn is_span_head_behind_recorded_head(
             merkle_tenant_id,
         )?;
         handle.index_inline_prompts(&mut spans, true);
-        let span_head = spans.iter().rev().find_map(|sp| sp.context_dag_head);
-        let head_override = match (span_head, recorded_head) {
-            (Some(sh), None) => Some(sh),
-            (Some(sh), Some(rh)) => {
-                if sh.0 == rh
-                    || Self::is_span_head_behind_recorded_head(&handle, sh, Hash256(rh), &edges)?
-                {
-                    None
-                } else {
-                    Some(sh)
-                }
-            }
-            (None, _) => None,
-        };
+        let head_override =
+            Self::select_rehydrate_head_override(&handle, &spans, recorded_head, &edges)?;
         rehydrate_trajectory_with_handle(
             &handle,
             trace_id,

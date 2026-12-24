@@ -8690,7 +8690,10 @@ fn execute_audited_http_query_with_filter(
     let eff_branch = branch
         .map(str::trim)
         .filter(|b| !b.is_empty() && *b != crate::storage::branching::MAIN_BRANCH);
-    let (branch_scope, extra_rls) = if eff_branch.is_some() {
+    let use_level3_branch_scope = !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_REPLAY_PROMPT_SPLIT_AND_ERRORS,
+    );
+    let (branch_scope, extra_rls) = if eff_branch.is_some() && use_level3_branch_scope {
         let scope = match resolve_branch_tenant_required_scoped(db, principal, req_tenant) {
             Ok(s) => s,
             Err(e) => return db_err_to_http_resp(e),
@@ -17218,8 +17221,12 @@ fn handle_mcp_rpc(
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .or_else(|| resolve_request_tenant_opt(req, None));
+                    let use_level3_mcp_branch =
+                        !crate::cluster::apply_level::replicated_apply_below(
+                            crate::cluster::apply_level::LEVEL_REPLAY_PROMPT_SPLIT_AND_ERRORS,
+                        );
                     match super::with_query_permit(sql, || {
-                        if eff_branch.is_some() {
+                        if eff_branch.is_some() && use_level3_mcp_branch {
                             let scope = resolve_branch_tenant_required_scoped(
                                 db,
                                 principal,

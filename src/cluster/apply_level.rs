@@ -2773,4 +2773,175 @@ mod tests {
             "regression test must execute on a ScopedWorkerPool helper thread at level 3"
         );
     }
+
+    #[test]
+    fn test_level1_and_level2_atql_collector_having_custom_table_and_branch_parity() {
+        use crate::codec::json::JsonValue;
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_atql_l1_l2_parity_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let tid = TraceId::new_random();
+        let tid_hex = tid.to_hex();
+
+        let mut span_attrs = std::collections::BTreeMap::new();
+        span_attrs.insert("tenant_id".into(), JsonValue::String("tenant_x".into()));
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: "refund".into(),
+            output_text: "refund processed".into(),
+            status: SpanStatus::Ok,
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            attributes: span_attrs,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        // 1. Legacy collector at levels 1 and 2 walks ONLY binary operators and NOT (never `if(...)`):
+        //    `DELETE FROM del_target WHERE trace_id IN (SELECT trace_id FROM spans WHERE if(MATCHES 'refund', 1, 0) = 1)`
+        //    must delete 0 rows at levels 1 and 2 (matching v1.13.2) and 1 row at level 3.
+        db.query("CREATE TABLE del_target (id Int64, trace_id String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(&format!(
+            "INSERT INTO del_target (id, trace_id) VALUES (1, '{tid_hex}')"
+        ))
+        .unwrap();
+
+        for lvl in [1u32, 2u32] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, u64::from(lvl), || {
+                let _scope = ApplyLevelScope::enter(lvl);
+                db.query("DELETE FROM del_target WHERE trace_id IN (SELECT trace_id FROM spans WHERE if(MATCHES 'refund', 1, 0) = 1)")
+                    .unwrap();
+                db.query("DELETE FROM del_target WHERE trace_id IN (SELECT trace_id FROM spans WHERE if(SIMILAR_TO 'refund processed' TOP 1, 1, 0) = 1)")
+                    .unwrap();
+            });
+            let rem = db.query("SELECT count() FROM del_target").unwrap();
+            assert_eq!(
+                rem.rows,
+                vec![vec![JsonValue::Int(1)]],
+                "apply level {lvl} must keep legacy collector (0 rows deleted for if(MATCHES/SIMILAR_TO ...))"
+            );
+        }
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 3, || {
+            let _scope = ApplyLevelScope::enter(3);
+            db.query("DELETE FROM del_target WHERE trace_id IN (SELECT trace_id FROM spans WHERE if(MATCHES 'refund', 1, 0) = 1)")
+                .unwrap();
+        });
+        let rem_l3 = db.query("SELECT count() FROM del_target").unwrap();
+        assert_eq!(
+            rem_l3.rows,
+            vec![vec![JsonValue::Int(0)]],
+            "apply level 3 must evaluate MATCHES inside if(...) and delete the matching row"
+        );
+
+        // 2. TRAJECTORY only in HAVING on `traces` when physical `traces` table exists: at level 2
+        //    must still use the virtual traces rollup (matching v1.13.2), not physical `traces`.
+        db.query("CREATE TABLE traces (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO traces (id, label) VALUES (1, 'phys')")
+            .unwrap();
+        let having_res = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 4, || {
+            let _scope = ApplyLevelScope::enter(2);
+            db.query("SELECT trace_id, count() FROM traces GROUP BY trace_id HAVING TRAJECTORY 'TOOL(refund)'")
+        });
+        assert!(
+            having_res.is_ok(),
+            "level 2 HAVING TRAJECTORY on traces must route to virtual traces rollup like v1.13.2, got: {having_res:?}"
+        );
+
+        // 3. MATCHES on a custom table without projecting trace_id: at level 2 preserves v1.13.2
+        //    column pruning (does not inject trace_id/span_id); at level 3 matches the row.
+        db.query("CREATE TABLE ct_matches (id Int64, trace_id String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(&format!(
+            "INSERT INTO ct_matches (id, trace_id) VALUES (1, '{tid_hex}')"
+        ))
+        .unwrap();
+        let ct_l2 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 5, || {
+            let _scope = ApplyLevelScope::enter(2);
+            db.query("SELECT count() FROM ct_matches WHERE MATCHES 'refund'")
+                .unwrap()
+        });
+        assert_eq!(
+            ct_l2.rows,
+            vec![vec![JsonValue::Int(0)]],
+            "level 2 custom-table MATCHES without trace_id projection must match v1.13.2"
+        );
+        let ct_l3 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 6, || {
+            let _scope = ApplyLevelScope::enter(3);
+            db.query("SELECT count() FROM ct_matches WHERE MATCHES 'refund'")
+                .unwrap()
+        });
+        assert_eq!(
+            ct_l3.rows,
+            vec![vec![JsonValue::Int(1)]],
+            "level 3 custom-table MATCHES must project trace_id and match"
+        );
+
+        // 4. Branch SELECT and REPLAY with explicit tenant scope: gated behind level 3 during apply.
+        db.create_branch("tenant_br", Some("main"), "tenant_x", "tenant branch")
+            .unwrap();
+        let br_scope = crate::engine::BranchTenantScope {
+            canonical: "tenant_x".into(),
+            filter_spec: "tenant_x".into(),
+            legacy_bare: None,
+        };
+        let br_qctx = db
+            .default_query_ctx(None)
+            .with_branch("tenant_br")
+            .with_branch_tenant_scope(br_scope);
+        let exec_ctx = |sql: &str| {
+            let stmt = crate::query::parser::parse_query(sql).unwrap();
+            crate::query::executor::execute_statement_with_ctx(&db, stmt, None, "l12_sess", &br_qctx)
+        };
+        let br_sel_l2 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            let _scope = ApplyLevelScope::enter(2);
+            exec_ctx("SELECT count() FROM spans")
+        });
+        assert!(
+            br_sel_l2.is_err(),
+            "level 2 replicated apply must ignore qctx.branch_tenant_scope on SELECT like v1.13.2"
+        );
+        let br_sel_l3 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 8, || {
+            let _scope = ApplyLevelScope::enter(3);
+            exec_ctx("SELECT count() FROM spans")
+        });
+        assert!(
+            br_sel_l3.is_ok(),
+            "level 3 replicated apply must honor qctx.branch_tenant_scope on SELECT, got: {br_sel_l3:?}"
+        );
+
+        let replay_sql = format!("REPLAY '{tid_hex}' FROM STEP 1");
+        let br_rep_l2 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 9, || {
+            let _scope = ApplyLevelScope::enter(2);
+            exec_ctx(&replay_sql)
+        });
+        assert!(
+            br_rep_l2.is_err(),
+            "level 2 replicated apply must ignore qctx.branch_tenant_scope on branch REPLAY like v1.13.2"
+        );
+        let br_rep_l3 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 10, || {
+            let _scope = ApplyLevelScope::enter(3);
+            exec_ctx(&replay_sql)
+        });
+        assert!(
+            br_rep_l3.is_ok(),
+            "level 3 replicated apply must honor qctx.branch_tenant_scope on branch REPLAY, got: {br_rep_l3:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

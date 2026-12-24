@@ -367,12 +367,15 @@ impl Ranking {
             .dim();
         let mut predicates = Vec::new();
         let had_where = stmt.where_clause.is_some();
-        let prefilter = stmt
-            .where_clause
-            .as_mut()
-            .and_then(|w| bind(w, dim, &mut predicates));
-        let where_pred_count = predicates.len();
         let legacy_atql = crate::cluster::apply_level::legacy_atql_extended_eval_active();
+        let prefilter = stmt.where_clause.as_mut().and_then(|w| {
+            if legacy_atql {
+                bind_legacy(w, dim, &mut predicates)
+            } else {
+                bind(w, dim, &mut predicates)
+            }
+        });
+        let where_pred_count = predicates.len();
         let join_on_start;
         if legacy_atql {
             join_on_start = predicates.len();
@@ -411,9 +414,22 @@ impl Ranking {
         // `execute_join`, so only left-alias-only WHERE conjuncts (for INNER/LEFT joins) may be
         // attached to them.
         let has_non_where = predicates.len() > where_pred_count;
+        let mut expanded_select_alias_filter = false;
         if join_on_start > where_pred_count {
+            let non_where_filter = prefilter.as_ref().map(|pf| {
+                let alias_map = build_safe_where_alias_map(stmt);
+                if alias_map.is_empty() {
+                    pf.clone()
+                } else {
+                    let sub = super::substitute_select_aliases_in_expr(pf, &alias_map, 0);
+                    if sub != *pf {
+                        expanded_select_alias_filter = true;
+                    }
+                    sub
+                }
+            });
             for p in &mut predicates[where_pred_count..join_on_start] {
-                p.filter = prefilter.clone();
+                p.filter = non_where_filter.clone();
             }
         }
         if join_on_start < predicates.len() {
@@ -432,8 +448,8 @@ impl Ranking {
                 p.filter = join_on_filter.clone();
             }
         }
-        let columnar_filter_complete =
-            !has_non_where || !had_where || (where_pred_count == 0 && prefilter.is_some());
+        let columnar_filter_complete = !expanded_select_alias_filter
+            && (!has_non_where || !had_where || (where_pred_count == 0 && prefilter.is_some()));
         Ok(Self {
             predicates,
             where_pred_count,
@@ -1102,6 +1118,147 @@ pub(super) fn projection_candidates(
     }
     spans.truncate(rows.len());
     Ok(rows)
+}
+
+/// Build a map of safe SELECT-list aliases (excluding aliases that collide with standard span/trace
+/// columns or wrap `SIMILAR_TO`/aggregates/windows) so `WHERE <select_alias> = ...` prefilters
+/// attached to non-`WHERE` `SIMILAR_TO` predicates evaluate against raw span rows.
+fn build_safe_where_alias_map(stmt: &SelectStmt) -> std::collections::HashMap<String, Expr> {
+    let mut map = std::collections::HashMap::new();
+    for item in &stmt.projections {
+        if let SelectItem::Expr {
+            expr,
+            alias: Some(al),
+        } = item
+        {
+            let low = al.to_ascii_lowercase();
+            let is_core = matches!(
+                low.as_str(),
+                "trace_id"
+                    | "span_id"
+                    | "id"
+                    | "parent_span_id"
+                    | "name"
+                    | "kind"
+                    | "status"
+                    | "model"
+                    | "provider"
+                    | "tool_name"
+                    | "agent_name"
+                    | "user_id"
+                    | "session_id"
+                    | "conversation_id"
+                    | "experiment_id"
+                    | "project_id"
+                    | "tenant_id"
+                    | "start_ns"
+                    | "end_ns"
+                    | "duration_ms"
+                    | "step_index"
+                    | "cost_usd"
+                    | "input_tokens"
+                    | "output_tokens"
+                    | "total_tokens"
+                    | "output_text"
+                    | "input_text"
+                    | "status_message"
+                    | "attributes"
+            );
+            if !is_core
+                && !super::expr_contains_agg(expr)
+                && !super::expr_contains_window(expr)
+                && !expr_contains_similar_to(expr)
+            {
+                map.insert(low, expr.clone());
+            }
+        }
+    }
+    map
+}
+
+fn expr_contains_similar_to(expr: &Expr) -> bool {
+    match expr {
+        Expr::SimilarTo { .. } => true,
+        Expr::Binary { left, right, .. } => {
+            expr_contains_similar_to(left) || expr_contains_similar_to(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => expr_contains_similar_to(e),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => expr_contains_similar_to(e) || expr_contains_similar_to(low) || expr_contains_similar_to(high),
+        Expr::Function { args, .. } => args.iter().any(expr_contains_similar_to),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_similar_to)
+                || branches
+                    .iter()
+                    .any(|(c, r)| expr_contains_similar_to(c) || expr_contains_similar_to(r))
+                || else_expr.as_deref().is_some_and(expr_contains_similar_to)
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_contains_similar_to)
+                || partition_by_exprs.iter().any(expr_contains_similar_to)
+                || order_by
+                    .iter()
+                    .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_similar_to))
+        }
+        _ => false,
+    }
+}
+
+/// Exact `v1.13.2` collector for apply levels 1–2: walks ONLY binary operators and `NOT`
+/// (never `CASE`, functions, `CAST`, `BETWEEN`, `IN`, or `IS NULL`).
+fn bind_legacy(expr: &mut Expr, dim: usize, out: &mut Vec<Predicate>) -> Option<Expr> {
+    let start = out.len();
+    match expr {
+        Expr::SimilarTo { text, top_k } => {
+            let query = embed_text_sketch(text, dim);
+            *text = start.to_string();
+            out.push(Predicate {
+                query,
+                k: *top_k,
+                filter: None,
+                best: BinaryHeap::with_capacity(*top_k),
+                distances: FastHashMap::default(),
+            });
+        }
+        Expr::Binary { left, op, right } => {
+            let lhs = bind_legacy(left, dim, out);
+            let mid = out.len();
+            let rhs = bind_legacy(right, dim, out);
+            if *op == BinOp::And {
+                for p in &mut out[start..mid] {
+                    p.filter = and(p.filter.take(), rhs.clone());
+                }
+                for p in &mut out[mid..] {
+                    p.filter = and(p.filter.take(), lhs.clone());
+                }
+                return and(lhs, rhs);
+            }
+        }
+        Expr::Not(inner) => {
+            let _ = bind_legacy(inner, dim, out);
+        }
+        _ => {}
+    }
+    (start == out.len()).then(|| expr.clone())
 }
 
 /// Give each occurrence its own membership set (even for identical text with
