@@ -575,10 +575,13 @@ pub struct ShuffleExchange {
     /// Broadcast-replicated dimension table names (lowercase bare names) that exist identically
     /// on every shard and MUST be scanned from 1 healthy shard ONLY during cross-shard JOINs!
     pub broadcast_dimension_tables: HashSet<String>,
-    /// Resolved `default`-database external lake table names (lowercase bare names) that exist
+    /// Resolved `default`-database single-shard table names (lowercase bare names) that exist
     /// identically on every shard and are scanned from 1 healthy shard ONLY when the source
     /// resolves to the `default` database.
     pub external_lake_tables: HashSet<String>,
+    /// `default`-database built-in reference names (`generations`, `dataset_runs`, `experiment`,
+    /// `experiments`) shadowed by a sharded customer table or view on the shards.
+    pub shadowed_builtin_tables: HashSet<String>,
 }
 
 impl ShuffleExchange {
@@ -598,6 +601,7 @@ impl ShuffleExchange {
             join_partitions: DEFAULT_SHUFFLE_JOIN_PARTITIONS,
             broadcast_dimension_tables: HashSet::new(),
             external_lake_tables: HashSet::new(),
+            shadowed_builtin_tables: HashSet::new(),
         }
     }
 
@@ -640,6 +644,22 @@ impl ShuffleExchange {
         self
     }
 
+    /// Mark `default`-database built-in reference names (`generations`, `dataset_runs`,
+    /// `experiment`, `experiments`) that resolve to customer tables/views and must be scanned
+    /// across all shards rather than from a single shard.
+    pub fn with_shadowed_builtin_tables(mut self, tables: HashSet<String>) -> Self {
+        self.shadowed_builtin_tables = tables
+            .into_iter()
+            .map(|t| {
+                t.trim_matches(|c| c == '`' || c == '"')
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        self
+    }
+
     #[inline]
     fn active_database(&self) -> &str {
         self.fwd_headers
@@ -668,7 +688,11 @@ impl ShuffleExchange {
             .trim_matches(|c| c == '`' || c == '"')
             .to_ascii_lowercase();
         if is_default_db
-            && matches!(bare.as_str(), "experiments" | "generations" | "dataset_runs")
+            && matches!(
+                bare.as_str(),
+                "experiments" | "generations" | "dataset_runs" | "experiment"
+            )
+            && !self.shadowed_builtin_tables.contains(&bare)
         {
             return true;
         }
@@ -733,7 +757,8 @@ impl ShuffleExchange {
     }
 
     fn build_query_ctx(&self) -> QueryExecutionContext {
-        let mut qctx = QueryExecutionContext::new(None, self.max_fanin_bytes.saturating_mul(4), None);
+        let mut qctx = QueryExecutionContext::new(None, self.max_fanin_bytes.saturating_mul(4), None)
+            .with_active_database(self.active_database());
         if let Some(ref dir) = self.spill_dir {
             qctx = qctx
                 .with_spill(dir.clone(), self.effective_spill_budget())
@@ -856,7 +881,7 @@ impl ShuffleExchange {
         collect_stmt_attr_keys(sel, &mut needed_attrs);
 
         let mut tables: ShuffleTableMap = HashMap::new();
-        for ShuffleSource { key: tbl, database, bare } in physical_tables {
+        for ShuffleSource { key: tbl, map_key, database, bare } in physical_tables {
             let is_default = database.eq_ignore_ascii_case("default");
             let fetched = if is_default && (tbl == "users" || tbl == "conversations")
                 && !self.is_broadcast_dimension_table_in_db(&tbl, "default")
@@ -898,8 +923,17 @@ impl ShuffleExchange {
                 // The merge map uses canonical keys, but shards need the original
                 // physical target to bind a non-default source before scanning.
                 if is_default {
+                    let target = bare
+                        .filter(|b| {
+                            let low = b
+                                .trim()
+                                .trim_matches(|c| c == '`' || c == '"')
+                                .to_ascii_lowercase();
+                            self.shadowed_builtin_tables.contains(&low)
+                        })
+                        .unwrap_or(&tbl);
                     self.fetch_table_from_shards_with_db(
-                        &tbl,
+                        target,
                         "default",
                         req_cols.as_deref(),
                         fetcher,
@@ -914,7 +948,7 @@ impl ShuffleExchange {
                     )?
                 }
             };
-            tables.insert(tbl, fetched);
+            tables.insert(map_key, fetched);
         }
 
         let join_cfg = self.build_join_config();
@@ -1940,8 +1974,10 @@ fn read_http_response_bounded(
     Ok((status_code, body))
 }
 
+#[derive(Debug)]
 struct ShuffleSource<'a> {
     key: String,
+    map_key: String,
     database: &'a str,
     bare: Option<&'a str>,
 }
@@ -1970,20 +2006,21 @@ fn collect_stmt_table_names<'a>(
         {
             continue;
         }
-        let (database, bare) = match raw {
+        let (database, bare, map_key) = match raw {
             Some(name) if !name.starts_with("system.") => {
                 let (db, table) = crate::query::namespace::split_name(name, active);
-                (db, Some(table))
+                let mk = crate::query::namespace::shuffle_table_key(db, table);
+                (db, Some(table), mk)
             }
-            _ => ("default", None),
+            _ => ("default", None, key.clone()),
         };
-        if let Some(previous) = out.iter().find(|s| s.key == key) {
-            // Never merge two different namespaces under one canonical key.
-            if !previous.database.eq_ignore_ascii_case(database) {
-                return Err((404, format!("table '{key}' not found in both databases")));
-            }
-        } else {
-            out.push(ShuffleSource { key, database, bare });
+        if !out.iter().any(|s| s.map_key == map_key) {
+            out.push(ShuffleSource {
+                key,
+                map_key,
+                database,
+                bare,
+            });
         }
     }
     Ok(())
@@ -3640,7 +3677,8 @@ pub fn execute_multiway_shuffle_select(
         if key.eq_ignore_ascii_case("__dual__") {
             return Ok((Vec::new(), vec![BTreeMap::new()]));
         }
-        crate::query::executor::lookup_shuffle_source(tmap, &key, raw)
+        let active_db = qctx.and_then(|q| q.active_database.as_deref()).unwrap_or("default");
+        crate::query::executor::lookup_shuffle_source_in_db(tmap, &key, raw, active_db)
             .cloned()
             .ok_or_else(|| {
                 (
@@ -3650,18 +3688,36 @@ pub fn execute_multiway_shuffle_select(
             })
     };
 
+    let active_db = qctx.and_then(|q| q.active_database.as_deref()).unwrap_or("default");
     let (mut default_cols, mut source_rows) =
         resolve_tref(&sel.from, sel.from_raw_name.as_deref(), &local_tables)?;
+    let effective_implicit_alias = |tref: &TableRef, raw: Option<&str>| -> Option<String> {
+        if let Some(name) = raw
+            && !name.starts_with("system.")
+        {
+            let (db, bare) = crate::query::namespace::split_name(name, active_db);
+            let bare_low = bare
+                .trim()
+                .trim_matches(|c| c == '`' || c == '"')
+                .to_ascii_lowercase();
+            if !bare_low.is_empty()
+                && local_tables.contains_key(&crate::query::namespace::shuffle_table_key(db, &bare_low))
+            {
+                return Some(bare_low);
+            }
+        }
+        let n = table_ref_canonical_name(tref);
+        if n.is_empty() || n.eq_ignore_ascii_case("__dual__") {
+            None
+        } else {
+            Some(n)
+        }
+    };
     let left_alias = sel.from_alias.clone().or_else(|| {
         if sel.joins.is_empty() {
             None
         } else {
-            let n = table_ref_canonical_name(&sel.from);
-            if n.is_empty() || n.eq_ignore_ascii_case("__dual__") {
-                None
-            } else {
-                Some(n)
-            }
+            effective_implicit_alias(&sel.from, sel.from_raw_name.as_deref())
         }
     });
     if let Some(ref alias) = left_alias {
@@ -3686,10 +3742,7 @@ pub fn execute_multiway_shuffle_select(
         }
         let mut eff_jc = jc.clone();
         if eff_jc.alias.is_none() {
-            let rn = table_ref_canonical_name(&jc.table);
-            if !rn.is_empty() && !rn.eq_ignore_ascii_case("__dual__") {
-                eff_jc.alias = Some(rn);
-            }
+            eff_jc.alias = effective_implicit_alias(&jc.table, jc.table_raw_name.as_deref());
         }
         if eff_jc.on.is_none() && !eff_jc.using_cols.is_empty() {
             let mut pred: Option<Expr> = None;
@@ -5244,12 +5297,42 @@ impl ShuffleShardServer {
         let auth_arc = Arc::new(auth_token);
 
         let handle = thread::spawn(move || {
+            const ACCEPT_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+            const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(20);
+            let mut last_err_log: Option<Instant> = None;
+            let mut suppressed_err_logs: u64 = 0;
             for stream_res in listener.incoming() {
                 if shutdown_bg.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(mut stream) = stream_res else {
-                    continue;
+                let mut stream = match stream_res {
+                    Ok(s) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        if shutdown_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let now = Instant::now();
+                        if last_err_log
+                            .is_none_or(|prev| now.duration_since(prev) >= ACCEPT_ERR_LOG_INTERVAL)
+                        {
+                            if suppressed_err_logs > 0 {
+                                eprintln!(
+                                    "[trajectdb-shuffle] listener accept error (backing off 20ms; {suppressed_err_logs} suppressed): {e}"
+                                );
+                                suppressed_err_logs = 0;
+                            } else {
+                                eprintln!(
+                                    "[trajectdb-shuffle] listener accept error (backing off 20ms): {e}"
+                                );
+                            }
+                            last_err_log = Some(now);
+                        } else {
+                            suppressed_err_logs = suppressed_err_logs.saturating_add(1);
+                        }
+                        thread::sleep(ACCEPT_ERR_BACKOFF);
+                        continue;
+                    }
                 };
                 let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                 if prev >= max_conns {
@@ -6580,6 +6663,16 @@ mod tests {
             assert_eq!(result.rows, expected);
             assert_eq!(execute_select_over_table_rows(sel, &tables, Instant::now()).unwrap().rows, expected);
         }
+
+        // Joining `app.dataset_runs` with `default.experiments` and `app.experiment` must keep
+        // distinct `(database, name)` keys instead of colliding on canonical `experiments`.
+        let join_sql = "SELECT d.id, e.id, x.id FROM app.dataset_runs d                         JOIN default.experiments e ON d.id = e.id                         JOIN app.experiment x ON d.id = x.id";
+        let Statement::Select(jsel) = parse_query(join_sql).unwrap() else { panic!("expected SELECT") };
+        let mut jscans = Vec::new();
+        collect_stmt_table_names(&jsel, &HashSet::new(), "default", &mut jscans).unwrap();
+        assert_eq!(jscans.len(), 3, "expected 3 distinct shuffle sources: {jscans:?}");
+        let keys: HashSet<&str> = jscans.iter().map(|s| s.map_key.as_str()).collect();
+        assert_eq!(keys.len(), 3);
     }
 
     #[test]
@@ -7293,6 +7386,18 @@ mod tests {
         assert!(ex.is_broadcast_dimension_table_in_db("default.events", "analytics"));
         assert!(!ex.is_broadcast_dimension_table_in_db("analytics.events", "default"));
         assert!(!ex.is_broadcast_dimension_table_in_db("events", "analytics"));
+
+        // Shadowed built-in reference names in `default` must scatter across all shards.
+        assert!(ex.is_broadcast_dimension_table_in_db("experiment", "default"));
+        let ex_shadow = ex.clone().with_shadowed_builtin_tables(HashSet::from([
+            "generations".into(),
+            "dataset_runs".into(),
+            "experiment".into(),
+        ]));
+        assert!(!ex_shadow.is_broadcast_dimension_table_in_db("generations", "default"));
+        assert!(!ex_shadow.is_broadcast_dimension_table_in_db("dataset_runs", "default"));
+        assert!(!ex_shadow.is_broadcast_dimension_table_in_db("experiment", "default"));
+        assert!(ex_shadow.is_broadcast_dimension_table_in_db("experiments", "default"));
 
         // Configured broadcast_dimension_tables still match.
         ex = ex.with_broadcast_dimension_tables(HashSet::from(["dim_models".into()]));

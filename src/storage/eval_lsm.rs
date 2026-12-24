@@ -6401,6 +6401,13 @@ impl EvalLsmStore {
         }
     }
 
+    /// O(1) existence check without deserializing materialized-view or live-view rows.
+    pub(crate) fn materialized_view_exists(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .get_exact(LsmNamespace::MaterializedView, &name.to_ascii_lowercase())?
+            .is_some())
+    }
+
     pub fn all_materialized_views(&self) -> Result<Vec<MaterializedView>> {
         let rows = self.scan_prefix(LsmNamespace::MaterializedView, "")?;
         rows.into_iter()

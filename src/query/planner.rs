@@ -1547,6 +1547,20 @@ fn resolve_expr_aliases<'a>(
                 (expr, None)
             }
         }
+        Expr::Literal(Literal::Int(ord))
+            if *ord >= 1
+                && crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active() =>
+        {
+            if let Ok(idx) = usize::try_from(*ord - 1)
+                && let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx)
+            {
+                let (resolved, nested_alias) =
+                    resolve_expr_aliases(proj_expr, projections, depth + 1);
+                (resolved, alias.clone().or(nested_alias))
+            } else {
+                (expr, None)
+            }
+        }
         _ => (expr, None),
     }
 }
