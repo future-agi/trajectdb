@@ -1375,6 +1375,16 @@ pub struct MaterializedViewDef {
     pub rls_filters: Vec<(String, String)>,
     /// Optional constant-literal `ARRAY JOIN ['k1', 'k2', ...] AS alias` expansions (`021_dashboard_attr_rollup`).
     pub const_array_joins: Vec<(String, Vec<String>)>,
+    /// True when the source custom table is owned by the same role/tenant that created this MV.
+    pub source_owned_by_owner: bool,
+    /// Immutable unique UUID of the custom source table bound at `CREATE MATERIALIZED VIEW` time
+    /// so `DROP TABLE`/`RENAME TABLE` + recreate by another tenant can never feed rows into an
+    /// existing non-admin view.
+    pub source_table_uuid: Option<String>,
+    /// True when this `spans` MV was created under level-3 span alias & extension-default rules
+    /// (`LEVEL_SPAN_MV_ALIASES_AND_DEFAULTS`). Pre-upgrade `v1.13.2` views deserialize with `false`
+    /// so transparent MV rewrites never read legacy `NULL` alias columns even after upgrading.
+    pub span_alias_v3: bool,
 }
 
 const CUSTOM_MV_TENANT_COLS: &[&str] = &[
@@ -1479,6 +1489,9 @@ impl MaterializedViewDef {
             tenant_scope: None,
             rls_filters: Vec::new(),
             const_array_joins: Vec::new(),
+            source_owned_by_owner: false,
+            source_table_uuid: None,
+            span_alias_v3: false,
         }
     }
 
@@ -1528,6 +1541,21 @@ impl MaterializedViewDef {
 
     pub fn with_rls_filters(mut self, rls_filters: Vec<(String, String)>) -> Self {
         self.rls_filters = rls_filters;
+        self
+    }
+
+    pub fn with_source_owned_by_owner(mut self, owned: bool) -> Self {
+        self.source_owned_by_owner = owned;
+        self
+    }
+
+    pub fn with_source_table_uuid(mut self, uuid: Option<String>) -> Self {
+        self.source_table_uuid = uuid.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_span_alias_v3(mut self, enabled: bool) -> Self {
+        self.span_alias_v3 = enabled;
         self
     }
 
@@ -1632,23 +1660,38 @@ impl MaterializedViewDef {
             return true;
         }
         if let Some(ref expected_tenant) = self.tenant_scope {
-            let matched_tenant = span_attr_ci_matches_any(
-                span,
-                &[
-                    "project_id",
-                    "project.id",
-                    "fi.project_id",
-                    "tenant_id",
-                    "tenant.id",
-                    "org_id",
-                    "org.id",
-                    "workspace_id",
-                    "workspace.id",
-                ],
-                expected_tenant,
-            );
-            if !matched_tenant {
-                return false;
+            let scoped_via_non_core_rls =
+                crate::cluster::apply_level::mv_shared_rls_read_filter_active()
+                    && !self.rls_filters.is_empty()
+                    && self.rls_filters.iter().all(|(c, _)| {
+                        !matches!(
+                            c.to_ascii_lowercase().as_str(),
+                            "project_id" | "tenant_id" | "org_id" | "workspace_id"
+                        )
+                    })
+                    && self
+                        .rls_filters
+                        .iter()
+                        .any(|(_, v)| v.eq_ignore_ascii_case(expected_tenant));
+            if !scoped_via_non_core_rls {
+                let matched_tenant = span_attr_ci_matches_any(
+                    span,
+                    &[
+                        "project_id",
+                        "project.id",
+                        "fi.project_id",
+                        "tenant_id",
+                        "tenant.id",
+                        "org_id",
+                        "org.id",
+                        "workspace_id",
+                        "workspace.id",
+                    ],
+                    expected_tenant,
+                );
+                if !matched_tenant {
+                    return false;
+                }
             }
         }
         for (col, expected) in &self.rls_filters {
@@ -1667,25 +1710,40 @@ impl MaterializedViewDef {
         }
         let meta = score.parse_rationale_metadata();
         if let Some(ref expected_tenant) = self.tenant_scope {
-            let matched_tenant = meta.as_ref().is_some_and(|m| {
-                json_map_ci_matches_any(
-                    m,
-                    &[
-                        "project_id",
-                        "project.id",
-                        "fi.project_id",
-                        "tenant_id",
-                        "tenant.id",
-                        "org_id",
-                        "org.id",
-                        "workspace_id",
-                        "workspace.id",
-                    ],
-                    expected_tenant,
-                )
-            });
-            if !matched_tenant {
-                return false;
+            let scoped_via_non_core_rls =
+                crate::cluster::apply_level::mv_shared_rls_read_filter_active()
+                    && !self.rls_filters.is_empty()
+                    && self.rls_filters.iter().all(|(c, _)| {
+                        !matches!(
+                            c.to_ascii_lowercase().as_str(),
+                            "project_id" | "tenant_id" | "org_id" | "workspace_id"
+                        )
+                    })
+                    && self
+                        .rls_filters
+                        .iter()
+                        .any(|(_, v)| v.eq_ignore_ascii_case(expected_tenant));
+            if !scoped_via_non_core_rls {
+                let matched_tenant = meta.as_ref().is_some_and(|m| {
+                    json_map_ci_matches_any(
+                        m,
+                        &[
+                            "project_id",
+                            "project.id",
+                            "fi.project_id",
+                            "tenant_id",
+                            "tenant.id",
+                            "org_id",
+                            "org.id",
+                            "workspace_id",
+                            "workspace.id",
+                        ],
+                        expected_tenant,
+                    )
+                });
+                if !matched_tenant {
+                    return false;
+                }
             }
         }
         for (col, expected) in &self.rls_filters {
@@ -1699,6 +1757,45 @@ impl MaterializedViewDef {
     /// Enforce MV `tenant_scope` and `rls_filters` on an incoming [`CustomRow`] before live
     /// incremental capture (P0-1).
     pub fn custom_row_matches_live_scope(&self, row: &CustomRow) -> bool {
+        self.custom_row_matches_live_scope_for_source(row, None, None)
+    }
+
+    /// Enforce MV `tenant_scope`, `rls_filters`, immutable `source_table_uuid` binding, and live
+    /// source-table ownership on an incoming [`CustomRow`] before live capture, reconciliation, or
+    /// population so a dropped/renamed table recreated by another tenant can never feed rows into
+    /// an earlier owner's materialized view.
+    pub fn custom_row_matches_live_scope_for_source(
+        &self,
+        row: &CustomRow,
+        source_table_uuid: Option<&str>,
+        source_owner: Option<(Option<&str>, Option<&str>)>,
+    ) -> bool {
+        let is_non_admin_mv = self.owner_role.is_some() || self.tenant_scope.is_some();
+        let l3_owned = crate::cluster::apply_level::mv_owned_custom_scope_active();
+        if l3_owned && is_non_admin_mv {
+            // If this non-admin MV was bound to a specific custom table UUID at CREATE time,
+            // reject rows from any different table instance (e.g. DROP/RENAME + recreate).
+            if let Some(ref bound_uid) = self.source_table_uuid {
+                match source_table_uuid.filter(|s| !s.is_empty()) {
+                    Some(cur_uid) if cur_uid == bound_uid => {}
+                    _ => return false,
+                }
+            }
+            // Dynamically verify that the current source table is not owned by a different tenant.
+            if let Some((src_owner_role, src_tenant_scope)) = source_owner
+                && (src_owner_role.is_some() || src_tenant_scope.is_some())
+                && check_owner_access(
+                    src_owner_role,
+                    src_tenant_scope,
+                    self.owner_role.as_deref(),
+                    false,
+                    self.tenant_scope.as_deref(),
+                )
+                .is_err()
+            {
+                return false;
+            }
+        }
         if self.tenant_scope.is_none() && self.rls_filters.is_empty() {
             return true;
         }
@@ -1706,7 +1803,34 @@ impl MaterializedViewDef {
             let has_tenant_col = row
                 .keys()
                 .any(|k| CUSTOM_MV_TENANT_COLS.iter().any(|tc| k.eq_ignore_ascii_case(tc)));
-            if has_tenant_col || self.rls_filters.is_empty() {
+            let live_owner_confirmed = match source_owner {
+                Some((src_owner_role, src_tenant_scope)) => {
+                    (src_owner_role.is_some() || src_tenant_scope.is_some())
+                        && check_owner_access(
+                            src_owner_role,
+                            src_tenant_scope,
+                            self.owner_role.as_deref(),
+                            false,
+                            self.tenant_scope.as_deref(),
+                        )
+                        .is_ok()
+                }
+                None => false,
+            };
+            let uuid_confirmed = match (
+                self.source_table_uuid.as_deref(),
+                source_table_uuid.filter(|s| !s.is_empty()),
+            ) {
+                (Some(bound), Some(cur)) => bound == cur,
+                (None, _) => true,
+                (Some(_), None) => false,
+            };
+            let exempt_owned_no_tenant_col = self.source_owned_by_owner
+                && !has_tenant_col
+                && l3_owned
+                && uuid_confirmed
+                && live_owner_confirmed;
+            if !exempt_owned_no_tenant_col && (has_tenant_col || self.rls_filters.is_empty()) {
                 let matched_tenant =
                     json_map_ci_matches_any(row, CUSTOM_MV_TENANT_COLS, expected_tenant);
                 if !matched_tenant {
@@ -1931,6 +2055,15 @@ impl MaterializedViewDef {
                 ),
             );
         }
+        if self.source_owned_by_owner {
+            m.insert("source_owned_by_owner".into(), JsonValue::Bool(true));
+        }
+        if let Some(ref uid) = self.source_table_uuid {
+            m.insert("source_table_uuid".into(), JsonValue::String(uid.clone()));
+        }
+        if self.span_alias_v3 {
+            m.insert("span_alias_v3".into(), JsonValue::Bool(true));
+        }
         JsonValue::Object(m)
     }
 
@@ -2008,6 +2141,19 @@ impl MaterializedViewDef {
                 }
             }
         }
+        let source_owned_by_owner = v
+            .get("source_owned_by_owner")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let source_table_uuid = v
+            .get("source_table_uuid")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let span_alias_v3 = v
+            .get("span_alias_v3")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         Ok(Self {
             name,
             source_table,
@@ -2020,6 +2166,9 @@ impl MaterializedViewDef {
             tenant_scope,
             rls_filters,
             const_array_joins,
+            source_owned_by_owner,
+            source_table_uuid,
+            span_alias_v3,
         })
     }
 }
@@ -4723,6 +4872,7 @@ impl LoadedMv {
     fn ingest_span_tracked(
         &mut self,
         span: &Span,
+        span_exts: &[crate::engine::BuiltinColumnExtension],
         prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
         touched_groups: &mut HashSet<String>,
         touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
@@ -4736,7 +4886,7 @@ impl LoadedMv {
                     .iter()
                     .map(|(a, v)| (a.as_str(), v.as_str()))
                     .collect();
-                let base_accessor = SpanAccessor(span);
+                let base_accessor = SpanAccessor::new(span, span_exts);
                 let bound = BoundRowAccessor {
                     inner: &base_accessor,
                     bindings: &refs,
@@ -4755,7 +4905,7 @@ impl LoadedMv {
             }
             return any_changed;
         }
-        let accessor = SpanAccessor(span);
+        let accessor = SpanAccessor::new(span, span_exts);
         self.ingest_span_tracked_one(
             span,
             &accessor,
@@ -4780,10 +4930,15 @@ impl LoadedMv {
     ) -> bool {
         let incoming_ver = span.lww_version();
         let incoming_del = span.is_lww_deleted();
-        if !incoming_del && !self.def.span_matches_live_scope(span) {
+        let matches_scope = incoming_del || self.def.span_matches_live_scope(span);
+        let scope_exit_retract = crate::cluster::apply_level::mv_scope_exit_retraction_active();
+        if !matches_scope && !scope_exit_retract {
             return false;
         }
         let trackable = span.trace_id != TraceId::ZERO || span.span_id != SpanId::ZERO;
+        if !matches_scope && !trackable {
+            return false;
+        }
         let lww_key_bytes = trackable.then(|| {
             let mut k = encode_span_lww_key(span);
             if let Some(idx) = expansion_idx {
@@ -4880,6 +5035,9 @@ impl LoadedMv {
             }
             retracted_prior = true;
         }
+        if !matches_scope && !retracted_prior {
+            return false;
+        }
         if !retracted_prior
             && allow_equal_ver_replace
             && span.replaced_eqver_ambiguous_cost
@@ -4972,12 +5130,15 @@ impl LoadedMv {
     fn ingest_score_tracked(
         &mut self,
         score: &EvalScore,
+        score_exts: &[crate::engine::BuiltinColumnExtension],
         prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
         touched_groups: &mut HashSet<String>,
         touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
         canonical_mode: bool,
     ) -> bool {
-        if !self.def.score_matches_live_scope(score) {
+        let matches_scope = self.def.score_matches_live_scope(score);
+        let scope_exit_retract = crate::cluster::apply_level::mv_scope_exit_retraction_active();
+        if !matches_scope && !scope_exit_retract {
             return false;
         }
         let key_bytes = score.lsm_key().into_bytes();
@@ -4998,11 +5159,21 @@ impl LoadedMv {
             if incoming_ver < prev.version || (incoming_ver == prev.version && prev.is_deleted) {
                 return false;
             }
+            if !matches_scope
+                && incoming_ver == prev.version
+                && prev.group_key.is_empty()
+                && prev.contribs.is_empty()
+            {
+                return false;
+            }
             // Equal or higher live version: retract prior contribution before applying new grade.
             self.retract_seen_record(&prev, touched_groups);
             retracted_prior = true;
         }
-        let accessor = ScoreAccessor(score);
+        if !matches_scope && !retracted_prior {
+            return false;
+        }
+        let accessor = ScoreAccessor::new(score, score_exts);
         if let Some((canon_key, contribs)) = self.ingest_row_returning_key(&accessor, canonical_mode) {
             touched_groups.insert(canon_key.clone());
             let rec = SeenSpanRecord {
@@ -6213,6 +6384,8 @@ pub struct MaterializedViewCatalog {
     /// WAL replay on a level-1 Multi-Raft shard).
     canonical_non_finite_state: AtomicBool,
     key_ring: RwLock<Option<KeyRing>>,
+    span_extensions: RwLock<Arc<Vec<crate::engine::BuiltinColumnExtension>>>,
+    score_extensions: RwLock<Arc<Vec<crate::engine::BuiltinColumnExtension>>>,
 }
 
 impl MaterializedViewCatalog {
@@ -6439,6 +6612,8 @@ impl MaterializedViewCatalog {
             score_io: std::sync::Mutex::new(()),
             mvs: RwLock::new(mvs),
             key_ring: RwLock::new(key_ring),
+            span_extensions: RwLock::new(Arc::new(Vec::new())),
+            score_extensions: RwLock::new(Arc::new(Vec::new())),
         };
         // First writable open normalizes interim v3 and MWD2 data only
         // after all version checks and WAL replay have succeeded.
@@ -6604,7 +6779,11 @@ impl MaterializedViewCatalog {
     pub(crate) fn rebuild_span_views(
         &self,
         kr: Option<&KeyRing>,
-        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>, &dyn Fn(&str) -> bool) -> Result<()>,
+        scan: impl FnOnce(
+            &mut dyn FnMut(&[Span]) -> Result<()>,
+            &dyn Fn(&str) -> bool,
+            bool,
+        ) -> Result<()>,
     ) -> Result<()> {
         let _io_guard = self
             .io_lock
@@ -6626,15 +6805,37 @@ impl MaterializedViewCatalog {
             }
         }
         drop(guard);
-        // Classify attribute keys against a copy of the replaced definitions, taken
-        // under the same registry read as the replacements, so the predicate never
-        // consults the registry during the scan.
+        // Classify attribute keys and heavy payload hydration needs against a copy of the
+        // replaced definitions taken under the same registry read so the scan never locks the
+        // registry.
         let defs: Vec<MaterializedViewDef> =
             replacements.iter().map(|fresh| fresh.def.clone()).collect();
+        let span_exts = self.span_extensions_snapshot();
         let needs_attr = |key: &str| {
-            let key = key.to_ascii_lowercase();
-            Self::span_defs_reference_any_key(defs.iter(), &[key.as_str()], true)
+            let key_low = key.to_ascii_lowercase();
+            let mut owned_names: Vec<String> = vec![key_low.clone()];
+            for ext in span_exts.iter() {
+                if ext.attr_key.eq_ignore_ascii_case(&key_low)
+                    && !ext.name.eq_ignore_ascii_case(&key_low)
+                {
+                    owned_names.push(ext.name.to_ascii_lowercase());
+                }
+            }
+            let key_refs: Vec<&str> = owned_names.iter().map(String::as_str).collect();
+            Self::span_defs_reference_any_key(defs.iter(), &key_refs, true)
         };
+        const HEAVY_PAYLOAD_KEYS: &[&str] = &[
+            "input",
+            "input_text",
+            "input_messages",
+            "output",
+            "output_text",
+            "tool_args",
+            "tool_result",
+            "attributes_extra",
+        ];
+        let needs_payloads = crate::cluster::apply_level::span_mv_aliases_and_defaults_active()
+            && Self::span_defs_reference_any_key(defs.iter(), HEAVY_PAYLOAD_KEYS, false);
         let spill = |fresh: &mut LoadedMv| -> Result<()> {
             if fresh.seen_store.mem_len() > 0 {
                 let seq = fresh.wal_seq.max(fresh.seen_store.sst_seq().saturating_add(1));
@@ -6650,27 +6851,32 @@ impl MaterializedViewCatalog {
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
         let canonical_mode = self.canonical_non_finite_mode();
-        scan(&mut |batch| {
-            for fresh in &mut replacements {
-                // The scan emits each LWW winner once, including tombstone
-                // watermarks. No lookups against earlier spills are necessary.
-                for span in batch {
-                    fresh.ingest_span_tracked(
-                        span,
-                        &empty,
-                        &mut groups,
-                        &mut seen,
-                        canonical_mode,
-                    );
-                    groups.clear();
-                    seen.clear();
-                    if fresh.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
-                        spill(fresh)?;
+        scan(
+            &mut |batch| {
+                for fresh in &mut replacements {
+                    // The scan emits each LWW winner once, including tombstone
+                    // watermarks. No lookups against earlier spills are necessary.
+                    for span in batch {
+                        fresh.ingest_span_tracked(
+                            span,
+                            &span_exts,
+                            &empty,
+                            &mut groups,
+                            &mut seen,
+                            canonical_mode,
+                        );
+                        groups.clear();
+                        seen.clear();
+                        if fresh.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
+                            spill(fresh)?;
+                        }
                     }
                 }
-            }
-            Ok(())
-        }, &needs_attr)?;
+                Ok(())
+            },
+            &needs_attr,
+            needs_payloads,
+        )?;
         for mut fresh in replacements {
             spill(&mut fresh)?;
             fresh.seen_store.mem = HashMap::new();
@@ -7383,6 +7589,8 @@ impl MaterializedViewCatalog {
         if self.populations.active(&MvSourceTable::Spans) {return true;}
         const HEAVY_PAYLOAD_KEYS: &[&str] = &[
             "input",
+            "input_text",
+            "input_messages",
             "output",
             "output_text",
             "tool_args",
@@ -7390,6 +7598,38 @@ impl MaterializedViewCatalog {
             "attributes_extra",
         ];
         self.spans_mvs_reference_any_key(HEAVY_PAYLOAD_KEYS)
+    }
+
+    /// Update the cached built-in `spans` schema extensions mirrored from `TrajectDb`.
+    pub fn set_span_extensions(&self, exts: Vec<crate::engine::BuiltinColumnExtension>) {
+        if let Ok(mut guard) = self.span_extensions.write() {
+            *guard = Arc::new(exts);
+        }
+    }
+
+    /// Update the cached built-in `scores` schema extensions mirrored from `TrajectDb`.
+    pub fn set_score_extensions(&self, exts: Vec<crate::engine::BuiltinColumnExtension>) {
+        if let Ok(mut guard) = self.score_extensions.write() {
+            *guard = Arc::new(exts);
+        }
+    }
+
+    pub(crate) fn span_extensions_snapshot(
+        &self,
+    ) -> Arc<Vec<crate::engine::BuiltinColumnExtension>> {
+        self.span_extensions
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(Vec::new()))
+    }
+
+    pub(crate) fn score_extensions_snapshot(
+        &self,
+    ) -> Arc<Vec<crate::engine::BuiltinColumnExtension>> {
+        self.score_extensions
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(Vec::new()))
     }
 
     /// Returns `true` if any registered `spans`-sourced MV references small attribute map columns
@@ -7418,16 +7658,26 @@ impl MaterializedViewCatalog {
         let Ok(idx) = self.defs_index_cache.read() else {
             return true;
         };
-        let key = key.to_ascii_lowercase();
+        let key_low = key.to_ascii_lowercase();
+        let mut owned_names: Vec<String> = vec![key_low.clone()];
+        let exts = self.span_extensions_snapshot();
+        for ext in exts.iter() {
+            if ext.attr_key.eq_ignore_ascii_case(&key_low)
+                && !ext.name.eq_ignore_ascii_case(&key_low)
+            {
+                owned_names.push(ext.name.to_ascii_lowercase());
+            }
+        }
+        let key_refs: Vec<&str> = owned_names.iter().map(String::as_str).collect();
         Self::span_defs_reference_any_key(
             idx.span_defs.iter().map(|d| d.as_ref()),
-            &[key.as_str()],
+            &key_refs,
             true,
         )
     }
 
     /// `keys` must be lowercase. With `include_scope`, RLS filter columns count too.
-    fn span_defs_reference_any_key<'a>(
+    pub(crate) fn span_defs_reference_any_key<'a>(
         defs: impl Iterator<Item = &'a MaterializedViewDef>,
         keys: &[&str],
         include_scope: bool,
@@ -7635,12 +7885,15 @@ impl MaterializedViewCatalog {
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
         let canonical_mode = self.canonical_non_finite_mode();
+        let span_exts = self.span_extensions_snapshot();
+        let scope_exit_retract = crate::cluster::apply_level::mv_scope_exit_retraction_active();
         let matched = spans
             .iter()
             .filter(|sp| {
-                (sp.is_lww_deleted() || mv.def.span_matches_live_scope(sp))
+                (scope_exit_retract || sp.is_lww_deleted() || mv.def.span_matches_live_scope(sp))
                     && mv.ingest_span_tracked(
                         sp,
+                        &span_exts,
                         &prefetched,
                         &mut groups,
                         &mut seen,
@@ -7733,9 +7986,11 @@ impl MaterializedViewCatalog {
         let mut touched_groups = HashSet::new();
         let mut touched_seen = Vec::new();
         let canonical_mode = self.canonical_non_finite_mode();
+        let score_exts = self.score_extensions_snapshot();
         for score in scores {
             if mv.ingest_score_tracked(
                 score,
+                &score_exts,
                 &prefetched_seen,
                 &mut touched_groups,
                 &mut touched_seen,
@@ -7883,7 +8138,7 @@ impl MaterializedViewCatalog {
     /// O(batch) real-time incremental update of all MVs sourced from a generic
     /// custom table (e.g. `tracer_eval_logger`) with O(batch) `.wal` persistence.
     pub fn on_custom_rows_ingested(&self, table_name: &str, rows: &[CustomRow]) -> Result<usize> {
-        self.on_custom_rows_ingested_with_seq(table_name, rows, None, None)
+        self.on_custom_rows_ingested_with_seq(table_name, rows, None, None, None)
     }
 
     /// O(batch) real-time incremental update of all MVs sourced from a custom table,
@@ -7896,6 +8151,7 @@ impl MaterializedViewCatalog {
         rows: &[CustomRow],
         seq_range: Option<(u64, u64)>,
         table_uuid: Option<&str>,
+        source_owner: Option<(Option<&str>, Option<&str>)>,
     ) -> Result<usize> {
         if rows.is_empty() {
             return Ok(0);
@@ -7903,8 +8159,13 @@ impl MaterializedViewCatalog {
         // An I/O failure must undo only this batch. Serialize through
         // persistence with concurrent feeds, DDL, and checkpoint replacement.
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        self.populations
-            .capture_rows_with_seq(table_name, rows, seq_range, table_uuid);
+        self.populations.capture_rows_with_seq(
+            table_name,
+            rows,
+            seq_range,
+            table_uuid,
+            source_owner,
+        );
         let raft_step = crate::cluster::multi_raft::current_raft_apply_step();
         let checkpoint_every = self.checkpoint_every.load(AtomicOrdering::Relaxed).max(1);
         let mut guard = self
@@ -7971,10 +8232,14 @@ impl MaterializedViewCatalog {
             let mut matched = 0usize;
             let mut touched_groups = HashSet::new();
             for row in rows {
-                if !mv.def.custom_row_matches_live_scope(row) {
+                if !mv.def.custom_row_matches_live_scope_for_source(
+                    row,
+                    table_uuid,
+                    source_owner,
+                ) {
                     continue;
                 }
-                let accessor = CustomRowAccessor(row);
+                let accessor = CustomRowAccessor::with_source(row, table_uuid, source_owner);
                 if let Some((gk, _)) =
                     mv.ingest_row_with_undo(&accessor, Some(&mut prev_groups), canonical_mode)
                 {
@@ -8616,12 +8881,15 @@ impl MaterializedViewCatalog {
     /// bridging any `ALTER TABLE ... UPDATE` sequence ranges, syncing the base table's durably
     /// applied Multi-Raft steps so subsequent Raft replay does not double-count reconciled
     /// batches, and persisting reconciled MV deltas when `persist` is true.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_custom_table_rows(
         &self,
         table_name: &str,
         rows: &[(u64, CustomRow)],
         update_seq_ranges: &[(u64, u64)],
         table_raft_steps: &BTreeMap<u32, (u64, u32)>,
+        table_uuid: Option<&str>,
+        source_owner: Option<(Option<&str>, Option<&str>)>,
         persist: bool,
     ) -> Result<usize> {
         if rows.is_empty() && update_seq_ranges.is_empty() && table_raft_steps.is_empty() {
@@ -8674,8 +8942,12 @@ impl MaterializedViewCatalog {
                 if mv.is_custom_seq_applied(*seq) {
                     continue;
                 }
-                if mv.def.custom_row_matches_live_scope(row) {
-                    let accessor = CustomRowAccessor(row);
+                if mv.def.custom_row_matches_live_scope_for_source(
+                    row,
+                    table_uuid,
+                    source_owner,
+                ) {
+                    let accessor = CustomRowAccessor::with_source(row, table_uuid, source_owner);
                     if let Some((gk, _)) = mv.ingest_row_with_undo(
                         &accessor,
                         Some(&mut prev_groups),
@@ -8861,7 +9133,7 @@ impl MaterializedViewCatalog {
             let mut matched = 0usize;
             for row in rows {
                 if mv
-                    .ingest_row_returning_key(&CustomRowAccessor(row), canonical_mode)
+                    .ingest_row_returning_key(&CustomRowAccessor::new(row), canonical_mode)
                     .is_some()
                 {
                     matched += 1;
@@ -9111,6 +9383,19 @@ impl MaterializedViewCatalog {
         caller_tenant: Option<&str>,
         is_admin: bool,
     ) -> Result<Vec<MvRow>> {
+        self.query_mv_rows_scoped_ex(mv_or_target_name, caller_tenant, is_admin, true)
+    }
+
+    /// Tenant-RLS-aware pre-aggregated read of an MV with optional suppression of the coarse
+    /// name-based tenant-key filter when the SQL executor enforces exact per-policy column filters.
+    /// Always enforces cross-tenant `def.tenant_scope` ownership isolation when `!is_admin`.
+    pub fn query_mv_rows_scoped_ex(
+        &self,
+        mv_or_target_name: &str,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+        apply_name_filter: bool,
+    ) -> Result<Vec<MvRow>> {
         let guard = self
             .mvs
             .read()
@@ -9140,20 +9425,60 @@ impl MaterializedViewCatalog {
         }
         let mut rows = mv.query_rows();
         if !is_admin
+            && apply_name_filter
             && let Some(ct) = caller_tenant
         {
+            let check_all_keys =
+                crate::cluster::apply_level::mv_shared_rls_read_filter_active();
             rows.retain(|row| {
+                let mut saw_tenant_key = false;
+                let mut all_tenant_keys_match = true;
                 for (k, val) in &row.group_keys {
                     if matches!(
                         k.to_ascii_lowercase().as_str(),
                         "project_id" | "tenant_id" | "org_id" | "workspace_id"
-                    ) && let Some(s) = val.as_str()
-                        && !s.is_empty()
-                    {
-                        return s.eq_ignore_ascii_case(ct);
+                    ) {
+                        if !check_all_keys {
+                            if let Some(s) = val.as_str()
+                                && !s.is_empty()
+                            {
+                                return s.eq_ignore_ascii_case(ct);
+                            }
+                            continue;
+                        }
+                        saw_tenant_key = true;
+                        let matched = val
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && s.eq_ignore_ascii_case(ct));
+                        if !matched {
+                            all_tenant_keys_match = false;
+                            break;
+                        }
                     }
                 }
-                // If the MV has no tenant column in GROUP BY and isn't scoped to this tenant,
+                if saw_tenant_key {
+                    return all_tenant_keys_match;
+                }
+                if check_all_keys {
+                    let mut saw_other_scope_key = false;
+                    let mut all_other_match = true;
+                    for (k, val) in &row.group_keys {
+                        if matches!(k.to_ascii_lowercase().as_str(), "customer_id" | "user_id") {
+                            saw_other_scope_key = true;
+                            let matched = val
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty() && s.eq_ignore_ascii_case(ct));
+                            if !matched {
+                                all_other_match = false;
+                                break;
+                            }
+                        }
+                    }
+                    if saw_other_scope_key {
+                        return all_other_match;
+                    }
+                }
+                // If the MV has no tenant/scope column in GROUP BY and isn't scoped to this tenant,
                 // only expose if MV itself is explicitly owned/scoped to `ct`.
                 mv.def
                     .tenant_scope
@@ -10085,17 +10410,206 @@ impl RowAccessor for CostReadProbeRowAccessor<'_> {
     }
 }
 
-struct SpanAccessor<'a>(&'a Span);
+fn resolve_builtin_ext_value_mv(
+    ext: &crate::engine::BuiltinColumnExtension,
+    raw_attr: Option<&JsonValue>,
+    row_ts_ns: i64,
+    write_epoch: u64,
+) -> JsonValue {
+    let cleared = if ext.cleared_at_epoch > 0 {
+        write_epoch < ext.cleared_at_epoch
+    } else {
+        ext.cleared_before_ns
+            .is_some_and(|cutoff| row_ts_ns < cutoff)
+    };
+    let effective = if cleared { None } else { raw_attr };
+    if let Some(v) = effective
+        && !matches!(v, JsonValue::Null)
+    {
+        return ext.col_type.coerce_value(v);
+    }
+    if let Some(ref dexpr) = ext.default_expr
+        && !crate::storage::custom_tables::is_nondeterministic_default_expr(dexpr)
+    {
+        let v = crate::storage::custom_tables::eval_default_expr(dexpr);
+        return ext.col_type.coerce_value(&v);
+    }
+    if let Some(ref dval) = ext.default_value {
+        return ext.col_type.coerce_value(dval);
+    }
+    JsonValue::Null
+}
+
+struct SpanAccessor<'a> {
+    span: &'a Span,
+    exts: &'a [crate::engine::BuiltinColumnExtension],
+}
+
+impl<'a> SpanAccessor<'a> {
+    #[inline]
+    fn new(span: &'a Span, exts: &'a [crate::engine::BuiltinColumnExtension]) -> Self {
+        Self { span, exts }
+    }
+
+    /// Resolve a recognized core `Span` field or SQL alias. Returns `Some(val)` when `field` is a
+    /// known core field (even if its value is `None`, such as `parent_span_id` on a root span, so
+    /// callers never fall through to arbitrary `attributes[field]` entries), and `None` when
+    /// `field` is not a core field.
+    fn core_field_value(
+        s: &Span,
+        field: &str,
+        extended_aliases: bool,
+    ) -> Option<Option<JsonValue>> {
+        match field {
+            "trace_id" => Some(Some(JsonValue::String(s.display_trace_id().into_owned()))),
+            "span_id" => Some(Some(JsonValue::String(s.display_span_id().into_owned()))),
+            "id" if extended_aliases => {
+                Some(Some(JsonValue::String(s.display_span_id().into_owned())))
+            }
+            "parent_span_id" => Some(
+                s.display_parent_span_id()
+                    .map(|p| JsonValue::String(p.into_owned())),
+            ),
+            "parent_id" if extended_aliases => Some(
+                s.display_parent_span_id()
+                    .map(|p| JsonValue::String(p.into_owned())),
+            ),
+            "project_id" => Some(
+                s.attributes
+                    .get("project_id")
+                    .or_else(|| s.attributes.get("project.id"))
+                    .or_else(|| s.attributes.get("fi.project_id"))
+                    .cloned()
+                    .or_else(|| Some(JsonValue::String(String::new()))),
+            ),
+            "session_id" | "trace_session_id" => Some(if !s.session_id.is_empty() {
+                Some(JsonValue::String(s.session_id.clone()))
+            } else {
+                s.attributes
+                    .get("trace_session_id")
+                    .or_else(|| s.attributes.get("session_id"))
+                    .cloned()
+            }),
+            "conversation_id" => Some(Some(JsonValue::String(s.conversation_id.clone()))),
+            "user_id" => Some(Some(JsonValue::String(s.user_id.clone()))),
+            "end_user_id" if extended_aliases => Some(if !s.user_id.is_empty() {
+                Some(JsonValue::String(s.user_id.clone()))
+            } else if let Some(v) = s.attributes.get("end_user_id") {
+                Some(v.clone())
+            } else {
+                Some(JsonValue::String(String::new()))
+            }),
+            "agent_name" => Some(Some(JsonValue::String(s.agent_name.clone()))),
+            "agent_version" => Some(Some(JsonValue::String(s.agent_version.clone()))),
+            "generation_id" => Some(Some(JsonValue::String(s.generation_id.clone()))),
+            "rollout_group_id" => Some(Some(JsonValue::String(s.rollout_group_id.clone()))),
+            "embodiment_id" => Some(Some(JsonValue::String(s.embodiment_id.clone()))),
+            "name" => Some(Some(JsonValue::String(s.name.clone()))),
+            "operation_name" => Some(Some(JsonValue::String(s.operation_name.clone()))),
+            "kind" | "observation_type" => {
+                Some(Some(JsonValue::String(s.kind.as_str().to_string())))
+            }
+            "provider" => Some(Some(JsonValue::String(s.provider.clone()))),
+            "model" => Some(Some(JsonValue::String(s.model.clone()))),
+            "status" | "status_code" => {
+                Some(Some(JsonValue::String(s.status.as_str().to_string())))
+            }
+            "status_message" => Some(Some(JsonValue::String(s.status_message.clone()))),
+            "finish_reason" => Some(Some(JsonValue::String(s.finish_reason.clone()))),
+            "start_time" | "start_ns" => Some(Some(JsonValue::Int(s.start_ns as i64))),
+            "end_time" | "end_ns" => Some(Some(JsonValue::Int(s.end_ns as i64))),
+            "duration_ns" => Some(Some(JsonValue::Int(s.duration_ns() as i64))),
+            "duration_ms" | "latency_ms" => Some(Some(JsonValue::Float(s.duration_ms()))),
+            "input_tokens" | "prompt_tokens" => Some(Some(JsonValue::Int(s.input_tokens as i64))),
+            "output_tokens" | "completion_tokens" => {
+                Some(Some(JsonValue::Int(s.output_tokens as i64)))
+            }
+            "total_tokens" => Some(Some(JsonValue::Int(s.total_tokens() as i64))),
+            "cache_read_tokens" => Some(Some(JsonValue::Int(s.cache_read_tokens as i64))),
+            "cache_write_tokens" => Some(Some(JsonValue::Int(s.cache_write_tokens as i64))),
+            "reasoning_tokens" => Some(Some(JsonValue::Int(s.reasoning_tokens as i64))),
+            "cost" | "cost_usd" => Some(Some(JsonValue::Float(s.cost_usd))),
+            "step_index" => Some(Some(JsonValue::Int(s.step_index as i64))),
+            "tool_name" => Some(Some(JsonValue::String(s.tool_name.clone()))),
+            "mcp_method" => Some(Some(JsonValue::String(s.mcp_method.clone()))),
+            "mcp_resource_uri" if extended_aliases => {
+                Some(Some(JsonValue::String(s.mcp_resource_uri.clone())))
+            }
+            "context_depth" if extended_aliases => {
+                Some(Some(JsonValue::Int(s.context_depth as i64)))
+            }
+            "output_text" | "output" if extended_aliases => Some(if !s.output_text.is_empty() {
+                Some(JsonValue::String(s.output_text.clone()))
+            } else if let Some(v) = s
+                .attributes
+                .get(field)
+                .or_else(|| s.attributes.get("output_text"))
+                .or_else(|| s.attributes.get("output"))
+            {
+                Some(v.clone())
+            } else {
+                Some(JsonValue::String(String::new()))
+            }),
+            "input_text" | "input" if extended_aliases => Some({
+                let text = s.input_text();
+                if !text.is_empty() {
+                    Some(JsonValue::String(text))
+                } else if let Some(v) = s
+                    .attributes
+                    .get(field)
+                    .or_else(|| s.attributes.get("input_text"))
+                    .or_else(|| s.attributes.get("input"))
+                {
+                    Some(v.clone())
+                } else {
+                    Some(JsonValue::String(String::new()))
+                }
+            }),
+            "tool_args" if extended_aliases => Some(if !s.tool_args.is_empty() {
+                Some(JsonValue::String(s.tool_args.clone()))
+            } else if let Some(v) = s.attributes.get("tool_args") {
+                Some(v.clone())
+            } else {
+                Some(JsonValue::String(String::new()))
+            }),
+            "tool_result" if extended_aliases => Some(if !s.tool_result.is_empty() {
+                Some(JsonValue::String(s.tool_result.clone()))
+            } else if let Some(v) = s.attributes.get("tool_result") {
+                Some(v.clone())
+            } else {
+                Some(JsonValue::String(String::new()))
+            }),
+            "tags" if extended_aliases => Some(Some(JsonValue::Array(
+                s.tags.iter().cloned().map(JsonValue::String).collect(),
+            ))),
+            "events" if extended_aliases => Some(Some(JsonValue::Array(
+                s.events.iter().map(|e| e.to_json()).collect(),
+            ))),
+            "embedding" if extended_aliases => Some(s.embedding.as_ref().map(|emb| {
+                JsonValue::Array(emb.iter().map(|&v| JsonValue::Float(v as f64)).collect())
+            })),
+            "experiment_id" => Some(Some(JsonValue::String(s.experiment_id.clone()))),
+            "dataset_item_id" => Some(Some(JsonValue::String(s.dataset_item_id.clone()))),
+            "is_deleted" => Some(Some(
+                s.attributes
+                    .get("is_deleted")
+                    .cloned()
+                    .unwrap_or(JsonValue::Int(0)),
+            )),
+            _ => None,
+        }
+    }
+}
 
 impl RowAccessor for SpanAccessor<'_> {
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
-        def.span_matches_live_scope(self.0)
+        def.span_matches_live_scope(self.span)
     }
     fn is_span_row(&self) -> bool {
         true
     }
     fn get_value(&self, field: &str) -> Option<JsonValue> {
-        let s = self.0;
+        let s = self.span;
         if field == "1" {
             return Some(JsonValue::Int(1));
         }
@@ -10105,87 +10619,66 @@ impl RowAccessor for SpanAccessor<'_> {
         {
             return s.attributes.get(attr_key).cloned();
         }
-        match field {
-            "trace_id" => Some(JsonValue::String(s.display_trace_id().into_owned())),
-            "span_id" => Some(JsonValue::String(s.display_span_id().into_owned())),
-            "parent_span_id" => s
-                .display_parent_span_id()
-                .map(|p| JsonValue::String(p.into_owned())),
-            "project_id" => s
+        let extended = crate::cluster::apply_level::span_mv_aliases_and_defaults_active();
+        if extended
+            && let Some(ext) = self.exts.iter().find(|e| e.name.eq_ignore_ascii_case(field))
+        {
+            let raw = s
                 .attributes
-                .get("project_id")
-                .or_else(|| s.attributes.get("project.id"))
-                .or_else(|| s.attributes.get("fi.project_id"))
-                .cloned()
-                .or_else(|| Some(JsonValue::String(String::new()))),
-            "session_id" | "trace_session_id" => {
-                if !s.session_id.is_empty() {
-                    Some(JsonValue::String(s.session_id.clone()))
-                } else {
-                    s.attributes
-                        .get("trace_session_id")
-                        .or_else(|| s.attributes.get("session_id"))
-                        .cloned()
-                }
+                .get(&ext.attr_key)
+                .or_else(|| s.attributes.get(&ext.name));
+            if raw.is_none()
+                && !ext.is_cleared()
+                && let Some(Some(core_val)) = Self::core_field_value(s, field, true)
+                && !matches!(core_val, JsonValue::Null)
+            {
+                return Some(core_val);
             }
-            "conversation_id" => Some(JsonValue::String(s.conversation_id.clone())),
-            "user_id" => Some(JsonValue::String(s.user_id.clone())),
-            "agent_name" => Some(JsonValue::String(s.agent_name.clone())),
-            "agent_version" => Some(JsonValue::String(s.agent_version.clone())),
-            "generation_id" => Some(JsonValue::String(s.generation_id.clone())),
-            "rollout_group_id" => Some(JsonValue::String(s.rollout_group_id.clone())),
-            "embodiment_id" => Some(JsonValue::String(s.embodiment_id.clone())),
-            "name" => Some(JsonValue::String(s.name.clone())),
-            "operation_name" => Some(JsonValue::String(s.operation_name.clone())),
-            "kind" | "observation_type" => Some(JsonValue::String(s.kind.as_str().to_string())),
-            "provider" => Some(JsonValue::String(s.provider.clone())),
-            "model" => Some(JsonValue::String(s.model.clone())),
-            "status" | "status_code" => Some(JsonValue::String(s.status.as_str().to_string())),
-            "status_message" => Some(JsonValue::String(s.status_message.clone())),
-            "finish_reason" => Some(JsonValue::String(s.finish_reason.clone())),
-            "start_time" | "start_ns" => Some(JsonValue::Int(s.start_ns as i64)),
-            "end_time" | "end_ns" => Some(JsonValue::Int(s.end_ns as i64)),
-            "duration_ns" => Some(JsonValue::Int(s.duration_ns() as i64)),
-            "duration_ms" | "latency_ms" => Some(JsonValue::Float(s.duration_ms())),
-            "input_tokens" | "prompt_tokens" => Some(JsonValue::Int(s.input_tokens as i64)),
-            "output_tokens" | "completion_tokens" => Some(JsonValue::Int(s.output_tokens as i64)),
-            "total_tokens" => Some(JsonValue::Int(s.total_tokens() as i64)),
-            "cache_read_tokens" => Some(JsonValue::Int(s.cache_read_tokens as i64)),
-            "cache_write_tokens" => Some(JsonValue::Int(s.cache_write_tokens as i64)),
-            "reasoning_tokens" => Some(JsonValue::Int(s.reasoning_tokens as i64)),
-            "cost" | "cost_usd" => Some(JsonValue::Float(s.cost_usd)),
-            "step_index" => Some(JsonValue::Int(s.step_index as i64)),
-            "tool_name" => Some(JsonValue::String(s.tool_name.clone())),
-            "mcp_method" => Some(JsonValue::String(s.mcp_method.clone())),
-            "experiment_id" => Some(JsonValue::String(s.experiment_id.clone())),
-            "dataset_item_id" => Some(JsonValue::String(s.dataset_item_id.clone())),
-            "is_deleted" => Some(
-                s.attributes
-                    .get("is_deleted")
-                    .cloned()
-                    .unwrap_or(JsonValue::Int(0)),
-            ),
-            other => s.attributes.get(other).cloned(),
+            let val = resolve_builtin_ext_value_mv(
+                ext,
+                raw,
+                s.start_ns.max(s.end_ns) as i64,
+                s.write_epoch(),
+            );
+            return if matches!(val, JsonValue::Null) {
+                None
+            } else {
+                Some(val)
+            };
         }
+        if let Some(opt_v) = Self::core_field_value(s, field, extended) {
+            return opt_v;
+        }
+        s.attributes.get(field).cloned()
     }
 
     fn get_attribute(&self, key: &str) -> Option<JsonValue> {
-        self.0.attributes.get(key).cloned()
+        self.span.attributes.get(key).cloned()
     }
 }
 
-struct ScoreAccessor<'a>(&'a EvalScore);
+struct ScoreAccessor<'a> {
+    score: &'a EvalScore,
+    exts: &'a [crate::engine::BuiltinColumnExtension],
+}
+
+impl<'a> ScoreAccessor<'a> {
+    #[inline]
+    fn new(score: &'a EvalScore, exts: &'a [crate::engine::BuiltinColumnExtension]) -> Self {
+        Self { score, exts }
+    }
+}
 
 impl RowAccessor for ScoreAccessor<'_> {
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
-        def.score_matches_live_scope(self.0)
+        def.score_matches_live_scope(self.score)
     }
     fn get_value(&self, field: &str) -> Option<JsonValue> {
-        let sc = self.0;
+        let sc = self.score;
         if field == "1" {
             return Some(JsonValue::Int(1));
         }
-        match field {
+        let core_val = match field {
             "score_id" | "id" => Some(JsonValue::String(sc.score_id.clone())),
             "trace_id" => Some(JsonValue::String(sc.trace_id.to_hex())),
             "span_id" | "observation_span_id" => {
@@ -10219,22 +10712,72 @@ impl RowAccessor for ScoreAccessor<'_> {
             }
             "is_deleted" => Some(JsonValue::Int(0)),
             _ => None,
+        };
+        if core_val.is_some() {
+            return core_val;
+        }
+        if crate::cluster::apply_level::span_mv_aliases_and_defaults_active()
+            && let Some(ext) = self.exts.iter().find(|e| e.name.eq_ignore_ascii_case(field))
+        {
+            let meta = sc.parse_rationale_metadata();
+            let raw = meta
+                .as_ref()
+                .and_then(|m| m.get(&ext.attr_key).or_else(|| m.get(&ext.name)));
+            let val = resolve_builtin_ext_value_mv(ext, raw, sc.created_ns as i64, 0);
+            return if matches!(val, JsonValue::Null) {
+                None
+            } else {
+                Some(val)
+            };
+        }
+        None
+    }
+}
+
+struct CustomRowAccessor<'a> {
+    row: &'a CustomRow,
+    source_table_uuid: Option<&'a str>,
+    source_owner: Option<(Option<&'a str>, Option<&'a str>)>,
+}
+
+impl<'a> CustomRowAccessor<'a> {
+    #[inline]
+    fn new(row: &'a CustomRow) -> Self {
+        Self {
+            row,
+            source_table_uuid: None,
+            source_owner: None,
+        }
+    }
+
+    #[inline]
+    fn with_source(
+        row: &'a CustomRow,
+        source_table_uuid: Option<&'a str>,
+        source_owner: Option<(Option<&'a str>, Option<&'a str>)>,
+    ) -> Self {
+        Self {
+            row,
+            source_table_uuid,
+            source_owner,
         }
     }
 }
 
-struct CustomRowAccessor<'a>(&'a CustomRow);
-
 impl RowAccessor for CustomRowAccessor<'_> {
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
-        def.custom_row_matches_live_scope(self.0)
+        def.custom_row_matches_live_scope_for_source(
+            self.row,
+            self.source_table_uuid,
+            self.source_owner,
+        )
     }
     fn get_value(&self, field: &str) -> Option<JsonValue> {
         if field == "1" {
             return Some(JsonValue::Int(1));
         }
-        self.0.get(field).cloned().or_else(|| {
-            self.0
+        self.row.get(field).cloned().or_else(|| {
+            self.row
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(field))
                 .map(|(_, v)| v.clone())
@@ -10404,24 +10947,24 @@ impl MvEvalOutcome {
 
 /// Evaluate a nested ClickHouse MV expression against a [`Span`] (P0 #13).
 pub fn eval_mv_expr_on_span(expr: &str, span: &Span) -> Option<JsonValue> {
-    eval_mv_expr(expr, &SpanAccessor(span))
+    eval_mv_expr(expr, &SpanAccessor::new(span, &[]))
 }
 
 /// Evaluate a nested ClickHouse MV expression against a [`Span`], distinguishing missing values
 /// from expressions the per-row evaluator does not support.
 pub fn eval_mv_expr_outcome_on_span(expr: &str, span: &Span) -> MvEvalOutcome {
-    eval_mv_expr_outcome_depth(expr, &SpanAccessor(span), 0)
+    eval_mv_expr_outcome_depth(expr, &SpanAccessor::new(span, &[]), 0)
 }
 
 /// Evaluate a nested ClickHouse MV expression against a [`CustomRow`] (P0 #13).
 pub fn eval_mv_expr_on_row(expr: &str, row: &CustomRow) -> Option<JsonValue> {
-    eval_mv_expr(expr, &CustomRowAccessor(row))
+    eval_mv_expr(expr, &CustomRowAccessor::new(row))
 }
 
 /// Evaluate a nested ClickHouse MV expression against a [`CustomRow`], distinguishing missing
 /// values from expressions the per-row evaluator does not support.
 pub fn eval_mv_expr_outcome_on_row(expr: &str, row: &CustomRow) -> MvEvalOutcome {
-    eval_mv_expr_outcome_depth(expr, &CustomRowAccessor(row), 0)
+    eval_mv_expr_outcome_depth(expr, &CustomRowAccessor::new(row), 0)
 }
 
 /// Recursive evaluator for ClickHouse MV expressions (`toInt64(...)`,
@@ -11862,7 +12405,7 @@ mod tests {
         thread::scope(|scope| {
             let cat = &cat;
             let mut during = None;
-            cat.rebuild_span_views(None, |update, _| {
+            cat.rebuild_span_views(None, |update, _, _| {
                 // Score views stay readable and writable while the span scan runs.
                 scope.spawn(move || {
                     let fenced = cat.query_mv_rows("span_mv").is_err();

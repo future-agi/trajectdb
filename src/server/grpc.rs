@@ -4413,6 +4413,7 @@ impl FlightSqlSessionState {
 
     fn resolve_tx_session(
         &self,
+        db: &TrajectDb,
         raw_tx_id: &[u8],
         owner_role: &str,
         owner_tenant: &str,
@@ -4424,21 +4425,40 @@ impl FlightSqlSessionState {
             owner_role,
             owner_tenant,
         )?;
-        let mut guard = self
-            .transactions
-            .lock()
-            .map_err(|_| DbError::LockPoisoned("Flight transaction map poisoned".into()))?;
-        let now = Instant::now();
-        guard.retain(|_, e| now.saturating_duration_since(e.created_at) <= FLIGHT_TRANSACTION_TTL);
-        let entry = guard.get(&tx_id).ok_or_else(|| {
-            DbError::InvalidArgument("Flight SQL transaction_id not found or expired".into())
-        })?;
-        if entry.owner_role != owner_role || entry.owner_tenant != owner_tenant {
-            return Err(DbError::PermissionDenied(
-                "permission denied: Flight SQL transaction owner mismatch".into(),
-            ));
+        let (expired_sessions, resolved) = {
+            let mut guard = self
+                .transactions
+                .lock()
+                .map_err(|_| DbError::LockPoisoned("Flight transaction map poisoned".into()))?;
+            let now = Instant::now();
+            let mut expired = Vec::new();
+            guard.retain(|_, e| {
+                if now.saturating_duration_since(e.created_at) > FLIGHT_TRANSACTION_TTL {
+                    expired.push(e.session_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            let resolved = match guard.get(&tx_id) {
+                None => Err(DbError::InvalidArgument(
+                    "Flight SQL transaction_id not found or expired".into(),
+                )),
+                Some(entry)
+                    if entry.owner_role != owner_role || entry.owner_tenant != owner_tenant =>
+                {
+                    Err(DbError::PermissionDenied(
+                        "permission denied: Flight SQL transaction owner mismatch".into(),
+                    ))
+                }
+                Some(entry) => Ok(entry.session_id.clone()),
+            };
+            (expired, resolved)
+        };
+        for exp_sid in expired_sessions {
+            let _ = db.rollback_tx_in(&exp_sid);
         }
-        Ok(entry.session_id.clone())
+        resolved
     }
 }
 
@@ -8760,6 +8780,7 @@ fn execute_flight_command(
             validate_flight_readonly_sql(sql)?;
             let tx_session = match transaction_id {
                 Some(raw_tx) if !raw_tx.is_empty() => Some(ctx.state.resolve_tx_session(
+                    ctx.db,
                     raw_tx,
                     ctx.owner_role,
                     ctx.owner_tenant,
@@ -10911,6 +10932,7 @@ fn dispatch_grpc_stream(
                         }
                         let tx_session = match tx_id {
                             Some(raw_tx) => match flight_state.resolve_tx_session(
+                                db,
                                 &raw_tx,
                                 &owner_role,
                                 &owner_tenant,
@@ -11145,6 +11167,7 @@ fn dispatch_grpc_stream(
                         };
                         let tx_session = match tx_id {
                             Some(raw_tx) => match flight_state.resolve_tx_session(
+                                db,
                                 &raw_tx,
                                 &owner_role,
                                 &owner_tenant,
@@ -11402,6 +11425,7 @@ fn dispatch_grpc_stream(
                     }
                     let tx_session = match raw_tx {
                         Some(tx_bytes) => match flight_state.resolve_tx_session(
+                            db,
                             &tx_bytes,
                             &owner_role,
                             &owner_tenant,
@@ -11711,7 +11735,7 @@ fn dispatch_grpc_stream(
                     let tx_id = flight_state.alloc_id();
                     let session_id = format!("flight-tx-{tx_id}");
                     // Purge expired abandoned transactions cleanly before allocating!
-                    let expired_sessions: Vec<(String, Option<String>)> = {
+                    let (expired_sessions, limit_exceeded) = {
                         let Ok(mut guard) = flight_state.transactions.lock() else {
                             return send_grpc_error(
                                 w,
@@ -11725,12 +11749,7 @@ fn dispatch_grpc_stream(
                         guard.retain(|_, e| {
                             if now.saturating_duration_since(e.created_at) > FLIGHT_TRANSACTION_TTL
                             {
-                                let r = if e.owner_role.is_empty() {
-                                    None
-                                } else {
-                                    Some(e.owner_role.clone())
-                                };
-                                expired.push((e.session_id.clone(), r));
+                                expired.push(e.session_id.clone());
                                 false
                             } else {
                                 true
@@ -11742,20 +11761,20 @@ fn dispatch_grpc_stream(
                                 e.owner_role == owner_role && e.owner_tenant == owner_tenant
                             })
                             .count();
-                        if guard.len() >= MAX_FLIGHT_TRANSACTIONS_GLOBAL
-                            || role_txs >= MAX_FLIGHT_TRANSACTIONS_PER_ROLE
-                        {
-                            return send_grpc_error(
-                                w,
-                                stream_id,
-                                GRPC_RESOURCE_EXHAUSTED,
-                                "maximum active Arrow Flight SQL transactions exceeded",
-                            );
-                        }
-                        expired
+                        let exceeded = guard.len() >= MAX_FLIGHT_TRANSACTIONS_GLOBAL
+                            || role_txs >= MAX_FLIGHT_TRANSACTIONS_PER_ROLE;
+                        (expired, exceeded)
                     };
-                    for (exp_sid, exp_role) in expired_sessions {
-                        let _ = db.query_in_session("ROLLBACK", exp_role.as_deref(), &exp_sid);
+                    for exp_sid in expired_sessions {
+                        let _ = db.rollback_tx_in(&exp_sid);
+                    }
+                    if limit_exceeded {
+                        return send_grpc_error(
+                            w,
+                            stream_id,
+                            GRPC_RESOURCE_EXHAUSTED,
+                            "maximum active Arrow Flight SQL transactions exceeded",
+                        );
                     }
 
                     if let Err(e) =
@@ -11768,6 +11787,7 @@ fn dispatch_grpc_stream(
                             &e.to_string(),
                         );
                     }
+                    let _ = db.set_tx_ttl_in(&session_id, FLIGHT_TRANSACTION_TTL);
                     {
                         let Ok(mut guard) = flight_state.transactions.lock() else {
                             let _ = db.query_in_session(
@@ -11879,7 +11899,7 @@ fn dispatch_grpc_stream(
                             );
                         }
                     };
-                    let entry = {
+                    let (expired_sessions, entry) = {
                         let Ok(mut guard) = flight_state.transactions.lock() else {
                             return send_grpc_error(
                                 w,
@@ -11888,22 +11908,38 @@ fn dispatch_grpc_stream(
                                 "Flight transaction lock poisoned",
                             );
                         };
-                        match guard.get(&tx_id) {
+                        let now = Instant::now();
+                        let mut expired = Vec::new();
+                        guard.retain(|_, e| {
+                            if now.saturating_duration_since(e.created_at) > FLIGHT_TRANSACTION_TTL
+                            {
+                                expired.push(e.session_id.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        let removed = match guard.get(&tx_id) {
                             Some(e)
                                 if e.owner_role == owner_role && e.owner_tenant == owner_tenant =>
                             {
-                                guard.remove(&tx_id)
+                                Ok(guard.remove(&tx_id))
                             }
-                            Some(_) => {
-                                return send_grpc_error(
-                                    w,
-                                    stream_id,
-                                    GRPC_PERMISSION_DENIED,
-                                    "permission denied: Flight SQL transaction owner mismatch",
-                                );
-                            }
-                            None => None,
-                        }
+                            Some(_) => Err(()),
+                            None => Ok(None),
+                        };
+                        (expired, removed)
+                    };
+                    for exp_sid in expired_sessions {
+                        let _ = db.rollback_tx_in(&exp_sid);
+                    }
+                    let Ok(entry) = entry else {
+                        return send_grpc_error(
+                            w,
+                            stream_id,
+                            GRPC_PERMISSION_DENIED,
+                            "permission denied: Flight SQL transaction owner mismatch",
+                        );
                     };
                     let Some(tx) = entry else {
                         return send_grpc_error(
@@ -14098,6 +14134,47 @@ mod tests {
             "unscoped admin retains RLVR read access"
         );
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_tx_session_rolls_back_expired_flight_transactions() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_flight_tx_expire_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+
+        let state = FlightSqlSessionState::new([0x11u8; 32]);
+        let tx_id = state.alloc_id();
+        let session_id = format!("flight-tx-{tx_id}");
+        db.begin_tx_in(&session_id).unwrap();
+        assert!(db.in_transaction_in(&session_id));
+
+        {
+            let mut guard = state.transactions.lock().unwrap();
+            guard.insert(
+                tx_id,
+                FlightTxEntry {
+                    session_id: session_id.clone(),
+                    owner_role: String::new(),
+                    owner_tenant: "*".into(),
+                    created_at: Instant::now() - FLIGHT_TRANSACTION_TTL - Duration::from_secs(1),
+                },
+            );
+        }
+        let handle = sign_flight_handle(&state.ticket_secret, HANDLE_KIND_TRANSACTION, "", "*", tx_id);
+        let err = state.resolve_tx_session(&db, &handle, "", "*");
+        assert!(
+            err.is_err(),
+            "expired Flight transaction handle must be rejected"
+        );
+        assert!(
+            !db.in_transaction_in(&session_id),
+            "resolve_tx_session must roll back expired Flight transactions in TrajectDb"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

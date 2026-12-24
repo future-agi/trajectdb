@@ -81,7 +81,12 @@ enum Delta {
     Spans(Vec<Span>),
     Scores(Vec<EvalScore>),
     ScoreDeletes(Vec<(String, u64)>),
-    Rows(Vec<CustomRow>, Option<(u64, u64)>, Option<String>),
+    Rows(
+        Vec<CustomRow>,
+        Option<(u64, u64)>,
+        Option<String>,
+        Option<(Option<String>, Option<String>)>,
+    ),
 }
 
 struct Queue {
@@ -278,9 +283,11 @@ impl Populations {
         rows: &[R],
         seq_range: Option<(u64, u64)>,
         table_uuid: Option<&str>,
+        source_owner: Option<(Option<&str>, Option<&str>)>,
     ) {
         if self.active.load(AtomicOrdering::Acquire) {
             let uid = table_uuid.map(str::to_string);
+            let owner = source_owner.map(|(r, t)| (r.map(str::to_string), t.map(str::to_string)));
             self.capture(
                 &MvSourceTable::Custom(table.into()),
                 || {
@@ -298,6 +305,7 @@ impl Populations {
                         rows.iter().map(|r| r.borrow().clone()).collect(),
                         seq_range,
                         uid,
+                        owner,
                     )
                 },
             );
@@ -484,9 +492,11 @@ impl<'a> Population<'a> {
                     .map_err(|(_, e)| e)?
             };
             let canonical_mode = self.catalog.canonical_non_finite_mode();
+            let span_exts = self.catalog.span_extensions_snapshot();
             for sp in chunk {
                 if mv.ingest_span_tracked(
                     sp,
+                    &span_exts,
                     &previous,
                     &mut groups,
                     &mut seen,
@@ -530,9 +540,11 @@ impl<'a> Population<'a> {
                 .min(SEEN_MEM_SPILL_THRESHOLD - mv.seen_store.mem_len());
             let (chunk, tail) = remaining.split_at(n);
             remaining = tail;
+            let scope_exit_retract =
+                crate::cluster::apply_level::mv_scope_exit_retraction_active();
             let keys: Vec<Vec<u8>> = chunk
                 .iter()
-                .filter(|s| mv.def.score_matches_live_scope(s))
+                .filter(|s| scope_exit_retract || mv.def.score_matches_live_scope(s))
                 .map(|s| s.lsm_key().into_bytes())
                 .collect();
             let previous = mv
@@ -541,9 +553,11 @@ impl<'a> Population<'a> {
                 .read(self.kr.as_ref())
                 .map_err(|(_, e)| e)?;
             let canonical_mode = self.catalog.canonical_non_finite_mode();
+            let score_exts = self.catalog.score_extensions_snapshot();
             for score in chunk {
                 if mv.ingest_score_tracked(
                     score,
+                    &score_exts,
                     &previous,
                     &mut groups,
                     &mut seen,
@@ -612,7 +626,12 @@ impl<'a> Population<'a> {
         }
     }
 
-    pub(crate) fn rows(&mut self, rows: &[CustomRow]) -> Result<usize> {
+    pub(crate) fn rows_for_source(
+        &mut self,
+        rows: &[CustomRow],
+        source_table_uuid: Option<&str>,
+        source_owner: Option<(Option<&str>, Option<&str>)>,
+    ) -> Result<usize> {
         #[cfg(test)]
         fold_hook(self.ctx);
         let mut count = 0;
@@ -621,8 +640,9 @@ impl<'a> Population<'a> {
         for chunk in rows.chunks(256) {
             self.ctx.check()?;
             for row in chunk {
+                let accessor = CustomRowAccessor::with_source(row, source_table_uuid, source_owner);
                 count += usize::from(
-                    mv.ingest_row_returning_key(&CustomRowAccessor(row), canonical_mode)
+                    mv.ingest_row_returning_key(&accessor, canonical_mode)
                         .is_some(),
                 );
             }
@@ -657,8 +677,11 @@ impl<'a> Population<'a> {
                 Delta::Spans(rows) => self.spans(&rows, false)?,
                 Delta::Scores(rows) => self.scores(&rows)?,
                 Delta::ScoreDeletes(deletes) => self.score_deletes(&deletes)?,
-                Delta::Rows(rows, seq_range, table_uuid) => {
-                    let count = self.rows(&rows)?;
+                Delta::Rows(rows, seq_range, table_uuid, source_owner) => {
+                    let owner_ref = source_owner
+                        .as_ref()
+                        .map(|(r, t)| (r.as_deref(), t.as_deref()));
+                    let count = self.rows_for_source(&rows, table_uuid.as_deref(), owner_ref)?;
                     if let Some((start_seq, end_seq)) = seq_range
                         && let Some(mv) = self.mv.as_mut()
                     {

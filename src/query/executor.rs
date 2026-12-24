@@ -13870,11 +13870,19 @@ fn execute_statement_inner_body(
                 tbl.clone_from(&source_table_name);
             }
             let rls_policies = check_table_and_rls(db, active_role, &source_table_name, false)?;
+            let mut rls_pairs: Vec<(String, String)> = rls_policies
+                .iter()
+                .map(|p| (p.filter_column.to_ascii_lowercase(), p.filter_value.clone()))
+                .collect();
             let mut custom_owned_by_caller = false;
+            let mut custom_source_uuid: Option<String> = None;
             if let MvSourceTable::Custom(ref tbl) = def.source_table
                 && let Some(actual) = resolve_custom_table_name(db, tbl)
             {
                 let schema = db.custom_tables().describe_table(&actual)?;
+                if !schema.table_uuid.is_empty() {
+                    custom_source_uuid = Some(schema.table_uuid.clone());
+                }
                 if !caller.is_admin
                     && (schema.owner_role.is_some() || schema.tenant_scope.is_some())
                 {
@@ -13885,12 +13893,43 @@ fn execute_statement_inner_body(
                     )?;
                     custom_owned_by_caller = true;
                 }
+                if !caller.is_admin
+                    && crate::cluster::apply_level::mv_shared_rls_read_filter_active()
+                    && let Some(role_name) = active_role
+                {
+                    let span_pols: Vec<RlsPolicy> = {
+                        let g = db
+                            .inner
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        g.policies_for_role_effective(role_name)?
+                            .into_iter()
+                            .filter(|p| p.table_name.eq_ignore_ascii_case("spans"))
+                            .collect()
+                    };
+                    for pol in span_pols {
+                        let on_schema = schema
+                            .columns
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(&pol.filter_column));
+                        if on_schema {
+                            let col_lc = pol.filter_column.to_ascii_lowercase();
+                            if !rls_pairs
+                                .iter()
+                                .any(|(c, v)| c == &col_lc && v == &pol.filter_value)
+                            {
+                                rls_pairs.push((col_lc, pol.filter_value));
+                            }
+                        }
+                    }
+                }
+            }
+            if def.source_table == MvSourceTable::Spans
+                && crate::cluster::apply_level::span_mv_aliases_and_defaults_active()
+            {
+                def = def.with_span_alias_v3(true);
             }
 
-            let rls_pairs: Vec<(String, String)> = rls_policies
-                .iter()
-                .map(|p| (p.filter_column.to_ascii_lowercase(), p.filter_value.clone()))
-                .collect();
             if !rls_pairs.is_empty() {
                 def = def.with_rls_filters(rls_pairs);
             }
@@ -13898,6 +13937,14 @@ fn execute_statement_inner_body(
                 def = def
                     .with_owner_role(caller.role_name.clone())
                     .with_tenant_scope(caller.tenant_scope.clone());
+                if crate::cluster::apply_level::mv_owned_custom_scope_active() {
+                    if custom_source_uuid.is_some() {
+                        def = def.with_source_table_uuid(custom_source_uuid);
+                    }
+                    if custom_owned_by_caller {
+                        def = def.with_source_owned_by_owner(true);
+                    }
+                }
                 // Require admin privileges to create an unscoped MV over built-in/shared tables
                 // whenever RLS is active in the database (no multi-tenant bypass via unscoped MV!).
                 if def.tenant_scope.is_none()
@@ -14152,9 +14199,10 @@ fn execute_statement_inner_body(
                             let pinned = db.custom_tables().pin_table(&actual);
                             drop(cut);
                             let pinned = pinned?;
+                            let pinned_uuid = pinned.table_uuid().map(str::to_string);
                             build.set_custom_applied_cursor(
                                 pinned.max_write_seq(),
-                                pinned.table_uuid().map(str::to_string),
+                                pinned_uuid.clone(),
                             );
                             let mut rows = pinned.scan_rows(true)?;
                             // Release the pinned files before folding and publishing.
@@ -14191,7 +14239,14 @@ fn execute_statement_inner_body(
                                     });
                                 }
                             }
-                            populated_rows = build.rows(&rows)?;
+                            populated_rows = build.rows_for_source(
+                                &rows,
+                                pinned_uuid.as_deref(),
+                                Some((
+                                    schema.owner_role.as_deref(),
+                                    schema.tenant_scope.as_deref(),
+                                )),
+                            )?;
                         } else {
                             return Err(DbError::NotFound(format!("POPULATE source table '{tbl}' not found")));
                         }
@@ -45837,6 +45892,8 @@ fn execute_select_leaf_inner(
                     // Enforce source-table row-level security policies on non-superuser readers of
                     // incremental MVs sourced from `spans`, `scores`, or policy-protected tables.
                     let mut required_mv_policies: Vec<RlsPolicy> = Vec::new();
+                    let mut custom_src_schema: Option<crate::storage::custom_tables::CustomTableSchema> =
+                        None;
                     match &mv_def.source_table {
                         MvSourceTable::Spans | MvSourceTable::Scores => {
                             required_mv_policies.extend(span_rls_policies.iter().cloned());
@@ -45860,6 +45917,44 @@ fn execute_select_leaf_inner(
                                     }
                                 }
                             }
+                            // Match direct custom-table reads: also enforce any `spans` RLS policy
+                            // (including `project_id`, `tenant_id`, `customer_id`, `user_id`, etc.)
+                            // whose column exists on the custom source table or MV group keys.
+                            if !caller_id.is_admin
+                                && crate::cluster::apply_level::mv_shared_rls_read_filter_active()
+                            {
+                                custom_src_schema = resolve_custom_table_name(db, src_tbl)
+                                    .and_then(|actual| db.custom_tables().describe_table(&actual).ok());
+                                for pol in &span_rls_policies {
+                                    let applies_to_table = match &custom_src_schema {
+                                        Some(schema) => {
+                                            schema.columns.iter().any(|c| {
+                                                c.name.eq_ignore_ascii_case(&pol.filter_column)
+                                            }) || (schema.allow_extra_columns
+                                                && mv_def.group_by_keys.iter().any(|gk| {
+                                                    gk.direct_source_column().is_some_and(|src| {
+                                                        src.eq_ignore_ascii_case(&pol.filter_column)
+                                                    })
+                                                }))
+                                        }
+                                        None => mv_def.group_by_keys.iter().any(|gk| {
+                                            gk.direct_source_column().is_some_and(|src| {
+                                                src.eq_ignore_ascii_case(&pol.filter_column)
+                                            })
+                                        }),
+                                    };
+                                    if applies_to_table
+                                        && !required_mv_policies.iter().any(|existing| {
+                                            existing
+                                                .filter_column
+                                                .eq_ignore_ascii_case(&pol.filter_column)
+                                                && existing.filter_value == pol.filter_value
+                                        })
+                                    {
+                                        required_mv_policies.push(pol.clone());
+                                    }
+                                }
+                            }
                         }
                     }
                     for pol in required_mv_policies {
@@ -45867,12 +45962,33 @@ fn execute_select_leaf_inner(
                             pol.filter_column.to_ascii_lowercase().as_str(),
                             "project_id" | "tenant_id" | "org_id" | "workspace_id"
                         );
+                        let custom_single_core_tenant = match (&mv_def.source_table, &custom_src_schema)
+                        {
+                            (MvSourceTable::Custom(_), Some(schema))
+                                if pol.table_name.eq_ignore_ascii_case("spans") =>
+                            {
+                                let core_cols: Vec<&str> = schema
+                                    .columns
+                                    .iter()
+                                    .map(|c| c.name.as_str())
+                                    .filter(|n| {
+                                        matches!(
+                                            n.to_ascii_lowercase().as_str(),
+                                            "project_id" | "tenant_id" | "org_id" | "workspace_id"
+                                        )
+                                    })
+                                    .collect();
+                                core_cols.len() == 1
+                                    && core_cols[0].eq_ignore_ascii_case(&pol.filter_column)
+                            }
+                            _ => false,
+                        };
                         let enforced_by_scope = mv_scoped_to_caller
                             && is_tenant_scope_col
-                            && matches!(
+                            && (matches!(
                                 mv_def.source_table,
                                 MvSourceTable::Spans | MvSourceTable::Scores
-                            )
+                            ) || custom_single_core_tenant)
                             && mv_def
                                 .tenant_scope
                                 .as_deref()
@@ -45908,10 +46024,68 @@ fn execute_select_leaf_inner(
                 for agg in &mv_def.aggregates {
                     cols.push(agg.alias.clone());
                 }
-                let mv_rows = db.mv_catalog().query_mv_rows_scoped(
+                let oidc_col = db
+                    .oidc_verifier()
+                    .config_snapshot()
+                    .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let is_tenant_or_scope_col = |col: &str| {
+                    let cl = col.trim().to_ascii_lowercase();
+                    matches!(
+                        cl.as_str(),
+                        "project_id"
+                            | "tenant_id"
+                            | "org_id"
+                            | "workspace_id"
+                            | "customer_id"
+                            | "user_id"
+                    ) || oidc_col.as_deref() == Some(cl.as_str())
+                };
+                let mv_enforces_caller_scope = match caller_id.tenant_scope.as_deref() {
+                    None => true,
+                    Some(ct) => {
+                        mv_scoped_to_caller
+                            || mv_policy_filters.iter().any(|(_, p)| {
+                                is_tenant_or_scope_col(&p.filter_column)
+                                    && p.filter_value.eq_ignore_ascii_case(ct)
+                            })
+                            || mv_def.rls_filters.iter().any(|(c, v)| {
+                                is_tenant_or_scope_col(c) && v.eq_ignore_ascii_case(ct)
+                            })
+                    }
+                };
+                let all_custom_mv_tenant_keys_covered = match &mv_def.source_table {
+                    MvSourceTable::Custom(_) => mv_def.group_by_keys.iter().all(|gk| {
+                        let Some(src) = gk.direct_source_column() else {
+                            return true;
+                        };
+                        let is_core_tenant = matches!(
+                            src.to_ascii_lowercase().as_str(),
+                            "project_id" | "tenant_id" | "org_id" | "workspace_id"
+                        );
+                        if !is_core_tenant {
+                            return true;
+                        }
+                        mv_policy_filters
+                            .iter()
+                            .any(|(_, p)| p.filter_column.eq_ignore_ascii_case(src))
+                            || mv_def
+                                .rls_filters
+                                .iter()
+                                .any(|(c, _)| c.eq_ignore_ascii_case(src))
+                    }),
+                    MvSourceTable::Spans | MvSourceTable::Scores => true,
+                };
+                let apply_name_filter = !(crate::cluster::apply_level::mv_shared_rls_read_filter_active()
+                    && !legacy_mv_rls
+                    && !mv_policy_filters.is_empty()
+                    && mv_enforces_caller_scope
+                    && all_custom_mv_tenant_keys_covered);
+                let mv_rows = db.mv_catalog().query_mv_rows_scoped_ex(
                     &mv_def.name,
                     caller_id.tenant_scope.as_deref(),
                     caller_id.is_admin,
+                    apply_name_filter,
                 )?;
                 let mut rows: Vec<RowMap> = mv_rows
                     .into_iter()

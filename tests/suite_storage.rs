@@ -12,8 +12,16 @@ mod columnar_open_ranges;
 mod crash_recovery;
 #[path = "custom_table_delete_rows_and_cleanup.rs"]
 mod custom_table_delete_rows_and_cleanup;
+#[path = "custom_table_post_manifest_wal_reset.rs"]
+mod custom_table_post_manifest_wal_reset;
 #[path = "custom_table_recovery_fail_closed.rs"]
 mod custom_table_recovery_fail_closed;
+#[path = "fulltext_tombstone_compaction.rs"]
+mod fulltext_tombstone_compaction;
+#[path = "sql_tx_staging_and_savepoints.rs"]
+mod sql_tx_staging_and_savepoints;
+#[path = "iceberg_timestamp_monotonicity.rs"]
+mod iceberg_timestamp_monotonicity;
 #[path = "e2e_seg_stats_and_bloom.rs"]
 mod e2e_seg_stats_and_bloom;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
@@ -234,3 +242,11 @@ mod e2e_object_store_primary_manifest_refresh;
 mod e2e_vector_hnsw_ivf_lww_erasure;
 #[path = "whole_row_lww_property.rs"]
 mod whole_row_lww_property;
+#[path = "mv_span_aliases_and_defaults.rs"]
+mod mv_span_aliases_and_defaults;
+#[path = "mv_shared_rls_scope_reads.rs"]
+mod mv_shared_rls_scope_reads;
+#[path = "mv_rls_scope_exit_retraction.rs"]
+mod mv_rls_scope_exit_retraction;
+#[path = "mv_owned_custom_table_scope.rs"]
+mod mv_owned_custom_table_scope;
