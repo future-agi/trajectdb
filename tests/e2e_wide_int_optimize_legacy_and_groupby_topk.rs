@@ -434,3 +434,105 @@ fn e2e_wide_int_optimize_level2_preserves_v1132_sort_order() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn e2e_uint64_above_i64_max_level2_zone_map_pruning_and_optimize_parity() {
+    for (tbl, eng) in [("u64_rmt", "ReplacingMergeTree"), ("u64_mt", "MergeTree")] {
+        let dir = make_temp_dir(&format!("u64_l2_zm_opt_{tbl}"));
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, v UInt64) ENGINE = {eng} ORDER BY v"
+        ))
+        .expect("create u64 table");
+        // Insert unquoted `UInt64 > i64::MAX` values in two separate flushed segments so
+        // multi-segment `ZoneMapRange::UInt` pruning is exercised on `ORDER BY v DESC LIMIT 1`.
+        db.query(&format!(
+            "INSERT INTO {tbl} VALUES (1, 10000000000000000000)"
+        ))
+        .expect("insert seg 1");
+        db.flush().expect("flush seg 1");
+        db.query(&format!(
+            "INSERT INTO {tbl} VALUES (2, 9999999999999999999)"
+        ))
+        .expect("insert seg 2");
+        db.flush().expect("flush seg 2");
+
+        // 1. Before OPTIMIZE: at apply level 2, `ORDER BY v DESC LIMIT 1` must NOT falsely prune
+        //    seg 2 via `ZoneMapRange::UInt` ("9999999999999999999" > "10000000000000000000" in
+        //    v1.13.2 string ordering!).
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            let l2_desc = db
+                .query(&format!("SELECT id, v FROM {tbl} ORDER BY v DESC LIMIT 1"))
+                .expect("l2 u64 desc");
+            assert_eq!(
+                l2_desc.rows[0][0],
+                JsonValue::Int(2),
+                "{tbl}: at apply level 2, 2-segment UInt64 DESC LIMIT 1 must return id=2 (9999999999999999999), got {:?}",
+                l2_desc.rows
+            );
+        }
+        // Positive control at level 3: numeric max is id=1 (10000000000000000000).
+        {
+            let _l3 = ApplyLevelScope::enter(3);
+            let l3_desc = db
+                .query(&format!("SELECT id, v FROM {tbl} ORDER BY v DESC LIMIT 1"))
+                .expect("l3 u64 desc");
+            assert_eq!(
+                l3_desc.rows[0][0],
+                JsonValue::Int(1),
+                "{tbl}: at apply level 3, 2-segment UInt64 DESC LIMIT 1 must return numeric max id=1, got {:?}",
+                l3_desc.rows
+            );
+        }
+
+        // 2. Node-local OPTIMIZE on a level-2 shard must sort unquoted `JsonValue::UInt` in
+        //    string order (`"10000000000000000000"` < `"9999999999999999999"`), matching v1.13.2.
+        db.custom_tables().set_multi_raft_member(true);
+        db.custom_tables().set_shard_apply_level(0, 2);
+        db.query(&format!("OPTIMIZE TABLE {tbl} FINAL"))
+            .expect("level-2 OPTIMIZE u64");
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            let l2_asc = db
+                .query(&format!("SELECT id, v FROM {tbl} ORDER BY v ASC LIMIT 1"))
+                .expect("l2 u64 asc after optimize");
+            assert_eq!(
+                l2_asc.rows[0][0],
+                JsonValue::Int(1),
+                "{tbl}: after level-2 OPTIMIZE, level-2 UInt64 ASC LIMIT 1 must return id=1 (10000000000000000000), got {:?}",
+                l2_asc.rows
+            );
+            let l2_desc_after = db
+                .query(&format!("SELECT id, v FROM {tbl} ORDER BY v DESC LIMIT 1"))
+                .expect("l2 u64 desc after optimize");
+            assert_eq!(
+                l2_desc_after.rows[0][0],
+                JsonValue::Int(2),
+                "{tbl}: after level-2 OPTIMIZE, level-2 UInt64 DESC LIMIT 1 must return id=2 (9999999999999999999), got {:?}",
+                l2_desc_after.rows
+            );
+        }
+
+        // Positive control: once shard reaches level 3, OPTIMIZE + ASC LIMIT 1 returns numeric min id=2.
+        db.custom_tables().set_shard_apply_level(0, 3);
+        db.query(&format!("OPTIMIZE TABLE {tbl} FINAL"))
+            .expect("level-3 OPTIMIZE u64");
+        {
+            let _l3 = ApplyLevelScope::enter(3);
+            let l3_asc = db
+                .query(&format!("SELECT id, v FROM {tbl} ORDER BY v ASC LIMIT 1"))
+                .expect("l3 u64 asc after optimize");
+            assert_eq!(
+                l3_asc.rows[0][0],
+                JsonValue::Int(2),
+                "{tbl}: after level-3 OPTIMIZE, level-3 UInt64 ASC LIMIT 1 must return numeric min id=2, got {:?}",
+                l3_asc.rows
+            );
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

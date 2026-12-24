@@ -8255,9 +8255,10 @@ impl TrajectDb {
             || mv_replay_invalidated_spans
             || columnar.has_deferred_gdpr_purges()
             || mv_catalog.has_legacy_invalidated_spans()?;
-        // Open-time WAL replay must honour the database's recorded Multi-Raft apply level ONLY for
-        // equal-version live replacement and global MV retraction, without entering a broad
-        // `ApplyLevelScope` that would flip unrelated level-2 gates away from dev's replay rules.
+        // Open-time rollup WAL replay honours the database's recorded Multi-Raft apply level for
+        // equal-version live replacement and global MV retraction via `LegacyEqverViewReplayGuard`,
+        // while the `has_mvs_at_open` MV replay block below enters `ApplyLevelScope::enter` at the
+        // shard's saved `replay_apply_level`.
         let _legacy_eqver_view_replay_guard =
             crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(!allow_replay_eqver);
         let replay_ingest_flags = IngestPrepFlags {
