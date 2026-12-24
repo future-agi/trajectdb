@@ -1178,12 +1178,13 @@ fn match_http_scheme_prefix(items: &[&Ast]) -> Option<usize> {
     None
 }
 
+/// Fast path for the URL host pattern that ClickBench query 28 uses, in any spelling. Other patterns use the general engine.
+///
 /// Structural AST check for URL domain extraction regexes equivalent to
 /// `^https?://(?:www\.)?([^/]+)/.*$` with replacement `\1`, `$1`, or `${1}`.
-///
 /// Inspects the parsed `LinearRegex` `Ast` directly (ignoring non-capturing `(?:...)` grouping
-/// and equivalent character classes like `[.]`) so any equivalent spelling uses the fast O(N)
-/// domain extractor and radix path, without hardcoding literal pattern strings.
+/// and equivalent character classes like `[.]`) so equivalent spellings match the O(N) domain
+/// extractor and radix path.
 pub fn is_url_domain_extract_pattern(
     pattern: &str,
     replacement: &str,

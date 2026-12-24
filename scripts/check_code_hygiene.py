@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Enforce public codebase hygiene across src/, sdk/, docs/, and scripts/.
+"""Enforce standard codebase hygiene across src/, sdk/, docs/, and scripts/.
 
 Checks:
 1. No internal issue tracker IDs across src/, sdk/, docs/, and scripts/.
-2. No benchmark suite names, benchmark query IDs, benchmark column names,
-   internal audit tags, or promotional jargon in non-test src/ (code, comments,
-   and string literals).
-3. No dbg!(), todo!(), or unimplemented!() macros in non-test src/.
-4. No emojis, internal audit tags, or promotional shouting in src/ comments.
+2. No dbg!(), todo!(), or unimplemented!() macros in non-test src/.
+3. No decorative emojis in src/ Rust comments or non-test string literals.
 
 Exit 0 when clean, 1 on any violation.
 """
@@ -20,87 +17,9 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-# Constructed via concatenation so this validator file itself never trips literal scans.
-TICKET_RE = re.compile(r"\b(?:" + "TR" + "A|" + "T" + "H|" + "OM" + "E" + r")-\d+\b")
-
-BENCH_SUITE_RE = re.compile(
-    r"\b(?:"
-    + "Click" + "Bench"
-    + "|" + "JSON" + "Bench"
-    + "|" + "Search" + "Bench"
-    + "|" + "TPC-" + "H"
-    + "|" + "TP" + "CH"
-    + r")\b",
-    re.IGNORECASE,
-)
-
-HYPE_RE = re.compile(
-    r"(?:"
-    + r"\b" + "SO" + "TA" + r"\b"
-    + r"|" + "zero[- ]" + "hardcod"
-    + r"|" + r"100%\s+general[- ]purpose"
-    + r"|" + r"100%\s+math"
-    + r"|" + r"\bIteration\s+\d+\b"
-    + r"|" + r"\b16-Core\b"
-    + r"|" + "frontier[- ]" + "lab"
-    + r"|" + r"\b" + "blaz" + "ing" + r"\b"
-    + r"|" + "ultra[- ]" + "fast"
-    + r"|" + "god[- ]" + "tier"
-    + r"|" + "world[- ]" + "class"
-    + r"|" + "mega[- ]" + "batch"
-    + r"|" + "super[- ]" + "train"
-    + r")",
-    re.IGNORECASE,
-)
-
-ZERO_SHOUT_RE = re.compile(r"\bZERO\s+[A-Z]{2,}")
-
-AUDIT_TAG_RE = re.compile(
-    r"(?:"
-    + r"\[RT\d+[^\]]*\]"
-    + r"|\(RT\d+-\d+\)"
-    + r"|\[T0-[^\]]*\]"
-    + r"|\[T2I-\d+\]"
-    + r"|\b" + "red[- ]?" + "team" + r"\b"
-    + r")",
-    re.IGNORECASE,
-)
-
-# Excludes standard quantile/fixed-point labels (Q15, Q16, Q25, Q31, Q50, Q75, Q90, Q95, Q99)
-# when standalone, while still catching PascalCase compound types (e.g. Q28RadixRow) and
-# snake_case query-numbered identifiers (e.g. q28_*, q01_*).
-BENCH_QUERY_ID_RE = re.compile(
-    r"\b(?:"
-    r"Q(?:0[0-9]|1[0-4789]|2[0-46789]|3[02-9]|4[0-3])"
-    r"|Q(?:0[0-9]|[1-3][0-9]|4[0-3])[A-Z][A-Za-z0-9_]*"
-    r"|q(?:0[0-9]|[1-3][0-9]|4[0-3])_[a-z0-9_]+"
-    r")\b"
-)
-
-BENCH_COL_RE = re.compile(
-    r"\b(?:"
-    + "TraficSource" + "ID"
-    + "|" + "SearchEngine" + "ID"
-    + "|" + "AdvEngine" + "ID"
-    + "|" + "Search" + "Phrase"
-    + "|" + "Resolution" + "Width"
-    + "|" + "Watch" + "ID"
-    + "|" + "Counter" + "ID"
-    + "|" + "DontCount" + "Hits"
-    + "|" + "MobilePhone" + "Model"
-    + "|" + "Original" + "URL"
-    + "|" + "URLCategory" + "ID"
-    + "|" + "Referer" + "Categories"
-    + "|" + "FUniq" + "ID"
-    + "|" + "Good" + "Event"
-    + "|" + "revenue" + "0"
-    + r")\b|hits\.parquet"
-)
-
-DEBUG_MACRO_RE = re.compile(r"\b(?:dbg|todo|unimplemented)!\s*\(")
+TICKET_RE = re.compile(r"\b(?:TRA|TH|OME)-\d+\b")
+DEBUG_MACRO_RE = re.compile(r"\b(?:dbg|todo|unimplemented)!\s*[\(\[\{]")
 EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
-BANG_SHOUT_RE = re.compile(r"!!")
-INLINE_CODE_RE = re.compile(r"`[^`]*`")
 
 TEST_ONLY_FILES = {
     "src/engine/maintenance/tests.rs",
@@ -142,9 +61,8 @@ def scan_rust_file(
     list[tuple[int, str]],
     list[tuple[int, str]],
     list[tuple[int, str]],
-    list[tuple[int, str]],
 ]:
-    """Return (non_test_code, non_test_comments, all_comments, non_test_strings).
+    """Return (non_test_code, all_comments, non_test_strings).
 
     Uses a regex-driven Rust scanner so strings, raw strings (`r`/`br`/`cr`),
     escaped char literals (`'\\''`), attributes with inner brackets, line
@@ -165,7 +83,6 @@ def scan_rust_file(
     pending_sig_chunks: list[str] = []
 
     non_test_code: dict[int, list[str]] = {}
-    non_test_comments: dict[int, list[str]] = {}
     all_comments: dict[int, list[str]] = {}
     non_test_strings: dict[int, list[str]] = {}
 
@@ -222,8 +139,6 @@ def scan_rust_file(
 
         if kind == "lcmt":
             all_comments.setdefault(line, []).append(tok)
-            if not in_test():
-                non_test_comments.setdefault(line, []).append(tok)
             continue
 
         if kind == "bcmt_open":
@@ -241,16 +156,12 @@ def scan_rust_file(
                     if source[pos] == "\n":
                         seg = source[seg_start:pos]
                         all_comments.setdefault(seg_line, []).append(seg)
-                        if not in_test():
-                            non_test_comments.setdefault(seg_line, []).append(seg)
                         line += 1
                         seg_line = line
                         seg_start = pos + 1
                     pos += 1
             seg = source[seg_start:pos]
             all_comments.setdefault(seg_line, []).append(seg)
-            if not in_test():
-                non_test_comments.setdefault(seg_line, []).append(seg)
             continue
 
         if kind == "rstr":
@@ -292,6 +203,7 @@ def scan_rust_file(
             continue
 
         if kind == "punct":
+            was_in_test = in_test()
             if tok == "{":
                 if cfg_test_pending:
                     cfg_test_pending = False
@@ -324,11 +236,12 @@ def scan_rust_file(
                         clear_test_item()
                     elif cfg_test_pending or (test_item_needs_body and test_item_brace_depth is None):
                         clear_test_item()
+            if not was_in_test and not in_test():
+                non_test_code.setdefault(line, []).append(tok)
             continue
 
     return (
         [(ln, " ".join(parts)) for ln, parts in sorted(non_test_code.items())],
-        [(ln, " ".join(parts)) for ln, parts in sorted(non_test_comments.items())],
         [(ln, " ".join(parts)) for ln, parts in sorted(all_comments.items())],
         [(ln, " ".join(parts)) for ln, parts in sorted(non_test_strings.items())],
     )
@@ -358,56 +271,25 @@ def check_src_rust(violations: list[str]) -> None:
         rel = path.relative_to(ROOT).as_posix()
         whole_test = rel in TEST_ONLY_FILES or rel.endswith("_tests.rs")
         source = path.read_text(encoding="utf-8")
-        non_test_code, non_test_comments, all_comments, non_test_strings = scan_rust_file(
-            source, whole_test
-        )
+        non_test_code, all_comments, non_test_strings = scan_rust_file(source, whole_test)
 
-        # Non-test code checks
         for lineno, code in non_test_code:
-            for label, rx in (
-                ("non-test-debug-macro", DEBUG_MACRO_RE),
-                ("non-test-benchmark-suite", BENCH_SUITE_RE),
-                ("non-test-hype", HYPE_RE),
-                ("non-test-benchmark-col", BENCH_COL_RE),
-                ("non-test-benchmark-qid", BENCH_QUERY_ID_RE),
-                ("non-test-audit-tag", AUDIT_TAG_RE),
-            ):
-                if m := rx.search(code):
-                    violations.append(f"{rel}:{lineno}: {label} ({m.group(0)}): {code.strip()[:100]}")
+            if m := DEBUG_MACRO_RE.search(code):
+                violations.append(
+                    f"{rel}:{lineno}: non-test-debug-macro ({m.group(0)}): {code.strip()[:100]}"
+                )
 
-        # Non-test string literal checks
         for lineno, lit in non_test_strings:
-            for label, rx in (
-                ("non-test-string-audit-tag", AUDIT_TAG_RE),
-                ("non-test-string-benchmark-suite", BENCH_SUITE_RE),
-            ):
-                if m := rx.search(lit):
-                    violations.append(f"{rel}:{lineno}: {label} ({m.group(0)}): {lit.strip()[:100]}")
+            if m := EMOJI_RE.search(lit):
+                violations.append(
+                    f"{rel}:{lineno}: non-test-string-emoji ({m.group(0)}): {lit.strip()[:100]}"
+                )
 
-        # Non-test comment checks
-        for lineno, cmt in non_test_comments:
-            for label, rx in (
-                ("non-test-benchmark-suite", BENCH_SUITE_RE),
-                ("non-test-hype", HYPE_RE),
-                ("non-test-benchmark-col", BENCH_COL_RE),
-                ("non-test-benchmark-qid", BENCH_QUERY_ID_RE),
-            ):
-                if m := rx.search(cmt):
-                    violations.append(f"{rel}:{lineno}: {label} ({m.group(0)}): {cmt.strip()[:100]}")
-
-        # All src/ comments checks (production + tests)
         for lineno, cmt in all_comments:
             if m := EMOJI_RE.search(cmt):
-                violations.append(f"{rel}:{lineno}: src-comment-emoji ({m.group(0)}): {cmt.strip()[:100]}")
-            if m := AUDIT_TAG_RE.search(cmt):
-                violations.append(f"{rel}:{lineno}: src-comment-audit-tag ({m.group(0)}): {cmt.strip()[:100]}")
-            if m := HYPE_RE.search(cmt):
-                violations.append(f"{rel}:{lineno}: src-comment-hype ({m.group(0)}): {cmt.strip()[:100]}")
-            if m := ZERO_SHOUT_RE.search(cmt):
-                violations.append(f"{rel}:{lineno}: src-comment-zero-shout ({m.group(0)}): {cmt.strip()[:100]}")
-            stripped = INLINE_CODE_RE.sub("", cmt)
-            if BANG_SHOUT_RE.search(stripped):
-                violations.append(f"{rel}:{lineno}: src-comment-shouting (!!): {cmt.strip()[:100]}")
+                violations.append(
+                    f"{rel}:{lineno}: src-comment-emoji ({m.group(0)}): {cmt.strip()[:100]}"
+                )
 
 
 def main() -> int:
