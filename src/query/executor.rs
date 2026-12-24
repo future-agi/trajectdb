@@ -13898,6 +13898,11 @@ fn execute_statement_inner_body(
                 def = def
                     .with_owner_role(caller.role_name.clone())
                     .with_tenant_scope(caller.tenant_scope.clone());
+                if custom_owned_by_caller
+                    && crate::cluster::apply_level::mv_owned_custom_scope_active()
+                {
+                    def = def.with_source_owned_by_owner(true);
+                }
                 // Require admin privileges to create an unscoped MV over built-in/shared tables
                 // whenever RLS is active in the database (no multi-tenant bypass via unscoped MV!).
                 if def.tenant_scope.is_none()

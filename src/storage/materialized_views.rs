@@ -1375,6 +1375,8 @@ pub struct MaterializedViewDef {
     pub rls_filters: Vec<(String, String)>,
     /// Optional constant-literal `ARRAY JOIN ['k1', 'k2', ...] AS alias` expansions (`021_dashboard_attr_rollup`).
     pub const_array_joins: Vec<(String, Vec<String>)>,
+    /// True when the source custom table is owned by the same role/tenant that created this MV.
+    pub source_owned_by_owner: bool,
 }
 
 const CUSTOM_MV_TENANT_COLS: &[&str] = &[
@@ -1479,6 +1481,7 @@ impl MaterializedViewDef {
             tenant_scope: None,
             rls_filters: Vec::new(),
             const_array_joins: Vec::new(),
+            source_owned_by_owner: false,
         }
     }
 
@@ -1528,6 +1531,11 @@ impl MaterializedViewDef {
 
     pub fn with_rls_filters(mut self, rls_filters: Vec<(String, String)>) -> Self {
         self.rls_filters = rls_filters;
+        self
+    }
+
+    pub fn with_source_owned_by_owner(mut self, owned: bool) -> Self {
+        self.source_owned_by_owner = owned;
         self
     }
 
@@ -1706,7 +1714,10 @@ impl MaterializedViewDef {
             let has_tenant_col = row
                 .keys()
                 .any(|k| CUSTOM_MV_TENANT_COLS.iter().any(|tc| k.eq_ignore_ascii_case(tc)));
-            if has_tenant_col || self.rls_filters.is_empty() {
+            let exempt_owned_no_tenant_col = self.source_owned_by_owner
+                && !has_tenant_col
+                && crate::cluster::apply_level::mv_owned_custom_scope_active();
+            if !exempt_owned_no_tenant_col && (has_tenant_col || self.rls_filters.is_empty()) {
                 let matched_tenant =
                     json_map_ci_matches_any(row, CUSTOM_MV_TENANT_COLS, expected_tenant);
                 if !matched_tenant {
@@ -1931,6 +1942,9 @@ impl MaterializedViewDef {
                 ),
             );
         }
+        if self.source_owned_by_owner {
+            m.insert("source_owned_by_owner".into(), JsonValue::Bool(true));
+        }
         JsonValue::Object(m)
     }
 
@@ -2008,6 +2022,10 @@ impl MaterializedViewDef {
                 }
             }
         }
+        let source_owned_by_owner = v
+            .get("source_owned_by_owner")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         Ok(Self {
             name,
             source_table,
@@ -2020,6 +2038,7 @@ impl MaterializedViewDef {
             tenant_scope,
             rls_filters,
             const_array_joins,
+            source_owned_by_owner,
         })
     }
 }
