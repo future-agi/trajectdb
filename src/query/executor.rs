@@ -63,6 +63,14 @@ mod vector_topk;
 mod similarity;
 pub(crate) use similarity::partial_scope_active as similar_to_partial_scope_active;
 pub use similarity::SimilarToPartialScope;
+pub use vector_topk::{
+    MAX_REPORTED_VECTOR_WIDTHS, VECTOR_WIDTH_REPORT_HEADER, VectorWidthReport, WidthReportScope,
+    parse_vector_width_report_header,
+};
+pub(crate) use vector_topk::{
+    check_or_report_vector_widths, current_width_report, format_vector_width_mismatch_msg,
+    vector_width_report_scope_active,
+};
 #[cfg(test)]
 pub(crate) use similarity::note_partial_skip_for_test as note_similar_to_partial_skip_for_test;
 mod rank_fusion;
@@ -347,6 +355,8 @@ pub struct QueryExecutionContext {
     pub live_view_cache: Arc<std::sync::Mutex<HashMap<String, Arc<QueryResult>>>>,
     /// Per-query execution statistics shared by every clone of this context (`TRA-84`, `TRA-8`).
     pub exec_stats: Arc<QueryExecStats>,
+    /// Shared collector for unmatched vector query widths when serving a coordinator `TDBR` read.
+    pub vector_width_report: Option<Arc<std::sync::Mutex<VectorWidthReport>>>,
 }
 
 /// Per-query execution statistics, shared by every clone of one [`QueryExecutionContext`] so a
@@ -494,6 +504,7 @@ impl QueryExecutionContext {
             lww_scan_used: None,
             live_view_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             exec_stats: Arc::new(QueryExecStats::default()),
+            vector_width_report: None,
         }
     }
 
@@ -131505,17 +131516,14 @@ fn try_execute_cbo_hybrid_search(
                     }
                 }
             }
-            if visible_matched_w == 0 && !visible_mismatched_dims.is_empty() {
-                let dims_list: Vec<String> = visible_mismatched_dims
-                    .iter()
-                    .map(usize::to_string)
-                    .collect();
+            if let Err(err) = check_or_report_vector_widths(
+                qvec.len(),
+                visible_matched_w,
+                &visible_mismatched_dims,
+                qctx,
+            ) {
                 qctx.release_memory(allowed_ids_bytes);
-                return Err(DbError::InvalidArgument(format!(
-                    "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
-                    qvec.len(),
-                    dims_list.join(", ")
-                )));
+                return Err(err);
             }
             if visible_matched_w > 0 && visible_mismatched_rows > 0 {
                 let total_with_vec = visible_matched_w.saturating_add(visible_mismatched_rows);

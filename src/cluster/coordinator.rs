@@ -14300,6 +14300,55 @@ struct ShardQueryPayload {
     segments_pruned: i64,
     text_output: Option<String>,
     no_cache: bool,
+    vector_width_report: Option<(usize, Vec<usize>)>,
+}
+
+fn stmt_is_limit_zero(stmt: Option<&crate::query::ast::Statement>) -> bool {
+    match stmt {
+        Some(crate::query::ast::Statement::Select(sel)) => sel.limit == Some(0),
+        Some(crate::query::ast::Statement::SetOp { limit, .. }) => *limit == Some(0),
+        Some(crate::query::ast::Statement::ExplainAnalyze(inner)) => {
+            stmt_is_limit_zero(Some(inner.as_ref()))
+        }
+        _ => false,
+    }
+}
+
+/// Evaluate shard vector width reports after fan-out. Returns HTTP 400 with all observed widths
+/// only when at least one shard listed a non-matching width, every shard without the width header
+/// returned zero rows, and the query is not `LIMIT 0`.
+fn check_distributed_vector_width_reports<'a>(
+    payloads: impl Iterator<Item = &'a ShardQueryPayload>,
+    is_limit_zero: bool,
+) -> std::result::Result<(), (u16, String)> {
+    if is_limit_zero {
+        return Ok(());
+    }
+    let mut query_dim: Option<usize> = None;
+    let mut observed_widths = std::collections::BTreeSet::<usize>::new();
+    let mut any_unreported_with_rows = false;
+    for p in payloads {
+        if let Some((qdim, ref widths)) = p.vector_width_report {
+            if query_dim.is_none() {
+                query_dim = Some(qdim);
+            }
+            for &w in widths {
+                observed_widths.insert(w);
+            }
+        } else if p.rows.len() > 0 {
+            any_unreported_with_rows = true;
+        }
+    }
+    if let Some(qdim) = query_dim
+        && !observed_widths.is_empty()
+        && !any_unreported_with_rows
+    {
+        return Err((
+            400,
+            crate::query::executor::format_vector_width_mismatch_msg(qdim, &observed_widths),
+        ));
+    }
+    Ok(())
 }
 
 /// Encode tabular query results directly into TrajectDB's compact internal binary frame (`TDBR`).
@@ -14680,6 +14729,7 @@ fn decode_tdbr_with_opts(
         segments_pruned: segments_pruned.min(i64::MAX as u64) as i64,
         text_output: None,
         no_cache: false,
+        vector_width_report: None,
     })
 }
 
@@ -14782,6 +14832,7 @@ fn decode_shard_query_response_raw(
                 segments_pruned,
                 text_output: None,
                 no_cache: false,
+                vector_width_report: None,
             });
         }
     }
@@ -14939,6 +14990,7 @@ fn decode_shard_query_response_opts(
         segments_pruned,
         text_output,
         no_cache: false,
+        vector_width_report: None,
     })
 }
 
@@ -17376,6 +17428,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     } else {
         None
     };
+    let is_limit_zero = stmt_is_limit_zero(parsed_stmt.as_ref());
     let parsed_set_op_trailing = match parsed_stmt.as_ref() {
         Some(crate::query::ast::Statement::SetOp {
             order_by,
@@ -18202,7 +18255,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         if let Some(ex_hdr) = exclude_by_shard.get(&shard_id) {
             eff_hdrs.push(("X-TrajectDB-Exclude-Migrated-To".into(), ex_hdr.clone()));
         }
-        let (code, no_cache, rbody) = if !is_read_only_select
+        let (code, no_cache, width_report, rbody) = if !is_read_only_select
             && !is_prove_erasure
             && !sql_text.is_empty()
             && state.multi_raft_router.is_some()
@@ -18222,7 +18275,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 let st = if msg.contains("413") { 413 } else { 503 };
                 (st, msg)
             })?;
-            (c, false, rb)
+            (c, false, None, rb)
         } else if use_readers {
             let ordered_eps = if is_read_only_select && state.multi_raft_router.is_some() {
                 Some(leader_first_read_endpoints(state, shard_id, writer_eps))
@@ -18250,7 +18303,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             let shard_no_cache = resp_hdrs
                 .get("x-trajectdb-no-coord-cache")
                 .is_some_and(|v| v.trim() == "1");
-            (c, shard_no_cache, rb)
+            let shard_width_report = resp_hdrs
+                .get("x-trajectdb-vector-widths")
+                .and_then(|v| crate::query::executor::parse_vector_width_report_header(v));
+            (c, shard_no_cache, shard_width_report, rb)
         } else {
             // Preserve `allow_in_flight_retry = is_read_only_select || is_prove_erasure` so
             // non-read-only SQL on coordinators without a Multi-Raft router never fails over
@@ -18280,7 +18336,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             let shard_no_cache = resp_hdrs
                 .get("x-trajectdb-no-coord-cache")
                 .is_some_and(|v| v.trim() == "1");
-            (c, shard_no_cache, rb)
+            let shard_width_report = resp_hdrs
+                .get("x-trajectdb-vector-widths")
+                .and_then(|v| crate::query::executor::parse_vector_width_report_header(v));
+            (c, shard_no_cache, shard_width_report, rb)
         };
         if !(200..300).contains(&code) {
             return Err((
@@ -18299,6 +18358,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             raw_tdbr_expected_cols,
         )?;
         payload.no_cache = no_cache;
+        payload.vector_width_report = width_report;
         Ok(payload)
     };
 
@@ -18428,6 +18488,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             total_pruned += p.segments_pruned;
             shard_vals.push((shard_id, p));
         }
+        check_distributed_vector_width_reports(
+            shard_vals.iter().map(|(_, p)| p),
+            is_limit_zero,
+        )?;
 
         if emode == ExplainMode::Estimate {
             let cols = vec![
@@ -18546,6 +18610,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         any_no_cache |= p.no_cache;
         payloads.push(p);
     }
+    check_distributed_vector_width_reports(payloads.iter(), is_limit_zero)?;
 
     // Two-phase / N-tier Dremel distributed re-aggregation:
     // Fast Path A: Zero-Copy Direct-from-TDBR Streaming Reducer (C4, C7, C8 — ZERO per-row heap allocs!).

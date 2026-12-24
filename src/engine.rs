@@ -34973,6 +34973,7 @@ impl TrajectDb {
                         >= crate::cluster::apply_level::APPLY_LEVEL_MAX
                     && !crate::cluster::apply_level::capture_apply_context().is_active()
                     && !crate::query::executor::similar_to_partial_scope_active()
+                    && !crate::query::executor::vector_width_report_scope_active()
                     && exclude_migrated_ring.is_none()
                     && cache_enabled
                     && start_quiescent
@@ -35089,6 +35090,24 @@ impl TrajectDb {
                 }
                 if let Some(flag) = lww_scan_used {
                     qctx = qctx.with_lww_scan_used(flag);
+                }
+                let can_report_vector_widths = matches!(
+                    &stmt,
+                    crate::query::ast::Statement::Select(_)
+                        | crate::query::ast::Statement::SetOp { .. }
+                ) || matches!(
+                    &stmt,
+                    crate::query::ast::Statement::ExplainAnalyze(inner)
+                        if matches!(
+                            inner.as_ref(),
+                            crate::query::ast::Statement::Select(_)
+                                | crate::query::ast::Statement::SetOp { .. }
+                        )
+                );
+                if can_report_vector_widths
+                    && let Some(report) = crate::query::executor::current_width_report()
+                {
+                    qctx.vector_width_report = Some(report);
                 }
                 // Derive query_log text strictly from the parsed AST (including through EXPLAIN / EXPLAIN ANALYZE
                 // wrappers!) for credential-bearing statements so NO lexer syntax can leak secrets into `query_log`.

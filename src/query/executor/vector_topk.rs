@@ -5,7 +5,185 @@ use crate::storage::fulltext::{
 };
 use crate::storage::ivf_vector::IvfVectorIndex;
 use crate::storage::merkle_dag::MerkleReadHandle;
-use std::collections::BinaryHeap;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, BinaryHeap};
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex};
+
+/// HTTP response header carrying unmatched vector query width observations from a shard to the
+/// coordinator when the shard executes a `SELECT` or `EXPLAIN ANALYZE` over `TDBR`.
+pub const VECTOR_WIDTH_REPORT_HEADER: &str = "X-TrajectDB-Vector-Widths";
+
+/// Maximum number of distinct stored embedding widths listed in [`VECTOR_WIDTH_REPORT_HEADER`].
+pub const MAX_REPORTED_VECTOR_WIDTHS: usize = 64;
+
+/// Per-query record of unmatched vector query width observations on a single shard.
+#[derive(Debug, Default, Clone)]
+pub struct VectorWidthReport {
+    /// Query vector dimension when a vector ranking query saw zero matching-width visible
+    /// embeddings on this shard (even if no visible row held an embedding at all).
+    pub query_dim: Option<usize>,
+    /// Up to [`MAX_REPORTED_VECTOR_WIDTHS`] distinct non-matching visible embedding widths.
+    pub widths: BTreeSet<usize>,
+}
+
+impl VectorWidthReport {
+    pub(crate) fn note_unmatched(&mut self, query_dim: usize, mismatched_dims: &BTreeSet<usize>) {
+        if self.query_dim.is_none() {
+            self.query_dim = Some(query_dim);
+        }
+        for &d in mismatched_dims {
+            if self.widths.len() >= MAX_REPORTED_VECTOR_WIDTHS {
+                break;
+            }
+            self.widths.insert(d);
+        }
+    }
+
+    /// Render `query=<dim>;widths=<d1,d2,...>` if an unmatched query was recorded.
+    pub fn format_header_value(&self) -> Option<String> {
+        let qdim = self.query_dim?;
+        let widths: Vec<String> = self
+            .widths
+            .iter()
+            .take(MAX_REPORTED_VECTOR_WIDTHS)
+            .map(usize::to_string)
+            .collect();
+        Some(format!("query={qdim};widths={}", widths.join(",")))
+    }
+}
+
+/// Parse `query=<dim>;widths=<d1,d2,...>` from [`VECTOR_WIDTH_REPORT_HEADER`].
+pub fn parse_vector_width_report_header(raw: &str) -> Option<(usize, Vec<usize>)> {
+    let mut query_dim: Option<usize> = None;
+    let mut widths: Vec<usize> = Vec::new();
+    let mut saw_widths = false;
+    for part in raw.trim().split(';') {
+        let part = part.trim();
+        if let Some(q) = part.strip_prefix("query=") {
+            let parsed = q.trim().parse::<usize>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            query_dim = Some(parsed);
+        } else if let Some(w) = part.strip_prefix("widths=") {
+            saw_widths = true;
+            let trimmed = w.trim();
+            if !trimmed.is_empty() {
+                for tok in trimmed.split(',') {
+                    if widths.len() >= MAX_REPORTED_VECTOR_WIDTHS {
+                        break;
+                    }
+                    let d = tok.trim().parse::<usize>().ok()?;
+                    if d > 0 && !widths.contains(&d) {
+                        widths.push(d);
+                    }
+                }
+            }
+        }
+    }
+    if saw_widths {
+        query_dim.map(|q| (q, widths))
+    } else {
+        None
+    }
+}
+
+thread_local! {
+    static WIDTH_REPORT_SCOPE: RefCell<Option<Arc<Mutex<VectorWidthReport>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Thread-scoped collector for shard-level vector width reporting on `TDBR` HTTP reads.
+///
+/// Built on the same thread-local pattern as [`super::SimilarToPartialScope`]: while active on
+/// a shard thread, `SELECT` (and `EXPLAIN ANALYZE` of a `SELECT`) queries skip the shard query
+/// cache and record unmatched vector query widths instead of failing the individual shard with
+/// HTTP 400, returning normal rows alongside [`VECTOR_WIDTH_REPORT_HEADER`].
+pub struct WidthReportScope {
+    report: Arc<Mutex<VectorWidthReport>>,
+    previous: Option<Arc<Mutex<VectorWidthReport>>>,
+    _thread_bound: PhantomData<*const ()>,
+}
+
+impl WidthReportScope {
+    /// Enable shard vector width reporting on the current thread until this guard is dropped.
+    pub fn enter() -> Self {
+        let report = Arc::new(Mutex::new(VectorWidthReport::default()));
+        let previous = WIDTH_REPORT_SCOPE.with(|s| s.replace(Some(Arc::clone(&report))));
+        Self {
+            report,
+            previous,
+            _thread_bound: PhantomData,
+        }
+    }
+
+    /// Format the [`VECTOR_WIDTH_REPORT_HEADER`] value if an unmatched vector query was recorded.
+    pub fn header_value(&self) -> Option<String> {
+        self.report
+            .lock()
+            .ok()
+            .and_then(|r| r.format_header_value())
+    }
+}
+
+impl Drop for WidthReportScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        WIDTH_REPORT_SCOPE.with(|s| *s.borrow_mut() = previous);
+    }
+}
+
+/// `true` while a [`WidthReportScope`] is active on this thread.
+pub(crate) fn vector_width_report_scope_active() -> bool {
+    WIDTH_REPORT_SCOPE.with(|s| s.borrow().is_some())
+}
+
+/// Clone the innermost [`WidthReportScope`] report handle on this thread, if active.
+pub(crate) fn current_width_report() -> Option<Arc<Mutex<VectorWidthReport>>> {
+    WIDTH_REPORT_SCOPE.with(|s| s.borrow().as_ref().map(Arc::clone))
+}
+
+/// Format the standard vector query dimension mismatch error message.
+pub(crate) fn format_vector_width_mismatch_msg(
+    query_dim: usize,
+    mismatched_dims: &BTreeSet<usize>,
+) -> String {
+    let dims_list: Vec<String> = mismatched_dims.iter().map(usize::to_string).collect();
+    format!(
+        "vector query dimension {query_dim} does not match any visible stored embedding (available dimensions: [{}])",
+        dims_list.join(", ")
+    )
+}
+
+/// Unified vector query width check shared across windowed RRF, top-k snapshot, and CBO prefilter
+/// routes. When `qctx.vector_width_report` is attached and zero visible rows matched `query_dim`,
+/// records the unmatched query width and observed dimensions (empty if no visible row held an
+/// embedding) and returns `Ok(())` so normal rows can be returned to the coordinator. Without a
+/// report, raises `DbError::InvalidArgument` whenever another stored width was visible.
+pub(crate) fn check_or_report_vector_widths(
+    query_dim: usize,
+    matched_rows: usize,
+    mismatched_dims: &BTreeSet<usize>,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    if matched_rows > 0 {
+        return Ok(());
+    }
+    if let Some(ref report_arc) = qctx.vector_width_report {
+        if let Ok(mut report) = report_arc.lock() {
+            report.note_unmatched(query_dim, mismatched_dims);
+        }
+        return Ok(());
+    }
+    if !mismatched_dims.is_empty() {
+        return Err(DbError::InvalidArgument(format_vector_width_mismatch_msg(
+            query_dim,
+            mismatched_dims,
+        )));
+    }
+    Ok(())
+}
 
 type Id = (TraceId, SpanId);
 type Position = (usize, usize);
@@ -1107,18 +1285,16 @@ impl Snapshot {
                 }
                 Ok(())
             })?;
-            if visible_matched_width.get() == 0 && !visible_mismatched_widths.borrow().is_empty() {
-                let dims_list: Vec<String> = visible_mismatched_widths
-                    .borrow()
-                    .iter()
-                    .map(usize::to_string)
-                    .collect();
-                qctx.release_memory(fusion.charged());
-                return Err(DbError::InvalidArgument(format!(
-                    "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
+            if qctx.vector_width_report.is_none()
+                && let Err(err) = check_or_report_vector_widths(
                     qvec.len(),
-                    dims_list.join(", ")
-                )));
+                    visible_matched_width.get(),
+                    &visible_mismatched_widths.borrow(),
+                    qctx,
+                )
+            {
+                qctx.release_memory(fusion.charged());
+                return Err(err);
             }
             if fusion.needs_count() {
                 record_width_stats.set(false);
@@ -1275,14 +1451,7 @@ impl Snapshot {
         let matched_w = visible_matched_width.get();
         let mismatched_w = visible_mismatched_rows.get();
         let mismatched_dims = visible_mismatched_widths.into_inner();
-        if matched_w == 0 && !mismatched_dims.is_empty() {
-            let dims_list: Vec<String> = mismatched_dims.iter().map(usize::to_string).collect();
-            return Err(DbError::InvalidArgument(format!(
-                "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
-                qvec.len(),
-                dims_list.join(", ")
-            )));
-        }
+        check_or_report_vector_widths(qvec.len(), matched_w, &mismatched_dims, qctx)?;
         let extra_json = if matched_w > 0 && mismatched_w > 0 {
             let total_with_vec = matched_w.saturating_add(mismatched_w);
             let mut meta = std::collections::BTreeMap::new();
