@@ -60553,9 +60553,7 @@ mod tests {
     #[test]
     fn multiraft_level1_to_level2_non_finite_mv_upgrade_without_restart_matches_restarted_replica()
     {
-        use crate::cluster::apply_level::{
-            APPLY_LEVEL_MAX, APPLY_LEVEL_MIN,
-        };
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
         use crate::storage::materialized_views::MvFilter;
 
         let dir = temp_dir("mr_lvl1_to_lvl2_mv_snap_parity");
@@ -63359,7 +63357,10 @@ mod tests {
         //    source table does not exist must return PermissionDenied (403) to a non-owner rather
         //    than leaking the missing source table name via NotFound (404).
         assert!(group.maybe_propose_apply_level_adoption().unwrap());
-        assert_eq!(group.apply_level(), crate::cluster::apply_level::APPLY_LEVEL_MAX);
+        assert_eq!(
+            group.apply_level(),
+            crate::cluster::apply_level::APPLY_LEVEL_MAX
+        );
 
         group.db.query("CREATE ROLE owner_role").unwrap();
         group.db.query("GRANT ALL ON * TO owner_role").unwrap();
