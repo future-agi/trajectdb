@@ -11,7 +11,7 @@
 //!   never emitted in `Debug` or `to_json()`), with fail-closed KMS AEAD encryption (`0600`)
 //!   on disk whenever credentials are persisted.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2468,14 +2468,24 @@ impl KafkaWireClient {
             base_timeout,
         };
         if let Some(ref creds) = cfg.sasl_plain {
-            let mechs = client.sasl_handshake_with_io("PLAIN", Some(eff_deadline), cancel)?;
+            let map_sasl_err = |e: DbError| match e {
+                DbError::Timeout(_) | DbError::QueryCancelled(_) | DbError::PermissionDenied(_) => e,
+                other => DbError::PermissionDenied(format!(
+                    "Kafka SASL authentication failed: {other}"
+                )),
+            };
+            let mechs = client
+                .sasl_handshake_with_io("PLAIN", Some(eff_deadline), cancel)
+                .map_err(map_sasl_err)?;
             if !mechs.iter().any(|m| m.eq_ignore_ascii_case("PLAIN")) {
                 return Err(DbError::PermissionDenied(format!(
                     "Kafka broker does not advertise SASL/PLAIN (supported: {:?})",
                     mechs
                 )));
             }
-            client.sasl_authenticate_plain_with_io(creds, Some(eff_deadline), cancel)?;
+            client
+                .sasl_authenticate_plain_with_io(creds, Some(eff_deadline), cancel)
+                .map_err(map_sasl_err)?;
         }
         // Restore OS socket timeouts to the configured `base_timeout` so a short connect
         // deadline slice never leaves a pooled socket permanently truncated.
@@ -3367,6 +3377,103 @@ struct CoordinatorConnectCtx<'a> {
     base_cfg: &'a KafkaClientConfig,
     tls_cfg: Option<&'a TlsClientConfig>,
     deadline: Option<Instant>,
+    round_id: u64,
+    own_try_min: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KafkaBrokerFailureAction {
+    /// Confirmed network failure for a specific broker (connect refused / unreachable / full-try timeout).
+    MarkBroker,
+    /// Source round time budget expired before the broker had a full try of its own: mark nothing
+    /// and report the partition as `deferred`.
+    RoundBudgetExhausted,
+    /// Login/SASL, TLS, policy, configuration, protocol error, or local disk error: never mark a broker.
+    SourceOrLocalOnly,
+}
+
+/// Minimum wall-clock wait a single broker call must receive before a timeout is attributed to
+/// that broker rather than to the source's overall poll-round time budget.
+fn broker_own_try_min_for_budget(budget: Duration) -> Duration {
+    let capped = budget.min(Duration::from_millis(2_500));
+    let sixty_pct_ms = ((capped.as_millis() as u64) * 3) / 5;
+    Duration::from_millis(sixty_pct_ms.clamp(120, 1_500))
+}
+
+fn classify_kafka_broker_failure(
+    err: &DbError,
+    call_started: Instant,
+    own_try_min: Duration,
+    round_deadline: Option<Instant>,
+) -> KafkaBrokerFailureAction {
+    match err {
+        DbError::PermissionDenied(_)
+        | DbError::InvalidArgument(_)
+        | DbError::Codec(_)
+        | DbError::PayloadTooLarge(_)
+        | DbError::Storage(_)
+        | DbError::LockPoisoned(_)
+        | DbError::QueryCancelled(_)
+        | DbError::NotFound(_) => KafkaBrokerFailureAction::SourceOrLocalOnly,
+        DbError::Timeout(msg) => {
+            if msg.contains("poll time budget exhausted") {
+                return KafkaBrokerFailureAction::RoundBudgetExhausted;
+            }
+            let budget_given = round_deadline.map(|dl| dl.saturating_duration_since(call_started));
+            let elapsed = call_started.elapsed();
+            if budget_given.is_some_and(|b| b < own_try_min)
+                || (round_deadline.is_some_and(|dl| Instant::now() >= dl) && elapsed < own_try_min)
+            {
+                KafkaBrokerFailureAction::RoundBudgetExhausted
+            } else {
+                KafkaBrokerFailureAction::MarkBroker
+            }
+        }
+        DbError::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                let budget_given =
+                    round_deadline.map(|dl| dl.saturating_duration_since(call_started));
+                let elapsed = call_started.elapsed();
+                if budget_given.is_some_and(|b| b < own_try_min)
+                    || (round_deadline.is_some_and(|dl| Instant::now() >= dl)
+                        && elapsed < own_try_min)
+                {
+                    KafkaBrokerFailureAction::RoundBudgetExhausted
+                } else {
+                    KafkaBrokerFailureAction::MarkBroker
+                }
+            }
+            std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof => KafkaBrokerFailureAction::MarkBroker,
+            _ => KafkaBrokerFailureAction::SourceOrLocalOnly,
+        },
+        DbError::Http(msg) => {
+            if msg.starts_with("TLS ")
+                || msg.contains("TLS client")
+                || msg.contains("error_code=")
+                || msg.contains("error_code ")
+                || msg.contains("error code ")
+                || msg.contains("backed off")
+                || msg.contains("SASL")
+            {
+                return KafkaBrokerFailureAction::SourceOrLocalOnly;
+            }
+            if msg.starts_with("TCP connect to '")
+                || msg.contains("DNS resolution")
+                || msg.contains("failed to resolve")
+                || msg.contains("Connection refused")
+            {
+                return KafkaBrokerFailureAction::MarkBroker;
+            }
+            KafkaBrokerFailureAction::SourceOrLocalOnly
+        }
+        _ => KafkaBrokerFailureAction::SourceOrLocalOnly,
+    }
 }
 
 fn check_kafka_deadline(deadline: Option<Instant>, context: &str) -> Result<()> {
@@ -3374,7 +3481,7 @@ fn check_kafka_deadline(deadline: Option<Instant>, context: &str) -> Result<()> 
         && Instant::now() >= dl
     {
         return Err(DbError::Timeout(format!(
-            "{context}: Kafka poll deadline exceeded"
+            "{context}: Kafka source poll time budget exhausted"
         )));
     }
     Ok(())
@@ -3385,7 +3492,7 @@ fn sleep_bounded_to_deadline(delay_ms: u64, deadline: Option<Instant>, context: 
         let rem = dl.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             return Err(DbError::Timeout(format!(
-                "{context}: Kafka poll deadline exceeded"
+                "{context}: Kafka source poll time budget exhausted"
             )));
         }
         std::thread::sleep(Duration::from_millis(delay_ms).min(rem));
@@ -3400,9 +3507,12 @@ fn is_kafka_transport_or_timeout_err(err: &DbError) -> bool {
     match err {
         DbError::Timeout(_) | DbError::Io(_) => true,
         DbError::Http(msg) => {
-            !msg.contains("error_code=")
+            !msg.starts_with("TLS ")
+                && !msg.contains("TLS client")
+                && !msg.contains("error_code=")
                 && !msg.contains("error_code ")
                 && !msg.contains("error code ")
+                && !msg.contains("SASL")
         }
         _ => false,
     }
@@ -3578,7 +3688,17 @@ impl KafkaCoordinatorSession {
             return Ok(());
         }
         let mut coord_cfg = ctx.base_cfg.clone();
-        coord_cfg.broker = format_kafka_host_port(&coord.host, coord_port);
+        coord_cfg.broker = format_kafka_host_port(&endpoint.0, endpoint.1);
+        if let Some(p) = pool
+            && p.check_broker_backoff(&coord_cfg.broker).is_some()
+        {
+            // Advertised coordinator is already marked unreachable; fall back cleanly to
+            // bootstrap (works immediately behind port-forwards and fails fast on real clusters).
+            self.dedicated = None;
+            self.uses_bootstrap = Some(true);
+            return Ok(());
+        }
+        let call_started = Instant::now();
         let connect_res = match pool {
             Some(p) => p.checkout_with_deadline(&coord_cfg, ctx.tls_cfg, ctx.deadline),
             None => KafkaWireClient::connect_with_deadline_cancel(
@@ -3597,18 +3717,53 @@ impl KafkaCoordinatorSession {
                 self.dedicated = Some((endpoint, coord_client));
                 self.uses_bootstrap = Some(false);
             }
-            Err(e @ DbError::Timeout(_)) if ctx.deadline.is_some_and(|dl| Instant::now() >= dl) => {
-                return Err(e);
-            }
-            Err(_) => {
-                // When the broker-advertised coordinator host:port is unreachable from TrajectDB
-                // (e.g. private/internal advertised listener behind a TCP proxy or port-forward),
-                // fall back cleanly to the already-connected bootstrap broker.
-                self.dedicated = None;
-                self.uses_bootstrap = Some(true);
+            Err(e) => {
+                match classify_kafka_broker_failure(
+                    &e,
+                    call_started,
+                    ctx.own_try_min,
+                    ctx.deadline,
+                ) {
+                    KafkaBrokerFailureAction::RoundBudgetExhausted => {
+                        return Err(DbError::Timeout(
+                            "Kafka source poll time budget exhausted".into(),
+                        ));
+                    }
+                    KafkaBrokerFailureAction::MarkBroker => {
+                        if let Some(p) = pool {
+                            let _ = p.note_broker_unreachable_for_round(
+                                &coord_cfg.broker,
+                                ctx.round_id,
+                                e.to_string(),
+                            );
+                        }
+                        // Fall back cleanly to the already-connected bootstrap broker when the
+                        // advertised coordinator host:port is unreachable (e.g. Docker / port-forward).
+                        self.dedicated = None;
+                        self.uses_bootstrap = Some(true);
+                    }
+                    KafkaBrokerFailureAction::SourceOrLocalOnly => {
+                        // Auth/TLS/policy error on the coordinator: never mark the broker, fall
+                        // back to bootstrap if possible (or propagate auth failure).
+                        if matches!(e, DbError::PermissionDenied(_)) {
+                            return Err(e);
+                        }
+                        self.dedicated = None;
+                        self.uses_bootstrap = Some(true);
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    fn active_broker(&self, bootstrap_broker: &str) -> String {
+        if self.uses_bootstrap == Some(false)
+            && let Some(((ref host, port), _)) = self.dedicated
+        {
+            return format_kafka_host_port(host, port);
+        }
+        bootstrap_broker.to_string()
     }
 
     fn return_to_pool(self, pool: Option<&KafkaSessionPool>, base_cfg: &KafkaClientConfig) {
@@ -3631,34 +3786,62 @@ impl KafkaCoordinatorSession {
         bootstrap_client
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn offset_fetch_with_retry(
         &mut self,
         bootstrap_client: &mut KafkaWireClient,
+        bootstrap_broker: &str,
         ctx: &CoordinatorConnectCtx<'_>,
         group_id: &str,
         topic: &str,
         partitions: &[i32],
         pool: Option<&KafkaSessionPool>,
-    ) -> Result<BTreeMap<i32, i64>> {
+    ) -> std::result::Result<BTreeMap<i32, i64>, (Option<String>, Instant, DbError)> {
         let mut force_refresh = false;
-        let mut last_err: Option<DbError> = None;
+        let mut last_err: Option<(Option<String>, Instant, DbError)> = None;
         for attempt in 0..KAFKA_COORDINATOR_MAX_ATTEMPTS {
-            check_kafka_deadline(ctx.deadline, "OffsetFetch")?;
-            self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh, pool)?;
+            let step_start = Instant::now();
+            if let Err(e) = check_kafka_deadline(ctx.deadline, "OffsetFetch") {
+                return Err((None, step_start, e));
+            }
+            if let Err(e) = self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh, pool)
+            {
+                let addr = if self.uses_bootstrap == Some(false) {
+                    Some(self.active_broker(bootstrap_broker))
+                } else {
+                    Some(bootstrap_broker.to_string())
+                };
+                return Err((addr, step_start, e));
+            }
+            let active_addr = self.active_broker(bootstrap_broker);
+            let call_started = Instant::now();
             let cli = self.client_mut(bootstrap_client);
             cli.set_rpc_deadline(ctx.deadline);
             match cli.offset_fetch_with_code(group_id, topic, partitions) {
-                Ok(offsets) => return Ok(offsets),
+                Ok(offsets) => {
+                    if let Some(p) = pool {
+                        p.clear_broker_backoff(&active_addr);
+                    }
+                    return Ok(offsets);
+                }
                 Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
                     if let Some(p) = pool {
+                        p.clear_broker_backoff(&active_addr);
                         p.invalidate_coordinator(ctx.brokers, group_id, ctx.base_cfg);
                     }
-                    last_err = Some(DbError::Http(format!("Kafka OffsetFetch error_code={code}: {err}")));
+                    last_err = Some((
+                        None,
+                        call_started,
+                        DbError::Http(format!("Kafka OffsetFetch error_code={code}: {err}")),
+                    ));
                     force_refresh = true;
                     if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
                         let delay = KAFKA_COORDINATOR_BACKOFF_MS
                             [attempt.min(KAFKA_COORDINATOR_BACKOFF_MS.len() - 1)];
-                        sleep_bounded_to_deadline(delay, ctx.deadline, "OffsetFetch")?;
+                        if let Err(e) = sleep_bounded_to_deadline(delay, ctx.deadline, "OffsetFetch")
+                        {
+                            return Err((None, call_started, e));
+                        }
                     }
                 }
                 Err((None, err))
@@ -3672,24 +3855,38 @@ impl KafkaCoordinatorSession {
                     if let Some(p) = pool {
                         p.invalidate_coordinator(ctx.brokers, group_id, ctx.base_cfg);
                     }
-                    last_err = Some(err);
+                    last_err = Some((Some(active_addr), call_started, err));
                     force_refresh = true;
                 }
-                Err((_, err)) => {
+                Err((code, err)) => {
+                    if code.is_some()
+                        && let Some(p) = pool
+                    {
+                        p.clear_broker_backoff(&active_addr);
+                    }
                     if matches!(err, DbError::Timeout(_) | DbError::Io(_) | DbError::Http(_))
                         && self.uses_bootstrap == Some(false)
                     {
                         self.dedicated = None;
                         self.uses_bootstrap = None;
                     }
-                    return Err(err);
+                    let failed_addr = if code.is_none() {
+                        Some(active_addr)
+                    } else {
+                        None
+                    };
+                    return Err((failed_addr, call_started, err));
                 }
             }
         }
         Err(last_err.unwrap_or_else(|| {
-            DbError::Http(format!(
-                "Kafka OffsetFetch failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
-            ))
+            (
+                None,
+                Instant::now(),
+                DbError::Http(format!(
+                    "Kafka OffsetFetch failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
+                )),
+            )
         }))
     }
 
@@ -3697,6 +3894,7 @@ impl KafkaCoordinatorSession {
     fn offset_commit_with_retry(
         &mut self,
         bootstrap_client: &mut KafkaWireClient,
+        bootstrap_broker: &str,
         ctx: &CoordinatorConnectCtx<'_>,
         group_id: &str,
         topic: &str,
@@ -3704,12 +3902,25 @@ impl KafkaCoordinatorSession {
         committed_offset: i64,
         metadata: Option<&str>,
         pool: Option<&KafkaSessionPool>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), (Option<String>, Instant, DbError)> {
         let mut force_refresh = false;
-        let mut last_err: Option<DbError> = None;
+        let mut last_err: Option<(Option<String>, Instant, DbError)> = None;
         for attempt in 0..KAFKA_COORDINATOR_MAX_ATTEMPTS {
-            check_kafka_deadline(ctx.deadline, "OffsetCommit")?;
-            self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh, pool)?;
+            let step_start = Instant::now();
+            if let Err(e) = check_kafka_deadline(ctx.deadline, "OffsetCommit") {
+                return Err((None, step_start, e));
+            }
+            if let Err(e) = self.ensure_connected(bootstrap_client, ctx, group_id, force_refresh, pool)
+            {
+                let addr = if self.uses_bootstrap == Some(false) {
+                    Some(self.active_broker(bootstrap_broker))
+                } else {
+                    Some(bootstrap_broker.to_string())
+                };
+                return Err((addr, step_start, e));
+            }
+            let active_addr = self.active_broker(bootstrap_broker);
+            let call_started = Instant::now();
             let cli = self.client_mut(bootstrap_client);
             cli.set_rpc_deadline(ctx.deadline);
             match cli.offset_commit_with_code(
@@ -3719,17 +3930,31 @@ impl KafkaCoordinatorSession {
                 committed_offset,
                 metadata,
             ) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Some(p) = pool {
+                        p.clear_broker_backoff(&active_addr);
+                    }
+                    return Ok(());
+                }
                 Err((Some(code), err)) if is_retryable_coordinator_error(code) => {
                     if let Some(p) = pool {
+                        p.clear_broker_backoff(&active_addr);
                         p.invalidate_coordinator(ctx.brokers, group_id, ctx.base_cfg);
                     }
-                    last_err = Some(DbError::Http(format!("Kafka OffsetCommit error_code={code}: {err}")));
+                    last_err = Some((
+                        None,
+                        call_started,
+                        DbError::Http(format!("Kafka OffsetCommit error_code={code}: {err}")),
+                    ));
                     force_refresh = true;
                     if attempt + 1 < KAFKA_COORDINATOR_MAX_ATTEMPTS {
                         let delay = KAFKA_COORDINATOR_BACKOFF_MS
                             [attempt.min(KAFKA_COORDINATOR_BACKOFF_MS.len() - 1)];
-                        sleep_bounded_to_deadline(delay, ctx.deadline, "OffsetCommit")?;
+                        if let Err(e) =
+                            sleep_bounded_to_deadline(delay, ctx.deadline, "OffsetCommit")
+                        {
+                            return Err((None, call_started, e));
+                        }
                     }
                 }
                 Err((None, err))
@@ -3743,24 +3968,38 @@ impl KafkaCoordinatorSession {
                     if let Some(p) = pool {
                         p.invalidate_coordinator(ctx.brokers, group_id, ctx.base_cfg);
                     }
-                    last_err = Some(err);
+                    last_err = Some((Some(active_addr), call_started, err));
                     force_refresh = true;
                 }
-                Err((_, err)) => {
+                Err((code, err)) => {
+                    if code.is_some()
+                        && let Some(p) = pool
+                    {
+                        p.clear_broker_backoff(&active_addr);
+                    }
                     if matches!(err, DbError::Timeout(_) | DbError::Io(_) | DbError::Http(_))
                         && self.uses_bootstrap == Some(false)
                     {
                         self.dedicated = None;
                         self.uses_bootstrap = None;
                     }
-                    return Err(err);
+                    let failed_addr = if code.is_none() {
+                        Some(active_addr)
+                    } else {
+                        None
+                    };
+                    return Err((failed_addr, call_started, err));
                 }
             }
         }
         Err(last_err.unwrap_or_else(|| {
-            DbError::Http(format!(
-                "Kafka OffsetCommit failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
-            ))
+            (
+                None,
+                Instant::now(),
+                DbError::Http(format!(
+                    "Kafka OffsetCommit failed for group '{group_id}' after {KAFKA_COORDINATOR_MAX_ATTEMPTS} attempts"
+                )),
+            )
         }))
     }
 }
@@ -3818,7 +4057,7 @@ struct BrokerPoolKey {
 impl BrokerPoolKey {
     fn from_cfg(cfg: &KafkaClientConfig) -> Self {
         Self {
-            broker: cfg.broker.clone(),
+            broker: normalize_broker_key(&cfg.broker),
             scope: KafkaPoolScopeKey::from_cfg(cfg),
         }
     }
@@ -3837,7 +4076,7 @@ type KafkaMetaKey = (Vec<String>, String, KafkaPoolScopeKey);
 type KafkaNegativeMetaKey = (Vec<String>, String, KafkaPoolScopeKey, String);
 type KafkaCoordCache = HashMap<(Vec<String>, String, KafkaPoolScopeKey), (Instant, KafkaCoordinator)>;
 
-type KafkaBackoffEntry = (Instant, u32, String);
+type KafkaBackoffEntry = (Instant, u32, u64, String);
 type KafkaBackoffMap = HashMap<String, KafkaBackoffEntry>;
 
 struct PooledKafkaConn {
@@ -3869,6 +4108,8 @@ pub(crate) struct KafkaSessionPool {
     coord_cache: RwLock<KafkaCoordCache>,
     source_failure_backoff: RwLock<KafkaBackoffMap>,
     broker_failure_backoff: RwLock<KafkaBackoffMap>,
+    poll_round_seq: std::sync::atomic::AtomicU64,
+    active_client_ids: RwLock<Option<HashSet<String>>>,
 }
 
 impl Default for KafkaSessionPool {
@@ -3886,12 +4127,19 @@ impl KafkaSessionPool {
             coord_cache: RwLock::new(HashMap::new()),
             source_failure_backoff: RwLock::new(HashMap::new()),
             broker_failure_backoff: RwLock::new(HashMap::new()),
+            poll_round_seq: std::sync::atomic::AtomicU64::new(1),
+            active_client_ids: RwLock::new(None),
         }
+    }
+
+    pub(crate) fn next_poll_round_id(&self) -> u64 {
+        self.poll_round_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn check_source_backoff(&self, client_id: &str) -> Option<String> {
         let guard = self.source_failure_backoff.read().ok()?;
-        let (until, _, err) = guard.get(client_id)?;
+        let (until, _, _, err) = guard.get(client_id)?;
         if Instant::now() < *until {
             Some(err.clone())
         } else {
@@ -3899,16 +4147,36 @@ impl KafkaSessionPool {
         }
     }
 
-    pub(crate) fn note_source_unreachable(&self, client_id: &str, err: String) -> Duration {
+    pub(crate) fn note_source_unreachable_for_round(
+        &self,
+        client_id: &str,
+        round_id: u64,
+        err: String,
+    ) -> Duration {
         let mut guard = match self.source_failure_backoff.write() {
             Ok(g) => g,
             Err(_) => return Duration::from_secs(KAFKA_BACKOFF_BASE_SECS),
         };
+        let now = Instant::now();
+        if let Some((until, prev_failures, prev_round, _)) = guard.get(client_id)
+            && round_id != 0
+            && *prev_round == round_id
+        {
+            let rem = until.saturating_duration_since(now);
+            return if rem.is_zero() {
+                exponential_backoff_duration(*prev_failures)
+            } else {
+                rem
+            };
+        }
         let failures = guard
             .get(client_id)
-            .map_or(1u32, |(_, prev, _)| prev.saturating_add(1));
+            .map_or(1u32, |(_, prev, _, _)| prev.saturating_add(1));
         let backoff = exponential_backoff_duration(failures);
-        guard.insert(client_id.to_string(), (Instant::now() + backoff, failures, err));
+        guard.insert(
+            client_id.to_string(),
+            (now + backoff, failures, round_id, err),
+        );
         backoff
     }
 
@@ -3921,7 +4189,7 @@ impl KafkaSessionPool {
     pub(crate) fn check_broker_backoff(&self, broker: &str) -> Option<String> {
         let key = normalize_broker_key(broker);
         let guard = self.broker_failure_backoff.read().ok()?;
-        let (until, _, err) = guard.get(&key)?;
+        let (until, _, _, err) = guard.get(&key)?;
         if Instant::now() < *until {
             Some(err.clone())
         } else {
@@ -3929,17 +4197,61 @@ impl KafkaSessionPool {
         }
     }
 
+    pub(crate) fn broker_backoff_state(&self, broker: &str) -> Option<(u32, u64)> {
+        let key = normalize_broker_key(broker);
+        let guard = self.broker_failure_backoff.read().ok()?;
+        let (until, failures, _, _) = guard.get(&key)?;
+        let now = Instant::now();
+        if now < *until {
+            Some((*failures, until.saturating_duration_since(now).as_millis() as u64))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn expire_broker_backoff_for_test(&self, broker: &str) {
+        let key = normalize_broker_key(broker);
+        if let Ok(mut guard) = self.broker_failure_backoff.write()
+            && let Some(entry) = guard.get_mut(&key)
+        {
+            entry.0 = Instant::now() - Duration::from_millis(1);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn note_broker_unreachable(&self, broker: &str, err: String) -> Duration {
+        self.note_broker_unreachable_for_round(broker, 0, err)
+    }
+
+    pub(crate) fn note_broker_unreachable_for_round(
+        &self,
+        broker: &str,
+        round_id: u64,
+        err: String,
+    ) -> Duration {
         let key = normalize_broker_key(broker);
         let mut guard = match self.broker_failure_backoff.write() {
             Ok(g) => g,
             Err(_) => return Duration::from_secs(KAFKA_BACKOFF_BASE_SECS),
         };
+        let now = Instant::now();
+        // Count at most ONE failure per poll round across concurrent partition worker threads.
+        if let Some((until, prev_failures, prev_round, _)) = guard.get(&key)
+            && round_id != 0
+            && *prev_round == round_id
+        {
+            let rem = until.saturating_duration_since(now);
+            return if rem.is_zero() {
+                exponential_backoff_duration(*prev_failures)
+            } else {
+                rem
+            };
+        }
         let failures = guard
             .get(&key)
-            .map_or(1u32, |(_, prev, _)| prev.saturating_add(1));
+            .map_or(1u32, |(_, prev, _, _)| prev.saturating_add(1));
         let backoff = exponential_backoff_duration(failures);
-        guard.insert(key, (Instant::now() + backoff, failures, err));
+        guard.insert(key, (now + backoff, failures, round_id, err));
         backoff
     }
 
@@ -3959,6 +4271,40 @@ impl KafkaSessionPool {
             last_err = Some(self.check_broker_backoff(b)?);
         }
         last_err
+    }
+
+    /// Synchronize the set of live Kafka source `client_id`s and immediately close any idle
+    /// pooled connections belonging to removed sources (including closing all connections and
+    /// caches when the last Kafka source is removed).
+    pub(crate) fn sync_active_kafka_sources(&self, active_ids: &HashSet<String>) {
+        if let Ok(mut guard) = self.active_client_ids.write() {
+            *guard = Some(active_ids.clone());
+        }
+        if let Ok(mut map) = self.conns.lock() {
+            if active_ids.is_empty() {
+                map.clear();
+            } else {
+                let now = Instant::now();
+                for bucket in map.values_mut() {
+                    bucket.retain(|entry| {
+                        active_ids.contains(&entry.owner_client_id)
+                            && now.saturating_duration_since(entry.returned_at) < KAFKA_IDLE_CONN_TTL
+                    });
+                }
+                map.retain(|_, bucket| !bucket.is_empty());
+            }
+        }
+        if active_ids.is_empty() {
+            if let Ok(mut guard) = self.meta_cache.write() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = self.negative_meta_cache.write() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = self.coord_cache.write() {
+                guard.clear();
+            }
+        }
     }
 
     /// Clear per-source failure backoff, negative Metadata cache entries, idle pooled
@@ -4028,6 +4374,13 @@ impl KafkaSessionPool {
     }
 
     pub(crate) fn checkin(&self, cfg: &KafkaClientConfig, mut client: KafkaWireClient) {
+        if let Ok(guard) = self.active_client_ids.read()
+            && let Some(ref active) = *guard
+            && !active.contains(&cfg.client_id)
+        {
+            drop(client);
+            return;
+        }
         client.clear_rpc_deadline();
         let key = BrokerPoolKey::from_cfg(cfg);
         if let Ok(mut map) = self.conns.lock() {
@@ -4125,6 +4478,7 @@ impl KafkaSessionPool {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_topic_route_with_deadline(
         &self,
         brokers: &[String],
@@ -4133,6 +4487,7 @@ impl KafkaSessionPool {
         tls_cfg: Option<&TlsClientConfig>,
         force_refresh: bool,
         deadline: Option<Instant>,
+        round_id: u64,
     ) -> (TopicRouteSnapshot, bool, Option<String>) {
         let scope = KafkaPoolScopeKey::from_cfg(base_cfg);
         let key = (brokers.to_vec(), topic.to_string(), scope.clone());
@@ -4170,8 +4525,16 @@ impl KafkaSessionPool {
                 return (snap.clone(), true, None);
             }
         }
-        let (route, any_broker_connected, last_err) =
-            fetch_topic_route_uncached(brokers, base_cfg, topic, tls_cfg, Some(self), deadline);
+        let (route, any_broker_connected, last_err, budget_exhausted) =
+            fetch_topic_route_uncached(
+                brokers,
+                base_cfg,
+                topic,
+                tls_cfg,
+                Some(self),
+                deadline,
+                round_id,
+            );
         if any_broker_connected {
             self.clear_source_backoff(&base_cfg.client_id);
         }
@@ -4188,11 +4551,13 @@ impl KafkaSessionPool {
             if let Ok(mut guard) = self.negative_meta_cache.write() {
                 guard.insert(neg_key, route.clone());
             }
-        } else {
+        } else if !budget_exhausted {
+            // Pause ONLY this source (not sibling sources) when all brokers failed (including
+            // login/TLS/policy/config errors). Do not pause when our own round budget expired.
             let reason = last_err
                 .clone()
                 .unwrap_or_else(|| "all configured Kafka brokers unreachable".into());
-            let _ = self.note_source_unreachable(&base_cfg.client_id, reason);
+            let _ = self.note_source_unreachable_for_round(&base_cfg.client_id, round_id, reason);
         }
         (route, any_broker_connected, last_err)
     }
@@ -4205,13 +4570,20 @@ fn fetch_topic_route_uncached(
     tls_cfg: Option<&TlsClientConfig>,
     pool: Option<&KafkaSessionPool>,
     deadline: Option<Instant>,
-) -> (TopicRouteSnapshot, bool, Option<String>) {
+    round_id: u64,
+) -> (TopicRouteSnapshot, bool, Option<String>, bool) {
     let policy = NetworkEndpointPolicy {
         allow_private_endpoints_for_test: base_cfg.allow_private_endpoints_for_test,
     };
     let mut any_broker_connected = false;
     let mut last_err: Option<String> = None;
+    let mut budget_exhausted = false;
     let total_brokers = brokers.len().max(1);
+    let source_budget = Duration::from_millis(base_cfg.timeout_ms.clamp(200, 10_000));
+    let per_broker_slice_budget = Duration::from_millis(
+        ((source_budget.as_millis() as u64) / (total_brokers as u64)).max(200),
+    );
+    let own_try_min = broker_own_try_min_for_budget(per_broker_slice_budget);
     for (idx, broker) in brokers.iter().enumerate() {
         if let Some(p) = pool
             && let Some(backoff_err) = p.check_broker_backoff(broker)
@@ -4226,6 +4598,7 @@ fn fetch_topic_route_uncached(
         let attempt_deadline = match compute_attempt_deadline(deadline, total_brokers - idx) {
             Ok(dl) => dl,
             Err(e) => {
+                budget_exhausted = true;
                 last_err.get_or_insert_with(|| e.to_string());
                 break;
             }
@@ -4253,9 +4626,11 @@ fn fetch_topic_route_uncached(
             Some(r) => r,
             None => {
                 if attempt_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    budget_exhausted = true;
                     last_err.get_or_insert_with(|| "Kafka source poll time budget exhausted".into());
                     continue;
                 }
+                let call_started = Instant::now();
                 let mut fresh = match KafkaWireClient::connect_with_deadline_cancel(
                     &cfg,
                     tls_cfg,
@@ -4265,8 +4640,21 @@ fn fetch_topic_route_uncached(
                     Ok(c) => c,
                     Err(e) => {
                         let msg = e.to_string();
-                        if let Some(p) = pool {
-                            let _ = p.note_broker_unreachable(broker, msg.clone());
+                        match classify_kafka_broker_failure(&e, call_started, own_try_min, deadline)
+                        {
+                            KafkaBrokerFailureAction::MarkBroker => {
+                                if let Some(p) = pool {
+                                    let _ = p.note_broker_unreachable_for_round(
+                                        broker,
+                                        round_id,
+                                        msg.clone(),
+                                    );
+                                }
+                            }
+                            KafkaBrokerFailureAction::RoundBudgetExhausted => {
+                                budget_exhausted = true;
+                            }
+                            KafkaBrokerFailureAction::SourceOrLocalOnly => {}
                         }
                         last_err = Some(msg);
                         continue;
@@ -4282,23 +4670,52 @@ fn fetch_topic_route_uncached(
                         }
                         Ok(m)
                     }
-                    Err(err @ DbError::Timeout(_)) => {
-                        let msg = err.to_string();
-                        if let Some(p) = pool {
-                            let _ = p.note_broker_unreachable(broker, msg.clone());
-                        }
-                        last_err = Some(msg);
-                        Err(err)
-                    }
                     Err(err) => {
-                        // A fresh TCP/TLS/SASL connection succeeded and the broker responded
-                        // immediately without timing out (e.g. a minimal broker that does not
-                        // implement Metadata v1). Keep trying remaining brokers before falling back.
-                        any_broker_connected = true;
-                        if let Some(p) = pool {
-                            p.clear_broker_backoff(broker);
+                        let is_timeout = matches!(err, DbError::Timeout(_))
+                            || matches!(
+                                &err,
+                                DbError::Io(io_err)
+                                    if matches!(
+                                        io_err.kind(),
+                                        std::io::ErrorKind::TimedOut
+                                            | std::io::ErrorKind::WouldBlock
+                                    )
+                            );
+                        if is_timeout {
+                            match classify_kafka_broker_failure(
+                                &err,
+                                call_started,
+                                own_try_min,
+                                deadline,
+                            ) {
+                                KafkaBrokerFailureAction::MarkBroker => {
+                                    let msg = err.to_string();
+                                    if let Some(p) = pool {
+                                        let _ = p.note_broker_unreachable_for_round(
+                                            broker,
+                                            round_id,
+                                            msg.clone(),
+                                        );
+                                    }
+                                    last_err = Some(msg);
+                                }
+                                KafkaBrokerFailureAction::RoundBudgetExhausted => {
+                                    budget_exhausted = true;
+                                    last_err =
+                                        Some("Kafka source poll time budget exhausted".into());
+                                }
+                                KafkaBrokerFailureAction::SourceOrLocalOnly => {
+                                    last_err = Some(err.to_string());
+                                }
+                            }
+                        } else {
+                            // A fresh TCP/TLS/SASL connection succeeded and the broker did not
+                            // time out (e.g. a minimal broker that does not implement Metadata v1
+                            // and closes the socket on unknown API key 3). Never mark it
+                            // unreachable; keep trying remaining brokers before falling back.
+                            any_broker_connected = true;
+                            last_err = Some(err.to_string());
                         }
-                        last_err = Some(err.to_string());
                         Err(err)
                     }
                 }
@@ -4337,6 +4754,7 @@ fn fetch_topic_route_uncached(
                 },
                 true,
                 None,
+                false,
             );
         }
         // Try remaining bootstrap brokers before giving up on Metadata support.
@@ -4350,6 +4768,7 @@ fn fetch_topic_route_uncached(
         },
         any_broker_connected,
         last_err,
+        budget_exhausted,
     )
 }
 
@@ -7846,6 +8265,40 @@ impl StreamSourceCatalog {
         F: FnOnce(&[Span]) -> Result<()>,
         P: FnOnce(&Self, &OffsetCheckpointStore, &mut dyn FnMut() -> Result<()>) -> Result<()>,
     {
+        self.poll_kafka_staged_with_round(
+            source_id,
+            partition,
+            max_bytes,
+            max_wait_ms,
+            tls_cfg,
+            commit_immediately,
+            pool,
+            deadline,
+            0,
+            ingest_fn,
+            persist,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn poll_kafka_staged_with_round<F, P>(
+        &mut self,
+        source_id: &str,
+        partition: i32,
+        max_bytes: i32,
+        max_wait_ms: i32,
+        tls_cfg: Option<&TlsClientConfig>,
+        commit_immediately: bool,
+        pool: Option<&KafkaSessionPool>,
+        deadline: Option<Instant>,
+        round_id: u64,
+        ingest_fn: F,
+        persist: P,
+    ) -> Result<KafkaPollBatch>
+    where
+        F: FnOnce(&[Span]) -> Result<()>,
+        P: FnOnce(&Self, &OffsetCheckpointStore, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+    {
         let def = self
             .sources
             .get(source_id)
@@ -7886,136 +8339,222 @@ impl StreamSourceCatalog {
             allow_private_endpoints_for_test: *allow_private_endpoints_for_test,
         };
 
-        let poll_deadline = deadline
-            .unwrap_or_else(|| Instant::now() + Duration::from_millis((*timeout_ms).clamp(200, 10_000)));
-        let record_transport_failure = |failed_broker: Option<&str>, err: &DbError| {
-            if is_kafka_transport_or_timeout_err(err)
-                && let Some(p) = pool
-            {
-                let msg = err.to_string();
-                if let Some(b) = failed_broker {
-                    let _ = p.note_broker_unreachable(b, msg.clone());
+        let source_budget = Duration::from_millis((*timeout_ms).clamp(200, 10_000));
+        let own_try_min = broker_own_try_min_for_budget(source_budget);
+        let poll_deadline = deadline.unwrap_or_else(|| Instant::now() + source_budget);
+        let handle_broker_rpc_err = |failed_broker: Option<&str>,
+                                     call_started: Instant,
+                                     try_min: Duration,
+                                     eff_deadline: Option<Instant>,
+                                     err: DbError|
+         -> DbError {
+            match classify_kafka_broker_failure(&err, call_started, try_min, eff_deadline) {
+                KafkaBrokerFailureAction::RoundBudgetExhausted => {
+                    DbError::Timeout("Kafka source poll time budget exhausted".into())
                 }
-                p.invalidate_topic(brokers, topic, &base_cfg);
-                p.invalidate_coordinator(brokers, consumer_group, &base_cfg);
-                if p.all_brokers_backed_off(brokers).is_some() || failed_broker.is_none() {
-                    let _ = p.note_source_unreachable(&base_cfg.client_id, msg);
+                KafkaBrokerFailureAction::MarkBroker => {
+                    if let Some(p) = pool {
+                        let msg = err.to_string();
+                        if let Some(b) = failed_broker {
+                            let _ = p.note_broker_unreachable_for_round(b, round_id, msg.clone());
+                        }
+                        p.invalidate_topic(brokers, topic, &base_cfg);
+                        p.invalidate_coordinator(brokers, consumer_group, &base_cfg);
+                        if p.all_brokers_backed_off(brokers).is_some() {
+                            let _ = p.note_source_unreachable_for_round(
+                                &base_cfg.client_id,
+                                round_id,
+                                msg,
+                            );
+                        }
+                    }
+                    err
                 }
+                KafkaBrokerFailureAction::SourceOrLocalOnly => err,
             }
         };
-        let connect_leader = |force_refresh: bool| -> Result<(KafkaClientConfig, KafkaWireClient)> {
-            if let Some(p) = pool
-                && !force_refresh
-                && let Some(err) = p.check_source_backoff(&base_cfg.client_id)
-            {
-                return Err(DbError::Http(format!(
-                    "Kafka source '{source_id}' backed off after broker failure: {err}"
-                )));
-            }
-            let (route, any_connected, route_err) = match pool {
-                Some(p) => p.resolve_topic_route_with_deadline(
-                    brokers,
-                    &base_cfg,
-                    topic,
-                    tls_cfg,
-                    force_refresh,
-                    Some(poll_deadline),
-                ),
-                None => fetch_topic_route_uncached(
-                    brokers,
-                    &base_cfg,
-                    topic,
-                    tls_cfg,
-                    None,
-                    Some(poll_deadline),
-                ),
-            };
-            if !any_connected {
-                let msg = route_err.unwrap_or_else(|| {
-                    format!("failed to connect to any Kafka broker for '{source_id}'")
-                });
-                return Err(DbError::Http(msg));
-            }
-            // If Metadata identifies a dedicated leader for this partition and that specific
-            // broker is currently backed off, fail this partition immediately without blocking
-            // sibling partitions or falling back to non-leader brokers.
-            if let Some(leader_addr) = route.leaders.get(&partition)
-                && let Some(p) = pool
-                && let Some(err) = p.check_broker_backoff(leader_addr)
-            {
-                return Err(DbError::Http(format!(
-                    "Kafka partition leader '{leader_addr}' for {topic}[{partition}] is backed off: {err}"
-                )));
-            }
-            let mut candidates: Vec<String> = Vec::with_capacity(brokers.len() + 1);
-            if let Some(leader_addr) = route.leaders.get(&partition) {
-                candidates.push(leader_addr.clone());
-            } else {
-                for b in brokers {
-                    if !candidates.contains(b) {
-                        candidates.push(b.clone());
-                    }
-                }
-            }
-            let mut last_err: Option<DbError> = None;
-            let total_cands = candidates.len().max(1);
-            for (idx, addr) in candidates.into_iter().enumerate() {
+        // Returns `(leader_cfg, client, used_fallback_while_leader_backed_off)` where the bool
+        // is `true` when Metadata named a different advertised leader that was already backed off
+        // and we fell back to a configured bootstrap broker (e.g. Docker / port-forward).
+        let connect_leader =
+            |force_refresh: bool| -> Result<(KafkaClientConfig, KafkaWireClient, bool)> {
                 if let Some(p) = pool
-                    && let Some(err) = p.check_broker_backoff(&addr)
+                    && !force_refresh
+                    && let Some(err) = p.check_source_backoff(&base_cfg.client_id)
                 {
-                    last_err = Some(DbError::Http(format!(
-                        "Kafka broker '{addr}' backed off: {err}"
+                    return Err(DbError::Http(format!(
+                        "Kafka source '{source_id}' backed off after broker failure: {err}"
                     )));
-                    continue;
                 }
-                let attempt_deadline = match compute_attempt_deadline(Some(poll_deadline), total_cands - idx) {
-                    Ok(dl) => dl,
-                    Err(e) => {
-                        last_err.get_or_insert(e);
-                        break;
-                    }
-                };
-                // Never mutate `cfg.timeout_ms` — baseline socket timeouts always use the
-                // source's configured `timeout_ms`.
-                let mut cfg = base_cfg.clone();
-                cfg.broker = addr.clone();
-                let res = match pool {
-                    Some(p) if !force_refresh => {
-                        p.checkout_with_deadline(&cfg, tls_cfg, attempt_deadline)
-                    }
-                    _ => KafkaWireClient::connect_with_deadline_cancel(
-                        &cfg,
+                let (route, any_connected, route_err) = match pool {
+                    Some(p) => p.resolve_topic_route_with_deadline(
+                        brokers,
+                        &base_cfg,
+                        topic,
                         tls_cfg,
-                        attempt_deadline,
-                        None,
+                        force_refresh,
+                        Some(poll_deadline),
+                        round_id,
                     ),
-                };
-                match res {
-                    Ok(mut c) => {
-                        c.set_rpc_deadline(Some(poll_deadline));
-                        if let Some(p) = pool {
-                            // Clear backoff ONLY for this reachable broker (never sibling bad brokers).
-                            p.clear_broker_backoff(&addr);
-                            p.clear_source_backoff(&base_cfg.client_id);
-                        }
-                        return Ok((cfg, c));
+                    None => {
+                        let (r, c, e, _) = fetch_topic_route_uncached(
+                            brokers,
+                            &base_cfg,
+                            topic,
+                            tls_cfg,
+                            None,
+                            Some(poll_deadline),
+                            round_id,
+                        );
+                        (r, c, e)
                     }
-                    Err(e) => {
-                        if let Some(p) = pool {
-                            let _ = p.note_broker_unreachable(&addr, e.to_string());
-                        }
-                        last_err = Some(e);
+                };
+                if !any_connected {
+                    let msg = route_err.unwrap_or_else(|| {
+                        format!("failed to connect to any Kafka broker for '{source_id}'")
+                    });
+                    if msg.contains("poll time budget exhausted") {
+                        return Err(DbError::Timeout(msg));
+                    }
+                    return Err(DbError::Http(msg));
+                }
+                // Try the Metadata-advertised partition leader first, then fall back to configured
+                // bootstrap brokers that are not backed off (so port-forward / Docker deployments
+                // where the advertised listener is unreachable keep working like v1.13.2 while a
+                // non-leader on a real cluster answers NOT_LEADER_OR_FOLLOWER immediately).
+                let advertised_leader = route.leaders.get(&partition).cloned();
+                let advertised_leader_norm = advertised_leader.as_deref().map(normalize_broker_key);
+                let advertised_was_backed_off = advertised_leader.as_deref().is_some_and(|la| {
+                    pool.is_some_and(|p| p.check_broker_backoff(la).is_some())
+                });
+                let mut candidates: Vec<(String, bool)> = Vec::with_capacity(brokers.len() + 1);
+                let mut seen_norm: HashSet<String> = HashSet::with_capacity(brokers.len() + 1);
+                if let Some(ref leader_addr) = advertised_leader {
+                    seen_norm.insert(normalize_broker_key(leader_addr));
+                    candidates.push((leader_addr.clone(), false));
+                }
+                for b in brokers {
+                    let norm = normalize_broker_key(b);
+                    if seen_norm.insert(norm.clone()) {
+                        let is_fallback = advertised_leader_norm
+                            .as_ref()
+                            .is_some_and(|ln| *ln != norm);
+                        candidates.push((b.clone(), is_fallback));
                     }
                 }
-            }
-            let err = last_err.unwrap_or_else(|| {
-                DbError::Http(format!("failed to connect to any Kafka broker for '{source_id}'"))
-            });
-            record_transport_failure(route.leaders.get(&partition).map(String::as_str), &err);
-            Err(err)
-        };
+                let mut last_err: Option<DbError> = None;
+                let mut saw_budget = false;
+                let mut saw_source_only_err = false;
+                let active_cands: Vec<(String, bool)> = candidates
+                    .into_iter()
+                    .filter(|(addr, _)| {
+                        if let Some(p) = pool
+                            && let Some(err) = p.check_broker_backoff(addr)
+                        {
+                            last_err.get_or_insert_with(|| {
+                                DbError::Http(format!("Kafka broker '{addr}' backed off: {err}"))
+                            });
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                let total_cands = active_cands.len().max(1);
+                for (idx, (addr, is_fallback)) in active_cands.into_iter().enumerate() {
+                    let attempt_deadline =
+                        match compute_attempt_deadline(Some(poll_deadline), total_cands - idx) {
+                            Ok(dl) => dl,
+                            Err(e) => {
+                                saw_budget = true;
+                                last_err = Some(e);
+                                break;
+                            }
+                        };
+                    // Never mutate `cfg.timeout_ms` — baseline socket timeouts always use the
+                    // source's configured `timeout_ms`.
+                    let mut cfg = base_cfg.clone();
+                    cfg.broker = addr.clone();
+                    let call_started = Instant::now();
+                    let res = match pool {
+                        Some(p) if !force_refresh => {
+                            p.checkout_with_deadline(&cfg, tls_cfg, attempt_deadline)
+                        }
+                        _ => KafkaWireClient::connect_with_deadline_cancel(
+                            &cfg,
+                            tls_cfg,
+                            attempt_deadline,
+                            None,
+                        ),
+                    };
+                    match res {
+                        Ok(mut c) => {
+                            // Do NOT clear broker backoff on TCP connect alone — a tarpit broker
+                            // that accepts TCP and never replies must keep growing its backoff
+                            // until it actually answers a Kafka RPC!
+                            c.set_rpc_deadline(Some(poll_deadline));
+                            return Ok((cfg, c, is_fallback && advertised_was_backed_off));
+                        }
+                        Err(e) => {
+                            let cand_budget = Duration::from_millis(
+                                ((source_budget.as_millis() as u64) / (total_cands as u64))
+                                    .max(200),
+                            );
+                            let cand_try_min = broker_own_try_min_for_budget(cand_budget);
+                            match classify_kafka_broker_failure(
+                                &e,
+                                call_started,
+                                cand_try_min,
+                                Some(poll_deadline),
+                            ) {
+                                KafkaBrokerFailureAction::MarkBroker => {
+                                    if let Some(p) = pool {
+                                        let _ = p.note_broker_unreachable_for_round(
+                                            &addr,
+                                            round_id,
+                                            e.to_string(),
+                                        );
+                                    }
+                                    last_err = Some(e);
+                                }
+                                KafkaBrokerFailureAction::RoundBudgetExhausted => {
+                                    saw_budget = true;
+                                    last_err = Some(DbError::Timeout(
+                                        "Kafka source poll time budget exhausted".into(),
+                                    ));
+                                    break;
+                                }
+                                KafkaBrokerFailureAction::SourceOrLocalOnly => {
+                                    saw_source_only_err = true;
+                                    last_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                if saw_budget {
+                    return Err(DbError::Timeout(
+                        "Kafka source poll time budget exhausted".into(),
+                    ));
+                }
+                let err = last_err.unwrap_or_else(|| {
+                    DbError::Http(format!(
+                        "failed to connect to any Kafka broker for '{source_id}'"
+                    ))
+                });
+                if let Some(p) = pool
+                    && (p.all_brokers_backed_off(brokers).is_some() || saw_source_only_err)
+                {
+                    let _ = p.note_source_unreachable_for_round(
+                        &base_cfg.client_id,
+                        round_id,
+                        err.to_string(),
+                    );
+                }
+                Err(err)
+            };
 
-        let (mut leader_cfg, mut client) = connect_leader(false)?;
+        let (mut leader_cfg, mut client, mut using_fallback) = connect_leader(false)?;
         let mut coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
 
         let fetch_offset = match self.checkpoints.next_offset(source_id, partition) {
@@ -8029,9 +8568,12 @@ impl StreamSourceCatalog {
                     base_cfg: &base_cfg,
                     tls_cfg,
                     deadline: Some(poll_deadline),
+                    round_id,
+                    own_try_min,
                 };
                 let fetched = match coordinator.offset_fetch_with_retry(
                     &mut client,
+                    &leader_cfg.broker,
                     &coord_ctx,
                     consumer_group,
                     topic,
@@ -8039,36 +8581,51 @@ impl StreamSourceCatalog {
                     pool,
                 ) {
                     Ok(f) => f,
-                    Err(err) => {
-                        record_transport_failure(Some(&leader_cfg.broker), &err);
-                        if !is_kafka_transport_or_timeout_err(&err) {
+                    Err((failed_addr, call_started, err)) => {
+                        let out_err = handle_broker_rpc_err(
+                            failed_addr.as_deref(),
+                            call_started,
+                            own_try_min,
+                            Some(poll_deadline),
+                            err,
+                        );
+                        if !is_kafka_transport_or_timeout_err(&out_err) {
                             coordinator.return_to_pool(pool, &base_cfg);
                         }
-                        return Err(err);
+                        return Err(out_err);
                     }
                 };
                 match fetched.get(&partition).copied() {
                     Some(off) if off >= 0 => off,
                     _ => {
                         let mut resolved = None;
-                        let mut last_err = None;
+                        let mut last_err: Option<(Instant, DbError)> = None;
                         for attempt in 0..3 {
+                            let call_started = Instant::now();
                             match client.list_offsets_with_code(topic, partition, KAFKA_OFFSET_EARLIEST)
                             {
                                 Ok(off) => {
+                                    if let Some(p) = pool {
+                                        p.clear_broker_backoff(&leader_cfg.broker);
+                                        p.clear_source_backoff(&base_cfg.client_id);
+                                    }
                                     resolved = Some(off);
                                     break;
                                 }
                                 Err((Some(code), err))
-                                    if is_retryable_leader_error(code) && attempt < 2 =>
+                                    if is_retryable_leader_error(code)
+                                        && attempt < 2
+                                        && !using_fallback =>
                                 {
-                                    last_err = Some(err);
                                     if let Some(p) = pool {
+                                        p.clear_broker_backoff(&leader_cfg.broker);
                                         p.invalidate_topic(brokers, topic, &base_cfg);
                                     }
-                                    let (new_cfg, new_client) = connect_leader(true)?;
+                                    last_err = Some((call_started, err));
+                                    let (new_cfg, new_client, new_fb) = connect_leader(true)?;
                                     leader_cfg = new_cfg;
                                     client = new_client;
+                                    using_fallback = new_fb;
                                     coordinator.return_to_pool(pool, &base_cfg);
                                     coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
                                 }
@@ -8077,37 +8634,66 @@ impl StreamSourceCatalog {
                                 {
                                     // Pooled socket may have been closed by peer; reconnect once
                                     // if deadline permits.
-                                    last_err = Some(err);
-                                    let (new_cfg, new_client) = connect_leader(true)?;
+                                    last_err = Some((call_started, err));
+                                    let (new_cfg, new_client, new_fb) = connect_leader(true)?;
                                     leader_cfg = new_cfg;
                                     client = new_client;
+                                    using_fallback = new_fb;
                                     coordinator.return_to_pool(pool, &base_cfg);
                                     coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
                                 }
                                 Err((code, err)) => {
-                                    if code.is_none() {
-                                        record_transport_failure(Some(&leader_cfg.broker), &err);
+                                    if code.is_some()
+                                        && let Some(p) = pool
+                                    {
+                                        p.clear_broker_backoff(&leader_cfg.broker);
                                     }
-                                    if code.is_some() || !is_kafka_transport_or_timeout_err(&err) {
+                                    let out_err = if code.is_none() {
+                                        handle_broker_rpc_err(
+                                            Some(&leader_cfg.broker),
+                                            call_started,
+                                            own_try_min,
+                                            Some(poll_deadline),
+                                            err,
+                                        )
+                                    } else {
+                                        err
+                                    };
+                                    if code.is_some() || !is_kafka_transport_or_timeout_err(&out_err)
+                                    {
                                         coordinator.return_to_pool(pool, &base_cfg);
                                     }
-                                    return Err(err);
+                                    if code.is_some()
+                                        && let Some(p) = pool
+                                    {
+                                        p.checkin(&leader_cfg, client);
+                                    }
+                                    return Err(out_err);
                                 }
                             }
                         }
                         match resolved {
                             Some(off) => off,
                             None => {
-                                let err = last_err.unwrap_or_else(|| {
-                                    DbError::Http(format!(
-                                        "Kafka ListOffsets failed for {topic}[{partition}]"
-                                    ))
+                                let (call_started, err) = last_err.unwrap_or_else(|| {
+                                    (
+                                        Instant::now(),
+                                        DbError::Http(format!(
+                                            "Kafka ListOffsets failed for {topic}[{partition}]"
+                                        )),
+                                    )
                                 });
-                                record_transport_failure(Some(&leader_cfg.broker), &err);
-                                if !is_kafka_transport_or_timeout_err(&err) {
+                                let out_err = handle_broker_rpc_err(
+                                    Some(&leader_cfg.broker),
+                                    call_started,
+                                    own_try_min,
+                                    Some(poll_deadline),
+                                    err,
+                                );
+                                if !is_kafka_transport_or_timeout_err(&out_err) {
                                     coordinator.return_to_pool(pool, &base_cfg);
                                 }
-                                return Err(err);
+                                return Err(out_err);
                             }
                         }
                     }
@@ -8120,56 +8706,95 @@ impl StreamSourceCatalog {
         req.max_wait_ms = max_wait_ms.max(0);
 
         let mut resp_opt = None;
-        let mut fetch_err = None;
+        let mut fetch_err: Option<(Instant, DbError)> = None;
         for attempt in 0..3 {
+            let call_started = Instant::now();
             match client.fetch_with_code(&req) {
                 Ok(r) => {
+                    if let Some(p) = pool {
+                        p.clear_broker_backoff(&leader_cfg.broker);
+                        p.clear_source_backoff(&base_cfg.client_id);
+                    }
                     resp_opt = Some(r);
                     break;
                 }
-                Err((Some(code), err)) if is_retryable_leader_error(code) && attempt < 2 => {
-                    fetch_err = Some(err);
+                Err((Some(code), err))
+                    if is_retryable_leader_error(code)
+                        && attempt < 2
+                        && !using_fallback =>
+                {
                     if let Some(p) = pool {
+                        p.clear_broker_backoff(&leader_cfg.broker);
                         p.invalidate_topic(brokers, topic, &base_cfg);
                     }
-                    let (new_cfg, new_client) = connect_leader(true)?;
+                    fetch_err = Some((call_started, err));
+                    let (new_cfg, new_client, new_fb) = connect_leader(true)?;
                     leader_cfg = new_cfg;
                     client = new_client;
+                    using_fallback = new_fb;
                     coordinator.return_to_pool(pool, &base_cfg);
                     coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
                 }
                 Err((None, err)) if attempt == 0 && Instant::now() < poll_deadline => {
                     // Pooled connection may have been closed while idle; reconnect once
                     // if deadline permits.
-                    fetch_err = Some(err);
-                    let (new_cfg, new_client) = connect_leader(true)?;
+                    fetch_err = Some((call_started, err));
+                    let (new_cfg, new_client, new_fb) = connect_leader(true)?;
                     leader_cfg = new_cfg;
                     client = new_client;
+                    using_fallback = new_fb;
                     coordinator.return_to_pool(pool, &base_cfg);
                     coordinator = KafkaCoordinatorSession::new(&leader_cfg)?;
                 }
                 Err((code, err)) => {
-                    if code.is_none() {
-                        record_transport_failure(Some(&leader_cfg.broker), &err);
+                    if code.is_some()
+                        && let Some(p) = pool
+                    {
+                        p.clear_broker_backoff(&leader_cfg.broker);
                     }
-                    if code.is_some() || !is_kafka_transport_or_timeout_err(&err) {
+                    let out_err = if code.is_none() {
+                        handle_broker_rpc_err(
+                            Some(&leader_cfg.broker),
+                            call_started,
+                            own_try_min,
+                            Some(poll_deadline),
+                            err,
+                        )
+                    } else {
+                        err
+                    };
+                    if code.is_some() || !is_kafka_transport_or_timeout_err(&out_err) {
                         coordinator.return_to_pool(pool, &base_cfg);
                     }
-                    return Err(err);
+                    if code.is_some()
+                        && let Some(p) = pool
+                    {
+                        p.checkin(&leader_cfg, client);
+                    }
+                    return Err(out_err);
                 }
             }
         }
         let resp = match resp_opt {
             Some(r) => r,
             None => {
-                let err = fetch_err.unwrap_or_else(|| {
-                    DbError::Http(format!("Kafka Fetch failed for {topic}[{partition}]"))
+                let (call_started, err) = fetch_err.unwrap_or_else(|| {
+                    (
+                        Instant::now(),
+                        DbError::Http(format!("Kafka Fetch failed for {topic}[{partition}]")),
+                    )
                 });
-                record_transport_failure(Some(&leader_cfg.broker), &err);
-                if !is_kafka_transport_or_timeout_err(&err) {
+                let out_err = handle_broker_rpc_err(
+                    Some(&leader_cfg.broker),
+                    call_started,
+                    own_try_min,
+                    Some(poll_deadline),
+                    err,
+                );
+                if !is_kafka_transport_or_timeout_err(&out_err) {
                     coordinator.return_to_pool(pool, &base_cfg);
                 }
-                return Err(err);
+                return Err(out_err);
             }
         };
 
@@ -8246,6 +8871,17 @@ impl StreamSourceCatalog {
             }
         }
 
+        // Do not start a save when the poll round's time budget is already over.
+        if Instant::now() >= poll_deadline {
+            coordinator.return_to_pool(pool, &base_cfg);
+            if let Some(p) = pool {
+                p.checkin(&leader_cfg, client);
+            }
+            return Err(DbError::Timeout(
+                "Kafka source poll time budget exhausted".into(),
+            ));
+        }
+
         // Run caller ingestion strictly BEFORE broker OffsetCommit, disk save, or checkpoint mutation.
         let ingest_res = ingest_fn(&spans);
         if let Err(e) = ingest_res {
@@ -8266,15 +8902,25 @@ impl StreamSourceCatalog {
                 highest_ts_ns,
             );
             failures.apply(&mut staged_checkpoints, source_id, partition);
+            // Give post-save OffsetCommit its own dedicated deadline (at least 5s) starting AFTER
+            // the durable save finishes so a slow save never prevents advancing the broker offset.
+            let commit_budget = Duration::from_millis((*timeout_ms).clamp(5_000, 10_000));
+            let commit_own_try_min = broker_own_try_min_for_budget(commit_budget);
+            let commit_deadline = Instant::now() + commit_budget;
+            client.set_rpc_deadline(Some(commit_deadline));
             let coord_ctx = CoordinatorConnectCtx {
                 brokers,
                 base_cfg: &base_cfg,
                 tls_cfg,
-                deadline: Some(poll_deadline),
+                deadline: Some(commit_deadline),
+                round_id,
+                own_try_min: commit_own_try_min,
             };
+            let mut commit_broker_failure: Option<(Option<String>, Instant, DbError)> = None;
             let persist_res = persist(self, &staged_checkpoints, &mut || {
-                coordinator.offset_commit_with_retry(
+                match coordinator.offset_commit_with_retry(
                     &mut client,
+                    &leader_cfg.broker,
                     &coord_ctx,
                     consumer_group,
                     topic,
@@ -8282,12 +8928,36 @@ impl StreamSourceCatalog {
                     next_off as i64,
                     Some("trajectdb"),
                     pool,
-                )
+                ) {
+                    Ok(()) => Ok(()),
+                    Err((failed_addr, call_started, err)) => {
+                        let ret_err = DbError::Http(err.to_string());
+                        commit_broker_failure = Some((failed_addr, call_started, err));
+                        Err(ret_err)
+                    }
+                }
             });
             if let Err(e) = persist_res {
-                record_transport_failure(Some(&leader_cfg.broker), &e);
-                if !is_kafka_transport_or_timeout_err(&e) {
-                    coordinator.return_to_pool(pool, &base_cfg);
+                if let Some((failed_addr, call_started, broker_err)) = commit_broker_failure {
+                    // Mark ONLY the exact coordinator/broker address that failed on the network
+                    // (never leader b1 when coordinator b3 failed, and never on local disk errors).
+                    let out_err = handle_broker_rpc_err(
+                        failed_addr.as_deref(),
+                        call_started,
+                        commit_own_try_min,
+                        Some(commit_deadline),
+                        broker_err,
+                    );
+                    if !is_kafka_transport_or_timeout_err(&out_err) {
+                        coordinator.return_to_pool(pool, &base_cfg);
+                    }
+                    return Err(out_err);
+                }
+                // Local checkpoint persistence error (e.g. disk error): return connections to pool
+                // and NEVER mark any Kafka broker unreachable.
+                coordinator.return_to_pool(pool, &base_cfg);
+                if let Some(p) = pool {
+                    p.checkin(&leader_cfg, client);
                 }
                 return Err(e);
             }
@@ -9517,5 +10187,94 @@ mod tests {
         pool.clear_broker_backoff("127.0.0.1:19092");
         assert!(pool.check_broker_backoff("127.0.0.1:19091").is_some());
         assert!(pool.check_broker_backoff("127.0.0.1:19092").is_none());
+    }
+
+    #[test]
+    fn kafka_failure_classification_round_dedup_and_uppercase_pool_key() {
+        let now = Instant::now();
+        let own_try_min = broker_own_try_min_for_budget(Duration::from_millis(1_000));
+        assert!(own_try_min >= Duration::from_millis(500));
+
+        // Login/SASL, TLS, policy, protocol, and local disk errors NEVER mark a broker.
+        for err in [
+            DbError::PermissionDenied("Kafka SASL authentication failed".into()),
+            DbError::Http("TLS client handshake failed".into()),
+            DbError::Http("Kafka Fetch error_code=6".into()),
+            DbError::InvalidArgument("private endpoint blocked".into()),
+            DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "checkpoint disk full",
+            )),
+        ] {
+            assert_eq!(
+                classify_kafka_broker_failure(&err, now, own_try_min, Some(now + Duration::from_secs(2))),
+                KafkaBrokerFailureAction::SourceOrLocalOnly,
+                "error {err:?} must not mark a broker"
+            );
+        }
+
+        // Round budget exhaustion with remaining budget < own_try_min marks nothing and defers.
+        let short_dl = now + Duration::from_millis(50);
+        assert_eq!(
+            classify_kafka_broker_failure(
+                &DbError::Timeout("socket timed out".into()),
+                now,
+                own_try_min,
+                Some(short_dl)
+            ),
+            KafkaBrokerFailureAction::RoundBudgetExhausted
+        );
+
+        // ConnectionRefused and full-try timeout DO mark the broker.
+        assert_eq!(
+            classify_kafka_broker_failure(
+                &DbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "refused"
+                )),
+                now,
+                own_try_min,
+                Some(now + Duration::from_secs(2))
+            ),
+            KafkaBrokerFailureAction::MarkBroker
+        );
+        let past_start = now - Duration::from_secs(2);
+        assert_eq!(
+            classify_kafka_broker_failure(
+                &DbError::Timeout("read timeout".into()),
+                past_start,
+                own_try_min,
+                Some(now)
+            ),
+            KafkaBrokerFailureAction::MarkBroker
+        );
+
+        // Multiple threads reporting the same broker in one round count as a single failure.
+        let pool = KafkaSessionPool::new();
+        let r1 = pool.next_poll_round_id();
+        for _ in 0..8 {
+            let _ = pool.note_broker_unreachable_for_round("127.0.0.1:19999", r1, "refused".into());
+        }
+        assert_eq!(pool.broker_backoff_state("127.0.0.1:19999").unwrap().0, 1);
+        let r2 = pool.next_poll_round_id();
+        let _ = pool.note_broker_unreachable_for_round("127.0.0.1:19999", r2, "refused".into());
+        assert_eq!(pool.broker_backoff_state("127.0.0.1:19999").unwrap().0, 2);
+
+        // Uppercase coordinator hostname maps to the exact same BrokerPoolKey.
+        let cfg_upper = KafkaClientConfig {
+            broker: "LOCALHOST:9092".into(),
+            client_id: "trajectdb-case".into(),
+            use_tls: false,
+            tls_server_name: None,
+            sasl_plain: None,
+            timeout_ms: 1000,
+            allow_private_endpoints_for_test: true,
+        };
+        let mut cfg_lower = cfg_upper.clone();
+        cfg_lower.broker = "localhost:9092".into();
+        assert_eq!(
+            BrokerPoolKey::from_cfg(&cfg_upper),
+            BrokerPoolKey::from_cfg(&cfg_lower)
+        );
     }
 }
