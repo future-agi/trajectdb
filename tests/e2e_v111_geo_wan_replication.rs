@@ -1,4 +1,4 @@
-//! End-to-End Test Suite for TrajectDB v1.11.0 Track 5:
+//! End-to-End Test Suite for TrajectDB v1.11.0:
 //! Cross-Region Active-Active Async WAN Replication & Tenant Geo-Residency.
 //!
 //! Verifies:

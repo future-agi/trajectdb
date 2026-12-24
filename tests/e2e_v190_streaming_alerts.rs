@@ -1,4 +1,4 @@
-//! End-to-End Test Suite for Track 7 (TrajectDB v1.9.0):
+//! End-to-End Test Suite for (TrajectDB v1.9.0):
 //! Sub-Millisecond Streaming Continuous Alerts & Live Guardrail Engine (`CREATE CONTINUOUS ALERT`).
 
 use std::collections::BTreeMap;

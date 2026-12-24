@@ -1,4 +1,4 @@
-//! TRA-262 full-text search parity across checkpoint, reopen, and encryption.
+//!  full-text search parity across checkpoint, reopen, and encryption.
 use trajectdb::edge::{EdgeSpanMeta, TrajectEdgeDb};
 
 const QUERIES: [&str; 20] = [

@@ -1741,7 +1741,7 @@ fn e2e_arrow_flight_sql_rbac_rls_lossless_ids_extensions_and_malformed_tickets()
 }
 
 #[test]
-fn test_tra238_native_insert_rejects_short_vector() {
+fn test_native_insert_rejects_short_vector() {
     let dir = TempDirGuard(temp_dir("vector_dim"));
     let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
     db.query("CREATE TABLE vdim (emb Vector(4)) ENGINE = MergeTree ORDER BY tuple()").unwrap();

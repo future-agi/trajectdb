@@ -219,7 +219,7 @@ fn settled_listing(dir: &Path) -> BTreeMap<String, u64> {
     }
 }
 
-/// TRA-392: custom tables log to their own WALs, never to the span WAL, so the publisher used
+/// custom tables log to their own WALs, never to the span WAL, so the publisher used
 /// to see nothing pending after a custom-table-only write and never published it. The write
 /// must reach the object store in exactly one timed publish, and the publisher must then go
 /// idle again with a custom table present.
@@ -297,7 +297,7 @@ fn custom_table_only_write_triggers_exactly_one_publish_then_idles() {
     assert!(!pending_after_idle, "nothing may become pending while idle");
 }
 
-/// TRA-392: a custom table created before a restart, with no rows in any memtable, may never
+/// a custom table created before a restart, with no rows in any memtable, may never
 /// have been published. A reopened writer must report it as pending so the timed publisher
 /// publishes once, and a flush must then clear it.
 #[test]

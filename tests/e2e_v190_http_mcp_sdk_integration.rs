@@ -1464,7 +1464,7 @@ fn test_v190_http_05_robotics_mcap_scenarios_and_flight_policies() {
     );
     assert_eq!(dep.get("rule_count").and_then(|v| v.as_i64()), Some(1));
 
-    // Non-admin reader MUST be denied GET /api/v1/robotics/flight-recorder/policies (403, RT3-10)
+    // Non-admin reader MUST be denied GET /api/v1/robotics/flight-recorder/policies (403, hardening check)
     let (st, _, _) = http_json(
         &srv.addr,
         "GET",

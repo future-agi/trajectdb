@@ -537,7 +537,7 @@ fn test_corrupted_ctseg_segment_fails_queries_integrity_compliance_and_scrub() {
         "offline scrub must detect corrupted .ctseg before restart"
     );
 
-    // 2. Reopen DB: `TRA-40` fails closed on `TrajectDb::open` with `DbError::Corruption`
+    // 2. Reopen DB: `the engine fails closed on `TrajectDb::open` with `DbError::Corruption`
     //    without silently quarantining the tampered `.ctseg` file!
     let open_err = match TrajectDb::open(DbConfig::new(&dir)) {
         Ok(_) => panic!("TrajectDb::open must fail closed on tampered .ctseg segment"),
@@ -662,7 +662,7 @@ fn test_cli_nvme_cache_gb_flag_parity() {
 }
 
 #[test]
-fn ome1829_default_auth_off_server_refuses_admin_backup_fail_closed() {
+fn default_auth_off_server_refuses_admin_backup_fail_closed() {
     let dir = temp_dir("ome1829_admin_backup_auth");
     let db = TrajectDb::open_path(&dir).expect("open db");
     let srv =
@@ -715,7 +715,7 @@ fn ome1829_default_auth_off_server_refuses_admin_backup_fail_closed() {
 }
 
 #[test]
-fn ome1830_cli_backup_url_rejects_relative_path_and_verify_names_abs_path() {
+fn cli_backup_url_rejects_relative_path_and_verify_names_abs_path() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let client_dir = temp_dir("ome1830_client_cwd");
     let server_dir = temp_dir("ome1830_server_data");
@@ -870,7 +870,7 @@ fn ome1830_cli_backup_url_rejects_relative_path_and_verify_names_abs_path() {
 }
 
 #[test]
-fn ome1780_serve_bind_conflict_error_names_flag_and_address() {
+fn serve_bind_conflict_error_names_flag_and_address() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir = temp_dir("ome1780_bind_clash");
     // 1. Occupy an ephemeral loopback TCP port so `trajectdb serve --bind <addr>` hits AddrInUse

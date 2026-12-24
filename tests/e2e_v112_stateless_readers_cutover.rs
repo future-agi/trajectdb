@@ -1,4 +1,4 @@
-//! End-to-End Test Suite for TrajectDB v1.12.0 Track 2 + Future AGI Production Ops:
+//! End-to-End Test Suite for TrajectDB v1.12.0 + Future AGI Production Ops:
 //! - Incremental `CatalogV3` object-store publishing, O(1) `_latest` discovery & GC reader-grace protection
 //! - `CompressionProfile` (`ZDF3` high-card strings) + ALP compressed-domain F64 column cache (`DecodedF64Col::Alp`)
 //! - Live Coordinator compute-storage separation: stateless reader pool, BLAKE3 HRW cache affinity,
@@ -889,7 +889,7 @@ fn test_02_coordinator_stateless_readers_hrw_failover_headers_drift_broadcast_me
     );
     assert_eq!(pin_code, 200);
     // 5a. Header-only `X-TrajectDB-Trace-Id` MUST NOT collapse scatter-gather on an arbitrary
-    // `SELECT COUNT(*)` (RT2-P0-6 safety!) — it scatter-gathers both shards (2 hits/req) while
+    // `SELECT COUNT(*)` (hardening check safety!) — it scatter-gathers both shards (2 hits/req) while
     // using the header purely as an HRW cache-affinity hint.
     let r0_hdr_before = reader0.state.query_hits.load(Ordering::Acquire);
     let r1_hdr_before = reader1.state.query_hits.load(Ordering::Acquire);

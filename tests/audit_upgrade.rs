@@ -102,7 +102,7 @@ fn upgrade_preserves_archived_history_and_prior_tips() {
             .contains_verified_tip(&events[1].entry_hash)
             .unwrap()
     );
-    // TRA-72: a compliance-bundle tip recorded before the upgrade must be the archived entry at
+    // a compliance-bundle tip recorded before the upgrade must be the archived entry at
     // its recorded count, not merely present somewhere in the archive.
     assert!(
         db.audit_logger()

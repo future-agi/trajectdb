@@ -1096,7 +1096,7 @@ fn run_reopen_persistence_scenario(use_kms_tde: bool) {
         )
         .unwrap();
 
-        // Named encryption keys require a master KeyRing (`TRA-16`), so only exercise
+        // Named encryption keys require a master KeyRing, so only exercise
         // PQ key creation/shred/erasure proofs on the KMS TDE run (and assert fail-closed on plaintext).
         let ep_json = if use_kms_tde {
             db.query("CREATE ENCRYPTION KEY 'ephem_k' USING CIPHER 'PQ_HYBRID_MLKEM768_XCHACHA20'")

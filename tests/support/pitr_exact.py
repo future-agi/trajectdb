@@ -1,4 +1,4 @@
-"""RESTORE PITR through the shipped HTTP server (TRA-60).
+"""RESTORE PITR through the shipped HTTP server.
 
 All inputs and outputs live inside a single temporary directory.
 Verifies:

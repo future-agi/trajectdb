@@ -1,4 +1,4 @@
-//! End-to-End Verification Suite for Track 5D:
+//! End-to-End Verification Suite for D:
 //! Multi-Cipher Cryptographic Agility (`TAE3`), Memory-Hard KDFs, Nonce-Misuse Resistance (SIV),
 //! HashiCorp Vault Enterprise Transit + KV v2, Zero-Single-Point-of-Trust Quorum Split-Key KMS,
 //! Apple Data Protection Class-Key Hybrid & Keychain KMS, Encrypted `.tsst` Metadata, and

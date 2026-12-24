@@ -1,4 +1,4 @@
-//! End-to-End Integration Tests for TrajectDB v1.12.0 Track 3A:
+//! End-to-End Integration Tests for TrajectDB v1.12.0 A:
 //! - HTTP transport request decompression (`gzip`, `deflate`, `zstd`, `413` zip-bomb cap, `400` corrupt, `415` unknown)
 //! - HTTP response compression (`Accept-Encoding: gzip | zstd`, `?enable_http_compression=1`, `Vary: Accept-Encoding`, tiny-body skip)
 //! - `:8081 /metrics` Prometheus completeness (governor + lock-free `trajectdb_query_duration_seconds` histogram + `trajectdb_component_ready{role="shard"}`)
@@ -1799,7 +1799,7 @@ fn test_v112_oidc_live_jwks_auto_refresh_rotation_cooldown_ssrf_and_outage_fallb
 }
 
 #[test]
-fn tra223_pgwire_statement_shape_ignores_layout() {
+fn pgwire_statement_shape_ignores_layout() {
     let dir = temp_dir("tra223");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     for model in ["alpha", "beta", "beta"] {
@@ -1897,7 +1897,7 @@ fn tra223_pgwire_statement_shape_ignores_layout() {
 }
 
 #[test]
-fn tra225_pgwire_parameter_description_matches_binary_bind() {
+fn pgwire_parameter_description_matches_binary_bind() {
     fn parameters(s: &mut TcpStream, sql: &str, supplied: &[u32]) -> Vec<u32> {
         let mut parse = vec![0];
         parse.extend_from_slice(sql.as_bytes());
@@ -2181,7 +2181,7 @@ fn pg_execute_binary_with_text_params(s: &mut TcpStream, stmt: &str, params: &[&
 }
 
 #[test]
-fn tra224_pgwire_described_binary_cells_use_the_announced_oids() {
+fn pgwire_described_binary_cells_use_the_announced_oids() {
     let dir = temp_dir("tra224");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     for length in [500_000, 1_000_000] {
@@ -2499,7 +2499,7 @@ fn pg_execute_binary_param(
 /// replays that order on the raw wire, then decodes the array column with the introspected
 /// codec.
 #[test]
-fn tra224_pgwire_answers_asyncpg_type_introspection() {
+fn pgwire_answers_asyncpg_type_introspection() {
     let dir = temp_dir("tra224_intro");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.query("CREATE TABLE emb (id Int64, v Array(Float32)) ENGINE = MergeTree ORDER BY id")
@@ -2665,7 +2665,7 @@ fn tra224_pgwire_answers_asyncpg_type_introspection() {
 }
 
 #[test]
-fn tra224_pgwire_portal_description_carries_the_executed_shape() {
+fn pgwire_portal_description_carries_the_executed_shape() {
     let dir = temp_dir("tra224_shape");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.query("CREATE TABLE ja (id Int64, a String) ENGINE = MergeTree ORDER BY id")
@@ -2750,11 +2750,11 @@ fn tra224_pgwire_portal_description_carries_the_executed_shape() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// TRA-224: `DESCRIBE spans` and `DESCRIBE` of a custom table with an encrypted column. Describe('S')
+/// `DESCRIBE spans` and `DESCRIBE` of a custom table with an encrypted column. Describe('S')
 /// announces two and three text columns, and the rows an Execute sends without Describe('P')
 /// decode with that shape and equal the engine's rows.
 #[test]
-fn tra224_pgwire_describe_shapes_for_spans_and_encrypted_columns() {
+fn pgwire_describe_shapes_for_spans_and_encrypted_columns() {
     let dir = temp_dir("tra224_describe");
     let mut cfg = DbConfig::new(&dir);
     cfg.key_ring = Some(trajectdb::crypto::aead::KeyRing::new(1, [0x29; 32]));
@@ -3164,7 +3164,7 @@ fn pgwire_join_star_chains_and_qualified_stars_are_described_or_refused() {
 }
 
 #[test]
-fn tra229_pgwire_sqlstate_is_independent_of_identifier_and_query_protocol() {
+fn pgwire_sqlstate_is_independent_of_identifier_and_query_protocol() {
     let dir = temp_dir("tra229");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.query("CREATE TABLE metrics (n Int64) ENGINE = MergeTree ORDER BY n").unwrap();
@@ -3192,7 +3192,7 @@ fn tra229_pgwire_sqlstate_is_independent_of_identifier_and_query_protocol() {
         assert_eq!(refused.error_code.as_deref(), Some("0A000"));
         assert_eq!(refused.ready_status, b'E');
         assert_eq!(run("ROLLBACK").ready_status, b'I');
-        // TRA-23 (12 Dec psycopg 3 report): BEGIN / INSERT / ROLLBACK on a MergeTree table over
+        //  (12 Dec psycopg 3 report): BEGIN / INSERT / ROLLBACK on a MergeTree table over
         // Parse/Bind/Execute must leave no row behind, not only report 0A000.
         assert_eq!(
             run("SELECT COUNT(*) FROM metrics").rows,
@@ -3206,7 +3206,7 @@ fn tra229_pgwire_sqlstate_is_independent_of_identifier_and_query_protocol() {
     let _ = std::fs::remove_dir_all(dir);
 }
 #[test]
-fn tra229_coordinator_pgwire_preserves_shard_sqlstates() {
+fn coordinator_pgwire_preserves_shard_sqlstates() {
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
 
@@ -3259,7 +3259,7 @@ fn tra229_coordinator_pgwire_preserves_shard_sqlstates() {
     let _ = std::fs::remove_dir_all(root);
 }
 #[test]
-fn tra228_pgwire_reports_the_utc_calendar_used_for_day_and_week_boundaries() {
+fn pgwire_reports_the_utc_calendar_used_for_day_and_week_boundaries() {
     let dir = temp_dir("tra228");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let ingest = |start_ns| {
@@ -3367,7 +3367,7 @@ fn tra228_pgwire_reports_the_utc_calendar_used_for_day_and_week_boundaries() {
 }
 
 #[test]
-fn tra227_pgwire_numeric_describe_and_binary_results() {
+fn pgwire_numeric_describe_and_binary_results() {
     let dir = temp_dir("tra227");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.query("CREATE TABLE costs (id Int64, amount Decimal(18,6), label String) ENGINE = MergeTree ORDER BY id").unwrap();
@@ -3409,8 +3409,8 @@ fn tra227_pgwire_numeric_describe_and_binary_results() {
 }
 
 #[test]
-fn tra118_pgwire_catalog_like_escape() {
-    // TRA-118: an ESCAPE clause on a catalog filter reaches the matcher over the wire, so `#_`
+fn pgwire_catalog_like_escape() {
+    // an ESCAPE clause on a catalog filter reaches the matcher over the wire, so `#_`
     // is a literal underscore and `axb` is not returned.
     let dir = temp_dir("tra118_catalog");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();

@@ -1011,7 +1011,7 @@ fn internal_shard_prune_traces_returns_error_http_status() -> Result<()> {
     Ok(())
 }
 
-// ---- TRA-203: stateless erasure through every entry point, and cache eviction ----
+// ----: stateless erasure through every entry point, and cache eviction ----
 
 const ALICE_EMAIL: &str = "alice@example.com";
 

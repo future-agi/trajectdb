@@ -1,4 +1,4 @@
-//! TRA-261 memory sync LWW write-clock and convergence checks.
+//!  memory sync LWW write-clock and convergence checks.
 use trajectdb::edge::{EdgeSyncDelta, TrajectEdgeDb};
 
 const VALID: u64 = 1_700_000_000_000;

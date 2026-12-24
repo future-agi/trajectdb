@@ -1,4 +1,4 @@
-//! Persistence and reopen-precedence tests for live OIDC settings (TRA-341).
+//! Persistence and reopen-precedence tests for live OIDC settings.
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;

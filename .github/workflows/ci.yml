@@ -306,7 +306,7 @@ jobs:
         # compiler; --include-ignored runs them here, where a missing compiler fails the step.
         env:
           TRAJECTDB_REQUIRE_NATIVE_DRIVERS: "1"
-        run: cargo test --locked --test suite_platform e2e_v110_redteam_fix_flight_iceberg_sdks::test_10 -- --include-ignored --nocapture
+        run: cargo test --locked --test suite_platform e2e_v110_flight_iceberg_sdks_hardening::test_10 -- --include-ignored --nocapture
 
   fuzz-check:
     name: Fuzz Targets Compile Check (cargo check on the fuzz workspace)
@@ -417,7 +417,7 @@ jobs:
       - name: Portable embedded lock tests (second process refused, killed holder recovered, stale sidecar)
         # Quoted: unquoted, the `: ` in `portable:: --` starts a YAML mapping value and the file
         # does not parse ("mapping values are not allowed here").
-        run: 'cargo test --locked --test suite_storage e2e_tra76_embedded_tdb_lock_portable:: -- --nocapture'
+        run: 'cargo test --locked --test suite_storage e2e_embedded_tdb_lock_portable:: -- --nocapture'
 
   windows-embedded-python:
     name: Windows Embedded Python Crash Recovery (trajectdb.dll, taskkill /F)

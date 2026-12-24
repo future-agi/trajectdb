@@ -14,7 +14,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2_grpc import TraceServiceStub
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tra55_collector import BIN, COLLECTOR, HOST, curl, data, port, rows, start
+from otlp_retry_collector import BIN, COLLECTOR, HOST, curl, data, port, rows, start
 
 
 def run(root, mode):

@@ -1,4 +1,4 @@
-//! End-to-End Test Suite for TrajectDB v1.9.0 Track 5:
+//! End-to-End Test Suite for TrajectDB v1.9.0:
 //! Shadow-Mode Edge Flight-Data-Recorder & Fleet Trigger Engine.
 
 use std::collections::{BTreeMap, HashSet};
@@ -804,7 +804,7 @@ fn test_05_bandwidth_budgeted_priority_upload_queue_and_p0_protection() {
     // remaining P0_old (1_000 B <= 1_800 B) does NOT fit in remaining 800 B, so a small 500 B P3
     // clip MUST NOT jump ahead of the waiting P0_old!
     // Conversely, if a single P0_old (1_000 B) exceeds the ENTIRE 800 B tick budget, it is skipped
-    // for that metered tick so P3/P1 clips are not permanently starved (RT3-18).
+    // for that metered tick so P3/P1 clips are not permanently starved.
     let p3_tiny = synth_frozen_clip(9, 3, 6_000, 500);
     assert_eq!(q.enqueue(p3_tiny.clone()), EnqueueStatus::Enqueued { evicted: 0 });
     let p0_mid = synth_frozen_clip(10, 0, 4_500, 1_000);

@@ -1,4 +1,4 @@
-//! End-to-End Integration & Security Verification for TrajectDB v1.11.0 Track 3:
+//! End-to-End Integration & Security Verification for TrajectDB v1.11.0:
 //! 1. Live Loopback TCP Mock Kafka Broker (ApiVersions, SASL PLAIN, Metadata, ListOffsets,
 //!    Fetch v4/v11 with CRC32C RecordBatch v2 & MessageSet v1, OffsetCommit, OffsetFetch,
 //!    Produce v3/v7) + KMS-encrypted `TSOF01` crash-restart with 0 duplicates / 0 gaps.
@@ -2469,7 +2469,7 @@ fn test_existing_event_bus_and_trigger_def_preserved() {
 }
 
 #[test]
-fn test_tra13_numeric_delivery_uses_bare_bound_tenant() {
+fn test_numeric_delivery_uses_bare_bound_tenant() {
     let kafka = MockKafkaServer::spawn(MockKafkaState::default());
     let mut manager = CdcSinkManager::new(10);
     let tenant = 9_007_199_254_740_993_i64;

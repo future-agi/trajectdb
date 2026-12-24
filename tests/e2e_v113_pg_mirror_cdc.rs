@@ -1100,7 +1100,7 @@ fn test_02_mock_pg_two_phase_flush_before_ack_failover_reconnect_and_security_gu
 }
 
 #[test]
-fn test_03_live_pg17_redteam_regressions_toast_pk_change_same_tx_numeric_generated_and_mid_snapshot_reset()
+fn test_03_live_pg17_regressions_toast_pk_change_same_tx_numeric_generated_and_mid_snapshot_reset()
 {
     let dir = temp_dir("live_pg17_rt");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
@@ -1351,7 +1351,7 @@ fn test_03_live_pg17_redteam_regressions_toast_pk_change_same_tx_numeric_generat
 }
 
 #[test]
-fn test_04_mock_pg_redteam_scram_bypass_cleartext_keepalive_truncate_replay_copydone_and_chunked_http()
+fn test_04_mock_pg_scram_bypass_cleartext_keepalive_truncate_replay_copydone_and_chunked_http()
 {
     let dir = temp_dir("mock_rt");
 
@@ -2478,7 +2478,7 @@ fn test_06_coordinator_tombstone_broadcast_x_ch_db_forwarding_and_remote_sink_40
 }
 
 #[test]
-fn test_07_tra31_missing_checkpoint_fail_closed_and_rebootstrap() {
+fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
     let dir = temp_dir("tra31_missing_ck");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
         if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
@@ -2736,7 +2736,7 @@ fn test_07_tra31_missing_checkpoint_fail_closed_and_rebootstrap() {
 }
 
 #[test]
-fn test_08_tra93_mid_snapshot_reset_interrupted_at_every_step() {
+fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
     struct TruncateFaultSink {
         inner: Arc<LocalTrajectDbSink>,
         fail_on_truncate_call: usize,
@@ -2794,7 +2794,7 @@ fn test_08_tra93_mid_snapshot_reset_interrupted_at_every_step() {
         if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
-        eprintln!("SKIPPING test_08_tra93_mid_snapshot_reset_interrupted_at_every_step: local postgres/initdb not found");
+        eprintln!("SKIPPING test_08_mid_snapshot_reset_interrupted_at_every_step: local postgres/initdb not found");
         let _ = fs::remove_dir_all(&dir);
         return;
     };
@@ -2988,7 +2988,7 @@ fn test_08_tra93_mid_snapshot_reset_interrupted_at_every_step() {
         assert_clean_parity(&db, &runner, "check3_truncate2_fail");
     }
 
-    // 4 + 5. Injected stop through the src reset seam (TRA-93 acceptance item 3):
+    // 4 + 5. Injected stop through the src reset seam (Acceptance item 3):
     //   4. slot EXISTS, stop right AFTER `DROP_REPLICATION_SLOT` (targets truncated, slot gone,
     //      `ck.tables` still non-empty on disk);
     //   5. slot ABSENT (Repro A state), stop right BEFORE the cleared checkpoint is saved.
@@ -3075,13 +3075,13 @@ fn test_08_tra93_mid_snapshot_reset_interrupted_at_every_step() {
 }
 
 #[test]
-fn test_08_tra31_rebootstrap_over_http_sink_within_idempotency_ttl() {
+fn test_08_rebootstrap_over_http_sink_within_idempotency_ttl() {
     let dir = temp_dir("tra31_http_rebootstrap");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
         if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!(
-                "TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable for test_08_tra31_rebootstrap_over_http_sink_within_idempotency_ttl"
+                "TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable for test_08_rebootstrap_over_http_sink_within_idempotency_ttl"
             );
         }
         eprintln!("SKIPPING test_08_tra31_http_rebootstrap: local postgres/initdb not found");
@@ -3382,7 +3382,7 @@ fn live_pg_missing_checkpoint_preserves_slots_and_rebootstrap_clears_all_targets
 }
 
 #[test]
-fn tra31_rebootstrap_rejects_the_current_slot_before_connecting() {
+fn rebootstrap_rejects_the_current_slot_before_connecting() {
     let dir = temp_dir("tra31_rebootstrap_same_slot");
     let data = dir.join("data");
     let checkpoint = dir.join("ck.pgcd");
@@ -3422,7 +3422,7 @@ fn tra31_rebootstrap_rejects_the_current_slot_before_connecting() {
 }
 
 #[test]
-fn tra33_remote_sink_rejects_single_row_over_http_body_cap() {
+fn remote_sink_rejects_single_row_over_http_body_cap() {
     let port = free_tcp_port();
     let sink = RemoteHttpTrajectDbSink::from_url(
         &format!("http://127.0.0.1:{port}"),

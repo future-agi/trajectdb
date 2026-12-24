@@ -1,4 +1,4 @@
-//! TrajectDB v1.10.0 — Track 6 Native Edge SDKs Live Compiled End-to-End Verification Suite.
+//! TrajectDB v1.10.0 — Native Edge SDKs Live Compiled End-to-End Verification Suite.
 //!
 //! Verifies 100% real execution (zero mocks/stubs for native SDKs!):
 //! 1. Header & SDK Manifest Parity:

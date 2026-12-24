@@ -390,7 +390,7 @@ fn test_plus_trace_id_routes_and_replays_through_four_shard_coordinator() {
     let _ = fs::remove_dir_all(&base_dir);
 }
 
-/// TRA-354 on a single node: a literal '+' in a trace path segment names the '+' trace on every
+///  on a single node: a literal '+' in a trace path segment names the '+' trace on every
 /// trace route (GET, /spans, /cache, /tree, DELETE, replay) and is never read as a space.
 #[test]
 fn test_plus_trace_id_single_node_get_spans_cache_delete() {

@@ -1,6 +1,6 @@
 """Launch disposable loopback TrajectDB nodes for shipped-binary tests.
 
-Imported by tests/support/otlp_parts.py (TRA-184), tests/support/otlp_cost.py and
+Imported by tests/support/otlp_parts.py, tests/support/otlp_cost.py and
 tests/support/automatic_split.py (TRA-27).
 Set TRAJECTDB_BIN to the binary under test (default: target/debug/trajectdb).
 """

@@ -117,7 +117,7 @@ fn http_keepalive_exchange(
 // ── 1. PROVE TRACE honors caller's tenant / project_id without hardcoding 'default' ────
 
 #[test]
-fn test_ome1681_prove_trace_honors_project_id_and_rls_tenant_isolation() {
+fn test_prove_trace_honors_project_id_and_rls_tenant_isolation() {
     let dir = temp_dir("ome1681_prove_trace");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
@@ -332,7 +332,7 @@ fn test_ome1681_prove_trace_honors_project_id_and_rls_tenant_isolation() {
 // ── 2. --health-bind survives idle TCP flood (in-process + 300-socket subprocess) ───
 
 #[test]
-fn test_ome1685_health_bind_survives_300_idle_tcp_connections() {
+fn test_health_bind_survives_300_idle_tcp_connections() {
     let dir = temp_dir("ome1685_health_flood");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let mut cfg = HttpServerConfig::new("127.0.0.1:0");
@@ -514,7 +514,7 @@ finally:
 // ── 3. Keep-alive clients > --workers never pin workers or stall up to 30s ────────────
 
 #[test]
-fn test_ome1679_keepalive_clients_exceeding_workers_never_starve() {
+fn test_keepalive_clients_exceeding_workers_never_starve() {
     let dir = temp_dir("ome1679_keepalive_fair");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let mut cfg = HttpServerConfig::new("127.0.0.1:0");
@@ -614,7 +614,7 @@ fn test_ome1679_keepalive_clients_exceeding_workers_never_starve() {
 // ── 4. Offline `trajectdb verify-compliance --bundle` + EPIPE pipe safety ────────────
 
 #[test]
-fn test_ome1677_cli_verify_compliance_offline_bundle_tamper_wrong_key_and_epipe() {
+fn test_cli_verify_compliance_offline_bundle_tamper_wrong_key_and_epipe() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir_a = temp_dir("ome1677_srv_a");
     let dir_b = temp_dir("ome1677_srv_b");
@@ -843,7 +843,7 @@ fn test_ome1677_cli_verify_compliance_offline_bundle_tamper_wrong_key_and_epipe(
 // ── 5. WASM build script budget matches shipped artifact & rejects bloat ─────────────
 
 #[test]
-fn test_ome1693_wasm_budget_script_accepts_shipped_and_rejects_oversized() {
+fn test_wasm_budget_script_accepts_shipped_and_rejects_oversized() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let script = manifest_dir.join("scripts/build_edge_targets.sh");
     assert!(script.is_file(), "missing scripts/build_edge_targets.sh");
@@ -895,7 +895,7 @@ fn test_ome1693_wasm_budget_script_accepts_shipped_and_rejects_oversized() {
 // ── 6. Python embedded SDK library discovery & TypeScript SDK dist/ import ───────────
 
 #[test]
-fn test_ome1689_python_embedded_lib_discovery_and_typescript_sdk_dist() {
+fn test_python_embedded_lib_discovery_and_typescript_sdk_dist() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
     // 6a. TypeScript SDK ships built dist/trajectdb.js + dist/trajectdb.d.ts + prepare script
@@ -977,7 +977,7 @@ fn test_ome1689_python_embedded_lib_discovery_and_typescript_sdk_dist() {
         let fake_repo_lib = fake_repo.join("target/release").join(lib_name);
         fs::write(&fake_repo_lib, b"stub").unwrap();
 
-        // TRA-158: plant a native library in the consumer's working directory and in its
+        // plant a native library in the consumer's working directory and in its
         // Cargo-style target dirs. An installed module must never resolve any of them; cases 0-3
         // all run from this directory.
         for dir in [

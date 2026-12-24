@@ -1,4 +1,4 @@
-//! End-to-End Parity Suite for TrajectDB v1.12.0 Track 3B:
+//! End-to-End Parity Suite for TrajectDB v1.12.0 B:
 //! Real Upstream OTLP gRPC (`otelcol`) & Apache Arrow Flight SQL (`DuckDB` / `ADBC` / JDBC) Wire Parity.
 //!
 //! Covers:

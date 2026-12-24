@@ -1,4 +1,4 @@
-//! Track 1 (v1.10.0) End-to-End Test Suite:
+//! (v1.10.0) End-to-End Test Suite:
 //! Pure-Rust NIST FIPS 204 `ML-DSA-65`, RFC 8032 `Ed25519`, Hybrid Post-Quantum Signatures
 //! (`ML-DSA-65 + Ed25519`), Offline Public-Key Verifiable Proofs (`TraceInclusionProof` &
 //! `CryptoErasureProof`), Asymmetric Edge Flight-Recorder OTA Policy Verification, and

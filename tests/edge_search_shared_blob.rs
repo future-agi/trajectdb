@@ -1,4 +1,4 @@
-//! TRA-262 shared-blob full-text deduplication, deferred rebuild, and binary-field recovery.
+//!  shared-blob full-text deduplication, deferred rebuild, and binary-field recovery.
 use std::{collections::HashSet, time::Instant};
 use trajectdb::codec::{base64::hex_decode, lz4};
 use trajectdb::crypto::crc32c::crc32c;

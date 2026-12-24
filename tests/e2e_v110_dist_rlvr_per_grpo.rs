@@ -1,4 +1,4 @@
-//! End-to-End Test Suite for TrajectDB v1.10.0 Track 5:
+//! End-to-End Test Suite for TrajectDB v1.10.0:
 //! Multi-Node Distributed RLVR / VLA Streaming Feeder, `O(log N)` PER SumTree,
 //! Live Hot+Cold GRPO Group-Balanced Sampler, Fault-Tolerant Resumable `TDBCUR01` Cursors,
 //! Streaming `TDBDL1` Wire Framing + Arrow RecordBatch Codec, and Zero-Dep Python Connectors.

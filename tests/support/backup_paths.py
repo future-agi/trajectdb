@@ -1,4 +1,4 @@
-"""End-to-end CLI and server-side path sandbox coverage for TRA-161.
+"""End-to-end CLI and server-side path sandbox coverage.
 
 All inputs and outputs live inside a single temporary directory.
 Verifies:

@@ -135,7 +135,7 @@ fn ingest_numeric_id(
     Ok(tid)
 }
 
-/// TRA-421: with span PII redaction on, card detection must not collapse a Luhn-valid numeric
+/// with span PII redaction on, card detection must not collapse a Luhn-valid numeric
 /// user ID in `user_id` or in the OTLP alias attributes, so `DELETE USER` still finds that user
 /// and only that user.
 #[test]
@@ -203,7 +203,7 @@ fn pii_redaction_keeps_luhn_valid_numeric_user_ids_erasable() -> trajectdb::Resu
     Ok(())
 }
 
-/// TRA-402: with span PII redaction on, an identifier value that contains whitespace is free
+/// with span PII redaction on, an identifier value that contains whitespace is free
 /// text and gets card detection, in the attribute and in every column filled from it, while a
 /// single-token numeric ID stays as received.
 #[test]
@@ -1666,26 +1666,26 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
 }
 
 #[test]
-fn test_tra59_pii_redaction_local() {
+fn test_pii_redaction_local() {
     run_tra59_pii_redaction_suite(false, true);
 }
 
 #[test]
-fn test_tra59_pii_redaction_stateless_s3() {
+fn test_pii_redaction_stateless_s3() {
     run_tra59_pii_redaction_suite(true, true);
 }
 
 #[test]
-fn test_tra59_pii_redaction_disabled_positive_control_local() {
+fn test_pii_redaction_disabled_positive_control_local() {
     run_tra59_pii_redaction_suite(false, false);
 }
 
 #[test]
-fn test_tra59_pii_redaction_disabled_positive_control_stateless_s3() {
+fn test_pii_redaction_disabled_positive_control_stateless_s3() {
     run_tra59_pii_redaction_suite(true, false);
 }
 
-/// One ingest path for the per-path TRA-59 tests below.
+/// One ingest path for the per-path tests below.
 #[derive(Clone, Copy, Debug)]
 enum Tra59Path {
     NativeJson,
@@ -1698,7 +1698,7 @@ enum Tra59Path {
     KafkaNats,
 }
 
-/// TRA-59 per ingest path: plant the email and the SSN through `path` alone with redaction on,
+///  per ingest path: plant the email and the SSN through `path` alone with redaction on,
 /// flush, then check that SELECT returns the one span with only the redaction markers, that the
 /// LIKE searches find nothing, and that a byte grep of the data dir (and of the bucket in
 /// stateless S3 mode) finds no raw value. A path that skips redaction fails its own test.
@@ -1868,63 +1868,63 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_native_json() {
+fn test_pii_redaction_path_native_json() {
     for stateless_s3 in [false, true] {
         run_tra59_single_path(Tra59Path::NativeJson, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_clickhouse_json_each_row() {
+fn test_pii_redaction_path_clickhouse_json_each_row() {
     for stateless_s3 in [false, true] {
         run_tra59_single_path(Tra59Path::ClickHouseJsonEachRow, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_clickhouse_json_each_row_with_version() {
+fn test_pii_redaction_path_clickhouse_json_each_row_with_version() {
     for stateless_s3 in [false, true] {
         run_tra59_single_path(Tra59Path::ClickHouseJsonEachRowVersioned, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_otlp_json() {
+fn test_pii_redaction_path_otlp_json() {
     for stateless_s3 in [false, true] {
         run_tra59_single_path(Tra59Path::OtlpJson, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_otlp_protobuf() {
+fn test_pii_redaction_path_otlp_protobuf() {
     for stateless_s3 in [false, true] {
         run_tra59_single_path(Tra59Path::OtlpProtobuf, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_dedup() {
+fn test_pii_redaction_path_dedup() {
     for stateless_s3 in [false, true] {
         run_tra59_single_path(Tra59Path::Dedup, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_grpc() {
+fn test_pii_redaction_path_grpc() {
     for stateless_s3 in [false, true] {
         run_tra59_single_path(Tra59Path::Grpc, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_kafka_nats() {
+fn test_pii_redaction_path_kafka_nats() {
     for stateless_s3 in [false, true] {
         run_tra59_single_path(Tra59Path::KafkaNats, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
+fn test_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;

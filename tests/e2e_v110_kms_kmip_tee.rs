@@ -1,4 +1,4 @@
-//! Comprehensive E2E Verification Suite for TrajectDB v1.10.0 Track 3:
+//! Comprehensive E2E Verification Suite for TrajectDB v1.10.0:
 //! 1. Azure Key Vault REST API 7.4 over HTTPS/TLS 1.3 + Azure IMDS & Entra ID OAuth2 Token Refresh
 //! 2. OASIS KMIP 2.1 Binary TTLV HSM KMS Provider over Mandatory TLS 1.3 mTLS + DoS Defenses
 //! 3. AWS IMDSv2 / STS AssumeRole & GCP Metadata / OAuth2 / Service Account JWT Refresh + KmsDekCache
@@ -1979,7 +1979,7 @@ fn test_4_intel_tdx_dcap_quote_v4_and_amd_sev_snp_v2_attestation() {
 }
 
 #[test]
-fn tra77_report_uses_current_verified_evidence_only() -> trajectdb::Result<()> {
+fn report_uses_current_verified_evidence_only() -> trajectdb::Result<()> {
     use trajectdb::security::compliance::{verify_compliance_bundle, COMPLIANCE_BUNDLE_VERSION};
 
     let dir = TempDirGuard::new("report_attestation");

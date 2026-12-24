@@ -1,0 +1,1509 @@
+//! End-to-End Integration Verification Suite for TrajectDB v1.12.0 Wave 2A
+//! (Engine & SQL Hot-Path Wiring: Tracks 1, 2, 3A & 3C).
+//!
+//! Covers:
+//! 1. SQL Hot Path (`src/engine.rs` + `src/query/executor.rs`):
+//!    - `CompressionProfile` propagated into `CustomTableStore` & `ColumnarStore`
+//!    - ClickBench-like & TPC-H-like `MergeTree` `.ctseg` tables (`ORDER BY (...)`),
+//!      `OPTIMIZE TABLE ... FINAL`, filtered `GROUP BY`, `MIN`/`MAX`, `COUNT(DISTINCT)`,
+//!      and streaming zero-copy multi-table star/chain joins (`lineitem JOIN orders JOIN part`)
+//!      with specialized inner arithmetic (`l_extendedprice * (1 - l_discount)`, `CASE WHEN ...`),
+//!      BP128/ALP/FDBP/ZDF3 storage density, 100% exact parity, and zero stack overflow.
+//!    - Compressed `.tseg` `spans` execution (`DecodedF64Col::Alp` `cost_usd_col` + `DecodedU64Col::Bp128`).
+//! 2. Stateless Read-Only Replicas + Lock-Free 2-Phase Manifest Tailer + NVMe Cache:
+//!    - Shared `ObjectStore` writer (`object_store_primary: true`) publishing `spans` + `traces`/`end_users`
+//!      custom tables (`ObjectStoreManifest.custom_tables_manifest_key`).
+//!    - Concurrent stateless read-only replicas (`read_only: true`, zero `.trajectdb.lock`, zero local
+//!      `.tseg`/`.ctseg`), fail-closed `DbError::PermissionDenied` on all mutating APIs & SQL DDL/DML,
+//!      live batch-2 manifest tailing via `spawn_manifest_tailer` & `refresh_object_store_manifest_nonblocking`,
+//!      reader & NVMe cache Prometheus metrics (including `--stateless-s3` + `nvme_cache_dir`).
+//! 3. SQL-Native CBO Hybrid Search (`PrefilterFirst` & `IndexFirstFusedRrf`):
+//!    - `Span.embedding`, `COSINE_DISTANCE`, `L2_DISTANCE`, `DOT_PRODUCT`, `RRF`, `BM25_SCORE`
+//!    - `EXPLAIN` displaying `HybridSearchPlan(...)`
+//!    - Exact RRF ordering and 0 cross-tenant RLS leaks under scoped non-admin role + RLS policy.
+//! 4. ClickHouse Ecosystem SQL & PGwire Tx Tolerance:
+//!    - `system.databases`, `system.functions`, `system.clusters`, `system.one` (admin & non-admin RBAC)
+//!    - `version()`, `currentDatabase()`/`current_database()` honoring session DB context,
+//!      `timezone()`, `serverTimeZone()`, `displayName()`, `revision()`, `uptime()`, `currentUser()`,
+//!      and `COMMIT` without active transaction returning OK cleanly.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use trajectdb::codec::compress::CompressionProfile;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::engine::{AuthenticatedPrincipal, DbConfig, TrajectDb};
+use trajectdb::error::DbError;
+use trajectdb::model::eval::{EvalScore, ScoreSource};
+use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
+use trajectdb::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
+use trajectdb::security::{RlsPolicy, RoleDef};
+use trajectdb::storage::custom_tables::CustomRow;
+use trajectdb::storage::ivf_vector::{IvfBuildConfig, IvfQuantBits, IvfVectorItem};
+use trajectdb::storage::object_store::InMemoryObjectStore;
+use trajectdb::storage::stateless_ingest::StatelessS3Config;
+use trajectdb::storage::vector::l2_normalize;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "trajectdb_v112_wave2a_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).expect("create temp test dir");
+        Self(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn json_f64(v: &JsonValue) -> f64 {
+    match v {
+        JsonValue::Int(i) => *i as f64,
+        JsonValue::Float(f) => *f,
+        other => panic!("expected numeric JsonValue, got {other:?}"),
+    }
+}
+
+fn json_i64(v: &JsonValue) -> i64 {
+    match v {
+        JsonValue::Int(i) => *i,
+        JsonValue::Float(f) => *f as i64,
+        other => panic!("expected integer JsonValue, got {other:?}"),
+    }
+}
+
+fn json_str(v: &JsonValue) -> &str {
+    match v {
+        JsonValue::String(s) => s.as_str(),
+        other => panic!("expected string JsonValue, got {other:?}"),
+    }
+}
+
+fn assert_close(actual: f64, expected: f64, label: &str) {
+    let diff = (actual - expected).abs();
+    let tol = 1e-4 * expected.abs().max(1.0);
+    assert!(
+        diff <= tol,
+        "{label}: expected {expected}, got {actual} (diff={diff}, tol={tol})"
+    );
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_files_recursive(&p, out);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_span(
+    tid: TraceId,
+    sid: SpanId,
+    project_id: &str,
+    model: &str,
+    name: &str,
+    input: &str,
+    output: &str,
+    cost_usd: f64,
+    duration_ns: u64,
+    input_tokens: u64,
+    embedding: Option<Vec<f32>>,
+) -> Span {
+    let start_ns = now_unix_nanos();
+    let raw = format!(
+        r#"{{"trace_id":"{}","span_id":"{}","name":"{name}","kind":"LLM","status":"OK","start_ns":{start_ns},"end_ns":{}}}"#,
+        tid.to_hex(),
+        sid.to_hex(),
+        start_ns + duration_ns
+    );
+    let mut sp = Span::from_json(&json::parse(&raw).expect("parse span json")).expect("span json");
+    sp.kind = SpanKind::Llm;
+    sp.status = SpanStatus::Ok;
+    sp.model = model.to_string();
+    sp.provider = "openai".to_string();
+    sp.input_tokens = input_tokens;
+    sp.output_tokens = 64;
+    sp.cost_usd = cost_usd;
+    sp.input_messages = vec![ChatMessage::new("user", input)];
+    sp.output_text = output.to_string();
+    sp.attributes.insert(
+        "project_id".to_string(),
+        JsonValue::String(project_id.to_string()),
+    );
+    sp.embedding = embedding;
+    sp
+}
+
+fn prom_metric_value(metrics: &str, name: &str) -> Option<f64> {
+    for line in metrics.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(name)
+            && (rest.starts_with(' ') || rest.starts_with('\t'))
+        {
+            return rest.trim().parse::<f64>().ok();
+        }
+    }
+    None
+}
+
+// =============================================================================
+// TEST 1: End-to-End SQL Hot Path (`.ctseg` ClickBench & TPC-H Joins + `.tseg`)
+// =============================================================================
+
+#[test]
+fn test_sql_hotpath_ctseg_joins_and_tseg_compressed() {
+    let td = TempDir::new("track1_hotpath");
+    let mut cfg = DbConfig::new(td.path());
+    cfg.compression_profile = CompressionProfile::Fast;
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    // 1. Create ClickBench-like `hits` + TPC-H-like `lineitem`, `orders`, `part` MergeTree tables.
+    db.query(
+        "CREATE TABLE hits (
+            event_date Int64,
+            user_id Int64,
+            region String,
+            adv_engine Int64,
+            url String,
+            response_ms Float64
+        ) ENGINE = MergeTree ORDER BY (event_date, user_id)",
+    )
+    .expect("create hits");
+
+    db.query(
+        "CREATE TABLE orders (
+            o_orderkey Int64,
+            o_custkey Int64,
+            o_orderpriority String,
+            o_orderdate Int64,
+            o_mktsegment String
+        ) ENGINE = MergeTree ORDER BY (o_orderkey)",
+    )
+    .expect("create orders");
+
+    db.query(
+        "CREATE TABLE part (
+            p_partkey Int64,
+            p_brand String,
+            p_type String,
+            p_size Int64
+        ) ENGINE = MergeTree ORDER BY (p_partkey)",
+    )
+    .expect("create part");
+
+    db.query(
+        "CREATE TABLE lineitem (
+            l_orderkey Int64,
+            l_partkey Int64,
+            l_shipdate Int64,
+            l_shipmode String,
+            l_extendedprice Float64,
+            l_discount Float64,
+            l_tax Float64,
+            l_quantity Int64
+        ) ENGINE = MergeTree ORDER BY (l_shipdate, l_orderkey)",
+    )
+    .expect("create lineitem");
+
+    // Populate `hits` (3,000 rows in 2 batches so OPTIMIZE merges & sorts into compressed `.ctseg`).
+    let regions = ["us-east", "us-west", "eu-west", "ap-south", "eu-central"];
+    let mut exp_hits_by_region: HashMap<&str, (i64, f64, i64, i64)> = HashMap::new();
+    let mut exp_distinct_users: HashSet<i64> = HashSet::new();
+    let mut hits_batch1 = Vec::with_capacity(1500);
+    let mut hits_batch2 = Vec::with_capacity(1500);
+    for i in 0..3000i64 {
+        let event_date = 20260101 + ((i * 7) % 30);
+        let user_id = (i * 13) % 250;
+        let region = regions[(i as usize) % regions.len()];
+        let adv_engine = i % 11;
+        let response_ms = ((i % 400) as f64) * 0.25 + 1.5;
+        let url = format!(
+            "https://analytics.example.com/v1/item/{}/view?q={}",
+            i % 80,
+            i % 9
+        );
+
+        if adv_engine >= 3 {
+            let e = exp_hits_by_region
+                .entry(region)
+                .or_insert((0, 0.0, i64::MAX, i64::MIN));
+            e.0 += 1;
+            e.1 += response_ms;
+            e.2 = e.2.min(event_date);
+            e.3 = e.3.max(event_date);
+            exp_distinct_users.insert(user_id);
+        }
+
+        let mut row = CustomRow::new();
+        row.insert("event_date".into(), JsonValue::Int(event_date));
+        row.insert("user_id".into(), JsonValue::Int(user_id));
+        row.insert("region".into(), JsonValue::String(region.into()));
+        row.insert("adv_engine".into(), JsonValue::Int(adv_engine));
+        row.insert("url".into(), JsonValue::String(url));
+        row.insert("response_ms".into(), JsonValue::Float(response_ms));
+        if i < 1500 {
+            hits_batch1.push(row);
+        } else {
+            hits_batch2.push(row);
+        }
+    }
+    db.insert_custom_rows("hits", hits_batch1).unwrap();
+    db.custom_tables().flush_all().unwrap();
+    db.insert_custom_rows("hits", hits_batch2).unwrap();
+    db.custom_tables().flush_all().unwrap();
+    db.query("OPTIMIZE TABLE hits FINAL")
+        .expect("optimize hits");
+
+    // Populate `orders` (400), `part` (120), `lineitem` (4,000 rows across 2 flushed segments).
+    let priorities = ["1-URGENT", "2-HIGH", "3-MEDIUM", "4-NOT SPECIFIED", "5-LOW"];
+    let segments = ["BUILDING", "AUTOMOBILE", "MACHINERY", "HOUSEHOLD"];
+    let brands = ["Brand#11", "Brand#22", "Brand#33", "Brand#44", "Brand#55"];
+    let ptypes = [
+        "PROMO BURNISHED TIN",
+        "PROMO POLISHED STEEL",
+        "STANDARD ANODIZED BRASS",
+        "ECONOMY PLATED COPPER",
+    ];
+    let shipmodes = ["MAIL", "SHIP", "AIR", "TRUCK", "RAIL"];
+
+    let mut order_map: HashMap<i64, (&str, i64, &str)> = HashMap::new();
+    let mut order_rows = Vec::with_capacity(400);
+    for ok in 1..=400i64 {
+        let prio = priorities[(ok as usize) % priorities.len()];
+        let odate = 19950101 + (ok % 120);
+        let seg = segments[(ok as usize) % segments.len()];
+        order_map.insert(ok, (prio, odate, seg));
+        let mut r = CustomRow::new();
+        r.insert("o_orderkey".into(), JsonValue::Int(ok));
+        r.insert("o_custkey".into(), JsonValue::Int((ok * 3) % 90 + 1));
+        r.insert("o_orderpriority".into(), JsonValue::String(prio.into()));
+        r.insert("o_orderdate".into(), JsonValue::Int(odate));
+        r.insert("o_mktsegment".into(), JsonValue::String(seg.into()));
+        order_rows.push(r);
+    }
+    db.insert_custom_rows("orders", order_rows).unwrap();
+    db.query("OPTIMIZE TABLE orders FINAL").unwrap();
+
+    let mut part_map: HashMap<i64, (&str, &str, i64)> = HashMap::new();
+    let mut part_rows = Vec::with_capacity(120);
+    for pk in 1..=120i64 {
+        let br = brands[(pk as usize) % brands.len()];
+        let pt = ptypes[(pk as usize) % ptypes.len()];
+        let sz = (pk % 50) + 1;
+        part_map.insert(pk, (br, pt, sz));
+        let mut r = CustomRow::new();
+        r.insert("p_partkey".into(), JsonValue::Int(pk));
+        r.insert("p_brand".into(), JsonValue::String(br.into()));
+        r.insert("p_type".into(), JsonValue::String(pt.into()));
+        r.insert("p_size".into(), JsonValue::Int(sz));
+        part_rows.push(r);
+    }
+    db.insert_custom_rows("part", part_rows).unwrap();
+    db.query("OPTIMIZE TABLE part FINAL").unwrap();
+
+    // Ground truth accumulators for 4 distinct join/agg shapes!
+    let mut exp_s1_by_seg: HashMap<&str, f64> = HashMap::new();
+    let mut exp_s2a_promo_rev = 0.0f64;
+    let mut exp_s2a_total_rev = 0.0f64;
+    let mut exp_s2b_by_brand: HashMap<&str, (i64, f64)> = HashMap::new();
+    let mut exp_s2c_by_shipmode: HashMap<&str, (f64, f64)> = HashMap::new();
+
+    let mut li_batch1 = Vec::with_capacity(2000);
+    let mut li_batch2 = Vec::with_capacity(2000);
+    for i in 0..4000i64 {
+        let l_orderkey = ((i * 17) % 400) + 1;
+        let l_partkey = ((i * 23) % 120) + 1;
+        let l_shipdate = 19950101 + ((i * 11) % 200);
+        let l_shipmode = shipmodes[(i as usize) % shipmodes.len()];
+        let l_extendedprice = (((i % 500) + 10) as f64) * 12.50;
+        let l_discount = ((i % 10) as f64) * 0.01;
+        let l_tax = ((i % 8) as f64) * 0.01;
+        let l_quantity = (i % 50) + 1;
+
+        let rev = l_extendedprice * (1.0 - l_discount);
+        let (prio, odate, mktseg) = order_map[&l_orderkey];
+        let (brand, ptype, psize) = part_map[&l_partkey];
+
+        if l_shipdate >= 19950150 && odate < 19950190 {
+            *exp_s1_by_seg.entry(mktseg).or_insert(0.0) += rev;
+        }
+        if (19950120..19950220).contains(&l_shipdate) {
+            exp_s2a_total_rev += rev;
+            if ptype.starts_with("PROMO") {
+                exp_s2a_promo_rev += rev;
+            }
+        }
+        if l_shipdate >= 19950130 && odate >= 19950120 && psize <= 35 {
+            let e = exp_s2b_by_brand.entry(brand).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += rev;
+        }
+        if l_shipmode == "MAIL" || l_shipmode == "SHIP" {
+            let e = exp_s2c_by_shipmode.entry(l_shipmode).or_insert((0.0, 0.0));
+            if prio == "1-URGENT" || prio == "2-HIGH" {
+                e.0 += 1.0;
+            } else {
+                e.1 += 1.0;
+            }
+        }
+
+        let mut r = CustomRow::new();
+        r.insert("l_orderkey".into(), JsonValue::Int(l_orderkey));
+        r.insert("l_partkey".into(), JsonValue::Int(l_partkey));
+        r.insert("l_shipdate".into(), JsonValue::Int(l_shipdate));
+        r.insert("l_shipmode".into(), JsonValue::String(l_shipmode.into()));
+        r.insert("l_extendedprice".into(), JsonValue::Float(l_extendedprice));
+        r.insert("l_discount".into(), JsonValue::Float(l_discount));
+        r.insert("l_tax".into(), JsonValue::Float(l_tax));
+        r.insert("l_quantity".into(), JsonValue::Int(l_quantity));
+        if i < 2000 {
+            li_batch1.push(r);
+        } else {
+            li_batch2.push(r);
+        }
+    }
+    db.insert_custom_rows("lineitem", li_batch1).unwrap();
+    db.custom_tables().flush_all().unwrap();
+    db.insert_custom_rows("lineitem", li_batch2).unwrap();
+    db.custom_tables().flush_all().unwrap();
+    db.query("OPTIMIZE TABLE lineitem FINAL")
+        .expect("optimize lineitem");
+
+    // Verify compressed `.ctseg` storage density on disk (raw 4,000-row lineitem is > 220 KB uncompressed).
+    let mut ctseg_files = Vec::new();
+    collect_files_recursive(td.path(), &mut ctseg_files);
+    let li_ctseg_bytes: u64 = ctseg_files
+        .iter()
+        .filter(|p| {
+            p.to_string_lossy().contains("lineitem")
+                && p.extension().and_then(|e| e.to_str()) == Some("ctseg")
+        })
+        .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .sum();
+    assert!(
+        li_ctseg_bytes > 0 && li_ctseg_bytes < 160_000,
+        "expected compact BP128/ALP/FDBP lineitem `.ctseg`, got {li_ctseg_bytes} bytes"
+    );
+
+    // 2. ClickBench filtered GROUP BY + MIN/MAX + COUNT(DISTINCT) parity check!
+    let r_cb = db
+        .query(
+            "SELECT region, COUNT(*) AS cnt, SUM(response_ms) AS total_ms,
+                    MIN(event_date) AS min_d, MAX(event_date) AS max_d
+             FROM hits
+             WHERE adv_engine >= 3
+             GROUP BY region
+             ORDER BY region ASC",
+        )
+        .expect("clickbench group by");
+    assert_eq!(r_cb.rows.len(), exp_hits_by_region.len());
+    for row in &r_cb.rows {
+        let reg = json_str(&row[0]);
+        let (ecnt, esum, emin, emax) = exp_hits_by_region[reg];
+        assert_eq!(json_i64(&row[1]), ecnt, "hits cnt for {reg}");
+        assert_close(json_f64(&row[2]), esum, &format!("hits sum for {reg}"));
+        assert_eq!(json_i64(&row[3]), emin, "hits min_d for {reg}");
+        assert_eq!(json_i64(&row[4]), emax, "hits max_d for {reg}");
+    }
+
+    let r_cd = db
+        .query("SELECT COUNT(DISTINCT user_id) AS uniq_users FROM hits WHERE adv_engine >= 3")
+        .expect("clickbench count distinct");
+    assert_eq!(json_i64(&r_cd.rows[0][0]), exp_distinct_users.len() as i64);
+
+    // 3. TPC-H Streaming Join Mode S1 (`lineitem JOIN orders GROUP BY o_mktsegment`)
+    let r_s1 = db
+        .query(
+            "SELECT o.o_mktsegment, SUM(l.l_extendedprice * (1.0 - l.l_discount)) AS revenue
+             FROM lineitem AS l
+             INNER JOIN orders AS o ON l.l_orderkey = o.o_orderkey
+             WHERE l.l_shipdate >= 19950150 AND o.o_orderdate < 19950190
+             GROUP BY o.o_mktsegment
+             ORDER BY revenue DESC",
+        )
+        .expect("tpch S1 join");
+    assert_eq!(r_s1.rows.len(), exp_s1_by_seg.len());
+    for row in &r_s1.rows {
+        let seg = json_str(&row[0]);
+        assert_close(json_f64(&row[1]), exp_s1_by_seg[seg], &format!("S1 {seg}"));
+    }
+
+    // 4. TPC-H Streaming Join Mode S2-A (ungrouped CASE WHEN p.p_type LIKE 'PROMO%' ...)
+    let r_s2a = db
+        .query(
+            "SELECT
+                SUM(CASE WHEN p.p_type LIKE 'PROMO%' THEN l.l_extendedprice * (1.0 - l.l_discount) ELSE 0.0 END) AS promo_rev,
+                SUM(l.l_extendedprice * (1.0 - l.l_discount)) AS total_rev
+             FROM lineitem AS l
+             INNER JOIN part AS p ON l.l_partkey = p.p_partkey
+             WHERE l.l_shipdate >= 19950120 AND l.l_shipdate < 19950220",
+        )
+        .expect("tpch S2-A join");
+    assert_eq!(r_s2a.rows.len(), 1);
+    assert_close(
+        json_f64(&r_s2a.rows[0][0]),
+        exp_s2a_promo_rev,
+        "S2-A promo_rev",
+    );
+    assert_close(
+        json_f64(&r_s2a.rows[0][1]),
+        exp_s2a_total_rev,
+        "S2-A total_rev",
+    );
+
+    // 5. TPC-H Streaming Join Mode S2-B (3-way star join lineitem JOIN orders JOIN part GROUP BY p_brand)
+    let r_s2b = db
+        .query(
+            "SELECT p.p_brand, COUNT(*) AS cnt, SUM(l.l_extendedprice * (1.0 - l.l_discount)) AS rev
+             FROM lineitem AS l
+             INNER JOIN orders AS o ON l.l_orderkey = o.o_orderkey
+             INNER JOIN part AS p ON l.l_partkey = p.p_partkey
+             WHERE l.l_shipdate >= 19950130 AND o.o_orderdate >= 19950120 AND p.p_size <= 35
+             GROUP BY p.p_brand
+             ORDER BY p.p_brand ASC",
+        )
+        .expect("tpch S2-B 3-way join");
+    assert_eq!(r_s2b.rows.len(), exp_s2b_by_brand.len());
+    for row in &r_s2b.rows {
+        let br = json_str(&row[0]);
+        let (ecnt, erev) = exp_s2b_by_brand[br];
+        assert_eq!(json_i64(&row[1]), ecnt, "S2-B cnt {br}");
+        assert_close(json_f64(&row[2]), erev, &format!("S2-B rev {br}"));
+    }
+
+    // 6. TPC-H Streaming Join Mode S2-C (probe-rel GROUP BY l_shipmode + CASE WHEN)
+    let r_s2c = db
+        .query(
+            "SELECT
+                l.l_shipmode,
+                SUM(CASE WHEN o.o_orderpriority = '1-URGENT' OR o.o_orderpriority = '2-HIGH' THEN 1 ELSE 0 END) AS high_line_count,
+                SUM(CASE WHEN o.o_orderpriority != '1-URGENT' AND o.o_orderpriority != '2-HIGH' THEN 1 ELSE 0 END) AS low_line_count
+             FROM orders AS o
+             INNER JOIN lineitem AS l ON o.o_orderkey = l.l_orderkey
+             WHERE l.l_shipmode IN ('MAIL', 'SHIP')
+             GROUP BY l.l_shipmode
+             ORDER BY l.l_shipmode ASC",
+        )
+        .expect("tpch S2-C join");
+    assert_eq!(r_s2c.rows.len(), exp_s2c_by_shipmode.len());
+    for row in &r_s2c.rows {
+        let sm = json_str(&row[0]);
+        let (eh, el) = exp_s2c_by_shipmode[sm];
+        assert_close(json_f64(&row[1]), eh, &format!("S2-C high {sm}"));
+        assert_close(json_f64(&row[2]), el, &format!("S2-C low {sm}"));
+    }
+
+    // 7. Compressed `.tseg` `spans` execution (`DecodedF64Col::Alp` `cost_usd_col` + `DecodedU64Col::Bp128`)
+    let models = ["gpt-4o", "claude-3.7", "gemini-2.5"];
+    let mut exp_tseg_cnt = 0i64;
+    let mut exp_tseg_sum = 0.0f64;
+    let mut exp_tseg_min = f64::INFINITY;
+    let mut exp_tseg_max = f64::NEG_INFINITY;
+    let mut exp_tseg_by_model: HashMap<&str, (f64, i64)> = HashMap::new();
+
+    let mut spans = Vec::with_capacity(600);
+    for i in 0..600u64 {
+        let model = models[(i as usize) % models.len()];
+        let cost = ((i % 25) as f64 + 1.0) * 0.01;
+        let dur_ns = (100 + (i % 50) * 10) * 1_000_000;
+        let in_tok = 50 + (i % 100);
+        if cost > 0.10 {
+            exp_tseg_cnt += 1;
+            exp_tseg_sum += cost;
+            exp_tseg_min = exp_tseg_min.min(cost);
+            exp_tseg_max = exp_tseg_max.max(cost);
+            let e = exp_tseg_by_model.entry(model).or_insert((0.0, 0));
+            e.0 += cost;
+            e.1 += in_tok as i64;
+        }
+        spans.push(make_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "perf-proj",
+            model,
+            "llm.call",
+            "prompt",
+            "reply",
+            cost,
+            dur_ns,
+            in_tok,
+            None,
+        ));
+    }
+    db.ingest_spans(spans).expect("ingest spans");
+    db.flush().expect("flush spans to compressed .tseg");
+
+    let r_tseg_agg = db
+        .query(
+            "SELECT COUNT(*), SUM(cost_usd), MIN(cost_usd), MAX(cost_usd)
+             FROM spans
+             WHERE cost_usd > 0.10",
+        )
+        .expect("tseg compressed filter+agg");
+    assert_eq!(json_i64(&r_tseg_agg.rows[0][0]), exp_tseg_cnt);
+    assert_close(
+        json_f64(&r_tseg_agg.rows[0][1]),
+        exp_tseg_sum,
+        "tseg sum cost",
+    );
+    assert_close(
+        json_f64(&r_tseg_agg.rows[0][2]),
+        exp_tseg_min,
+        "tseg min cost",
+    );
+    assert_close(
+        json_f64(&r_tseg_agg.rows[0][3]),
+        exp_tseg_max,
+        "tseg max cost",
+    );
+
+    let r_tseg_grp = db
+        .query(
+            "SELECT model, SUM(cost_usd), SUM(input_tokens)
+             FROM spans
+             WHERE cost_usd > 0.10
+             GROUP BY model
+             ORDER BY model ASC",
+        )
+        .expect("tseg compressed group by");
+    assert_eq!(r_tseg_grp.rows.len(), exp_tseg_by_model.len());
+    for row in &r_tseg_grp.rows {
+        let m = json_str(&row[0]);
+        let (ec, et) = exp_tseg_by_model[m];
+        assert_close(json_f64(&row[1]), ec, &format!("tseg grp cost {m}"));
+        assert_eq!(json_i64(&row[2]), et, "tseg grp input_tokens {m}");
+    }
+}
+
+// =============================================================================
+// TEST 2: Stateless Read-Only Replica + Live Tailer + Remote Custom Tables + NVMe Cache
+// =============================================================================
+
+#[test]
+fn test_stateless_readonly_replica_tailer_and_nvme_cache() {
+    let store = Arc::new(InMemoryObjectStore::new());
+    let prefix = "prod-tenant-cluster";
+
+    let writer_dir = TempDir::new("t2_writer");
+    let reader_shared_dir = TempDir::new("t2_reader_shared");
+    let reader_nvme_dir = TempDir::new("t2_reader_nvme");
+
+    // 1. Open primary writer backed by shared `ObjectStore`.
+    let mut w_cfg = DbConfig::new(writer_dir.path());
+    w_cfg.cold_store = Some(store.clone());
+    w_cfg.object_store_primary = true;
+    w_cfg.object_store_prefix = prefix.to_string();
+    let writer = TrajectDb::open(w_cfg).expect("open writer");
+    assert!(!writer.is_read_only());
+
+    // Ingest Batch 1: `spans` + `trace_sessions` + `end_users` custom tables!
+    // (Also test a custom table named `traces` shadowing/coexisting if created via MergeTree!)
+    let mut batch1_spans = Vec::new();
+    for i in 0..25u64 {
+        batch1_spans.push(make_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "acme",
+            "gpt-4o",
+            &format!("batch1_span_{i}"),
+            "hello batch 1",
+            "ok",
+            0.05,
+            10_000_000,
+            100,
+            None,
+        ));
+    }
+    writer.ingest_spans(batch1_spans).expect("ingest batch1 spans");
+
+    writer
+        .query(
+            "CREATE TABLE trace_sessions (
+                session_uid String,
+                project_id String,
+                latency_ms Float64
+            ) ENGINE = MergeTree ORDER BY (project_id)",
+        )
+        .expect("create trace_sessions custom table");
+    writer
+        .query(
+            "CREATE TABLE end_users (
+                user_id String,
+                plan_tier String,
+                credits Int64
+            ) ENGINE = MergeTree ORDER BY (user_id)",
+        )
+        .expect("create end_users custom table");
+
+    let mut ts_rows1 = Vec::new();
+    for i in 0..12 {
+        let mut r = CustomRow::new();
+        r.insert("session_uid".into(), JsonValue::String(format!("sess-b1-{i}")));
+        r.insert("project_id".into(), JsonValue::String("acme".into()));
+        r.insert("latency_ms".into(), JsonValue::Float(100.0 + i as f64));
+        ts_rows1.push(r);
+    }
+    writer.insert_custom_rows("trace_sessions", ts_rows1).unwrap();
+
+    let mut eu_rows1 = Vec::new();
+    for i in 0..5 {
+        let mut r = CustomRow::new();
+        r.insert("user_id".into(), JsonValue::String(format!("u-{i}")));
+        r.insert("plan_tier".into(), JsonValue::String("enterprise".into()));
+        r.insert("credits".into(), JsonValue::Int(1000 * (i + 1)));
+        eu_rows1.push(r);
+    }
+    writer.insert_custom_rows("end_users", eu_rows1).unwrap();
+    writer.flush().expect("writer batch1 flush");
+
+    // 2. Open TWO concurrent read-only replicas sharing the SAME `reader_shared_dir` (NO `.trajectdb.lock` conflict!).
+    let make_reader_cfg = |nvme_dir: Option<&Path>| {
+        let mut r_cfg = DbConfig::new(reader_shared_dir.path())
+            .with_read_only(true)
+            .with_manifest_poll_interval_ms(40);
+        r_cfg.cold_store = Some(store.clone());
+        r_cfg.object_store_prefix = prefix.to_string();
+        if let Some(nd) = nvme_dir {
+            r_cfg = r_cfg.with_nvme_cache(nd, 16 * 1024 * 1024);
+        }
+        r_cfg
+    };
+    let reader1 = TrajectDb::open(make_reader_cfg(Some(reader_nvme_dir.path())))
+        .expect("open reader1");
+    let reader2 = TrajectDb::open(make_reader_cfg(None)).expect("open concurrent reader2");
+    assert!(reader1.is_read_only());
+    assert!(reader2.is_read_only());
+
+    // Zero `.trajectdb.lock`, `.tseg`, or `.ctseg` files in `reader_shared_dir`!
+    let mut reader_files = Vec::new();
+    collect_files_recursive(reader_shared_dir.path(), &mut reader_files);
+    assert!(
+        !reader_files.iter().any(|p| {
+            let s = p.to_string_lossy();
+            s.ends_with(".trajectdb.lock") || s.ends_with(".tseg") || s.ends_with(".ctseg")
+        }),
+        "read-only replica must not create local lock/.tseg/.ctseg files in data_dir: {reader_files:?}"
+    );
+
+    // 3. Reject ALL mutating entrypoints with `DbError::PermissionDenied`!
+    let dummy_span = make_span(
+        TraceId::new_random(),
+        SpanId::new_random(),
+        "acme",
+        "gpt-4o",
+        "blocked",
+        "in",
+        "out",
+        0.01,
+        1_000_000,
+        10,
+        None,
+    );
+    assert!(matches!(
+        reader1.ingest_span(dummy_span.clone()),
+        Err(DbError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        reader1.ingest_spans(vec![dummy_span]),
+        Err(DbError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        reader1.insert_custom_rows("end_users", vec![CustomRow::new()]),
+        Err(DbError::PermissionDenied(_))
+    ));
+    let dummy_score = EvalScore {
+        score_id: "s-1".into(),
+        trace_id: TraceId::new_random(),
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.9),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Heuristic,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now_unix_nanos(),
+        version_ns: now_unix_nanos(),
+    };
+    assert!(matches!(
+        reader1.put_score(dummy_score),
+        Err(DbError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        reader1.flush(),
+        Err(DbError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        reader1.compact(),
+        Err(DbError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        reader1.vacuum(),
+        Err(DbError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        reader1.drop_table("end_users"),
+        Err(DbError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        reader1.query("CREATE TABLE blocked_tbl (x Int64)"),
+        Err(DbError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        reader1.query("INSERT INTO end_users (user_id, plan_tier, credits) VALUES ('x', 'free', 1)"),
+        Err(DbError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        reader1.query("DROP TABLE end_users"),
+        Err(DbError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        reader1.query("OPTIMIZE TABLE end_users FINAL"),
+        Err(DbError::PermissionDenied(_))
+    ));
+
+    // 4. Verify Batch 1 parity across BOTH `spans` AND remote custom tables (`trace_sessions`, `end_users`)!
+    let r_sp1 = reader1
+        .query("SELECT COUNT(*), SUM(cost_usd) FROM spans")
+        .expect("reader1 spans query");
+    assert_eq!(json_i64(&r_sp1.rows[0][0]), 25);
+    assert_close(json_f64(&r_sp1.rows[0][1]), 25.0 * 0.05, "reader1 batch1 cost");
+
+    let r_ts1 = reader1
+        .query("SELECT COUNT(*), SUM(latency_ms) FROM trace_sessions")
+        .expect("reader1 trace_sessions query");
+    assert_eq!(json_i64(&r_ts1.rows[0][0]), 12);
+
+    let r_eu1 = reader1
+        .query("SELECT COUNT(*), SUM(credits) FROM end_users")
+        .expect("reader1 end_users query");
+    assert_eq!(json_i64(&r_eu1.rows[0][0]), 5);
+    assert_eq!(json_i64(&r_eu1.rows[0][1]), 15_000);
+
+    let epoch_before = reader1.reader_manifest_epoch();
+    assert!(epoch_before >= 1, "expected mounted epoch >= 1");
+
+    // 5. Spawn background manifest tailer on `reader1`, ingest Batch 2 on `writer` + flush!
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let tailer_handle = reader1.spawn_manifest_tailer(Duration::from_millis(40), shutdown.clone());
+
+    let mut batch2_spans = Vec::new();
+    for i in 0..15u64 {
+        batch2_spans.push(make_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "acme",
+            "claude-3.7",
+            &format!("batch2_span_{i}"),
+            "hello batch 2",
+            "ok",
+            0.10,
+            20_000_000,
+            200,
+            None,
+        ));
+    }
+    writer.ingest_spans(batch2_spans).unwrap();
+    let mut eu_rows2 = Vec::new();
+    for i in 5..8 {
+        let mut r = CustomRow::new();
+        r.insert("user_id".into(), JsonValue::String(format!("u-{i}")));
+        r.insert("plan_tier".into(), JsonValue::String("pro".into()));
+        r.insert("credits".into(), JsonValue::Int(500));
+        eu_rows2.push(r);
+    }
+    writer.insert_custom_rows("end_users", eu_rows2).unwrap();
+    let mut ts_rows2 = Vec::new();
+    for i in 12..20 {
+        let mut r = CustomRow::new();
+        r.insert("session_uid".into(), JsonValue::String(format!("sess-b2-{i}")));
+        r.insert("project_id".into(), JsonValue::String("acme".into()));
+        r.insert("latency_ms".into(), JsonValue::Float(250.0));
+        ts_rows2.push(r);
+    }
+    writer.insert_custom_rows("trace_sessions", ts_rows2).unwrap();
+    writer.flush().expect("writer batch2 flush");
+
+    // Wait until `reader1` tailer picks up the new epoch & batch 2 rows!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if reader1.reader_manifest_epoch() > epoch_before {
+            let cnt = json_i64(
+                &reader1
+                    .query("SELECT COUNT(*) FROM spans")
+                    .unwrap()
+                    .rows[0][0],
+            );
+            let eu_cnt = json_i64(
+                &reader1
+                    .query("SELECT COUNT(*) FROM end_users")
+                    .unwrap()
+                    .rows[0][0],
+            );
+            if cnt == 40 && eu_cnt == 8 {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "manifest tailer did not observe batch 2 within 5s (epoch={})",
+            reader1.reader_manifest_epoch()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    shutdown.store(true, Ordering::Release);
+    tailer_handle.join().expect("join tailer");
+
+    // Verify `reader2` direct zero-stall non-blocking refresh also sees batch 2!
+    let refreshed = reader2
+        .refresh_object_store_manifest_nonblocking()
+        .expect("reader2 nonblocking refresh");
+    assert!(refreshed, "reader2 should detect epoch bump");
+    assert_eq!(
+        json_i64(&reader2.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0]),
+        40
+    );
+    assert_eq!(
+        json_i64(
+            &reader2
+                .query("SELECT COUNT(*) FROM trace_sessions")
+                .unwrap()
+                .rows[0][0]
+        ),
+        20
+    );
+    assert_eq!(
+        json_i64(
+            &reader2
+                .query("SELECT SUM(credits) FROM end_users")
+                .unwrap()
+                .rows[0][0]
+        ),
+        16_500
+    );
+    assert!(!reader2.refresh_object_store_manifest_nonblocking().unwrap());
+
+    // 6. Verify Prometheus reader & NVMe cache metrics on `reader1`!
+    let _ = reader1
+        .query("SELECT model, COUNT(*) FROM spans GROUP BY model")
+        .unwrap();
+    let prom = reader1.prometheus_metrics().expect("reader1 prometheus metrics");
+    assert!(
+        prom_metric_value(&prom, "trajectdb_reader_manifest_epoch")
+            .is_some_and(|v| v > epoch_before as f64),
+        "missing/stale trajectdb_reader_manifest_epoch in metrics:\n{prom}"
+    );
+    assert!(
+        prom_metric_value(&prom, "trajectdb_reader_manifest_lag_secs").is_some_and(|v| v >= 0.0),
+        "missing trajectdb_reader_manifest_lag_secs"
+    );
+    assert_eq!(
+        prom_metric_value(&prom, "trajectdb_reader_refresh_errors_total"),
+        Some(0.0)
+    );
+    assert!(
+        prom_metric_value(&prom, "trajectdb_nvme_cache_hits_total").is_some(),
+        "missing trajectdb_nvme_cache_hits_total"
+    );
+    assert!(
+        prom_metric_value(&prom, "trajectdb_nvme_cache_misses_total").is_some_and(|v| v >= 1.0),
+        "expected >= 1 trajectdb_nvme_cache_misses_total"
+    );
+    assert!(
+        prom_metric_value(&prom, "trajectdb_nvme_cache_evictions_total").is_some(),
+        "missing trajectdb_nvme_cache_evictions_total"
+    );
+
+    // 7. Verify `--stateless-s3` mode ALSO wires `NvmeDiskCache` + emits `trajectdb_nvme_cache_*` metrics!
+    let s3_store = Arc::new(InMemoryObjectStore::new());
+    let s3_dir = TempDir::new("t2_stateless_s3");
+    let s3_nvme = TempDir::new("t2_stateless_s3_nvme");
+    let s3_cache_sub = s3_dir.path().join("s3_local_cache");
+    let s3_cfg = DbConfig::new(s3_dir.path())
+        .with_stateless_s3(
+            s3_store.clone(),
+            StatelessS3Config::new("stateless-prefix", &s3_cache_sub),
+        )
+        .with_nvme_cache(s3_nvme.path(), 8 * 1024 * 1024);
+    let s3_db = TrajectDb::open(s3_cfg).expect("open stateless s3 db");
+    s3_db
+        .ingest_span(make_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "acme",
+            "gpt-4o",
+            "s3_span",
+            "in",
+            "out",
+            0.02,
+            5_000_000,
+            20,
+            None,
+        ))
+        .unwrap();
+    s3_db.flush().expect("flush stateless s3");
+    let r_s3 = s3_db
+        .query("SELECT COUNT(*) FROM spans")
+        .expect("query stateless s3");
+    assert_eq!(json_i64(&r_s3.rows[0][0]), 1);
+    let s3_prom = s3_db.prometheus_metrics().expect("stateless s3 prometheus metrics");
+    assert!(
+        prom_metric_value(&s3_prom, "trajectdb_nvme_cache_hits_total").is_some(),
+        "stateless-s3 must expose trajectdb_nvme_cache_hits_total"
+    );
+    assert!(
+        prom_metric_value(&s3_prom, "trajectdb_nvme_cache_misses_total").is_some(),
+        "stateless-s3 must expose trajectdb_nvme_cache_misses_total"
+    );
+}
+
+// =============================================================================
+// TEST 3: SQL-Native CBO Hybrid Search (`PrefilterFirst` & `IndexFirstFusedRrf`) + RLS
+// =============================================================================
+
+#[test]
+fn test_sql_cbo_hybrid_search_and_rls_isolation() {
+    let td = TempDir::new("track3c_hybrid");
+    let db = TrajectDb::open(DbConfig::new(td.path())).expect("open db");
+
+    // 16-dim unit query vector pointing along axis 0 & 1.
+    let mut qvec = vec![0.0f32; 16];
+    qvec[0] = 1.0;
+    qvec[1] = 0.5;
+    l2_normalize(&mut qvec);
+    let qvec_sql = format!(
+        "[{}]",
+        qvec.iter()
+            .map(|v| format!("{v:.6}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    let make_vec = |align: f32, ortho_idx: usize| -> Vec<f32> {
+        let mut v = vec![0.0f32; 16];
+        v[0] = align;
+        v[1] = align * 0.5;
+        v[ortho_idx % 14 + 2] = 1.0 - align.abs();
+        l2_normalize(&mut v);
+        v
+    };
+
+    let mut spans = Vec::with_capacity(4_200);
+    let mut ivf_items = Vec::with_capacity(4_200);
+
+    let acme_best_tid = TraceId::new_random();
+    let acme_best_sid = SpanId::new_random();
+    let acme_best_vec = make_vec(0.99, 2);
+    spans.push(make_span(
+        acme_best_tid,
+        acme_best_sid,
+        "acme",
+        "gpt-4o",
+        "gateway_call",
+        "upstream timeout retry backoff succeeded",
+        "timeout retry handled cleanly",
+        0.05,
+        5_000_000,
+        120,
+        Some(acme_best_vec.clone()),
+    ));
+    ivf_items.push(IvfVectorItem {
+        trace_id: acme_best_tid,
+        span_id: acme_best_sid,
+        tenant_id: "acme".into(),
+        vector: acme_best_vec,
+    });
+
+    let acme_text_tid = TraceId::new_random();
+    let acme_text_sid = SpanId::new_random();
+    let acme_text_vec = make_vec(0.05, 3);
+    spans.push(make_span(
+        acme_text_tid,
+        acme_text_sid,
+        "acme",
+        "gpt-4o",
+        "worker_retry",
+        "socket timeout retry attempt 2",
+        "retrying request",
+        0.03,
+        4_000_000,
+        80,
+        Some(acme_text_vec.clone()),
+    ));
+    ivf_items.push(IvfVectorItem {
+        trace_id: acme_text_tid,
+        span_id: acme_text_sid,
+        tenant_id: "acme".into(),
+        vector: acme_text_vec,
+    });
+
+    let acme_vec_tid = TraceId::new_random();
+    let acme_vec_sid = SpanId::new_random();
+    let acme_vec_emb = make_vec(0.96, 4);
+    spans.push(make_span(
+        acme_vec_tid,
+        acme_vec_sid,
+        "acme",
+        "gpt-4o",
+        "semantic_match",
+        "completely unrelated billing invoice",
+        "invoice generated",
+        0.02,
+        3_000_000,
+        60,
+        Some(acme_vec_emb.clone()),
+    ));
+    ivf_items.push(IvfVectorItem {
+        trace_id: acme_vec_tid,
+        span_id: acme_vec_sid,
+        tenant_id: "acme".into(),
+        vector: acme_vec_emb,
+    });
+
+    for i in 0..5 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let emb = make_vec(0.1 + 0.05 * (i as f32), 5 + i);
+        spans.push(make_span(
+            tid,
+            sid,
+            "acme",
+            "gpt-4o",
+            &format!("acme_bg_{i}"),
+            "normal healthcheck request",
+            "healthy",
+            0.01,
+            1_000_000,
+            20,
+            Some(emb.clone()),
+        ));
+        ivf_items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: "acme".into(),
+            vector: emb,
+        });
+    }
+
+    // Tenant 'beta' trap span with PERFECT text + PERFECT vector!
+    let beta_trap_tid = TraceId::new_random();
+    let beta_trap_sid = SpanId::new_random();
+    spans.push(make_span(
+        beta_trap_tid,
+        beta_trap_sid,
+        "beta",
+        "gpt-4o",
+        "beta_secret",
+        "timeout retry timeout retry timeout retry secret",
+        "beta secret timeout retry",
+        0.09,
+        8_000_000,
+        150,
+        Some(qvec.clone()),
+    ));
+    ivf_items.push(IvfVectorItem {
+        trace_id: beta_trap_tid,
+        span_id: beta_trap_sid,
+        tenant_id: "beta".into(),
+        vector: qvec.clone(),
+    });
+
+    // Bulk 'beta' spans so total corpus > 4,100 (triggers CBO `IndexFirstFusedRrf` on unfiltered query!)
+    for i in 0..4_150 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let emb = make_vec(-0.2 + ((i % 7) as f32) * 0.03, 6 + (i % 10));
+        spans.push(make_span(
+            tid,
+            sid,
+            "beta",
+            "claude-3.7",
+            "beta_bg",
+            "routine background event",
+            "done",
+            0.01,
+            1_000_000,
+            15,
+            Some(emb.clone()),
+        ));
+        ivf_items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: "beta".into(),
+            vector: emb,
+        });
+    }
+
+    db.ingest_spans(spans).expect("ingest hybrid corpus");
+    db.flush().expect("flush hybrid corpus");
+
+    let ivf_cfg = IvfBuildConfig {
+        dim: 16,
+        nlist: 8,
+        rabitq_bits: IvfQuantBits::Bits4,
+        ..IvfBuildConfig::default()
+    };
+    let ivf_sum = db
+        .build_ivf_vector_index(&ivf_items, &ivf_cfg)
+        .expect("build TIV2 index");
+    assert_eq!(ivf_sum.total_vectors, ivf_items.len() as u64);
+
+    // 1. Filtered Hybrid RRF query (`PrefilterFirst` because selective `WHERE project_id = 'acme'`).
+    let sql_filtered = format!(
+        "SELECT trace_id, project_id, RRF(BM25_SCORE('timeout retry'), COSINE_DISTANCE(embedding, {qvec_sql})) AS score
+         FROM spans
+         WHERE project_id = 'acme'
+         ORDER BY score DESC
+         LIMIT 5"
+    );
+
+    let explain_filtered = db
+        .query(&format!("EXPLAIN {sql_filtered}"))
+        .expect("explain filtered hybrid");
+    let explain_filtered_txt = explain_filtered.text_output.unwrap_or_default();
+    assert!(
+        explain_filtered_txt.contains("HybridSearchPlan(")
+            && explain_filtered_txt.contains("PrefilterFirst"),
+        "expected HybridSearchPlan(PrefilterFirst) in EXPLAIN, got:\n{explain_filtered_txt}"
+    );
+
+    let res_filtered = db.query(&sql_filtered).expect("exec filtered hybrid");
+    assert_eq!(res_filtered.rows.len(), 5);
+    assert_eq!(
+        json_str(&res_filtered.rows[0][0]),
+        acme_best_tid.to_hex(),
+        "acme_best should rank #1 in RRF fusion"
+    );
+    let mut prev_score = f64::INFINITY;
+    for row in &res_filtered.rows {
+        assert_eq!(
+            json_str(&row[1]),
+            "acme",
+            "no beta tenant allowed in filtered query"
+        );
+        let sc = json_f64(&row[2]);
+        assert!(
+            sc > 0.0 && sc <= prev_score + 1e-12,
+            "scores must be descending positive RRF"
+        );
+        prev_score = sc;
+    }
+
+    // 2. Unfiltered Hybrid RRF query over > 4,100 rows -> CBO chooses `IndexFirstFusedRrf`!
+    let sql_unfiltered = format!(
+        "SELECT trace_id, project_id, RRF(BM25_SCORE('timeout retry'), COSINE_DISTANCE(embedding, {qvec_sql})) AS score
+         FROM spans
+         ORDER BY score DESC
+         LIMIT 5"
+    );
+    let explain_unfiltered = db
+        .query(&format!("EXPLAIN {sql_unfiltered}"))
+        .expect("explain unfiltered hybrid");
+    let explain_unfiltered_txt = explain_unfiltered.text_output.unwrap_or_default();
+    assert!(
+        explain_unfiltered_txt.contains("HybridSearchPlan(")
+            && explain_unfiltered_txt.contains("IndexFirstFusedRrf"),
+        "expected HybridSearchPlan(IndexFirstFusedRrf) in EXPLAIN, got:\n{explain_unfiltered_txt}"
+    );
+    let res_unfiltered = db.query(&sql_unfiltered).expect("exec unfiltered hybrid");
+    assert_eq!(res_unfiltered.rows.len(), 5);
+    assert_eq!(
+        json_str(&res_unfiltered.rows[0][0]),
+        beta_trap_tid.to_hex(),
+        "beta_trap should rank #1 for admin unfiltered query"
+    );
+
+    // 3. Enforce strict RBAC + RLS tenant isolation on CBO Hybrid Search (ZERO cross-tenant leaks!).
+    db.create_role(RoleDef {
+        role_name: "acme_reader".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["spans".to_string()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .expect("create acme_reader role");
+    db.create_policy(RlsPolicy {
+        policy_name: "acme_only_spans".into(),
+        table_name: "spans".into(),
+        role_name: "acme_reader".into(),
+        filter_column: "project_id".into(),
+        filter_value: "acme".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .expect("create acme RLS policy");
+
+    let res_rls = db
+        .query_as_role(&sql_unfiltered, Some("acme_reader"))
+        .expect("rls hybrid query");
+    assert!(!res_rls.rows.is_empty());
+    assert_eq!(
+        json_str(&res_rls.rows[0][0]),
+        acme_best_tid.to_hex(),
+        "RLS must promote acme_best to #1 and hide beta_trap"
+    );
+    for row in &res_rls.rows {
+        assert_eq!(
+            json_str(&row[1]),
+            "acme",
+            "RLS LEAK: non-acme span returned to acme_reader!"
+        );
+    }
+
+    let sql_cross = format!(
+        "SELECT trace_id, RRF(BM25_SCORE('timeout retry'), COSINE_DISTANCE(embedding, {qvec_sql})) AS score
+         FROM spans
+         WHERE project_id = 'beta'
+         ORDER BY score DESC
+         LIMIT 5"
+    );
+    let res_cross = db
+        .query_as_role(&sql_cross, Some("acme_reader"))
+        .expect("cross-tenant probe");
+    assert!(
+        res_cross.rows.is_empty(),
+        "cross-tenant hybrid query must return 0 rows under RLS, got {}",
+        res_cross.rows.len()
+    );
+
+    // 4. Verify `Span.embedding` column + `COSINE_DISTANCE`, `L2_DISTANCE`, `DOT_PRODUCT` directly in SQL!
+    let sql_vec_funcs = format!(
+        "SELECT trace_id,
+                COSINE_DISTANCE(embedding, {qvec_sql}) AS cos_d,
+                L2_DISTANCE(embedding, {qvec_sql}) AS l2_d,
+                DOT_PRODUCT(embedding, {qvec_sql}) AS dp
+         FROM spans
+         WHERE project_id = 'acme'
+         ORDER BY l2_d ASC
+         LIMIT 2"
+    );
+    let res_vf = db.query(&sql_vec_funcs).expect("sql vector funcs");
+    assert_eq!(res_vf.rows.len(), 2);
+    assert_eq!(json_str(&res_vf.rows[0][0]), acme_best_tid.to_hex());
+    assert!(json_f64(&res_vf.rows[0][1]) < 0.05);
+    assert!(json_f64(&res_vf.rows[0][2]) < 0.35);
+    assert!(json_f64(&res_vf.rows[0][3]) > 0.95);
+}
+
+// =============================================================================
+// TEST 4: ClickHouse Ecosystem SQL + `system.*` RBAC + PGwire Tx Tolerance
+// =============================================================================
+
+#[test]
+fn test_clickhouse_ecosystem_sql_and_pgwire_tx() {
+    let td = TempDir::new("track3a_ecosystem");
+    let db = TrajectDb::open(DbConfig::new(td.path())).expect("open db");
+
+    db.query("CREATE DATABASE analytics_db")
+        .expect("create analytics_db");
+
+    // 1. ClickHouse / BI ecosystem scalar functions (`version`, `currentDatabase`, `timezone`, etc.)
+    let r_meta = db
+        .query(
+            "SELECT
+                version() AS v,
+                currentDatabase() AS cur_db1,
+                current_database() AS cur_db2,
+                timezone() AS tz,
+                serverTimeZone() AS stz,
+                displayName() AS dn,
+                revision() AS rev,
+                uptime() AS up,
+                currentUser() AS usr",
+        )
+        .expect("ecosystem metadata functions");
+    assert_eq!(r_meta.rows.len(), 1);
+    assert_eq!(json_str(&r_meta.rows[0][0]), "24.8.1.1");
+    assert_eq!(json_str(&r_meta.rows[0][1]), "default");
+    assert_eq!(json_str(&r_meta.rows[0][2]), "default");
+    assert_eq!(json_str(&r_meta.rows[0][3]), "UTC");
+    assert_eq!(json_str(&r_meta.rows[0][4]), "UTC");
+    assert_eq!(json_str(&r_meta.rows[0][5]), "trajectdb");
+    assert_eq!(json_i64(&r_meta.rows[0][6]), 54467);
+    assert!(json_i64(&r_meta.rows[0][7]) >= 0);
+    assert!(!json_str(&r_meta.rows[0][8]).is_empty());
+
+    // 2. Active session DB context + actor via `execute_sql_with_database_and_role`!
+    db.create_role(RoleDef {
+        role_name: "bi_analyst".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["spans".to_string()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .expect("create bi_analyst role");
+
+    let principal = AuthenticatedPrincipal {
+        actor: "alice@example.com".into(),
+        resolved_role: Some("bi_analyst".into()),
+        is_admin: false,
+        is_superuser: false,
+        can_write: false,
+        tenant_scopes: vec!["acme".into()],
+        unscoped_single_tenant: false,
+        auth_method: "api_key",
+        forwarding_credential: None,
+    };
+    let r_ctx = db
+        .execute_sql_with_database_and_role(
+            "SELECT currentDatabase(), current_database(), currentUser()",
+            Some("analytics_db"),
+            &principal,
+        )
+        .expect("session db context query");
+    assert_eq!(json_str(&r_ctx.rows[0][0]), "analytics_db");
+    assert_eq!(json_str(&r_ctx.rows[0][1]), "analytics_db");
+    assert_eq!(json_str(&r_ctx.rows[0][2]), "alice@example.com");
+
+    // 3. `system.databases`, `system.functions`, `system.clusters`, `system.one`
+    // accessible to BOTH admin AND scoped non-admin role (`bi_analyst`), with hardening check
+    //    tenant isolation: admin sees `analytics_db`, `bi_analyst` with `None` sees only
+    //    `default`/`system`, and `bi_analyst` with active DB `Some("analytics_db")` sees it too!
+    let r_dbs_admin = db
+        .query("SELECT name FROM system.databases ORDER BY name ASC")
+        .expect("admin system.databases");
+    let admin_db_names: Vec<&str> = r_dbs_admin.rows.iter().map(|r| json_str(&r[0])).collect();
+    assert!(
+        admin_db_names.contains(&"default")
+            && admin_db_names.contains(&"analytics_db")
+            && admin_db_names.contains(&"system"),
+        "admin missing expected dbs: {admin_db_names:?}"
+    );
+
+    let r_dbs = db
+        .execute_sql_with_database_and_role(
+            "SELECT name FROM system.databases ORDER BY name ASC",
+            None,
+            &principal,
+        )
+        .expect("non-admin system.databases");
+    let db_names: Vec<&str> = r_dbs.rows.iter().map(|r| json_str(&r[0])).collect();
+    assert_eq!(
+        db_names,
+        vec!["default", "system"],
+        "non-admin without active DB or table grants in analytics_db must not enumerate it: {db_names:?}"
+    );
+
+    let r_dbs_active = db
+        .execute_sql_with_database_and_role(
+            "SELECT name FROM system.databases ORDER BY name ASC",
+            Some("analytics_db"),
+            &principal,
+        )
+        .expect("non-admin active-db system.databases");
+    let active_db_names: Vec<&str> = r_dbs_active.rows.iter().map(|r| json_str(&r[0])).collect();
+    assert!(
+        active_db_names.contains(&"default")
+            && active_db_names.contains(&"analytics_db")
+            && active_db_names.contains(&"system"),
+        "non-admin with active DB analytics_db missing expected dbs: {active_db_names:?}"
+    );
+
+    let r_fns = db
+        .execute_sql_with_database_and_role("SELECT name FROM system.functions", None, &principal)
+        .expect("non-admin system.functions");
+    let fn_names: HashSet<String> = r_fns
+        .rows
+        .iter()
+        .map(|r| json_str(&r[0]).to_ascii_lowercase())
+        .collect();
+    for expected_fn in [
+        "version",
+        "currentdatabase",
+        "timezone",
+        "cosine_distance",
+        "l2_distance",
+        "dot_product",
+        "rrf",
+    ] {
+        assert!(
+            fn_names.contains(expected_fn),
+            "system.functions missing '{expected_fn}'"
+        );
+    }
+
+    let r_cl = db
+        .execute_sql_with_database_and_role(
+            "SELECT cluster, shard_num, replica_num FROM system.clusters",
+            None,
+            &principal,
+        )
+        .expect("non-admin system.clusters");
+    assert!(!r_cl.rows.is_empty());
+
+    let r_one = db
+        .execute_sql_with_database_and_role("SELECT dummy FROM system.one", None, &principal)
+        .expect("non-admin system.one");
+    assert_eq!(r_one.rows.len(), 1);
+    assert_eq!(json_i64(&r_one.rows[0][0]), 0);
+
+    // 4. Scalar vector & RRF functions directly on literals!
+    let r_vec = db
+        .query(
+            "SELECT
+                COSINE_DISTANCE([1.0, 0.0], [0.0, 1.0]) AS cos_d,
+                L2_DISTANCE([0.0, 0.0], [3.0, 4.0]) AS l2_d,
+                DOT_PRODUCT([2.0, 3.0], [4.0, 5.0]) AS dp,
+                RRF(1, 2, 60) AS rrf_v",
+        )
+        .expect("scalar vector functions");
+    assert_close(json_f64(&r_vec.rows[0][0]), 1.0, "cosine([1,0],[0,1])");
+    assert_close(json_f64(&r_vec.rows[0][1]), 5.0, "l2([0,0],[3,4])");
+    assert_close(json_f64(&r_vec.rows[0][2]), 23.0, "dot([2,3],[4,5])");
+    assert_close(
+        json_f64(&r_vec.rows[0][3]),
+        1.0 / 61.0 + 1.0 / 62.0,
+        "rrf(1, 2, 60)",
+    );
+
+    // 5. PGwire tx edge-case semantics (`COMMIT` without active tx returns OK cleanly for
+    // psycopg3/SQLAlchemy; hardening check: duplicate `BEGIN` on an already-active session errors
+    //    instead of silently attaching a second caller to the open transaction).
+    let r_commit_noop = db
+        .query("COMMIT")
+        .expect("COMMIT without active tx must succeed cleanly for psycopg3/SQLAlchemy");
+    assert!(!r_commit_noop.rows.is_empty());
+
+    let r_begin1 = db.query("BEGIN").expect("first BEGIN");
+    assert_eq!(r_begin1.rows.len(), 1);
+    assert!(
+        db.query("BEGIN").is_err(),
+        "second BEGIN while a transaction is already active in the session must fail cleanly"
+    );
+    db.query("COMMIT").expect("COMMIT active tx");
+    db.query("COMMIT")
+        .expect("redundant COMMIT after tx closed");
+}

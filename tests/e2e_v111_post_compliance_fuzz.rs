@@ -1,4 +1,4 @@
-//! Track 7 (TrajectDB v1.11.0) End-to-End Test Suite:
+//! (TrajectDB v1.11.0) End-to-End Test Suite:
 //! 1. FIPS 140-3 Style Power-On Cryptographic Self-Tests (POST) across all 11 pure-Rust
 //!    cryptographic engines (`< 100 ms` total, deterministic KATs, PWCT, negative tamper checks,
 //!    and fail-closed `POST_CRYPTO_FAILURE` enforcement).

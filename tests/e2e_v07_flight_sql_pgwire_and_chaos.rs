@@ -1164,7 +1164,7 @@ fn test_2_live_pgwire_v3_bi_discovery_and_queries() {
         assert!(span_cols.contains(col), "spans columns missing '{col}'");
     }
 
-    // 2e. Real Grafana Dashboard Analytical SQL Queries over PGwire (TRA-324: time-bounded!)
+    // 2e. Real Grafana Dashboard Analytical SQL Queries over PGwire (: time-bounded!)
     let dash_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("deploy/grafana/trajectdb-overview-dashboard.json");
     let dash_raw = std::fs::read_to_string(&dash_path).expect("read grafana overview dashboard");
@@ -1982,11 +1982,11 @@ fn pg_simple_query_allow_err(s: &mut TcpStream, sql: &str) -> Result<PgQueryOutp
 }
 
 // ============================================================================
-// TEST 5 — Wave 3 Security Hardening Regression Suite (Findings #10 & #11)
+// TEST 5 — Security Hardening Regression Suite (Findings #10 & #11)
 // ============================================================================
 
 #[test]
-fn test_5_wave3_security_pgwire_and_flight_sql_hardening() {
+fn test_5_security_pgwire_and_flight_sql_hardening() {
     let dir = temp_dir("wave3_sec_hardening");
     let mut cfg = DbConfig::new(&dir);
     cfg.api_keys = vec!["sk-admin-w3".into()];

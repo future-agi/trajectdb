@@ -1375,7 +1375,7 @@ fn fuzz_clickhouse_tcp_live_server_1500_frames_zero_panics_zero_leaks() {
         let delta_bytes = after.saturating_sub(before);
         // Residual (leak) check only: it runs after every connection has closed, and RSS
         // misses untouched zeroed pages. The bound on heap requested while the connections
-        // are held open is tests/e2e_tra96_ch_tcp_memory_bound.rs (TRA-96).
+        // are held open is tests/e2e_ch_tcp_memory_bound.rs.
         assert!(
             delta_bytes < 128 * 1024 * 1024,
             "production 64 MiB cap wave exceeded RSS growth bound: before={} MiB, after={} MiB, delta={} MiB",

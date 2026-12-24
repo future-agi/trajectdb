@@ -1,4 +1,4 @@
-//! End-to-End Integration Suite for TrajectDB v1.11.0 Track 6:
+//! End-to-End Integration Suite for TrajectDB v1.11.0:
 //! **Zero-ETL External Iceberg v2 & Parquet Lakehouse Federation**.
 //!
 //! Coverage:

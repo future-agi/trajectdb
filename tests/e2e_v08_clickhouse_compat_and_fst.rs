@@ -451,7 +451,7 @@ fn test_v08_clickhouse_sql_dialect_parity() {
         )
         .expect("ClickHouse aggregates");
     assert_eq!(r_agg.rows.len(), 2);
-    // claude-4-sonnet: b_first (OK, t+15, 0.05), b_latest (ERROR, t+40, 0.08)
+    // audit-4-sonnet: b_first (OK, t+15, 0.05), b_latest (ERROR, t+40, 0.08)
     assert_eq!(r_agg.rows[0][0].as_str(), Some("claude-4-sonnet"));
     assert_eq!(r_agg.rows[0][1].as_str(), Some("b_latest"));
     assert_eq!(r_agg.rows[0][2].as_str(), Some("b_first"));
@@ -904,10 +904,10 @@ fn test_v08_live_e2e_fst_pushdown_search_text_and_tdv() {
     let _ = fs::remove_dir_all(&base);
 }
 
-// ── Test 4: Wave 4 Read-Time LWW (`_version`/`_peerdb_version`, `is_deleted`/`_peerdb_is_deleted`) ──
+// ── Test 4: Read-Time LWW (`_version`/`_peerdb_version`, `is_deleted`/`_peerdb_is_deleted`) ──
 
 #[test]
-fn test_4_wave4_read_time_lww_dedup_and_tombstone_filtering() {
+fn test_4_read_time_lww_dedup_and_tombstone_filtering() {
     let base = temp_dir("trajectdb_v08_wave4_read_lww");
     let db = TrajectDb::open(DbConfig::new(base.join("data"))).expect("open db");
 
@@ -1129,10 +1129,10 @@ fn test_4_wave4_read_time_lww_dedup_and_tombstone_filtering() {
     let _ = fs::remove_dir_all(&base);
 }
 
-// ── Test 5: Wave 4 Single-Node Inline ClickHouse INSERT, Code: 60, Score Write-Scope RLS & Tombstones ──
+// ── Test 5: Single-Node Inline ClickHouse INSERT, Code: 60, Score Write-Scope RLS & Tombstones ──
 
 #[test]
-fn test_5_wave4_inline_clickhouse_insert_code60_and_score_rls_lww() {
+fn test_5_inline_clickhouse_insert_code60_and_score_rls_lww() {
     let base = temp_dir("trajectdb_v08_wave4_http_scores");
     let mut cfg = DbConfig::new(base.join("data"));
     cfg.api_keys = vec!["admin_secret".into()];

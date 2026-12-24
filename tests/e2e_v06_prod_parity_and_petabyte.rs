@@ -1644,7 +1644,7 @@ fn test_v06_audit_sql_3vl_cyclic_aliases_parser_hll_unicode_and_memory() {
         .query("SELECT COUNT(*), SUM(cost_usd) FROM spans GROUP BY model ORDER BY model ASC")
         .unwrap();
     assert_eq!(r_ob_gb.rows.len(), 3);
-    // Alphabetical model order: claude-4 (cost 0.0), gemini-2.5 (cost 0.0), gpt-5 (cost 0.10)
+    // Alphabetical model order: audit-4 (cost 0.0), gemini-2.5 (cost 0.0), gpt-5 (cost 0.10)
     assert!((r_ob_gb.rows[2][1].as_f64().unwrap() - 0.10).abs() < 1e-6);
 
     let r_ob_agg = db

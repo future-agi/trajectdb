@@ -5,7 +5,7 @@ ArchivedScorecard needs only the standard library. It checks that SCORECARD_100M
 table rendered from gcp_100m_c4a_standard_16.json, that the check rejects a changed timing, a
 contradicting parity summary and a repeated query identifier, that a subset report cannot
 claim verified parity, and that the scorecard notes the literal-keyed build behind its Q28 row
-(TRA-98). CI runs it through tests/e2e_tra3_clickbench_scorecard.rs:
+(TRA-98). CI runs it through tests/e2e_clickbench_scorecard.rs:
 
     python3 benchmarks/clickbench/test_parity.py -v ArchivedScorecard
 

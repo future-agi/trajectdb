@@ -953,7 +953,7 @@ fn test_v111_http_02_rollups_streaming_cdc_geo_residency_and_rbac() {
     assert_eq!(st_gl_ing, 201, "global-corp ingest failed: {raw_gl_ing}");
 
     // Geo status reflects live policy count, violation blocked count, and valid audit chain!
-    // Non-superuser `ops_admin` MUST be denied cluster-wide geo status (`[RT5-P0-2]`) -> 403!
+    // Non-superuser `ops_admin` MUST be denied cluster-wide geo status -> 403!
     let (st_geo_ops_deny, _, _) = http_json(
         &srv.addr,
         "GET",

@@ -1,4 +1,4 @@
-//! End-to-End Integration Suite for TrajectDB v1.10.0 Track 2:
+//! End-to-End Integration Suite for TrajectDB v1.10.0:
 //! 1. Full Read/Write Apache Arrow Flight SQL over live HTTP/2 gRPC (`h2c`):
 //!    - `DoAction`: `CreatePreparedStatement`, `ClosePreparedStatement`, `CancelFlightInfo`,
 //!      `BeginTransaction`, `EndTransaction`, plus `ListActions` & updated `CommandGetSqlInfo`
@@ -451,7 +451,7 @@ fn encode_doput_flight_data(
     out
 }
 
-/// Encode DoPut `FlightData` the way stock Arrow Flight clients do (`TRA-388`): `data_body` on
+/// Encode DoPut `FlightData` the way stock Arrow Flight clients do: `data_body` on
 /// field 1000 as Flight.proto defines it, and IPC buffers padded to 8 bytes (the protocol
 /// minimum) instead of the Rust writer's 64-byte default.
 fn encode_doput_flight_data_stock(
@@ -2162,7 +2162,7 @@ fn test_5_iceberg_v2_refs_branches_tags_timetravel_occ_and_cow_sync() {
 }
 
 // ============================================================================
-// TEST 6 — Stock-client DoPut: data_body on field 1000, bodies padded to 8 (TRA-388)
+// TEST 6 — Stock-client DoPut: data_body on field 1000, bodies padded to 8
 // ============================================================================
 
 #[test]

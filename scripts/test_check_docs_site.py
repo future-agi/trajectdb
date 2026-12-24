@@ -6,7 +6,7 @@ page or tool description calls rollup views O(1) (TRA-279).
 
 They need only the standard library and the committed benchmark artifacts. The tables below are
 copies of pages as published at 8391143878dd, 4da7aedb6bca, 4be763b166c1 and b04a2744; each check
-must report them. tests/tra178_412_bench_table_checks.rs runs this file under cargo nextest.
+must report them. tests/bench_table_checks.rs runs this file under cargo nextest.
 """
 
 import copy

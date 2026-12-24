@@ -1,4 +1,4 @@
-//! End-to-End Integration & Adversarial Verification Suite for TrajectDB v1.9.0 Track 2:
+//! End-to-End Integration & Adversarial Verification Suite for TrajectDB v1.9.0:
 //! - `PC01` Pure-Rust Lossless 3D LiDAR / Point-Cloud Codec & O(1) 3D Spatial Engine
 //! - `TA01` Pure-Rust FLAC-Class Lossless Audio Codec & Real-Time `VoiceStreamAnalyzer`
 //! - Native ROS 2 / Foxglove `MCAP` v0 Binary Reader/Writer & Nanosecond `ASOF` Sync

@@ -1,4 +1,4 @@
-//! End-to-end integration tests for TrajectDB v1.9.0 Track 1:
+//! End-to-end integration tests for TrajectDB v1.9.0:
 //! Native AI Agent Context-Compaction Engine (`CompactionEdge`, iterative `O(|V|)` rehydration,
 //! dropped-entity recall forensics, KV-cache cliff attribution, fleet failure causality,
 //! KMS TDE persistence, fail-closed tenant isolation, cycle/depth DoS guards, and Edge/WASM sync).

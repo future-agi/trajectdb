@@ -1,6 +1,6 @@
 //! Unified End-to-End v1.11.0 SQL, Engine & Coordinator Integration Suite (Wave 2A).
 //!
-//! Verifies all Track 1–7 primitives wired end-to-end through `TrajectDb`, SQL (`query` /
+//! Verifies all –7 primitives wired end-to-end through `TrajectDb`, SQL (`query` /
 //! `query_as_role`), and `CoordinatorHandle`:
 //! 1. `VERIFY COMPLIANCE` SQL + `run_crypto_post_on_open` + 100% offline Hybrid PQ
 //!    (`ML-DSA-65 + Ed25519`) verification against `SHOW ATTESTATION PUBLIC KEY` + zero-secret

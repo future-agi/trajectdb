@@ -1,4 +1,4 @@
-//! TRA-260 sensor ring sample budget and snapshot reopen checks.
+//!  sensor ring sample budget and snapshot reopen checks.
 use std::ffi::{CStr, c_char};
 use std::ptr;
 use trajectdb::edge::TrajectEdgeDb;

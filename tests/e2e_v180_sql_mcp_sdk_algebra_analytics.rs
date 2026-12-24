@@ -1,5 +1,5 @@
 //! End-to-End Integration, Parity, Security (RBAC/RLS), HTTP, MCP, SDK & Release Tests
-//! for TrajectDB v1.8.0 Track 1:
+//! for TrajectDB v1.8.0:
 //! - 9 First-Class SQL/ATQL Statements (Factorized Merkle-DAG Algebra + Vectorized Analytics)
 //! - 9 Authenticated RBAC/RLS-Enforced HTTP REST Endpoints
 //! - 6 New Built-In MCP Server Tools (`tools/list` + `tools/call`)
