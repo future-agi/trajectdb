@@ -593,7 +593,7 @@ fn test_http_native_raw_integers_and_typed_datetime_rmt_dedup() {
         }
     };
 
-    // Single-node default (APPLY_LEVEL_MAX = 2): integer-typed wire columns stay raw untouched,
+    // Single-node default (APPLY_LEVEL_MAX >= 2): integer-typed wire columns stay raw untouched,
     // including v1.12.0-style Int64 nanoseconds sent into DateTime64(3).
     const { assert!(APPLY_LEVEL_MAX >= 2) };
     let resp = handle_request(&db, &make_int_req(0, raw_ns_in_ms));
