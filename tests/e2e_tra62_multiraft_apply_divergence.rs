@@ -1825,3 +1825,128 @@ fn test_multiraft_media_and_robotics_refusals_do_not_halt_followers() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_single_shard_coordinator_cluster_never_writes_raft_log() {
+    use std::io::{Read, Write};
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::server::http::spawn_server;
+
+    let dir = make_temp_dir("coord_cluster_no_raft");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+    let mut dbs = Vec::new();
+    let mut http_addrs = Vec::new();
+    let mut _servers = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())))).unwrap(),
+        );
+        node.add_shard(0, peers, Arc::clone(&db), None).unwrap();
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).expect("spawn http");
+        http_addrs.push(format!("http://{}", srv.addr));
+        _servers.push(srv);
+        dbs.push(db);
+    }
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+    let mut router_map = HashMap::new();
+    router_map.insert(
+        0u32,
+        nodes
+            .iter()
+            .zip(http_addrs.iter())
+            .map(|(n, addr)| ShardReplicaEndpoint {
+                node_id: n.node_id(),
+                shard_id: 0,
+                raft_addr: n.addr().to_string(),
+                http_addr: addr.clone(),
+            })
+            .collect(),
+    );
+    let router = Arc::new(ShardLeaderRouter::with_replicas(
+        router_map,
+        None,
+        "localhost",
+    ));
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, http_addrs.clone());
+    let ccfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router);
+    let coord = spawn_coordinator_with_config(ring, ccfg).expect("spawn coordinator");
+
+    let post_sql = |sql: &str| -> (u16, String) {
+        let mut stream = std::net::TcpStream::connect(&coord.addr).expect("connect coord");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let body = JsonValue::Object(BTreeMap::from([(
+            "query".to_string(),
+            JsonValue::String(sql.to_string()),
+        )]))
+        .to_canonical_string();
+        let req = format!(
+            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            coord.addr,
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let status = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_part = resp
+            .split_once("\r\n\r\n")
+            .or_else(|| resp.split_once("\n\n"))
+            .map(|(_, b)| b)
+            .unwrap_or("");
+        (status, body_part.to_string())
+    };
+
+    // Wait for apply-level adoption / initial no-op commit to stabilize before measuring commit_index.
+    let adopt_deadline = Instant::now() + Duration::from_secs(10);
+    while nodes[leader_idx].shard_status(0).unwrap().apply_level < APPLY_LEVEL_MAX {
+        assert!(Instant::now() < adopt_deadline);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let commit_before = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+
+    for sql in [
+        "CLUSTER FAILURES K = 2",
+        "CLUSTER FAILURES K = 2 WHERE TRAJECTORY 'TOOL(bash)'",
+    ] {
+        let (st, body) = post_sql(sql);
+        assert_eq!(
+            st, 200,
+            "`{sql}` must succeed as a read-only query, got {st} {body}"
+        );
+    }
+
+    std::thread::sleep(Duration::from_millis(120));
+    let commit_after = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    assert_eq!(
+        commit_after, commit_before,
+        "CLUSTER must never enter the Raft write log on a single-shard cluster"
+    );
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            !db.is_multi_raft_apply_halted(),
+            "replica {i} must not halt after CLUSTER"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

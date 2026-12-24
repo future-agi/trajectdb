@@ -15627,6 +15627,7 @@ fn sharded_data_show_name(stmt: &crate::query::ast::Statement) -> Option<&'stati
     use crate::query::ast::Statement;
     match stmt {
         Statement::ShowTree { .. } => Some("SHOW TREE"),
+        Statement::ClusterFailures { .. } => Some("CLUSTER"),
         Statement::ShowTimeline { .. } => Some("SHOW TIMELINE"),
         Statement::ShowLineage => Some("SHOW LINEAGE"),
         Statement::ShowTrainingStreamStats { .. } => Some("SHOW TRAINING STREAM STATS"),
@@ -54564,5 +54565,26 @@ mod route_fence_cutover_tests {
             vec![Expr::Literal(Literal::Int(1))],
             "shard re-parse of Dremel map_sql must preserve constant literal instead of ordinal"
         );
+    }
+
+    #[test]
+    fn coordinator_cluster_readonly_classification() {
+        for sql in [
+            "CLUSTER FAILURES K = 2",
+            "CLUSTER FAILURES K = 2 WHERE TRAJECTORY 'TOOL(bash)'",
+        ] {
+            let stmt = crate::query::parser::parse_query(sql).expect("parse CLUSTER");
+            assert_eq!(
+                sharded_data_show_name(&stmt),
+                Some("CLUSTER"),
+                "expected CLUSTER read-only sharded classification for `{sql}`"
+            );
+            let err = validate_coordinator_multi_shard_sql(sql)
+                .expect_err("multi-shard coordinator must refuse unpinned CLUSTER");
+            assert!(
+                err.contains("CLUSTER"),
+                "expected CLUSTER refusal message for `{sql}`, got: {err}"
+            );
+        }
     }
 }
