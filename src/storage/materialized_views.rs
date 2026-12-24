@@ -1878,6 +1878,60 @@ impl MaterializedViewDef {
         )
     }
 
+    /// Statically inspect every filter, group-key, and aggregate expression in this stored view
+    /// definition and return a diagnostic message if any expression cannot be computed by the
+    /// per-row MV evaluator (for example, a view persisted by an earlier release with
+    /// `WHERE input_tokens % 2 != 0` or an unsupported function in `GROUP BY` / `if(...)`).
+    pub fn unsupported_eval_reason(&self) -> Option<String> {
+        if let Some(ref wf) = self.where_filter
+            && let Some(reason) = validate_mv_filter_static(wf)
+        {
+            return Some(format!("WHERE filter: {reason}"));
+        }
+        for gk in &self.group_by_keys {
+            match gk {
+                MvGroupKey::Column(c) => {
+                    if let Some(reason) = validate_mv_expr_str_static(c, 0) {
+                        return Some(format!("GROUP BY column '{}': {reason}", c));
+                    }
+                }
+                MvGroupKey::TimeBucket { column, .. } => {
+                    if let Some(reason) = validate_mv_expr_str_static(column, 0) {
+                        return Some(format!("time bucket '{}': {reason}", column));
+                    }
+                }
+                MvGroupKey::Expr { expr, alias } => {
+                    if let Some(reason) = validate_mv_expr_str_static(expr, 0) {
+                        return Some(format!("GROUP BY expression '{}': {reason}", alias));
+                    }
+                }
+                MvGroupKey::Attribute { .. } => {}
+            }
+        }
+        for agg in &self.aggregates {
+            let trimmed = agg.expr.trim();
+            if !matches!(trimmed, "" | "*" | "1")
+                && let Some(reason) = validate_mv_expr_str_static(trimmed, 0)
+            {
+                return Some(format!("aggregate '{}': {reason}", agg.alias));
+            }
+            if let Some(ref cond) = agg.condition
+                && let Some(reason) = validate_mv_filter_static(cond)
+            {
+                return Some(format!("aggregate '{}' condition: {reason}", agg.alias));
+            }
+            match &agg.func {
+                MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr } => {
+                    if let Some(reason) = validate_mv_expr_str_static(arg_expr, 0) {
+                        return Some(format!("aggregate '{}' arg: {reason}", agg.alias));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("name".into(), JsonValue::String(self.name.clone()));
@@ -4294,6 +4348,10 @@ struct LoadedMv {
     /// Distinct from `coverage_valid` so raw-span retention can disable transparent rewrites
     /// while preserving historical aggregate direct reads.
     state_corrupt: bool,
+    /// Diagnostic reason when this view definition contains an expression or filter that the
+    /// per-row MV evaluator cannot compute (e.g. a view created on an earlier release before
+    /// creation-time validation). Reported at open, in `SHOW` / `system.tables`, and on read.
+    unsupported_eval_reason: Option<String>,
     /// Highest Multi-Raft log index durably applied per `shard_id` to this MV (`TRA-63`).
     applied_raft_indices: BTreeMap<u32, u64>,
     /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this MV (`TRA-396`).
@@ -4471,6 +4529,7 @@ impl LoadedMv {
         } else {
             MvStaticInputRefs::default()
         };
+        let unsupported_eval_reason = def.unsupported_eval_reason();
         Self {
             generation: NEXT_MV_GENERATION.fetch_add(1, AtomicOrdering::Relaxed),
             def,
@@ -4484,6 +4543,7 @@ impl LoadedMv {
             has_retraction: false,
             coverage_valid: true,
             state_corrupt: false,
+            unsupported_eval_reason,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
             applied_custom_seq: None,
@@ -6296,6 +6356,12 @@ impl MaterializedViewCatalog {
                 continue;
             }
             let mut loaded = LoadedMv::new(def);
+            if let Some(ref reason) = loaded.unsupported_eval_reason {
+                eprintln!(
+                    "[trajectdb] WARNING: materialized view '{}' contains an unsupported expression ({reason}) and cannot be evaluated accurately; rebuild with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE",
+                    loaded.def.name
+                );
+            }
             let mut quarantined_on_open = false;
             let state_path = states_dir.join(format!("{}.bin", loaded.def.name));
             let wal_path = states_dir.join(format!("{}.wal", loaded.def.name));
@@ -6484,6 +6550,7 @@ impl MaterializedViewCatalog {
                 mv.def.source_table == MvSourceTable::Spans
                     && mv.def.where_filter.is_none()
                     && mv.uncond_count_idx.is_some()
+                    && mv.unsupported_eval_reason.is_none()
             })
             .map(|mv| Arc::new(mv.def.clone()))
             .collect();
@@ -9165,6 +9232,14 @@ impl MaterializedViewCatalog {
                 mv.def.name
             )));
         }
+        if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
+            && let Some(ref reason) = mv.unsupported_eval_reason
+        {
+            return Err(DbError::InvalidArgument(format!(
+                "materialized view '{}' contains an unsupported expression that cannot be evaluated per row ({reason}); drop or rebuild it with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE",
+                mv.def.name
+            )));
+        }
         let mut rows = mv.query_rows();
         if !is_admin
             && let Some(ct) = caller_tenant
@@ -9189,6 +9264,15 @@ impl MaterializedViewCatalog {
             });
         }
         Ok(rows)
+    }
+
+    /// Return the static unsupported-expression diagnostic for `mv_or_target_name`, if any
+    /// (set for pre-upgrade views whose filter, group key, or aggregate expression cannot be
+    /// evaluated per row).
+    pub fn mv_unsupported_eval_reason(&self, mv_or_target_name: &str) -> Option<String> {
+        let guard = self.mvs.read().ok()?;
+        let mv_name = find_mv_key(&guard, mv_or_target_name)?;
+        guard.views.get(&mv_name)?.unsupported_eval_reason.clone()
     }
 
     /// Combine multiple partial [`AggregateState`] values into one merged state.
@@ -11005,6 +11089,116 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
         return MvEvalOutcome::Unsupported(format!("unsupported MV expression '{s}'"));
     }
     MvEvalOutcome::Missing
+}
+
+fn validate_mv_filter_static(flt: &MvFilter) -> Option<String> {
+    match flt {
+        MvFilter::IsNotNull(f)
+        | MvFilter::IsNotEmpty(f)
+        | MvFilter::Equals { field: f, .. }
+        | MvFilter::NotEquals { field: f, .. }
+        | MvFilter::GreaterThan { field: f, .. }
+        | MvFilter::GreaterOrEqual { field: f, .. }
+        | MvFilter::LessThan { field: f, .. }
+        | MvFilter::LessOrEqual { field: f, .. } => validate_mv_expr_str_static(f, 0),
+        MvFilter::And(items) | MvFilter::Or(items) => {
+            items.iter().find_map(validate_mv_filter_static)
+        }
+        MvFilter::Not(inner) => validate_mv_filter_static(inner),
+    }
+}
+
+fn validate_mv_condition_str_static(raw: &str, depth: usize) -> Option<String> {
+    if depth > 16 {
+        return Some("MV condition exceeds maximum nesting depth".into());
+    }
+    let s = strip_outer_parens(raw.trim());
+    let upper = s.to_ascii_uppercase();
+    if let Some(pos) = upper.rfind(" IS NOT NULL") {
+        return validate_mv_expr_str_static(&s[..pos], depth + 1);
+    }
+    if let Some(pos) = upper.rfind(" IS NULL") {
+        return validate_mv_expr_str_static(&s[..pos], depth + 1);
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            return validate_mv_expr_str_static(lhs, depth + 1)
+                .or_else(|| validate_mv_expr_str_static(rhs, depth + 1));
+        }
+    }
+    validate_mv_expr_str_static(s, depth + 1)
+}
+
+fn validate_mv_expr_str_static(raw: &str, depth: usize) -> Option<String> {
+    if depth > 16 {
+        return Some("MV expression exceeds maximum nesting depth".into());
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("false")
+        || s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        return None;
+    }
+    if let Some((func_name, inner)) = split_func_call(s) {
+        let args = split_expr_args(inner);
+        let lower = func_name.to_ascii_lowercase();
+        return match lower.as_str() {
+            "toint64" | "toint32" | "toint16" | "toint8" | "toint64orzero" | "touint64"
+            | "touint32" | "touint16" | "touint8" | "touint64orzero" | "tofloat64"
+            | "tofloat32" | "tofloat64orzero" | "tostring" | "tostartofminute"
+            | "tostartofhour" | "tostartofday" | "empty" | "notempty" => match args.first() {
+                Some(a) => validate_mv_expr_str_static(a, depth + 1),
+                None => Some(format!("function '{func_name}' requires an argument")),
+            },
+            "coalesce" | "ifnull" if !args.is_empty() => args
+                .iter()
+                .find_map(|a| validate_mv_expr_str_static(a, depth + 1)),
+            "if" if args.len() == 3 => validate_mv_condition_str_static(args[0], depth + 1)
+                .or_else(|| validate_mv_expr_str_static(args[1], depth + 1))
+                .or_else(|| validate_mv_expr_str_static(args[2], depth + 1)),
+            "tostartofinterval" if args.len() == 2 => {
+                if parse_interval_granularity(args[1]).is_none() {
+                    Some(format!(
+                        "unsupported interval '{}' in toStartOfInterval",
+                        args[1]
+                    ))
+                } else {
+                    validate_mv_expr_str_static(args[0], depth + 1)
+                }
+            }
+            "arrayelement" if args.len() == 2 => validate_mv_expr_str_static(args[1], depth + 1),
+            _ => Some(format!("unsupported function '{func_name}' in MV expression")),
+        };
+    }
+    if let Some((_col_part, key_part)) = split_mv_bracket_subscript(s) {
+        return validate_mv_expr_str_static(key_part, depth + 1);
+    }
+    if let Some((lhs, _op, rhs)) = split_top_level_arith(s) {
+        return validate_mv_expr_str_static(lhs, depth + 1)
+            .or_else(|| validate_mv_expr_str_static(rhs, depth + 1));
+    }
+    let is_backticked =
+        s.starts_with('`') && s.ends_with('`') && s.len() >= 2 && !s[1..s.len() - 1].contains('`');
+    if !is_backticked
+        && (s.chars().any(char::is_whitespace)
+            || s.contains('\'')
+            || s.contains('(')
+            || s.contains(')')
+            || s.contains('%')
+            || s.contains("||"))
+    {
+        return Some(format!("unsupported MV expression '{s}'"));
+    }
+    None
 }
 
 fn eval_mv_condition_outcome(

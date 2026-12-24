@@ -12441,10 +12441,15 @@ fn execute_statement_inner_body(
                         .is_ok();
                 if owner_ok && (is_priv || table_visible(&low)) {
                     if seen_names.insert(low) {
-                        let desc = match &mv.target_table {
+                        let mut desc = match &mv.target_table {
                             Some(t) => format!("FROM {} TO {}", mv.source_table.as_str(), t),
                             None => format!("FROM {} (AggregatingMergeTree)", mv.source_table.as_str()),
                         };
+                        if let Some(reason) = db.mv_catalog().mv_unsupported_eval_reason(&mv.name) {
+                            desc.push_str(&format!(
+                                " [UNSUPPORTED EXPRESSION - REBUILD REQUIRED: {reason}]"
+                            ));
+                        }
                         rows.push(vec![
                             JsonValue::String(mv.name.clone()),
                             JsonValue::String("MATERIALIZED_VIEW".into()),
@@ -12552,15 +12557,21 @@ fn execute_statement_inner_body(
                         )
                         .map(|r| r.len())
                         .unwrap_or(0);
+                    let mut desc = format!(
+                        "AggregatingMergeTree FROM {} ({} aggs)",
+                        mv.source_table.as_str(),
+                        mv.aggregates.len()
+                    );
+                    if let Some(reason) = db.mv_catalog().mv_unsupported_eval_reason(&mv.name) {
+                        desc.push_str(&format!(
+                            " [UNSUPPORTED EXPRESSION - REBUILD REQUIRED: {reason}]"
+                        ));
+                    }
                     rows.push(vec![
                         JsonValue::String(mv.name.clone()),
                         JsonValue::Int(row_cnt as i64),
                         JsonValue::Int(mv.created_ns as i64),
-                        JsonValue::String(format!(
-                            "AggregatingMergeTree FROM {} ({} aggs)",
-                            mv.source_table.as_str(),
-                            mv.aggregates.len()
-                        )),
+                        JsonValue::String(desc),
                     ]);
                 }
             }
@@ -125786,7 +125797,13 @@ fn materialize_system_table(
                     r.insert("partition_key".into(), JsonValue::String(String::new()));
                     r.insert("primary_key".into(), JsonValue::String(String::new()));
                     r.insert("create_table_query".into(), JsonValue::String(ddl));
-                    r.insert("comment".into(), JsonValue::String(String::new()));
+                    let comment = match db.mv_catalog().mv_unsupported_eval_reason(&mv.name) {
+                        Some(reason) => {
+                            format!("UNSUPPORTED EXPRESSION - REBUILD REQUIRED: {reason}")
+                        }
+                        None => String::new(),
+                    };
+                    r.insert("comment".into(), JsonValue::String(comment));
                     rows.push(r);
                 }
             }
