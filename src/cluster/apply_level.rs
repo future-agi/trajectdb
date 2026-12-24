@@ -73,6 +73,54 @@ pub const APPLY_LEVEL_MIN: u32 = 1;
 /// refused.
 pub const APPLY_LEVEL_MAX: u32 = 3;
 
+/// First level at which Multi-Raft apply clamps Iceberg `last-updated-ms` and server-generated
+/// `snapshot-log` timestamps to remain monotonic with existing log entries and derives server
+/// timestamps from the replicated Raft log entry (`purge_floor_ns`) rather than each replica's
+/// local clock. Below level 3 (rolling upgrades from `v1.13.2`), replicated apply preserves
+/// level-2 behavior.
+pub const LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS: u32 = 3;
+
+/// First level at which Multi-Raft apply resolves span/score materialized view columns using the
+/// same documented SQL aliases (`end_user_id`, `id`, `output_text`, `output`, `input_text`,
+/// `input`, `tool_args`, `tool_result`) and `ALTER TABLE ... ADD/RENAME/CLEAR COLUMN` extension
+/// defaults/coercions as direct reads. Below level 3 (rolling upgrades from `v1.13.2`), replicated
+/// apply preserves level-2 MV column lookup behavior.
+pub const LEVEL_SPAN_MV_ALIASES_AND_DEFAULTS: u32 = 3;
+
+/// First level at which Multi-Raft apply skips the legacy single-scope tenant-key name filter on
+/// shared materialized view reads once exact per-policy column filters are queued, and evaluates
+/// multi-key tenant matching across all tenant group keys rather than stopping on the first key in
+/// map order. Below level 3 (rolling upgrades from `v1.13.2`), replicated apply preserves level-2
+/// read filtering behavior.
+pub const LEVEL_MV_SHARED_RLS_READ_FILTER: u32 = 3;
+
+/// First level at which Multi-Raft apply retracts prior in-scope materialized view contributions
+/// when a winning LWW span or score update leaves the view's live RLS scope (recording an empty
+/// seen entry without creating seen entries for never-seen out-of-scope records). Below level 3
+/// (rolling upgrades from `v1.13.2`), replicated apply preserves level-2 pre-drop behavior.
+pub const LEVEL_MV_SCOPE_EXIT_RETRACTION: u32 = 3;
+
+/// First level at which Multi-Raft apply records `source_owned_by_owner` on materialized views
+/// created over a tenant's own custom table and skips the `tenant_scope` column requirement when
+/// that owned custom table has no tenant column (while still enforcing explicit tenant columns and
+/// custom-table RLS policies). Below level 3 (rolling upgrades from `v1.13.2`), replicated apply
+/// preserves level-2 custom-row scope matching.
+pub const LEVEL_MV_OWNED_CUSTOM_SCOPE: u32 = 3;
+
+/// First level at which Multi-Raft apply enforces per-view incremental materialized view group
+/// cardinality limits (`DEFAULT_MV_MAX_GROUPS` / `SETTINGS max_groups = N`), persists
+/// `cardinality_overflow_drops`, and refuses incomplete reads and transparent rewrites once
+/// groups overflow. Below level 3 (rolling upgrades from `v1.13.2`), replicated apply preserves
+/// level-2 uncapped group insertion.
+pub const LEVEL_MV_MAX_GROUPS_LIMIT: u32 = 3;
+
+/// First level at which Multi-Raft apply resolves SELECT aliases that shadow source columns using
+/// dialect-aware rules (`clickhouse_dialect` substitutes shadowing aliases in `WHERE`, aggregate
+/// arguments, and subsequent projections; `pg_dialect` resolves `GROUP BY` and `HAVING` bare names
+/// to input columns before shadowing aliases). Below level 3 (rolling upgrades from `v1.13.2`),
+/// replicated apply preserves level-2 mixed resolution rules.
+pub const LEVEL_SQL_DIALECT_ALIAS_SHADOWING: u32 = 3;
+
 /// Level of a log entry or snapshot that carries no `apply_level` key, i.e. one written by a
 /// build that predates apply levels.
 pub const APPLY_LEVEL_UNSTAMPED: u32 = 1;
@@ -729,6 +777,13 @@ std::thread_local! {
     static WORKER_LEGACY_CAST_TARGET_WIDENING: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_RELATIONAL_TYPE_COERCION: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_TUPLE_ELEMENT_OBJECT: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_MV_OWNED_CUSTOM_SCOPE: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_MV_MAX_GROUPS_LIMIT: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_SQL_DIALECT_ALIAS_SHADOWING: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -815,6 +870,13 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_cast_target_widening: bool,
     legacy_relational_type_coercion: bool,
     legacy_tuple_element_object: bool,
+    legacy_iceberg_monotonic_timestamps: bool,
+    legacy_span_mv_aliases_and_defaults: bool,
+    legacy_mv_shared_rls_read_filter: bool,
+    legacy_mv_scope_exit_retraction: bool,
+    legacy_mv_owned_custom_scope: bool,
+    legacy_mv_max_groups_limit: bool,
+    legacy_sql_dialect_alias_shadowing: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -839,7 +901,106 @@ impl ApplyContextSnapshot {
             || self.legacy_cast_target_widening
             || self.legacy_relational_type_coercion
             || self.legacy_tuple_element_object
+            || self.legacy_iceberg_monotonic_timestamps
+            || self.legacy_span_mv_aliases_and_defaults
+            || self.legacy_mv_shared_rls_read_filter
+            || self.legacy_mv_scope_exit_retraction
+            || self.legacy_mv_owned_custom_scope
+            || self.legacy_mv_max_groups_limit
+            || self.legacy_sql_dialect_alias_shadowing
     }
+}
+
+/// Returns `true` when Iceberg catalog and export commits must use monotonic `last-updated-ms` /
+/// `snapshot-log` timestamps and leader-stamped replicated timestamps (`apply_level >= 3` or
+/// standalone execution).
+#[inline]
+pub(crate) fn iceberg_monotonic_timestamps_active() -> bool {
+    !replicated_apply_below(LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS)
+        && !WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_iceberg_monotonic_timestamps_active() -> bool {
+    !iceberg_monotonic_timestamps_active()
+}
+
+/// Returns `true` when incremental span/score MVs resolve documented SQL column aliases and
+/// `ALTER TABLE` built-in extension defaults/coercions (`apply_level >= 3` or standalone).
+#[inline]
+pub(crate) fn span_mv_aliases_and_defaults_active() -> bool {
+    !replicated_apply_below(LEVEL_SPAN_MV_ALIASES_AND_DEFAULTS)
+        && !WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_span_mv_aliases_and_defaults_active() -> bool {
+    !span_mv_aliases_and_defaults_active()
+}
+
+/// Returns `true` when shared MV reads defer row filtering to exact per-policy column filters
+/// (`apply_level >= 3` or standalone).
+#[inline]
+pub(crate) fn mv_shared_rls_read_filter_active() -> bool {
+    !replicated_apply_below(LEVEL_MV_SHARED_RLS_READ_FILTER)
+        && !WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_mv_shared_rls_read_filter_active() -> bool {
+    !mv_shared_rls_read_filter_active()
+}
+
+/// Returns `true` when incremental MVs retract prior seen contributions on span/score updates
+/// that leave the view's live RLS scope (`apply_level >= 3` or standalone).
+#[inline]
+pub(crate) fn mv_scope_exit_retraction_active() -> bool {
+    !replicated_apply_below(LEVEL_MV_SCOPE_EXIT_RETRACTION)
+        && !WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_mv_scope_exit_retraction_active() -> bool {
+    !mv_scope_exit_retraction_active()
+}
+
+/// Returns `true` when MVs over a tenant-owned custom table without a tenant column skip the
+/// inherited `tenant_scope` column match (`apply_level >= 3` or standalone).
+#[inline]
+pub(crate) fn mv_owned_custom_scope_active() -> bool {
+    !replicated_apply_below(LEVEL_MV_OWNED_CUSTOM_SCOPE)
+        && !WORKER_LEGACY_MV_OWNED_CUSTOM_SCOPE.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_mv_owned_custom_scope_active() -> bool {
+    !mv_owned_custom_scope_active()
+}
+
+/// Returns `true` when incremental materialized views enforce per-view group cardinality limits
+/// (`apply_level >= 3` or standalone).
+#[inline]
+pub(crate) fn mv_max_groups_limit_active() -> bool {
+    !replicated_apply_below(LEVEL_MV_MAX_GROUPS_LIMIT)
+        && !WORKER_LEGACY_MV_MAX_GROUPS_LIMIT.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_mv_max_groups_limit_active() -> bool {
+    !mv_max_groups_limit_active()
+}
+
+/// Returns `true` when SQL SELECT alias shadowing follows dialect-specific ClickHouse/PostgreSQL
+/// rules (`apply_level >= 3` or standalone).
+#[inline]
+pub(crate) fn sql_dialect_alias_shadowing_active() -> bool {
+    !replicated_apply_below(LEVEL_SQL_DIALECT_ALIAS_SHADOWING)
+        && !WORKER_LEGACY_SQL_DIALECT_ALIAS_SHADOWING.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_sql_dialect_alias_shadowing_active() -> bool {
+    !sql_dialect_alias_shadowing_active()
 }
 
 /// Returns `true` when `ORDER BY` window evaluation must use level-1 legacy rules on this thread
@@ -1059,6 +1220,13 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_cast_target_widening: legacy_cast_target_widening_active(),
         legacy_relational_type_coercion: legacy_relational_type_coercion_active(),
         legacy_tuple_element_object: legacy_tuple_element_object_active(),
+        legacy_iceberg_monotonic_timestamps: legacy_iceberg_monotonic_timestamps_active(),
+        legacy_span_mv_aliases_and_defaults: legacy_span_mv_aliases_and_defaults_active(),
+        legacy_mv_shared_rls_read_filter: legacy_mv_shared_rls_read_filter_active(),
+        legacy_mv_scope_exit_retraction: legacy_mv_scope_exit_retraction_active(),
+        legacy_mv_owned_custom_scope: legacy_mv_owned_custom_scope_active(),
+        legacy_mv_max_groups_limit: legacy_mv_max_groups_limit_active(),
+        legacy_sql_dialect_alias_shadowing: legacy_sql_dialect_alias_shadowing_active(),
     }
 }
 
@@ -1085,6 +1253,13 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_cast_target_widening: bool,
         prev_rel_coerce: bool,
         prev_tuple_elem_obj: bool,
+        prev_iceberg_ts: bool,
+        prev_span_mv_aliases: bool,
+        prev_mv_shared_rls: bool,
+        prev_mv_scope_exit: bool,
+        prev_mv_owned_custom: bool,
+        prev_mv_max_groups: bool,
+        prev_sql_dialect_alias: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1110,6 +1285,13 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_CAST_TARGET_WIDENING.with(|c| c.set(self.prev_cast_target_widening));
             WORKER_LEGACY_RELATIONAL_TYPE_COERCION.with(|c| c.set(self.prev_rel_coerce));
             WORKER_LEGACY_TUPLE_ELEMENT_OBJECT.with(|c| c.set(self.prev_tuple_elem_obj));
+            WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS.with(|c| c.set(self.prev_iceberg_ts));
+            WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS.with(|c| c.set(self.prev_span_mv_aliases));
+            WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER.with(|c| c.set(self.prev_mv_shared_rls));
+            WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION.with(|c| c.set(self.prev_mv_scope_exit));
+            WORKER_LEGACY_MV_OWNED_CUSTOM_SCOPE.with(|c| c.set(self.prev_mv_owned_custom));
+            WORKER_LEGACY_MV_MAX_GROUPS_LIMIT.with(|c| c.set(self.prev_mv_max_groups));
+            WORKER_LEGACY_SQL_DIALECT_ALIAS_SHADOWING.with(|c| c.set(self.prev_sql_dialect_alias));
         }
     }
     let _restore = Restore {
@@ -1148,6 +1330,20 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_relational_type_coercion)),
         prev_tuple_elem_obj: WORKER_LEGACY_TUPLE_ELEMENT_OBJECT
             .with(|c| c.replace(ctx.legacy_tuple_element_object)),
+        prev_iceberg_ts: WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS
+            .with(|c| c.replace(ctx.legacy_iceberg_monotonic_timestamps)),
+        prev_span_mv_aliases: WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS
+            .with(|c| c.replace(ctx.legacy_span_mv_aliases_and_defaults)),
+        prev_mv_shared_rls: WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER
+            .with(|c| c.replace(ctx.legacy_mv_shared_rls_read_filter)),
+        prev_mv_scope_exit: WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION
+            .with(|c| c.replace(ctx.legacy_mv_scope_exit_retraction)),
+        prev_mv_owned_custom: WORKER_LEGACY_MV_OWNED_CUSTOM_SCOPE
+            .with(|c| c.replace(ctx.legacy_mv_owned_custom_scope)),
+        prev_mv_max_groups: WORKER_LEGACY_MV_MAX_GROUPS_LIMIT
+            .with(|c| c.replace(ctx.legacy_mv_max_groups_limit)),
+        prev_sql_dialect_alias: WORKER_LEGACY_SQL_DIALECT_ALIAS_SHADOWING
+            .with(|c| c.replace(ctx.legacy_sql_dialect_alias_shadowing)),
     };
     f()
 }

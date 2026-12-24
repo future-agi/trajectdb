@@ -19,6 +19,7 @@ The row contains the text `dummy`, the number zero and `NULL`. A misspelled colu
 
 | Feature | TrajectDB behavior | Migration guidance |
 | --- | --- | --- |
+| Shadowing `SELECT` aliases | Resolution follows the endpoint dialect: ClickHouse endpoints substitute non-aggregate shadowing aliases in `WHERE`, `GROUP BY`, `HAVING` aggregate arguments, and later projections (`prefer_column_name_to_alias = 0`); PGwire resolves bare names in `WHERE`, `GROUP BY`, `HAVING`, and aggregate arguments to source input columns first; generic `/api/v1/query` without a dialect header resolves `GROUP BY` to the alias and `WHERE`/aggregates to source columns. | Use distinct alias names for portable queries across both ClickHouse and PostgreSQL clients, or send queries through the matching dialect endpoint. |
 | Integer division | `5 / 2` is `2.5`. Division by zero returns `NULL`. | Use `intDiv` to truncate the quotient. |
 | Integer overflow | Signed 64-bit addition, subtraction, multiplication and negation wrap. | Check bounds before arithmetic. |
 | `stddev`, `var`, `variance` | Population denominator. PostgreSQL's `stddev` and `variance` use the sample denominator. | Choose `stddevSamp` or `varSamp` explicitly. |

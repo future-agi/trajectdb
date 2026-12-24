@@ -460,9 +460,11 @@ impl<'a> Population<'a> {
                     .map_err(|(_, e)| e)?
             };
             let canonical_mode = self.catalog.canonical_non_finite_mode();
+            let span_exts = self.catalog.span_extensions_snapshot();
             for sp in chunk {
                 if mv.ingest_span_tracked(
                     sp,
+                    &span_exts,
                     &previous,
                     &mut groups,
                     &mut seen,
@@ -506,9 +508,11 @@ impl<'a> Population<'a> {
                 .min(SEEN_MEM_SPILL_THRESHOLD - mv.seen_store.mem_len());
             let (chunk, tail) = remaining.split_at(n);
             remaining = tail;
+            let scope_exit_retract =
+                crate::cluster::apply_level::mv_scope_exit_retraction_active();
             let keys: Vec<Vec<u8>> = chunk
                 .iter()
-                .filter(|s| mv.def.score_matches_live_scope(s))
+                .filter(|s| scope_exit_retract || mv.def.score_matches_live_scope(s))
                 .map(|s| s.lsm_key().into_bytes())
                 .collect();
             let previous = mv
@@ -517,9 +521,11 @@ impl<'a> Population<'a> {
                 .read(self.kr.as_ref())
                 .map_err(|(_, e)| e)?;
             let canonical_mode = self.catalog.canonical_non_finite_mode();
+            let score_exts = self.catalog.score_extensions_snapshot();
             for score in chunk {
                 if mv.ingest_score_tracked(
                     score,
+                    &score_exts,
                     &previous,
                     &mut groups,
                     &mut seen,

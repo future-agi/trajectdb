@@ -368,6 +368,44 @@ pub fn resolve_snapshot_from_metadata(
     }
 }
 
+/// Server timestamp in Unix milliseconds for Iceberg catalog metadata.
+///
+/// At apply level >= `LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS`, Multi-Raft replicated apply derives the
+/// timestamp from the leader-stamped Raft log entry (`purge_floor_ns`) so every replica records
+/// identical `last-updated-ms` and server-assigned log timestamps regardless of clock skew or
+/// catch-up delay. Outside replicated apply (or at lower apply levels during rolling upgrades),
+/// this reads the local system clock.
+fn iceberg_server_now_ms() -> i64 {
+    if crate::cluster::apply_level::iceberg_monotonic_timestamps_active()
+        && let Some(floor_ns) = crate::engine::replicated_apply_floor_ns()
+    {
+        return (floor_ns / 1_000_000) as i64;
+    }
+    (now_unix_nanos() / 1_000_000) as i64
+}
+
+fn max_log_timestamp_ms(meta: &BTreeMap<String, JsonValue>, key: &str) -> i64 {
+    meta.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.get("timestamp-ms").and_then(|v| v.as_i64()))
+                .fold(i64::MIN, i64::max)
+        })
+        .unwrap_or(i64::MIN)
+}
+
+fn monotonic_last_updated_ms(
+    meta: &BTreeMap<String, JsonValue>,
+    candidate_ms: i64,
+    prev_updated_ms: i64,
+) -> i64 {
+    candidate_ms
+        .max(prev_updated_ms)
+        .max(max_log_timestamp_ms(meta, "snapshot-log"))
+        .max(max_log_timestamp_ms(meta, "metadata-log"))
+}
+
 fn reject_control_and_nul(s: &str, label: &str) -> Result<()> {
     if s.is_empty() {
         return Err(DbError::InvalidArgument(format!("{label} cannot be empty")));
@@ -2493,7 +2531,7 @@ impl IcebergRestCatalog {
         } else {
             generate_uuid_v4()
         };
-        let now_ms = (now_unix_nanos() / 1_000_000) as i64;
+        let now_ms = iceberg_server_now_ms();
 
         let mut merged_props = BTreeMap::new();
         merged_props.insert("write.format.default".into(), "parquet".into());
@@ -2849,9 +2887,15 @@ impl IcebergRestCatalog {
             .get("last-updated-ms")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let ts_ms = new_snapshot
-            .timestamp_ms
-            .unwrap_or_else(|| (now_unix_nanos() / 1_000_000) as i64);
+        let monotonic_ts = crate::cluster::apply_level::iceberg_monotonic_timestamps_active();
+        let raw_now_ms = iceberg_server_now_ms();
+        let ts_ms = new_snapshot.timestamp_ms.unwrap_or_else(|| {
+            if monotonic_ts {
+                monotonic_last_updated_ms(&updated_meta, raw_now_ms, prev_updated_ms)
+            } else {
+                raw_now_ms
+            }
+        });
 
         // Append previous metadata location to `metadata-log`.
         let mut meta_log = updated_meta
@@ -2976,7 +3020,12 @@ impl IcebergRestCatalog {
             last_snap.insert("sequence-number".into(), JsonValue::Int(next_ver));
         }
         updated_meta.insert("last-sequence-number".into(), JsonValue::Int(next_ver));
-        updated_meta.insert("last-updated-ms".into(), JsonValue::Int(ts_ms));
+        let final_updated_ms = if monotonic_ts {
+            monotonic_last_updated_ms(&updated_meta, ts_ms.max(raw_now_ms), prev_updated_ms)
+        } else {
+            ts_ms
+        };
+        updated_meta.insert("last-updated-ms".into(), JsonValue::Int(final_updated_ms));
 
         let new_metadata_val = JsonValue::Object(updated_meta);
         let new_meta_path = meta_dir.join(format!("v{next_ver}.metadata.json"));
@@ -3285,7 +3334,7 @@ impl IcebergRestCatalog {
             );
         };
         let mut updated_table_location = existing_table.table_location.clone();
-        let now_ms = (now_unix_nanos() / 1_000_000) as i64;
+        let now_ms = iceberg_server_now_ms();
         let prev_updated_ms = updated_meta
             .get("last-updated-ms")
             .and_then(|v| v.as_i64())
@@ -3805,7 +3854,13 @@ impl IcebergRestCatalog {
                     let snap_ts = snap
                         .get("timestamp-ms")
                         .and_then(|v| v.as_i64())
-                        .unwrap_or(now_ms);
+                        .unwrap_or_else(|| {
+                            if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+                                monotonic_last_updated_ms(&updated_meta, now_ms, prev_updated_ms)
+                            } else {
+                                now_ms
+                            }
+                        });
                     let cur_schema_id = updated_meta
                         .get("current-schema-id")
                         .and_then(|v| v.as_i64())
@@ -4000,7 +4055,14 @@ impl IcebergRestCatalog {
                             .iter()
                             .find(|(id, _, _)| *id == sid)
                             .map(|(_, ts, _)| *ts)
-                            .unwrap_or(now_ms);
+                            .unwrap_or_else(|| {
+                                if crate::cluster::apply_level::iceberg_monotonic_timestamps_active()
+                                {
+                                    monotonic_last_updated_ms(&updated_meta, now_ms, prev_updated_ms)
+                                } else {
+                                    now_ms
+                                }
+                            });
                         let mut log_entry = BTreeMap::new();
                         log_entry.insert("timestamp-ms".into(), JsonValue::Int(snap_ts));
                         log_entry.insert("snapshot-id".into(), JsonValue::Int(sid));
@@ -4265,7 +4327,21 @@ impl IcebergRestCatalog {
         );
         meta_log.push(JsonValue::Object(prev_log_entry));
         updated_meta.insert("metadata-log".into(), JsonValue::Array(meta_log));
-        updated_meta.insert("last-updated-ms".into(), JsonValue::Int(now_ms));
+        let max_added_snap_ts = added_snapshots
+            .iter()
+            .map(|&(_, ts, _)| ts)
+            .fold(i64::MIN, i64::max);
+        let final_updated_ms =
+            if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+                monotonic_last_updated_ms(
+                    &updated_meta,
+                    now_ms.max(max_added_snap_ts),
+                    prev_updated_ms,
+                )
+            } else {
+                now_ms
+            };
+        updated_meta.insert("last-updated-ms".into(), JsonValue::Int(final_updated_ms));
 
         let final_seq = updated_meta
             .get("last-sequence-number")
@@ -4487,7 +4563,12 @@ impl IcebergRestCatalog {
             .get("last-updated-ms")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let ts_ms = (now_unix_nanos() / 1_000_000) as i64;
+        let raw_now_ms = iceberg_server_now_ms();
+        let ts_ms = if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+            monotonic_last_updated_ms(&updated_meta, raw_now_ms, prev_updated_ms)
+        } else {
+            raw_now_ms
+        };
 
         let mut meta_log = updated_meta
             .get("metadata-log")
@@ -4671,7 +4752,12 @@ impl IcebergRestCatalog {
             .get("last-updated-ms")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let ts_ms = (now_unix_nanos() / 1_000_000) as i64;
+        let raw_now_ms = iceberg_server_now_ms();
+        let ts_ms = if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+            monotonic_last_updated_ms(&updated_meta, raw_now_ms, prev_updated_ms)
+        } else {
+            raw_now_ms
+        };
 
         let mut meta_log = updated_meta
             .get("metadata-log")

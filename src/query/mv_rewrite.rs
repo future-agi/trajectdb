@@ -57,6 +57,7 @@ fn canonical_col_name(raw: &str) -> String {
     let stripped = lower
         .rsplit_once('.')
         .map_or(lower.as_str(), |(_, col)| col);
+    let l3_aliases = crate::cluster::apply_level::span_mv_aliases_and_defaults_active();
     match stripped {
         "cost" | "cost_usd" | "total_cost" => "cost_usd".to_string(),
         "latency_ms" | "duration_ms" => "duration_ms".to_string(),
@@ -71,13 +72,21 @@ fn canonical_col_name(raw: &str) -> String {
         "agent_name" | "agent" => "agent_name".to_string(),
         "tool_name" | "tool" => "tool_name".to_string(),
         "session_id" => "session_id".to_string(),
+        "trace_session_id" if l3_aliases => "session_id".to_string(),
         "conversation_id" => "conversation_id".to_string(),
         "experiment_id" => "experiment_id".to_string(),
         "trace_id" => "trace_id".to_string(),
         "span_id" => "span_id".to_string(),
+        "id" if l3_aliases => "span_id".to_string(),
         "input_tokens" => "input_tokens".to_string(),
+        "prompt_tokens" if l3_aliases => "input_tokens".to_string(),
         "output_tokens" => "output_tokens".to_string(),
+        "completion_tokens" if l3_aliases => "output_tokens".to_string(),
         "total_tokens" => "total_tokens".to_string(),
+        "output_text" => "output_text".to_string(),
+        "output" if l3_aliases => "output_text".to_string(),
+        "input_text" => "input_text".to_string(),
+        "input" if l3_aliases => "input_text".to_string(),
         "name" | "span_name" => "name".to_string(),
         other => other.to_string(),
     }

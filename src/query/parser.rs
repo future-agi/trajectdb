@@ -4751,6 +4751,7 @@ impl Parser<'_> {
             let mut target_table: Option<String> = None;
             let mut order_by: Vec<String> = Vec::new();
             let mut populate = false;
+            let mut max_groups: Option<usize> = None;
 
             loop {
                 if self.eat_kw("TO") {
@@ -4778,7 +4779,19 @@ impl Parser<'_> {
                 } else if self.eat_kw("POPULATE") {
                     populate = true;
                 } else if self.eat_kw("SETTINGS") {
-                    self.parse_clickhouse_settings()?;
+                    let settings = self.parse_clickhouse_settings_map()?;
+                    for (k, v) in settings {
+                        if k.eq_ignore_ascii_case("max_groups")
+                            || k.eq_ignore_ascii_case("max_groups_per_view")
+                        {
+                            let parsed = v.trim().parse::<usize>().map_err(|_| {
+                                DbError::QueryParse(format!(
+                                    "invalid SETTINGS {k} value '{v}': expected positive integer"
+                                ))
+                            })?;
+                            max_groups = Some(parsed);
+                        }
+                    }
                 } else if self.eat_kw("COMMENT") {
                     let _ = self.expect_str_or_ident()?;
                 } else {
@@ -4796,6 +4809,7 @@ impl Parser<'_> {
                 target_table,
                 order_by,
                 populate,
+                max_groups,
                 select: Box::new(select),
             });
         }

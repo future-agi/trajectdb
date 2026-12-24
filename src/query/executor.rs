@@ -12603,6 +12603,10 @@ fn execute_statement_inner_body(
                         )
                         .is_ok();
                 if is_priv || owner_ok || (mv.owner_role.is_none() && mv.tenant_scope.is_none() && explicit_grant) {
+                    let stats = db.mv_catalog().mv_runtime_stats(&mv.name);
+                    let can_see_raw_counts = caller.is_admin
+                        || mv.owner_role.is_some()
+                        || mv.tenant_scope.is_some();
                     let row_cnt = db
                         .mv_catalog()
                         .query_mv_rows_scoped(
@@ -12611,16 +12615,35 @@ fn execute_statement_inner_body(
                             caller.is_admin,
                         )
                         .map(|r| r.len())
-                        .unwrap_or(0);
+                        .unwrap_or_else(|_| {
+                            if can_see_raw_counts {
+                                stats.map_or(0, |s| s.group_count)
+                            } else {
+                                0
+                            }
+                        });
+                    let mut desc = format!(
+                        "AggregatingMergeTree FROM {} ({} aggs)",
+                        mv.source_table.as_str(),
+                        mv.aggregates.len()
+                    );
+                    if let Some(st) = stats
+                        && st.cardinality_overflow_drops > 0
+                    {
+                        if can_see_raw_counts {
+                            desc.push_str(&format!(
+                                " [overflow: {} dropped, max_groups={}]",
+                                st.cardinality_overflow_drops, st.max_groups
+                            ));
+                        } else {
+                            desc.push_str(" [overflow: incomplete]");
+                        }
+                    }
                     rows.push(vec![
                         JsonValue::String(mv.name.clone()),
                         JsonValue::Int(row_cnt as i64),
                         JsonValue::Int(mv.created_ns as i64),
-                        JsonValue::String(format!(
-                            "AggregatingMergeTree FROM {} ({} aggs)",
-                            mv.source_table.as_str(),
-                            mv.aggregates.len()
-                        )),
+                        JsonValue::String(desc),
                     ]);
                 }
             }
@@ -13840,6 +13863,7 @@ fn execute_statement_inner_body(
             target_table,
             order_by,
             populate,
+            max_groups,
             select,
         } => {
             if crate::storage::custom_tables::is_reserved_table_name(&name) {
@@ -13856,6 +13880,9 @@ fn execute_statement_inner_body(
             }
             let caller = resolve_caller_identity(db, active_role)?;
             let mut def = build_mv_def_from_select(&name, target_table, &order_by, &select)?;
+            if max_groups.is_some() && crate::cluster::apply_level::mv_max_groups_limit_active() {
+                def = def.with_max_groups(max_groups);
+            }
 
             // ALWAYS check table RBAC + RLS AND custom source-table ownership REGARDLESS of `populate`!
             let source_table_name: String = match &def.source_table {
@@ -13898,6 +13925,11 @@ fn execute_statement_inner_body(
                 def = def
                     .with_owner_role(caller.role_name.clone())
                     .with_tenant_scope(caller.tenant_scope.clone());
+                if custom_owned_by_caller
+                    && crate::cluster::apply_level::mv_owned_custom_scope_active()
+                {
+                    def = def.with_source_owned_by_owner(true);
+                }
                 // Require admin privileges to create an unscoped MV over built-in/shared tables
                 // whenever RLS is active in the database (no multi-tenant bypass via unscoped MV!).
                 if def.tenant_scope.is_none()
@@ -18783,6 +18815,9 @@ struct EvalContextExtras {
     active_actor: Option<String>,
     pg_dialect: bool,
     clickhouse_dialect: bool,
+    /// When true (PostgreSQL `HAVING` at apply level >= 3), bare column references resolve against
+    /// the group's source input row before checking shadowed SELECT projection aliases.
+    pg_having_source_first: bool,
     /// Query deadline and cancel flag for cooperative regex evaluation.
     regex_abort: Option<RegexAbortHook>,
     /// `(canonical_rrf_args_key, (trace_id, span_id) -> fused_rrf_score)`
@@ -39340,7 +39375,21 @@ fn execute_select_with_ctes_depth_inner(
     // while strictly enforcing `MAX_SELECT_DEPTH` so deeply nested derived-table bombs still trip
     // the nesting cap fail-closed!
     let mut effective_depth = depth;
-    while stmt.ctes.is_empty() && try_merge_derived_from_subquery(&mut stmt) {
+    let can_merge_derived_for_dialect = |s: &SelectStmt| -> bool {
+        if stmt_has_dialect_alias_shadow(s, qctx.clickhouse_dialect, qctx.pg_dialect) {
+            return false;
+        }
+        if let TableRef::Subquery(ref inner) = s.from
+            && stmt_has_dialect_alias_shadow(inner, qctx.clickhouse_dialect, qctx.pg_dialect)
+        {
+            return false;
+        }
+        true
+    };
+    while stmt.ctes.is_empty()
+        && can_merge_derived_for_dialect(&stmt)
+        && try_merge_derived_from_subquery(&mut stmt)
+    {
         effective_depth += 1;
         if effective_depth > MAX_SELECT_DEPTH {
             return Err(DbError::InvalidArgument(format!(
@@ -39396,7 +39445,7 @@ fn execute_select_with_ctes_depth_inner(
             );
         }
         // Also merge derived tables once local CTEs have been materialized into `merged_ctes`.
-        while try_merge_derived_from_subquery(&mut stmt) {
+        while can_merge_derived_for_dialect(&stmt) && try_merge_derived_from_subquery(&mut stmt) {
             effective_depth += 1;
             if effective_depth > MAX_SELECT_DEPTH {
                 return Err(DbError::InvalidArgument(format!(
@@ -39408,6 +39457,7 @@ fn execute_select_with_ctes_depth_inner(
         // (e.g. TPC-H Q13: avoids materializing 150K–1.5M intermediate `RowMap`s into `merged_ctes`!).
         if trailing_set_ops.is_empty()
             && matches!(stmt.from, TableRef::Subquery(_))
+            && !stmt_has_dialect_alias_shadow(&stmt, qctx.clickhouse_dialect, qctx.pg_dialect)
             && stmt.joins.is_empty()
             && stmt.where_clause.is_none()
             && stmt.having.is_none()
@@ -40817,7 +40867,10 @@ fn execute_select_leaf_inner(
                     .iter()
                     .any(|ext| ext.name.eq_ignore_ascii_case(&col_low))
         }));
+    let dialect_alias_shadow =
+        stmt_has_dialect_alias_shadow(&stmt, qctx.clickhouse_dialect, qctx.pg_dialect);
     let use_span_fast_path = raw_fast
+        && !dialect_alias_shadow
         && non_main_branch.is_none()
         && !has_rrf
         && qctx.exclude_migrated_ring.is_none()
@@ -44653,16 +44706,20 @@ fn execute_select_leaf_inner(
             | TableRef::Users
             | TableRef::PromptCacheStats => unreachable!(),
             TableRef::Scores => {
-                let (score_filter, all_where_pushed, score_stat_empty) =
+                let (score_filter, all_where_pushed, score_stat_empty) = if dialect_alias_shadow {
+                    (Default::default(), false, false)
+                } else {
                     extract_eval_score_filter(
                         stmt.where_clause.as_ref(),
                         stmt.from_alias.as_deref(),
                         &stmt.order_by,
                         stmt.joins.is_empty(),
                         !stmt.joins.is_empty(),
-                    );
+                    )
+                };
                 // Zero-RowMap fast aggregation path over `EvalLsmStore::aggregate_scores_filtered`!
                 if !score_stat_empty
+                    && !dialect_alias_shadow
                     && non_main_branch.is_none()
                     && qctx.exclude_migrated_ring.is_none()
                     && all_where_pushed
@@ -45905,10 +45962,14 @@ fn execute_select_leaf_inner(
                 for agg in &mv_def.aggregates {
                     cols.push(agg.alias.clone());
                 }
-                let mv_rows = db.mv_catalog().query_mv_rows_scoped(
+                let apply_name_filter = !(crate::cluster::apply_level::mv_shared_rls_read_filter_active()
+                    && !legacy_mv_rls
+                    && !mv_policy_filters.is_empty());
+                let mv_rows = db.mv_catalog().query_mv_rows_scoped_ex(
                     &mv_def.name,
                     caller_id.tenant_scope.as_deref(),
                     caller_id.is_admin,
+                    apply_name_filter,
                 )?;
                 let mut rows: Vec<RowMap> = mv_rows
                     .into_iter()
@@ -45988,7 +46049,9 @@ fn execute_select_leaf_inner(
                 // so full post-join `WHERE` still evaluates afterward.
                 let select_aliases = collect_select_alias_names(&stmt.projections);
                 let select_aliases_opt = (!select_aliases.is_empty()).then_some(&select_aliases);
-                let (mut ct_preds, all_where_pushed) = if stmt.joins.is_empty() {
+                let (mut ct_preds, all_where_pushed) = if dialect_alias_shadow {
+                    (Vec::new(), false)
+                } else if stmt.joins.is_empty() {
                     extract_custom_ct_predicates_with_extras_and_aliases(
                         stmt.where_clause.as_ref(),
                         stmt.from_alias.as_deref(),
@@ -46181,6 +46244,7 @@ fn execute_select_leaf_inner(
                                     .any(|c| c.eq_ignore_ascii_case(&p.filter_column))
                             })));
                 if !rls_applies_to_custom
+                    && !dialect_alias_shadow
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46243,6 +46307,7 @@ fn execute_select_leaf_inner(
                     }
                 }
                 if !rls_applies_to_custom
+                    && !dialect_alias_shadow
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46281,6 +46346,7 @@ fn execute_select_leaf_inner(
                         crate::cluster::apply_level::LEVEL_STREAMING_EXPORT_BUDGET,
                     );
                 if !rls_applies_to_custom
+                    && !dialect_alias_shadow
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && stmt.group_by.is_empty()
@@ -46691,7 +46757,8 @@ fn execute_select_leaf_inner(
                 // Zero-`RowMap` pipelined vectorized columnar multi-way INNER JOIN + aggregation
                 // engine (Yannakakis+ acyclic semi-join reduction + BloomInt pushdown +
                 // pre-materialized dimension-to-group-slot folding + parallel probe!).
-                if !stmt.joins.is_empty()
+                if !dialect_alias_shadow
+                    && !stmt.joins.is_empty()
                     && stmt.joins.iter().all(|j| {
                         matches!(j.kind, JoinKind::Inner)
                             && !j.any_strictness
@@ -46748,7 +46815,8 @@ fn execute_select_leaf_inner(
                 }
 
                 // Zero-`RowMap` vectorized `.ctseg` standalone `LEFT OUTER JOIN + GROUP BY left.k + COUNT(right.c)`!
-                if stmt.joins.len() == 1
+                if !dialect_alias_shadow
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Left)
                     && !stmt.joins[0].any_strictness
                     && stmt.joins[0].using_cols.is_empty()
@@ -46779,7 +46847,8 @@ fn execute_select_leaf_inner(
 
                 // Zero-`RowMap` vectorized streaming `.ctseg` 2-table `LEFT OUTER JOIN` aggregation
                 // (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, ungrouped or grouped, unique or duplicate right keys)!
-                if stmt.joins.len() == 1
+                if !dialect_alias_shadow
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Left)
                     && !stmt.joins[0].any_strictness
                     && stmt.joins[0].using_cols.is_empty()
@@ -49452,6 +49521,350 @@ fn expand_scalar_array_joins(
     Ok(expanded)
 }
 
+/// Returns `true` when `stmt` contains a non-identity explicit SELECT alias (`expr AS alias`)
+/// whose resolution differs under ClickHouse (`prefer_column_name_to_alias = 0`) or PostgreSQL
+/// (`GROUP BY` / `HAVING` input-column-first) shadowing semantics at apply level >= 3.
+fn stmt_has_dialect_alias_shadow(
+    stmt: &SelectStmt,
+    clickhouse_dialect: bool,
+    pg_dialect: bool,
+) -> bool {
+    if !(clickhouse_dialect || pg_dialect)
+        || !crate::cluster::apply_level::sql_dialect_alias_shadowing_active()
+    {
+        return false;
+    }
+    let mut non_trivial_aliases: HashSet<String> = HashSet::new();
+    for p in &stmt.projections {
+        if let SelectItem::Expr {
+            expr,
+            alias: Some(al),
+        } = p
+        {
+            let is_identity = matches!(expr, Expr::Column(c) if {
+                let bare = c.rsplit('.').next().unwrap_or(c);
+                bare.eq_ignore_ascii_case(al)
+            });
+            if !is_identity {
+                non_trivial_aliases.insert(al.to_ascii_lowercase());
+            }
+        }
+    }
+    if non_trivial_aliases.is_empty() {
+        return false;
+    }
+    if clickhouse_dialect {
+        let mut ch_scalar_aliases: HashSet<String> = HashSet::new();
+        for p in &stmt.projections {
+            if let SelectItem::Expr {
+                expr,
+                alias: Some(al),
+            } = p
+                && !expr_contains_agg(expr)
+                && !expr_contains_window(expr)
+            {
+                let low = al.to_ascii_lowercase();
+                if non_trivial_aliases.contains(&low) {
+                    ch_scalar_aliases.insert(low);
+                }
+            }
+        }
+        if !ch_scalar_aliases.is_empty() {
+            if stmt
+                .where_clause
+                .as_ref()
+                .is_some_and(|w| expr_references_any_bare_col_in(w, &ch_scalar_aliases))
+            {
+                return true;
+            }
+            if stmt
+                .group_by
+                .iter()
+                .any(|g| !g.contains('.') && ch_scalar_aliases.contains(&g.to_ascii_lowercase()))
+                || stmt.group_by_exprs.iter().any(|ge| {
+                    expr_references_any_bare_col_in(ge, &ch_scalar_aliases)
+                        || matches!(ge, Expr::Ordinal(ord) if *ord >= 1
+                            && stmt.projections.get(*ord - 1).is_some_and(|p| {
+                                matches!(p, SelectItem::Expr { alias: Some(al), .. }
+                                    if ch_scalar_aliases.contains(&al.to_ascii_lowercase()))
+                            }))
+                })
+            {
+                return true;
+            }
+            if stmt
+                .having
+                .as_ref()
+                .is_some_and(|h| expr_references_any_bare_col_in(h, &ch_scalar_aliases))
+            {
+                return true;
+            }
+            if stmt.order_by.iter().any(|ob| {
+                ob.expr
+                    .as_ref()
+                    .is_some_and(|e| expr_references_any_bare_col_in(e, &ch_scalar_aliases))
+                    || ch_scalar_aliases.contains(&ob.column.to_ascii_lowercase())
+            }) {
+                return true;
+            }
+            let mut seen_earlier: HashSet<String> = HashSet::new();
+            for p in &stmt.projections {
+                if let SelectItem::Expr { expr, alias } = p {
+                    if expr_references_any_bare_col_in(expr, &seen_earlier) {
+                        return true;
+                    }
+                    if let Some(al) = alias {
+                        let low = al.to_ascii_lowercase();
+                        if ch_scalar_aliases.contains(&low) {
+                            seen_earlier.insert(low);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if pg_dialect {
+        let gb_refs_alias = stmt
+            .group_by
+            .iter()
+            .any(|g| !g.contains('.') && non_trivial_aliases.contains(&g.to_ascii_lowercase()))
+            || stmt.group_by_exprs.iter().any(|ge| {
+                matches!(ge, Expr::Column(c) if !c.contains('.') && non_trivial_aliases.contains(&c.to_ascii_lowercase()))
+            });
+        if gb_refs_alias {
+            return true;
+        }
+        if stmt
+            .having
+            .as_ref()
+            .is_some_and(|h| expr_references_any_bare_col_in(h, &non_trivial_aliases))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build a single-pass ClickHouse SELECT alias substitution map in projection order. Each alias's
+/// RHS is expanded at most once against *earlier* aliases (never against itself), so self-shadowing
+/// expressions such as `c * 10 AS c` or `toStartOfHour(ts) AS ts` expand cleanly without recursion.
+fn build_clickhouse_select_alias_map(projections: &[SelectItem]) -> HashMap<String, Expr> {
+    let mut map: HashMap<String, Expr> = HashMap::new();
+    for p in projections {
+        if let SelectItem::Expr {
+            expr,
+            alias: Some(al),
+        } = p
+            && !expr_contains_agg(expr)
+            && !expr_contains_window(expr)
+        {
+            let low = al.to_ascii_lowercase();
+            let expanded_rhs = substitute_select_aliases_once(expr, &map);
+            map.insert(low, expanded_rhs);
+        }
+    }
+    map
+}
+
+/// Replace bare `Expr::Column` references matching `alias_map` once without re-expanding the
+/// replacement subtree (safe for self-shadowing aliases such as `c * 10 AS c`).
+fn substitute_select_aliases_once(expr: &Expr, alias_map: &HashMap<String, Expr>) -> Expr {
+    if alias_map.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        Expr::Column(c) if !c.contains('.') => alias_map
+            .get(&c.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_else(|| expr.clone()),
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(substitute_select_aliases_once(left, alias_map)),
+            op: *op,
+            right: Box::new(substitute_select_aliases_once(right, alias_map)),
+        },
+        Expr::Not(e) => Expr::Not(Box::new(substitute_select_aliases_once(e, alias_map))),
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(substitute_select_aliases_once(e, alias_map))),
+        Expr::Cast {
+            expr: e,
+            target_type,
+        } => Expr::Cast {
+            expr: Box::new(substitute_select_aliases_once(e, alias_map)),
+            target_type: target_type.clone(),
+        },
+        Expr::IsNull { expr: e, negated } => Expr::IsNull {
+            expr: Box::new(substitute_select_aliases_once(e, alias_map)),
+            negated: *negated,
+        },
+        Expr::CountDistinct(e) => {
+            Expr::CountDistinct(Box::new(substitute_select_aliases_once(e, alias_map)))
+        }
+        Expr::InList { expr: e, list } => Expr::InList {
+            expr: Box::new(substitute_select_aliases_once(e, alias_map)),
+            list: list.clone(),
+        },
+        Expr::NotInList { expr: e, list } => Expr::NotInList {
+            expr: Box::new(substitute_select_aliases_once(e, alias_map)),
+            list: list.clone(),
+        },
+        Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
+            expr: Box::new(substitute_select_aliases_once(e, alias_map)),
+            subquery: subquery.clone(),
+        },
+        Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
+            expr: Box::new(substitute_select_aliases_once(e, alias_map)),
+            subquery: subquery.clone(),
+        },
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(substitute_select_aliases_once(e, alias_map)),
+            low: Box::new(substitute_select_aliases_once(low, alias_map)),
+            high: Box::new(substitute_select_aliases_once(high, alias_map)),
+            negated: *negated,
+        },
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|op| Box::new(substitute_select_aliases_once(op, alias_map))),
+            branches: branches
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        substitute_select_aliases_once(c, alias_map),
+                        substitute_select_aliases_once(v, alias_map),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_ref()
+                .map(|e| Box::new(substitute_select_aliases_once(e, alias_map))),
+        },
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| substitute_select_aliases_once(a, alias_map))
+                .collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Under ClickHouse dialect, substitute non-aggregate SELECT aliases inside aggregate function
+/// arguments (e.g. `HAVING max(c) > 4` with `c * 10 AS c` -> `HAVING max(c * 10) > 4`), leaving
+/// bare column references outside aggregate functions untouched so they read projected values.
+fn substitute_select_aliases_in_agg_args(
+    expr: &Expr,
+    alias_map: &HashMap<String, Expr>,
+) -> Expr {
+    if alias_map.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        Expr::CountDistinct(inner) => {
+            Expr::CountDistinct(Box::new(substitute_select_aliases_once(inner, alias_map)))
+        }
+        Expr::Function { name, args } => {
+            if is_known_agg_function(name)
+                || is_mv_state_function(name)
+                || is_internal_dremel_agg_function(name)
+            {
+                Expr::Function {
+                    name: name.clone(),
+                    args: args
+                        .iter()
+                        .map(|a| substitute_select_aliases_once(a, alias_map))
+                        .collect(),
+                }
+            } else {
+                Expr::Function {
+                    name: name.clone(),
+                    args: args
+                        .iter()
+                        .map(|a| substitute_select_aliases_in_agg_args(a, alias_map))
+                        .collect(),
+                }
+            }
+        }
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(substitute_select_aliases_in_agg_args(left, alias_map)),
+            op: *op,
+            right: Box::new(substitute_select_aliases_in_agg_args(right, alias_map)),
+        },
+        Expr::Not(e) => Expr::Not(Box::new(substitute_select_aliases_in_agg_args(e, alias_map))),
+        Expr::UnaryNeg(e) => {
+            Expr::UnaryNeg(Box::new(substitute_select_aliases_in_agg_args(e, alias_map)))
+        }
+        Expr::Cast {
+            expr: e,
+            target_type,
+        } => Expr::Cast {
+            expr: Box::new(substitute_select_aliases_in_agg_args(e, alias_map)),
+            target_type: target_type.clone(),
+        },
+        Expr::IsNull { expr: e, negated } => Expr::IsNull {
+            expr: Box::new(substitute_select_aliases_in_agg_args(e, alias_map)),
+            negated: *negated,
+        },
+        Expr::InList { expr: e, list } => Expr::InList {
+            expr: Box::new(substitute_select_aliases_in_agg_args(e, alias_map)),
+            list: list.clone(),
+        },
+        Expr::NotInList { expr: e, list } => Expr::NotInList {
+            expr: Box::new(substitute_select_aliases_in_agg_args(e, alias_map)),
+            list: list.clone(),
+        },
+        Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
+            expr: Box::new(substitute_select_aliases_in_agg_args(e, alias_map)),
+            subquery: subquery.clone(),
+        },
+        Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
+            expr: Box::new(substitute_select_aliases_in_agg_args(e, alias_map)),
+            subquery: subquery.clone(),
+        },
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(substitute_select_aliases_in_agg_args(e, alias_map)),
+            low: Box::new(substitute_select_aliases_in_agg_args(low, alias_map)),
+            high: Box::new(substitute_select_aliases_in_agg_args(high, alias_map)),
+            negated: *negated,
+        },
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|op| Box::new(substitute_select_aliases_in_agg_args(op, alias_map))),
+            branches: branches
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        substitute_select_aliases_in_agg_args(c, alias_map),
+                        substitute_select_aliases_in_agg_args(v, alias_map),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_ref()
+                .map(|e| Box::new(substitute_select_aliases_in_agg_args(e, alias_map))),
+        },
+        other => other.clone(),
+    }
+}
+
 /// ClickHouse-compatible resolution of SELECT-list aliases referenced in `WHERE` when the column
 /// does not exist in the `FROM` source (e.g. `SELECT latest_span.5 AS is_deleted FROM (...) WHERE is_deleted = 0`).
 fn substitute_select_aliases_in_expr(
@@ -49882,23 +50295,33 @@ fn execute_stateless_span_page(
             }
             if let Some(w) = &stmt.where_clause {
                 let w = predicate.get_or_insert_with(|| {
-                    let mut aliases = HashMap::new();
-                    for item in &stmt.projections {
-                        if let SelectItem::Expr {
-                            expr,
-                            alias: Some(alias),
-                        } = item
-                        {
-                            let low = alias.to_ascii_lowercase();
-                            if !defaults.iter().any(|name| name.eq_ignore_ascii_case(alias))
-                                && !row.contains_key(alias)
-                                && !row.contains_key(&low)
+                    let ch_shadow = ctx
+                        .extras
+                        .as_deref()
+                        .is_some_and(|e| e.clickhouse_dialect)
+                        && crate::cluster::apply_level::sql_dialect_alias_shadowing_active();
+                    if ch_shadow {
+                        let aliases = build_clickhouse_select_alias_map(&stmt.projections);
+                        substitute_select_aliases_once(w, &aliases)
+                    } else {
+                        let mut aliases = HashMap::new();
+                        for item in &stmt.projections {
+                            if let SelectItem::Expr {
+                                expr,
+                                alias: Some(alias),
+                            } = item
                             {
-                                aliases.insert(low, expr.clone());
+                                let low = alias.to_ascii_lowercase();
+                                if !defaults.iter().any(|name| name.eq_ignore_ascii_case(alias))
+                                    && !row.contains_key(alias)
+                                    && !row.contains_key(&low)
+                                {
+                                    aliases.insert(low, expr.clone());
+                                }
                             }
                         }
+                        substitute_select_aliases_in_expr(w, &aliases, 0)
                     }
-                    substitute_select_aliases_in_expr(w, &aliases, 0)
                 });
                 if !eval_bool(w, &row, ctx) {
                     return Ok(true);
@@ -50003,26 +50426,35 @@ fn finish_select_with_scratch(
 ) -> Result<QueryResult> {
     let ctx_with_bm25 = build_span_bm25_ctx_if_needed(&stmt, &source_rows, ctx);
     let ctx = ctx_with_bm25.as_ref().unwrap_or(ctx);
+    let ch_shadow_where = ctx
+        .extras
+        .as_deref()
+        .is_some_and(|e| e.clickhouse_dialect)
+        && crate::cluster::apply_level::sql_dialect_alias_shadowing_active();
     let mut where_alias_map: HashMap<String, Expr> = HashMap::new();
     if stmt.where_clause.is_some() {
-        for p in &stmt.projections {
-            if let SelectItem::Expr {
-                expr,
-                alias: Some(al),
-            } = p
-            {
-                let al_low = al.to_ascii_lowercase();
-                let exists_in_source = default_cols
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(al))
-                    || source_rows
-                        .first()
-                        .is_some_and(|r| r.contains_key(al) || r.contains_key(&al_low));
-                if !exists_in_source
-                    && !expr_contains_agg(expr)
-                    && !expr_contains_window(expr)
+        if ch_shadow_where {
+            where_alias_map = build_clickhouse_select_alias_map(&stmt.projections);
+        } else {
+            for p in &stmt.projections {
+                if let SelectItem::Expr {
+                    expr,
+                    alias: Some(al),
+                } = p
                 {
-                    where_alias_map.insert(al_low, expr.clone());
+                    let al_low = al.to_ascii_lowercase();
+                    let exists_in_source = default_cols
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(al))
+                        || source_rows
+                            .first()
+                            .is_some_and(|r| r.contains_key(al) || r.contains_key(&al_low));
+                    if !exists_in_source
+                        && !expr_contains_agg(expr)
+                        && !expr_contains_window(expr)
+                    {
+                        where_alias_map.insert(al_low, expr.clone());
+                    }
                 }
             }
         }
@@ -50031,6 +50463,8 @@ fn finish_select_with_scratch(
         Some(w) => {
             let eff_w = if where_alias_map.is_empty() {
                 w.clone()
+            } else if ch_shadow_where {
+                substitute_select_aliases_once(w, &where_alias_map)
             } else {
                 substitute_select_aliases_in_expr(w, &where_alias_map, 0)
             };
@@ -50117,7 +50551,8 @@ fn finish_select_with_scratch(
                 None
             };
             let agg_ctx = scope_ctx.as_ref().unwrap_or(ctx);
-            let (cols, mut agg_rows) = execute_aggregation(&stmt, &filtered, agg_ctx, qctx)?;
+            let (cols, mut agg_rows) =
+                execute_aggregation(&stmt, &default_cols, &filtered, agg_ctx, qctx)?;
             if has_window && !agg_rows.is_empty() {
                 let mut sort_envs: Vec<RowMap> = agg_rows
                     .iter_mut()
@@ -65902,14 +66337,28 @@ fn execute_projection_with_source_scratch(
                     {
                         return Err(err);
                     }
-                    // Allow ClickHouse-style reuse of explicit SELECT aliases in subsequent projections,
-                    // WITHOUT letting unaliased qualified cols (`r.id`) or swapped aliases (`b AS a, a AS b`)
-                    // overwrite an existing source column!
-                    if track_aliases
-                        && *is_explicit_alias
-                        && !eval_row.keys().any(|k| k.eq_ignore_ascii_case(name))
-                    {
-                        eval_row.insert(name.clone(), val.clone());
+                    // Allow ClickHouse-style reuse of explicit SELECT aliases in subsequent projections.
+                    // Under ClickHouse dialect (`prefer_column_name_to_alias = 0` at apply level >= 3),
+                    // explicit aliases may shadow existing source columns for subsequent projections;
+                    // Standard SQL and PostgreSQL preserve the existing source column.
+                    if track_aliases && *is_explicit_alias {
+                        let ch_shadow_proj = ctx
+                            .extras
+                            .as_deref()
+                            .is_some_and(|e| e.clickhouse_dialect)
+                            && crate::cluster::apply_level::sql_dialect_alias_shadowing_active();
+                        if ch_shadow_proj {
+                            if let Some(old_k) = eval_row
+                                .keys()
+                                .find(|k| k.eq_ignore_ascii_case(name))
+                                .cloned()
+                            {
+                                eval_row.remove(&old_k);
+                            }
+                            eval_row.insert(name.clone(), val.clone());
+                        } else if !eval_row.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+                            eval_row.insert(name.clone(), val.clone());
+                        }
                     }
                     if *keep_in_out {
                         vals.push(val.clone());
@@ -67426,6 +67875,22 @@ fn lookup_group_col(row: &RowMap, col: &str) -> JsonValue {
 
 /// Resolve a `GROUP BY` expression against SELECT projection aliases & 1-based ordinals (`GROUP BY 1, hr, DATE_TRUNC(...)`)!
 fn resolve_group_by_exprs(stmt: &SelectStmt) -> Vec<Expr> {
+    resolve_group_by_exprs_for_dialect(stmt, None, false, false)
+}
+
+/// Dialect-aware `GROUP BY` resolution:
+/// - When `pg_input_first` is `true` (PostgreSQL dialect at apply level >= 3) and a bare
+///   `Expr::Column(name)` matches a source input column, resolve to the input column before
+///   considering a shadowing SELECT alias.
+/// - When `ch_alias_first` is `true` (ClickHouse dialect at apply level >= 3), expand bare
+///   aliases, compound `GROUP BY` expressions (e.g. `GROUP BY c + 1`), and `Ordinal` targets
+///   against non-aggregate SELECT aliases using single-pass substitution.
+fn resolve_group_by_exprs_for_dialect(
+    stmt: &SelectStmt,
+    source_cols: Option<&HashSet<String>>,
+    pg_input_first: bool,
+    ch_alias_first: bool,
+) -> Vec<Expr> {
     let raw_exprs: Vec<Expr> = if !stmt.group_by_exprs.is_empty() {
         stmt.group_by_exprs.clone()
     } else {
@@ -67445,16 +67910,43 @@ fn resolve_group_by_exprs(stmt: &SelectStmt) -> Vec<Expr> {
             .collect()
     };
 
+    let ch_aliases = if ch_alias_first {
+        build_clickhouse_select_alias_map(&stmt.projections)
+    } else {
+        HashMap::new()
+    };
+
     raw_exprs
         .into_iter()
         .map(|e| match &e {
             Expr::Ordinal(ord) if *ord >= 1 => {
                 if let Some(SelectItem::Expr { expr, .. }) = stmt.projections.get(*ord - 1) {
+                    if ch_alias_first && *ord > 1 {
+                        let earlier = build_clickhouse_select_alias_map(
+                            &stmt.projections[..(*ord - 1)],
+                        );
+                        if !earlier.is_empty() {
+                            return substitute_select_aliases_once(expr, &earlier);
+                        }
+                    }
                     return expr.clone();
                 }
                 e
             }
             Expr::Column(name) => {
+                if pg_input_first
+                    && !name.contains('.')
+                    && source_cols
+                        .is_some_and(|cols| cols.contains(&name.to_ascii_lowercase()))
+                {
+                    return e;
+                }
+                if ch_alias_first
+                    && !name.contains('.')
+                    && let Some(aliased) = ch_aliases.get(&name.to_ascii_lowercase())
+                {
+                    return aliased.clone();
+                }
                 for p in &stmt.projections {
                     if let SelectItem::Expr { expr, alias: Some(al) } = p
                         && al.eq_ignore_ascii_case(name)
@@ -67464,7 +67956,13 @@ fn resolve_group_by_exprs(stmt: &SelectStmt) -> Vec<Expr> {
                 }
                 e
             }
-            _ => e,
+            _ => {
+                if ch_alias_first && !ch_aliases.is_empty() {
+                    substitute_select_aliases_once(&e, &ch_aliases)
+                } else {
+                    e
+                }
+            }
         })
         .collect()
 }
@@ -67473,11 +67971,67 @@ type AggResult = (Vec<String>, Vec<(Vec<JsonValue>, RowMap, RowMap)>);
 
 fn execute_aggregation(
     stmt: &SelectStmt,
+    default_cols: &[String],
     rows: &[RowMap],
     ctx: &EvalContext,
     qctx: Option<&QueryExecutionContext>,
 ) -> Result<AggResult> {
-    let resolved_gb = resolve_group_by_exprs(stmt);
+    let dialect_active = crate::cluster::apply_level::sql_dialect_alias_shadowing_active();
+    let is_pg = dialect_active && ctx.extras.as_deref().is_some_and(|e| e.pg_dialect);
+    let is_ch = dialect_active && ctx.extras.as_deref().is_some_and(|e| e.clickhouse_dialect);
+
+    let pg_source_cols: Option<HashSet<String>> = if is_pg {
+        let mut set: HashSet<String> = default_cols
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if let Some(first) = rows.first() {
+            for k in first.keys() {
+                set.insert(k.to_ascii_lowercase());
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
+
+    // Under ClickHouse dialect (`prefer_column_name_to_alias = 0`), substitute non-aggregate
+    // SELECT aliases inside aggregate arguments in `HAVING`, `SELECT` projections, and `ORDER BY`
+    // before executing in-memory, spilled, or `WITH ROLLUP` aggregation.
+    let rewritten_stmt_owned: Option<SelectStmt> = if is_ch
+        && stmt_has_dialect_alias_shadow(stmt, true, false)
+    {
+        let ch_aliases = build_clickhouse_select_alias_map(&stmt.projections);
+        if ch_aliases.is_empty() {
+            None
+        } else {
+            let mut cloned = stmt.clone();
+            if let Some(ref hav) = cloned.having {
+                cloned.having = Some(substitute_select_aliases_in_agg_args(hav, &ch_aliases));
+            }
+            for p in &mut cloned.projections {
+                if let SelectItem::Expr { expr, .. } = p
+                    && expr_contains_agg(expr)
+                {
+                    *expr = substitute_select_aliases_in_agg_args(expr, &ch_aliases);
+                }
+            }
+            for ob in &mut cloned.order_by {
+                if let Some(ref oe) = ob.expr
+                    && expr_contains_agg(oe)
+                {
+                    ob.expr = Some(substitute_select_aliases_in_agg_args(oe, &ch_aliases));
+                }
+            }
+            Some(cloned)
+        }
+    } else {
+        None
+    };
+    let stmt = rewritten_stmt_owned.as_ref().unwrap_or(stmt);
+
+    let resolved_gb =
+        resolve_group_by_exprs_for_dialect(stmt, pg_source_cols.as_ref(), is_pg, is_ch);
     let has_window = stmt_has_window(stmt);
     // Out-of-core hash-partitioned spill-to-disk GROUP BY via `ExternalHashAggregator`:
     // Zero overhead when working set fits under the spill budget (single multiply+compare);
@@ -67492,6 +68046,7 @@ fn execute_aggregation(
         && let Some(spilled_res) = try_execute_spilled_aggregation(
             stmt,
             &resolved_gb,
+            pg_source_cols.as_ref(),
             rows,
             ctx,
             qc,
@@ -67839,13 +68394,21 @@ fn execute_aggregation(
                 }
             }
         }
-        if alias_ns.is_empty() {
+        if alias_ns.is_empty() && !is_pg {
             ctx
         } else {
             let mut cloned = ctx.clone();
-            cloned
-                .comparison_sources
-                .bind_already_unix_ns_set("", alias_ns);
+            if !alias_ns.is_empty() {
+                cloned
+                    .comparison_sources
+                    .bind_already_unix_ns_set("", alias_ns);
+            }
+            if is_pg {
+                let extras = cloned
+                    .extras
+                    .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
+                extras.pg_having_source_first = true;
+            }
             having_ctx_owned = cloned;
             &having_ctx_owned
         }
@@ -68063,6 +68626,7 @@ fn rewrite_general_spill_expr(
     gb_names: &[String],
     proj_aliases: &HashMap<String, Expr>,
     prior_proj_aliases: &HashSet<String>,
+    pg_source_cols: Option<&HashSet<String>>,
     leaves: &mut Vec<GeneralSpillLeaf>,
     allow_alias_ref: bool,
     visiting: &mut HashSet<String>,
@@ -68072,6 +68636,33 @@ fn rewrite_general_spill_expr(
         && prior_proj_aliases.contains(&c.to_ascii_lowercase())
     {
         return None;
+    }
+    if let Some(source_cols) = pg_source_cols {
+        // Under PostgreSQL dialect (apply level >= 3), resolve GROUP BY expressions, GROUP BY
+        // column names, and source input columns before shadowing SELECT aliases in HAVING and
+        // non-bare ORDER BY expressions so spilled execution matches in-memory evaluation.
+        if let Some(gi) = resolved_gb.iter().position(|ge| {
+            ge == expr
+                || matches!(
+                    (ge, expr),
+                    (Expr::Column(a), Expr::Column(b)) if a.eq_ignore_ascii_case(b)
+                )
+        }) {
+            return Some(Expr::Column(format!("__grp_{gi}")));
+        }
+        if let Expr::Column(c) = expr {
+            if let Some(gi) = gb_names.iter().position(|g| g.eq_ignore_ascii_case(c)) {
+                return Some(Expr::Column(format!("__grp_{gi}")));
+            }
+            if !c.contains('.') && source_cols.contains(&c.to_ascii_lowercase()) {
+                let idx = leaves.len();
+                leaves.push(GeneralSpillLeaf::AnyVal {
+                    expr: Expr::Column(c.clone()),
+                    is_last: false,
+                });
+                return Some(Expr::Column(format!("__agg_{idx}")));
+            }
+        }
     }
     if allow_alias_ref && let Expr::Column(c) = expr {
         let cl = c.to_ascii_lowercase();
@@ -68084,6 +68675,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 true,
                 visiting,
@@ -68249,6 +68841,7 @@ fn rewrite_general_spill_expr(
                             gb_names,
                             proj_aliases,
                             prior_proj_aliases,
+                            pg_source_cols,
                             leaves,
                             allow_alias_ref,
                             visiting,
@@ -68268,6 +68861,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68279,6 +68873,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68290,6 +68885,7 @@ fn rewrite_general_spill_expr(
             gb_names,
             proj_aliases,
             prior_proj_aliases,
+            pg_source_cols,
             leaves,
             allow_alias_ref,
             visiting,
@@ -68300,6 +68896,7 @@ fn rewrite_general_spill_expr(
             gb_names,
             proj_aliases,
             prior_proj_aliases,
+            pg_source_cols,
             leaves,
             allow_alias_ref,
             visiting,
@@ -68311,6 +68908,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68327,6 +68925,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68345,6 +68944,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68355,6 +68955,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68365,6 +68966,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68383,6 +68985,7 @@ fn rewrite_general_spill_expr(
                     gb_names,
                     proj_aliases,
                     prior_proj_aliases,
+                    pg_source_cols,
                     leaves,
                     allow_alias_ref,
                     visiting,
@@ -68398,6 +69001,7 @@ fn rewrite_general_spill_expr(
                         gb_names,
                         proj_aliases,
                         prior_proj_aliases,
+                        pg_source_cols,
                         leaves,
                         allow_alias_ref,
                         visiting,
@@ -68408,6 +69012,7 @@ fn rewrite_general_spill_expr(
                         gb_names,
                         proj_aliases,
                         prior_proj_aliases,
+                        pg_source_cols,
                         leaves,
                         allow_alias_ref,
                         visiting,
@@ -68421,6 +69026,7 @@ fn rewrite_general_spill_expr(
                     gb_names,
                     proj_aliases,
                     prior_proj_aliases,
+                    pg_source_cols,
                     leaves,
                     allow_alias_ref,
                     visiting,
@@ -68437,9 +69043,11 @@ fn rewrite_general_spill_expr(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_execute_spilled_aggregation(
     stmt: &SelectStmt,
     resolved_gb: &[Expr],
+    pg_source_cols: Option<&HashSet<String>>,
     rows: &[RowMap],
     ctx: &EvalContext,
     qctx: &QueryExecutionContext,
@@ -68484,6 +69092,7 @@ fn try_execute_spilled_aggregation(
                     &stmt.group_by,
                     &proj_aliases,
                     &prior_proj_aliases,
+                    pg_source_cols,
                     &mut leaves,
                     false,
                     &mut visiting,
@@ -68509,6 +69118,7 @@ fn try_execute_spilled_aggregation(
                 &stmt.group_by,
                 &proj_aliases,
                 &prior_proj_aliases,
+                pg_source_cols,
                 &mut leaves,
                 true,
                 &mut visiting,
@@ -68541,6 +69151,7 @@ fn try_execute_spilled_aggregation(
             &stmt.group_by,
             &proj_aliases,
             &prior_proj_aliases,
+            pg_source_cols,
             &mut leaves,
             true,
             &mut visiting,
@@ -69313,7 +69924,13 @@ fn eval_agg_expr(
             )
         }
         Expr::Column(c) => {
-            if let Some(v) = projected.get(c) {
+            let prefer_source = ctx
+                .extras
+                .as_deref()
+                .is_some_and(|e| e.pg_having_source_first);
+            if !prefer_source
+                && let Some(v) = projected.get(c)
+            {
                 return Ok(v.clone());
             }
             if let Some(r) = group.first()
@@ -69322,6 +69939,11 @@ fn eval_agg_expr(
                     || r.keys().any(|k| k.eq_ignore_ascii_case(c)))
             {
                 return Ok(lookup_group_col(r, c));
+            }
+            if prefer_source
+                && let Some(v) = projected.get(c)
+            {
+                return Ok(v.clone());
             }
             if non_finite_sql_enabled()
                 && !ctx.has_column_in_scope(c)
@@ -125998,6 +126620,10 @@ fn materialize_system_table(
                 if seen.insert(mv.name.to_ascii_lowercase()) {
                     let ddl = build_show_create_ddl(db, ShowCreateKind::View, &mv.name, caller)
                         .unwrap_or_default();
+                    let mv_stats = db.mv_catalog().mv_runtime_stats(&mv.name);
+                    let can_see_raw_counts = caller.is_admin
+                        || mv.owner_role.is_some()
+                        || mv.tenant_scope.is_some();
                     let row_cnt = db
                         .mv_catalog()
                         .query_mv_rows_scoped(
@@ -126006,7 +126632,26 @@ fn materialize_system_table(
                             caller.is_admin,
                         )
                         .map(|v| v.len())
-                        .unwrap_or(0);
+                        .unwrap_or_else(|_| {
+                            if can_see_raw_counts {
+                                mv_stats.map_or(0, |s| s.group_count)
+                            } else {
+                                0
+                            }
+                        });
+                    let comment = mv_stats
+                        .filter(|s| s.cardinality_overflow_drops > 0)
+                        .map(|s| {
+                            if can_see_raw_counts {
+                                format!(
+                                    "overflow: {} groups dropped, max_groups={}",
+                                    s.cardinality_overflow_drops, s.max_groups
+                                )
+                            } else {
+                                "overflow: incomplete".to_string()
+                            }
+                        })
+                        .unwrap_or_default();
                     let mut r = BTreeMap::new();
                     r.insert("database".into(), JsonValue::String("default".into()));
                     r.insert("name".into(), JsonValue::String(mv.name.clone()));
@@ -126017,7 +126662,7 @@ fn materialize_system_table(
                     r.insert("partition_key".into(), JsonValue::String(String::new()));
                     r.insert("primary_key".into(), JsonValue::String(String::new()));
                     r.insert("create_table_query".into(), JsonValue::String(ddl));
-                    r.insert("comment".into(), JsonValue::String(String::new()));
+                    r.insert("comment".into(), JsonValue::String(comment));
                     rows.push(r);
                 }
             }
