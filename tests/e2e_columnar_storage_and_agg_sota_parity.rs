@@ -1368,3 +1368,620 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
     let _ = fs::remove_dir_all(&s3_writer_dir);
     let _ = fs::remove_dir_all(&s3_reader_dir);
 }
+
+#[test]
+fn custom_table_from_column_alias_where_projection_and_topk() {
+    let dir = temp_dir("from_col_alias");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE t_alias (a Int64, b Int64) ENGINE = MergeTree ORDER BY a")
+        .unwrap();
+    db.query("INSERT INTO t_alias VALUES (10, 20), (5, 1)")
+        .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("t_alias").unwrap();
+        }
+        // Positive control without column aliases.
+        let ctrl = db
+            .query("SELECT a, b FROM t_alias ORDER BY a")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            ctrl,
+            vec![
+                vec![JsonValue::Int(5), JsonValue::Int(1)],
+                vec![JsonValue::Int(10), JsonValue::Int(20)],
+            ],
+            "{phase}: positive control without column alias list"
+        );
+
+        // Projection pruning must not drop physical column `a` when selecting alias `b`.
+        let proj = db
+            .query("SELECT b FROM t_alias AS x(b, a) ORDER BY b")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            proj,
+            vec![vec![JsonValue::Int(5)], vec![JsonValue::Int(10)]],
+            "{phase}: SELECT b FROM t_alias AS x(b, a)"
+        );
+
+        // WHERE predicate on aliased column `b` must filter physical column `a`, not `b`.
+        let filtered = db
+            .query("SELECT a FROM t_alias AS x(b, a) WHERE b = 10")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            filtered,
+            vec![vec![JsonValue::Int(20)]],
+            "{phase}: SELECT a FROM t_alias AS x(b, a) WHERE b = 10"
+        );
+
+        // Qualified alias WHERE predicate.
+        let qual_filtered = db
+            .query("SELECT x.a FROM t_alias AS x(b, a) WHERE x.b = 10")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            qual_filtered,
+            vec![vec![JsonValue::Int(20)]],
+            "{phase}: SELECT x.a FROM t_alias AS x(b, a) WHERE x.b = 10"
+        );
+
+        // Top-K ORDER BY + LIMIT must sort by aliased column `b` (physical `a`).
+        let topk = db
+            .query("SELECT b, a FROM t_alias AS x(b, a) ORDER BY b LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            topk,
+            vec![vec![JsonValue::Int(5), JsonValue::Int(1)]],
+            "{phase}: ORDER BY b LIMIT 1 with swapped column aliases"
+        );
+
+        // Fast aggregate must also respect column alias list.
+        let agg = db
+            .query("SELECT SUM(b) FROM t_alias AS x(b, a)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            agg,
+            vec![vec![JsonValue::Int(15)]],
+            "{phase}: SUM(b) with swapped column aliases"
+        );
+    }
+
+    // Type-swapped schema (`prepare_numeric_predicates`), JOIN column aliases, BM25 Top-K,
+    // and live SQL VIEW semi-join pushdown must all respect FROM/JOIN column aliases.
+    db.query("CREATE TABLE t_swp (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t_swp VALUES (1, 'alpha'), (2, 'beta')")
+        .unwrap();
+    db.query("CREATE TABLE t_rhs (k Int64, v Int64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO t_rhs VALUES (10, 100), (20, 200)")
+        .unwrap();
+    db.custom_tables().flush_table("t_swp").unwrap();
+    db.custom_tables().flush_table("t_rhs").unwrap();
+
+    // Swapping `(id Int64, label String)` to `(label, id)` must filter string `'alpha'` on alias
+    // `id` (physical `label`) and numeric `2` on alias `label` (physical `id`).
+    let swp_rows = db
+        .query("SELECT label, id FROM t_swp AS s(label, id) WHERE label = 2")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        swp_rows,
+        vec![vec![JsonValue::Int(2), JsonValue::String("beta".into())]]
+    );
+
+    // INNER JOIN + aggregation with swapped left column aliases and swapped right column aliases.
+    let ij_rows = db
+        .query(
+            "SELECT x.b, SUM(r.k) FROM t_alias AS x(b, a) \
+             INNER JOIN t_rhs AS r(v, k) ON x.b = r.v \
+             GROUP BY x.b ORDER BY x.b",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(ij_rows, vec![vec![JsonValue::Int(10), JsonValue::Int(100)]]);
+
+    // LEFT JOIN + COUNT with swapped right column aliases.
+    let lj_rows = db
+        .query(
+            "SELECT x.b, COUNT(r.k) FROM t_alias AS x(b, a) \
+             LEFT JOIN t_rhs AS r(v, k) ON x.b = r.v \
+             GROUP BY x.b ORDER BY x.b",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        lj_rows,
+        vec![
+            vec![JsonValue::Int(5), JsonValue::Int(0)],
+            vec![JsonValue::Int(10), JsonValue::Int(1)],
+        ]
+    );
+
+    // COUNT(DISTINCT ...) semi-join with swapped column aliases.
+    let dj_rows = db
+        .query(
+            "SELECT COUNT(DISTINCT x.b) FROM t_alias AS x(b, a) \
+             INNER JOIN t_rhs AS r(v, k) ON x.b = r.v",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(dj_rows, vec![vec![JsonValue::Int(1)]]);
+
+    // BM25 Top-K fast path with swapped `(id, label)` aliases must score aliased `id` (physical
+    // `label`), not physical `id`.
+    let bm25_rows = db
+        .query(
+            "SELECT label, id FROM t_swp AS s(label, id) \
+             ORDER BY BM25_SCORE(id, 'alpha') DESC LIMIT 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        bm25_rows,
+        vec![vec![JsonValue::Int(1), JsonValue::String("alpha".into())]]
+    );
+
+    // Live SQL VIEW semi-join pushdown must not push physical column `b` when FROM aliases swap
+    // `(a, b)` to `(b, a)`.
+    db.query("CREATE VIEW v_rhs_live AS SELECT k AS r_key, v AS r_val FROM t_rhs")
+        .unwrap();
+    let lv_rows = db
+        .query(
+            "SELECT x.b, x.a, v.r_val FROM t_alias AS x(b, a) \
+             INNER JOIN v_rhs_live AS v ON x.b = v.r_key \
+             WHERE v.r_val = 100",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        lv_rows,
+        vec![vec![
+            JsonValue::Int(10),
+            JsonValue::Int(20),
+            JsonValue::Int(100),
+        ]]
+    );
+
+    // Level-2 vs level-3 determinism check for FROM column aliases.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2_proj = db
+            .query("SELECT b FROM t_alias AS x(b, a) ORDER BY b")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l2_proj,
+            vec![vec![JsonValue::Null], vec![JsonValue::Null]],
+            "level-2 apply must preserve pre-level-3 projection behavior"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let l3_proj = db
+            .query("SELECT b FROM t_alias AS x(b, a) ORDER BY b")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l3_proj,
+            vec![vec![JsonValue::Int(5)], vec![JsonValue::Int(10)]],
+            "level-3 apply must match direct query for swapped FROM column aliases"
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn from_column_aliases_extra_columns_preserves_span_row_level_filter() {
+    let dir = temp_dir("from_col_aliases_extra_span_rls");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE t_extra_rls (a Int64, b String) ENGINE = MergeTree ORDER BY a")
+        .unwrap();
+    db.query("CREATE ROLE reader_a").unwrap();
+    db.query("GRANT SELECT ON t_extra_rls TO reader_a").unwrap();
+    db.query("CREATE POLICY pol_a ON spans FOR reader_a USING (project_id = 'tenant_a')")
+        .unwrap();
+
+    let mk_row = |a: i64, b: &str, tenant: &str| {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("a".to_string(), JsonValue::Int(a));
+        m.insert("b".to_string(), JsonValue::String(b.to_string()));
+        m.insert("project_id".to_string(), JsonValue::String(tenant.to_string()));
+        m
+    };
+    db.custom_tables()
+        .insert_rows(
+            "t_extra_rls",
+            vec![
+                mk_row(1, "a1", "tenant_a"),
+                mk_row(2, "b1", "tenant_b"),
+                mk_row(3, "a2", "tenant_a"),
+                mk_row(4, "b2", "tenant_b"),
+            ],
+        )
+        .unwrap();
+
+    let expected = vec![
+        vec![JsonValue::Int(1), JsonValue::String("a1".into())],
+        vec![JsonValue::Int(3), JsonValue::String("a2".into())],
+    ];
+    for phase in ["memtable", "flushed"] {
+        let res = db
+            .query_as_role(
+                "SELECT x, y FROM t_extra_rls AS u(x, y) ORDER BY x",
+                Some("reader_a"),
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows, expected,
+            "{phase}: aliased select must apply span row-level filter on undeclared extra column"
+        );
+
+        let lim = db
+            .query_as_role(
+                "SELECT x, y FROM t_extra_rls AS u(x, y) ORDER BY x LIMIT 10",
+                Some("reader_a"),
+            )
+            .unwrap();
+        assert_eq!(
+            lim.rows, expected,
+            "{phase}: aliased LIMIT select must apply span row-level filter on undeclared extra column"
+        );
+
+        let cnt = db
+            .query_as_role(
+                "SELECT count() FROM t_extra_rls AS u(x, y)",
+                Some("reader_a"),
+            )
+            .unwrap();
+        assert_eq!(
+            cnt.rows,
+            vec![vec![JsonValue::Int(2)]],
+            "{phase}: aliased COUNT(*) must count only rows matching span row-level filter"
+        );
+
+        if phase == "memtable" {
+            db.custom_tables().flush_table("t_extra_rls").unwrap();
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn from_column_aliases_extra_columns_limit_and_count_star_parity() {
+    use trajectdb::storage::custom_tables::{
+        CustomColDef, CustomColType, CustomRow, CustomTableEngine, CustomTableSchema,
+    };
+
+    let dir = temp_dir("from_aliases_extra_lim_cnt");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 1. Table with allow_extra_columns=true holding an undeclared extra column.
+    let mut extra_schema = CustomTableSchema::new(
+        "t_extra_alias",
+        vec![
+            CustomColDef::new("a", CustomColType::Int64),
+            CustomColDef::new("b", CustomColType::String),
+        ],
+        CustomTableEngine::MergeTree,
+        vec!["a".into()],
+    );
+    extra_schema.allow_extra_columns = true;
+    db.custom_tables()
+        .create_table(extra_schema, false)
+        .unwrap();
+    let mut r1 = CustomRow::new();
+    r1.insert("a".into(), JsonValue::Int(10));
+    r1.insert("b".into(), JsonValue::String("alpha".into()));
+    r1.insert("extra_c".into(), JsonValue::Int(999));
+    let mut r2 = CustomRow::new();
+    r2.insert("a".into(), JsonValue::Int(20));
+    r2.insert("b".into(), JsonValue::String("beta".into()));
+    r2.insert("extra_c".into(), JsonValue::Int(888));
+    db.custom_tables()
+        .insert_rows("t_extra_alias", vec![r1, r2])
+        .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("t_extra_alias").unwrap();
+        }
+        // 2 aliases matching the 2 declared columns succeed even when extra_c exists.
+        let res = db
+            .query("SELECT x, y FROM t_extra_alias AS u(x, y) WHERE y = 'beta'")
+            .unwrap();
+        assert_eq!(
+            res.rows,
+            vec![vec![JsonValue::Int(20), JsonValue::String("beta".into())]],
+            "[{phase}] 2-alias SELECT on table with extra column must succeed"
+        );
+        let star = db
+            .query("SELECT * FROM t_extra_alias AS u(x, y) ORDER BY x")
+            .unwrap();
+        assert_eq!(star.columns, vec!["x".to_string(), "y".to_string()]);
+        assert_eq!(star.rows.len(), 2, "[{phase}] SELECT * with 2 aliases");
+
+        // 3 aliases covering (a, b, extra_c) also succeed.
+        let res3 = db
+            .query("SELECT x, y, z FROM t_extra_alias AS u(x, y, z) ORDER BY x")
+            .unwrap();
+        assert_eq!(
+            res3.rows,
+            vec![
+                vec![
+                    JsonValue::Int(10),
+                    JsonValue::String("alpha".into()),
+                    JsonValue::Int(999),
+                ],
+                vec![
+                    JsonValue::Int(20),
+                    JsonValue::String("beta".into()),
+                    JsonValue::Int(888),
+                ],
+            ],
+            "[{phase}] 3-alias SELECT including undeclared column must succeed"
+        );
+
+        // Wrong arity (1 alias) must still be rejected.
+        let bad = db.query("SELECT x FROM t_extra_alias AS u(x)");
+        assert!(
+            bad.is_err(),
+            "[{phase}] wrong alias arity must fail, got {bad:?}"
+        );
+    }
+
+    // 2. LIMIT and COUNT(*) on a large table with column aliases must NOT load the whole table
+    //    into memory (enforced via tight max_query_memory_bytes budget!).
+    db.query("CREATE TABLE t_big_alias (k Int64, payload String) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    let pad = "p".repeat(512);
+    let mut batch = Vec::with_capacity(4_000);
+    for i in 0..4_000i64 {
+        let mut r = CustomRow::new();
+        r.insert("k".into(), JsonValue::Int(i));
+        r.insert("payload".into(), JsonValue::String(format!("{pad}_{i}")));
+        batch.push(r);
+    }
+    db.custom_tables().insert_rows("t_big_alias", batch).unwrap();
+    db.custom_tables().flush_table("t_big_alias").unwrap();
+    drop(db);
+
+    // Reopen with a tight 512 KiB memory budget (full 4,000 * 512B table is > 2 MiB!).
+    let mut tight = DbConfig::new(&dir);
+    tight.enable_query_cache = false;
+    tight.max_query_memory_bytes = 512 * 1024;
+    let db_tight = TrajectDb::open(tight).unwrap();
+
+    let cnt = db_tight
+        .query("SELECT COUNT(*) FROM t_big_alias AS u(id, body)")
+        .expect("COUNT(*) with column aliases must use metadata/fast-agg without loading whole table");
+    assert_eq!(cnt.rows, vec![vec![JsonValue::Int(4_000)]]);
+
+    let lim = db_tight
+        .query("SELECT id, body FROM t_big_alias AS u(id, body) LIMIT 5")
+        .expect("LIMIT with column aliases must push limit without loading whole table");
+    assert_eq!(lim.rows.len(), 5);
+
+    drop(db_tight);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn from_column_aliases_correlated_exists_and_not_exists_parity() {
+    let dir = temp_dir("from_col_aliases_exists");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Physical `(a, b, g)` swapped under `AS u(b, a, g)` so `u.b` maps to physical `a`
+    // and `u.a` maps to physical `b`. Values collide across columns so any fast path that
+    // reads physical column names returns wrong rows.
+    db.query("CREATE TABLE t_ex_outer (a Int64, b Int64, g String) ENGINE = MergeTree ORDER BY a")
+        .unwrap();
+    db.query(
+        "INSERT INTO t_ex_outer VALUES          (1, 100, 'k1'), (2, 200, 'k1'), (100, 40, 'k2'), (200, 3, 'k2')",
+    )
+    .unwrap();
+
+    db.query("CREATE TABLE t_ex_inner (x Int64, y Int64, tag String) ENGINE = MergeTree ORDER BY x")
+        .unwrap();
+    db.query(
+        "INSERT INTO t_ex_inner VALUES          (1, 500, 'm1'), (2, 500, 'm2'), (999, 100, 'm3'), (888, 200, 'm4')",
+    )
+    .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("t_ex_outer").unwrap();
+            db.custom_tables().flush_table("t_ex_inner").unwrap();
+        }
+
+        // Positive control without column aliases: no inner `x` equals outer physical `b`.
+        let ctrl = db
+            .query(
+                "SELECT a, b FROM t_ex_outer                  WHERE EXISTS (SELECT 1 FROM t_ex_inner WHERE x = t_ex_outer.b)                  ORDER BY a",
+            )
+            .unwrap()
+            .rows;
+        assert!(
+            ctrl.is_empty(),
+            "[{phase}] unaliased EXISTS on physical b must match 0 rows, got {ctrl:?}"
+        );
+
+        // Outer swapped column aliases + qualified correlated EXISTS: `u.b` is physical `a` (1, 2).
+        let outer_exists_qual = db
+            .query(
+                "SELECT u.b, u.a FROM t_ex_outer AS u(b, a, g)                  WHERE EXISTS (SELECT 1 FROM t_ex_inner WHERE x = u.b)                  ORDER BY u.b",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            outer_exists_qual,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(100)],
+                vec![JsonValue::Int(2), JsonValue::Int(200)],
+            ],
+            "[{phase}] qualified correlated EXISTS with swapped outer column aliases"
+        );
+
+        // Outer swapped column aliases + unqualified correlated EXISTS.
+        let outer_exists_unqual = db
+            .query(
+                "SELECT b, a FROM t_ex_outer AS u(b, a, g)                  WHERE EXISTS (SELECT 1 FROM t_ex_inner WHERE x = b)                  ORDER BY b",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            outer_exists_unqual,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(100)],
+                vec![JsonValue::Int(2), JsonValue::Int(200)],
+            ],
+            "[{phase}] unqualified correlated EXISTS with swapped outer column aliases"
+        );
+
+        // Outer swapped column aliases + NOT EXISTS.
+        let outer_not_exists = db
+            .query(
+                "SELECT u.b, u.a FROM t_ex_outer AS u(b, a, g)                  WHERE NOT EXISTS (SELECT 1 FROM t_ex_inner WHERE x = u.b)                  ORDER BY u.b",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            outer_not_exists,
+            vec![
+                vec![JsonValue::Int(100), JsonValue::Int(40)],
+                vec![JsonValue::Int(200), JsonValue::Int(3)],
+            ],
+            "[{phase}] NOT EXISTS with swapped outer column aliases"
+        );
+
+        // Selective outer predicate + correlated EXISTS (exercises outer selective-key fast-path guard).
+        let selective_exists = db
+            .query(
+                "SELECT u.b, u.a FROM t_ex_outer AS u(b, a, g)                  WHERE u.g = 'k1' AND EXISTS (SELECT 1 FROM t_ex_inner WHERE x = u.b)                  ORDER BY u.b",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            selective_exists,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(100)],
+                vec![JsonValue::Int(2), JsonValue::Int(200)],
+            ],
+            "[{phase}] selective outer filter + EXISTS with swapped outer column aliases"
+        );
+
+        let selective_aliased_filter = db
+            .query(
+                "SELECT u.b, u.a FROM t_ex_outer AS u(b, a, g)                  WHERE u.a = 100 AND EXISTS (SELECT 1 FROM t_ex_inner WHERE x = u.b)                  ORDER BY u.b",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            selective_aliased_filter,
+            vec![vec![JsonValue::Int(1), JsonValue::Int(100)]],
+            "[{phase}] aliased outer filter + EXISTS with swapped outer column aliases"
+        );
+
+        // Inner swapped column aliases: `v.x` is physical `y` ({500, 100, 200}).
+        let inner_exists = db
+            .query(
+                "SELECT o.a, o.b FROM t_ex_outer AS o                  WHERE EXISTS (SELECT 1 FROM t_ex_inner AS v(y, x, tag) WHERE v.x = o.b)                  ORDER BY o.a",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            inner_exists,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(100)],
+                vec![JsonValue::Int(2), JsonValue::Int(200)],
+            ],
+            "[{phase}] correlated EXISTS with swapped inner column aliases"
+        );
+
+        // Both outer and inner swapped column aliases: `u.b` (physical `a`) == `v.x` (physical `y`).
+        let both_exists = db
+            .query(
+                "SELECT u.b, u.a FROM t_ex_outer AS u(b, a, g)                  WHERE EXISTS (SELECT 1 FROM t_ex_inner AS v(y, x, tag) WHERE v.x = u.b)                  ORDER BY u.b",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            both_exists,
+            vec![
+                vec![JsonValue::Int(100), JsonValue::Int(40)],
+                vec![JsonValue::Int(200), JsonValue::Int(3)],
+            ],
+            "[{phase}] correlated EXISTS with both outer and inner swapped column aliases"
+        );
+
+        // GROUP BY + EXISTS (guards co-partitioned EXISTS aggregate fast path).
+        let grouped_exists = db
+            .query(
+                "SELECT u.g, COUNT(*) FROM t_ex_outer AS u(b, a, g)                  WHERE EXISTS (SELECT 1 FROM t_ex_inner AS v WHERE v.x = u.b)                  GROUP BY u.g ORDER BY u.g",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            grouped_exists,
+            vec![vec![JsonValue::String("k1".into()), JsonValue::Int(2)]],
+            "[{phase}] GROUP BY + EXISTS with swapped outer column aliases"
+        );
+
+        // Self anti-match NOT EXISTS (`u2.g = u.g AND u2.b > u.b`): for `k2`, physical `b` has
+        // max 40 on row (100, 40) while aliased `u.b` (physical `a`) has max 200 on row (200, 3).
+        let self_antimatch = db
+            .query(
+                "SELECT u.b, u.a FROM t_ex_outer AS u(b, a, g)                  WHERE NOT EXISTS (                      SELECT 1 FROM t_ex_outer AS u2(b, a, g)                      WHERE u2.g = u.g AND u2.b > u.b                  )                  ORDER BY u.b",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            self_antimatch,
+            vec![
+                vec![JsonValue::Int(2), JsonValue::Int(200)],
+                vec![JsonValue::Int(200), JsonValue::Int(3)],
+            ],
+            "[{phase}] self anti-match NOT EXISTS with swapped column aliases"
+        );
+    }
+
+    // Level-3 replicated apply must match direct query for swapped-alias EXISTS.
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let l3_rows = db
+            .query(
+                "SELECT u.b, u.a FROM t_ex_outer AS u(b, a, g)                  WHERE EXISTS (SELECT 1 FROM t_ex_inner WHERE x = u.b)                  ORDER BY u.b",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l3_rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(100)],
+                vec![JsonValue::Int(2), JsonValue::Int(200)],
+            ],
+            "level-3 apply must match direct query for swapped-alias EXISTS"
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

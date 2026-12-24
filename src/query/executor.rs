@@ -27626,6 +27626,11 @@ fn resolve_table_ref_known_cols(
     shuffle_known_table_cols(tr).map(|cols| cols.iter().map(|c| (*c).to_string()).collect())
 }
 
+#[inline]
+fn stmt_has_col_aliases(stmt: &SelectStmt) -> bool {
+    !stmt.from_column_aliases.is_empty() || stmt.joins.iter().any(|j| !j.column_aliases.is_empty())
+}
+
 fn resolve_known_inner_cols(
     db: &TrajectDb,
     sub: &SelectStmt,
@@ -27635,7 +27640,13 @@ fn resolve_known_inner_cols(
         return None;
     }
     let mut out: HashSet<String> = HashSet::new();
-    let from_cols = resolve_table_ref_known_cols(db, &sub.from, sub.from_raw_name.as_deref(), ctes)?;
+    let from_cols = if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+        && !sub.from_column_aliases.is_empty()
+    {
+        sub.from_column_aliases.clone()
+    } else {
+        resolve_table_ref_known_cols(db, &sub.from, sub.from_raw_name.as_deref(), ctes)?
+    };
     for c in from_cols {
         out.insert(c.to_ascii_lowercase());
     }
@@ -28395,8 +28406,13 @@ fn resolve_known_inner_cols_dml(
     ctes: &CteMap,
 ) -> Option<HashSet<String>> {
     let mut out: HashSet<String> = HashSet::new();
-    let from_cols =
-        resolve_table_ref_known_cols_dml(db, &sub.from, sub.from_raw_name.as_deref(), ctes)?;
+    let from_cols = if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+        && !sub.from_column_aliases.is_empty()
+    {
+        sub.from_column_aliases.clone()
+    } else {
+        resolve_table_ref_known_cols_dml(db, &sub.from, sub.from_raw_name.as_deref(), ctes)?
+    };
     for c in from_cols {
         out.insert(c.to_ascii_lowercase());
     }
@@ -33651,8 +33667,10 @@ fn try_execute_copart_exists_agg(
     use crate::storage::custom_tables::{
         CustomTableEngine, ct_bitset_int_from_keys, ct_worker_count,
     };
+    let alias_fix = !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
     if active_role.is_some()
         || !caller_id.is_admin
+        || (alias_fix && stmt_has_col_aliases(stmt))
         || !stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
         || stmt.having.is_some()
@@ -33699,7 +33717,8 @@ fn try_execute_copart_exists_agg(
     let Some(sub) = exists_sub else {
         return Ok(None);
     };
-    if !(subquery_is_correlated(db, sub, ctes)
+    if (alias_fix && stmt_has_col_aliases(sub))
+        || !(subquery_is_correlated(db, sub, ctes)
         && sub.joins.is_empty()
         && sub.array_joins.is_empty()
         && sub.ctes.is_empty()
@@ -34118,8 +34137,10 @@ fn try_execute_copart_self_antimatch_agg(
     use crate::storage::custom_tables::{
         CtColPred, CtJoinTileCol, ct_bitset_int_from_keys, ct_worker_count,
     };
+    let alias_fix = !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
     if active_role.is_some()
         || !caller_id.is_admin
+        || (alias_fix && stmt_has_col_aliases(stmt))
         || stmt.joins.is_empty()
         || !stmt.joins.iter().all(|j| {
             matches!(j.kind, JoinKind::Inner) && !j.any_strictness && j.using_cols.is_empty()
@@ -34181,7 +34202,8 @@ fn try_execute_copart_self_antimatch_agg(
             _ => None,
         };
         if let Some((negated, sub)) = ex_opt {
-            if !(subquery_is_correlated(db, sub, ctes)
+            if (alias_fix && stmt_has_col_aliases(sub))
+                || !(subquery_is_correlated(db, sub, ctes)
                 && sub.joins.is_empty()
                 && sub.array_joins.is_empty()
                 && sub.ctes.is_empty()
@@ -35425,8 +35447,10 @@ fn try_execute_fused_self_corr_scalar_agg(
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     use crate::storage::custom_tables::{CtColPred, CtJoinTileCol};
+    let alias_fix = !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
     if active_role.is_some()
         || !caller_id.is_admin
+        || (alias_fix && stmt_has_col_aliases(stmt))
         || stmt.joins.len() != 1
         || !matches!(stmt.joins[0].kind, JoinKind::Inner)
         || stmt.joins[0].any_strictness
@@ -35563,7 +35587,8 @@ fn try_execute_fused_self_corr_scalar_agg(
         if let Some((outer_e, cmp_op, outer_scale, sub)) = match_corr_scalar_cmp(c)
             && subquery_is_correlated(db, sub, ctes)
         {
-            if corr_info.is_some()
+            if (alias_fix && stmt_has_col_aliases(sub))
+                || corr_info.is_some()
                 || sub.projections.len() != 1
                 || !sub.joins.is_empty()
                 || !sub.group_by.is_empty()
@@ -36394,6 +36419,10 @@ fn decorrelate_where_subqueries(
     depth: usize,
     caller_id: &CallerIdentity,
 ) -> Result<()> {
+    let alias_fix = !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
+    if alias_fix && stmt_has_col_aliases(stmt) {
+        return Ok(());
+    }
     let Some(ref where_orig) = stmt.where_clause else {
         return Ok(());
     };
@@ -36441,7 +36470,8 @@ fn decorrelate_where_subqueries(
             let Some((negated, sub)) = exists_match else {
                 continue;
             };
-            if !(subquery_is_correlated(db, sub, ctes)
+            if (alias_fix && stmt_has_col_aliases(sub))
+                || !(subquery_is_correlated(db, sub, ctes)
                 && sub.joins.is_empty()
                 && sub.array_joins.is_empty()
                 && sub.ctes.is_empty()
@@ -37097,6 +37127,7 @@ fn decorrelate_where_subqueries(
         // Pattern 1: Correlated Scalar Aggregate Subquery (`Q02`, `Q17`, `Q20`)
         // -------------------------------------------------------------------------
         if let Some((outer_expr, cmp_op, outer_scale, sub)) = match_corr_scalar_cmp(conj)
+            && (!alias_fix || !stmt_has_col_aliases(sub))
             && subquery_is_correlated(db, sub, ctes)
             && sub.projections.len() == 1
             && sub.group_by.is_empty()
@@ -37321,6 +37352,7 @@ fn decorrelate_where_subqueries(
             _ => None,
         };
         if let Some((negated, sub)) = exists_match
+            && (!alias_fix || !stmt_has_col_aliases(sub))
             && subquery_is_correlated(db, sub, ctes)
             && sub.joins.is_empty()
             && sub.array_joins.is_empty()
@@ -38256,6 +38288,11 @@ fn extract_general_corr_eqs(
     outer: &OuterScopeInfo,
     ctes: &CteMap,
 ) -> Option<GeneralCorrEqs> {
+    if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+        && (stmt_has_col_aliases(sub) || stmt_has_col_aliases(outer_stmt))
+    {
+        return None;
+    }
     let sub_where = sub.where_clause.as_ref()?;
     let inner_aliases = collect_stmt_table_aliases(sub);
     let inner_cols = resolve_known_inner_cols(db, sub, ctes);
@@ -39196,6 +39233,11 @@ fn decorrelate_general_subqueries(
     depth: usize,
 ) -> Result<()> {
     if crate::storage::custom_tables::ct_int_expr_legacy() {
+        return Ok(());
+    }
+    if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+        && stmt_has_col_aliases(stmt)
+    {
         return Ok(());
     }
     let outer = build_outer_scope_info(db, stmt, ctes);
@@ -45960,11 +46002,36 @@ fn execute_select_leaf_inner(
                         caller_id.tenant_scope.as_deref(),
                     )?;
                 }
-                prepare_numeric_predicates(&mut stmt, Some(&schema))?;
+                let alias_fix =
+                    !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
                 let mut cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-                ctx.bind_subscript_types(&schema, stmt.from_alias.as_deref().unwrap_or(&actual_name));
+                let aliased_schema_for_ctx: Option<CustomTableSchema> = if alias_fix
+                    && !stmt.from_column_aliases.is_empty()
+                    && (stmt.from_column_aliases.len() == schema.columns.len()
+                        || (schema.allow_extra_columns
+                            && stmt.from_column_aliases.len() >= schema.columns.len()))
                 {
-                    let ns_cols: HashSet<String> = schema
+                    let mut s = schema.clone();
+                    for (c, alias_name) in s.columns.iter_mut().zip(&stmt.from_column_aliases) {
+                        c.name = alias_name.clone();
+                    }
+                    Some(s)
+                } else {
+                    None
+                };
+                let effective_schema_opt: Option<&CustomTableSchema> =
+                    if !alias_fix || stmt.from_column_aliases.is_empty() {
+                        Some(&schema)
+                    } else {
+                        aliased_schema_for_ctx.as_ref()
+                    };
+                prepare_numeric_predicates(&mut stmt, effective_schema_opt)?;
+                if let Some(effective_schema) = effective_schema_opt {
+                    ctx.bind_subscript_types(
+                        effective_schema,
+                        stmt.from_alias.as_deref().unwrap_or(&actual_name),
+                    );
+                    let ns_cols: HashSet<String> = effective_schema
                         .columns
                         .iter()
                         .filter(|c| {
@@ -45986,12 +46053,17 @@ fn execute_select_leaf_inner(
                     || matches!(schema.engine, CustomTableEngine::ReplacingMergeTree { .. });
 
                 // Extract zero-RowMap `.ctseg` columnar pushdown predicates (`CtColPred`) up front!
+                // When a `FROM t AS x(col, ...)` column alias list is present, skip physical-name
+                // predicate pushdown so `WHERE` evaluates after the positional rename.
                 // For join queries (all INNER/LEFT), extract necessary single-alias filters
                 // (including disjunctive OR branches) while keeping `all_where_pushed = false`
                 // so full post-join `WHERE` still evaluates afterward.
                 let select_aliases = collect_select_alias_names(&stmt.projections);
                 let select_aliases_opt = (!select_aliases.is_empty()).then_some(&select_aliases);
-                let (mut ct_preds, all_where_pushed) = if stmt.joins.is_empty() {
+                let (mut ct_preds, all_where_pushed) =
+                    if alias_fix && !stmt.from_column_aliases.is_empty() {
+                        (Vec::new(), stmt.where_clause.is_none())
+                    } else if stmt.joins.is_empty() {
                     extract_custom_ct_predicates_with_extras_and_aliases(
                         stmt.where_clause.as_ref(),
                         stmt.from_alias.as_deref(),
@@ -46022,7 +46094,10 @@ fn execute_select_leaf_inner(
                 // (e.g. TPC-H Q15 `supplier JOIN revenue0 WHERE s_suppkey = supplier_no AND
                 // total_revenue = <max>` -> pushes `s_suppkey = 8449` into `supplier` BEFORE
                 // decoding 10,000 supplier rows!).
-                if stmt.joins.len() == 1
+                if (!alias_fix
+                    || (stmt.from_column_aliases.is_empty()
+                        && stmt.joins.iter().all(|j| j.column_aliases.is_empty())))
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Inner)
                     && stmt.joins[0].using_cols.is_empty()
                     && !stmt.joins[0].any_strictness
@@ -46183,7 +46258,32 @@ fn execute_select_leaf_inner(
                                 cols.iter()
                                     .any(|c| c.eq_ignore_ascii_case(&p.filter_column))
                             })));
+                let alias_allows_count_star_fast_agg = !stmt.from_column_aliases.is_empty()
+                    && stmt.where_clause.is_none()
+                    && stmt.group_by.is_empty()
+                    && stmt.group_by_exprs.is_empty()
+                    && stmt.having.is_none()
+                    && stmt.order_by.is_empty()
+                    && stmt.from_column_aliases.len() == schema.columns.len()
+                    && stmt.projections.iter().all(|p| {
+                        matches!(
+                            p,
+                            SelectItem::Expr {
+                                expr: Expr::Function { name, args },
+                                ..
+                            } if name.eq_ignore_ascii_case("COUNT")
+                                && (args.is_empty()
+                                    || matches!(
+                                        args.as_slice(),
+                                        [Expr::Column(c)] if c == "*"
+                                    )
+                                    || matches!(args.as_slice(), [Expr::Literal(v)] if !matches!(v, Literal::Null)))
+                        )
+                    });
                 if !rls_applies_to_custom
+                    && (!alias_fix
+                        || stmt.from_column_aliases.is_empty()
+                        || alias_allows_count_star_fast_agg)
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46246,6 +46346,7 @@ fn execute_select_leaf_inner(
                     }
                 }
                 if !rls_applies_to_custom
+                    && (!alias_fix || stmt.from_column_aliases.is_empty())
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46621,6 +46722,7 @@ fn execute_select_leaf_inner(
                 // Zero-RowMap exact corpus-wide Okapi BM25 Top-K fast path for custom tables
                 // (`ORDER BY BM25_SCORE(col, 'query') DESC LIMIT k`, SearchBench Q33–Q53!).
                 if !rls_applies_to_custom
+                    && (!alias_fix || stmt.from_column_aliases.is_empty())
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46650,7 +46752,10 @@ fn execute_select_leaf_inner(
                 // Vectorized `.ctidx`-driven `COUNT(DISTINCT a.key)` semi-join (`Q84–Q92`):
                 // builds compact `u128` hex32 key set on the smaller/non-text side and probes
                 // the `.ctidx`-filtered side with 0 bytes of `Body` read!
-                if stmt.joins.len() == 1
+                if (!alias_fix
+                    || (stmt.from_column_aliases.is_empty()
+                        && stmt.joins.iter().all(|j| j.column_aliases.is_empty())))
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Inner)
                     && !stmt.joins[0].any_strictness
                     && stmt.joins[0].using_cols.is_empty()
@@ -46694,7 +46799,10 @@ fn execute_select_leaf_inner(
                 // Zero-`RowMap` pipelined vectorized columnar multi-way INNER JOIN + aggregation
                 // engine (Yannakakis+ acyclic semi-join reduction + BloomInt pushdown +
                 // pre-materialized dimension-to-group-slot folding + parallel probe!).
-                if !stmt.joins.is_empty()
+                if (!alias_fix
+                    || (stmt.from_column_aliases.is_empty()
+                        && stmt.joins.iter().all(|j| j.column_aliases.is_empty())))
+                    && !stmt.joins.is_empty()
                     && stmt.joins.iter().all(|j| {
                         matches!(j.kind, JoinKind::Inner)
                             && !j.any_strictness
@@ -46751,7 +46859,10 @@ fn execute_select_leaf_inner(
                 }
 
                 // Zero-`RowMap` vectorized `.ctseg` standalone `LEFT OUTER JOIN + GROUP BY left.k + COUNT(right.c)`!
-                if stmt.joins.len() == 1
+                if (!alias_fix
+                    || (stmt.from_column_aliases.is_empty()
+                        && stmt.joins.iter().all(|j| j.column_aliases.is_empty())))
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Left)
                     && !stmt.joins[0].any_strictness
                     && stmt.joins[0].using_cols.is_empty()
@@ -46820,13 +46931,34 @@ fn execute_select_leaf_inner(
                     return Ok(lj_res);
                 }
 
-                let custom_proj: Option<Vec<String>> = if stmt.joins.is_empty()
+                let alias_proj_ok = alias_fix
+                    && !stmt.from_column_aliases.is_empty()
+                    && stmt.from_column_aliases.len() == schema.columns.len()
+                    && !has_ci_duplicate_cols(&stmt.from_column_aliases);
+                let custom_proj: Option<Vec<String>> = if (!alias_fix
+                    || stmt.from_column_aliases.is_empty()
+                    || alias_proj_ok)
+                    && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !ctx.has_correlated_subqueries
                 {
                     let mut cols_needed: HashSet<String> = HashSet::new();
                     let mut need_all = false;
-                    let declared_by_low: HashMap<String, String> = schema
+                    let declared_by_low: HashMap<String, String> = if alias_proj_ok {
+                        schema
+                            .columns
+                            .iter()
+                            .zip(stmt.from_column_aliases.iter())
+                            .map(|(c, a)| (a.to_ascii_lowercase(), c.name.clone()))
+                            .collect()
+                    } else {
+                        schema
+                            .columns
+                            .iter()
+                            .map(|c| (c.name.to_ascii_lowercase(), c.name.clone()))
+                            .collect()
+                    };
+                    let phys_declared_by_low: HashMap<String, String> = schema
                         .columns
                         .iter()
                         .map(|c| (c.name.to_ascii_lowercase(), c.name.clone()))
@@ -47169,7 +47301,7 @@ fn execute_select_leaf_inner(
                     if !caller_id.is_admin {
                         for pol in &span_rls_policies {
                             if let Some(actual) =
-                                declared_by_low.get(&pol.filter_column.to_ascii_lowercase())
+                                phys_declared_by_low.get(&pol.filter_column.to_ascii_lowercase())
                             {
                                 cols_needed.insert(actual.clone());
                             } else if schema.allow_extra_columns {
@@ -47182,7 +47314,10 @@ fn execute_select_leaf_inner(
                     } else {
                         Some(cols_needed.into_iter().collect())
                     }
-                } else if !stmt.joins.is_empty()
+                } else if (!alias_fix
+                    || (stmt.from_column_aliases.is_empty()
+                        && stmt.joins.iter().all(|j| j.column_aliases.is_empty())))
+                    && !stmt.joins.is_empty()
                     && stmt.joins.iter().all(|j| j.using_cols.is_empty())
                     && stmt.array_joins.is_empty()
                     && !ctx.has_correlated_subqueries
@@ -47241,6 +47376,9 @@ fn execute_select_leaf_inner(
                 });
                 let push_limit: Option<usize> = if all_where_pushed
                     && !rls_applies_to_custom
+                    && (!alias_fix
+                        || stmt.from_column_aliases.is_empty()
+                        || stmt.from_column_aliases.len() == schema.columns.len())
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -47261,6 +47399,7 @@ fn execute_select_leaf_inner(
                 type TopkColSpec = (String, bool, Option<bool>);
                 let push_topk: Option<(Vec<TopkColSpec>, usize)> = if all_where_pushed
                     && !rls_applies_to_custom
+                    && (!alias_fix || stmt.from_column_aliases.is_empty())
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -47433,10 +47572,12 @@ fn execute_select_leaf_inner(
                 if all_where_pushed && stmt.joins.is_empty() && stmt.array_joins.is_empty() {
                     streamed_where_applied = true;
                 }
-                ctx.comparison_sources.bind_col_classes_schema(
-                    &schema,
-                    stmt.from_alias.as_deref().unwrap_or(&actual_name),
-                );
+                if let Some(effective_schema) = effective_schema_opt {
+                    ctx.comparison_sources.bind_col_classes_schema(
+                        effective_schema,
+                        stmt.from_alias.as_deref().unwrap_or(&actual_name),
+                    );
+                }
                 if let Ok((total, pruned, scanned)) = db
                     .custom_tables()
                     .explain_segment_counts(&actual_name, &ct_preds, apply_final)
@@ -47445,9 +47586,9 @@ fn execute_select_leaf_inner(
                     plan.segments_pruned = pruned;
                     plan.segments_scanned = scanned;
                 }
+                let mut extra_cols: BTreeSet<String> = BTreeSet::new();
                 if schema.allow_extra_columns {
                     let declared: HashSet<String> = cols.iter().cloned().collect();
-                    let mut extra_cols: BTreeSet<String> = BTreeSet::new();
                     for row in &rows {
                         for k in row.keys() {
                             if !declared.contains(k) && !k.starts_with("__trajectdb_") {
@@ -47456,15 +47597,26 @@ fn execute_select_leaf_inner(
                         }
                     }
                     if !extra_cols.is_empty() {
-                        ctx.comparison_sources.bind_custom(
-                            &schema, stmt.from_alias.as_deref().unwrap_or(&actual_name),
-                        );
-                        cols.extend(extra_cols);
+                        if let Some(effective_schema) = effective_schema_opt {
+                            ctx.comparison_sources.bind_custom(
+                                effective_schema,
+                                stmt.from_alias.as_deref().unwrap_or(&actual_name),
+                            );
+                        }
+                        if !alias_fix
+                            || stmt.from_column_aliases.is_empty()
+                            || stmt.from_column_aliases.len() != cols.len()
+                        {
+                            cols.extend(extra_cols.iter().cloned());
+                        }
                     }
                 }
                 if !caller_id.is_admin && !span_rls_policies.is_empty() {
-                    let col_set: HashSet<String> =
-                        cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                    let col_set: HashSet<String> = cols
+                        .iter()
+                        .chain(extra_cols.iter())
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect();
                     let applicable: Vec<&RlsPolicy> = span_rls_policies
                         .iter()
                         .filter(|p| col_set.contains(&p.filter_column.to_ascii_lowercase()))
@@ -47479,7 +47631,10 @@ fn execute_select_leaf_inner(
                         });
                     }
                 }
-                if !rls_applies_to_custom && stmt.joins.is_empty() {
+                if !rls_applies_to_custom
+                    && (!alias_fix || stmt.from_column_aliases.is_empty())
+                    && stmt.joins.is_empty()
+                {
                     populate_custom_bm25_stats_in_ctx(
                         db,
                         &actual_name,
@@ -47849,7 +48004,7 @@ fn execute_select_leaf_inner(
                 let mut best: Option<&JsonValue> = None;
                 for row in &v_res.rows {
                     let v = &row[ci];
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(v) {
                         continue;
                     }
                     best = match best {
@@ -48308,7 +48463,9 @@ fn execute_select_leaf_inner(
         let direct_custom_target: Option<String> = if matches!(
             jc.kind,
             JoinKind::Inner | JoinKind::Left
-        ) {
+        ) && (crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+            || jc.column_aliases.is_empty())
+        {
             let cand_opt = match &jc.table {
                 TableRef::MaterializedView(n) => Some(join_raw_name.as_deref().unwrap_or(n.as_str())),
                 _ => join_raw_name.as_deref(),
@@ -63690,6 +63847,13 @@ fn eval_regexp_replace_checked(
     }
 }
 
+#[inline]
+fn agg_minmax_skip_val(v: &JsonValue) -> bool {
+    matches!(v, JsonValue::Null)
+        || (matches!(v, JsonValue::Float(f) if f.is_nan())
+            && !crate::cluster::apply_level::legacy_minmax_skip_nan_active())
+}
+
 pub(crate) fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
     match (a, b) {
         (JsonValue::Null, JsonValue::Null) => Ordering::Equal,
@@ -68637,7 +68801,7 @@ fn try_execute_spilled_aggregation(
                 }
                 GeneralSpillLeaf::Min(e) => {
                     let v = eval_expr(e, r, ctx);
-                    let opt = if matches!(v, JsonValue::Null) {
+                    let opt = if agg_minmax_skip_val(&v) {
                         None
                     } else {
                         Some(v)
@@ -68652,7 +68816,7 @@ fn try_execute_spilled_aggregation(
                 }
                 GeneralSpillLeaf::Max(e) => {
                     let v = eval_expr(e, r, ctx);
-                    let opt = if matches!(v, JsonValue::Null) {
+                    let opt = if agg_minmax_skip_val(&v) {
                         None
                     } else {
                         Some(v)
@@ -69876,7 +70040,7 @@ fn eval_agg_expr(
                     for (i, r) in group.iter().enumerate() {
                         agg_row_check(i, ctx, qctx)?;
                         let v = eval_expr_temp(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
+                        if agg_minmax_skip_val(&v) {
                             continue;
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -69902,7 +70066,7 @@ fn eval_agg_expr(
                     for (i, r) in group.iter().enumerate() {
                         agg_row_check(i, ctx, qctx)?;
                         let v = eval_expr_temp(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
+                        if agg_minmax_skip_val(&v) {
                             continue;
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -69933,7 +70097,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let v = eval_expr_temp(&args[0], r, ctx);
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(&v) {
                         continue;
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -69963,7 +70127,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let v = eval_expr_temp(&args[0], r, ctx);
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(&v) {
                         continue;
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -70511,7 +70675,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let k = eval_expr_temp(&args[1], r, ctx);
-                    if matches!(k, JsonValue::Null) {
+                    if agg_minmax_skip_val(&k) {
                         continue;
                     }
                     let cand_val = eval_expr_temp(&args[0], r, ctx);
@@ -70793,7 +70957,7 @@ fn eval_agg_expr(
                             agg_row_check(i, ctx, qctx)?;
                             if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
-                                    if matches!(item, JsonValue::Null) {
+                                    if agg_minmax_skip_val(&item) {
                                         continue;
                                     }
                                     if best.as_ref().is_none_or(|b| {
@@ -70813,7 +70977,7 @@ fn eval_agg_expr(
                             agg_row_check(i, ctx, qctx)?;
                             if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
-                                    if matches!(item, JsonValue::Null) {
+                                    if agg_minmax_skip_val(&item) {
                                         continue;
                                     }
                                     if best.as_ref().is_none_or(|b| {
@@ -70877,14 +71041,14 @@ fn eval_agg_expr(
                         "MINFOREACH" => rows_arr
                             .iter()
                             .filter_map(|a| a.get(pos))
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .min_by(|a, b| compare_json_total(a, b))
                             .cloned()
                             .unwrap_or(JsonValue::Null),
                         "MAXFOREACH" => rows_arr
                             .iter()
                             .filter_map(|a| a.get(pos))
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .max_by(|a, b| compare_json_total(a, b))
                             .cloned()
                             .unwrap_or(JsonValue::Null),
@@ -71234,7 +71398,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let k = eval_expr_temp(&args[1], r, ctx);
-                    if matches!(k, JsonValue::Null) {
+                    if agg_minmax_skip_val(&k) {
                         continue;
                     }
                     let cand_val = eval_expr_temp(&args[0], r, ctx);
@@ -71499,7 +71663,7 @@ fn eval_agg_expr(
                             for v in cell_vals {
                                 if let JsonValue::Object(m) = v {
                                     let k = m.get("key").cloned().unwrap_or(JsonValue::Null);
-                                    if matches!(k, JsonValue::Null) {
+                                    if agg_minmax_skip_val(&k) {
                                         continue;
                                     }
                                     let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
@@ -71641,7 +71805,7 @@ fn eval_agg_expr(
                     | "ARGMINIFMERGE" => {
                         let best = cell_vals
                             .into_iter()
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .min_by(compare_json_total)
                             .unwrap_or(JsonValue::Null);
                         let mut m = BTreeMap::new();
@@ -71656,7 +71820,7 @@ fn eval_agg_expr(
                     | "ARGMAXIFMERGE" => {
                         let best = cell_vals
                             .into_iter()
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .max_by(compare_json_total)
                             .unwrap_or(JsonValue::Null);
                         let mut m = BTreeMap::new();
@@ -71832,7 +71996,7 @@ fn eval_agg_expr(
                                 for v in cell_vals {
                                     if let JsonValue::Object(m) = v {
                                         let k = m.get("key").cloned().unwrap_or(JsonValue::Null);
-                                        if matches!(k, JsonValue::Null) {
+                                        if agg_minmax_skip_val(&k) {
                                             continue;
                                         }
                                         let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
@@ -72014,14 +72178,14 @@ fn eval_agg_expr(
                     | "ARGMINIFMERGE" => Ok(group
                         .iter()
                         .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .filter(|v| !agg_minmax_skip_val(v))
                         .min_by(|x, y| compare_json_for_expr(x, y, a, ctx))
                         .unwrap_or(JsonValue::Null)),
                     "MAXMERGE" | "MAXIFMERGE" | "ARGMAXMERGE" | "ARG_MAX_MERGE"
                     | "ARGMAXIFMERGE" => Ok(group
                         .iter()
                         .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .filter(|v| !agg_minmax_skip_val(v))
                         .max_by(|x, y| compare_json_for_expr(x, y, a, ctx))
                         .unwrap_or(JsonValue::Null)),
                     _ => Ok(group
@@ -93377,6 +93541,11 @@ fn compute_ctseg_left_join_key_counts(
     if !matches!(jc.kind, JoinKind::Left) || jc.any_strictness || !jc.using_cols.is_empty() {
         return Ok(None);
     }
+    if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+        && (!inner.from_column_aliases.is_empty() || !jc.column_aliases.is_empty())
+    {
+        return Ok(None);
+    }
     let Some(ref on_expr) = jc.on else {
         return Ok(None);
     };
@@ -95624,25 +95793,29 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     }
                 }
                 (Self::MinFloat(cur), LjAggSpec::MinCol(col, _)) => {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                     let v_opt = if col.rel == 0 {
                         tile.cols[col.col].f64_at(lr)
                     } else {
                         rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
                     };
                     if let Some(v) = v_opt
-                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, false))
+                        && !(skip_nan && v.is_nan())
+                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, false, skip_nan))
                     {
                         *cur = Some(v);
                     }
                 }
                 (Self::MaxFloat(cur), LjAggSpec::MaxCol(col, _)) => {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                     let v_opt = if col.rel == 0 {
                         tile.cols[col.col].f64_at(lr)
                     } else {
                         rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
                     };
                     if let Some(v) = v_opt
-                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, true))
+                        && !(skip_nan && v.is_nan())
+                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, true, skip_nan))
                     {
                         *cur = Some(v);
                     }
@@ -95783,12 +95956,18 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     }
                 }
                 (Self::MinFloat(a), Self::MinFloat(Some(b))) => {
-                    if a.is_none_or(|c| f64_replaces_extremum(b, c, false)) {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                    if !(skip_nan && b.is_nan())
+                        && a.is_none_or(|c| f64_replaces_extremum(b, c, false, skip_nan))
+                    {
                         *a = Some(b);
                     }
                 }
                 (Self::MaxFloat(a), Self::MaxFloat(Some(b))) => {
-                    if a.is_none_or(|c| f64_replaces_extremum(b, c, true)) {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                    if !(skip_nan && b.is_nan())
+                        && a.is_none_or(|c| f64_replaces_extremum(b, c, true, skip_nan))
+                    {
                         *a = Some(b);
                     }
                 }
@@ -102253,7 +102432,7 @@ fn update_json_extremum(
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
-    if matches!(cand, JsonValue::Null) {
+    if agg_minmax_skip_val(&cand) {
         return Ok(());
     }
     if matches!(
@@ -102263,7 +102442,7 @@ fn update_json_extremum(
                 || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
     ) {
         let _ = crate::engine::hydrate_attr_value(&mut cand, merkle)?;
-        if matches!(cand, JsonValue::Null) {
+        if agg_minmax_skip_val(&cand) {
             return Ok(());
         }
     }
@@ -102320,7 +102499,15 @@ fn update_i64_extremum(
 }
 
 #[inline(always)]
-fn f64_replaces_extremum(cand: f64, cur_val: f64, is_max: bool) -> bool {
+fn f64_replaces_extremum(cand: f64, cur_val: f64, is_max: bool, skip_nan: bool) -> bool {
+    if skip_nan {
+        if cand.is_nan() {
+            return false;
+        }
+        if cur_val.is_nan() {
+            return true;
+        }
+    }
     let ord = match (cand.is_nan(), cur_val.is_nan()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
@@ -102341,9 +102528,13 @@ fn update_f64_extremum(
     is_max: bool,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
+    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+    if skip_nan && cand.is_nan() {
+        return Ok(());
+    }
     if let Some(cur) = slot.as_deref_mut() {
         if let JsonValue::Float(cur_f) = cur {
-            if f64_replaces_extremum(cand, *cur_f, is_max) {
+            if f64_replaces_extremum(cand, *cur_f, is_max, skip_nan) {
                 *cur_f = cand;
             }
         } else {
@@ -102367,7 +102558,7 @@ fn update_f64_extremum(
 
 #[inline]
 fn merge_json_extremum(dst: &mut Option<Box<JsonValue>>, src: Box<JsonValue>, is_max: bool) {
-    if matches!(*src, JsonValue::Null) {
+    if agg_minmax_skip_val(&src) {
         return;
     }
     if let Some(cur) = dst.as_deref() {
@@ -106846,11 +107037,15 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match (&col.repr, &mask_opt) {
                                     (DecodedAttrColRepr::Floats { row_ids, vals }, None) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut best: Option<f64> = None;
                                         if row_ids.last().is_none_or(|&r| (r as usize) < n) {
                                             for &v in vals {
+                                                if skip_nan && v.is_nan() {
+                                                    continue;
+                                                }
                                                 if best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max)
+                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
                                                 }) {
                                                     best = Some(v);
                                                 }
@@ -106860,8 +107055,11 @@ fn try_vectorized_span_aggregation(
                                                 if (rid as usize) >= n {
                                                     break;
                                                 }
+                                                if skip_nan && v.is_nan() {
+                                                    continue;
+                                                }
                                                 if best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max)
+                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
                                                 }) {
                                                     best = Some(v);
                                                 }
@@ -106872,6 +107070,7 @@ fn try_vectorized_span_aggregation(
                                         }
                                     }
                                     (DecodedAttrColRepr::Floats { row_ids, vals }, Some(mask)) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut best: Option<f64> = None;
                                         for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
                                             let i = rid as usize;
@@ -106879,8 +107078,9 @@ fn try_vectorized_span_aggregation(
                                                 break;
                                             }
                                             if (mask[i >> 6] & (1u64 << (i & 63))) != 0
+                                                && !(skip_nan && v.is_nan())
                                                 && best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max)
+                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
                                                 })
                                             {
                                                 best = Some(v);
@@ -107624,6 +107824,7 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match shredded.get(k).map(|c| &c.repr) {
                                     Some(DecodedAttrColRepr::Floats { row_ids, vals: col_vals }) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut vals = vec![0.0f64; dlen];
                                         let mut seen = vec![0u8; dlen];
                                         match &mask_opt {
@@ -107633,12 +107834,16 @@ fn try_vectorized_span_aggregation(
                                                     if i >= n {
                                                         break;
                                                     }
+                                                    if skip_nan && v.is_nan() {
+                                                        continue;
+                                                    }
                                                     let gid = ids[i] as usize;
                                                     if seen[gid] == 0
                                                         || f64_replaces_extremum(
                                                             v,
                                                             vals[gid],
                                                             is_max,
+                                                            skip_nan,
                                                         )
                                                     {
                                                         vals[gid] = v;
@@ -107655,12 +107860,16 @@ fn try_vectorized_span_aggregation(
                                                     if (mask[i >> 6] & (1u64 << (i & 63))) == 0 {
                                                         continue;
                                                     }
+                                                    if skip_nan && v.is_nan() {
+                                                        continue;
+                                                    }
                                                     let gid = ids[i] as usize;
                                                     if seen[gid] == 0
                                                         || f64_replaces_extremum(
                                                             v,
                                                             vals[gid],
                                                             is_max,
+                                                            skip_nan,
                                                         )
                                                     {
                                                         vals[gid] = v;
@@ -108225,6 +108434,7 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match shredded.get(k).map(|c| &c.repr) {
                                     Some(DecodedAttrColRepr::Floats { row_ids, vals: col_vals }) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut vals = vec![0.0f64; dlen];
                                         let mut seen = vec![0u8; dlen];
                                         let mut run_idx = 0usize;
@@ -108239,6 +108449,9 @@ fn try_vectorized_span_aggregation(
                                             {
                                                 continue;
                                             }
+                                            if skip_nan && v.is_nan() {
+                                                continue;
+                                            }
                                             while run_idx < num_runs
                                                 && (run_ends[run_idx] as usize) <= i
                                             {
@@ -108249,7 +108462,7 @@ fn try_vectorized_span_aggregation(
                                             }
                                             let gid = run_ids[run_idx] as usize;
                                             if seen[gid] == 0
-                                                || f64_replaces_extremum(v, vals[gid], is_max)
+                                                || f64_replaces_extremum(v, vals[gid], is_max, skip_nan)
                                             {
                                                 vals[gid] = v;
                                                 seen[gid] = 1;
@@ -122126,6 +122339,9 @@ fn optimize_custom_inner_join_order(
 ) -> bool {
     if stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
+        || (!crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+            && (!stmt.from_column_aliases.is_empty()
+                || stmt.joins.iter().any(|j| !j.column_aliases.is_empty())))
         || !stmt
             .joins
             .iter()
@@ -123476,7 +123692,7 @@ fn compute_window_columns(
                 if need_float_sum {
                     pref_float_sum[i + 1] = pref_float_sum[i] + v.as_f64().unwrap_or(0.0);
                 }
-                if is_nn {
+                if !agg_minmax_skip_val(v) {
                     cur_min = Some(match cur_min {
                         Some(m) if compare_json_total(&m, v) != Ordering::Greater => m,
                         _ => v.clone(),
@@ -123490,7 +123706,7 @@ fn compute_window_columns(
                 pref_max.push(cur_max.clone());
                 if need_argmin {
                     if let Some(k) = part_keys.get(i)
-                        && !matches!(k, JsonValue::Null)
+                        && !agg_minmax_skip_val(k)
                         && cur_argmin_k
                             .is_none_or(|cur| compare_json_total(k, cur) == Ordering::Less)
                     {
@@ -123501,7 +123717,7 @@ fn compute_window_columns(
                 }
                 if need_argmax {
                     if let Some(k) = part_keys.get(i)
-                        && !matches!(k, JsonValue::Null)
+                        && !agg_minmax_skip_val(k)
                         && cur_argmax_k
                             .is_none_or(|cur| compare_json_total(k, cur) == Ordering::Greater)
                     {
@@ -123955,7 +124171,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if !matches!(v, JsonValue::Null)
+                                if !agg_minmax_skip_val(v)
                                     && m.is_none_or(|cur| {
                                         compare_json_total(v, cur) == Ordering::Less
                                     })
@@ -123976,7 +124192,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if !matches!(v, JsonValue::Null)
+                                if !agg_minmax_skip_val(v)
                                     && m.is_none_or(|cur| {
                                         compare_json_total(v, cur) == Ordering::Greater
                                     })
@@ -123998,7 +124214,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if matches!(k, JsonValue::Null) {
+                                if agg_minmax_skip_val(k) {
                                     continue;
                                 }
                                 if bk.is_none_or(|cur| compare_json_total(k, cur) == Ordering::Less)
@@ -124021,7 +124237,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if matches!(k, JsonValue::Null) {
+                                if agg_minmax_skip_val(k) {
                                     continue;
                                 }
                                 if bk.is_none_or(|cur| {
@@ -146034,7 +146250,8 @@ mod tests {
     #[test]
     fn single_column_fast_path_column_aliases_and_qualifier_gated_by_apply_level() {
         use crate::cluster::apply_level::{
-            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_STREAMING_EXPORT_BUDGET,
+            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_CUSTOM_TABLE_FROM_COL_ALIASES,
+            LEVEL_STREAMING_EXPORT_BUDGET,
         };
 
         let dir = test_temp_dir("single_col_fast_path_apply_level");
@@ -146054,36 +146271,40 @@ mod tests {
         db.query("CREATE TABLE dst_fp_l2 (v Int64) ENGINE = MergeTree ORDER BY v")
             .unwrap();
         db.query("INSERT INTO dst_fp_l2 VALUES (20)").unwrap();
+        db.query("CREATE TABLE dst_fp_l3 (v Int64) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO dst_fp_l3 VALUES (10), (20)").unwrap();
 
         let swapped_sql = "SELECT b FROM t_fp AS x(b, a)";
         let mismatch_sql = "SELECT b FROM t_fp AS x(only_one)";
         let wrong_qual_sql = "SELECT other_tbl.b FROM t_fp";
         let str_swapped_sql = "SELECT b FROM t_fp_str AS x(b, a)";
 
-        // Direct queries use the strict level-2 guards: column aliases fall back to slow path
-        // (no longer returning t_fp.b = 20), alias-count mismatches error, and unknown qualifiers
-        // fall back to slow path (returning NULL instead of 20).
+        // Direct queries use the strict level-3 guards: column aliases fall back to slow path
+        // (returning physical t_fp.a = 10 under alias b), alias-count mismatches error, and unknown
+        // qualifiers fall back to slow path (returning NULL instead of 20).
         let direct_swapped = db.query(swapped_sql).unwrap();
-        assert_ne!(
+        assert_eq!(
             direct_swapped.rows,
-            vec![vec![JsonValue::Int(20)]],
-            "direct query must fall back to slow path instead of fast-pathing t_fp.b"
+            vec![vec![JsonValue::Int(10)]],
+            "direct query must return physical column a (10) under swapped alias b"
         );
         let direct_mismatch = db.query(mismatch_sql);
         assert!(
             matches!(direct_mismatch, Err(DbError::InvalidArgument(_))),
-            "direct alias-count mismatch must error, got {direct_mismatch:?}"
+            "direct query must reject alias-count mismatch, got {direct_mismatch:?}"
         );
         let direct_wrong_qual = db.query(wrong_qual_sql).unwrap();
         assert_eq!(direct_wrong_qual.rows, vec![vec![JsonValue::Null]]);
         let direct_str_swapped = db.query(str_swapped_sql).unwrap();
-        assert_ne!(
+        assert_eq!(
             direct_str_swapped.rows,
-            vec![vec![JsonValue::String("bb".into())]]
+            vec![vec![JsonValue::String("aa".into())]]
         );
 
-        // Level-1 replicated apply preserves exact dev behavior (`Int*` takes fast path even with
-        // column aliases / alias mismatch / unknown qualifier; `String` stays on slow path).
+        // Level-1 replicated apply preserves exact prior-release behavior (`Int*` takes fast path
+        // even with column aliases / alias mismatch / unknown qualifier; `String` stays on slow
+        // path with prior-release projection pruning, returning NULL).
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 779, || {
             let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
             assert_eq!(
@@ -146103,8 +146324,8 @@ mod tests {
             );
             assert_eq!(
                 db.query(str_swapped_sql).unwrap().rows,
-                direct_str_swapped.rows,
-                "level-1 apply must keep String columns on slow path like dev"
+                vec![vec![JsonValue::Null]],
+                "level-1 apply must preserve prior-release String slow-path result (NULL)"
             );
             db.query("DELETE FROM dst_fp_l1 WHERE v IN (SELECT b FROM t_fp AS x(b, a))")
                 .unwrap();
@@ -146114,13 +146335,15 @@ mod tests {
             "level-1 replicated DELETE IN (subquery) must match dev and delete v=20"
         );
 
-        // Level-2 replicated apply adopts the strict guards, matching direct queries.
+        // Level-2 replicated apply matches shipped v1.13.2 bit-for-bit: single-column fast path is
+        // declined on swapped aliases/mismatch/wrong qualifier, while pre-level-3 projection
+        // pruning preserves NULL for swapped aliases.
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 780, || {
             let _level = ApplyLevelScope::enter(LEVEL_STREAMING_EXPORT_BUDGET);
             assert_eq!(
                 db.query(swapped_sql).unwrap().rows,
-                direct_swapped.rows,
-                "level-2 apply must match direct query for swapped column aliases"
+                vec![vec![JsonValue::Null]],
+                "level-2 apply must match v1.13.2 slow-path result (NULL) for swapped column aliases"
             );
             let l2_mismatch = db.query(mismatch_sql);
             assert!(
@@ -146134,7 +146357,8 @@ mod tests {
             );
             assert_eq!(
                 db.query(str_swapped_sql).unwrap().rows,
-                direct_str_swapped.rows
+                vec![vec![JsonValue::Null]],
+                "level-2 apply must match v1.13.2 slow-path result (NULL) for swapped String aliases"
             );
             db.query("DELETE FROM dst_fp_l2 WHERE v IN (SELECT b FROM t_fp AS x(b, a))")
                 .unwrap();
@@ -146142,7 +146366,39 @@ mod tests {
         assert_eq!(
             db.query("SELECT v FROM dst_fp_l2").unwrap().rows,
             vec![vec![JsonValue::Int(20)]],
-            "level-2 replicated DELETE IN (subquery) must use strict slow-path result"
+            "level-2 replicated DELETE IN (subquery) must match v1.13.2 and keep v=20"
+        );
+
+        // Level-3 replicated apply adopts full FROM column-alias guards and matches direct queries.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 781, || {
+            let _level = ApplyLevelScope::enter(LEVEL_CUSTOM_TABLE_FROM_COL_ALIASES);
+            assert_eq!(
+                db.query(swapped_sql).unwrap().rows,
+                direct_swapped.rows,
+                "level-3 apply must match direct query for swapped column aliases"
+            );
+            let l3_mismatch = db.query(mismatch_sql);
+            assert!(
+                matches!(l3_mismatch, Err(DbError::InvalidArgument(_))),
+                "level-3 apply must reject alias-count mismatch, got {l3_mismatch:?}"
+            );
+            assert_eq!(
+                db.query(wrong_qual_sql).unwrap().rows,
+                direct_wrong_qual.rows,
+                "level-3 apply must match direct query for unknown table qualifier"
+            );
+            assert_eq!(
+                db.query(str_swapped_sql).unwrap().rows,
+                direct_str_swapped.rows,
+                "level-3 apply must match direct query for swapped String column aliases"
+            );
+            db.query("DELETE FROM dst_fp_l3 WHERE v IN (SELECT b FROM t_fp AS x(b, a))")
+                .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT v FROM dst_fp_l3 ORDER BY v").unwrap().rows,
+            vec![vec![JsonValue::Int(20)]],
+            "level-3 replicated DELETE IN (subquery) must delete v=10 and keep v=20"
         );
 
         drop(db);

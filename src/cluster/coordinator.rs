@@ -27898,6 +27898,13 @@ fn distinct_val_key(v: &JsonValue) -> DistinctValKey {
     }
 }
 
+#[inline]
+fn dremel_minmax_skip_val(v: &JsonValue) -> bool {
+    matches!(v, JsonValue::Null)
+        || (matches!(v, JsonValue::Float(f) if f.is_nan())
+            && !crate::cluster::apply_level::legacy_minmax_skip_nan_active())
+}
+
 enum MvStateAcc {
     Empty,
     Mv(Box<crate::storage::materialized_views::AggregateState>),
@@ -27979,9 +27986,13 @@ impl MvStateAcc {
                     let want_max = kind == "argMax";
                     let key = m
                         .get("key")
-                        .filter(|k| !matches!(k, JsonValue::Null))
+                        .filter(|k| !dremel_minmax_skip_val(k))
                         .cloned();
-                    let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
+                    let val = if key.is_some() {
+                        m.get("val").cloned().unwrap_or(JsonValue::Null)
+                    } else {
+                        JsonValue::Null
+                    };
                     return MvStateAcc::ChArgExtreme { want_max, key, val };
                 }
                 "quantileVals" => {
@@ -28025,8 +28036,16 @@ impl MvStateAcc {
                         ),
                     },
                 },
-                "min" => MvStateAcc::ScalarMin(val),
-                "max" => MvStateAcc::ScalarMax(val),
+                "min" => MvStateAcc::ScalarMin(if dremel_minmax_skip_val(&val) {
+                    JsonValue::Null
+                } else {
+                    val
+                }),
+                "max" => MvStateAcc::ScalarMax(if dremel_minmax_skip_val(&val) {
+                    JsonValue::Null
+                } else {
+                    val
+                }),
                 "first" => MvStateAcc::ScalarFirst(val),
                 other => MvStateAcc::Error(format!(
                     "unsupported scalar merge partial state kind '{other}'"
@@ -28087,9 +28106,12 @@ impl MvStateAcc {
                     val: v2,
                 },
             ) if *w1 == w2 => {
-                if let Some(cand_k) = cand_key {
+                if let Some(cand_k) = cand_key
+                    && !dremel_minmax_skip_val(&cand_k)
+                {
                     let take = match key {
                         None => true,
+                        Some(bk) if dremel_minmax_skip_val(bk) => true,
                         Some(bk) => {
                             let ord = cell_sort_cmp(&cand_k, bk);
                             if *w1 {
@@ -28112,17 +28134,17 @@ impl MvStateAcc {
                 *a = a.saturating_add(b);
             }
             (MvStateAcc::ScalarMin(a), MvStateAcc::ScalarMin(b)) => {
-                if matches!(a, JsonValue::Null)
-                    || (!matches!(b, JsonValue::Null)
-                        && cell_sort_cmp(&b, a) == std::cmp::Ordering::Less)
+                if !dremel_minmax_skip_val(&b)
+                    && (dremel_minmax_skip_val(a)
+                        || cell_sort_cmp(&b, a) == std::cmp::Ordering::Less)
                 {
                     *a = b;
                 }
             }
             (MvStateAcc::ScalarMax(a), MvStateAcc::ScalarMax(b)) => {
-                if matches!(a, JsonValue::Null)
-                    || (!matches!(b, JsonValue::Null)
-                        && cell_sort_cmp(&b, a) == std::cmp::Ordering::Greater)
+                if !dremel_minmax_skip_val(&b)
+                    && (dremel_minmax_skip_val(a)
+                        || cell_sort_cmp(&b, a) == std::cmp::Ordering::Greater)
                 {
                     *a = b;
                 }
@@ -28649,7 +28671,13 @@ impl DremelAcc {
                     JsonValue::Array(a) => a,
                     _ => Vec::new(),
                 };
-                if let ForEachOp::Sorted { limit } = op {
+                if matches!(op, ForEachOp::Min | ForEachOp::Max) {
+                    for cell in &mut cells {
+                        if dremel_minmax_skip_val(cell) {
+                            *cell = JsonValue::Null;
+                        }
+                    }
+                } else if let ForEachOp::Sorted { limit } = op {
                     for cell in &mut cells {
                         if let JsonValue::Array(arr) = cell {
                             arr.retain(|item| !matches!(item, JsonValue::Null));
@@ -28761,6 +28789,13 @@ impl DremelAcc {
                 }
                 DremelAcc::FreqMap(freq)
             }
+            DremelAggKind::Min | DremelAggKind::Max => {
+                if dremel_minmax_skip_val(&v) {
+                    DremelAcc::Cell(JsonValue::Null)
+                } else {
+                    DremelAcc::Cell(v)
+                }
+            }
             _ => DremelAcc::Cell(v),
         }
     }
@@ -28809,7 +28844,7 @@ impl DremelAcc {
             }
             DremelAggKind::ArgExtreme { ord_idx, .. } => {
                 let ord_cell = cell_at(ord_idx).cloned().unwrap_or(JsonValue::Null);
-                if matches!(ord_cell, JsonValue::Null) {
+                if dremel_minmax_skip_val(&ord_cell) {
                     Some(DremelAcc::ArgExtreme {
                         val: JsonValue::Null,
                         ord: None,
@@ -33015,11 +33050,12 @@ fn merge_row_into_dremel_acc_cells(
                 }
             }
             DremelAggKind::Min => {
-                if matches!(acc[ci].as_cell(), JsonValue::Null) {
-                    if !matches!(incoming, JsonValue::Null) {
+                let skip_in = dremel_minmax_skip_val(incoming);
+                if dremel_minmax_skip_val(acc[ci].as_cell()) {
+                    if !skip_in {
                         acc[ci] = DremelAcc::Cell(incoming.clone());
                     }
-                } else if !matches!(incoming, JsonValue::Null) {
+                } else if !skip_in {
                     match (acc[ci].as_cell(), incoming) {
                         (JsonValue::Int(a), JsonValue::Int(b)) => {
                             acc[ci] = DremelAcc::Cell(JsonValue::Int((*a).min(*b)));
@@ -33053,11 +33089,12 @@ fn merge_row_into_dremel_acc_cells(
                 }
             }
             DremelAggKind::Max => {
-                if matches!(acc[ci].as_cell(), JsonValue::Null) {
-                    if !matches!(incoming, JsonValue::Null) {
+                let skip_in = dremel_minmax_skip_val(incoming);
+                if dremel_minmax_skip_val(acc[ci].as_cell()) {
+                    if !skip_in {
                         acc[ci] = DremelAcc::Cell(incoming.clone());
                     }
-                } else if !matches!(incoming, JsonValue::Null) {
+                } else if !skip_in {
                     match (acc[ci].as_cell(), incoming) {
                         (JsonValue::Int(a), JsonValue::Int(b)) => {
                             acc[ci] = DremelAcc::Cell(JsonValue::Int((*a).max(*b)));
@@ -33156,7 +33193,7 @@ fn merge_row_into_dremel_acc_cells(
             }
             DremelAggKind::ArgExtreme { ord_idx, want_max } => {
                 let cand_ord = cell_json(ord_idx);
-                if !matches!(cand_ord, JsonValue::Null)
+                if !dremel_minmax_skip_val(cand_ord)
                     && let DremelAcc::ArgExtreme {
                         ref mut val,
                         ref mut ord,
@@ -33164,6 +33201,7 @@ fn merge_row_into_dremel_acc_cells(
                 {
                     let take = match ord {
                         None => true,
+                        Some(best_ord) if dremel_minmax_skip_val(best_ord) => true,
                         Some(best_ord) => {
                             let cmp = cell_sort_cmp(cand_ord, best_ord);
                             if want_max {
@@ -33324,17 +33362,19 @@ fn merge_row_into_dremel_acc_cells(
                         }
                         match op {
                             ForEachOp::Min => {
-                                if matches!(cells[pos], JsonValue::Null)
-                                    || cell_sort_cmp(item, &cells[pos])
-                                        == std::cmp::Ordering::Less
+                                if !dremel_minmax_skip_val(item)
+                                    && (dremel_minmax_skip_val(&cells[pos])
+                                        || cell_sort_cmp(item, &cells[pos])
+                                            == std::cmp::Ordering::Less)
                                 {
                                     cells[pos] = item.clone();
                                 }
                             }
                             ForEachOp::Max => {
-                                if matches!(cells[pos], JsonValue::Null)
-                                    || cell_sort_cmp(item, &cells[pos])
-                                        == std::cmp::Ordering::Greater
+                                if !dremel_minmax_skip_val(item)
+                                    && (dremel_minmax_skip_val(&cells[pos])
+                                        || cell_sort_cmp(item, &cells[pos])
+                                            == std::cmp::Ordering::Greater)
                                 {
                                     cells[pos] = item.clone();
                                 }
@@ -34013,7 +34053,11 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float(b);
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
+                    {
+                        *self = InlineScalarAcc::Float(b);
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Bool(b)) => {
@@ -34033,7 +34077,11 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Int(a), RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float((a as f64).min(b));
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
+                    {
+                        *self = InlineScalarAcc::Float((a as f64).min(b));
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Float(a), RawCellRef::Int(b)) => {
@@ -34058,7 +34106,11 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float(b);
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
+                    {
+                        *self = InlineScalarAcc::Float(b);
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Bool(b)) => {
@@ -34078,7 +34130,11 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Int(a), RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float((a as f64).max(b));
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
+                    {
+                        *self = InlineScalarAcc::Float((a as f64).max(b));
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Float(a), RawCellRef::Int(b)) => {
@@ -38325,14 +38381,14 @@ fn eval_derived_leaf_agg(
             "MINMERGE" | "MINIFMERGE" | "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" => {
                 cell_vals
                     .into_iter()
-                    .filter(|v| !matches!(v, JsonValue::Null))
+                    .filter(|v| !dremel_minmax_skip_val(v))
                     .min_by(cell_sort_cmp)
                     .unwrap_or(JsonValue::Null)
             }
             "MAXMERGE" | "MAXIFMERGE" | "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE" => {
                 cell_vals
                     .into_iter()
-                    .filter(|v| !matches!(v, JsonValue::Null))
+                    .filter(|v| !dremel_minmax_skip_val(v))
                     .max_by(cell_sort_cmp)
                     .unwrap_or(JsonValue::Null)
             }
@@ -38510,7 +38566,7 @@ fn eval_derived_leaf_agg_inner(
             let mut best: Option<JsonValue> = None;
             for r in group {
                 let v = eval_derived_row_expr(arg, r, ctx, 0);
-                if matches!(v, JsonValue::Null) {
+                if dremel_minmax_skip_val(&v) {
                     continue;
                 }
                 if best.as_ref().is_none_or(|b| cell_sort_cmp(&v, b) == want_ord) {
@@ -38535,7 +38591,7 @@ fn eval_derived_leaf_agg_inner(
                     continue;
                 }
                 let v = eval_derived_row_expr(val_e, r, ctx, 0);
-                if matches!(v, JsonValue::Null) {
+                if dremel_minmax_skip_val(&v) {
                     continue;
                 }
                 if best.as_ref().is_none_or(|b| cell_sort_cmp(&v, b) == want_ord) {
@@ -38968,7 +39024,7 @@ fn eval_derived_leaf_agg_inner(
                     continue;
                 }
                 let ord_v = eval_derived_row_expr(&args[1], r, ctx, 0);
-                if matches!(ord_v, JsonValue::Null) {
+                if dremel_minmax_skip_val(&ord_v) {
                     continue;
                 }
                 let val_v = eval_derived_row_expr(&args[0], r, ctx, 0);
@@ -54563,6 +54619,146 @@ mod route_fence_cutover_tests {
             reparsed.group_by_exprs,
             vec![Expr::Literal(Literal::Int(1))],
             "shard re-parse of Dremel map_sql must preserve constant literal instead of ordinal"
+        );
+    }
+
+    #[test]
+    fn coordinator_derived_table_min_max_and_arg_extremes_skip_nan_at_level_3() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::query::ast::Statement;
+
+        let cols = vec!["id".to_string(), "lbl".to_string(), "x".to_string()];
+        let rows = vec![
+            vec![
+                JsonValue::Int(1),
+                JsonValue::String("low".into()),
+                JsonValue::Float(10.0),
+            ],
+            vec![
+                JsonValue::Int(2),
+                JsonValue::String("nan_row".into()),
+                JsonValue::Float(f64::NAN),
+            ],
+            vec![
+                JsonValue::Int(3),
+                JsonValue::String("high".into()),
+                JsonValue::Float(99.0),
+            ],
+        ];
+        let sql = "SELECT MAX(x) AS mx, MIN(x) AS mn, MAXIF(x, id >= 0) AS mx_if, MINIF(x, id >= 0) AS mn_if,                    argMax(lbl, x) AS amx, argMin(lbl, x) AS amn,                    argMaxIf(lbl, x, id >= 0) AS amx_if, argMinIf(lbl, x, id >= 0) AS amn_if                    FROM (SELECT id, lbl, x FROM t)";
+        let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+            panic!("expected select");
+        };
+
+        // Direct / level-3 evaluation skips NaN in MAX/MIN/argMax/argMin over derived tables.
+        let (_, out) = eval_select_over_derived_table(&sel, &cols, &rows).unwrap();
+        assert_eq!(
+            out,
+            vec![vec![
+                JsonValue::Float(99.0),
+                JsonValue::Float(10.0),
+                JsonValue::Float(99.0),
+                JsonValue::Float(10.0),
+                JsonValue::String("high".into()),
+                JsonValue::String("low".into()),
+                JsonValue::String("high".into()),
+                JsonValue::String("low".into()),
+            ]],
+            "coordinator derived-table MIN/MAX/argMin/argMax must skip NaN"
+        );
+
+        // All-NaN input returns NULL at level 3 (matching executor row/columnar paths).
+        let nan_only = vec![vec![
+            JsonValue::Int(1),
+            JsonValue::String("only_nan".into()),
+            JsonValue::Float(f64::NAN),
+        ]];
+        let (_, nan_out) = eval_select_over_derived_table(&sel, &cols, &nan_only).unwrap();
+        assert_eq!(
+            nan_out,
+            vec![vec![JsonValue::Null; 8]],
+            "coordinator derived-table all-NaN MIN/MAX/argMin/argMax must return NULL"
+        );
+
+        // Level-2 replicated apply preserves legacy NaN ordering.
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            let (_, l2_out) = eval_select_over_derived_table(&sel, &cols, &rows).unwrap();
+            assert!(
+                matches!(l2_out[0][0], JsonValue::Float(f) if f.is_nan()),
+                "level-2 derived-table MAX must preserve legacy NaN, got {:?}",
+                l2_out[0][0]
+            );
+            assert!(
+                matches!(l2_out[0][2], JsonValue::Float(f) if f.is_nan()),
+                "level-2 derived-table MAXIF must preserve legacy NaN, got {:?}",
+                l2_out[0][2]
+            );
+            assert_eq!(
+                l2_out[0][4],
+                JsonValue::String("nan_row".into()),
+                "level-2 derived-table argMax must preserve legacy NaN ordering"
+            );
+            assert_eq!(
+                l2_out[0][6],
+                JsonValue::String("nan_row".into()),
+                "level-2 derived-table argMaxIf must preserve legacy NaN ordering"
+            );
+        }
+    }
+
+    #[test]
+    fn coordinator_dremel_arg_extreme_merge_skips_nan_ord_across_shards() {
+        let kinds = vec![
+            DremelAggKind::Max,
+            DremelAggKind::ArgExtreme {
+                ord_idx: 0,
+                want_max: true,
+            },
+            DremelAggKind::Min,
+            DremelAggKind::ArgExtreme {
+                ord_idx: 2,
+                want_max: false,
+            },
+        ];
+        // Shard 1 sends NaN ordering key (e.g. mixed-version shard); Shard 2 sends finite key.
+        let shard1 = vec![
+            DremelCell::Json(JsonValue::Float(f64::NAN)),
+            DremelCell::Json(JsonValue::String("nan_row".into())),
+            DremelCell::Json(JsonValue::Float(f64::NAN)),
+            DremelCell::Json(JsonValue::String("nan_row".into())),
+        ];
+        let shard2 = vec![
+            DremelCell::Json(JsonValue::Float(42.0)),
+            DremelCell::Json(JsonValue::String("real_row".into())),
+            DremelCell::Json(JsonValue::Float(7.0)),
+            DremelCell::Json(JsonValue::String("min_row".into())),
+        ];
+        let mut acc = seed_dremel_acc_cells(shard1, &kinds, true, None);
+        merge_row_into_dremel_acc_cells(&mut acc, &shard2, &kinds, None);
+        assert_eq!(acc[0].to_final_json(), JsonValue::Float(42.0));
+        assert_eq!(acc[1].to_final_json(), JsonValue::String("real_row".into()));
+        assert_eq!(acc[2].to_final_json(), JsonValue::Float(7.0));
+        assert_eq!(acc[3].to_final_json(), JsonValue::String("min_row".into()));
+
+        // Reverse order (finite first, NaN second) must produce the exact same result.
+        let shard1_rev = vec![
+            DremelCell::Json(JsonValue::Float(f64::NAN)),
+            DremelCell::Json(JsonValue::String("nan_row".into())),
+            DremelCell::Json(JsonValue::Float(f64::NAN)),
+            DremelCell::Json(JsonValue::String("nan_row".into())),
+        ];
+        let mut acc_rev = seed_dremel_acc_cells(shard2, &kinds, true, None);
+        merge_row_into_dremel_acc_cells(&mut acc_rev, &shard1_rev, &kinds, None);
+        assert_eq!(acc_rev[0].to_final_json(), JsonValue::Float(42.0));
+        assert_eq!(
+            acc_rev[1].to_final_json(),
+            JsonValue::String("real_row".into())
+        );
+        assert_eq!(acc_rev[2].to_final_json(), JsonValue::Float(7.0));
+        assert_eq!(
+            acc_rev[3].to_final_json(),
+            JsonValue::String("min_row".into())
         );
     }
 }
