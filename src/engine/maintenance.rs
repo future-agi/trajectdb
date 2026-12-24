@@ -487,7 +487,13 @@ impl TrajectDb {
                 carried_overflowed && (next_ivf.is_some() || remote_dim.is_some());
             let linked_vector_ids = std::mem::take(&mut indexes.linked_vector_ids);
             let mut multimodal_vector_tenants = HashMap::new();
-            let _ = collect_multimodal_vector_tenants(&db.eval_lsm, &mut multimodal_vector_tenants);
+            let _ = collect_multimodal_vector_tenants(
+                &db.eval_lsm,
+                rebuilt.vector.dim(),
+                &rebuilt.vector_partition_dims,
+                &linked_vector_ids,
+                &mut multimodal_vector_tenants,
+            );
             let remote_excluded_ids = std::mem::take(&mut indexes.remote_excluded_ids);
             let remote_excluded_traces = std::mem::take(&mut indexes.remote_excluded_traces);
             let old = std::mem::replace(

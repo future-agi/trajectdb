@@ -357,6 +357,7 @@ pub struct QueryExecutionContext {
 pub struct QueryExecStats {
     agg_spill_flushes: Arc<std::sync::atomic::AtomicU64>,
     vector_topk_routes: std::sync::atomic::AtomicU64,
+    vector_index_answers: std::sync::atomic::AtomicU64,
     rrf_window_answers: std::sync::atomic::AtomicU64,
     cbo_hybrid_routes: std::sync::atomic::AtomicU64,
     vectorized_span_aggs: std::sync::atomic::AtomicU64,
@@ -420,6 +421,11 @@ impl QueryExecStats {
         self.vector_topk_routes.load(AtomicOrdering::Relaxed)
     }
 
+    /// `spans` vector-ordered reads answered using the attached IVF index instead of a full scan.
+    pub fn vector_index_answers(&self) -> u64 {
+        self.vector_index_answers.load(AtomicOrdering::Relaxed)
+    }
+
     /// `RRF(...)` top-k reads on the SQL vector top-k route answered from the per-leg windows
     /// (`vector_topk::RrfWindows`) instead of by fusing every filtered row.
     pub fn rrf_window_answers(&self) -> u64 {
@@ -444,6 +450,10 @@ impl QueryExecStats {
 
     fn note_vector_topk_route(&self) {
         self.vector_topk_routes.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn note_vector_index_answer(&self) {
+        self.vector_index_answers.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     fn note_rrf_window_answer(&self) {
@@ -131636,12 +131646,9 @@ fn try_execute_cbo_hybrid_search(
         Ok((rows_out, prefilter_extra_json))
     };
 
-    let has_other_vector_widths = spec.query_vector.as_deref().is_some_and(|qv| {
-        indexes_arc.read().ok().is_some_and(|idx| {
-            idx.vector_partitions.keys().any(|&d| d != qv.len())
-                || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
-        })
-    });
+    let skip_local_vector_index = spec.query_vector.is_some()
+        && crate::cluster::apply_level::forwarded_apply_level()
+            .is_some_and(|l| l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS);
 
     // Disable IndexFirst (fall back to prefilter scan) when:
     // - `needed_k > DEFAULT_HYBRID_MAX_OVERFETCH` (fixes `OFFSET >= 8192`)
@@ -131650,9 +131657,9 @@ fn try_execute_cbo_hybrid_search(
     // - RLS / non-admin caller has a BM25 leg (prevents cross-tenant IDF side-channel & starvation!)
     // - In-memory FullTextIndex is incomplete (`!ft_is_complete`: capped > 250k, field truncated > 2 KiB,
     //   multi-message span, or doc_count != corpus_rows — `TRA-11`)!
-    // - Mixed vector widths are present so exact `vector_leg_coverage` metadata is computed!
+    // - Replicated apply at level 3 skips local vector indexes so replicas evaluate identical rows!
     let use_index_first = !hp.push_prefilter
-        && !has_other_vector_widths
+        && !skip_local_vector_index
         && !matches!(hp.strategy, HybridSearchStrategy::FullScanFallback)
         && needed_k <= DEFAULT_HYBRID_MAX_OVERFETCH
         && !lww_dedup
@@ -132003,6 +132010,9 @@ fn try_execute_cbo_hybrid_search(
             } else {
                 need_prefilter_fallback = true;
             }
+        }
+        if !need_prefilter_fallback && spec.query_vector.is_some() {
+            qctx.exec_stats.note_vector_index_answer();
         }
     }
 

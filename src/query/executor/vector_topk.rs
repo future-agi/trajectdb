@@ -75,7 +75,6 @@ pub(super) struct Snapshot {
     key_ring: Option<crate::crypto::aead::KeyRing>,
     eval_lsm_snap: Option<crate::storage::eval_lsm::EvalLsmLinkedSnapshot>,
     ivf: Option<Arc<IvfVectorIndex>>,
-    has_other_vector_widths: bool,
 }
 
 #[derive(Clone)]
@@ -666,7 +665,13 @@ impl Snapshot {
         } else {
             None
         };
-        let ivf = if !lww && mem.is_empty() && spec.kind == HybridQueryKind::VectorOnly {
+        let skip_local_index = crate::cluster::apply_level::forwarded_apply_level()
+            .is_some_and(|l| l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS);
+        let ivf = if !skip_local_index
+            && !lww
+            && mem.is_empty()
+            && spec.kind == HybridQueryKind::VectorOnly
+        {
             guard.indexes.read().ok().and_then(|idx| {
                 if segments
                     .iter()
@@ -692,13 +697,6 @@ impl Snapshot {
         } else {
             None
         };
-        let has_other_vector_widths = spec.query_vector.as_deref().is_some_and(|qv| {
-            guard.config.disable_inmem_secondary_indexes
-                || guard.indexes.read().ok().is_some_and(|idx| {
-                    idx.vector_partitions.keys().any(|&d| d != qv.len())
-                        || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
-                })
-        });
         Ok(Self {
             segments,
             mem,
@@ -708,7 +706,6 @@ impl Snapshot {
             key_ring,
             eval_lsm_snap,
             ivf,
-            has_other_vector_widths,
         })
     }
 
@@ -869,6 +866,17 @@ impl Snapshot {
         qctx: &QueryExecutionContext,
         start: Instant,
     ) -> Result<QueryResult> {
+        let mut replicated_qctx;
+        let qctx = if crate::cluster::apply_level::forwarded_apply_level()
+            .is_some_and(|l| l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS)
+            && qctx.deadline.is_some()
+        {
+            replicated_qctx = qctx.clone();
+            replicated_qctx.deadline = None;
+            &replicated_qctx
+        } else {
+            qctx
+        };
         let k = stmt.offset.saturating_add(stmt.limit.unwrap()).max(1);
         let metric = spec.vector_metric.unwrap();
         let qvec = spec.query_vector.as_deref().unwrap();
@@ -1141,6 +1149,7 @@ impl Snapshot {
                 visible_mismatched_widths.borrow_mut().clear();
             }
         }
+        let mut index_answered = false;
         let (ranked, scanned) = if let Some(found) = windowed {
             found
         } else {
@@ -1155,8 +1164,7 @@ impl Snapshot {
             let mut lexical = BinaryHeap::new();
             let mut vectors_charged = 0usize;
             let mut lexical_charged = 0usize;
-            let mut restrict = if !self.has_other_vector_widths
-                && !nulls_first
+            let mut restrict = if !nulls_first
                 && stmt.where_clause.is_none()
                 && policies.is_empty()
                 && stmt.order_by.len() == 1
@@ -1216,6 +1224,10 @@ impl Snapshot {
                     Ok(())
                 })?;
                 if restrict.is_none() || vectors.len() >= k {
+                    if restrict.is_some() {
+                        index_answered = true;
+                        qctx.exec_stats.note_vector_index_answer();
+                    }
                     break scanned;
                 }
                 qctx.release_memory(vectors_charged);
@@ -1283,7 +1295,7 @@ impl Snapshot {
                 dims_list.join(", ")
             )));
         }
-        let extra_json = if matched_w > 0 && mismatched_w > 0 {
+        let extra_json = if !index_answered && matched_w > 0 && mismatched_w > 0 {
             let total_with_vec = matched_w.saturating_add(mismatched_w);
             let mut meta = std::collections::BTreeMap::new();
             meta.insert(
@@ -2077,28 +2089,25 @@ mod rrf_window_tests {
             db.ingest_span(sp).unwrap();
         }
         db.flush().unwrap();
-        let _ = db.build_ivf_vector_index(
+        db.build_ivf_vector_index(
             &ivf_items,
             &IvfBuildConfig {
+                dim: 8,
                 nlist: 4,
                 ..IvfBuildConfig::default()
             },
-        );
+        )
+        .unwrap();
 
-        // 1. Vector-only SQL query via vector_topk (where IVF restrict would otherwise run).
+        // 1. Vector-only SQL query via vector_topk: the 8D IVF index answers directly, so no
+        // partial-scan coverage metadata is fabricated.
         let mixed_vec = db
             .query("SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
             .unwrap();
         assert_eq!(mixed_vec.rows.len(), 5);
-        let cov = mixed_vec
-            .extra_json
-            .as_ref()
-            .and_then(|j| j.get("vector_leg_coverage"))
-            .and_then(|v| v.as_str());
-        assert_eq!(
-            cov,
-            Some("vector leg covered 20 of 40 rows"),
-            "mixed-width store with IVF must still populate vector_leg_coverage, got {:?}",
+        assert!(
+            mixed_vec.extra_json.is_none(),
+            "index-answered vector-only query must not report partial coverage, got {:?}",
             mixed_vec.extra_json
         );
 
@@ -2121,5 +2130,177 @@ mod rrf_window_tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level_3_entry_ignores_local_index() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_VECTOR_RANK_READS_ROWS};
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+        let make_db = |tag: &str, attach_skewed_ivf: bool, max_query_ms: Option<u64>| {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_vec_l3_idx_{tag}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.max_query_ms = max_query_ms;
+            let db = TrajectDb::open(cfg).unwrap();
+            for tbl in ["t1", "t2", "t3"] {
+                db.query(&format!(
+                    "CREATE TABLE {tbl} (name String) ENGINE = MergeTree ORDER BY name"
+                ))
+                .unwrap();
+            }
+
+            let mut ivf_items = Vec::with_capacity(300);
+            for i in 0..300usize {
+                let mut emb = vec![0.0f32; 8];
+                emb[0] = 1.0;
+                emb[1] = (i as f32) * 0.02;
+                let sp = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: format!("sp_{i:03}"),
+                    start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000,
+                    end_ns: 1_700_000_000_000_000_500 + (i as u64) * 1_000,
+                    embedding: Some(emb.clone()),
+                    ..Span::default()
+                };
+                if attach_skewed_ivf {
+                    // Give the true nearest span (sp_000) an antipodal far vector in the local
+                    // IVF index so index-restricted top-k (64 candidates out of 300) omits sp_000.
+                    let ivf_vec = if i == 0 {
+                        vec![-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                    } else {
+                        emb
+                    };
+                    ivf_items.push(IvfVectorItem {
+                        trace_id: sp.trace_id,
+                        span_id: sp.span_id,
+                        vector: ivf_vec,
+                        tenant_id: String::new(),
+                    });
+                }
+                db.ingest_span(sp).unwrap();
+            }
+            for tbl in ["t1", "t2", "t3"] {
+                let vals: Vec<String> = (0..300).map(|i| format!("('sp_{i:03}')")).collect();
+                db.query(&format!("INSERT INTO {tbl} (name) VALUES {}", vals.join(",")))
+                    .unwrap();
+            }
+            db.flush().unwrap();
+            if attach_skewed_ivf {
+                db.build_ivf_vector_index(
+                    &ivf_items,
+                    &IvfBuildConfig {
+                        dim: 8,
+                        nlist: 4,
+                        ..IvfBuildConfig::default()
+                    },
+                )
+                .unwrap();
+            }
+            (dir, db)
+        };
+
+        let remaining = |db: &TrajectDb, tbl: &str| -> Vec<String> {
+            let res = db
+                .query(&format!("SELECT name FROM {tbl} ORDER BY name ASC"))
+                .unwrap();
+            res.rows
+                .iter()
+                .filter_map(|r| r.first().and_then(|v| v.as_str()).map(str::to_string))
+                .collect()
+        };
+
+        let (dir_a, db_a) = make_db("plain", false, None);
+        let (dir_b, db_b) = make_db("skewed", true, None);
+
+        // Levels 1 and 2: local index still answers (matching v1.13.2), so db_a deletes sp_000 &
+        // sp_001 while db_b's skewed index deletes sp_001 & sp_002 (different rows).
+        for (lvl, tbl) in [(1u32, "t1"), (2u32, "t2")] {
+            let sql = format!(
+                "DELETE FROM {tbl} WHERE name IN (SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 2)"
+            );
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 10 + lvl as u64, || {
+                let _s = ApplyLevelScope::enter(lvl);
+                db_a.query_as_role_replicated_apply(&sql, None).unwrap();
+            });
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 20 + lvl as u64, || {
+                let _s = ApplyLevelScope::enter(lvl);
+                db_b.query_as_role_replicated_apply(&sql, None).unwrap();
+            });
+            let rem_a = remaining(&db_a, tbl);
+            let rem_b = remaining(&db_b, tbl);
+            assert_ne!(
+                rem_a, rem_b,
+                "level {lvl}: skewed local IVF index must keep v1.13.2 index behaviour"
+            );
+            assert!(!rem_a.contains(&"sp_000".to_string()));
+            assert!(rem_b.contains(&"sp_000".to_string()));
+        }
+
+        // Reopen db_b with an expired query deadline (`max_query_ms = Some(0)`) to verify that
+        // level-3 replicated apply both ignores the local IVF index AND does not abort its full
+        // scan on node-local query deadlines.
+        drop(db_b);
+        let mut tight_cfg = DbConfig::new(&dir_b);
+        tight_cfg.enable_query_cache = false;
+        tight_cfg.max_query_ms = Some(0);
+        let db_b_tight = TrajectDb::open(tight_cfg).unwrap();
+
+        let sql_l3 = "DELETE FROM t3 WHERE name IN (SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 2)";
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 30, || {
+            let _s = ApplyLevelScope::enter(LEVEL_VECTOR_RANK_READS_ROWS);
+            db_a.query_as_role_replicated_apply(sql_l3, None).unwrap();
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, || {
+            let _s = ApplyLevelScope::enter(LEVEL_VECTOR_RANK_READS_ROWS);
+            db_b_tight.query_as_role_replicated_apply(sql_l3, None).unwrap();
+        });
+        drop(db_b_tight);
+        let mut read_cfg = DbConfig::new(&dir_b);
+        read_cfg.enable_query_cache = false;
+        read_cfg.max_query_ms = None;
+        let db_b = TrajectDb::open(read_cfg).unwrap();
+
+        let rem_a3 = remaining(&db_a, "t3");
+        let rem_b3 = remaining(&db_b, "t3");
+        assert_eq!(
+            rem_a3, rem_b3,
+            "level 3 replicated apply must ignore local IVF index and delete identical rows"
+        );
+        assert!(!rem_b3.contains(&"sp_000".to_string()));
+        assert!(!rem_b3.contains(&"sp_001".to_string()));
+        assert!(rem_b3.contains(&"sp_002".to_string()));
+
+        // Direct query (outside replicated apply) on db_b still uses the attached IVF index.
+        let direct_qctx = QueryExecutionContext::default();
+        let direct_stmt = crate::query::parser::parse_query(
+            "SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 2",
+        )
+        .unwrap();
+        let direct_res = crate::query::executor::execute_statement_with_ctx(
+            &db_b,
+            direct_stmt,
+            None,
+            "__default__",
+            &direct_qctx,
+        )
+        .unwrap();
+        assert_eq!(direct_res.rows.len(), 2);
+        assert_eq!(
+            direct_qctx.exec_stats.vector_index_answers(),
+            1,
+            "direct query outside replicated apply must still use IVF index"
+        );
+
+        drop(db_a);
+        drop(db_b);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }
