@@ -192,7 +192,7 @@ fn query_shifted(db: &TrajectDb, table: &str, id: i64) -> String {
 /// across a full restart.
 #[test]
 fn e2e_all_voters_upgraded_cluster_adopts_apply_level_2_and_persists_across_restart() {
-    assert_eq!(APPLY_LEVEL_MAX, 2);
+    assert!(APPLY_LEVEL_MAX >= 2);
     let dir = make_temp_dir("all_upgraded");
     let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
 
@@ -231,7 +231,7 @@ fn e2e_all_voters_upgraded_cluster_adopts_apply_level_2_and_persists_across_rest
         );
     }
 
-    // Stop all 3 nodes and verify `apply_level.state` persisted `active_level=2`.
+    // Stop all 3 nodes and verify `apply_level.state` persisted `active_level={APPLY_LEVEL_MAX}`.
     for n in nodes.drain(..).flatten() {
         n.stop();
     }
@@ -245,17 +245,17 @@ fn e2e_all_voters_upgraded_cluster_adopts_apply_level_2_and_persists_across_rest
         assert_eq!(
             fs::read_to_string(&state_path).expect("read apply_level.state"),
             encode_apply_level_state(APPLY_LEVEL_MAX),
-            "node {id} must persist active_level=2"
+            "node {id} must persist active_level={APPLY_LEVEL_MAX}"
         );
     }
 
-    // Restart all 3 nodes and verify adopted apply level 2 survives restart.
+    // Restart all 3 nodes and verify adopted apply level survives restart.
     for &(id, ref addr) in &addrs {
         let (node, db) = spawn_replica(&dir, id, addr, &addrs, None, false);
         assert_eq!(
             node.shard_status(0).expect("reopened status").apply_level,
             APPLY_LEVEL_MAX,
-            "node {id} must restore apply_level=2 on restart"
+            "node {id} must restore apply_level={APPLY_LEVEL_MAX} on restart"
         );
         nodes.push(Some(node));
         dbs.push(Some(db));

@@ -1817,8 +1817,16 @@ impl SyncedEpisode {
                     task_instruction: String::new(),
                     vla_latency_ms: 0.0,
                     safety_interlock_triggered: false,
-                    battery_pct: f32::NAN,
-                    thermal_c: f32::NAN,
+                    battery_pct: if crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active() {
+                        100.0
+                    } else {
+                        f32::NAN
+                    },
+                    thermal_c: if crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active() {
+                        35.0
+                    } else {
+                        f32::NAN
+                    },
                     reward: None,
                     is_terminal: false,
                     attributes,

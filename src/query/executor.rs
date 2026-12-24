@@ -4945,7 +4945,11 @@ fn enforce_statement_privileges(
             | Statement::ShowStreamSources { .. }
             | Statement::ShowCdcSinks { .. }
     );
-    if needs_admin && !role.can_admin {
+    if (needs_admin
+        || (matches!(stmt, Statement::HybridSearch { .. })
+            && crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active()))
+        && !role.can_admin
+    {
         return Err(DbError::InvalidArgument(format!(
             "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
         )));
@@ -46740,7 +46744,10 @@ fn execute_select_leaf_inner(
 
                 // Zero-RowMap exact corpus-wide (or tenant RLS-scoped) Okapi BM25 Top-K fast path
                 // for custom tables (`ORDER BY BM25_SCORE(col, 'query') DESC LIMIT k`).
-                if (!rls_applies_to_custom || stmt.from_column_aliases.is_empty())
+                let legacy_bm25_rls =
+                    crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active();
+                if (!rls_applies_to_custom
+                    || (!legacy_bm25_rls && stmt.from_column_aliases.is_empty()))
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -47651,7 +47658,10 @@ fn execute_select_leaf_inner(
                         });
                     }
                 }
-                if stmt.joins.is_empty() {
+                if stmt.joins.is_empty()
+                    && (!rls_applies_to_custom
+                        || !crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active())
+                {
                     if rls_applies_to_custom {
                         let ct_push_rls: &[RlsPolicy] = if stmt.from_column_aliases.is_empty() {
                             &rls_policies
@@ -131235,7 +131245,12 @@ fn try_execute_cbo_hybrid_search(
     // Snapshot storage handles under `db.inner.read()` and release the lock before
     // evaluating any WHERE/correlated-subquery predicates so inner queries cannot
     // re-enter `db.inner.read()` while a writer is queued on `std::sync::RwLock`.
-    let rls_active = !rls_policies.is_empty();
+    let legacy_bm25_rls = crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active();
+    let rls_active = if legacy_bm25_rls {
+        !caller_is_admin || !rls_policies.is_empty()
+    } else {
+        !rls_policies.is_empty()
+    };
     let (
         segments_snap,
         mem_snap_all,
@@ -131330,6 +131345,10 @@ fn try_execute_cbo_hybrid_search(
         .as_deref()
         .is_some_and(|c| !c.eq_ignore_ascii_case("embedding"))
         || (matches!(spec.kind, HybridQueryKind::HybridRrf) && !spec.descending)
+        || (legacy_bm25_rls
+            && rls_active
+            && stmt.where_clause.is_some()
+            && matches!(spec.kind, HybridQueryKind::Bm25Only | HybridQueryKind::HybridRrf))
     {
         return Ok(None);
     }

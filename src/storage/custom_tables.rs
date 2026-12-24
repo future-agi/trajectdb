@@ -30603,6 +30603,9 @@ impl CustomTableStore {
         };
         let col_def_name = state.schema.columns[col_idx].name.clone();
         if need_lww || has_rls {
+            if crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active() {
+                return Ok(None);
+            }
             drop(guard);
             let single_col = [col_def_name.clone()];
             let needed = if rls_scope.and_then(|s| s.row_filter).is_some() {
@@ -30772,6 +30775,9 @@ impl CustomTableStore {
         };
         let col_def_name = state.schema.columns[col_idx].name.clone();
         if need_lww || has_rls {
+            if crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active() {
+                return Ok(None);
+            }
             drop(guard);
             let single_col = [col_def_name.clone()];
             let stats_needed = if rls_scope.and_then(|s| s.row_filter).is_some() {

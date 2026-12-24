@@ -51811,6 +51811,72 @@ fn is_reserved_mcap_attr_key(k: &str) -> bool {
         || crate::model::ids::is_internal_raw_id_attr(k)
 }
 
+fn sanitize_mcap_json_value_legacy_l2(v: JsonValue) -> Option<JsonValue> {
+    const MAX_MCAP_JSON_STRING_BYTES: usize = 4_096;
+    const MAX_MCAP_JSON_ARRAY_LEN: usize = 64;
+    match v {
+        JsonValue::Float(f) if f.is_finite() => Some(JsonValue::Float(f)),
+        JsonValue::Int(i) => Some(JsonValue::Int(i)),
+        JsonValue::Bool(b) => Some(JsonValue::Bool(b)),
+        JsonValue::String(s) => {
+            if s.len() > MAX_MCAP_JSON_STRING_BYTES
+                || s.starts_with(ATTR_CDC_STR_PREFIX)
+                || s.starts_with(ATTR_CDC_JSON_PREFIX)
+            {
+                None
+            } else {
+                Some(JsonValue::String(s))
+            }
+        }
+        JsonValue::Array(arr) => {
+            let mut clean = Vec::with_capacity(arr.len().min(MAX_MCAP_JSON_ARRAY_LEN));
+            for item in arr.into_iter().take(MAX_MCAP_JSON_ARRAY_LEN) {
+                match item {
+                    JsonValue::Float(f) if f.is_finite() => clean.push(JsonValue::Float(f)),
+                    JsonValue::Int(i) => clean.push(JsonValue::Int(i)),
+                    JsonValue::Bool(b) => clean.push(JsonValue::Bool(b)),
+                    JsonValue::String(s)
+                        if s.len() <= MAX_MCAP_JSON_STRING_BYTES
+                            && !s.starts_with(ATTR_CDC_STR_PREFIX)
+                            && !s.starts_with(ATTR_CDC_JSON_PREFIX) =>
+                    {
+                        clean.push(JsonValue::String(s));
+                    }
+                    _ => {}
+                }
+            }
+            Some(JsonValue::Array(clean))
+        }
+        _ => None,
+    }
+}
+
+fn extract_mcap_json_metrics_legacy_l2(payload: &[u8], attrs: &mut BTreeMap<String, JsonValue>) {
+    const MAX_MCAP_JSON_KEYS: usize = 64;
+    let Ok(s) = std::str::from_utf8(payload) else {
+        return;
+    };
+    let trimmed = s.trim();
+    if !trimmed.starts_with('{') {
+        return;
+    }
+    if let Ok(JsonValue::Object(map)) = crate::codec::json::parse(trimmed) {
+        let mut extracted = 0usize;
+        for (k, v) in map {
+            if extracted >= MAX_MCAP_JSON_KEYS || attrs.len() >= MAX_MCAP_JSON_KEYS {
+                break;
+            }
+            if k.len() > 128 || is_reserved_mcap_attr_key(&k) {
+                continue;
+            }
+            if let Some(clean_v) = sanitize_mcap_json_value_legacy_l2(v) {
+                attrs.insert(k, clean_v);
+                extracted += 1;
+            }
+        }
+    }
+}
+
 fn sanitize_mcap_json_value_depth(v: JsonValue, depth: usize) -> (Option<JsonValue>, bool) {
     const MAX_MCAP_JSON_STRING_BYTES: usize = 65_536;
     const MAX_MCAP_JSON_ARRAY_LEN: usize = 4_096;
@@ -55354,6 +55420,15 @@ impl TrajectDb {
         max_skew_ns: u64,
         trace_id: Option<TraceId>,
     ) -> Result<JsonValue> {
+        if crate::cluster::apply_level::legacy_mcap_and_bm25_rls_active() {
+            return self.ingest_mcap_bytes_with_trace_id_legacy_l2(
+                mcap_bytes,
+                tenant_id,
+                master_channel,
+                max_skew_ns,
+                trace_id,
+            );
+        }
         self.ensure_writable()?;
         const MAX_INGEST_MCAP_FRAMES: usize = 100_000;
         const MAX_INGEST_MCAP_BYTES: usize = 64 * 1024 * 1024;
@@ -55884,6 +55959,194 @@ impl TrajectDb {
         out.insert(
             "topic_sample_spans_ingested".into(),
             JsonValue::Int(topic_sample_spans_ingested as i64),
+        );
+        out.insert(
+            "total_master_frames".into(),
+            JsonValue::Int(synced.stats.total_master_frames as i64),
+        );
+        out.insert(
+            "emitted_frames".into(),
+            JsonValue::Int(synced.stats.emitted_frames as i64),
+        );
+        out.insert(
+            "complete_frames".into(),
+            JsonValue::Int(synced.stats.complete_frames as i64),
+        );
+        out.insert(
+            "sensor_frames_ingested".into(),
+            JsonValue::Int(sensor_frames_ingested as i64),
+        );
+        out.insert(
+            "spans_ingested".into(),
+            JsonValue::Int(spans_ingested as i64),
+        );
+        out.insert("per_topic".into(), JsonValue::Object(per_topic));
+        Ok(JsonValue::Object(out))
+    }
+
+    fn ingest_mcap_bytes_with_trace_id_legacy_l2(
+        &self,
+        mcap_bytes: &[u8],
+        tenant_id: &str,
+        master_channel: Option<&str>,
+        max_skew_ns: u64,
+        trace_id: Option<TraceId>,
+    ) -> Result<JsonValue> {
+        self.ensure_writable()?;
+        const MAX_INGEST_MCAP_FRAMES: usize = 100_000;
+        let tenant = tenant_id.trim();
+        if tenant.is_empty() || tenant.len() > 256 {
+            return Err(DbError::InvalidArgument(
+                "tenant_id must be 1..=256 bytes for MCAP ingest".into(),
+            ));
+        }
+        self.enforce_geo_residency_for_tenants(&[tenant.to_string()])?;
+        let episode = crate::ingest::mcap::read_mcap(mcap_bytes)?;
+        let mut active_channels: HashSet<u16> = HashSet::with_capacity(episode.channels.len());
+        let mut channel_msg_counts: HashMap<u16, usize> =
+            HashMap::with_capacity(episode.channels.len());
+        for m in &episode.messages {
+            active_channels.insert(m.channel_id);
+            *channel_msg_counts.entry(m.channel_id).or_insert(0) += 1;
+        }
+        let master_topic = match master_channel.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ch) => ch.to_string(),
+            None => episode
+                .channels
+                .values()
+                .find(|ch| active_channels.contains(&ch.id))
+                .or_else(|| episode.channels.values().next())
+                .map(|ch| ch.topic.clone())
+                .ok_or_else(|| {
+                    DbError::InvalidArgument("MCAP recording contains no channels".into())
+                })?,
+        };
+        let master_frame_count: usize = episode
+            .channels
+            .values()
+            .filter(|ch| ch.topic == master_topic)
+            .map(|ch| channel_msg_counts.get(&ch.id).copied().unwrap_or(0))
+            .sum();
+        if master_frame_count > MAX_INGEST_MCAP_FRAMES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "MCAP recording master channel frame count ({master_frame_count}) exceeds MAX_INGEST_MCAP_FRAMES ({MAX_INGEST_MCAP_FRAMES})"
+            )));
+        }
+        let sync_cfg = crate::ingest::mcap::AsofSyncConfig::new(master_topic.clone(), max_skew_ns);
+        let synced = crate::ingest::mcap::sync_multi_sensor_episode(&episode, &sync_cfg)?;
+        if synced.frames.len() > MAX_INGEST_MCAP_FRAMES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "MCAP synced frame count ({}) exceeds MAX_INGEST_MCAP_FRAMES ({MAX_INGEST_MCAP_FRAMES})",
+                synced.frames.len()
+            )));
+        }
+        let trace_id = trace_id.unwrap_or_else(TraceId::new_random);
+        let episode_id = format!("mcap_{}", &trace_id.to_hex()[..16]);
+        let embodiment_id = if !episode.header.profile.is_empty() {
+            episode.header.profile.clone()
+        } else {
+            "mcap_robot".to_string()
+        };
+        let mut sensor_frames =
+            synced.to_sensor_frames(&embodiment_id, &episode_id, trace_id, 10.0);
+        let mut spans: Vec<Span> = Vec::with_capacity(synced.frames.len());
+        for (sf, synced_frame) in sensor_frames.iter_mut().zip(synced.frames.iter()) {
+            extract_mcap_json_metrics_legacy_l2(&synced_frame.master_payload, &mut sf.attributes);
+            for sample in synced_frame.sensors.values() {
+                extract_mcap_json_metrics_legacy_l2(&sample.payload, &mut sf.attributes);
+            }
+            sf.attributes
+                .insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
+            sf.attributes
+                .insert("project_id".into(), JsonValue::String(tenant.to_string()));
+            if sf
+                .attributes
+                .get("human_disengagement")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                sf.safety_interlock_triggered = true;
+            }
+            if let Some(arr) = sf
+                .attributes
+                .get("ego_position_xyz")
+                .and_then(|v| v.as_array())
+                && arr.len() >= 3
+                && let (Some(x), Some(y), Some(z)) =
+                    (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+            {
+                sf.ee_pose[0] = x;
+                sf.ee_pose[1] = y;
+                sf.ee_pose[2] = z;
+            }
+            let mut sp = Span {
+                trace_id,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Custom,
+                name: format!("mcap_frame_{}", synced_frame.frame_index),
+                ..Span::default()
+            };
+            sp.step_index = synced_frame.frame_index;
+            sp.embodiment_id = embodiment_id.clone();
+            sp.start_ns = synced_frame.master_timestamp_ns;
+            sp.end_ns = synced_frame.master_timestamp_ns;
+            sp.attributes = sf.attributes.clone();
+            sp.attributes
+                .insert("episode_id".into(), JsonValue::String(episode_id.clone()));
+            if let Some(ttc) = sp
+                .attributes
+                .get("ttc_sec")
+                .and_then(|v| v.as_f64())
+                && !sp.attributes.contains_key("ttc_s")
+            {
+                sp.attributes.insert("ttc_s".into(), JsonValue::Float(ttc));
+            }
+            spans.push(sp);
+        }
+        let sensor_frames_ingested = sensor_frames.len();
+        for sf in sensor_frames {
+            self.put_sensor_frame(sf)?;
+        }
+        let spans_ingested = if spans.is_empty() {
+            0
+        } else {
+            self.ingest_spans(spans)?.len()
+        };
+        let mut per_topic = BTreeMap::new();
+        for (topic, metrics) in &synced.stats.per_topic {
+            let mut tm = BTreeMap::new();
+            tm.insert(
+                "matched_frames".into(),
+                JsonValue::Int(metrics.matched_frames as i64),
+            );
+            tm.insert(
+                "missing_frames".into(),
+                JsonValue::Int(metrics.missing_frames as i64),
+            );
+            tm.insert(
+                "mean_abs_skew_ns".into(),
+                JsonValue::Float(metrics.mean_abs_skew_ns),
+            );
+            tm.insert(
+                "max_abs_skew_ns".into(),
+                JsonValue::Int(metrics.max_abs_skew_ns as i64),
+            );
+            per_topic.insert(topic.clone(), JsonValue::Object(tm));
+        }
+        let mut out = BTreeMap::new();
+        out.insert("episode_id".into(), JsonValue::String(episode_id));
+        out.insert("trace_id".into(), JsonValue::String(trace_id.to_hex()));
+        out.insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
+        out.insert("profile".into(), JsonValue::String(episode.header.profile));
+        out.insert("library".into(), JsonValue::String(episode.header.library));
+        out.insert("master_topic".into(), JsonValue::String(master_topic));
+        out.insert(
+            "channels_count".into(),
+            JsonValue::Int(episode.channels.len() as i64),
+        );
+        out.insert(
+            "messages_count".into(),
+            JsonValue::Int(episode.messages.len() as i64),
         );
         out.insert(
             "total_master_frames".into(),
