@@ -21778,6 +21778,120 @@ pub(crate) type EdgeSyncStoredBlobLen<'a> = &'a dyn Fn(&Hash256) -> EdgeSyncResu
 /// Return value of [`apply_deferred_span_refs_local`]: `(pii_redactions_added, sdag_links)`.
 type EdgeSyncLocalApplyOut = (u64, Vec<(Hash256, Vec<u8>)>);
 
+/// Per-push remote object-store failure memory so a bucket outage during an edge-sync push
+/// (e.g. 50 new turns) fails at most once instead of waiting on every turn, while a single
+/// damaged `.tidx` avoids re-running directory refreshes on every miss yet still serves healthy
+/// already-loaded packs and legacy `.blk` objects.
+#[derive(Default)]
+struct EdgeSyncRemoteState {
+    transport_err: std::cell::RefCell<Option<(u16, String)>>,
+    refresh_err: std::cell::RefCell<Option<(u16, String)>>,
+}
+
+impl EdgeSyncRemoteState {
+    fn is_transport_error(err: &crate::error::DbError) -> bool {
+        matches!(
+            err,
+            crate::error::DbError::Storage(_)
+                | crate::error::DbError::Timeout(_)
+                | crate::error::DbError::Io(_)
+                | crate::error::DbError::ResourceExhausted(_)
+        )
+    }
+
+    fn record_refresh_error(&self, err: &crate::error::DbError) {
+        let pair = (err.http_status(), err.to_string());
+        if self.refresh_err.borrow().is_none() {
+            *self.refresh_err.borrow_mut() = Some(pair.clone());
+        }
+        if Self::is_transport_error(err) && self.transport_err.borrow().is_none() {
+            *self.transport_err.borrow_mut() = Some(pair);
+        }
+    }
+
+    fn record_direct_error(&self, err: &crate::error::DbError) {
+        if Self::is_transport_error(err) {
+            let pair = (err.http_status(), err.to_string());
+            if self.transport_err.borrow().is_none() {
+                *self.transport_err.borrow_mut() = Some(pair.clone());
+            }
+            if self.refresh_err.borrow().is_none() {
+                *self.refresh_err.borrow_mut() = Some(pair);
+            }
+        }
+    }
+
+    fn read_remote_blob(
+        &self,
+        merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+        h: Hash256,
+        max_bytes: usize,
+        missing_is_normal: bool,
+    ) -> EdgeSyncResult<Option<Vec<u8>>> {
+        if let Some(ref te) = *self.transport_err.borrow() {
+            return if missing_is_normal {
+                Ok(None)
+            } else {
+                Err(te.clone())
+            };
+        }
+        let allow_refresh = self.refresh_err.borrow().is_none();
+        match merkle.probe_blob_remote_only_capped(h, max_bytes, allow_refresh, true) {
+            crate::storage::merkle_dag::RemoteBlobProbe::Found(bytes) => Ok(Some(bytes)),
+            crate::storage::merkle_dag::RemoteBlobProbe::NotFound => {
+                if missing_is_normal {
+                    Ok(None)
+                } else if let Some(ref re) = *self.refresh_err.borrow() {
+                    Err(re.clone())
+                } else {
+                    Ok(None)
+                }
+            }
+            crate::storage::merkle_dag::RemoteBlobProbe::NotFoundAfterRefreshErr(e) => {
+                self.record_refresh_error(&e);
+                if missing_is_normal {
+                    Ok(None)
+                } else {
+                    Err((e.http_status(), e.to_string()))
+                }
+            }
+            crate::storage::merkle_dag::RemoteBlobProbe::Error(e) => {
+                self.record_direct_error(&e);
+                if missing_is_normal && e.http_status() >= 500 {
+                    Ok(None)
+                } else {
+                    Err((e.http_status(), e.to_string()))
+                }
+            }
+        }
+    }
+
+    fn probe_remote_blob_len(
+        &self,
+        merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+        h: Hash256,
+    ) -> EdgeSyncResult<Option<usize>> {
+        if let Some(ref te) = *self.transport_err.borrow() {
+            return Err(te.clone());
+        }
+        let allow_refresh = self.refresh_err.borrow().is_none();
+        match merkle.blob_raw_len_remote_only(h, allow_refresh) {
+            Ok(Some(len)) => Ok(Some(len as usize)),
+            Ok(None) => {
+                if let Some(ref re) = *self.refresh_err.borrow() {
+                    Err(re.clone())
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(e) => {
+                self.record_refresh_error(&e);
+                Err((e.http_status(), e.to_string()))
+            }
+        }
+    }
+}
+
 /// Verified metadata extracted by coordinator-side edge-sync resolution so each recipe,
 /// Merkle node, and referenced chunk can be placed on shards holding the spans/memories that
 /// reference them for independent shard-side verification and O(unique items) direct interning.
@@ -21868,6 +21982,9 @@ struct EdgeSyncBlobRefs<'a> {
     enforce_read_budget: bool,
     stored: Option<EdgeSyncStoredChunk<'a>>,
     stored_blob_len: Option<EdgeSyncStoredBlobLen<'a>>,
+    stored_local: Option<EdgeSyncStoredChunk<'a>>,
+    stored_local_blob_len: Option<EdgeSyncStoredBlobLen<'a>>,
+    stored_optional: Option<EdgeSyncStoredChunk<'a>>,
 }
 
 impl<'a> EdgeSyncBlobRefs<'a> {
@@ -21909,12 +22026,61 @@ impl<'a> EdgeSyncBlobRefs<'a> {
             enforce_read_budget: true,
             stored,
             stored_blob_len: None,
+            stored_local: None,
+            stored_local_blob_len: None,
+            stored_optional: None,
         }
     }
 
     fn with_stored_blob_len(mut self, probe: Option<EdgeSyncStoredBlobLen<'a>>) -> Self {
         self.stored_blob_len = probe;
         self
+    }
+
+    fn with_local_and_optional_probes(
+        mut self,
+        stored_local: Option<EdgeSyncStoredChunk<'a>>,
+        stored_local_blob_len: Option<EdgeSyncStoredBlobLen<'a>>,
+        stored_optional: Option<EdgeSyncStoredChunk<'a>>,
+    ) -> Self {
+        self.stored_local = stored_local;
+        self.stored_local_blob_len = stored_local_blob_len;
+        self.stored_optional = stored_optional;
+        self
+    }
+
+    fn read_stored_local(&self, h: &Hash256) -> EdgeSyncResult<Option<Vec<u8>>> {
+        if let Some(read_local) = self.stored_local {
+            read_local(h)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_stored_optional(&self, h: &Hash256) -> EdgeSyncResult<Option<Vec<u8>>> {
+        if let Some(read_opt) = self.stored_optional {
+            read_opt(h)
+        } else if let Some(read) = self.stored {
+            read(h)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn has_local_blob_or_recipe(&self, h: &Hash256) -> EdgeSyncResult<bool> {
+        let rk = edge_blob_recipe_key(*h);
+        if let Some(len_local) = self.stored_local_blob_len {
+            if len_local(h)?.is_some() || len_local(&rk)?.is_some() {
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if let Some(read_local) = self.stored_local
+            && (read_local(h)?.is_some() || read_local(&rk)?.is_some())
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn with_read_budget_enforced(mut self, enforce: bool) -> Self {
@@ -22161,12 +22327,8 @@ impl EdgeSyncBlobRefs<'_> {
     /// Charges EVERY unique stored single-chunk blob read unconditionally before hashing
     /// (`MAX_EDGE_SYNC_TOTAL_RECIPE_BYTES` / `MAX_EDGE_SYNC_LARGE_CHUNK_RECIPE_BYTES`).
     fn read_blob_uncached(&mut self, h: &Hash256) -> EdgeSyncResult<Option<Vec<u8>>> {
-        let parts = if let Some(p) = self.recipes.get(h) {
-            p.clone()
-        } else if self.chunks.contains_key(h) {
-            vec![*h]
-        } else if let Some(read) = self.stored {
-            if let Some(raw) = read(h)? {
+        let verify_single_stored =
+            |this: &mut Self, raw: Vec<u8>| -> EdgeSyncResult<Option<Vec<u8>>> {
                 if raw.len() > MAX_EDGE_SYNC_BLOB_BYTES {
                     return Err((
                         413,
@@ -22174,10 +22336,10 @@ impl EdgeSyncBlobRefs<'_> {
                     ));
                 }
                 if raw.len() > MAX_EDGE_SYNC_SDK_CHUNK_BYTES {
-                    self.large_single_chunk_blobs.insert(*h);
+                    this.large_single_chunk_blobs.insert(*h);
                 }
-                if self.charged_stored_blobs.insert(*h) {
-                    self.charge_recipe_part(raw.len())?;
+                if this.charged_stored_blobs.insert(*h) {
+                    this.charge_recipe_part(raw.len())?;
                 }
                 if crate::crypto::blake3::hash(&raw) != h.0 {
                     return Err((
@@ -22185,10 +22347,11 @@ impl EdgeSyncBlobRefs<'_> {
                         format!("edge sync blob '{}' does not match its chunks", h.to_hex()),
                     ));
                 }
-                return Ok(Some(raw));
-            }
-            if let Some(manifest) = read(&edge_blob_recipe_key(*h))? {
-                let Some((decoded_hash, recipe_parts)) = decode_edge_blob_recipe(&manifest) else {
+                Ok(Some(raw))
+            };
+        let decode_recipe_manifest =
+            |this: &mut Self, manifest: &[u8]| -> EdgeSyncResult<Vec<Hash256>> {
+                let Some((decoded_hash, recipe_parts)) = decode_edge_blob_recipe(manifest) else {
                     return Err((
                         400,
                         format!("stored edge sync blob recipe '{}' is corrupt", h.to_hex()),
@@ -22200,10 +22363,44 @@ impl EdgeSyncBlobRefs<'_> {
                         format!("stored edge sync blob recipe '{}' hash mismatch", h.to_hex()),
                     ));
                 }
-                self.recipes.insert(*h, recipe_parts.clone());
-                recipe_parts
+                this.recipes.insert(*h, recipe_parts.clone());
+                Ok(recipe_parts)
+            };
+
+        let parts = if let Some(p) = self.recipes.get(h) {
+            p.clone()
+        } else if self.chunks.contains_key(h) {
+            vec![*h]
+        } else if let Some(read) = self.stored {
+            // Check local single chunk and local multi-chunk recipe FIRST so a stored multi-chunk
+            // text never touches the remote bucket before checking its local recipe key.
+            let recipe_key = edge_blob_recipe_key(*h);
+            if let Some(raw) = self.read_stored_local(h)? {
+                return verify_single_stored(self, raw);
+            }
+            if let Some(manifest) = self.read_stored_local(&recipe_key)? {
+                decode_recipe_manifest(self, &manifest)?
             } else {
-                return Ok(None);
+                // Neither single chunk nor recipe is local: probe `h` via optional lookup first
+                // (for a multi-chunk text, `h` itself being absent is normal) and always check
+                // `recipe_key` before surfacing any remote refresh error.
+                let mut raw_err: Option<(u16, String)> = None;
+                match self.read_stored_optional(h) {
+                    Ok(Some(raw)) => return verify_single_stored(self, raw),
+                    Ok(None) => {}
+                    Err((code, msg)) if code >= 500 => raw_err = Some((code, msg)),
+                    Err(e) => return Err(e),
+                }
+                match read(&recipe_key) {
+                    Ok(Some(manifest)) => decode_recipe_manifest(self, &manifest)?,
+                    Ok(None) => {
+                        if let Some(e) = raw_err {
+                            return Err(e);
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         } else {
             return Ok(None);
@@ -22331,16 +22528,46 @@ impl EdgeSyncBlobRefs<'_> {
             return Ok(Some(b.len()));
         }
         if let Some(len_fn) = self.stored_blob_len {
-            if let Some(raw_len) = len_fn(h)? {
+            let recipe_key = edge_blob_recipe_key(*h);
+            // Local single chunk and local recipe FIRST (zero remote bucket calls on local hit).
+            if let Some(local_len_fn) = self.stored_local_blob_len
+                && let Some(raw_len) = local_len_fn(h)?
+            {
                 if raw_len > MAX_EDGE_SYNC_SDK_CHUNK_BYTES {
                     self.large_single_chunk_blobs.insert(*h);
                 }
                 self.verified_blob_lens.insert(*h, raw_len);
                 return Ok(Some(raw_len));
             }
-            if let Some(read) = self.stored
-                && let Some(manifest) = read(&edge_blob_recipe_key(*h))?
-            {
+            let local_manifest = self.read_stored_local(&recipe_key)?;
+            let remote_manifest = if local_manifest.is_some() {
+                None
+            } else {
+                match len_fn(h) {
+                    Ok(Some(raw_len)) => {
+                        if raw_len > MAX_EDGE_SYNC_SDK_CHUNK_BYTES {
+                            self.large_single_chunk_blobs.insert(*h);
+                        }
+                        self.verified_blob_lens.insert(*h, raw_len);
+                        return Ok(Some(raw_len));
+                    }
+                    Ok(None) => {
+                        if let Some(read) = self.stored {
+                            read(&recipe_key)?
+                        } else {
+                            None
+                        }
+                    }
+                    // If remote pack listing transiently failed during metadata probe, fall
+                    // through to `verify_utf8_blob` so local/remote recipes and legacy `.blk`
+                    // blobs remain verifiable.
+                    Err((code, _)) if code >= 500 => {
+                        return self.verify_utf8_blob(h);
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            if let Some(manifest) = local_manifest.or(remote_manifest) {
                 let Some((decoded_hash, recipe_parts)) = decode_edge_blob_recipe(&manifest) else {
                     return Err((
                         400,
@@ -22357,17 +22584,28 @@ impl EdgeSyncBlobRefs<'_> {
                 for p in &recipe_parts {
                     let plen = if let Some(&pb) = self.chunks.get(p) {
                         pb.len()
-                    } else if let Some(rl) = len_fn(p)? {
+                    } else if let Some(local_len_fn) = self.stored_local_blob_len
+                        && let Some(rl) = local_len_fn(p)?
+                    {
                         rl
                     } else {
-                        return Err((
-                            400,
-                            format!(
-                                "edge sync references blob '{}' with missing stored chunk '{}'",
-                                h.to_hex(),
-                                p.to_hex()
-                            ),
-                        ));
+                        match len_fn(p) {
+                            Ok(Some(rl)) => rl,
+                            Ok(None) => {
+                                return Err((
+                                    400,
+                                    format!(
+                                        "edge sync references blob '{}' with missing stored chunk '{}'",
+                                        h.to_hex(),
+                                        p.to_hex()
+                                    ),
+                                ));
+                            }
+                            Err((code, _)) if code >= 500 => {
+                                return self.verify_utf8_blob(h);
+                            }
+                            Err(e) => return Err(e),
+                        }
                     };
                     total_len = total_len.saturating_add(plen);
                 }
@@ -22415,19 +22653,39 @@ impl EdgeSyncBlobRefs<'_> {
         // Fast path: if the node metadata is already stored and matches identically, verify caller
         // access & existence on `content_blob` via O(1) metadata probe without re-reading,
         // re-hashing, or charging already-stored ancestor content blobs against this push.
-        if let Some(read) = self.stored
-            && let Some(meta_bytes) = read(&edge_merkle_node_key(node_hash))?
-            && let Some((dh, dp, dcb, drole)) = decode_edge_merkle_node_meta(&meta_bytes)
-            && dh == node_hash
-            && dp == parent
-            && dcb == content_blob
-            && drole == role
-        {
-            let Some(len) = self.check_stored_blob_len_uncharged(&content_blob)? else {
-                return Ok(None);
+        // Because this probe is strictly an optimization for already-stored nodes (where "not
+        // there" is normal for every new node), check local first and treat transient remote
+        // bucket-listing/storage errors as absent so new nodes fall through to direct verification.
+        if self.stored.is_some() {
+            let meta_key = edge_merkle_node_key(node_hash);
+            let meta_opt = match self.read_stored_local(&meta_key)? {
+                Some(b) => Some(b),
+                None => match self.read_stored_optional(&meta_key) {
+                    Ok(v) => v,
+                    Err((code, _)) if code >= 500 => None,
+                    Err(e) => return Err(e),
+                },
             };
-            self.verified_nodes.insert(node_hash);
-            return Ok(Some(len));
+            if let Some(meta_bytes) = meta_opt
+                && let Some((dh, dp, dcb, drole)) = decode_edge_merkle_node_meta(&meta_bytes)
+                && dh == node_hash
+                && dp == parent
+                && dcb == content_blob
+                && drole == role
+            {
+                match self.check_stored_blob_len_uncharged(&content_blob) {
+                    Ok(Some(len)) => {
+                        self.verified_nodes.insert(node_hash);
+                        return Ok(Some(len));
+                    }
+                    Ok(None) => return Ok(None),
+                    Err((code, _))
+                        if code >= 500
+                            && (self.chunks.contains_key(&content_blob)
+                                || self.recipes.contains_key(&content_blob)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
         }
 
         let known_before = self.verified_blob_lens.contains_key(&content_blob);
@@ -22583,14 +22841,37 @@ impl EdgeSyncBlobRefs<'_> {
         Ok(Some(content.len()))
     }
 
-    /// Load or fetch node metadata for `h` (into `self.nodes`).
-    fn load_node_meta(&mut self, h: Hash256) -> EdgeSyncResult<Option<EdgeSyncNodeMeta>> {
+    /// Load or fetch node metadata for `h` (into `self.nodes`), checking local node keys first.
+    /// When `optional` is `true` (deciding whether a `prompt_head_hash` is a Merkle node or a
+    /// direct raw prompt blob/recipe), skip remote lookup if `h` is already present locally as a
+    /// raw blob or recipe, and use the optional remote probe where absence is normal.
+    fn load_node_meta_inner(
+        &mut self,
+        h: Hash256,
+        optional: bool,
+    ) -> EdgeSyncResult<Option<EdgeSyncNodeMeta>> {
         if let Some(n) = self.nodes.get(&h).cloned() {
             return Ok(Some(n));
         }
-        if let Some(read) = self.stored
-            && let Some(meta_bytes) = read(&edge_merkle_node_key(h))?
-        {
+        let Some(read) = self.stored else {
+            return Ok(None);
+        };
+        let meta_key = edge_merkle_node_key(h);
+        let meta_bytes_opt = if let Some(local) = self.read_stored_local(&meta_key)? {
+            Some(local)
+        } else if optional {
+            if self.chunks.contains_key(&h)
+                || self.recipes.contains_key(&h)
+                || self.has_local_blob_or_recipe(&h)?
+            {
+                None
+            } else {
+                self.read_stored_optional(&meta_key)?
+            }
+        } else {
+            read(&meta_key)?
+        };
+        if let Some(meta_bytes) = meta_bytes_opt {
             let Some((decoded_hash, parent, content_blob, role)) =
                 decode_edge_merkle_node_meta(&meta_bytes)
             else {
@@ -22646,7 +22927,18 @@ impl EdgeSyncBlobRefs<'_> {
                     "edge sync Merkle node chain has a cycle or exceeds depth limit".into(),
                 ));
             }
-            if let Some((role, content_blob, parent)) = self.load_node_meta(h)? {
+            let node_meta_opt = match self.load_node_meta_inner(h, !is_merkle_chain) {
+                Ok(meta) => meta,
+                Err((code, _))
+                    if code >= 500
+                        && !is_merkle_chain
+                        && (self.chunks.contains_key(&h) || self.recipes.contains_key(&h)) =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some((role, content_blob, parent)) = node_meta_opt {
                 is_merkle_chain = true;
                 let Some(content_len) =
                     self.verify_merkle_node(h, parent, &role, content_blob)?
@@ -22729,7 +23021,18 @@ impl EdgeSyncBlobRefs<'_> {
                     "edge sync Merkle node chain has a cycle or exceeds depth limit".into(),
                 ));
             }
-            if let Some((role, content_blob, parent)) = self.load_node_meta(h)? {
+            let node_meta_opt = match self.load_node_meta_inner(h, !is_merkle_chain) {
+                Ok(meta) => meta,
+                Err((code, _))
+                    if code >= 500
+                        && !is_merkle_chain
+                        && (self.chunks.contains_key(&h) || self.recipes.contains_key(&h)) =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some((role, content_blob, parent)) = node_meta_opt {
                 is_merkle_chain = true;
                 if chain.len() >= *remaining_turns {
                     return Err((
@@ -22835,13 +23138,41 @@ fn verify_edge_sync_blob_refs(
     budget_stateless_spans: bool,
     rls_preview_keys: &[String],
 ) -> EdgeSyncResult<EdgeSyncBlobResolution> {
+    verify_edge_sync_blob_refs_with_local_probes(
+        val,
+        chunks,
+        stored,
+        stored_blob_len,
+        None,
+        None,
+        None,
+        collect_inline,
+        budget_stateless_spans,
+        rls_preview_keys,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_edge_sync_blob_refs_with_local_probes(
+    val: &JsonValue,
+    chunks: &[(Hash256, Vec<u8>)],
+    stored: Option<EdgeSyncStoredChunk<'_>>,
+    stored_blob_len: Option<EdgeSyncStoredBlobLen<'_>>,
+    stored_local: Option<EdgeSyncStoredChunk<'_>>,
+    stored_local_blob_len: Option<EdgeSyncStoredBlobLen<'_>>,
+    stored_optional: Option<EdgeSyncStoredChunk<'_>>,
+    collect_inline: bool,
+    budget_stateless_spans: bool,
+    rls_preview_keys: &[String],
+) -> EdgeSyncResult<EdgeSyncBlobResolution> {
     let mut refs = EdgeSyncBlobRefs::new(
         chunks.iter().map(|(h, b)| (*h, b.as_slice())).collect(),
         std::collections::HashMap::new(),
         std::collections::HashMap::new(),
         stored,
     )
-    .with_stored_blob_len(stored_blob_len);
+    .with_stored_blob_len(stored_blob_len)
+    .with_local_and_optional_probes(stored_local, stored_local_blob_len, stored_optional);
     if let Some(arr) = val.get("blobs").and_then(|v| v.as_array()) {
         if arr.len() > MAX_EDGE_SYNC_PAGE_ITEMS {
             return Err((413, "push exceeds maximum blob recipes per request".into()));
@@ -22956,15 +23287,28 @@ fn verify_edge_sync_blob_refs(
                         .or_else(|| refs.verified_blob_lens.get(content_blob).copied())
                         .or_else(|| refs.chunks.get(content_blob).map(|b| b.len()));
                     let Some(clen) = clen else { continue };
-                    if let Some(read) = refs.stored
-                        && let Some(meta_bytes) = read(&edge_merkle_node_key(*node_hash))?
-                        && let Some((dh, dp, dcb, drole)) = decode_edge_merkle_node_meta(&meta_bytes)
-                        && dh == *node_hash
-                        && dp == *parent
-                        && dcb == *content_blob
-                        && drole == *role
-                    {
-                        continue;
+                    if refs.stored.is_some() {
+                        let meta_key = edge_merkle_node_key(*node_hash);
+                        let meta_opt = match refs.read_stored_local(&meta_key)? {
+                            Some(b) => Some(b),
+                            None => match refs.read_stored_optional(&meta_key) {
+                                Ok(v) => v,
+                                Err((code, _)) if code >= 500 => None,
+                                Err(e) => return Err(e),
+                            },
+                        };
+                        if let Some(meta_bytes) = meta_opt
+                            && decode_edge_merkle_node_meta(&meta_bytes).is_some_and(
+                                |(dh, dp, dcb, drole)| {
+                                    dh == *node_hash
+                                        && dp == *parent
+                                        && dcb == *content_blob
+                                        && drole == *role
+                                },
+                            )
+                        {
+                            continue;
+                        }
                     }
                     let bytes = role.len().saturating_add(clen);
                     exact_total = exact_total.saturating_add(bytes);
@@ -23345,12 +23689,124 @@ fn apply_deferred_span_refs_stateless(
 /// Reuses persisted `TEDG-SDAG\0` links when their target server DAG node is still present so
 /// incremental pushes extending already-synced conversations intern only newly added turns.
 /// Propagates every read or storage error identically to [`apply_deferred_span_refs_stateless`].
+/// Server DAG links and UTF-8 payloads resolved BEFORE taking `db.merkle_write_lock()` so
+/// remote bucket lookups (and any remote outage timeouts) never execute under the DB write lock.
+#[derive(Default)]
+struct PreparedDeferredSpanRefsLocal {
+    preloaded_sdag: std::collections::HashMap<Hash256, (Hash256, u32)>,
+    preloaded_texts: std::collections::HashMap<Hash256, std::sync::Arc<str>>,
+}
+
+fn prepare_deferred_span_refs_local(
+    reader: &mut EdgeSyncBlobRefs<'_>,
+    deferred_span_refs: &[EdgeSyncSpanDeferredRefs],
+    merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
+    remote_state: &EdgeSyncRemoteState,
+    pii_enabled: bool,
+) -> EdgeSyncResult<PreparedDeferredSpanRefsLocal> {
+    let mut out = PreparedDeferredSpanRefsLocal::default();
+    let mut visited_heads: std::collections::HashSet<Hash256> = std::collections::HashSet::new();
+
+    for sref in deferred_span_refs {
+        for h_opt in [sref.output_blob, sref.tool_args_blob, sref.tool_result_blob] {
+            if let Some(h) = h_opt
+                && !out.preloaded_texts.contains_key(&h)
+                && let Some(text) = reader.get_text(&h, false)?
+            {
+                out.preloaded_texts.insert(h, text);
+            }
+        }
+        if let Some(head) = sref.prompt_head
+            && visited_heads.insert(head)
+        {
+            let mut chain: Vec<(Hash256, EdgeSyncNodeMeta)> = Vec::new();
+            let mut visited: std::collections::HashSet<Hash256> = std::collections::HashSet::new();
+            let mut cur = Some(head);
+            while let Some(h) = cur {
+                if out.preloaded_sdag.contains_key(&h) {
+                    break;
+                }
+                let sdag_k = edge_server_dag_key(h, pii_enabled);
+                let raw_link_opt = match merkle_handle
+                    .read_blob_local_only_capped(sdag_k, MAX_EDGE_SYNC_BLOB_BYTES)
+                {
+                    Ok(Some(b)) => Some(b),
+                    Ok(None) => remote_state
+                        .read_remote_blob(merkle_handle, sdag_k, MAX_EDGE_SYNC_BLOB_BYTES, true)
+                        .ok()
+                        .flatten(),
+                    Err(_) => None,
+                };
+                if let Some(raw_link) = raw_link_opt
+                    && let Some((srv_h, srv_depth)) = decode_edge_server_dag_link(&raw_link)
+                    && merkle_handle.contains_node_fast(&srv_h).unwrap_or(false)
+                {
+                    out.preloaded_sdag.insert(h, (srv_h, srv_depth));
+                    break;
+                }
+                if !visited.insert(h) || chain.len() >= 100_000 {
+                    return Err((
+                        400,
+                        "edge sync Merkle node chain has a cycle or exceeds depth limit".into(),
+                    ));
+                }
+                let meta_opt = match reader.load_node_meta_inner(h, chain.is_empty()) {
+                    Ok(meta) => meta,
+                    Err((code, _)) if code >= 500 && chain.is_empty() => None,
+                    Err(e) => return Err(e),
+                };
+                if let Some(meta) = meta_opt {
+                    let parent = meta.2;
+                    chain.push((h, meta));
+                    cur = parent;
+                } else if chain.is_empty() {
+                    if !out.preloaded_texts.contains_key(&h)
+                        && let Some(text) = reader.get_text(&h, false)?
+                    {
+                        out.preloaded_texts.insert(h, text);
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+            for (_, (_, content_blob, _)) in chain {
+                if !out.preloaded_texts.contains_key(&content_blob)
+                    && let Some(text) = reader.get_text(&content_blob, true)?
+                {
+                    out.preloaded_texts.insert(content_blob, text);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 fn apply_deferred_span_refs_local(
     reader: &mut EdgeSyncBlobRefs<'_>,
     deferred_span_refs: &[EdgeSyncSpanDeferredRefs],
     spans: &mut [Span],
     merkle: &mut crate::storage::merkle_dag::MerkleDagStore,
     pii_enabled: bool,
+) -> EdgeSyncResult<EdgeSyncLocalApplyOut> {
+    apply_deferred_span_refs_local_with_prepared(
+        reader,
+        deferred_span_refs,
+        spans,
+        merkle,
+        pii_enabled,
+        None,
+    )
+}
+
+fn apply_deferred_span_refs_local_with_prepared(
+    reader: &mut EdgeSyncBlobRefs<'_>,
+    deferred_span_refs: &[EdgeSyncSpanDeferredRefs],
+    spans: &mut [Span],
+    merkle: &mut crate::storage::merkle_dag::MerkleDagStore,
+    pii_enabled: bool,
+    prepared: Option<&PreparedDeferredSpanRefsLocal>,
 ) -> EdgeSyncResult<EdgeSyncLocalApplyOut> {
     let mut interned_blobs: std::collections::HashMap<Hash256, Hash256> =
         std::collections::HashMap::new();
@@ -23369,8 +23825,13 @@ fn apply_deferred_span_refs_local(
         if let Some(&srv) = interned_blobs.get(&edge_hash) {
             return Ok(Some(srv));
         }
-        let Some(text) = reader.get_text(&edge_hash, false)? else {
-            return Ok(None);
+        let text = if let Some(t) = prepared.and_then(|p| p.preloaded_texts.get(&edge_hash)) {
+            std::sync::Arc::clone(t)
+        } else {
+            let Some(t) = reader.get_text(&edge_hash, false)? else {
+                return Ok(None);
+            };
+            t
         };
         if text.is_empty() {
             return Ok(None);
@@ -23404,8 +23865,8 @@ fn apply_deferred_span_refs_local(
             return Ok(Some(cached));
         }
         // Walk uninterned chain ancestors iteratively (parent-first order) so deep chains (up to
-        // 100,000 turns) never overflow the call stack. Stop early at any ancestor whose persisted
-        // `TEDG-SDAG\0` link points to a live server DAG node in `merkle`.
+        // 100,000 turns) never overflow the call stack. Reuse pre-lock resolved `TEDG-SDAG\0` links
+        // and local-only links — NEVER perform remote bucket I/O under `db.merkle_write_lock()`.
         let mut chain: Vec<(Hash256, EdgeSyncNodeMeta)> = Vec::new();
         let mut visited: std::collections::HashSet<Hash256> = std::collections::HashSet::new();
         let mut cur = Some(head);
@@ -23415,8 +23876,15 @@ fn apply_deferred_span_refs_local(
                 base = Some(cached);
                 break;
             }
+            if let Some(&(srv_h, srv_depth)) = prepared.and_then(|p| p.preloaded_sdag.get(&h)) {
+                interned_dag.insert(h, (srv_h, srv_depth));
+                base = Some((srv_h, srv_depth));
+                break;
+            }
             let sdag_k = edge_server_dag_key(h, pii_enabled);
-            if let Ok(Some(raw_link)) = merkle.read_handle().read_blob_optional(sdag_k)
+            if let Ok(Some(raw_link)) = merkle
+                .read_handle()
+                .read_blob_local_only_capped(sdag_k, MAX_EDGE_SYNC_BLOB_BYTES)
                 && let Some((srv_h, srv_depth)) = decode_edge_server_dag_link(&raw_link)
                 && merkle
                     .read_handle()
@@ -23433,14 +23901,24 @@ fn apply_deferred_span_refs_local(
                     "edge sync Merkle node chain has a cycle or exceeds depth limit".into(),
                 ));
             }
-            if let Some(meta) = reader.load_node_meta(h)? {
+            let meta_opt = match reader.load_node_meta_inner(h, chain.is_empty()) {
+                Ok(meta) => meta,
+                Err((code, _)) if code >= 500 && chain.is_empty() => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(meta) = meta_opt {
                 let parent = meta.2;
                 chain.push((h, meta));
                 cur = parent;
             } else if chain.is_empty() {
                 // Direct raw UTF-8 prompt blob (single user turn).
-                let Some(text) = reader.get_text(&h, false)? else {
-                    return Ok(None);
+                let text = if let Some(t) = prepared.and_then(|p| p.preloaded_texts.get(&h)) {
+                    std::sync::Arc::clone(t)
+                } else {
+                    let Some(t) = reader.get_text(&h, false)? else {
+                        return Ok(None);
+                    };
+                    t
                 };
                 let content = if pii_enabled {
                     let (red, rep) = crate::model::pii::redact_pii(&text);
@@ -23471,8 +23949,13 @@ fn apply_deferred_span_refs_local(
             None => (None, 0u32),
         };
         for (edge_node_hash, (role, content_blob, _)) in chain.into_iter().rev() {
-            let Some(text) = reader.get_text(&content_blob, true)? else {
-                return Ok(None);
+            let text = if let Some(t) = prepared.and_then(|p| p.preloaded_texts.get(&content_blob)) {
+                std::sync::Arc::clone(t)
+            } else {
+                let Some(t) = reader.get_text(&content_blob, true)? else {
+                    return Ok(None);
+                };
+                t
             };
             let content = if pii_enabled {
                 let (red, rep) = crate::model::pii::redact_pii(&text);
@@ -24188,36 +24671,81 @@ fn handle_edge_sync_push_with_compat(
         std::collections::HashMap::new();
     let mut resolved_nodes: std::collections::HashMap<Hash256, EdgeSyncNodeMeta> =
         std::collections::HashMap::new();
+    let remote_state = EdgeSyncRemoteState::default();
     if resolve_blobs {
-        let read_stored = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
+        let can_read_hash = |h: &Hash256| -> bool {
+            if principal.is_admin {
+                return true;
+            }
             let hex = h.to_hex();
-            if !principal.is_admin && !db.can_read_media_for_principal(&hex, principal) {
+            db.can_read_media_for_principal(&hex, principal)
+        };
+        let read_stored_local = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
+            if !can_read_hash(h) {
                 return Ok(None);
             }
-            match merkle_handle.read_blob_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(crate::error::DbError::NotFound(_)) => Ok(None),
-                Err(e) => Err((e.http_status(), e.to_string())),
+            merkle_handle
+                .read_blob_local_only_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES)
+                .map_err(|e| (e.http_status(), e.to_string()))
+        };
+        let read_stored_optional = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
+            if !can_read_hash(h) {
+                return Ok(None);
             }
+            if let Some(local) = merkle_handle
+                .read_blob_local_only_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES)
+                .map_err(|e| (e.http_status(), e.to_string()))?
+            {
+                return Ok(Some(local));
+            }
+            remote_state.read_remote_blob(&merkle_handle, *h, MAX_EDGE_SYNC_BLOB_BYTES, true)
+        };
+        let read_stored = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
+            if !can_read_hash(h) {
+                return Ok(None);
+            }
+            if let Some(local) = merkle_handle
+                .read_blob_local_only_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES)
+                .map_err(|e| (e.http_status(), e.to_string()))?
+            {
+                return Ok(Some(local));
+            }
+            remote_state.read_remote_blob(&merkle_handle, *h, MAX_EDGE_SYNC_BLOB_BYTES, false)
+        };
+        let probe_stored_local_len = |h: &Hash256| -> EdgeSyncResult<Option<usize>> {
+            if !can_read_hash(h) {
+                return Ok(None);
+            }
+            merkle_handle
+                .blob_raw_len_local_only(*h)
+                .map(|o| o.map(|l| l as usize))
+                .map_err(|e| (e.http_status(), e.to_string()))
         };
         let probe_stored_len = |h: &Hash256| -> EdgeSyncResult<Option<usize>> {
-            let hex = h.to_hex();
-            if !principal.is_admin && !db.can_read_media_for_principal(&hex, principal) {
+            if !can_read_hash(h) {
                 return Ok(None);
             }
-            match merkle_handle.blob_raw_len(*h) {
-                Ok(Some(len)) => Ok(Some(len as usize)),
-                Ok(None) => Ok(None),
-                Err(e) => Err((e.http_status(), e.to_string())),
+            if let Some(local_len) = merkle_handle
+                .blob_raw_len_local_only(*h)
+                .map_err(|e| (e.http_status(), e.to_string()))?
+            {
+                return Ok(Some(local_len as usize));
             }
+            remote_state.probe_remote_blob_len(&merkle_handle, *h)
         };
         let stored_ref: EdgeSyncStoredChunk<'_> = &read_stored;
         let stored_len_ref: EdgeSyncStoredBlobLen<'_> = &probe_stored_len;
-        match verify_edge_sync_blob_refs(
+        let stored_local_ref: EdgeSyncStoredChunk<'_> = &read_stored_local;
+        let stored_local_len_ref: EdgeSyncStoredBlobLen<'_> = &probe_stored_local_len;
+        let stored_optional_ref: EdgeSyncStoredChunk<'_> = &read_stored_optional;
+        match verify_edge_sync_blob_refs_with_local_probes(
             val,
             &verified_chunks,
             Some(stored_ref),
             Some(stored_len_ref),
+            Some(stored_local_ref),
+            Some(stored_local_len_ref),
+            Some(stored_optional_ref),
             true,
             standalone_stateless_s3,
             &rls_preview_keys,
@@ -24476,17 +25004,41 @@ fn handle_edge_sync_push_with_compat(
         }
     }
 
+    let read_after_commit_local = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
+        if let Some(b) = pushed_chunk_map.get(h) {
+            return Ok(Some(b.clone()));
+        }
+        merkle_handle
+            .read_blob_local_only_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES)
+            .map_err(|e| (e.http_status(), e.to_string()))
+    };
+    let read_after_commit_optional = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
+        if let Some(b) = pushed_chunk_map.get(h) {
+            return Ok(Some(b.clone()));
+        }
+        if let Some(local) = merkle_handle
+            .read_blob_local_only_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES)
+            .map_err(|e| (e.http_status(), e.to_string()))?
+        {
+            return Ok(Some(local));
+        }
+        remote_state.read_remote_blob(&merkle_handle, *h, MAX_EDGE_SYNC_BLOB_BYTES, true)
+    };
     let read_after_commit = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
         if let Some(b) = pushed_chunk_map.get(h) {
             return Ok(Some(b.clone()));
         }
-        match merkle_handle.read_blob_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(crate::error::DbError::NotFound(_)) => Ok(None),
-            Err(e) => Err((e.http_status(), e.to_string())),
+        if let Some(local) = merkle_handle
+            .read_blob_local_only_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES)
+            .map_err(|e| (e.http_status(), e.to_string()))?
+        {
+            return Ok(Some(local));
         }
+        remote_state.read_remote_blob(&merkle_handle, *h, MAX_EDGE_SYNC_BLOB_BYTES, false)
     };
     let stored_after_commit_ref: EdgeSyncStoredChunk<'_> = &read_after_commit;
+    let stored_after_commit_local_ref: EdgeSyncStoredChunk<'_> = &read_after_commit_local;
+    let stored_after_commit_optional_ref: EdgeSyncStoredChunk<'_> = &read_after_commit_optional;
     // Phase 1b already enforced all read/recipe/inline/Merkle budgets atomically before commit.
     // Disable the read budget on `phase4_reader` so Phase 4 never returns a post-commit 413.
     let mut phase4_reader = EdgeSyncBlobRefs::new(
@@ -24495,10 +25047,17 @@ fn handle_edge_sync_push_with_compat(
         resolved_nodes,
         Some(stored_after_commit_ref),
     )
+    .with_local_and_optional_probes(
+        Some(stored_after_commit_local_ref),
+        None,
+        Some(stored_after_commit_optional_ref),
+    )
     .with_read_budget_enforced(false);
 
-    // Phase 4b (local storage): Intern each unique output/tool blob and Merkle prompt node ONCE
-    // into `db.merkle` in O(unique items) memory and time before streaming span batches.
+    // Phase 4b (local storage): Look up server DAG links (`TEDG-SDAG\0`) and any remote blob
+    // payloads BEFORE taking `db.merkle_write_lock()`, then intern each unique output/tool blob
+    // and Merkle prompt node ONCE into `db.merkle` without performing remote bucket I/O under
+    // the database write lock.
     let has_deferred_merkle_span_refs = resolve_blobs
         && !standalone_stateless_s3
         && !spans.is_empty()
@@ -24510,16 +25069,27 @@ fn handle_edge_sync_push_with_compat(
         });
     if has_deferred_merkle_span_refs {
         let pii_enabled = db.is_pii_redaction_enabled();
+        let prepared_local = match prepare_deferred_span_refs_local(
+            &mut phase4_reader,
+            &deferred_span_refs,
+            &merkle_handle,
+            &remote_state,
+            pii_enabled,
+        ) {
+            Ok(prep) => prep,
+            Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+        };
         let mut guard = match db.merkle_write_lock() {
             Ok(guard) => guard,
             Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
         };
-        let (pii_redactions_added, sdag_links) = match apply_deferred_span_refs_local(
+        let (pii_redactions_added, sdag_links) = match apply_deferred_span_refs_local_with_prepared(
             &mut phase4_reader,
             &deferred_span_refs,
             &mut spans,
             &mut guard.merkle,
             pii_enabled,
+            Some(&prepared_local),
         ) {
             Ok(res) => res,
             Err((code, msg)) => return HttpResponse::error_json(code, &msg),
@@ -35812,6 +36382,533 @@ mod route_fence_http_tests {
         assert_eq!(msgs.len(), 101);
         assert_eq!(msgs[0].content, "turn-content-0000");
         assert_eq!(msgs[100].content, "turn-content-0100");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_edge_sync_push_new_node_succeeds_when_remote_bucket_listing_times_out() {
+        struct AlwaysFailListStore {
+            inner: crate::storage::object_store::InMemoryObjectStore,
+        }
+        impl crate::storage::object_store::ObjectStore for AlwaysFailListStore {
+            fn put(&self, key: &str, data: &[u8]) -> crate::error::Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> crate::error::Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> crate::error::Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> crate::error::Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> crate::error::Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> crate::error::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> crate::error::Result<Vec<String>> {
+                Err(crate::error::DbError::Storage(format!(
+                    "injected transient LIST timeout on {prefix}"
+                )))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_edge_sync_list_timeout_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        let failing_store: std::sync::Arc<dyn crate::storage::object_store::ObjectStore> =
+            std::sync::Arc::new(AlwaysFailListStore {
+                inner: crate::storage::object_store::InMemoryObjectStore::new(),
+            });
+        {
+            let mut guard = db.merkle_write_lock().unwrap();
+            guard
+                .merkle
+                .attach_remote_store(std::sync::Arc::clone(&failing_store), "edge_sync_fail/s0");
+        }
+
+        let content = b"hello from a brand-new edge-sync node";
+        let content_hash = Hash256(crate::crypto::blake3::hash(content));
+        let node_hash = Hash256(crate::edge::compute_merkle_node_hash(
+            None,
+            "user",
+            content,
+        ));
+        let content_b64 = base64::base64_encode(content);
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let sid_direct = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{}","data_b64":"{}"}}],"merkle_nodes":[{{"hash":"{}","role":"user","content_blob":"{}"}}],"spans":[{{"trace_id":"{}","span_id":"{}","name":"edge_new_node","model":"gpt-4o","prompt_head_hash":"{}","start_ns":1700000000000000000,"end_ns":1700000000100000000}},{{"trace_id":"{}","span_id":"{}","name":"edge_direct_blob","model":"gpt-4o","prompt_head_hash":"{}","start_ns":1700000000000000000,"end_ns":1700000000100000000}}]}}"#,
+            content_hash.to_hex(),
+            content_b64,
+            node_hash.to_hex(),
+            content_hash.to_hex(),
+            tid,
+            sid,
+            node_hash.to_hex(),
+            tid,
+            sid_direct,
+            content_hash.to_hex(),
+        );
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("content-type".into(), "application/json".into());
+        let req = crate::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/edge/sync".into(),
+            query: String::new(),
+            headers,
+            body: body.into_bytes(),
+        };
+        let principal = AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+
+        let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+        let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+        let resp = handle_edge_sync(&db, &req, &principal);
+        assert_eq!(
+            resp.status,
+            200,
+            "edge-sync push with new node must not fail on transient bucket LIST timeout: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        drop(_lvl);
+        drop(_rep);
+
+        let rows = db
+            .query("SELECT name FROM spans WHERE name IN ('edge_new_node', 'edge_direct_blob')")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 2);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_edge_sync_push_stored_two_chunk_text_succeeds_on_list_timeout_and_damaged_tidx() {
+        use crate::storage::object_store::ObjectStore;
+        struct ToggleListFailStore {
+            inner: crate::storage::object_store::InMemoryObjectStore,
+            fail_list: std::sync::atomic::AtomicBool,
+        }
+        impl crate::storage::object_store::ObjectStore for ToggleListFailStore {
+            fn put(&self, key: &str, data: &[u8]) -> crate::error::Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> crate::error::Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> crate::error::Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> crate::error::Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> crate::error::Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> crate::error::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> crate::error::Result<Vec<String>> {
+                if self.fail_list.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(crate::error::DbError::Storage(format!(
+                        "injected LIST timeout on {prefix}"
+                    )));
+                }
+                self.inner.list(prefix)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_edge_sync_2chunk_fault_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        let store = std::sync::Arc::new(ToggleListFailStore {
+            inner: crate::storage::object_store::InMemoryObjectStore::new(),
+            fail_list: std::sync::atomic::AtomicBool::new(false),
+        });
+        let obj_store: std::sync::Arc<dyn crate::storage::object_store::ObjectStore> =
+            store.clone();
+        let prefix = "edge_2chunk/s0";
+        let seed_dir = dir.join("remote_seed");
+        {
+            let mut seed_merkle =
+                crate::storage::merkle_dag::MerkleDagStore::open(&seed_dir).unwrap();
+            seed_merkle.attach_remote_store(std::sync::Arc::clone(&obj_store), prefix);
+            seed_merkle
+                .intern_blob(b"seed_remote_pack_payload")
+                .unwrap();
+            assert_eq!(seed_merkle.publish_remote_packs().unwrap(), 1);
+        }
+        {
+            let mut guard = db.merkle_write_lock().unwrap();
+            guard
+                .merkle
+                .attach_remote_store(std::sync::Arc::clone(&obj_store), prefix);
+        }
+
+        let principal = AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+        let make_req = |body: String| {
+            let mut headers = std::collections::HashMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            crate::server::http::HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/edge/sync".into(),
+                query: String::new(),
+                headers,
+                body: body.into_bytes(),
+            }
+        };
+
+        // Push 1: store a 2-chunk text locally (`TEDG-BLOB\0` recipe + chunk1 + chunk2; raw full
+        // hash `full_hash` is NOT stored as a single chunk!) and a Merkle node referencing it.
+        let part1 = b"first half of stored two-chunk text ";
+        let part2 = b"and second half of stored two-chunk text";
+        let full_text: Vec<u8> = [part1.as_slice(), part2.as_slice()].concat();
+        let h1 = Hash256(crate::crypto::blake3::hash(part1));
+        let h2 = Hash256(crate::crypto::blake3::hash(part2));
+        let full_hash = Hash256(crate::crypto::blake3::hash(&full_text));
+        let node_hash = Hash256(crate::edge::compute_merkle_node_hash(
+            None,
+            "user",
+            &full_text,
+        ));
+
+        let tid1 = TraceId::new_random().to_hex();
+        let sid1 = SpanId::new_random().to_hex();
+        let body1 = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{}","data_b64":"{}"}},{{"hash":"{}","data_b64":"{}"}}],"blobs":[{{"hash":"{}","chunk_hashes":["{}","{}"]}}],"merkle_nodes":[{{"hash":"{}","role":"user","content_blob":"{}"}}],"spans":[{{"trace_id":"{}","span_id":"{}","name":"seed_2chunk","model":"gpt-4o","prompt_head_hash":"{}","output_blob":"{}","start_ns":1700000000000000000,"end_ns":1700000000100000000}}]}}"#,
+            h1.to_hex(),
+            base64::base64_encode(part1),
+            h2.to_hex(),
+            base64::base64_encode(part2),
+            full_hash.to_hex(),
+            h1.to_hex(),
+            h2.to_hex(),
+            node_hash.to_hex(),
+            full_hash.to_hex(),
+            tid1,
+            sid1,
+            node_hash.to_hex(),
+            full_hash.to_hex(),
+        );
+        let resp1 = handle_edge_sync(&db, &make_req(body1), &principal);
+        assert_eq!(resp1.status, 200, "seed push failed: {}", String::from_utf8_lossy(&resp1.body));
+
+        // Part A: Bucket LIST fails on every call. Push 2 refers ONLY to the already-stored 2-chunk
+        // text (`output_blob = full_hash`, raw `prompt_head_hash = full_hash`, and Merkle node
+        // `prompt_head_hash = node_hash`) without re-sending chunks or recipes!
+        store.fail_list.store(true, std::sync::atomic::Ordering::Release);
+        let tid2 = TraceId::new_random().to_hex();
+        let sid2a = SpanId::new_random().to_hex();
+        let sid2b = SpanId::new_random().to_hex();
+        let body2 = format!(
+            r#"{{"mode":"push","merkle_nodes":[{{"hash":"{}","role":"user","content_blob":"{}"}}],"spans":[{{"trace_id":"{}","span_id":"{}","name":"ref_2chunk_raw_list_fail","model":"gpt-4o","prompt_head_hash":"{}","output_blob":"{}","start_ns":1700000000000000000,"end_ns":1700000000100000000}},{{"trace_id":"{}","span_id":"{}","name":"ref_2chunk_node_list_fail","model":"gpt-4o","prompt_head_hash":"{}","output_blob":"{}","start_ns":1700000000000000000,"end_ns":1700000000100000000}}]}}"#,
+            node_hash.to_hex(),
+            full_hash.to_hex(),
+            tid2,
+            sid2a,
+            full_hash.to_hex(),
+            full_hash.to_hex(),
+            tid2,
+            sid2b,
+            node_hash.to_hex(),
+            full_hash.to_hex(),
+        );
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let resp2 = handle_edge_sync(&db, &make_req(body2), &principal);
+            assert_eq!(
+                resp2.status,
+                200,
+                "edge-sync push referencing stored 2-chunk text must succeed on LIST failure: {}",
+                String::from_utf8_lossy(&resp2.body)
+            );
+        }
+
+        // Part B: Re-attach with a corrupted `pack_00000001.tidx` (not in loaded_pack_ids, so any
+        // remote refresh hits the corrupt `.tidx`!). Push 3 refers to the stored 2-chunk text AND
+        // includes a new child turn extending the stored Merkle node.
+        store.fail_list.store(false, std::sync::atomic::Ordering::Release);
+        let tidx_key = format!("{prefix}/merkle/packs/pack_00000001.tidx");
+        let mut bad_tidx = store.inner.get(&tidx_key).unwrap();
+        let last = bad_tidx.len() - 1;
+        bad_tidx[last] ^= 0xFF;
+        store.inner.put(&tidx_key, &bad_tidx).unwrap();
+        // Publish a second corrupted pack 2 (not pre-loaded on `db`) so any remote refresh MUST
+        // observe a damaged `.tidx`.
+        let tidx2_key = format!("{prefix}/merkle/packs/pack_00000002.tidx");
+        store.inner.put(&tidx2_key, &bad_tidx).unwrap();
+        let child_msg = b"follow-up turn referencing stored two-chunk parent";
+        let child_blob = Hash256(crate::crypto::blake3::hash(child_msg));
+        let child_node = Hash256(crate::edge::compute_merkle_node_hash(
+            Some(node_hash.0),
+            "assistant",
+            child_msg,
+        ));
+        let tid3 = TraceId::new_random().to_hex();
+        let sid3 = SpanId::new_random().to_hex();
+        let body3 = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{}","data_b64":"{}"}}],"merkle_nodes":[{{"hash":"{}","parent":"{}","role":"assistant","content_blob":"{}"}}],"spans":[{{"trace_id":"{}","span_id":"{}","name":"ref_2chunk_damaged_tidx","model":"gpt-4o","prompt_head_hash":"{}","output_blob":"{}","start_ns":1700000000000000000,"end_ns":1700000000100000000}}]}}"#,
+            child_blob.to_hex(),
+            base64::base64_encode(child_msg),
+            child_node.to_hex(),
+            node_hash.to_hex(),
+            child_blob.to_hex(),
+            tid3,
+            sid3,
+            child_node.to_hex(),
+            full_hash.to_hex(),
+        );
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let resp3 = handle_edge_sync(&db, &make_req(body3), &principal);
+            assert_eq!(
+                resp3.status,
+                200,
+                "edge-sync push referencing stored 2-chunk text must succeed with one damaged .tidx: {}",
+                String::from_utf8_lossy(&resp3.body)
+            );
+        }
+
+        let rows = db
+            .query("SELECT name, output FROM spans WHERE name IN ('ref_2chunk_raw_list_fail', 'ref_2chunk_node_list_fail', 'ref_2chunk_damaged_tidx') ORDER BY name")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 3);
+        let expected_text = std::str::from_utf8(&full_text).unwrap();
+        for row in &rows {
+            assert_eq!(row[1].as_str(), Some(expected_text));
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_edge_sync_outage_50_new_turns_fails_once_and_does_not_hold_write_lock() {
+        struct CountingOutageStore {
+            db_for_lock_probe: std::sync::Mutex<Option<crate::engine::TrajectDb>>,
+            armed: std::sync::atomic::AtomicBool,
+            list_calls: std::sync::atomic::AtomicUsize,
+            get_calls: std::sync::atomic::AtomicUsize,
+            calls_while_write_lock_held: std::sync::atomic::AtomicUsize,
+        }
+        impl CountingOutageStore {
+            fn probe_write_lock(&self) {
+                if !self.armed.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                let Some(db_clone) = self.db_for_lock_probe.lock().unwrap().clone() else {
+                    return;
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _g = db_clone.merkle_write_lock().unwrap();
+                    let _ = tx.send(());
+                });
+                if rx.recv_timeout(std::time::Duration::from_millis(150)).is_err() {
+                    self.calls_while_write_lock_held
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        impl crate::storage::object_store::ObjectStore for CountingOutageStore {
+            fn put(&self, _key: &str, _data: &[u8]) -> crate::error::Result<()> {
+                Ok(())
+            }
+            fn put_if_none_match(&self, _key: &str, _data: &[u8]) -> crate::error::Result<bool> {
+                Ok(true)
+            }
+            fn get(&self, key: &str) -> crate::error::Result<Vec<u8>> {
+                self.get_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.probe_write_lock();
+                Err(crate::error::DbError::Storage(format!(
+                    "injected outage GET timeout on {key}"
+                )))
+            }
+            fn get_range(&self, key: &str, _start: u64, _end_inclusive: u64) -> crate::error::Result<Vec<u8>> {
+                self.get_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.probe_write_lock();
+                Err(crate::error::DbError::Storage(format!(
+                    "injected outage GET_RANGE timeout on {key}"
+                )))
+            }
+            fn exists(&self, _key: &str) -> crate::error::Result<bool> {
+                Ok(false)
+            }
+            fn delete(&self, _key: &str) -> crate::error::Result<()> {
+                Ok(())
+            }
+            fn list(&self, prefix: &str) -> crate::error::Result<Vec<String>> {
+                self.list_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.probe_write_lock();
+                Err(crate::error::DbError::Storage(format!(
+                    "injected outage LIST timeout on {prefix}"
+                )))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_edge_sync_outage_50turns_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        let store = std::sync::Arc::new(CountingOutageStore {
+            db_for_lock_probe: std::sync::Mutex::new(Some(db.clone())),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            list_calls: std::sync::atomic::AtomicUsize::new(0),
+            get_calls: std::sync::atomic::AtomicUsize::new(0),
+            calls_while_write_lock_held: std::sync::atomic::AtomicUsize::new(0),
+        });
+        {
+            let mut guard = db.merkle_write_lock().unwrap();
+            guard
+                .merkle
+                .attach_remote_store(store.clone(), "edge_outage_50/s0");
+        }
+        // Reset counters and arm write-lock probe after attach_remote_store's initial discovery list.
+        store.list_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        store.get_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        store
+            .calls_while_write_lock_held
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        store.armed.store(true, std::sync::atomic::Ordering::Release);
+
+        // Build a 50-turn chained Merkle conversation push where every turn is new.
+        let mut chunks_json = Vec::with_capacity(50);
+        let mut nodes_json = Vec::with_capacity(50);
+        let mut parent_opt: Option<[u8; 32]> = None;
+        let mut head_hash = Hash256([0u8; 32]);
+        for i in 0..50usize {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            let text = format!("turn {i} payload during bucket outage");
+            let ch = Hash256(crate::crypto::blake3::hash(text.as_bytes()));
+            let nh = Hash256(crate::edge::compute_merkle_node_hash(
+                parent_opt,
+                role,
+                text.as_bytes(),
+            ));
+            chunks_json.push(format!(
+                r#"{{"hash":"{}","data_b64":"{}"}}"#,
+                ch.to_hex(),
+                base64::base64_encode(text.as_bytes())
+            ));
+            if let Some(p) = parent_opt {
+                nodes_json.push(format!(
+                    r#"{{"hash":"{}","parent":"{}","role":"{}","content_blob":"{}"}}"#,
+                    nh.to_hex(),
+                    Hash256(p).to_hex(),
+                    role,
+                    ch.to_hex()
+                ));
+            } else {
+                nodes_json.push(format!(
+                    r#"{{"hash":"{}","role":"{}","content_blob":"{}"}}"#,
+                    nh.to_hex(),
+                    role,
+                    ch.to_hex()
+                ));
+            }
+            parent_opt = Some(nh.0);
+            head_hash = nh;
+        }
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"mode":"push","chunks":[{}],"merkle_nodes":[{}],"spans":[{{"trace_id":"{}","span_id":"{}","name":"outage_50_turns","model":"gpt-4o","prompt_head_hash":"{}","start_ns":1700000000000000000,"end_ns":1700000000100000000}}]}}"#,
+            chunks_json.join(","),
+            nodes_json.join(","),
+            tid,
+            sid,
+            head_hash.to_hex(),
+        );
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("content-type".into(), "application/json".into());
+        let req = crate::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/edge/sync".into(),
+            query: String::new(),
+            headers,
+            body: body.into_bytes(),
+        };
+        let principal = AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+
+        let resp = handle_edge_sync(&db, &req, &principal);
+        assert_eq!(
+            resp.status,
+            200,
+            "50-turn edge-sync push must succeed during bucket outage: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let total_lists = store.list_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let total_gets = store.get_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let locked_calls = store
+            .calls_while_write_lock_held
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            total_lists <= 1,
+            "outage failure must be remembered after the first turn (expected <= 1 LIST, got {total_lists})"
+        );
+        assert!(
+            total_gets <= 1,
+            "outage failure must be remembered after the first turn (expected <= 1 GET, got {total_gets})"
+        );
+        assert_eq!(
+            locked_calls, 0,
+            "no remote bucket call may execute while db.merkle_write_lock() is held; saw {locked_calls}"
+        );
+
+        let rows = db
+            .query("SELECT name FROM spans WHERE name = 'outage_50_turns'")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+
+        *store.db_for_lock_probe.lock().unwrap() = None;
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
