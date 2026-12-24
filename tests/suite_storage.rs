@@ -246,3 +246,5 @@ mod whole_row_lww_property;
 mod mv_span_aliases_and_defaults;
 #[path = "mv_shared_rls_scope_reads.rs"]
 mod mv_shared_rls_scope_reads;
+#[path = "mv_rls_scope_exit_retraction.rs"]
+mod mv_rls_scope_exit_retraction;

@@ -94,6 +94,12 @@ pub const LEVEL_SPAN_MV_ALIASES_AND_DEFAULTS: u32 = 3;
 /// read filtering behavior.
 pub const LEVEL_MV_SHARED_RLS_READ_FILTER: u32 = 3;
 
+/// First level at which Multi-Raft apply retracts prior in-scope materialized view contributions
+/// when a winning LWW span or score update leaves the view's live RLS scope (recording an empty
+/// seen entry without creating seen entries for never-seen out-of-scope records). Below level 3
+/// (rolling upgrades from `v1.13.2`), replicated apply preserves level-2 pre-drop behavior.
+pub const LEVEL_MV_SCOPE_EXIT_RETRACTION: u32 = 3;
+
 /// Level of a log entry or snapshot that carries no `apply_level` key, i.e. one written by a
 /// build that predates apply levels.
 pub const APPLY_LEVEL_UNSTAMPED: u32 = 1;
@@ -753,6 +759,7 @@ std::thread_local! {
     static WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -842,6 +849,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_iceberg_monotonic_timestamps: bool,
     legacy_span_mv_aliases_and_defaults: bool,
     legacy_mv_shared_rls_read_filter: bool,
+    legacy_mv_scope_exit_retraction: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -869,6 +877,7 @@ impl ApplyContextSnapshot {
             || self.legacy_iceberg_monotonic_timestamps
             || self.legacy_span_mv_aliases_and_defaults
             || self.legacy_mv_shared_rls_read_filter
+            || self.legacy_mv_scope_exit_retraction
     }
 }
 
@@ -910,6 +919,19 @@ pub(crate) fn mv_shared_rls_read_filter_active() -> bool {
 #[inline]
 pub(crate) fn legacy_mv_shared_rls_read_filter_active() -> bool {
     !mv_shared_rls_read_filter_active()
+}
+
+/// Returns `true` when incremental MVs retract prior seen contributions on span/score updates
+/// that leave the view's live RLS scope (`apply_level >= 3` or standalone).
+#[inline]
+pub(crate) fn mv_scope_exit_retraction_active() -> bool {
+    !replicated_apply_below(LEVEL_MV_SCOPE_EXIT_RETRACTION)
+        && !WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_mv_scope_exit_retraction_active() -> bool {
+    !mv_scope_exit_retraction_active()
 }
 
 /// Returns `true` when `ORDER BY` window evaluation must use level-1 legacy rules on this thread
@@ -1132,6 +1154,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_iceberg_monotonic_timestamps: legacy_iceberg_monotonic_timestamps_active(),
         legacy_span_mv_aliases_and_defaults: legacy_span_mv_aliases_and_defaults_active(),
         legacy_mv_shared_rls_read_filter: legacy_mv_shared_rls_read_filter_active(),
+        legacy_mv_scope_exit_retraction: legacy_mv_scope_exit_retraction_active(),
     }
 }
 
@@ -1161,6 +1184,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_iceberg_ts: bool,
         prev_span_mv_aliases: bool,
         prev_mv_shared_rls: bool,
+        prev_mv_scope_exit: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1189,6 +1213,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS.with(|c| c.set(self.prev_iceberg_ts));
             WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS.with(|c| c.set(self.prev_span_mv_aliases));
             WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER.with(|c| c.set(self.prev_mv_shared_rls));
+            WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION.with(|c| c.set(self.prev_mv_scope_exit));
         }
     }
     let _restore = Restore {
@@ -1233,6 +1258,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_span_mv_aliases_and_defaults)),
         prev_mv_shared_rls: WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER
             .with(|c| c.replace(ctx.legacy_mv_shared_rls_read_filter)),
+        prev_mv_scope_exit: WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION
+            .with(|c| c.replace(ctx.legacy_mv_scope_exit_retraction)),
     };
     f()
 }

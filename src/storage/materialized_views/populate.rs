@@ -508,9 +508,11 @@ impl<'a> Population<'a> {
                 .min(SEEN_MEM_SPILL_THRESHOLD - mv.seen_store.mem_len());
             let (chunk, tail) = remaining.split_at(n);
             remaining = tail;
+            let scope_exit_retract =
+                crate::cluster::apply_level::mv_scope_exit_retraction_active();
             let keys: Vec<Vec<u8>> = chunk
                 .iter()
-                .filter(|s| mv.def.score_matches_live_scope(s))
+                .filter(|s| scope_exit_retract || mv.def.score_matches_live_scope(s))
                 .map(|s| s.lsm_key().into_bytes())
                 .collect();
             let previous = mv

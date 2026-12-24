@@ -4781,10 +4781,15 @@ impl LoadedMv {
     ) -> bool {
         let incoming_ver = span.lww_version();
         let incoming_del = span.is_lww_deleted();
-        if !incoming_del && !self.def.span_matches_live_scope(span) {
+        let matches_scope = incoming_del || self.def.span_matches_live_scope(span);
+        let scope_exit_retract = crate::cluster::apply_level::mv_scope_exit_retraction_active();
+        if !matches_scope && !scope_exit_retract {
             return false;
         }
         let trackable = span.trace_id != TraceId::ZERO || span.span_id != SpanId::ZERO;
+        if !matches_scope && !trackable {
+            return false;
+        }
         let lww_key_bytes = trackable.then(|| {
             let mut k = encode_span_lww_key(span);
             if let Some(idx) = expansion_idx {
@@ -4880,6 +4885,9 @@ impl LoadedMv {
                 self.has_retraction = true;
             }
             retracted_prior = true;
+        }
+        if !matches_scope && !retracted_prior {
+            return false;
         }
         if !retracted_prior
             && allow_equal_ver_replace
@@ -4979,7 +4987,9 @@ impl LoadedMv {
         touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
         canonical_mode: bool,
     ) -> bool {
-        if !self.def.score_matches_live_scope(score) {
+        let matches_scope = self.def.score_matches_live_scope(score);
+        let scope_exit_retract = crate::cluster::apply_level::mv_scope_exit_retraction_active();
+        if !matches_scope && !scope_exit_retract {
             return false;
         }
         let key_bytes = score.lsm_key().into_bytes();
@@ -5000,9 +5010,19 @@ impl LoadedMv {
             if incoming_ver < prev.version || (incoming_ver == prev.version && prev.is_deleted) {
                 return false;
             }
+            if !matches_scope
+                && incoming_ver == prev.version
+                && prev.group_key.is_empty()
+                && prev.contribs.is_empty()
+            {
+                return false;
+            }
             // Equal or higher live version: retract prior contribution before applying new grade.
             self.retract_seen_record(&prev, touched_groups);
             retracted_prior = true;
+        }
+        if !matches_scope && !retracted_prior {
+            return false;
         }
         let accessor = ScoreAccessor::new(score, score_exts);
         if let Some((canon_key, contribs)) = self.ingest_row_returning_key(&accessor, canonical_mode) {
@@ -7688,10 +7708,11 @@ impl MaterializedViewCatalog {
         let mut seen = Vec::new();
         let canonical_mode = self.canonical_non_finite_mode();
         let span_exts = self.span_extensions_snapshot();
+        let scope_exit_retract = crate::cluster::apply_level::mv_scope_exit_retraction_active();
         let matched = spans
             .iter()
             .filter(|sp| {
-                (sp.is_lww_deleted() || mv.def.span_matches_live_scope(sp))
+                (scope_exit_retract || sp.is_lww_deleted() || mv.def.span_matches_live_scope(sp))
                     && mv.ingest_span_tracked(
                         sp,
                         &span_exts,
