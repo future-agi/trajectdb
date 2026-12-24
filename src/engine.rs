@@ -22381,7 +22381,7 @@ impl TrajectDb {
                         && (self.branches.is_segment_pinned(sid) || !policy.rules.is_empty()))
                 {
                     visit_res.map_err(map_replicated_retention_read_error)?;
-                } else if need_ivf_ids || !seg.is_cold_remote() {
+                } else if need_ivf_ids || (!in_replicated && !seg.is_cold_remote()) {
                     visit_res?;
                 } else if visit_res.is_err() {
                     continue;
