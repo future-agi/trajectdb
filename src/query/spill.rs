@@ -1421,16 +1421,13 @@ impl SpillAcc {
                 }
             }
             (Self::MinJson(a), Self::MinJson(b)) => {
-                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                 if let Some(bv) = b
                     && !matches!(bv, JsonValue::Null)
-                    && !(skip_nan && matches!(bv, JsonValue::Float(f) if f.is_nan()))
                 {
                     match a {
                         None => *a = Some(bv),
                         Some(av) => {
                             if matches!(av, JsonValue::Null)
-                                || (skip_nan && matches!(av, JsonValue::Float(f) if f.is_nan()))
                                 || cmp_json_total(&bv, av) == Ordering::Less
                             {
                                 *av = bv;
@@ -1440,16 +1437,13 @@ impl SpillAcc {
                 }
             }
             (Self::MaxJson(a), Self::MaxJson(b)) => {
-                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                 if let Some(bv) = b
                     && !matches!(bv, JsonValue::Null)
-                    && !(skip_nan && matches!(bv, JsonValue::Float(f) if f.is_nan()))
                 {
                     match a {
                         None => *a = Some(bv),
                         Some(av) => {
                             if matches!(av, JsonValue::Null)
-                                || (skip_nan && matches!(av, JsonValue::Float(f) if f.is_nan()))
                                 || cmp_json_total(&bv, av) != Ordering::Less
                             {
                                 *av = bv;
@@ -4740,10 +4734,7 @@ impl SpillGroupAcc {
                 0
             }
             (Self::Min(cur), AggInput::Min(v)) => {
-                if matches!(v, JsonValue::Null)
-                    || (matches!(v, JsonValue::Float(f) if f.is_nan())
-                        && !crate::cluster::apply_level::legacy_minmax_skip_nan_active())
-                {
+                if matches!(v, JsonValue::Null) {
                     return 0;
                 }
                 match cur {
@@ -4765,10 +4756,7 @@ impl SpillGroupAcc {
                 }
             }
             (Self::Max(cur), AggInput::Max(v)) => {
-                if matches!(v, JsonValue::Null)
-                    || (matches!(v, JsonValue::Float(f) if f.is_nan())
-                        && !crate::cluster::apply_level::legacy_minmax_skip_nan_active())
-                {
+                if matches!(v, JsonValue::Null) {
                     return 0;
                 }
                 match cur {
@@ -4865,8 +4853,6 @@ impl SpillGroupAcc {
             (Self::Min(a), Self::Min(b)) => {
                 if let Some(bv) = b
                     && !matches!(bv, JsonValue::Null)
-                    && !(matches!(bv, JsonValue::Float(f) if f.is_nan())
-                        && !crate::cluster::apply_level::legacy_minmax_skip_nan_active())
                 {
                     match a {
                         None => {
@@ -4889,8 +4875,6 @@ impl SpillGroupAcc {
             (Self::Max(a), Self::Max(b)) => {
                 if let Some(bv) = b
                     && !matches!(bv, JsonValue::Null)
-                    && !(matches!(bv, JsonValue::Float(f) if f.is_nan())
-                        && !crate::cluster::apply_level::legacy_minmax_skip_nan_active())
                 {
                     match a {
                         None => {

@@ -1985,3 +1985,63 @@ fn from_column_aliases_correlated_exists_and_not_exists_parity() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn custom_table_join_with_in_subquery_and_column_aliases_preserves_matching_rows() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_join_in_subq_col_alias_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+    db.query("CREATE TABLE t_j1 (a Int64, b Int64) ENGINE = MergeTree ORDER BY a")
+        .unwrap();
+    db.query("CREATE TABLE t_j2 (c Int64, d Int64) ENGINE = MergeTree ORDER BY c")
+        .unwrap();
+    db.query("CREATE TABLE t_j3 (p Int64, q Int64) ENGINE = MergeTree ORDER BY p")
+        .unwrap();
+    // Swapped aliases: t_j1 AS x(b, a) maps physical a -> alias b, physical b -> alias a.
+    // Row (1, 100) has x.b=1, x.a=100; row (2, 200) has x.b=2, x.a=200.
+    db.query("INSERT INTO t_j1 VALUES (1, 100), (2, 200)").unwrap();
+    db.query("INSERT INTO t_j2 VALUES (1, 10), (2, 20)").unwrap();
+    // t_j3 has (100, 1) and (999, 1); also test aliased inner subquery t_j3 AS z(q, p) -> (1, 100).
+    db.query("INSERT INTO t_j3 VALUES (100, 1), (999, 1)").unwrap();
+    db.custom_tables().flush_table("t_j1").unwrap();
+    db.custom_tables().flush_table("t_j2").unwrap();
+    db.custom_tables().flush_table("t_j3").unwrap();
+
+    let r1 = db
+        .query(
+            "SELECT x.b, x.a, y.d FROM t_j1 AS x(b, a) JOIN t_j2 AS y ON x.b = y.c WHERE x.a IN (SELECT p FROM t_j3 WHERE q = 1) ORDER BY x.b",
+        )
+        .unwrap();
+    assert_eq!(
+        r1.rows,
+        vec![vec![JsonValue::Int(1), JsonValue::Int(100), JsonValue::Int(10)]],
+        "IN (SELECT ...) with JOIN and outer swapped column aliases must not drop matching row"
+    );
+
+    // Also test inner subquery having swapped column aliases: t_j3 AS z(flag, key_val) with row (1, 100)
+    db.query("CREATE TABLE t_j4 (p Int64, q Int64) ENGINE = MergeTree ORDER BY p")
+        .unwrap();
+    db.query("INSERT INTO t_j4 VALUES (1, 100), (0, 200)").unwrap();
+    db.custom_tables().flush_table("t_j4").unwrap();
+    let r2 = db
+        .query(
+            "SELECT l.a, l.b, r.d FROM t_j1 l JOIN t_j2 r ON l.a = r.c WHERE l.b IN (SELECT key_val FROM t_j4 AS z(flag, key_val) WHERE flag = 1) ORDER BY l.a",
+        )
+        .unwrap();
+    assert_eq!(
+        r2.rows,
+        vec![vec![JsonValue::Int(1), JsonValue::Int(100), JsonValue::Int(10)]],
+        "IN (SELECT ...) with JOIN and inner swapped column aliases must not drop matching row"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

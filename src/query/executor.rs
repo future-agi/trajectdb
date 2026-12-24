@@ -12501,10 +12501,15 @@ fn execute_statement_inner_body(
                         .is_ok();
                 if owner_ok && (is_priv || table_visible(&low)) {
                     if seen_names.insert(low) {
-                        let desc = match &mv.target_table {
+                        let mut desc = match &mv.target_table {
                             Some(t) => format!("FROM {} TO {}", mv.source_table.as_str(), t),
                             None => format!("FROM {} (AggregatingMergeTree)", mv.source_table.as_str()),
                         };
+                        if let Some(reason) = db.mv_catalog().mv_unsupported_eval_reason(&mv.name) {
+                            desc.push_str(&format!(
+                                " [UNSUPPORTED EXPRESSION - REBUILD REQUIRED: {reason}]"
+                            ));
+                        }
                         rows.push(vec![
                             JsonValue::String(mv.name.clone()),
                             JsonValue::String("MATERIALIZED_VIEW".into()),
@@ -12612,15 +12617,21 @@ fn execute_statement_inner_body(
                         )
                         .map(|r| r.len())
                         .unwrap_or(0);
+                    let mut desc = format!(
+                        "AggregatingMergeTree FROM {} ({} aggs)",
+                        mv.source_table.as_str(),
+                        mv.aggregates.len()
+                    );
+                    if let Some(reason) = db.mv_catalog().mv_unsupported_eval_reason(&mv.name) {
+                        desc.push_str(&format!(
+                            " [UNSUPPORTED EXPRESSION - REBUILD REQUIRED: {reason}]"
+                        ));
+                    }
                     rows.push(vec![
                         JsonValue::String(mv.name.clone()),
                         JsonValue::Int(row_cnt as i64),
                         JsonValue::Int(mv.created_ns as i64),
-                        JsonValue::String(format!(
-                            "AggregatingMergeTree FROM {} ({} aggs)",
-                            mv.source_table.as_str(),
-                            mv.aggregates.len()
-                        )),
+                        JsonValue::String(desc),
                     ]);
                 }
             }
@@ -13884,6 +13895,22 @@ fn execute_statement_inner_body(
                         caller.tenant_scope.as_deref(),
                     )?;
                     custom_owned_by_caller = true;
+                }
+                if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active() {
+                    let mut map_defaults: BTreeMap<String, JsonValue> = BTreeMap::new();
+                    for col in &schema.columns {
+                        if matches!(
+                            unwrap_custom_col_type(&col.col_type),
+                            CustomColType::Map(_, _)
+                        ) && let Some(def_val) = declared_subscript_default(&col.col_type)
+                            && !matches!(def_val, JsonValue::Null)
+                        {
+                            map_defaults.insert(col.name.to_ascii_lowercase(), def_val);
+                        }
+                    }
+                    if !map_defaults.is_empty() {
+                        def = def.with_map_col_defaults(map_defaults);
+                    }
                 }
             }
 
@@ -21658,6 +21685,18 @@ pub(crate) fn expr_to_sql(expr: &Expr) -> String {
                 BinOp::Ge => ">=",
                 BinOp::And => "AND",
                 BinOp::Or => "OR",
+                BinOp::Like
+                | BinOp::ILike
+                | BinOp::NotLike
+                | BinOp::NotILike
+                | BinOp::Regex
+                | BinOp::IRegex
+                | BinOp::NotRegex
+                | BinOp::NotIRegex
+                    if crate::cluster::apply_level::legacy_expr_to_sql_like_regex_active() =>
+                {
+                    "="
+                }
                 BinOp::Like => "LIKE",
                 BinOp::ILike => "ILIKE",
                 BinOp::NotLike => "NOT LIKE",
@@ -22211,7 +22250,9 @@ fn resolve_custom_pred_col_with_aliases<'a>(
         ));
     }
     if schema.allow_extra_columns {
-        if blocked_extra_aliases.is_some_and(|s| s.contains(&raw_col.to_ascii_lowercase())) {
+        if !crate::cluster::apply_level::legacy_select_alias_pred_pushdown_active()
+            && blocked_extra_aliases.is_some_and(|s| s.contains(&raw_col.to_ascii_lowercase()))
+        {
             return None;
         }
         return Some((raw_col.to_string(), None, false));
@@ -23787,9 +23828,29 @@ fn mv_expr_lit_f64(expr: &Expr) -> Option<f64> {
 }
 
 fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilter> {
-    let check_operand = |operand: &Expr| -> Result<()> {
-        if eval_check && let Some(part) = mv_operand_unsupported(operand) {
-            return Err(mv_eval_error(&part, ctx));
+    expr_to_mv_filter_inner(expr, eval_check, false, ctx)
+}
+
+fn expr_to_mv_filter_inner(
+    expr: &Expr,
+    eval_check: bool,
+    under_not: bool,
+    ctx: &str,
+) -> Result<MvFilter> {
+    let check_operand = |operand: &Expr, disallow_nested_map: bool| -> Result<()> {
+        if eval_check {
+            if let Some(part) = mv_operand_unsupported(operand) {
+                return Err(mv_eval_error(&part, ctx));
+            }
+            if disallow_nested_map && expr_has_nested_json_extract(operand) {
+                return Err(mv_eval_error(
+                    &format!(
+                        "map lookup inside '{}' under '!=' or NOT",
+                        expr_to_sql(operand)
+                    ),
+                    ctx,
+                ));
+            }
         }
         Ok(())
     };
@@ -23799,22 +23860,22 @@ fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilte
             op: BinOp::And,
             right,
         } => Ok(MvFilter::And(vec![
-            expr_to_mv_filter(left, eval_check, ctx)?,
-            expr_to_mv_filter(right, eval_check, ctx)?,
+            expr_to_mv_filter_inner(left, eval_check, under_not, ctx)?,
+            expr_to_mv_filter_inner(right, eval_check, under_not, ctx)?,
         ])),
         Expr::Binary {
             left,
             op: BinOp::Or,
             right,
         } => Ok(MvFilter::Or(vec![
-            expr_to_mv_filter(left, eval_check, ctx)?,
-            expr_to_mv_filter(right, eval_check, ctx)?,
+            expr_to_mv_filter_inner(left, eval_check, under_not, ctx)?,
+            expr_to_mv_filter_inner(right, eval_check, under_not, ctx)?,
         ])),
-        Expr::Not(inner) => Ok(MvFilter::Not(Box::new(expr_to_mv_filter(
-            inner, eval_check, ctx,
+        Expr::Not(inner) => Ok(MvFilter::Not(Box::new(expr_to_mv_filter_inner(
+            inner, eval_check, true, ctx,
         )?))),
         Expr::IsNull { expr: inner, negated } => {
-            check_operand(inner)?;
+            check_operand(inner, under_not)?;
             let field = mv_expr_col_name(inner);
             if *negated {
                 Ok(MvFilter::IsNotNull(field))
@@ -23824,21 +23885,21 @@ fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilte
         }
         Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
             "NOTEMPTY" | "ISNOTEMPTY" if args.len() == 1 => {
-                check_operand(&args[0])?;
+                check_operand(&args[0], under_not)?;
                 Ok(MvFilter::IsNotEmpty(mv_expr_col_name(&args[0])))
             }
             "EMPTY" | "ISEMPTY" if args.len() == 1 => {
-                check_operand(&args[0])?;
+                check_operand(&args[0], under_not)?;
                 Ok(MvFilter::Not(Box::new(MvFilter::IsNotEmpty(
                     mv_expr_col_name(&args[0]),
                 ))))
             }
             "ISNOTNULL" if args.len() == 1 => {
-                check_operand(&args[0])?;
+                check_operand(&args[0], under_not)?;
                 Ok(MvFilter::IsNotNull(mv_expr_col_name(&args[0])))
             }
             "ISNULL" if args.len() == 1 => {
-                check_operand(&args[0])?;
+                check_operand(&args[0], under_not)?;
                 Ok(MvFilter::Not(Box::new(MvFilter::IsNotNull(
                     mv_expr_col_name(&args[0]),
                 ))))
@@ -23868,7 +23929,7 @@ fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilte
                     "Materialized View filter requires expression-to-literal comparison".into(),
                 ));
             };
-            check_operand(col_expr)?;
+            check_operand(col_expr, under_not || eff_op == BinOp::Neq)?;
             let field = mv_expr_col_name(col_expr);
             match eff_op {
                 BinOp::Eq => {
@@ -24459,6 +24520,12 @@ fn mv_body_eval_check_skipped() -> bool {
     )
 }
 
+fn mv_filter_eval_check_skipped() -> bool {
+    !crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_MV_FILTER_OPERAND_CHECKS,
+    )
+}
+
 /// Nesting limit of the per-row MV evaluator (`eval_mv_expr_depth` in materialized_views.rs).
 const MV_EVAL_MAX_DEPTH: usize = 16;
 
@@ -24484,9 +24551,18 @@ fn mv_value_unsupported(expr: &Expr, depth: usize) -> Option<String> {
         Expr::Column(c) if mv_is_plain_ident(c) => None,
         Expr::Column(c) => Some(format!("column name '{c}' inside an expression")),
         Expr::Function { name, args } => match name.to_ascii_lowercase().as_str() {
-            "toint64" | "toint32" | "toint64orzero" | "touint64" | "touint32"
-            | "touint64orzero" | "tofloat64" | "tofloat32" | "tofloat64orzero" | "tostring"
-            | "tostartofminute" | "tostartofhour" | "tostartofday" => match args.first() {
+            "toint64" | "toint32" | "touint64" | "touint32" | "tofloat64" | "tofloat32"
+            | "tostring" | "tostartofminute" | "tostartofhour" | "tostartofday" => {
+                match args.first() {
+                    Some(a) => mv_value_unsupported(a, depth + 1),
+                    None => Some(format!("function '{name}' without an argument")),
+                }
+            }
+            "toint64orzero" | "touint64orzero" | "tofloat64orzero" => match args.first() {
+                Some(a) if expr_contains_json_extract(a) => Some(format!(
+                    "map lookup inside '{}' (use a plain column or coalesce instead)",
+                    expr_to_sql(expr)
+                )),
                 Some(a) => mv_value_unsupported(a, depth + 1),
                 None => Some(format!("function '{name}' without an argument")),
             },
@@ -24536,16 +24612,92 @@ fn mv_value_unsupported(expr: &Expr, depth: usize) -> Option<String> {
                     .or_else(|| mv_value_unsupported(right, depth + 1))
             }
         }
-        Expr::JsonExtract { .. } => Some(format!(
-            "map lookup '{}' inside an expression (use it only as a whole group key)",
-            expr_to_sql(expr)
-        )),
+        Expr::JsonExtract {
+            column,
+            path,
+            source_column,
+        } => {
+            if mv_json_extract_supported(column, path, source_column) {
+                None
+            } else {
+                Some(format!(
+                    "map lookup '{}' inside an expression (use it only as a whole group key)",
+                    expr_to_sql(expr)
+                ))
+            }
+        }
         other => Some(format!("expression '{}'", expr_to_sql(other))),
     }
 }
 
+/// Returns `true` when `expr` is NOT a bare map/attribute lookup (`Expr::JsonExtract`),
+/// yet contains a map/attribute lookup nested inside a function or compound expression.
+fn expr_has_nested_json_extract(expr: &Expr) -> bool {
+    !matches!(expr, Expr::JsonExtract { .. }) && expr_contains_json_extract(expr)
+}
+
+/// Returns `true` when `expr` contains any map/attribute lookup (`Expr::JsonExtract`).
+fn expr_contains_json_extract(expr: &Expr) -> bool {
+    match expr {
+        Expr::JsonExtract { .. } => true,
+        Expr::Function { args, .. } => args.iter().any(expr_contains_json_extract),
+        Expr::Binary { left, right, .. } => {
+            expr_contains_json_extract(left) || expr_contains_json_extract(right)
+        }
+        Expr::UnaryNeg(inner)
+        | Expr::Not(inner)
+        | Expr::CountDistinct(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::Lambda { body: inner, .. }
+        | Expr::InSubquery { expr: inner, .. }
+        | Expr::NotInSubquery { expr: inner, .. } => expr_contains_json_extract(inner),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_json_extract(expr)
+                || expr_contains_json_extract(low)
+                || expr_contains_json_extract(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_json_extract)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_contains_json_extract(c) || expr_contains_json_extract(v))
+                || else_expr.as_deref().is_some_and(expr_contains_json_extract)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `Expr::JsonExtract` is a single-level bracket subscript (`col['key']`)
+/// that `split_mv_bracket_subscript` and `eval_mv_expr_outcome_depth` compute accurately per row.
+/// Rejects arrow JSON paths (`source_column.0.is_none()`), `mapContains(...)`, non-ASCII
+/// identifiers, and keys containing single quotes that cannot round-trip cleanly through
+/// `expr_to_sql`.
+fn mv_json_extract_supported(
+    column: &str,
+    path: &str,
+    source_column: &crate::query::ast::SubscriptSource,
+) -> bool {
+    !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
+        && source_column.0.is_some()
+        && source_column.1 == crate::query::ast::SubscriptForm::Subscript
+        && !column.is_empty()
+        && column
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        && !path.contains('\'')
+}
+
 /// Mirror of `eval_mv_condition` for the first argument of `if(cond, a, b)`: one comparison,
-/// one `IS [NOT] NULL` test on a column, or a value read as true or false.
+/// one `IS [NOT] NULL` test on a column or map subscript, or a value read as true or false.
 fn mv_condition_unsupported(cond: &Expr, depth: usize) -> Option<String> {
     if depth > MV_EVAL_MAX_DEPTH {
         return Some(format!("expression nested more than {MV_EVAL_MAX_DEPTH} levels deep"));
@@ -24553,6 +24705,11 @@ fn mv_condition_unsupported(cond: &Expr, depth: usize) -> Option<String> {
     if let Expr::IsNull { expr: inner, .. } = cond {
         return match &**inner {
             Expr::Column(c) if mv_is_plain_ident(c.rsplit('.').next().unwrap_or(c)) => None,
+            Expr::JsonExtract {
+                column,
+                path,
+                source_column,
+            } if mv_json_extract_supported(column, path, source_column) => None,
             _ => Some(format!("if() condition '{}'", expr_to_sql(cond))),
         };
     }
@@ -24567,6 +24724,16 @@ fn mv_condition_unsupported(cond: &Expr, depth: usize) -> Option<String> {
             op: op @ (BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
             right,
         } => {
+            // In SQL `NULL != 'x'` is falsy while the per-row MV evaluator treats missing `!=` as
+            // true; refuse map lookups inside `if(... != ...)` so views never diverge from queries.
+            if *op == BinOp::Neq
+                && (expr_contains_json_extract(left) || expr_contains_json_extract(right))
+            {
+                return Some(format!(
+                    "if() condition '{}' (map lookup in '!=' is not supported)",
+                    expr_to_sql(cond)
+                ));
+            }
             // The evaluator orders numbers only, so `model > 'm'` would take the else branch
             // for every row. As in a view's WHERE, an ordering test needs a numeric literal.
             if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
@@ -24803,10 +24970,11 @@ fn build_mv_def_from_select(
         _ => MvSourceTable::parse(&source_name),
     };
     let eval_check = !mv_body_eval_check_skipped();
+    let filter_eval_check = !mv_filter_eval_check_skipped();
     let where_filter = match &select.where_clause {
         Some(w) => {
             validate_mv_select_expr(w, &allowed_qualifiers, "WHERE clause")?;
-            Some(expr_to_mv_filter(w, eval_check, "WHERE clause")?)
+            Some(expr_to_mv_filter(w, filter_eval_check, "WHERE clause")?)
         }
         None => None,
     };
@@ -24821,7 +24989,7 @@ fn build_mv_def_from_select(
             continue;
         };
         let out_name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
-        if let Some(agg) = try_parse_mv_aggregate_spec(expr, &out_name, eval_check)? {
+        if let Some(agg) = try_parse_mv_aggregate_spec(expr, &out_name, filter_eval_check)? {
             match expr {
                 Expr::Function { args, .. } => {
                     for a in args {
@@ -27629,6 +27797,15 @@ fn resolve_table_ref_known_cols(
 #[inline]
 fn stmt_has_col_aliases(stmt: &SelectStmt) -> bool {
     !stmt.from_column_aliases.is_empty() || stmt.joins.iter().any(|j| !j.column_aliases.is_empty())
+}
+
+#[inline]
+fn stmt_has_non_subquery_col_aliases(stmt: &SelectStmt) -> bool {
+    (!stmt.from_column_aliases.is_empty() && !matches!(stmt.from, TableRef::Subquery(_)))
+        || stmt
+            .joins
+            .iter()
+            .any(|j| !j.column_aliases.is_empty() && !matches!(j.table, TableRef::Subquery(_)))
 }
 
 fn resolve_known_inner_cols(
@@ -30847,10 +31024,22 @@ fn substitute_expr_columns(
     }
 }
 
-fn col_has_subst_dot_prefix(low: &str, subst: &HashMap<String, Expr>) -> bool {
+fn col_has_unrewritable_subst_dot_prefix(low: &str, subst: &HashMap<String, Expr>) -> bool {
     for (idx, ch) in low.char_indices() {
-        if ch == '.' && subst.contains_key(&low[..idx]) {
-            return true;
+        if ch == '.' {
+            let prefix = &low[..idx];
+            if let Some(target) = subst.get(prefix) {
+                // Identity pass-through of a bare inner column (`SELECT id, payload FROM ev` with
+                // outer `payload.status`): the dotted reference remains valid directly over the
+                // inner table with no rewrite needed.
+                let is_same_bare_col = matches!(
+                    target,
+                    Expr::Column(rc) if !rc.contains('.') && rc.eq_ignore_ascii_case(prefix)
+                );
+                if !is_same_bare_col {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -30871,13 +31060,13 @@ fn col_name_has_unrewritable_derived_ref(
     if subst.contains_key(&low) {
         return false;
     }
-    c.contains('.') && col_has_subst_dot_prefix(&low, subst)
+    c.contains('.') && col_has_unrewritable_subst_dot_prefix(&low, subst)
 }
 
 /// Returns `true` when `expr` contains a JSON path extraction or dotted column access rooted at a
 /// derived-table projection that `substitute_expr_columns` cannot rewrite soundly into a flat
 /// expression over the inner table (for example `u->'name'` when `u` is `payload->'user'`, `CAST`,
-/// or `if()`, or `p.name` when `p` is a derived-table column).
+/// or `if()`, or `p.name` when `p` is a renamed/computed derived-table column).
 fn expr_has_unrewritable_derived_ref(
     expr: &Expr,
     subst: &HashMap<String, Expr>,
@@ -30885,19 +31074,42 @@ fn expr_has_unrewritable_derived_ref(
 ) -> bool {
     match expr {
         Expr::Column(c) => col_name_has_unrewritable_derived_ref(c, subst, skip_aliases),
-        Expr::JsonExtract { column, .. } => {
-            let low = column.to_ascii_lowercase();
-            if let Some(skip) = skip_aliases
-                && !column.contains('.')
-                && skip.contains(&low)
+        Expr::JsonExtract {
+            column,
+            source_column,
+            ..
+        } => {
+            let check_col = |target_col: &str, require_same_bare: bool| -> bool {
+                let low = target_col.to_ascii_lowercase();
+                if let Some(skip) = skip_aliases
+                    && !target_col.contains('.')
+                    && skip.contains(&low)
+                {
+                    return false;
+                }
+                match subst.get(&low) {
+                    Some(Expr::Column(rc)) => {
+                        if rc.contains('.') {
+                            true
+                        } else if require_same_bare {
+                            !rc.eq_ignore_ascii_case(target_col)
+                        } else {
+                            false
+                        }
+                    }
+                    Some(_) => true,
+                    None => {
+                        target_col.contains('.')
+                            && col_has_unrewritable_subst_dot_prefix(&low, subst)
+                    }
+                }
+            };
+            if let Some(written) = source_column.written_column(column)
+                && check_col(&written, true)
             {
-                return false;
+                return true;
             }
-            match subst.get(&low) {
-                Some(Expr::Column(rc)) => rc.contains('.'),
-                Some(_) => true,
-                None => column.contains('.') && col_has_subst_dot_prefix(&low, subst),
-            }
+            check_col(column, false)
         }
         Expr::Binary { left, right, .. } => {
             expr_has_unrewritable_derived_ref(left, subst, skip_aliases)
@@ -31242,8 +31454,9 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     {
         return false;
     }
-    // Check that outer WHERE / HAVING / projections do not contain subqueries that might reference
-    // derived table columns (substituting into nested subqueries requires inner-scope resolution).
+    // Check that outer WHERE / HAVING / LIMIT BY / projections do not contain subqueries that
+    // might reference derived table columns (substituting into nested subqueries requires
+    // inner-scope resolution).
     let outer_has_subquery = stmt
         .where_clause
         .as_ref()
@@ -31252,6 +31465,10 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
             .having
             .as_ref()
             .is_some_and(expr_contains_subquery_or_volatile)
+        || (!crate::cluster::apply_level::legacy_derived_json_no_merge_active()
+            && stmt.limit_by.as_ref().is_some_and(|(_, lb_exprs)| {
+                lb_exprs.iter().any(expr_contains_subquery_or_volatile)
+            }))
         || stmt.projections.iter().any(|p| {
             matches!(p, SelectItem::Expr { expr, .. } if expr_contains_subquery_or_volatile(expr))
         });
@@ -31306,47 +31523,54 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
 
     // Bail out when any outer clause contains a JSON path or dotted column reference rooted at a
     // derived-table projection that cannot be flattened soundly into the inner table.
-    let pre_outer_aliases: HashSet<String> = stmt
-        .projections
-        .iter()
-        .filter_map(|p| match p {
-            SelectItem::Expr {
-                alias: Some(al), ..
-            } => Some(al.to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    if stmt.projections.iter().any(|p| {
-        matches!(p, SelectItem::Expr { expr, .. } if expr_has_unrewritable_derived_ref(expr, &subst, None))
-    }) || stmt
-        .where_clause
-        .as_ref()
-        .is_some_and(|w| expr_has_unrewritable_derived_ref(w, &subst, None))
-        || stmt
-            .group_by
+    if !crate::cluster::apply_level::legacy_derived_json_no_merge_active() {
+        let pre_outer_aliases: HashSet<String> = stmt
+            .projections
             .iter()
-            .any(|g| col_name_has_unrewritable_derived_ref(g, &subst, Some(&pre_outer_aliases)))
-        || stmt
-            .group_by_exprs
-            .iter()
-            .any(|ge| expr_has_unrewritable_derived_ref(ge, &subst, Some(&pre_outer_aliases)))
-        || stmt
-            .having
+            .filter_map(|p| match p {
+                SelectItem::Expr {
+                    alias: Some(al), ..
+                } => Some(al.to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        if stmt.projections.iter().any(|p| {
+            matches!(p, SelectItem::Expr { expr, .. } if expr_has_unrewritable_derived_ref(expr, &subst, None))
+        }) || stmt
+            .where_clause
             .as_ref()
-            .is_some_and(|h| expr_has_unrewritable_derived_ref(h, &subst, Some(&pre_outer_aliases)))
-        || stmt.order_by.iter().any(|ob| {
-            ob.expr.as_ref().is_some_and(|oe| {
-                expr_has_unrewritable_derived_ref(oe, &subst, Some(&pre_outer_aliases))
-            }) || (ob.expr.is_none()
-                && !ob.column.is_empty()
-                && col_name_has_unrewritable_derived_ref(
-                    &ob.column,
-                    &subst,
-                    Some(&pre_outer_aliases),
-                ))
-        })
-    {
-        return false;
+            .is_some_and(|w| expr_has_unrewritable_derived_ref(w, &subst, None))
+            || stmt
+                .group_by
+                .iter()
+                .any(|g| col_name_has_unrewritable_derived_ref(g, &subst, Some(&pre_outer_aliases)))
+            || stmt
+                .group_by_exprs
+                .iter()
+                .any(|ge| expr_has_unrewritable_derived_ref(ge, &subst, Some(&pre_outer_aliases)))
+            || stmt
+                .having
+                .as_ref()
+                .is_some_and(|h| expr_has_unrewritable_derived_ref(h, &subst, Some(&pre_outer_aliases)))
+            || stmt.order_by.iter().any(|ob| {
+                ob.expr.as_ref().is_some_and(|oe| {
+                    expr_has_unrewritable_derived_ref(oe, &subst, Some(&pre_outer_aliases))
+                }) || (ob.expr.is_none()
+                    && !ob.column.is_empty()
+                    && col_name_has_unrewritable_derived_ref(
+                        &ob.column,
+                        &subst,
+                        Some(&pre_outer_aliases),
+                    ))
+            })
+            || stmt.limit_by.as_ref().is_some_and(|(_, lb_exprs)| {
+                lb_exprs.iter().any(|lbe| {
+                    expr_has_unrewritable_derived_ref(lbe, &subst, Some(&pre_outer_aliases))
+                })
+            })
+        {
+            return false;
+        }
     }
 
     // Guard against ClickHouse horizontal SELECT alias shadowing after merge (e.g.
@@ -31495,6 +31719,13 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
                     ob.expr = Some(repl.clone());
                 }
             }
+        }
+    }
+    if !crate::cluster::apply_level::legacy_derived_json_no_merge_active()
+        && let Some((_, ref mut lb_exprs)) = stmt.limit_by
+    {
+        for lbe in lb_exprs {
+            *lbe = substitute_expr_columns(lbe, &subst, Some(&outer_select_aliases));
         }
     }
 
@@ -32483,7 +32714,11 @@ fn build_outer_scope_info(
                         crate::storage::custom_tables::CustomTableEngine::ReplacingMergeTree { .. }
                     );
                 schema_opt = Some(schema.clone());
-                custom_rels.insert(al_low.clone(), (actual, apply_final, schema));
+                if crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+                    || col_aliases.is_empty()
+                {
+                    custom_rels.insert(al_low.clone(), (actual, apply_final, schema));
+                }
             }
         }
 
@@ -36420,7 +36655,7 @@ fn decorrelate_where_subqueries(
     caller_id: &CallerIdentity,
 ) -> Result<()> {
     let alias_fix = !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
-    if alias_fix && stmt_has_col_aliases(stmt) {
+    if alias_fix && stmt_has_non_subquery_col_aliases(stmt) {
         return Ok(());
     }
     let Some(ref where_orig) = stmt.where_clause else {
@@ -40215,8 +40450,11 @@ fn execute_select_leaf_inner(
     // Invention #8c: General Semi-Join Pushdown Into Uncorrelated `outer_col IN (SELECT inner_col
     // FROM inner_tbl WHERE ...)` (`TPC-H Q20`: pushes 400 CANADA `s_suppkey`s into `partsupp` AND
     // transitively into its correlated `lineitem` subquery -> 25x fewer rows scanned!).
+    let semi_alias_fix =
+        !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
     if active_role.is_none()
         && caller_id.is_admin
+        && (!semi_alias_fix || !stmt_has_non_subquery_col_aliases(&stmt))
         && !stmt.joins.is_empty()
         && let Some(ref w_snap) = stmt.where_clause
         && split_and_conjuncts_vec(w_snap)
@@ -40231,6 +40469,7 @@ fn execute_select_leaf_inner(
             for conj in &mut conjs {
                 if let Expr::InSubquery { expr, subquery } = conj
                     && let Expr::Column(outer_c) = expr.as_ref()
+                    && (!semi_alias_fix || !stmt_has_col_aliases(subquery))
                     && subquery.joins.is_empty()
                     && subquery.projections.len() == 1
                     && subquery.group_by.is_empty()
@@ -46399,6 +46638,7 @@ fn execute_select_leaf_inner(
                     && !stmt.with_rollup
                     && !stmt_has_window(&stmt)
                     && (!single_col_fast_path_v2 || stmt.from_column_aliases.is_empty())
+                    && (!alias_fix || stmt.from_column_aliases.is_empty())
                     && stmt.projections.len() == 1
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
@@ -47288,9 +47528,14 @@ fn execute_select_leaf_inner(
                         need_all = true;
                     }
                     if !caller_is_admin {
+                        let rls_lookup = if alias_fix {
+                            &phys_declared_by_low
+                        } else {
+                            &declared_by_low
+                        };
                         for pol in &rls_policies {
                             if let Some(actual) =
-                                declared_by_low.get(&pol.filter_column.to_ascii_lowercase())
+                                rls_lookup.get(&pol.filter_column.to_ascii_lowercase())
                             {
                                 cols_needed.insert(actual.clone());
                             } else {
@@ -47314,9 +47559,7 @@ fn execute_select_leaf_inner(
                     } else {
                         Some(cols_needed.into_iter().collect())
                     }
-                } else if (!alias_fix
-                    || (stmt.from_column_aliases.is_empty()
-                        && stmt.joins.iter().all(|j| j.column_aliases.is_empty())))
+                } else if (!alias_fix || stmt.from_column_aliases.is_empty())
                     && !stmt.joins.is_empty()
                     && stmt.joins.iter().all(|j| j.using_cols.is_empty())
                     && stmt.array_joins.is_empty()
@@ -47484,11 +47727,12 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
-                    let ct_push_rls: &[RlsPolicy] = if stmt.from_column_aliases.is_empty() {
-                        &rls_policies
-                    } else {
-                        &[]
-                    };
+                    let ct_push_rls: &[RlsPolicy] =
+                        if alias_fix || stmt.from_column_aliases.is_empty() {
+                            &rls_policies
+                        } else {
+                            &[]
+                        };
                     push_rls_ct_preds(
                         &schema,
                         ct_push_rls,
@@ -47512,15 +47756,17 @@ fn execute_select_leaf_inner(
                     };
                     let apply_table_rls = !caller_is_admin
                         && !rls_policies.is_empty()
-                        && (stmt.from_column_aliases.is_empty()
+                        && (alias_fix
+                            || stmt.from_column_aliases.is_empty()
                             || (!schema.allow_extra_columns
                                 && stmt.from_column_aliases.len() == cols.len()));
                     let ct_cols_have_dups = apply_table_rls
+                        && !alias_fix
                         && !stmt.from_column_aliases.is_empty()
                         && has_ci_duplicate_cols(&cols);
                     let rls_filter = |row: &CustomRow| -> bool {
                         if apply_table_rls {
-                            let visible = if stmt.from_column_aliases.is_empty() {
+                            let visible = if alias_fix || stmt.from_column_aliases.is_empty() {
                                 row_satisfies_rls(row, &rls_policies)
                             } else {
                                 row_satisfies_rls_aliased(
@@ -47710,7 +47956,9 @@ fn execute_select_leaf_inner(
                     for (i, vals) in mv_rows.into_iter().enumerate() {
                         let visible = if rls_policies.is_empty() {
                             true
-                        } else if stmt.from_column_aliases.is_empty() {
+                        } else if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+                            || stmt.from_column_aliases.is_empty()
+                        {
                             slice_row_satisfies_rls(&cols, &vals, &rls_policies)
                         } else {
                             aliased_slice_row_satisfies_rls(
@@ -47780,7 +48028,9 @@ fn execute_select_leaf_inner(
                     let mut kept = Vec::new();
                     let mut pending_ut = 0usize;
                     for (i, r) in ut.rows.into_iter().enumerate() {
-                        let visible = if stmt.from_column_aliases.is_empty() {
+                        let visible = if !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active()
+                            || stmt.from_column_aliases.is_empty()
+                        {
                             row_satisfies_rls(&r, &rls_policies)
                         } else {
                             row_satisfies_rls_aliased(
@@ -48004,7 +48254,7 @@ fn execute_select_leaf_inner(
                 let mut best: Option<&JsonValue> = None;
                 for row in &v_res.rows {
                     let v = &row[ci];
-                    if agg_minmax_skip_val(v) {
+                    if matches!(v, JsonValue::Null) {
                         continue;
                     }
                     best = match best {
@@ -48243,7 +48493,12 @@ fn execute_select_leaf_inner(
     } else {
         (default_cols, source_rows)
     };
-    if !stmt.from_column_aliases.is_empty() && !matches!(stmt.from, TableRef::Subquery(_)) {
+    let pre_rename_rls =
+        !crate::cluster::apply_level::legacy_custom_table_from_col_aliases_active();
+    if !pre_rename_rls
+        && !stmt.from_column_aliases.is_empty()
+        && !matches!(stmt.from, TableRef::Subquery(_))
+    {
         rename_rowmaps_with_column_aliases(
             &mut default_cols,
             &mut source_rows,
@@ -48345,6 +48600,17 @@ fn execute_select_leaf_inner(
                     .all(|pol| row_satisfies_rls(row, std::slice::from_ref(*pol)))
             });
         }
+    }
+    if pre_rename_rls
+        && !stmt.from_column_aliases.is_empty()
+        && !matches!(stmt.from, TableRef::Subquery(_))
+    {
+        rename_rowmaps_with_column_aliases(
+            &mut default_cols,
+            &mut source_rows,
+            &stmt.from_column_aliases,
+            "table alias",
+        )?;
     }
 
     // Apply `from_alias` qualification (e.g. `s.trace_id`) while preserving bare column names.
@@ -62639,6 +62905,45 @@ fn compare_json_ordered(
     }
 }
 
+#[inline]
+fn compare_json_ordered_wide(
+    a: &JsonValue,
+    b: &JsonValue,
+    desc: bool,
+    nulls_first: Option<bool>,
+    unsigned: bool,
+) -> Ordering {
+    match (matches!(a, JsonValue::Null), matches!(b, JsonValue::Null)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => match nulls_first {
+            Some(true) => Ordering::Less,
+            Some(false) => Ordering::Greater,
+            None => {
+                if desc {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+        },
+        (false, true) => match nulls_first {
+            Some(true) => Ordering::Greater,
+            Some(false) => Ordering::Less,
+            None => {
+                if desc {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+        },
+        (false, false) => {
+            let ord = compare_wide_int_json(a, b, unsigned);
+            if desc { ord.reverse() } else { ord }
+        }
+    }
+}
+
 /// Uses exact wide-integer ordering only when `wide_unsigned` is `Some(unsigned)` (gated off
 /// below `LEVEL_JOIN_EXACT_INT_AGG`). Otherwise preserves the default `compare_json_total` order.
 #[inline]
@@ -63845,13 +64150,6 @@ fn eval_regexp_replace_checked(
             None
         }
     }
-}
-
-#[inline]
-fn agg_minmax_skip_val(v: &JsonValue) -> bool {
-    matches!(v, JsonValue::Null)
-        || (matches!(v, JsonValue::Float(f) if f.is_nan())
-            && !crate::cluster::apply_level::legacy_minmax_skip_nan_active())
 }
 
 pub(crate) fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
@@ -68801,7 +69099,7 @@ fn try_execute_spilled_aggregation(
                 }
                 GeneralSpillLeaf::Min(e) => {
                     let v = eval_expr(e, r, ctx);
-                    let opt = if agg_minmax_skip_val(&v) {
+                    let opt = if matches!(v, JsonValue::Null) {
                         None
                     } else {
                         Some(v)
@@ -68816,7 +69114,7 @@ fn try_execute_spilled_aggregation(
                 }
                 GeneralSpillLeaf::Max(e) => {
                     let v = eval_expr(e, r, ctx);
-                    let opt = if agg_minmax_skip_val(&v) {
+                    let opt = if matches!(v, JsonValue::Null) {
                         None
                     } else {
                         Some(v)
@@ -70040,7 +70338,7 @@ fn eval_agg_expr(
                     for (i, r) in group.iter().enumerate() {
                         agg_row_check(i, ctx, qctx)?;
                         let v = eval_expr_temp(a, r, ctx);
-                        if agg_minmax_skip_val(&v) {
+                        if matches!(v, JsonValue::Null) {
                             continue;
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -70066,7 +70364,7 @@ fn eval_agg_expr(
                     for (i, r) in group.iter().enumerate() {
                         agg_row_check(i, ctx, qctx)?;
                         let v = eval_expr_temp(a, r, ctx);
-                        if agg_minmax_skip_val(&v) {
+                        if matches!(v, JsonValue::Null) {
                             continue;
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -70097,7 +70395,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let v = eval_expr_temp(&args[0], r, ctx);
-                    if agg_minmax_skip_val(&v) {
+                    if matches!(v, JsonValue::Null) {
                         continue;
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -70127,7 +70425,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let v = eval_expr_temp(&args[0], r, ctx);
-                    if agg_minmax_skip_val(&v) {
+                    if matches!(v, JsonValue::Null) {
                         continue;
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -70675,7 +70973,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let k = eval_expr_temp(&args[1], r, ctx);
-                    if agg_minmax_skip_val(&k) {
+                    if matches!(k, JsonValue::Null) {
                         continue;
                     }
                     let cand_val = eval_expr_temp(&args[0], r, ctx);
@@ -70957,7 +71255,7 @@ fn eval_agg_expr(
                             agg_row_check(i, ctx, qctx)?;
                             if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
-                                    if agg_minmax_skip_val(&item) {
+                                    if matches!(item, JsonValue::Null) {
                                         continue;
                                     }
                                     if best.as_ref().is_none_or(|b| {
@@ -70977,7 +71275,7 @@ fn eval_agg_expr(
                             agg_row_check(i, ctx, qctx)?;
                             if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
-                                    if agg_minmax_skip_val(&item) {
+                                    if matches!(item, JsonValue::Null) {
                                         continue;
                                     }
                                     if best.as_ref().is_none_or(|b| {
@@ -71041,14 +71339,14 @@ fn eval_agg_expr(
                         "MINFOREACH" => rows_arr
                             .iter()
                             .filter_map(|a| a.get(pos))
-                            .filter(|v| !agg_minmax_skip_val(v))
+                            .filter(|v| !matches!(v, JsonValue::Null))
                             .min_by(|a, b| compare_json_total(a, b))
                             .cloned()
                             .unwrap_or(JsonValue::Null),
                         "MAXFOREACH" => rows_arr
                             .iter()
                             .filter_map(|a| a.get(pos))
-                            .filter(|v| !agg_minmax_skip_val(v))
+                            .filter(|v| !matches!(v, JsonValue::Null))
                             .max_by(|a, b| compare_json_total(a, b))
                             .cloned()
                             .unwrap_or(JsonValue::Null),
@@ -71398,7 +71696,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let k = eval_expr_temp(&args[1], r, ctx);
-                    if agg_minmax_skip_val(&k) {
+                    if matches!(k, JsonValue::Null) {
                         continue;
                     }
                     let cand_val = eval_expr_temp(&args[0], r, ctx);
@@ -71663,7 +71961,7 @@ fn eval_agg_expr(
                             for v in cell_vals {
                                 if let JsonValue::Object(m) = v {
                                     let k = m.get("key").cloned().unwrap_or(JsonValue::Null);
-                                    if agg_minmax_skip_val(&k) {
+                                    if matches!(k, JsonValue::Null) {
                                         continue;
                                     }
                                     let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
@@ -71805,7 +72103,7 @@ fn eval_agg_expr(
                     | "ARGMINIFMERGE" => {
                         let best = cell_vals
                             .into_iter()
-                            .filter(|v| !agg_minmax_skip_val(v))
+                            .filter(|v| !matches!(v, JsonValue::Null))
                             .min_by(compare_json_total)
                             .unwrap_or(JsonValue::Null);
                         let mut m = BTreeMap::new();
@@ -71820,7 +72118,7 @@ fn eval_agg_expr(
                     | "ARGMAXIFMERGE" => {
                         let best = cell_vals
                             .into_iter()
-                            .filter(|v| !agg_minmax_skip_val(v))
+                            .filter(|v| !matches!(v, JsonValue::Null))
                             .max_by(compare_json_total)
                             .unwrap_or(JsonValue::Null);
                         let mut m = BTreeMap::new();
@@ -71996,7 +72294,7 @@ fn eval_agg_expr(
                                 for v in cell_vals {
                                     if let JsonValue::Object(m) = v {
                                         let k = m.get("key").cloned().unwrap_or(JsonValue::Null);
-                                        if agg_minmax_skip_val(&k) {
+                                        if matches!(k, JsonValue::Null) {
                                             continue;
                                         }
                                         let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
@@ -72178,14 +72476,14 @@ fn eval_agg_expr(
                     | "ARGMINIFMERGE" => Ok(group
                         .iter()
                         .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !agg_minmax_skip_val(v))
+                        .filter(|v| !matches!(v, JsonValue::Null))
                         .min_by(|x, y| compare_json_for_expr(x, y, a, ctx))
                         .unwrap_or(JsonValue::Null)),
                     "MAXMERGE" | "MAXIFMERGE" | "ARGMAXMERGE" | "ARG_MAX_MERGE"
                     | "ARGMAXIFMERGE" => Ok(group
                         .iter()
                         .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !agg_minmax_skip_val(v))
+                        .filter(|v| !matches!(v, JsonValue::Null))
                         .max_by(|x, y| compare_json_for_expr(x, y, a, ctx))
                         .unwrap_or(JsonValue::Null)),
                     _ => Ok(group
@@ -76569,23 +76867,34 @@ fn try_custom_table_fast_agg(
                     .find(|c| c.name.eq_ignore_ascii_case(col_name))
                     .is_some_and(|c| custom_col_type_is_temporal(&c.col_type))
             };
+            let col_is_wide_int = |col_name: &str| {
+                schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                    .is_some_and(|c| is_wide_int_col_type(Some(&c.col_type)))
+            };
+            let legacy_wide_topk = crate::cluster::apply_level::legacy_wide_int_topk_active();
             let mut order_by = Vec::with_capacity(order_col_indices.len());
             for &(pos, desc, _) in &order_col_indices {
                 match &out_kinds[pos] {
                     OutKind::GroupKey(g_idx) => {
-                        if !legacy_dml_temporal_apply() {
-                            let is_temp_gk = match group_keys.get(*g_idx) {
-                                Some(
-                                    CustomGroupKey::Column(cn)
-                                    | CustomGroupKey::CaseWhenIntEqAnd { then_col: cn, .. }
-                                    | CustomGroupKey::CaseWhenStrEq { then_col: cn, .. }
-                                    | CustomGroupKey::CaseWhenLike { then_col: cn, .. },
-                                ) => col_is_declared_temporal(cn),
-                                _ => false,
-                            };
-                            if is_temp_gk {
-                                return None;
-                            }
+                        let gk_col = match group_keys.get(*g_idx) {
+                            Some(
+                                CustomGroupKey::Column(cn)
+                                | CustomGroupKey::CaseWhenIntEqAnd { then_col: cn, .. }
+                                | CustomGroupKey::CaseWhenStrEq { then_col: cn, .. }
+                                | CustomGroupKey::CaseWhenLike { then_col: cn, .. },
+                            ) => Some(cn.as_str()),
+                            _ => None,
+                        };
+                        if !legacy_dml_temporal_apply()
+                            && gk_col.is_some_and(col_is_declared_temporal)
+                        {
+                            return None;
+                        }
+                        if !legacy_wide_topk && gk_col.is_some_and(col_is_wide_int) {
+                            return None;
                         }
                         order_by.push(crate::storage::custom_tables::CtAggOrderKey {
                             is_group_key: true,
@@ -76594,13 +76903,18 @@ fn try_custom_table_fast_agg(
                         });
                     }
                     OutKind::Agg(a_idx) => {
+                        let agg_col = match fast_aggs.get(*a_idx) {
+                            Some(CustomFastAgg::MinCol(cn) | CustomFastAgg::MaxCol(cn)) => {
+                                Some(cn.as_str())
+                            }
+                            _ => None,
+                        };
                         if !legacy_dml_temporal_apply()
-                            && matches!(
-                                fast_aggs.get(*a_idx),
-                                Some(CustomFastAgg::MinCol(cn) | CustomFastAgg::MaxCol(cn))
-                                    if col_is_declared_temporal(cn)
-                            )
+                            && agg_col.is_some_and(col_is_declared_temporal)
                         {
+                            return None;
+                        }
+                        if !legacy_wide_topk && agg_col.is_some_and(col_is_wide_int) {
                             return None;
                         }
                         order_by.push(crate::storage::custom_tables::CtAggOrderKey {
@@ -77045,6 +77359,41 @@ fn try_custom_table_fast_agg(
         }
     }
 
+    let wide_int_unsigned_for_out = |idx: usize| -> Option<bool> {
+        if crate::cluster::apply_level::legacy_wide_int_topk_active() {
+            return None;
+        }
+        let col_name = match out_kinds.get(idx) {
+            Some(OutKind::GroupKey(g_idx)) => match group_keys.get(*g_idx) {
+                Some(
+                    CustomGroupKey::Column(cn)
+                    | CustomGroupKey::CaseWhenIntEqAnd { then_col: cn, .. }
+                    | CustomGroupKey::CaseWhenStrEq { then_col: cn, .. }
+                    | CustomGroupKey::CaseWhenLike { then_col: cn, .. },
+                ) => Some(cn.as_str()),
+                _ => None,
+            },
+            Some(OutKind::Agg(a_idx)) => match fast_aggs.get(*a_idx) {
+                Some(CustomFastAgg::MinCol(cn) | CustomFastAgg::MaxCol(cn)) => Some(cn.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        let col = schema
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(col_name))?;
+        match unwrap_custom_col_type(&col.col_type) {
+            CustomColType::UInt64 | CustomColType::UInt128 => Some(true),
+            CustomColType::Int128 => Some(false),
+            _ => None,
+        }
+    };
+    let order_wide_unsigned: Vec<Option<bool>> = order_col_indices
+        .iter()
+        .map(|&(idx, _, _)| wide_int_unsigned_for_out(idx))
+        .collect();
+
     // When all derived projections are pure infallible expressions (e.g. FD-eliminated
     // `col - 1, col - 2`) and `ORDER BY` only references direct `GroupKey`/`Agg` columns,
     // sort and apply `OFFSET`/`LIMIT` before evaluating derived expressions. Gated on
@@ -77064,7 +77413,9 @@ fn try_custom_table_fast_agg(
         if !order_col_indices.is_empty() {
             let cmp_groups = |a: &(Vec<JsonValue>, Vec<JsonValue>),
                               b: &(Vec<JsonValue>, Vec<JsonValue>)| {
-                for &(idx, desc, nf) in &order_col_indices {
+                for (&(idx, desc, nf), &wide_unsigned) in
+                    order_col_indices.iter().zip(&order_wide_unsigned)
+                {
                     let va = match &out_kinds[idx] {
                         OutKind::GroupKey(gi) => a.0.get(*gi).unwrap_or(&JsonValue::Null),
                         OutKind::Agg(ai) => &a.1[*ai],
@@ -77077,7 +77428,10 @@ fn try_custom_table_fast_agg(
                         OutKind::ConstVal(_, v) => v,
                         OutKind::DerivedExpr(_) => unreachable!(),
                     };
-                    let cmp = compare_json_ordered(va, vb, desc, nf);
+                    let cmp = match wide_unsigned {
+                        Some(unsigned) => compare_json_ordered_wide(va, vb, desc, nf, unsigned),
+                        None => compare_json_ordered(va, vb, desc, nf),
+                    };
                     if cmp != Ordering::Equal {
                         return cmp;
                     }
@@ -77277,17 +77631,24 @@ fn try_custom_table_fast_agg(
                 })
                 .collect();
             let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
-                for (&(idx, desc, nf), &(is_ts, temporal_ty)) in
-                    order_col_indices.iter().zip(&order_temporal)
+                for ((&(idx, desc, nf), &(is_ts, temporal_ty)), &wide_unsigned) in order_col_indices
+                    .iter()
+                    .zip(&order_temporal)
+                    .zip(&order_wide_unsigned)
                 {
-                    let cmp = compare_json_ordered_temporal(
-                        &a[idx],
-                        &b[idx],
-                        desc,
-                        nf,
-                        is_ts,
-                        temporal_ty,
-                    );
+                    let cmp = match wide_unsigned {
+                        Some(unsigned) => {
+                            compare_json_ordered_wide(&a[idx], &b[idx], desc, nf, unsigned)
+                        }
+                        None => compare_json_ordered_temporal(
+                            &a[idx],
+                            &b[idx],
+                            desc,
+                            nf,
+                            is_ts,
+                            temporal_ty,
+                        ),
+                    };
                     if cmp != Ordering::Equal {
                         return cmp;
                     }
@@ -95793,29 +96154,25 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     }
                 }
                 (Self::MinFloat(cur), LjAggSpec::MinCol(col, _)) => {
-                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                     let v_opt = if col.rel == 0 {
                         tile.cols[col.col].f64_at(lr)
                     } else {
                         rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
                     };
                     if let Some(v) = v_opt
-                        && !(skip_nan && v.is_nan())
-                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, false, skip_nan))
+                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, false))
                     {
                         *cur = Some(v);
                     }
                 }
                 (Self::MaxFloat(cur), LjAggSpec::MaxCol(col, _)) => {
-                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                     let v_opt = if col.rel == 0 {
                         tile.cols[col.col].f64_at(lr)
                     } else {
                         rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
                     };
                     if let Some(v) = v_opt
-                        && !(skip_nan && v.is_nan())
-                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, true, skip_nan))
+                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, true))
                     {
                         *cur = Some(v);
                     }
@@ -95956,18 +96313,12 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     }
                 }
                 (Self::MinFloat(a), Self::MinFloat(Some(b))) => {
-                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
-                    if !(skip_nan && b.is_nan())
-                        && a.is_none_or(|c| f64_replaces_extremum(b, c, false, skip_nan))
-                    {
+                    if a.is_none_or(|c| f64_replaces_extremum(b, c, false)) {
                         *a = Some(b);
                     }
                 }
                 (Self::MaxFloat(a), Self::MaxFloat(Some(b))) => {
-                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
-                    if !(skip_nan && b.is_nan())
-                        && a.is_none_or(|c| f64_replaces_extremum(b, c, true, skip_nan))
-                    {
+                    if a.is_none_or(|c| f64_replaces_extremum(b, c, true)) {
                         *a = Some(b);
                     }
                 }
@@ -102432,7 +102783,7 @@ fn update_json_extremum(
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
-    if agg_minmax_skip_val(&cand) {
+    if matches!(cand, JsonValue::Null) {
         return Ok(());
     }
     if matches!(
@@ -102442,7 +102793,7 @@ fn update_json_extremum(
                 || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
     ) {
         let _ = crate::engine::hydrate_attr_value(&mut cand, merkle)?;
-        if agg_minmax_skip_val(&cand) {
+        if matches!(cand, JsonValue::Null) {
             return Ok(());
         }
     }
@@ -102499,15 +102850,7 @@ fn update_i64_extremum(
 }
 
 #[inline(always)]
-fn f64_replaces_extremum(cand: f64, cur_val: f64, is_max: bool, skip_nan: bool) -> bool {
-    if skip_nan {
-        if cand.is_nan() {
-            return false;
-        }
-        if cur_val.is_nan() {
-            return true;
-        }
-    }
+fn f64_replaces_extremum(cand: f64, cur_val: f64, is_max: bool) -> bool {
     let ord = match (cand.is_nan(), cur_val.is_nan()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
@@ -102528,13 +102871,9 @@ fn update_f64_extremum(
     is_max: bool,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
-    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
-    if skip_nan && cand.is_nan() {
-        return Ok(());
-    }
     if let Some(cur) = slot.as_deref_mut() {
         if let JsonValue::Float(cur_f) = cur {
-            if f64_replaces_extremum(cand, *cur_f, is_max, skip_nan) {
+            if f64_replaces_extremum(cand, *cur_f, is_max) {
                 *cur_f = cand;
             }
         } else {
@@ -102558,7 +102897,7 @@ fn update_f64_extremum(
 
 #[inline]
 fn merge_json_extremum(dst: &mut Option<Box<JsonValue>>, src: Box<JsonValue>, is_max: bool) {
-    if agg_minmax_skip_val(&src) {
+    if matches!(*src, JsonValue::Null) {
         return;
     }
     if let Some(cur) = dst.as_deref() {
@@ -107037,15 +107376,11 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match (&col.repr, &mask_opt) {
                                     (DecodedAttrColRepr::Floats { row_ids, vals }, None) => {
-                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut best: Option<f64> = None;
                                         if row_ids.last().is_none_or(|&r| (r as usize) < n) {
                                             for &v in vals {
-                                                if skip_nan && v.is_nan() {
-                                                    continue;
-                                                }
                                                 if best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
+                                                    f64_replaces_extremum(v, cur, is_max)
                                                 }) {
                                                     best = Some(v);
                                                 }
@@ -107055,11 +107390,8 @@ fn try_vectorized_span_aggregation(
                                                 if (rid as usize) >= n {
                                                     break;
                                                 }
-                                                if skip_nan && v.is_nan() {
-                                                    continue;
-                                                }
                                                 if best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
+                                                    f64_replaces_extremum(v, cur, is_max)
                                                 }) {
                                                     best = Some(v);
                                                 }
@@ -107070,7 +107402,6 @@ fn try_vectorized_span_aggregation(
                                         }
                                     }
                                     (DecodedAttrColRepr::Floats { row_ids, vals }, Some(mask)) => {
-                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut best: Option<f64> = None;
                                         for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
                                             let i = rid as usize;
@@ -107078,9 +107409,8 @@ fn try_vectorized_span_aggregation(
                                                 break;
                                             }
                                             if (mask[i >> 6] & (1u64 << (i & 63))) != 0
-                                                && !(skip_nan && v.is_nan())
                                                 && best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
+                                                    f64_replaces_extremum(v, cur, is_max)
                                                 })
                                             {
                                                 best = Some(v);
@@ -107824,7 +108154,6 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match shredded.get(k).map(|c| &c.repr) {
                                     Some(DecodedAttrColRepr::Floats { row_ids, vals: col_vals }) => {
-                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut vals = vec![0.0f64; dlen];
                                         let mut seen = vec![0u8; dlen];
                                         match &mask_opt {
@@ -107834,16 +108163,12 @@ fn try_vectorized_span_aggregation(
                                                     if i >= n {
                                                         break;
                                                     }
-                                                    if skip_nan && v.is_nan() {
-                                                        continue;
-                                                    }
                                                     let gid = ids[i] as usize;
                                                     if seen[gid] == 0
                                                         || f64_replaces_extremum(
                                                             v,
                                                             vals[gid],
                                                             is_max,
-                                                            skip_nan,
                                                         )
                                                     {
                                                         vals[gid] = v;
@@ -107860,16 +108185,12 @@ fn try_vectorized_span_aggregation(
                                                     if (mask[i >> 6] & (1u64 << (i & 63))) == 0 {
                                                         continue;
                                                     }
-                                                    if skip_nan && v.is_nan() {
-                                                        continue;
-                                                    }
                                                     let gid = ids[i] as usize;
                                                     if seen[gid] == 0
                                                         || f64_replaces_extremum(
                                                             v,
                                                             vals[gid],
                                                             is_max,
-                                                            skip_nan,
                                                         )
                                                     {
                                                         vals[gid] = v;
@@ -108434,7 +108755,6 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match shredded.get(k).map(|c| &c.repr) {
                                     Some(DecodedAttrColRepr::Floats { row_ids, vals: col_vals }) => {
-                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut vals = vec![0.0f64; dlen];
                                         let mut seen = vec![0u8; dlen];
                                         let mut run_idx = 0usize;
@@ -108449,9 +108769,6 @@ fn try_vectorized_span_aggregation(
                                             {
                                                 continue;
                                             }
-                                            if skip_nan && v.is_nan() {
-                                                continue;
-                                            }
                                             while run_idx < num_runs
                                                 && (run_ends[run_idx] as usize) <= i
                                             {
@@ -108462,7 +108779,7 @@ fn try_vectorized_span_aggregation(
                                             }
                                             let gid = run_ids[run_idx] as usize;
                                             if seen[gid] == 0
-                                                || f64_replaces_extremum(v, vals[gid], is_max, skip_nan)
+                                                || f64_replaces_extremum(v, vals[gid], is_max)
                                             {
                                                 vals[gid] = v;
                                                 seen[gid] = 1;
@@ -123692,7 +124009,7 @@ fn compute_window_columns(
                 if need_float_sum {
                     pref_float_sum[i + 1] = pref_float_sum[i] + v.as_f64().unwrap_or(0.0);
                 }
-                if !agg_minmax_skip_val(v) {
+                if is_nn {
                     cur_min = Some(match cur_min {
                         Some(m) if compare_json_total(&m, v) != Ordering::Greater => m,
                         _ => v.clone(),
@@ -123706,7 +124023,7 @@ fn compute_window_columns(
                 pref_max.push(cur_max.clone());
                 if need_argmin {
                     if let Some(k) = part_keys.get(i)
-                        && !agg_minmax_skip_val(k)
+                        && !matches!(k, JsonValue::Null)
                         && cur_argmin_k
                             .is_none_or(|cur| compare_json_total(k, cur) == Ordering::Less)
                     {
@@ -123717,7 +124034,7 @@ fn compute_window_columns(
                 }
                 if need_argmax {
                     if let Some(k) = part_keys.get(i)
-                        && !agg_minmax_skip_val(k)
+                        && !matches!(k, JsonValue::Null)
                         && cur_argmax_k
                             .is_none_or(|cur| compare_json_total(k, cur) == Ordering::Greater)
                     {
@@ -124171,7 +124488,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if !agg_minmax_skip_val(v)
+                                if !matches!(v, JsonValue::Null)
                                     && m.is_none_or(|cur| {
                                         compare_json_total(v, cur) == Ordering::Less
                                     })
@@ -124192,7 +124509,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if !agg_minmax_skip_val(v)
+                                if !matches!(v, JsonValue::Null)
                                     && m.is_none_or(|cur| {
                                         compare_json_total(v, cur) == Ordering::Greater
                                     })
@@ -124214,7 +124531,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if agg_minmax_skip_val(k) {
+                                if matches!(k, JsonValue::Null) {
                                     continue;
                                 }
                                 if bk.is_none_or(|cur| compare_json_total(k, cur) == Ordering::Less)
@@ -124237,7 +124554,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if agg_minmax_skip_val(k) {
+                                if matches!(k, JsonValue::Null) {
                                     continue;
                                 }
                                 if bk.is_none_or(|cur| {
@@ -126236,7 +126553,13 @@ fn materialize_system_table(
                     r.insert("partition_key".into(), JsonValue::String(String::new()));
                     r.insert("primary_key".into(), JsonValue::String(String::new()));
                     r.insert("create_table_query".into(), JsonValue::String(ddl));
-                    r.insert("comment".into(), JsonValue::String(String::new()));
+                    let comment = match db.mv_catalog().mv_unsupported_eval_reason(&mv.name) {
+                        Some(reason) => {
+                            format!("UNSUPPORTED EXPRESSION - REBUILD REQUIRED: {reason}")
+                        }
+                        None => String::new(),
+                    };
+                    r.insert("comment".into(), JsonValue::String(comment));
                     rows.push(r);
                 }
             }
@@ -146459,8 +146782,9 @@ mod tests {
         )
         .unwrap();
 
-        // Direct query: FROM column aliases rename (tenant, v) -> (z, tenant) before RLS
-        // evaluates `tenant = 'acme'`, so row 2 ('beta', 'acme') is kept and row 1 is filtered.
+        // Direct query (apply level 3): RLS evaluates `tenant = 'acme'` on the stored columns
+        // BEFORE renaming (tenant, v) -> (z, tenant), so row 1 ('acme', 'x') is kept and
+        // row 2 ('beta', 'acme') is filtered out by the policy.
         let direct = db
             .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
             .unwrap();
@@ -146468,8 +146792,39 @@ mod tests {
         assert_eq!(
             direct.rows,
             vec![vec![
-                JsonValue::String("beta".into()),
                 JsonValue::String("acme".into()),
+                JsonValue::String("x".into()),
+            ]]
+        );
+
+        // JOIN with swapped column aliases on the joined side must also evaluate RLS on the
+        // stored `tenant` column before renaming so only rows matching tenant = 'acme' are returned.
+        let join_by_z = db
+            .query_as_role(
+                "SELECT d.k, r.z, r.tenant FROM dst_rls_alias d JOIN ct_rls_alias AS r(z, tenant) ON d.k = r.z",
+                Some("r_ct_alias"),
+            )
+            .unwrap();
+        assert_eq!(
+            join_by_z.rows,
+            vec![vec![
+                JsonValue::String("acme".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("x".into()),
+            ]]
+        );
+        let join_by_tenant_alias = db
+            .query_as_role(
+                "SELECT d.k, r.z, r.tenant FROM dst_rls_alias d JOIN ct_rls_alias AS r(z, tenant) ON d.k = r.tenant",
+                Some("r_ct_alias"),
+            )
+            .unwrap();
+        assert_eq!(
+            join_by_tenant_alias.rows,
+            vec![vec![
+                JsonValue::String("x".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("x".into()),
             ]]
         );
 
@@ -146483,15 +146838,19 @@ mod tests {
             "expected InvalidArgument for alias-count mismatch, got {mismatch:?}"
         );
 
-        // Level-1 replicated apply preserves exact post-rename RLS semantics for both SELECT
-        // and DML subqueries.
+        // Level-1 and level-2 replicated apply preserve v1.13.2 post-rename RLS semantics for
+        // rolling-upgrade determinism.
+        let legacy_expected = vec![vec![
+            JsonValue::String("beta".into()),
+            JsonValue::String("acme".into()),
+        ]];
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 781, || {
             let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
             let l1_sel = db
                 .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
                 .unwrap();
             assert_eq!(l1_sel.columns, vec!["z", "tenant"]);
-            assert_eq!(l1_sel.rows, direct.rows);
+            assert_eq!(l1_sel.rows, legacy_expected);
 
             db.query_as_role(
                 "DELETE FROM dst_rls_alias WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_rls_alias AS x(z, tenant)) AS s)",
@@ -146553,8 +146912,33 @@ mod tests {
             db.custom_tables().insert_rows("ct_fixed_rls", batch).unwrap();
             db.custom_tables().flush_table("ct_fixed_rls").unwrap();
 
+            // Fixed-schema table for level-3 pre-rename RLS budget check: 1,000 hidden `beta` rows
+            // whose `v` column is `acme` (would exceed 64 KiB if not filtered in-scan) and 2 visible `acme` rows.
+            db.query(
+                "CREATE TABLE ct_fixed_rls_l3 (tenant String, v String, payload String)                  ENGINE = MergeTree ORDER BY tenant SETTINGS allow_extra_columns = 0",
+            )
+            .unwrap();
+            let mut batch_l3 = Vec::with_capacity(1_002);
+            for i in 0..1_000i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("beta".into()));
+                row.insert("v".into(), JsonValue::String("acme".into()));
+                row.insert("payload".into(), JsonValue::String(format!("h-{i:04}:{pad}")));
+                batch_l3.push(row);
+            }
+            for i in 0..2i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("acme".into()));
+                row.insert("v".into(), JsonValue::String("other".into()));
+                row.insert("payload".into(), JsonValue::String(format!("ok-{i}")));
+                batch_l3.push(row);
+            }
+            db.custom_tables().insert_rows("ct_fixed_rls_l3", batch_l3).unwrap();
+            db.custom_tables().flush_table("ct_fixed_rls_l3").unwrap();
+
             let allowed: std::collections::HashSet<String> = [
                 "ct_fixed_rls".to_string(),
+                "ct_fixed_rls_l3".to_string(),
                 "dst_fixed_rls".to_string(),
             ]
             .into_iter()
@@ -146572,6 +146956,15 @@ mod tests {
             db.create_policy(RlsPolicy {
                 policy_name: "p_fixed_rls_tenant".into(),
                 table_name: "ct_fixed_rls".into(),
+                role_name: "r_fixed_rls".into(),
+                filter_column: "tenant".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: "p_fixed_rls_l3_tenant".into(),
+                table_name: "ct_fixed_rls_l3".into(),
                 role_name: "r_fixed_rls".into(),
                 filter_column: "tenant".into(),
                 filter_value: "acme".into(),
@@ -146605,30 +146998,43 @@ mod tests {
             "expected ResourceExhausted for admin scan, got {admin_err:?}"
         );
 
-        // Direct query: fixed-schema aliased RLS runs `row_satisfies_rls_aliased` in-scan before
-        // memory reservation, returning the 2 visible rows without tripping the 64 KiB budget.
-        let direct = db
+        // Direct query (level 3): fixed-schema aliased RLS evaluates stored `tenant = 'acme'`
+        // in-scan before memory reservation, returning only the 2 visible `acme` rows without
+        // tripping the 64 KiB budget.
+        let direct_l3 = db
             .query_as_role(
-                "SELECT * FROM ct_fixed_rls AS x(z, tenant, payload) ORDER BY payload",
+                "SELECT * FROM ct_fixed_rls_l3 AS x(z, tenant, payload) ORDER BY payload",
                 Some("r_fixed_rls"),
             )
-            .expect("fixed-schema aliased RLS must filter hidden rows before charging budget");
-        assert_eq!(direct.columns, vec!["z", "tenant", "payload"]);
+            .expect("level-3 fixed-schema aliased RLS must filter hidden beta rows before charging budget");
+        assert_eq!(direct_l3.columns, vec!["z", "tenant", "payload"]);
         assert_eq!(
-            direct.rows,
+            direct_l3.rows,
             vec![
                 vec![
-                    JsonValue::String("beta".into()),
                     JsonValue::String("acme".into()),
+                    JsonValue::String("other".into()),
                     JsonValue::String("ok-0".into()),
                 ],
                 vec![
-                    JsonValue::String("beta".into()),
                     JsonValue::String("acme".into()),
+                    JsonValue::String("other".into()),
                     JsonValue::String("ok-1".into()),
                 ],
             ]
         );
+        let legacy_rows = vec![
+            vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("ok-0".into()),
+            ],
+            vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("ok-1".into()),
+            ],
+        ];
 
         // Alias-count mismatch on a fixed-schema table fails early with InvalidArgument rather
         // than charging hidden rows and failing with ResourceExhausted.
@@ -146650,8 +147056,8 @@ mod tests {
                     Some("r_fixed_rls"),
                 )
                 .unwrap();
-            assert_eq!(l1.columns, direct.columns);
-            assert_eq!(l1.rows, direct.rows);
+            assert_eq!(l1.columns, vec!["z", "tenant", "payload"]);
+            assert_eq!(l1.rows, legacy_rows);
 
             db.query_as_role(
                 "DELETE FROM dst_fixed_rls WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_fixed_rls AS x(z, tenant, payload)) AS s)",
@@ -146665,6 +147071,98 @@ mod tests {
                 .rows,
             vec![vec![JsonValue::String("other".into())]],
             "level-1 replicated DELETE using fixed-schema aliased RLS must delete 'acme'"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn standalone_migration_delete_in_subquery_with_column_aliases_honors_where() {
+        let dir = test_temp_dir("standalone_mig_col_alias_where");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE TABLE t_mig (p Int64, q Int64) ENGINE = MergeTree ORDER BY p")
+            .unwrap();
+        db.query("INSERT INTO t_mig VALUES (10, 100), (20, 200)")
+            .unwrap();
+        db.custom_tables().flush_table("t_mig").unwrap();
+        db.query("CREATE TABLE dst_mig (v Int64) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO dst_mig VALUES (100), (200)")
+            .unwrap();
+
+        // Standalone migration runs inside ReplicatedApplyGuard::enter(0) (outside Multi-Raft).
+        // The one-column fast path must NOT ignore `WHERE a = 10` on `t_mig AS x(a, b)`.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query("DELETE FROM dst_mig WHERE v IN (SELECT b FROM t_mig AS x(a, b) WHERE a = 10)")
+                .unwrap();
+        }
+        assert_eq!(
+            db.query("SELECT v FROM dst_mig ORDER BY v").unwrap().rows,
+            vec![vec![JsonValue::Int(200)]],
+            "standalone migration DELETE must filter by WHERE a = 10 and keep v = 200"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_with_aliased_subquery_preserves_from_table_column_pruning_and_exists_decorr() {
+        let dir = test_temp_dir("join_aliased_subq_pruning");
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query(
+                "CREATE TABLE events_big (k Int64, v Int64, payload String) ENGINE = MergeTree ORDER BY k SETTINGS allow_extra_columns = 0",
+            )
+            .unwrap();
+            let pad = "p".repeat(512);
+            let mut batch = Vec::with_capacity(600);
+            for i in 1..=600i64 {
+                let mut row = BTreeMap::new();
+                row.insert("k".into(), JsonValue::Int(i));
+                row.insert("v".into(), JsonValue::Int(i * 10));
+                row.insert("payload".into(), JsonValue::String(format!("row-{i:04}:{pad}")));
+                batch.push(row);
+            }
+            db.custom_tables().insert_rows("events_big", batch).unwrap();
+            db.custom_tables().flush_table("events_big").unwrap();
+
+            db.query("CREATE TABLE other_ev (k Int64) ENGINE = MergeTree ORDER BY k")
+                .unwrap();
+            db.query("INSERT INTO other_ev VALUES (2), (4)").unwrap();
+        }
+
+        // Tight budget: reading the 512-byte `payload` column across all 600 rows (~340 KiB)
+        // exceeds 160 KiB, while pruning `events_big` to `(k, v)` fits comfortably!
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_memory_bytes = 160 * 1024;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let full_err = db
+            .query("SELECT * FROM events_big")
+            .expect_err("reading payload across all rows must exceed 160 KiB budget");
+        assert!(matches!(full_err, DbError::ResourceExhausted(_)));
+
+        let joined = db
+            .query(
+                "SELECT l.k, l.v, u.n FROM events_big l JOIN (SELECT 2 AS a, 'hit' AS b UNION ALL SELECT 4 AS a, 'hit4' AS b) u(k, n) ON l.k = u.k WHERE EXISTS (SELECT 1 FROM other_ev o WHERE o.k = l.k) ORDER BY l.k",
+            )
+            .expect("joining events_big against an aliased subquery must keep column pruning on events_big");
+        assert_eq!(
+            joined.rows,
+            vec![
+                vec![JsonValue::Int(2), JsonValue::Int(20), JsonValue::String("hit".into())],
+                vec![JsonValue::Int(4), JsonValue::Int(40), JsonValue::String("hit4".into())],
+            ]
         );
 
         drop(db);
