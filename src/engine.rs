@@ -33179,11 +33179,14 @@ impl TrajectDb {
 
         let traj_rls_visible: Option<(Vec<(Span, usize)>, crate::query::executor::QueryScratch<'_>)> =
             if needs_full_span_traj {
+                // Whole-trace TRAJECTORY evaluation must see every span allowed by `span_rls_policies`
+                // (never narrowed by entity-table RLS such as `users.user_id`, which may be empty on
+                // sibling spans of the same trace).
                 let traj_scan_filter = SpanScanFilter {
-                    rls_policies: if scan_rls_policies.is_empty() {
+                    rls_policies: if span_rls_policies.is_empty() {
                         None
                     } else {
-                        Some(scan_rls_policies.as_slice())
+                        Some(span_rls_policies.as_slice())
                     },
                     limit: None,
                     qctx: Some(eff_qctx),
@@ -33214,6 +33217,7 @@ impl TrajectDb {
                 crate::query::executor::evaluate_cluster_trajectory_over_spans(
                     &trajectory_patterns,
                     &visible_refs,
+                    eff_qctx,
                     &mut eval_ctx,
                 )?;
                 drop(visible_refs);
@@ -33225,7 +33229,7 @@ impl TrajectDb {
         let where_needs_payload = where_clause
             .is_some_and(crate::query::executor::cluster_where_needs_payload_hydration);
         let mut filtered: Vec<Span> = Vec::new();
-        let mut seen_kept: HashSet<(TraceId, SpanId)> = HashSet::new();
+        let mut seen_kept: HashSet<SpanLwwKey> = HashSet::new();
         let mut eval_count = 0usize;
 
         let mut process_candidate = |mut s: Span, rls_checked: bool| -> Result<bool> {
@@ -33245,6 +33249,11 @@ impl TrajectDb {
                     return Ok(true);
                 }
             }
+            if scan_rls_policies.len() > span_rls_policies.len()
+                && !span_matches_rls_policies(&s, &scan_rls_policies)
+            {
+                return Ok(true);
+            }
             if only_errors && s.status != SpanStatus::Error {
                 return Ok(true);
             }
@@ -33253,7 +33262,7 @@ impl TrajectDb {
             {
                 return Ok(true);
             }
-            let key = (s.trace_id, s.span_id);
+            let key = s.lww_key();
             if seen_kept.contains(&key) {
                 return Ok(true);
             }
@@ -50295,7 +50304,31 @@ impl TrajectDb {
             }
         };
 
-        if has_lww_local || self.stateless_s3().is_some() {
+        if let Some(s3_eng) = self.stateless_s3() {
+            let min_i64 = filter.min_start_ns.map(|v| v.min(i64::MAX as u64) as i64);
+            let max_i64 = filter.max_start_ns.map(|v| v.min(i64::MAX as u64) as i64);
+            qctx.check()?;
+            let s3_segments = s3_eng.list_active_segments()?;
+            let mut emitted = 0usize;
+            let mut scanned = 0usize;
+            s3_eng.visit_query_spans(&s3_segments, (min_i64, max_i64), qctx, |sp| {
+                scanned += 1;
+                if scanned.is_multiple_of(256) {
+                    qctx.check()?;
+                }
+                if span_is_deleted(&sp) || !span_matches_scan_filter(&sp, filter) {
+                    return Ok(true);
+                }
+                if !on_span(sp)? {
+                    return Ok(false);
+                }
+                emitted += 1;
+                Ok(filter.limit.is_none_or(|lim| emitted < lim))
+            })?;
+            return Ok(());
+        }
+
+        if has_lww_local {
             let resolved = self.scan_spans_bounded(filter)?;
             for (i, sp) in resolved.into_iter().enumerate() {
                 if i.is_multiple_of(256) {
@@ -59321,7 +59354,7 @@ fn verify_span_chunk_refs_with_handle(
 /// missing or corrupt Merkle chunks never surface as client `NotFound`/404 errors,
 /// never leak internal chunk hashes or paths to clients, and always halt Multi-Raft
 /// apply instead of advancing `applied_index`.
-fn map_span_hydration_error(err: DbError) -> DbError {
+pub(crate) fn map_span_hydration_error(err: DbError) -> DbError {
     eprintln!("[trajectdb] span payload hydration failed: {err}");
     DbError::Storage("span payload could not be read from storage".to_string())
 }

@@ -798,3 +798,191 @@ fn test_cluster_after_50k_non_matching_spans_and_memory_budget() {
     drop(db_ok);
     let _ = fs::remove_dir_all(&dir_b2);
 }
+
+#[test]
+fn test_cluster_rls_fulltext_collision_budget_and_entity_rls_traj_fallback() {
+    // 1. Cross-tenant RLS collision and hit-volume budget isolation in CLUSTER ... WHERE MATCHES:
+    //    Tenant B has 5,000 error spans matching `shared_rls_ft_token` (exceeding Tenant A's 128 KiB
+    //    budget if global fulltext hits were charged to Tenant A) plus a span colliding on the exact
+    //    same `(TraceId, SpanId)` as Tenant A with `secret_collision_tok`.
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_cluster_rls_ft_collision_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let shared_tid = TraceId::new_random();
+    let shared_sid = SpanId::new_random();
+    {
+        let db = TrajectDb::open_path(&dir).unwrap();
+        let mut tenant_a_colliding = Span {
+            trace_id: shared_tid,
+            span_id: shared_sid,
+            kind: SpanKind::Tool,
+            tool_name: "bash".into(),
+            status: SpanStatus::Error,
+            output_text: "benign_tenant_a_text".into(),
+            start_ns: 1_000,
+            end_ns: 1_500,
+            step_index: 1,
+            ..Span::default()
+        };
+        tenant_a_colliding
+            .attributes
+            .insert("project_id".into(), JsonValue::String("proj_a".into()));
+        tenant_a_colliding
+            .attributes
+            .insert("__trajectdb_rls_scope".into(), JsonValue::String("proj_a".into()));
+
+        let mut tenant_b_colliding = Span {
+            trace_id: shared_tid,
+            span_id: shared_sid,
+            kind: SpanKind::Tool,
+            tool_name: "bash".into(),
+            status: SpanStatus::Error,
+            output_text: "secret_collision_tok".into(),
+            start_ns: 2_000,
+            end_ns: 2_500,
+            step_index: 1,
+            ..Span::default()
+        };
+        tenant_b_colliding
+            .attributes
+            .insert("project_id".into(), JsonValue::String("proj_b".into()));
+        tenant_b_colliding
+            .attributes
+            .insert("__trajectdb_rls_scope".into(), JsonValue::String("proj_b".into()));
+
+        let mut tenant_a_hit = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: "bash".into(),
+            status: SpanStatus::Error,
+            output_text: "shared_rls_ft_token tenant_a_only".into(),
+            start_ns: 3_000,
+            end_ns: 3_500,
+            step_index: 1,
+            ..Span::default()
+        };
+        tenant_a_hit
+            .attributes
+            .insert("project_id".into(), JsonValue::String("proj_a".into()));
+        db.ingest_spans(vec![tenant_a_colliding, tenant_b_colliding, tenant_a_hit])
+            .unwrap();
+        db.flush().unwrap();
+
+        let mut bulk_b = Vec::with_capacity(5_000);
+        for i in 0..5_000u64 {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Tool,
+                tool_name: "bash".into(),
+                status: SpanStatus::Error,
+                output_text: "shared_rls_ft_token foreign_bulk_noise".into(),
+                start_ns: 10_000 + i * 10,
+                end_ns: 10_005 + i * 10,
+                step_index: 1,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("project_id".into(), JsonValue::String("proj_b".into()));
+            bulk_b.push(sp);
+        }
+        db.ingest_spans(bulk_b).unwrap();
+        db.flush().unwrap();
+
+        db.query("CREATE ROLE role_iso_a").unwrap();
+        db.query("GRANT SELECT ON spans TO role_iso_a").unwrap();
+        db.query("CREATE POLICY pol_iso_a ON spans FOR role_iso_a USING (project_id = 'proj_a')")
+            .unwrap();
+    }
+
+    let mut cfg = trajectdb::DbConfig::new(&dir);
+    cfg.max_query_memory_bytes = 128 * 1024;
+    let db_tight = TrajectDb::open(cfg).unwrap();
+
+    // Colliding `(TraceId, SpanId)` belonging to Tenant B must NEVER match Tenant A's span.
+    let col_res = db_tight
+        .query_as_role(
+            "CLUSTER FAILURES K = 2 WHERE MATCHES 'secret_collision_tok'",
+            Some("role_iso_a"),
+        )
+        .unwrap();
+    assert!(
+        col_res.rows.is_empty(),
+        "Tenant A must not match foreign-tenant text on colliding (TraceId, SpanId), got: {:?}",
+        col_res.rows
+    );
+
+    // 5,000 foreign-tenant fulltext hits must NOT exhaust Tenant A's 128 KiB query budget.
+    let ft_res = db_tight
+        .query_as_role(
+            "CLUSTER FAILURES K = 2 WHERE MATCHES 'shared_rls_ft_token'",
+            Some("role_iso_a"),
+        )
+        .expect("foreign-tenant fulltext volume must not exhaust Tenant A's memory budget");
+    let total_ft: i64 = ft_res.rows.iter().map(|r| r[1].as_i64().unwrap_or(0)).sum();
+    assert_eq!(total_ft, 1, "expected only Tenant A's 1 matching span, got: {:?}", ft_res.rows);
+    drop(db_tight);
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2. Entity-table RLS (`users`) on the full-span TRAJECTORY fallback path (LWW active) must
+    //    NOT strip sibling spans with empty `user_id` before whole-trace TRAJECTORY evaluation.
+    let dir2 = std::env::temp_dir().join(format!(
+        "tdb_cluster_users_rls_traj_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir2);
+    let db2 = TrajectDb::open_path(&dir2).unwrap();
+    let t_alice = TraceId::new_random();
+    let mut s_step1 = Span {
+        trace_id: t_alice,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Tool,
+        tool_name: "step_alpha".into(),
+        status: SpanStatus::Ok,
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        ..Span::default()
+    };
+    // Trigger LWW read-dedup so CLUSTER takes the `needs_full_span_traj` fallback path.
+    s_step1
+        .attributes
+        .insert("_version".into(), JsonValue::Int(1));
+    let s_step2 = Span {
+        trace_id: t_alice,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Tool,
+        tool_name: "step_beta".into(),
+        user_id: "alice".into(),
+        status: SpanStatus::Error,
+        output_text: "alice failure".into(),
+        start_ns: 3_000,
+        end_ns: 4_000,
+        step_index: 2,
+        ..Span::default()
+    };
+    db2.ingest_spans(vec![s_step1, s_step2]).unwrap();
+    db2.query("CREATE ROLE role_users_alice").unwrap();
+    db2.query("GRANT SELECT ON spans TO role_users_alice").unwrap();
+    db2.query("GRANT SELECT ON users TO role_users_alice").unwrap();
+    db2.query("CREATE POLICY pol_users_alice ON users FOR role_users_alice USING (user_id = 'alice')")
+        .unwrap();
+
+    let u_res = db2
+        .query_as_role(
+            "CLUSTER USERS K = 2 WHERE TRAJECTORY 'TOOL(step_alpha) >> TOOL(step_beta)'",
+            Some("role_users_alice"),
+        )
+        .unwrap();
+    let total_u: i64 = u_res.rows.iter().map(|r| r[1].as_i64().unwrap_or(0)).sum();
+    assert_eq!(
+        total_u, 1,
+        "CLUSTER USERS fallback TRAJECTORY must keep sibling span with empty user_id for trace matching, got: {:?}",
+        u_res.rows
+    );
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir2);
+}
