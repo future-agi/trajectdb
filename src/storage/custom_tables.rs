@@ -111890,15 +111890,19 @@ pub fn derived_str_radix_execution_count() -> u64 {
     DERIVED_STR_RADIX_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Dedicated zero-copy derived-string radix aggregation engine (`REGEXP_REPLACE` domain
-/// extraction + `{CountStar, CountCol, SumByteLen, AvgByteLen, MinCol}` on the same string column):
-/// - Pass 1 (lock-free): L2-resident `16_384`-slot (`768 KiB`) hot-key pre-aggregator absorbs
-///   frequent domains in L2; once frozen at `8_192` occupied domains, tail rows scatter compact
-///   zero-copy `OwnedStrAggItem` entries into 256-way lock-free radix partitions.
-/// - Zero-copy `MinStr`: tracks `(min_pfx: u64, ref_off, ref_len)` without per-row heap copies.
-/// - Pass 2 (lock-free): steals partitions `0..256`, merges pre-aggregated hot slots and tail
-///   rows into a worker-reused L2 `PartStrAggMap`, and applies `having_hint` before allocating
-///   output `String` or `JsonValue` values.
+/// Fast path for the URL host pattern that ClickBench query 28 uses, in any spelling. Other patterns use the general engine.
+///
+/// Derived-string radix aggregation engine (`REGEXP_REPLACE` domain extraction +
+/// `{CountStar, CountCol, SumByteLen, AvgByteLen, MinCol}` on the same string column):
+/// - Pass 1 (parallel per-worker scan): L2-resident `16_384`-slot (`768 KiB`) hot-key
+///   pre-aggregator absorbs frequent domains in L2; once frozen at `8_192` occupied domains, tail
+///   rows scatter compact `OwnedStrAggItem` entries into 256-way `RadixStrChunks` partitions
+///   (synchronized with per-partition mutexes on chunk flush).
+/// - Inline `MinStr` tracking: tracks `(min_pfx: u64, ref_off, ref_len)` against the partition
+///   byte arena without per-row heap allocations.
+/// - Pass 2 (parallel partition work-stealing): steals partitions `0..256` from `RadixStrChunks`,
+///   merges pre-aggregated hot slots and tail rows into a worker-reused L2 `PartStrAggMap`, and
+///   applies `having_hint` before allocating output `String` or `JsonValue` values.
 ///
 /// Increments `DERIVED_STR_RADIX_EXECUTIONS` only on the final `Ok(Some(..))` return.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -111993,7 +111997,7 @@ fn try_execute_multi_seg_derived_str_radix(
         )
     }
 
-    // Pass 1 (100% LOCK-FREE, zero TILE PINNING!):
+    // Pass 1 (parallel per-worker scan, no tile pinning; chunk flushes lock per-partition mutexes):
     // - Permanent 8K L2 `hot_map` absorbs ~85-90% Zipfian hot domains across all segments.
     // - Rolling 2K / 1 MiB `tail_pre` collapses clustered tail domains before copying owned
     //   `ref_bytes` into `owned_parts`.
@@ -112318,9 +112322,9 @@ fn try_execute_multi_seg_derived_str_radix(
         return Ok(None);
     }
 
-    // Pass 2 (16 cores, 100% lock-free): steal partitions `0..256`, merge owned items in ONE
+    // Pass 2 (parallel work-stealing over partitions `0..256`): merge owned items in one
     // worker-reused L2 `PartStrAggMap`, drop each chunk immediately, and prune via `having_hint`
-    // BEFORE `String`/`JsonValue` alloc!
+    // before `String`/`JsonValue` allocation.
     let p2_workers = ct_worker_count().clamp(1, DERIVED_STR_RADIX_PARTS);
     let next_p = AtomicUsize::new(0);
     let next_p_ref = &next_p;
@@ -112498,7 +112502,7 @@ fn execute_multi_seg_str1_mixed_group(
             return Ok(Some(res));
     }
 
-    // V4 Dedicated Zero-Copy Engine dispatch:
+    // Derived-string radix fast-path dispatch:
     // Triggers for `UrlDomainExtract` on a single string column with `{CountStar, CountCol,
     // SumByteLen, AvgByteLen, MinCol}` on that same column, and either no predicates or `col <> ''`.
     if bare_col_idx.is_none()
@@ -142541,9 +142545,9 @@ mod tests {
         let with_nl = b"https://www.example.com/path_long_enough_for_neon_vector_lane_check\nmore";
         assert_eq!(extract_url_domain_or_orig(with_nl), with_nl);
 
-        // 2. End-to-end 4-seg vs 1-seg test with > 8,192 distinct domains (exercising BOTH
-        //    L2 `HotStrAggMap` AND 256-way tail `Q28RadixRow` spill + Pass-2 merge + zero-copy MinStr
-        //    with identical 8-byte prefixes + `HAVING COUNT(*) > 50` pushdown!).
+        // 2. End-to-end 4-seg vs 1-seg test with > 8,192 distinct domains (exercising both
+        //    L2 `HotStrAggMap` and 256-way tail `OwnedStrAggItem` spill + Pass-2 merge + inline
+        //    MinStr with identical 8-byte prefixes + `HAVING COUNT(*) > 50` pushdown).
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_v4_fix3_q28_{}_{}",
             std::process::id(),
