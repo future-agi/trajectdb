@@ -721,7 +721,7 @@ impl HnswIndex {
             .collect()
     }
 
-    /// Ultra-fast 1-bit RaBitQ hardware `XOR + POPCNT` beam search + exact SIMD SQ8 rerank.
+    /// Fast 1-bit RaBitQ hardware `XOR + POPCNT` beam search + exact SIMD SQ8 rerank.
     /// Excluded (deleted or zero-norm cosine) nodes are traversed for connectivity but never
     /// consume `ef` result slots, preventing clusters of tombstones from starving live hits.
     fn search_layer_rabitq(

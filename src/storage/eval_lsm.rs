@@ -55,7 +55,7 @@ std::thread_local! {
 }
 
 /// Score rows decoded from storage or cloned out of the hot score cache on the calling thread,
-/// for diagnostics/tests (`TRA-311`). Counted per thread, so reads on other threads, such as
+/// for diagnostics/tests. Counted per thread, so reads on other threads, such as
 /// other tests in the same process, never add to it.
 pub fn score_rows_decoded_or_cloned_on_this_thread() -> u64 {
     SCORE_ROWS_DECODED_OR_CLONED_THIS_THREAD.with(|c| c.get())
@@ -73,7 +73,7 @@ fn note_score_rows_decoded_or_cloned(n: u64) {
 }
 
 /// Distinct score keys that the filtered disk score visitor buffered in memory on the calling
-/// thread, for diagnostics/tests (`TRA-311`): the size of its LWW merge map on the overlapping-SST
+/// thread, for diagnostics/tests: the size of its LWW merge map on the overlapping-SST
 /// path (every live or deleted score key of the scanned SSTs and memtable), or of its
 /// candidate-key set on the experiment-scoped path (keys whose payload passed the metadata
 /// pre-filter). Every use of that visitor counts, including a hot score cache rebuild on an
@@ -300,7 +300,7 @@ impl SstScoreZoneMap {
         }
     }
 
-    /// Returns `false` if this SST can be skipped with 100% mathematical certainty.
+    /// Returns `false` if this SST can be skipped with mathematical certainty.
     /// When `allow_secondary_prune` is `false` (uncompacted overlapping SSTs with LWW),
     /// only skips empty-score SSTs (no live scores and no tombstones) or `trace_id` mismatches
     /// (since tombstone keys also populate `trace_id_bloom`).
@@ -893,7 +893,7 @@ impl LsmEntry {
 }
 
 /// Trailing field of a keyed snapshot chunk that lists the stored version of each row
-/// (`TRA-15`). Versions are decimal strings so that every `u64` survives the JSON codec.
+/// . Versions are decimal strings so that every `u64` survives the JSON codec.
 const KEYED_VERSIONS_FIELD: &str = "keyed_versions_ns";
 /// Optional trailing field emitted when multiple Multi-Raft shard groups share one database:
 /// marks each row in the chunk as owned by the exporting shard (`true`) or unowned (`false`).
@@ -1216,7 +1216,7 @@ struct SstMeta {
     scol_tid_sorted: bool,
 }
 
-/// Exact live entity inventory counts across all `EvalLsmStore` namespaces (`TRA-377`).
+/// Exact live entity inventory counts across all `EvalLsmStore` namespaces.
 /// Maintained incrementally on writes and compaction and cached off the `DbInner` read lock so
 /// `/metrics`, `/api/v1/stats`, and SQL `STATS` remain O(1) even above 8 SSTs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1319,7 +1319,7 @@ pub struct EvalInventorySnapshot {
     /// One slot per entry of `ssts`: a handle on the local `.tsst`, or `None` when no local
     /// file could be opened (remote-only SSTs read through their object store). A compaction
     /// or publish can unlink a snapshotted file before the off-lock count reads it; the open
-    /// handle keeps it readable, so `/metrics` does not fail with `NotFound` (`TRA-377`).
+    /// handle keeps it readable, so `/metrics` does not fail with `NotFound`.
     files: Vec<Option<File>>,
     memtable_entries: Vec<(String, u64, bool)>,
     key_ring: Option<KeyRing>,
@@ -1365,7 +1365,7 @@ impl EvalInventorySnapshot {
         }
 
         let kr_ref = self.key_ring.as_ref();
-        // Read through the handles opened under the lock (`TRA-377`). A `None` slot falls back
+        // Read through the handles opened under the lock. A `None` slot falls back
         // to the path-or-remote readers below.
         let mut cursors: Vec<SstKeyCursor> = self
             .files
@@ -1761,7 +1761,7 @@ impl LinkedTextSnapshot {
 /// descriptors: `.tsst` blocks are streamed off-lock, `qctx.check()` runs per row and every
 /// merged row is charged to `qctx` while it is held (not while a replicated log entry is
 /// applied). Shared by [`LinkedTextSnapshot`] and
-/// [`EvalLsmLinkedSnapshot`] (`TRA-337`).
+/// [`EvalLsmLinkedSnapshot`].
 fn visit_linked_rows_budgeted(
     mem: &BTreeMap<String, LsmEntry>,
     ssts: &[SstMeta],
@@ -1775,11 +1775,11 @@ fn visit_linked_rows_budgeted(
     let mut reserved = 0usize;
     // While a replicated log entry is applied, merged rows are not charged, like the snapshot
     // they come from (`EvalLsmStore::linked_search_text_snapshot`): one node's memory budget
-    // must not fail a committed entry on some replicas only (`TRA-337`).
+    // must not fail a committed entry on some replicas only.
     let charge_rows = !(crate::engine::in_replicated_apply()
         || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
     // Release the merge reservation on every path, so a caller that retries after a
-    // concurrent `.tsst` unlink (or fails on its budget) is not left charged (`TRA-337`).
+    // concurrent `.tsst` unlink (or fails on its budget) is not left charged.
     let result = (|| -> Result<()> {
         let mut merge = |k: String, v: LsmEntry| {
             qctx.check()?;
@@ -1833,11 +1833,11 @@ impl EvalLsmStore {
     /// `search_hybrid`). Built by [`Self::linked_text_snapshot`], so every cloned memtable entry
     /// and `.tsst` descriptor is charged to `qctx`, and only the linked-text namespaces
     /// (`MediaAsset`, `ComputerAction`, `VoiceTurn`, `MediaTrack`, `MediaChunk`) and the `.tsst`
-    /// files that overlap them are cloned under the caller's `DbInner` guard (`TRA-337`). Read
+    /// files that overlap them are cloned under the caller's `DbInner` guard. Read
     /// it with the `visit_*_budgeted` methods of [`EvalLsmLinkedSnapshot`].
     ///
     /// While a replicated log entry is applied, the snapshot is taken uncharged, as before
-    /// `TRA-337`, so a committed entry that reads linked text applies the same way on every
+    /// , so a committed entry that reads linked text applies the same way on every
     /// replica and build instead of failing on one node's memory budget.
     pub(crate) fn linked_search_text_snapshot(
         &self,
@@ -1990,7 +1990,7 @@ impl EvalLsmLinkedSnapshot {
     }
 }
 
-/// Budgeted streaming readers used by text search (`TRA-337`). Unlike the `all_*` methods,
+/// Budgeted streaming readers used by text search. Unlike the `all_*` methods,
 /// which merge and decode a whole namespace before the caller sees a row, these stream the
 /// `.tsst` blocks, run `qctx.check()` per row and charge each merged row to `qctx` while it
 /// is held; the callback charges whatever it keeps.
@@ -2087,9 +2087,17 @@ impl EvalLsmLinkedSnapshot {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+type TraceMultimodalRecords = (
+    Vec<MediaAsset>,
+    Vec<ComputerAction>,
+    Vec<VoiceTurn>,
+    Vec<(TraceId, String, MediaChunkRef)>,
+);
+
+type UserTableSchemaSummary = (String, Vec<(String, String)>);
+
 enum LiveUserTableState {
-    Live(LiveUserTable),
+    Live(Box<LiveUserTable>),
     Deleted(u64),
 }
 
@@ -2274,7 +2282,7 @@ impl RoleIndex {
 pub struct EvalLsmStore {
     dir: PathBuf,
     /// Set on stores that back a Multi-Raft group. A lagging peer can still hold a deleted key
-    /// after local SST compaction, so keep delete markers for its next snapshot (`TRA-15`).
+    /// after local SST compaction, so keep delete markers for its next snapshot.
     pub(crate) retain_raft_tombstones: bool,
     memtable: BTreeMap<String, LsmEntry>,
     memtable_bytes: usize,
@@ -2314,7 +2322,7 @@ pub struct EvalLsmStore {
     /// Lazily-populated O(1) secondary index mapping `session_id -> { "{trace_hex}:{session_id}" }`
     /// so voice session authorization avoids full-namespace scans and record decoding.
     voice_session_index: RwLock<Option<HashMap<String, BTreeSet<String>>>>,
-    /// Generation-guarded exact entity inventory counts across all namespaces (`TRA-377`).
+    /// Generation-guarded exact entity inventory counts across all namespaces.
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
     /// Multi-Raft shard ownership metadata for shared databases.
@@ -2631,7 +2639,7 @@ impl EvalLsmStore {
     /// Snapshot metadata needed to compute exact `EvalInventoryCounts` off the `DbInner::read()`
     /// lock (only called on cache miss, e.g. first scrape after restart). Call it while holding
     /// the lock: it opens a handle on every local `.tsst` (one `open` per SST, no data reads), so
-    /// a compaction or publish that unlinks a file afterwards cannot fail the count (`TRA-377`).
+    /// a compaction or publish that unlinks a file afterwards cannot fail the count.
     pub fn snapshot_for_inventory_counts(&self) -> EvalInventorySnapshot {
         let expected_gen = self.inventory_gen.load(Ordering::Acquire);
         let memtable_entries = self
@@ -4297,16 +4305,10 @@ impl EvalLsmStore {
     /// `(trace_id, track_id, MediaChunkRef)` entries whose `trace_id` is in `traces`.
     /// Uses per-trace prefix scans when `traces` is small so targeted span erasures do not
     /// scan unrelated `eval_lsm` history.
-    #[allow(clippy::type_complexity)]
     pub(crate) fn multimodal_records_for_traces(
         &self,
         traces: &HashSet<TraceId>,
-    ) -> Result<(
-        Vec<MediaAsset>,
-        Vec<ComputerAction>,
-        Vec<VoiceTurn>,
-        Vec<(TraceId, String, MediaChunkRef)>,
-    )> {
+    ) -> Result<TraceMultimodalRecords> {
         if traces.is_empty() {
             return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         }
@@ -5565,7 +5567,7 @@ impl EvalLsmStore {
         true
     }
 
-    /// Answer `aggregate_scores_filtered` in O(1) (`< 0.1 ms`, ZERO block reads / ZERO GCS GETs)
+    /// Answer `aggregate_scores_filtered` in O(1) (`< 0.1 ms`, ZERO block reads / zero GCS GETs)
     /// directly from per-`.tsst` `0xB3` metadata rollups whenever every invariant holds strictly.
     fn try_aggregate_scores_from_rollups(
         &self,
@@ -6504,7 +6506,7 @@ impl EvalLsmStore {
                 LiveUserTableState::Deleted(entry.version_ns)
             } else {
                 let tbl = UserTable::decode_bin(&entry.payload)?;
-                LiveUserTableState::Live(LiveUserTable::from_user_table(tbl))
+                LiveUserTableState::Live(Box::new(LiveUserTable::from_user_table(tbl)))
             };
             self.user_tables.insert(
                 low.to_string(),
@@ -6603,7 +6605,7 @@ impl EvalLsmStore {
         self.user_tables.insert(
             low,
             CachedUserTable {
-                state: LiveUserTableState::Live(LiveUserTable::from_user_table(owned)),
+                state: LiveUserTableState::Live(Box::new(LiveUserTable::from_user_table(owned))),
                 dirty: true,
             },
         );
@@ -6738,7 +6740,9 @@ impl EvalLsmStore {
                 self.user_tables.insert(
                     low,
                     CachedUserTable {
-                        state: LiveUserTableState::Live(LiveUserTable::from_user_table(tbl)),
+                        state: LiveUserTableState::Live(Box::new(LiveUserTable::from_user_table(
+                            tbl,
+                        ))),
                         dirty: true,
                     },
                 );
@@ -6980,8 +6984,7 @@ impl EvalLsmStore {
     }
 
     /// Schema-only listing of all live user tables (never clones rows of cached tables).
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn all_user_table_schemas(&self) -> Result<Vec<(String, Vec<(String, String)>)>> {
+    pub(crate) fn all_user_table_schemas(&self) -> Result<Vec<UserTableSchemaSummary>> {
         let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
         for (k, b) in rows {
@@ -7576,7 +7579,7 @@ impl EvalLsmStore {
     /// Export all keyed-table namespaces (`scores`, `memories`, `media_assets`, `media_tracks`,
     /// `media_chunks`, `computer_actions`, `voice_sessions`, `voice_turns`, `sensor_frames`,
     /// `rl_signals`, `plans`, `checkpoints`, `datasets`, `experiments`, `generations`) as a compact
-    /// JSON payload for Multi-Raft snapshot replication (`TRA-15`).
+    /// JSON payload for Multi-Raft snapshot replication.
     pub fn export_keyed_tables_json(&self) -> Result<Option<String>> {
         let mut entries: Vec<JsonValue> = Vec::new();
         for &ns in Self::KEYED_SNAPSHOT_NAMESPACES {
@@ -7622,8 +7625,8 @@ impl EvalLsmStore {
 
     /// Stream all keyed-table namespaces as bounded JSON array chunks (`target_chunk_bytes`),
     /// invoking `emit` for each non-empty chunk so arbitrarily large score, memory, media, or
-    /// checkpoint stores never assemble a single monolithic snapshot chunk (`TRA-64`). Each chunk
-    /// also carries the stored version of its rows and the retained deletes (`TRA-15`).
+    /// checkpoint stores never assemble a single monolithic snapshot chunk. Each chunk
+    /// also carries the stored version of its rows and the retained deletes.
     pub fn stream_keyed_tables_chunks<F>(&self, target_chunk_bytes: usize, emit: F) -> Result<usize>
     where
         F: FnMut(String) -> Result<()>,
@@ -7856,10 +7859,10 @@ impl EvalLsmStore {
         })
     }
 
-    /// Read the winning revision of every key in one keyed snapshot namespace (`TRA-64`). The
+    /// Read the winning revision of every key in one keyed snapshot namespace. The
     /// whole namespace is materialized; the snapshot export reads it in pages instead
     /// ([`Self::scan_keyed_snapshot_namespace_page`]). Deletes are
-    /// included so that a follower that missed one removes the key on install (`TRA-15`). Score
+    /// included so that a follower that missed one removes the key on install. Score
     /// deletes stay out, as before: an imported score takes its version from its payload.
     #[cfg(test)]
     pub(crate) fn scan_keyed_snapshot_namespace(
@@ -7906,7 +7909,7 @@ impl EvalLsmStore {
     ///
     /// Rows keep the three-field `[ns, key, payload]` shape. A delete has a `null` payload, and
     /// every chunk ends with one `{"keyed_versions_ns": [...]}` object that lists the stored
-    /// version of each row in order (`TRA-15`). Decoders from before that change skip the object
+    /// version of each row in order. Decoders from before that change skip the object
     /// and the deletes, and import the live rows as they did.
     pub(crate) fn stream_keyed_snapshot_namespaces<S, F>(
         target_chunk_bytes: usize,
@@ -8032,7 +8035,7 @@ impl EvalLsmStore {
     }
 
     /// Idempotently import keyed-table entries exported by [`Self::export_keyed_tables_json`]
-    /// and flush them to durable SST storage (`TRA-15`).
+    /// and flush them to durable SST storage.
     pub fn import_keyed_tables_json(&mut self, raw: &str) -> Result<()> {
         self.import_snapshot_keys(raw, None)
     }
@@ -8096,7 +8099,7 @@ impl EvalLsmStore {
         let arr = v
             .as_array()
             .ok_or_else(|| DbError::Corruption("keyed_tables_state must be a JSON array".into()))?;
-        // A chunk streamed since `TRA-15` ends with the stored version of every preceding row.
+        // A chunk streamed ends with the stored version of every preceding row.
         // Without it (older leaders and the legacy export) live rows take the local import clock.
         let (rows, versions, shard_owned_flags, omitted_keys) = match arr.split_last() {
             Some((tail, rows)) if tail.get(KEYED_VERSIONS_FIELD).is_some() => {
@@ -8232,7 +8235,7 @@ impl EvalLsmStore {
             } else {
                 let score_version = if ns == LsmNamespace::Score {
                     // Older v2 snapshots duplicated live scores here. The payload version keeps
-                    // later CDC sequence numbers ordered (`TRA-201`).
+                    // later CDC sequence numbers ordered.
                     Some(EvalScore::decode_bin(&payload)?.version_ns)
                 } else {
                     None
@@ -8577,7 +8580,7 @@ impl EvalLsmStore {
         self.apply_snapshot_keys_at_lsn_for_shard(parsed, shard_id, seen, 0)
     }
 
-    /// Version for one imported snapshot revision (`TRA-15`). The leader's stored version lets
+    /// Version for one imported snapshot revision. The leader's stored version lets
     /// later writes order the same way on every replica. A replica clock can still have stamped
     /// a newer local revision of the key (media tracks and chunks take the local clock), so step
     /// just past it and keep the leader's row authoritative, as the import clock did before.
@@ -10203,7 +10206,7 @@ fn read_sst_all(
 }
 
 /// Read a legacy v1 single-block `.tsst` through a handle opened before a compaction or
-/// publish could unlink its path (`TRA-377`). Same checks as the path read in `read_sst_all`.
+/// publish could unlink its path. Same checks as the path read in `read_sst_all`.
 fn read_legacy_sst_from_file(
     file: &mut File,
     sst: &SstMeta,
@@ -10983,7 +10986,7 @@ fn scol_can_answer_sst(sst: &SstMeta, filter: &EvalScoreFilter) -> bool {
     true
 }
 
-/// Ultra-fast columnar aggregation directly over `0xB4` `SCOL` granules (works identically on
+/// Fast columnar aggregation directly over `0xB4` `SCOL` granules (works identically on
 /// local SSD and stateless Cold S3/GCS with `8 MiB` coalesced slab reads & zero `rationale` I/O!).
 fn aggregate_sst_from_scol(
     sst: &SstMeta,
@@ -13766,7 +13769,7 @@ mod tests {
     use super::*;
     use crate::model::eval::ScoreSource;
 
-    /// TRA-337: the budgeted linked-text reader charges every merged row to the query budget,
+    /// the budgeted linked-text reader charges every merged row to the query budget,
     /// except while a replicated log entry is applied, so a node-local budget cannot fail a
     /// committed entry on some replicas only.
     #[test]
@@ -15496,7 +15499,7 @@ mod tests {
         }
     }
 
-    /// TRA-311: experiment-scoped score reads that fall back to the SSTs stop with the
+    /// experiment-scoped score reads that fall back to the SSTs stop with the
     /// `max_query_ms` deadline error once the deadline passes, and return the same scores as
     /// the read without a deadline while it has not passed.
     #[test]

@@ -1260,7 +1260,6 @@ impl GcsHttpInner {
         Err(last_err)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn fetch_whole_object_validated(
         &self,
         clean: &str,
@@ -2900,7 +2899,7 @@ fn is_metadata_or_loopback_host(host: &str) -> bool {
         || h == "169.254.169.254"
 }
 
-/// Parse a GCS RFC 3339 UTC timestamp (`"2026-12-11T12:34:56.789Z"`) into Unix epoch seconds (`TRA-20`).
+/// Parse a GCS RFC 3339 UTC timestamp (`"2026-12-11T12:34:56.789Z"`) into Unix epoch seconds.
 fn parse_rfc3339_utc_secs(ts: &str) -> Option<u64> {
     let s = ts.trim().strip_suffix('Z').or_else(|| ts.trim().strip_suffix('z'))?;
     let (date_part, time_part) = s.split_once('T').or_else(|| s.split_once('t'))?;

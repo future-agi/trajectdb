@@ -1116,31 +1116,6 @@ impl MerkleDagStore {
         read_hashes(&src.join(LWW_ERASED))
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn migrate_legacy_uploads_if_needed(
-        &mut self,
-        live_roots: MerkleRoots,
-        historical_roots: MerkleRoots,
-        media_acl_hashes: &HashSet<Hash256>,
-    ) -> Result<()> {
-        let marker = self.dir.with_file_name(LEGACY_UPLOADS_MIGRATED);
-        if marker.try_exists()? {
-            return Ok(());
-        }
-        if self.record_legacy_uploads_if_empty()? {
-            return Ok(());
-        }
-        let snap = self.snapshot_for_legacy_migration()?;
-        let plan = Self::plan_legacy_upload_migration_offlock(
-            snap,
-            live_roots,
-            historical_roots,
-            media_acl_hashes,
-        )?;
-        self.commit_legacy_upload_migration(plan)
-    }
-
     pub(crate) fn legacy_uploads(&self) -> &HashSet<Hash256> {
         &self.reclaim.legacy_uploads
     }

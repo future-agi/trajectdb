@@ -1,5 +1,5 @@
 //! First-class `.ctseg` recursive dot-path typed JSON shredding, lossless reconstruction,
-//! and streaming zero-AST bulk NDJSON ingestion (`JSONBench` / semi-structured analytics).
+//! and streaming zero-AST bulk NDJSON ingestion (`JSON analytical` / semi-structured analytics).
 //!
 //! Zero `.ctseg` format bump & 100% Whole-DB TDE compatible:
 //! - Promoted typed scalar paths (`Int64`, `Float64`, `Bool`, `String`) live as first-class
@@ -931,9 +931,11 @@ fn extract_ast_obj_shredded(
     Ok(residual)
 }
 
+pub(super) type ShreddedEncodedColumns = Vec<(CtsegColEntry, Vec<u8>)>;
+
 /// Encode a declared `CustomColType::Json` column as a residual parent block + up to 64 promoted
 /// first-class typed `.ctseg` sub-column blocks + 0-byte residual Bloom metadata entry.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_shredded_json_col_from_values(
     schema: &CustomTableSchema,
     seg_id: u64,
@@ -943,7 +945,7 @@ pub(super) fn encode_shredded_json_col_from_values(
     key_ring: Option<&KeyRing>,
     profile: CompressionProfile,
     used_col_ids: &mut HashSet<u32>,
-) -> Result<Option<Vec<(CtsegColEntry, Vec<u8>)>>> {
+) -> Result<Option<ShreddedEncodedColumns>> {
     let n = vals.len();
     if n == 0 || !vals.iter().any(|v| matches!(v, JsonValue::Object(_))) {
         return Ok(None);
@@ -2021,7 +2023,7 @@ impl CustomTableStore {
         let kr = self.key_ring_clone();
 
         // Phase 1: Acquire write lock to validate, flush any buffered memtable rows so no
-        // `.ctseg` segment is registered with `next_write_seq` above unflushed WAL rows (`TRA-37`),
+        // `.ctseg` segment is registered with `next_write_seq` above unflushed WAL rows,
         // and reserve `(seg_id, write_seq)`.
         let (actual_table, schema, target_ci, seg_id, start_seq, end_seq, table_dir, profile) = {
             let lease = self.tables.lease(table, true)?;
@@ -2065,7 +2067,7 @@ impl CustomTableStore {
                 )));
             }
 
-            // TRA-37 sibling fix: flush any buffered memtable rows BEFORE reserving `(seg_id, start_seq, end_seq)`
+            // sibling fix: flush any buffered memtable rows BEFORE reserving `(seg_id, start_seq, end_seq)`
             // so reopen recovery never advances `flushed_through_seq` past unflushed WAL rows!
             if !state.memtable.is_empty() {
                 self.flush_state_locked(&actual_table, state, false)?;
@@ -2592,15 +2594,16 @@ impl CustomTableStore {
 /// - Returns `None` if any declared or virtual column cannot be served through the columnar fast
 ///   path (e.g., memtable non-empty for virtual col, type/overflow conflict, schema evolution,
 ///   or residual Bloom hit).
-#[allow(clippy::type_complexity)]
-pub(super) fn resolve_fast_agg_schema_and_cols(
-    state: &TableState,
-    all_check_names: &[&str],
-) -> Option<(
+pub(super) type FastAggSchemaAndCols = (
     Option<CustomTableSchema>,
     CtFastHashMap<String, usize>,
     HashSet<String>,
-)> {
+);
+
+pub(super) fn resolve_fast_agg_schema_and_cols(
+    state: &TableState,
+    all_check_names: &[&str],
+) -> Option<FastAggSchemaAndCols> {
     let has_virtual = all_check_names
         .iter()
         .any(|n| n.starts_with(VIRTUAL_JSHRED_COL_PREFIX));

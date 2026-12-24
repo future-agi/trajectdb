@@ -563,7 +563,7 @@ pub struct ShuffleExchange {
     pub read_timeout: Duration,
     pub fwd_headers: Vec<(String, String)>,
     /// Optional per-shard `X-TrajectDB-Exclude-Migrated-To` header keyed by shard ordinal
-    /// in `shard_endpoints` (`TRA-18`). It is sent with that shard's shuffle requests so an
+    /// in `shard_endpoints`. It is sent with that shard's shuffle requests so an
     /// unpruned source shard (during `PRUNING`, or after commit with `prune_source: false`)
     /// filters migrated traces out of its rows for cross-shard shuffle JOINs and
     /// `users`/`conversations` rollups, on the shard query paths that apply the filter.
@@ -596,7 +596,7 @@ impl ShuffleExchange {
         }
     }
 
-    /// Configure per-shard rebalance exclusion headers keyed by `shard_endpoints` index (`TRA-18`).
+    /// Configure per-shard rebalance exclusion headers keyed by `shard_endpoints` index.
     pub fn with_per_shard_exclude_headers(mut self, headers: HashMap<usize, String>) -> Self {
         self.per_shard_exclude_headers = headers;
         self
@@ -2477,6 +2477,19 @@ fn decode_ipc_blobs_into_rows(
     Ok((unified_cols, unified_rows))
 }
 
+/// Output of a repartitioned Arrow IPC join: `(columns, rows, metrics)`.
+pub type IpcJoinOutput = (
+    Vec<String>,
+    Vec<BTreeMap<String, JsonValue>>,
+    ShuffleJoinMetrics,
+);
+/// Output of a distributed shuffle/broadcast join: `(columns, rows, metrics)`.
+pub type DistributedShuffleResult = (Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics);
+/// Tabular rows hosted on a single shard: `(columns, rows)`.
+pub type ShardTableRows = (Vec<String>, Vec<Vec<JsonValue>>);
+type ShardIpcResponse = (Vec<u8>, u64, u64);
+type MergedShardIpcRows = (Vec<String>, Vec<Vec<JsonValue>>, u64, u64, u64);
+
 /// Join left and right tables streamed as Apache Arrow IPC blobs from `N` shards on arbitrary
 /// multi-column equi-join keys `key_pairs: &[(left_col, right_col)]`.
 ///
@@ -2489,7 +2502,6 @@ fn decode_ipc_blobs_into_rows(
 ///   when fitting within memory budget.
 /// - Supports `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, and `ANTI` equi-joins with exact
 ///   SQL NULL and duplicate semantics!
-#[allow(clippy::type_complexity)]
 pub fn execute_repartitioned_ipc_join(
     left_shard_ipc_streams: &[Vec<u8>],
     right_shard_ipc_streams: &[Vec<u8>],
@@ -2498,8 +2510,7 @@ pub fn execute_repartitioned_ipc_join(
     left_alias: Option<&str>,
     right_alias: Option<&str>,
     cfg: &ShuffleJoinConfig,
-) -> std::result::Result<(Vec<String>, Vec<BTreeMap<String, JsonValue>>, ShuffleJoinMetrics), (u16, String)>
-{
+) -> std::result::Result<IpcJoinOutput, (u16, String)> {
     if key_pairs.is_empty() || join_kind == ShuffleJoinKind::Cross {
         return Err((
             400,
@@ -4411,11 +4422,10 @@ impl BroadcastJoinExecutor {
 
     /// Merge Arrow IPC responses from all shards with column-name schema unification/remapping
     /// and strict cumulative `max_rows` + `max_fanin_bytes` enforcement.
-    #[allow(clippy::type_complexity)]
     fn merge_shard_ipc_responses(
         &self,
-        shard_ipcs: Vec<(Vec<u8>, u64, u64)>,
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, u64, u64, u64)> {
+        shard_ipcs: Vec<ShardIpcResponse>,
+    ) -> Result<MergedShardIpcRows> {
         let mut bytes_received = 0u64;
         let mut total_bytes_usize = 0usize;
         let mut total_pruned = 0u64;
@@ -4471,11 +4481,10 @@ impl BroadcastJoinExecutor {
 
     /// Execute the broadcast join in parallel across in-process simulated shards, simulating
     /// Arrow IPC dispatch (`N * broadcast_ipc.len()`) and Arrow IPC return of surviving rows only!
-    #[allow(clippy::type_complexity)]
     pub fn execute_parallel_shards(
         &self,
-        shard_tables: &[(Vec<String>, Vec<Vec<JsonValue>>)],
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+        shard_tables: &[ShardTableRows],
+    ) -> Result<DistributedShuffleResult> {
         validate_broadcast_join_params(self.join_kind, self.broadcast_side, &self.key_pairs)?;
         if shard_tables.is_empty() {
             return Ok((Vec::new(), Vec::new(), DistributedShuffleMetrics::default()));
@@ -4540,12 +4549,11 @@ impl BroadcastJoinExecutor {
 
     /// Dispatch `self.broadcast_ipc` in parallel over real TCP/HTTP Arrow IPC to all `shard_addrs`
     /// running [`ShuffleShardServer`], returning ONLY surviving joined rows!
-    #[allow(clippy::type_complexity)]
     pub fn execute_over_tcp_shards(
         &self,
         shard_addrs: &[String],
         local_table_name: &str,
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+    ) -> Result<DistributedShuffleResult> {
         validate_broadcast_join_params(self.join_kind, self.broadcast_side, &self.key_pairs)?;
         if shard_addrs.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -4704,14 +4712,13 @@ fn shuffle_join_kind_from_str(s: &str) -> Option<ShuffleJoinKind> {
 /// KMS-encrypted NVMe spill when exceeding `cfg.memory_limit_bytes`)!
 ///
 /// Supports `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, and `ANTI` with zero OOM.
-#[allow(clippy::type_complexity)]
 pub fn execute_repartitioned_grace_shuffle_join(
     left_shard_ipc_streams: &[Vec<u8>],
     right_shard_ipc_streams: &[Vec<u8>],
     key_pairs: &[(String, String)],
     join_kind: ShuffleJoinKind,
     cfg: &DistributedJoinPlannerConfig,
-) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+) -> Result<DistributedShuffleResult> {
     if key_pairs.is_empty() {
         return Err(DbError::InvalidArgument(
             "RepartitionedGraceShuffleJoin requires at least one equi-join key pair".into(),
@@ -5810,14 +5817,13 @@ impl DistributedJoinExecutor {
 
     /// Plan via [`choose_distributed_join_strategy`] and execute the distributed join over real
     /// TCP/Arrow IPC shards!
-    #[allow(clippy::type_complexity)]
     pub fn execute_join(
         &self,
         left_table: &str,
         right_table: &str,
         key_pairs: &[(String, String)],
         join_kind: ShuffleJoinKind,
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+    ) -> Result<DistributedShuffleResult> {
         let left_stats = self.fetch_table_stats(left_table)?;
         let right_stats = self.fetch_table_stats(right_table)?;
         let strategy = choose_distributed_join_strategy(&left_stats, &right_stats, join_kind, &self.cfg);
@@ -5826,7 +5832,6 @@ impl DistributedJoinExecutor {
 
     /// Execute a distributed join over real TCP/Arrow IPC shards using an explicit
     /// [`DistributedJoinStrategy`] (useful for A/B benchmarking Broadcast vs Repartitioned).
-    #[allow(clippy::type_complexity)]
     pub fn execute_join_with_strategy(
         &self,
         left_table: &str,
@@ -5834,7 +5839,7 @@ impl DistributedJoinExecutor {
         key_pairs: &[(String, String)],
         join_kind: ShuffleJoinKind,
         strategy: DistributedJoinStrategy,
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+    ) -> Result<DistributedShuffleResult> {
         if key_pairs.is_empty() {
             return Err(DbError::InvalidArgument(
                 "DistributedJoinExecutor requires at least one equi-join key pair".into(),
@@ -6486,10 +6491,7 @@ impl DistributedSpillAggregator {
 
     /// Finalize cross-shard `GROUP BY` (+ optional `ORDER BY` / `LIMIT` / `OFFSET`) and collect
     /// output rows alongside [`DistributedShuffleMetrics`].
-    #[allow(clippy::type_complexity)]
-    pub fn finish(
-        self,
-    ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>, DistributedShuffleMetrics)> {
+    pub fn finish(self) -> Result<DistributedShuffleResult> {
         let mut out_rows = Vec::new();
         let (cols, metrics) = self.finish_each(|r| {
             out_rows.push(r);
@@ -6622,44 +6624,44 @@ mod tests {
         assert_eq!(seen_owner.len(), 10);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    struct NaiveJoinSide<'a> {
+        cols: &'a [String],
+        rows: &'a [Vec<JsonValue>],
+        key_idx: usize,
+        alias: Option<&'a str>,
+    }
+
     fn naive_ipc_join_oracle(
-        left_cols: &[String],
-        left_rows: &[Vec<JsonValue>],
-        right_cols: &[String],
-        right_rows: &[Vec<JsonValue>],
-        l_key_i: usize,
-        r_key_i: usize,
+        left: NaiveJoinSide<'_>,
+        right: NaiveJoinSide<'_>,
         kind: ShuffleJoinKind,
-        left_alias: Option<&str>,
-        right_alias: Option<&str>,
     ) -> Vec<BTreeMap<String, JsonValue>> {
         let mut out = Vec::new();
-        let mut r_matched = vec![false; right_rows.len()];
-        for l in left_rows {
-            let lk = canonicalize_join_key(&[l[l_key_i].clone()]);
+        let mut r_matched = vec![false; right.rows.len()];
+        for l in left.rows {
+            let lk = canonicalize_join_key(&[l[left.key_idx].clone()]);
             let mut matched = false;
             if let Some(ref lkc) = lk {
-                for (ri, r) in right_rows.iter().enumerate() {
-                    if let Some(rkc) = canonicalize_join_key(&[r[r_key_i].clone()])
+                for (ri, r) in right.rows.iter().enumerate() {
+                    if let Some(rkc) = canonicalize_join_key(&[r[right.key_idx].clone()])
                         && *lkc == rkc
                     {
                         matched = true;
                         r_matched[ri] = true;
                         match kind {
                             ShuffleJoinKind::Semi => {
-                                out.push(qualify_row_with_alias(left_cols, l, left_alias));
+                                out.push(qualify_row_with_alias(left.cols, l, left.alias));
                                 break;
                             }
                             ShuffleJoinKind::Anti => break,
                             _ => {
                                 out.push(merge_qualified_pair(
-                                    left_cols,
+                                    left.cols,
                                     l,
-                                    left_alias,
-                                    right_cols,
+                                    left.alias,
+                                    right.cols,
                                     r,
-                                    right_alias,
+                                    right.alias,
                                 ));
                             }
                         }
@@ -6672,13 +6674,13 @@ mod tests {
                     ShuffleJoinKind::Left | ShuffleJoinKind::Full | ShuffleJoinKind::Anti
                 )
             {
-                out.push(qualify_row_with_alias(left_cols, l, left_alias));
+                out.push(qualify_row_with_alias(left.cols, l, left.alias));
             }
         }
         if matches!(kind, ShuffleJoinKind::Right | ShuffleJoinKind::Full) {
-            for (ri, r) in right_rows.iter().enumerate() {
+            for (ri, r) in right.rows.iter().enumerate() {
                 if !r_matched[ri] {
-                    out.push(qualify_row_with_alias(right_cols, r, right_alias));
+                    out.push(qualify_row_with_alias(right.cols, r, right.alias));
                 }
             }
         }
@@ -6777,15 +6779,19 @@ mod tests {
             ShuffleJoinKind::Anti,
         ] {
             let mut expected = naive_ipc_join_oracle(
-                &left_cols,
-                &all_left,
-                &right_cols,
-                &all_right,
-                1,
-                1,
+                NaiveJoinSide {
+                    cols: &left_cols,
+                    rows: &all_left,
+                    key_idx: 1,
+                    alias: Some("e"),
+                },
+                NaiveJoinSide {
+                    cols: &right_cols,
+                    rows: &all_right,
+                    key_idx: 1,
+                    alias: Some("p"),
+                },
                 kind,
-                Some("e"),
-                Some("p"),
             );
             canonical_sort_rowmaps(&mut expected);
 

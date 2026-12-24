@@ -135,7 +135,7 @@ fn ingest_numeric_id(
     Ok(tid)
 }
 
-/// TRA-421: with span PII redaction on, card detection must not collapse a Luhn-valid numeric
+/// with span PII redaction on, card detection must not collapse a Luhn-valid numeric
 /// user ID in `user_id` or in the OTLP alias attributes, so `DELETE USER` still finds that user
 /// and only that user.
 #[test]
@@ -203,7 +203,7 @@ fn pii_redaction_keeps_luhn_valid_numeric_user_ids_erasable() -> trajectdb::Resu
     Ok(())
 }
 
-/// TRA-402: with span PII redaction on, an identifier value that contains whitespace is free
+/// with span PII redaction on, an identifier value that contains whitespace is free
 /// text and gets card detection, in the attribute and in every column filled from it, while a
 /// single-token numeric ID stays as received.
 #[test]
@@ -1243,7 +1243,7 @@ fn send_otlp_grpc_export(addr: &str, proto_body: &[u8]) {
     }
 }
 
-fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool) {
+fn run_tdb_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool) {
     use std::sync::Arc;
     use trajectdb::engine::{AuthenticatedPrincipal, DbConfig};
     use trajectdb::server::clickhouse_tcp::{ClickHouseTcpHandler, LocalDbClickHouseHandler};
@@ -1257,7 +1257,7 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
         if enable_pii_redaction { "redact" } else { "control" }
     );
     let base_dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra59_pii_{mode}_{}",
+        "trajectdb_pii_{mode}_{}",
         SpanId::new_random().to_hex()
     ));
     let data_dir = base_dir.join("data");
@@ -1272,7 +1272,7 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
         fs::create_dir_all(&bucket_dir).unwrap();
         fs::create_dir_all(&scratch_dir).unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
-        let s3_cfg = StatelessS3Config::new("tra59/pii", &scratch_dir).with_manifest_poll_ttl_ms(0);
+        let s3_cfg = StatelessS3Config::new("tdb/pii", &scratch_dir).with_manifest_poll_ttl_ms(0);
         cfg = cfg.with_stateless_s3(store, s3_cfg);
     }
 
@@ -1666,28 +1666,28 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
 }
 
 #[test]
-fn test_tra59_pii_redaction_local() {
-    run_tra59_pii_redaction_suite(false, true);
+fn test_pii_redaction_local() {
+    run_tdb_pii_redaction_suite(false, true);
 }
 
 #[test]
-fn test_tra59_pii_redaction_stateless_s3() {
-    run_tra59_pii_redaction_suite(true, true);
+fn test_pii_redaction_stateless_s3() {
+    run_tdb_pii_redaction_suite(true, true);
 }
 
 #[test]
-fn test_tra59_pii_redaction_disabled_positive_control_local() {
-    run_tra59_pii_redaction_suite(false, false);
+fn test_pii_redaction_disabled_positive_control_local() {
+    run_tdb_pii_redaction_suite(false, false);
 }
 
 #[test]
-fn test_tra59_pii_redaction_disabled_positive_control_stateless_s3() {
-    run_tra59_pii_redaction_suite(true, false);
+fn test_pii_redaction_disabled_positive_control_stateless_s3() {
+    run_tdb_pii_redaction_suite(true, false);
 }
 
-/// One ingest path for the per-path TRA-59 tests below.
+/// One ingest path for the per-path tests below.
 #[derive(Clone, Copy, Debug)]
-enum Tra59Path {
+enum RedactionPath {
     NativeJson,
     ClickHouseJsonEachRow,
     ClickHouseJsonEachRowVersioned,
@@ -1698,11 +1698,11 @@ enum Tra59Path {
     KafkaNats,
 }
 
-/// TRA-59 per ingest path: plant the email and the SSN through `path` alone with redaction on,
+/// per ingest path: plant the email and the SSN through `path` alone with redaction on,
 /// flush, then check that SELECT returns the one span with only the redaction markers, that the
 /// LIKE searches find nothing, and that a byte grep of the data dir (and of the bucket in
 /// stateless S3 mode) finds no raw value. A path that skips redaction fails its own test.
-fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
+fn run_tdb_single_path(path: RedactionPath, stateless_s3: bool) {
     use std::sync::Arc;
     use trajectdb::engine::DbConfig;
     use trajectdb::server::grpc::{spawn_grpc_server, GrpcServerConfig};
@@ -1711,7 +1711,7 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
 
     let mode = format!("{path:?}_{}", if stateless_s3 { "stateless_s3" } else { "local" });
     let base_dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra59_path_{mode}_{}",
+        "trajectdb_path_{mode}_{}",
         SpanId::new_random().to_hex()
     ));
     let data_dir = base_dir.join("data");
@@ -1724,7 +1724,7 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
         fs::create_dir_all(&bucket_dir).unwrap();
         fs::create_dir_all(&scratch_dir).unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
-        let s3_cfg = StatelessS3Config::new("tra59/pii", &scratch_dir).with_manifest_poll_ttl_ms(0);
+        let s3_cfg = StatelessS3Config::new("tdb/pii", &scratch_dir).with_manifest_poll_ttl_ms(0);
         cfg = cfg.with_stateless_s3(store, s3_cfg);
     }
     let db = TrajectDb::open(cfg).unwrap();
@@ -1743,8 +1743,8 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
     };
 
     match path {
-        Tra59Path::NativeJson | Tra59Path::Dedup => {
-            let url = if matches!(path, Tra59Path::Dedup) {
+        RedactionPath::NativeJson | RedactionPath::Dedup => {
+            let url = if matches!(path, RedactionPath::Dedup) {
                 "/api/v1/spans?dedup_span_id=1"
             } else {
                 "/api/v1/spans"
@@ -1755,8 +1755,8 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
             let r = http_post(&handle.addr, url, "application/json", body.as_bytes());
             assert!(r.contains("201 ") || r.contains("200 "), "{mode}: {r}");
         }
-        Tra59Path::ClickHouseJsonEachRow | Tra59Path::ClickHouseJsonEachRowVersioned => {
-            let extra = if matches!(path, Tra59Path::ClickHouseJsonEachRowVersioned) {
+        RedactionPath::ClickHouseJsonEachRow | RedactionPath::ClickHouseJsonEachRowVersioned => {
+            let extra = if matches!(path, RedactionPath::ClickHouseJsonEachRowVersioned) {
                 format!(r#","_version":2,"attributes":{{"custom_lww":"lww attr {pii}"}}"#)
             } else {
                 String::new()
@@ -1769,7 +1769,7 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
             );
             assert!(r.contains("200 OK"), "{mode}: {r}");
         }
-        Tra59Path::OtlpJson => {
+        RedactionPath::OtlpJson => {
             let body = format!(
                 r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
                   "traceId":"{}","spanId":"{}","name":"otlp_json_pii",
@@ -1788,7 +1788,7 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
             let r = http_post(&handle.addr, "/v1/traces", "application/json", body.as_bytes());
             assert!(r.contains("200 OK") && r.contains("\"acceptedSpans\":1"), "{mode}: {r}");
         }
-        Tra59Path::OtlpProtobuf | Tra59Path::Grpc => {
+        RedactionPath::OtlpProtobuf | RedactionPath::Grpc => {
             let mut sp = ProtoWriter::new();
             sp.write_bytes(1, &tid.0);
             sp.write_bytes(2, &sid.0);
@@ -1807,14 +1807,14 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
             rs.write_message(2, &ss.buf);
             let mut req = ProtoWriter::new();
             req.write_message(1, &rs.buf);
-            if matches!(path, Tra59Path::Grpc) {
+            if matches!(path, RedactionPath::Grpc) {
                 send_otlp_grpc_export(&grpc.addr, &req.buf);
             } else {
                 let r = http_post(&handle.addr, "/v1/traces", "application/x-protobuf", &req.buf);
                 assert_otlp_protobuf_success(&r);
             }
         }
-        Tra59Path::KafkaNats => {
+        RedactionPath::KafkaNats => {
             let spans = trajectdb::streaming::kafka_nats::decode_stream_payload_to_spans(
                 json_row("").as_bytes(),
                 trajectdb::streaming::kafka_nats::PayloadFormat::TrajectJson,
@@ -1868,63 +1868,63 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_native_json() {
+fn test_pii_redaction_path_native_json() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::NativeJson, stateless_s3);
+        run_tdb_single_path(RedactionPath::NativeJson, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_clickhouse_json_each_row() {
+fn test_pii_redaction_path_clickhouse_json_each_row() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::ClickHouseJsonEachRow, stateless_s3);
+        run_tdb_single_path(RedactionPath::ClickHouseJsonEachRow, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_clickhouse_json_each_row_with_version() {
+fn test_pii_redaction_path_clickhouse_json_each_row_with_version() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::ClickHouseJsonEachRowVersioned, stateless_s3);
+        run_tdb_single_path(RedactionPath::ClickHouseJsonEachRowVersioned, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_otlp_json() {
+fn test_pii_redaction_path_otlp_json() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::OtlpJson, stateless_s3);
+        run_tdb_single_path(RedactionPath::OtlpJson, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_otlp_protobuf() {
+fn test_pii_redaction_path_otlp_protobuf() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::OtlpProtobuf, stateless_s3);
+        run_tdb_single_path(RedactionPath::OtlpProtobuf, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_dedup() {
+fn test_pii_redaction_path_dedup() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::Dedup, stateless_s3);
+        run_tdb_single_path(RedactionPath::Dedup, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_grpc() {
+fn test_pii_redaction_path_grpc() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::Grpc, stateless_s3);
+        run_tdb_single_path(RedactionPath::Grpc, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_kafka_nats() {
+fn test_pii_redaction_path_kafka_nats() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::KafkaNats, stateless_s3);
+        run_tdb_single_path(RedactionPath::KafkaNats, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
+fn test_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1935,7 +1935,7 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     use trajectdb::engine::DbConfig;
 
     let base_dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra59_deep_{}",
+        "trajectdb_deep_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = fs::remove_dir_all(&base_dir);

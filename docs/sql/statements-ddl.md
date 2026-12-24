@@ -553,7 +553,7 @@ test "$joined" = "$(printf 'demo\t42')"
 lake_query "DROP EXTERNAL TABLE lake_evals"
 ```
 
-Registration checks the configured root or mount. A registration survives a restart, but each new process must receive the policy again. See the [lake tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra271_local_lake.rs) for both formats and [HTTP and MCP setup](../interfaces/http-rest-api.md#local-parquet-and-iceberg-queries) for service access.
+Registration checks the configured root or mount. A registration survives a restart, but each new process must receive the policy again. See the [lake tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_local_lake.rs) for both formats and [HTTP and MCP setup](../interfaces/http-rest-api.md#local-parquet-and-iceberg-queries) for service access.
 
 ### Query an Iceberg export {#local-iceberg}
 

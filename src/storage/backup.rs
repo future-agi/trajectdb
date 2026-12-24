@@ -167,6 +167,8 @@ impl Drop for DataDirLock {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
+            // SAFETY: `self.lock_file` holds an open file descriptor until `Drop` finishes;
+            // `flock(fd, LOCK_UN)` is a best-effort advisory unlock.
             let _ = unsafe { flock(self.lock_file.as_raw_fd(), LOCK_UN) };
         }
         if let Ok(mut held) = active_data_dir_locks().lock() {
@@ -1248,14 +1250,14 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
 #[cfg(test)]
 thread_local! {
     /// Runs once on the copying thread after the first file is published under the
-    /// destination and before `BACKUP_MANIFEST.json` exists (`TRA-242` checks 1-4 and 6).
+    /// destination and before `BACKUP_MANIFEST.json` exists ( checks 1-4 and 6).
     static COPY_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-#[path = "backup_tra242_tests.rs"]
-mod tra242_tests;
+#[path = "backup_online_copy_tests.rs"]
+mod online_copy_tests;
 
 impl BackupSnapshot {
     /// Stream and sync independent copies before publishing the manifest.
