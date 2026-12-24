@@ -260,29 +260,14 @@ impl SensorFrame {
         let control_hz = if optional_pose_hz {
             match v.get("control_hz") {
                 None | Some(JsonValue::Null) => f32::NAN,
-                Some(JsonValue::Float(f)) if f.is_finite() => {
-                    let fv = *f as f32;
-                    if !fv.is_finite() {
+                Some(other) => match other.as_f64() {
+                    Some(f) if f.is_finite() && (f as f32).is_finite() => f as f32,
+                    _ => {
                         return Err(DbError::InvalidArgument(
                             "sensor frame 'control_hz' must be a finite number or null".into(),
                         ));
                     }
-                    fv
-                }
-                Some(JsonValue::Int(n)) => {
-                    let fv = *n as f32;
-                    if !fv.is_finite() {
-                        return Err(DbError::InvalidArgument(
-                            "sensor frame 'control_hz' must be a finite number or null".into(),
-                        ));
-                    }
-                    fv
-                }
-                Some(_) => {
-                    return Err(DbError::InvalidArgument(
-                        "sensor frame 'control_hz' must be a finite number or null".into(),
-                    ));
-                }
+                },
             }
         } else {
             v.get("control_hz").and_then(|x| x.as_f64()).unwrap_or(50.0) as f32

@@ -5342,6 +5342,47 @@ fn sensor_frame_omitted_pose_and_control_hz_are_absent_not_fabricated() {
     );
     assert_eq!(r_ctrl.status, 201);
 
+    // Numeric string control_hz ("15.0") must still be accepted with 201 (matching v1.13.2
+    // as_f64() text-number coercion), while non-finite strings ("NaN", "inf") must return 400.
+    let r_str_hz = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"str-hz-frame","embodiment_id":"arm-west","episode_id":"demo_str_hz","step_index":0,"control_hz":"15.0","joint_positions":[0.4]}"#.to_vec(),
+        },
+    );
+    assert_eq!(
+        r_str_hz.status,
+        201,
+        "stringified numeric control_hz \"15.0\" must be accepted with 201, got {}: {}",
+        r_str_hz.status,
+        String::from_utf8_lossy(&r_str_hz.body)
+    );
+    for bad_hz in [r#""NaN""#, r#""inf""#, r#""not-a-number""#] {
+        let bad_body = format!(
+            r#"{{"episode_id":"demo_bad_hz","frame_id":"bad-hz","control_hz":{bad_hz},"joint_positions":[0.4]}}"#
+        );
+        let r_bad = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/frames".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: bad_body.into_bytes(),
+            },
+        );
+        assert_eq!(
+            r_bad.status,
+            400,
+            "control_hz={bad_hz} must be rejected with 400, got {}",
+            r_bad.status
+        );
+    }
+
     // Short ee_pose (< 7 elements) must be refused with 400 rather than padded with zeros.
     let r_short = handle_request(
         &db,
@@ -5377,6 +5418,14 @@ fn sensor_frame_omitted_pose_and_control_hz_are_absent_not_fabricated() {
         .query("SELECT control_hz FROM sensor_frames WHERE episode_id = 'demo_explicit'")
         .unwrap();
     assert_eq!(sql_exp.rows, vec![vec![JsonValue::Float(15.0)]]);
+    let sql_str_hz = db
+        .query("SELECT control_hz FROM sensor_frames WHERE episode_id = 'demo_str_hz'")
+        .unwrap();
+    assert_eq!(
+        sql_str_hz.rows,
+        vec![vec![JsonValue::Float(15.0)]],
+        "stringified control_hz \"15.0\" must read back as 15.0 in SQL"
+    );
     let desc = db.query("DESCRIBE sensor_frames").unwrap();
     let hz_col = desc
         .rows

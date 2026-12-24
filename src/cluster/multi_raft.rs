@@ -27235,9 +27235,11 @@ fn rebuild_owned_keys_from_snapshot_and_log(
         if e.index > persisted_applied {
             continue;
         }
-        let Ok(cmd) = MultiRaftCmd::from_bytes(&e.command) else {
+        let Ok((cmd, _, entry_apply_level)) = MultiRaftCmd::from_log_bytes(&e.command) else {
             continue;
         };
+        let _apply_scope =
+            crate::cluster::apply_level::ApplyLevelScope::enter(entry_apply_level);
         match cmd {
             MultiRaftCmd::IngestScoreBatch {
                 scores_json,
@@ -62447,6 +62449,45 @@ mod tests {
         assert!(l2_err.to_string().contains("apply level"), "{l2_err}");
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Rebuilding owned keys from the Raft log must decode each entry under its own recorded
+    /// apply level so a level-2 sensor frame with a 6-element `ee_pose` is preserved instead of
+    /// being rejected under level-3 strict 7-element validation.
+    #[test]
+    fn apply_level_owned_keys_rebuild_preserves_level2_short_sensor_pose() -> Result<()> {
+        use crate::storage::eval_lsm::{EvalLsmStore, LsmNamespace};
+        let mut node = RaftNode::new(1, vec![], None)?;
+        let body = br#"{"frame_id":"l2_short_pose","episode_id":"ep_rebuild","step_index":0,"ee_pose":[0.1,0.2,0.3,0.4,0.5,0.6]}"#;
+        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        let entry_bytes = cmd.to_log_bytes(2);
+        node.log.push(crate::cluster::raft::RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: entry_bytes,
+        });
+        let rebuilt = rebuild_owned_keys_from_snapshot_and_log(0, None, &node, 1);
+        let expected_key = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let frame = crate::robotics::SensorFrame::from_json(
+                &json::parse(std::str::from_utf8(body).unwrap()).unwrap(),
+            )?;
+            EvalLsmStore::composite_key(LsmNamespace::SensorFrame, &frame.lsm_key())
+        };
+        assert!(
+            rebuilt.contains(&expected_key),
+            "owned-key rebuild must preserve level-2 sensor frame key {expected_key}; got {rebuilt:?}"
+        );
         Ok(())
     }
 

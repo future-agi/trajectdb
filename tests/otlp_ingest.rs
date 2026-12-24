@@ -2862,7 +2862,8 @@ fn otlp_openllmetry_underscore_cache_tokens_and_auto_cost() {
     assert_eq!(qr_l3.rows[0][0].as_i64(), Some(90_000));
     assert!((qr_l3.rows[0][1].as_f64().unwrap() - 0.057).abs() < 1e-6);
 
-    // Realistic OpenLLMetry Anthropic export (gen_ai.usage.input_tokens = uncached + cache_read + cache_write):
+    // Synthetic OpenLLMetry-shaped Anthropic fixture (matching opentelemetry-instrumentation-anthropic 0.64.2
+    // __init__.py lines 229-237 & 296-309 where gen_ai.usage.input_tokens = uncached + cache_read + cache_write):
     // 10k uncached @ $3/M ($0.030) + 80k cache_read @ $0.30/M ($0.024) + 10k cache_write @ $3.75/M ($0.0375) = $0.0915.
     // Also verify dotted OTel GenAI takes precedence over underscore alias when both are present.
     let anthropic_and_precedence = r#"{

@@ -1346,12 +1346,13 @@ fn known_builtin_column_type(table_hint: Option<&str>, col_name: &str) -> Option
         | "critical_path_ms" | "ttft_ms" | "value_num" | "score" | "output_float" | "avg_score"
         | "pass_rate" | "confidence" | "salience" | "min_num" | "max_num" | "reuse_pct"
         | "elapsed_ms" | "prm_reward" | "outcome_reward" | "kl_divergence" | "vla_latency_ms"
-        | "control_hz" | "battery_pct" | "thermal_c" | "reward" | "mean_prediction_error"
+        | "battery_pct" | "thermal_c" | "reward" | "mean_prediction_error"
         | "talk_to_listen_ratio" | "packet_loss_pct" | "jitter_ms" | "rtt_ms" | "mos_score"
         | "snr_db" | "vad_eou_ms" | "stt_latency_ms" | "llm_ttft_ms" | "tts_ttfb_ms"
         | "v2v_latency_ms" | "asr_confidence" | "wer_estimate" | "sentiment_score"
         | "speaking_rate_wpm" | "rms_dbfs" | "peak_dbfs" | "compression_ratio"
         | "silence_ratio" | "fps" => Some("Float64".into()),
+        "control_hz" => Some("Nullable(Float64)".into()),
         "value_bool" | "pass" | "active" | "cache_hit" | "fast_path" | "guardrail_triggered"
         | "fallback_used" | "succeeded" | "interrupted" | "false_interruption"
         | "safety_interlock" => Some("Bool".into()),
