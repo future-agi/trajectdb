@@ -36339,10 +36339,17 @@ impl CustomTableStore {
     }
 
     fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+        self.shard_apply_level_below(
+            shard_id,
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
+    }
+
+    fn shard_apply_level_below(&self, shard_id: u32, target_level: u32) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && let Some(&lvl) = levels.get(&shard_id)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < target_level;
         }
         let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
         let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
@@ -36354,7 +36361,7 @@ impl CustomTableStore {
                 .join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE)
         }) && let Ok(Some(lvl)) = crate::cluster::apply_level::load_apply_level_state(&state_path)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < target_level;
         }
         true
     }
@@ -36393,12 +36400,36 @@ impl CustomTableStore {
     }
 
     fn node_local_legacy_relational_coercion_store_wide(&self) -> bool {
+        self.node_local_legacy_store_wide_below(
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
+    }
+
+    fn node_local_legacy_summing_for_table(&self, state: &TableState) -> bool {
+        if crate::cluster::apply_level::legacy_summing_wide_int_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        let target = crate::cluster::apply_level::LEVEL_SUMMING_EXACT_WIDE_INT;
+        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
+            return state
+                .applied_raft_indices
+                .keys()
+                .chain(state.applied_raft_steps.keys())
+                .any(|&sid| self.shard_apply_level_below(sid, target));
+        }
+        self.node_local_legacy_store_wide_below(target)
+    }
+
+    fn node_local_legacy_store_wide_below(&self, target_level: u32) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && !levels.is_empty()
         {
-            return levels
-                .values()
-                .any(|&lvl| lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION);
+            return levels.values().any(|&lvl| lvl < target_level);
         }
         let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
         let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
@@ -36426,8 +36457,7 @@ impl CustomTableStore {
             saw_shard = true;
             let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
             match crate::cluster::apply_level::load_apply_level_state(&state_path) {
-                Ok(Some(lvl))
-                    if lvl >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION => {}
+                Ok(Some(lvl)) if lvl >= target_level => {}
                 _ => return true,
             }
         }
@@ -36449,6 +36479,53 @@ impl CustomTableStore {
         opts: CompactionOptions,
     ) -> Result<CustomTableCompactionReport> {
         self.compact_table_with_cancel(table, opts, None)
+    }
+
+    /// Deterministically compact all pre-existing `SummingMergeTree` tables belonging to
+    /// `shard_id` under pre-level-3 rules right before activating
+    /// [`crate::cluster::apply_level::LEVEL_SUMMING_EXACT_WIDE_INT`] (apply level 3), so a
+    /// replica that ran node-local compaction at level 2 and a replica that did not compact
+    /// until `AdoptApplyLevel(3)` converge to identical table state.
+    pub(crate) fn compact_summing_tables_for_level_3_adoption(
+        &self,
+        shard_id: u32,
+        prev_active_level: u32,
+    ) -> Result<()> {
+        let mut targets: Vec<String> = {
+            let guard = self.tables.read()?;
+            let mut out = Vec::new();
+            for (name, st) in guard {
+                if !matches!(st.schema.engine, CustomTableEngine::SummingMergeTree { .. }) {
+                    continue;
+                }
+                let has_any_owner =
+                    !st.applied_raft_indices.is_empty() || !st.applied_raft_steps.is_empty();
+                let owned_by_shard = st.applied_raft_indices.contains_key(&shard_id)
+                    || st.applied_raft_steps.contains_key(&shard_id);
+                if has_any_owner && !owned_by_shard {
+                    continue;
+                }
+                if st.total_row_count() == 0 {
+                    continue;
+                }
+                out.push(name);
+            }
+            out
+        };
+        targets.sort();
+        let legacy_coercion =
+            prev_active_level < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+        for name in targets {
+            crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                legacy_coercion,
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_summing_wide_int(true, || {
+                        self.compact_table_with(&name, CompactionOptions::layout_only())
+                    })
+                },
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn compact_table_with_cancel(
@@ -36752,17 +36829,23 @@ impl CustomTableStore {
             }
             _ => None,
         };
+        let legacy_summing = self.node_local_legacy_summing_for_table(state);
         let (mut compacted, engine_dropped, mut delete_rows_kept) =
             if state.schema.engine.has_final_merge_semantics() {
                 crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                     legacy_coercion,
                     || {
-                        resolve_engine_final_for_compaction_cancellable(
-                            &all_rows,
-                            &state.schema,
-                            &state.col_types,
-                            opts.keep_delete_rows,
-                            shutdown_cancel,
+                        crate::cluster::apply_level::with_worker_legacy_summing_wide_int(
+                            legacy_summing,
+                            || {
+                                resolve_engine_final_for_compaction_cancellable(
+                                    &all_rows,
+                                    &state.schema,
+                                    &state.col_types,
+                                    opts.keep_delete_rows,
+                                    shutdown_cancel,
+                                )
+                            },
                         )
                     },
                 )?
@@ -131023,9 +131106,10 @@ fn resolve_summing_cancellable(
             Some((seq, acc)) => {
                 *seq = (*seq).max(r.write_seq);
                 for col in &target_cols {
-                    let force_float = col_types.get(col).is_some_and(is_float_col_type);
-                    let summed = add_json_numeric(acc.get(col), r.data.get(col), force_float);
-                    let coerced = match col_types.get(col) {
+                    let col_ty = col_types.get(col);
+                    let force_float = col_ty.is_some_and(is_float_col_type);
+                    let summed = add_json_numeric(acc.get(col), r.data.get(col), force_float, col_ty);
+                    let coerced = match col_ty {
                         Some(ct) => ct.coerce_value(&summed),
                         None => summed,
                     };
@@ -131044,7 +131128,11 @@ fn resolve_summing_cancellable(
         if (idx & 4095) == 0 {
             check_shutdown()?;
         }
-        if !target_cols.is_empty() && target_cols.iter().all(|c| is_json_zero(row.get(c))) {
+        if !target_cols.is_empty()
+            && target_cols
+                .iter()
+                .all(|c| is_json_zero(row.get(c), col_types.get(c)))
+        {
             dropped += 1;
             continue;
         }
@@ -131310,9 +131398,10 @@ fn resolve_summing_checked(
             Some((seq, acc)) => {
                 *seq = (*seq).max(r.write_seq);
                 for col in &target_cols {
-                    let force_float = col_types.get(col).is_some_and(is_float_col_type);
-                    let summed = add_json_numeric(acc.get(col), r.data.get(col), force_float);
-                    let coerced = match col_types.get(col) {
+                    let col_ty = col_types.get(col);
+                    let force_float = col_ty.is_some_and(is_float_col_type);
+                    let summed = add_json_numeric(acc.get(col), r.data.get(col), force_float, col_ty);
+                    let coerced = match col_ty {
                         Some(ct) => ct.coerce_value(&summed),
                         None => summed,
                     };
@@ -131337,7 +131426,11 @@ fn resolve_summing_checked(
         if (idx & 255) == 0 {
             mem.check()?;
         }
-        if !target_cols.is_empty() && target_cols.iter().all(|c| is_json_zero(row.get(c))) {
+        if !target_cols.is_empty()
+            && target_cols
+                .iter()
+                .all(|c| is_json_zero(row.get(c), col_types.get(c)))
+        {
             dropped += 1;
             continue;
         }
@@ -131444,7 +131537,49 @@ fn is_numeric_col_type(ty: &CustomColType) -> bool {
         | CustomColType::Float32
         | CustomColType::Float64
         | CustomColType::Decimal { .. } => true,
+        CustomColType::Int128 | CustomColType::UInt128 => {
+            !crate::cluster::apply_level::legacy_summing_wide_int_active()
+        }
         _ => false,
+    }
+}
+
+fn unwrap_summing_col_type(ty: &CustomColType) -> &CustomColType {
+    match ty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            unwrap_summing_col_type(inner)
+        }
+        other => other,
+    }
+}
+
+fn parse_json_i128_lossless(v: Option<&JsonValue>) -> i128 {
+    match v {
+        None | Some(JsonValue::Null) => 0,
+        Some(JsonValue::Int(i)) => i128::from(*i),
+        Some(JsonValue::UInt(u)) => i128::from(*u),
+        Some(JsonValue::Bool(b)) => i128::from(*b),
+        Some(JsonValue::String(s)) => s.trim().parse::<i128>().unwrap_or(0),
+        Some(JsonValue::Float(f)) if f.is_finite() => *f as i128,
+        _ => 0,
+    }
+}
+
+fn parse_json_u128_lossless(v: Option<&JsonValue>) -> u128 {
+    match v {
+        None | Some(JsonValue::Null) => 0,
+        Some(JsonValue::Int(i)) => (*i).max(0) as u128,
+        Some(JsonValue::UInt(u)) => u128::from(*u),
+        Some(JsonValue::Bool(b)) => u128::from(*b),
+        Some(JsonValue::String(s)) => {
+            let t = s.trim();
+            t.parse::<u128>()
+                .ok()
+                .or_else(|| t.parse::<i128>().ok().map(|v| v.max(0) as u128))
+                .unwrap_or(0)
+        }
+        Some(JsonValue::Float(f)) if f.is_finite() => (*f).max(0.0) as u128,
+        _ => 0,
     }
 }
 
@@ -131458,7 +131593,39 @@ fn is_float_col_type(ty: &CustomColType) -> bool {
     }
 }
 
-fn add_json_numeric(a: Option<&JsonValue>, b: Option<&JsonValue>, force_float: bool) -> JsonValue {
+fn add_json_numeric(
+    a: Option<&JsonValue>,
+    b: Option<&JsonValue>,
+    force_float: bool,
+    col_type: Option<&CustomColType>,
+) -> JsonValue {
+    if !force_float && !crate::cluster::apply_level::legacy_summing_wide_int_active() {
+        match col_type.map(unwrap_summing_col_type) {
+            Some(CustomColType::UInt64) => {
+                let sum = parse_json_u128_lossless(a)
+                    .saturating_add(parse_json_u128_lossless(b))
+                    .min(u128::from(u64::MAX)) as u64;
+                return JsonValue::from_u64(sum);
+            }
+            Some(CustomColType::Int128) => {
+                let sum = parse_json_i128_lossless(a).saturating_add(parse_json_i128_lossless(b));
+                return if let Ok(i) = i64::try_from(sum) {
+                    JsonValue::Int(i)
+                } else {
+                    JsonValue::String(sum.to_string())
+                };
+            }
+            Some(CustomColType::UInt128) => {
+                let sum = parse_json_u128_lossless(a).saturating_add(parse_json_u128_lossless(b));
+                return if sum <= i64::MAX as u128 {
+                    JsonValue::Int(sum as i64)
+                } else {
+                    JsonValue::String(sum.to_string())
+                };
+            }
+            _ => {}
+        }
+    }
     if !force_float {
         match (a, b) {
             (Some(JsonValue::Int(x)), Some(JsonValue::Int(y))) => {
@@ -131498,12 +131665,32 @@ fn add_json_numeric(a: Option<&JsonValue>, b: Option<&JsonValue>, force_float: b
     JsonValue::Float(xf + yf)
 }
 
-fn is_json_zero(v: Option<&JsonValue>) -> bool {
+fn is_json_zero(v: Option<&JsonValue>, col_type: Option<&CustomColType>) -> bool {
     match v {
         None | Some(JsonValue::Null) => true,
         Some(JsonValue::Int(i)) => *i == 0,
         Some(JsonValue::UInt(u)) => *u == 0,
         Some(JsonValue::Float(f)) => *f == 0.0,
+        Some(JsonValue::String(s))
+            if !crate::cluster::apply_level::legacy_summing_wide_int_active()
+                && matches!(
+                    col_type.map(unwrap_summing_col_type),
+                    Some(
+                        CustomColType::Int8
+                            | CustomColType::Int16
+                            | CustomColType::Int32
+                            | CustomColType::Int64
+                            | CustomColType::Int128
+                            | CustomColType::UInt8
+                            | CustomColType::UInt16
+                            | CustomColType::UInt32
+                            | CustomColType::UInt64
+                            | CustomColType::UInt128
+                    )
+                ) =>
+        {
+            s.trim().parse::<i128>() == Ok(0)
+        }
         _ => false,
     }
 }
@@ -131545,9 +131732,10 @@ fn resolve_summing(
             Some((seq, acc)) => {
                 *seq = (*seq).max(r.write_seq);
                 for col in &target_cols {
-                    let force_float = col_types.get(col).is_some_and(is_float_col_type);
-                    let summed = add_json_numeric(acc.get(col), r.data.get(col), force_float);
-                    let coerced = match col_types.get(col) {
+                    let col_ty = col_types.get(col);
+                    let force_float = col_ty.is_some_and(is_float_col_type);
+                    let summed = add_json_numeric(acc.get(col), r.data.get(col), force_float, col_ty);
+                    let coerced = match col_ty {
                         Some(ct) => ct.coerce_value(&summed),
                         None => summed,
                     };
@@ -131563,7 +131751,11 @@ fn resolve_summing(
     let mut out = Vec::with_capacity(groups.len());
     let mut dropped = 0usize;
     for (_, (seq, row)) in groups {
-        if !target_cols.is_empty() && target_cols.iter().all(|c| is_json_zero(row.get(c))) {
+        if !target_cols.is_empty()
+            && target_cols
+                .iter()
+                .all(|c| is_json_zero(row.get(c), col_types.get(c)))
+        {
             dropped += 1;
             continue;
         }

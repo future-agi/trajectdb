@@ -20,7 +20,12 @@ import unittest
 from pathlib import Path
 
 STUDIO = Path(__file__).resolve().parent
-NODE_ONLY_TESTS = ("test_studio_int64_precision.mjs",)
+NODE_ONLY_TESTS = (
+    "test_studio_int64_precision.mjs",
+    "test_studio_duplicate_columns_json.mjs",
+    "test_studio_catalog_refresh_active_db.mjs",
+    "test_studio_bigint_marker_strings.mjs",
+)
 
 
 class TestStudioNodeOnlyJs(unittest.TestCase):

@@ -923,45 +923,222 @@ impl ManifestCatalog {
             }
 
             // Protect every `custom_tables` manifest referenced by ANY surviving manifest,
-            // by `custom_tables/_latest`, OR with epoch >= oldest_ep.
-            let ct_prefix = format!("{}/custom_tables/", self.prefix);
-            let ct_latest_key = format!("{}/custom_tables/_latest", self.prefix);
-            let mut ct_latest_ok = true;
-            match self.store.get(&ct_latest_key) {
-                Ok(bytes) => {
-                    if let Ok(text) = std::str::from_utf8(&bytes) {
-                        let target = text.trim();
-                        if !target.is_empty() {
-                            live_custom_manifests.insert(target.to_string());
-                        }
-                    } else {
-                        ct_latest_ok = false;
+            // by `custom_tables/_latest`, OR with epoch >= oldest_ep, and garbage-collect
+            // unreferenced `.ctseg`, `.pgm`, and `.ctidx` segment artifacts past the grace
+            // period using a list-then-read-manifest barrier.
+            pruned += self.prune_custom_tables_artifacts(
+                keep_last_n,
+                Some(oldest_ep),
+                effective_min_age_ns,
+                &mut live_custom_manifests,
+            );
+        } else if all_surviving_loaded && epochs.is_empty() {
+            pruned += self.prune_custom_tables_artifacts(
+                keep_last_n,
+                None,
+                effective_min_age_ns,
+                &mut live_custom_manifests,
+            );
+        }
+        Ok(pruned)
+    }
+
+    fn prune_custom_tables_artifacts(
+        &self,
+        keep_last_n: usize,
+        oldest_span_epoch: Option<u64>,
+        effective_min_age_ns: u64,
+        live_custom_manifests: &mut HashSet<String>,
+    ) -> usize {
+        let mut pruned = 0usize;
+        let ct_prefix = format!("{}/custom_tables/", self.prefix);
+        let ct_latest_key = format!("{}/custom_tables/_latest", self.prefix);
+
+        // List-then-read-manifest barrier: list all keys under `custom_tables/` FIRST,
+        // then read `_latest` and the latest span manifest AFTER listing so any segment
+        // uploaded concurrently with a newly published manifest is protected.
+        let Ok(ct_keys) = self.store.list(&ct_prefix) else {
+            return 0;
+        };
+        if ct_keys.is_empty() {
+            return 0;
+        }
+
+        let mut ct_latest_ok = true;
+        match self.store.get(&ct_latest_key) {
+            Ok(bytes) => {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let target = text.trim();
+                    if !target.is_empty() {
+                        live_custom_manifests.insert(target.to_string());
                     }
-                }
-                Err(DbError::NotFound(_)) => {}
-                Err(_) => {
-                    if self.store.exists(&ct_latest_key).unwrap_or(true) {
-                        ct_latest_ok = false;
-                    }
+                } else {
+                    ct_latest_ok = false;
                 }
             }
-            if ct_latest_ok
-                && let Ok(ct_keys) = self.store.list(&ct_prefix)
-            {
-                for ck in ct_keys {
-                    if ck == ct_latest_key || live_custom_manifests.contains(&ck) {
-                        continue;
-                    }
-                    if let Some(ct_ep) = parse_custom_tables_manifest_epoch(&ck)
-                        && ct_ep < oldest_ep
-                        && self.store.delete(&ck).is_ok()
-                    {
-                        pruned += 1;
-                    }
+            Err(DbError::NotFound(_)) => {}
+            Err(_) => {
+                if self.store.exists(&ct_latest_key).unwrap_or(true) {
+                    ct_latest_ok = false;
                 }
             }
         }
-        Ok(pruned)
+        match self.load_latest() {
+            Ok(Some(latest_m)) => {
+                if let Some(ct_key) = latest_m.custom_tables_manifest_key {
+                    live_custom_manifests.insert(ct_key);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                ct_latest_ok = false;
+            }
+        }
+        if !ct_latest_ok {
+            return 0;
+        }
+
+        let mut manifest_entries: Vec<(u64, String)> = Vec::new();
+        let mut segment_candidates: Vec<String> = Vec::new();
+        for ck in ct_keys {
+            if ck == ct_latest_key {
+                continue;
+            }
+            if let Some(ct_ep) = parse_custom_tables_manifest_epoch(&ck) {
+                manifest_entries.push((ct_ep, ck));
+            } else if is_custom_table_segment_artifact_key(&ck) {
+                segment_candidates.push(ck);
+            }
+        }
+
+        manifest_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let oldest_ep = match oldest_span_epoch {
+            Some(ep) => ep,
+            None => {
+                let keep_start = manifest_entries.len().saturating_sub(keep_last_n.max(1));
+                match manifest_entries.get(keep_start) {
+                    Some((ep, _)) => *ep,
+                    None => return 0,
+                }
+            }
+        };
+
+        let post_barrier_now_ns = now_unix_nanos();
+        let mut surviving_ct_manifests: HashSet<String> = live_custom_manifests.clone();
+        let mut manifest_candidates: Vec<(u64, String)> = Vec::new();
+        for (idx, (ct_ep, ck)) in manifest_entries.iter().enumerate() {
+            if *ct_ep >= oldest_ep || surviving_ct_manifests.contains(ck) {
+                surviving_ct_manifests.insert(ck.clone());
+                continue;
+            }
+            // `manifest_e{k}` remained active right until its superseding manifest
+            // `manifest_e{k+1}` was published, so its retirement clock starts at
+            // `last_modified_secs(manifest_e{k+1})`. Keep it surviving (protecting even
+            // aged segments it references) while within `effective_min_age_ns`, failing
+            // closed if the superseding manifest's modification time cannot be determined.
+            let retired_past_grace = if effective_min_age_ns == 0 {
+                true
+            } else if let Some((_, succ_key)) = manifest_entries
+                .iter()
+                .skip(idx + 1)
+                .find(|(next_ep, _)| *next_ep > *ct_ep)
+            {
+                match self.store.last_modified_secs(succ_key) {
+                    Ok(Some(succ_mtime_secs)) => {
+                        succ_mtime_secs
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(effective_min_age_ns)
+                            <= post_barrier_now_ns
+                    }
+                    Ok(None) | Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if retired_past_grace {
+                manifest_candidates.push((*ct_ep, ck.clone()));
+            } else {
+                surviving_ct_manifests.insert(ck.clone());
+            }
+        }
+
+        for (_ct_ep, ck) in manifest_candidates {
+            if surviving_ct_manifests.contains(&ck) {
+                continue;
+            }
+            if self.store.delete(&ck).is_ok() {
+                pruned += 1;
+            } else {
+                surviving_ct_manifests.insert(ck);
+            }
+        }
+
+        if segment_candidates.is_empty() {
+            return pruned;
+        }
+
+        // Collect every `.ctseg`, `.pgm`, and `.ctidx` key referenced by ANY surviving
+        // custom-table manifest. Fail CLOSED if any surviving manifest cannot be loaded
+        // or decrypted so live segments are never deleted blindly.
+        let mut live_ct_objects: HashSet<String> = HashSet::new();
+        let mut all_surviving_ct_manifests_loaded = true;
+        for mk in &surviving_ct_manifests {
+            match load_custom_tables_remote_manifest_for_gc(
+                self.store.as_ref(),
+                mk,
+                self.key_ring.as_ref(),
+            ) {
+                Ok(manifest) => {
+                    for tbl in manifest.tables {
+                        for seg in tbl.segments {
+                            live_ct_objects
+                                .insert(seg.object_key.trim_start_matches('/').to_string());
+                            if let Some(pgm) = seg.pgm_object_key {
+                                live_ct_objects.insert(pgm.trim_start_matches('/').to_string());
+                            }
+                            for tk in seg.text_index_object_keys.into_values() {
+                                live_ct_objects.insert(tk.trim_start_matches('/').to_string());
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    all_surviving_ct_manifests_loaded = false;
+                    break;
+                }
+            }
+        }
+
+        if all_surviving_ct_manifests_loaded {
+            let post_barrier_now_ns = now_unix_nanos();
+            for sk in segment_candidates {
+                let norm = sk.trim_start_matches('/');
+                if live_ct_objects.contains(norm) {
+                    continue;
+                }
+                let age_ok = if effective_min_age_ns == 0 {
+                    true
+                } else {
+                    match self.store.last_modified_secs(&sk) {
+                        Ok(Some(mtime_secs)) => {
+                            mtime_secs
+                                .saturating_mul(1_000_000_000)
+                                .saturating_add(effective_min_age_ns)
+                                <= post_barrier_now_ns
+                        }
+                        Ok(None) | Err(_) => false,
+                    }
+                };
+                if !age_ok {
+                    continue;
+                }
+                if self.store.delete(&sk).is_ok() {
+                    self.store.invalidate_cached(&sk);
+                    pruned += 1;
+                }
+            }
+        }
+        pruned
     }
 
     /// Atomically commit `manifest` at `manifest.epoch` using conditional `put_if_none_match`.
@@ -1451,6 +1628,45 @@ fn parse_custom_tables_manifest_epoch(key: &str) -> Option<u64> {
         return ep.split('_').next()?.parse::<u64>().ok();
     }
     None
+}
+
+fn is_custom_table_segment_artifact_key(key: &str) -> bool {
+    let fname = key.rsplit('/').next().unwrap_or("");
+    fname.starts_with("seg_")
+        && (fname.ends_with(".ctseg")
+            || fname.ends_with(".ctseg.pgm")
+            || fname.ends_with(".pgm")
+            || fname.ends_with(".ctidx"))
+}
+
+fn load_custom_tables_remote_manifest_for_gc(
+    store: &dyn ObjectStore,
+    manifest_key: &str,
+    key_ring: Option<&KeyRing>,
+) -> Result<crate::storage::custom_tables::CustomTablesRemoteManifest> {
+    let raw = store.get(manifest_key)?;
+    let has_master = key_ring.is_some_and(|k| k.has_master_key());
+    let plain = if crate::crypto::aead::is_aead_envelope(&raw) {
+        let kr = key_ring.filter(|k| k.has_master_key()).ok_or_else(|| {
+            DbError::PermissionDenied(
+                "remote custom_tables manifest is TDE-encrypted; KMS KeyRing is required".into(),
+            )
+        })?;
+        let epoch = parse_custom_tables_manifest_epoch(manifest_key).ok_or_else(|| {
+            DbError::Corruption(format!(
+                "cannot parse epoch from TDE remote manifest key '{manifest_key}'"
+            ))
+        })?;
+        let aad = format!("ctseg:remote_manifest:{epoch}");
+        kr.decrypt(aad.as_bytes(), &raw)?
+    } else if has_master {
+        return Err(DbError::Corruption(
+            "plaintext remote custom_tables manifest rejected under active Whole-DB TDE".into(),
+        ));
+    } else {
+        raw
+    };
+    crate::storage::custom_tables::CustomTablesRemoteManifest::from_json_bytes(&plain)
 }
 
 fn manifest_entry_to_catalog_input(seg: &ManifestSegmentEntry) -> SegmentCatalogInput {
@@ -2914,8 +3130,9 @@ impl StatelessCompactor {
     }
 
     /// Deferred grace-period garbage collector: deletes ONLY retired segments whose
-    /// `retired_at_ns + grace_period_ns <= now` AND are not active in the latest manifest,
-    /// committing the updated manifest via CAS BEFORE physically removing objects!
+    /// `retired_at_ns + grace_period_ns <= now` AND are not active in the latest manifest.
+    /// Deletes objects BEFORE dropping their queue entries from the manifest so a failed
+    /// `DeleteObject` (403/503/IO) keeps the entry queued for retry and surfaces an error.
     pub fn gc_retired_segments(&self, grace_period_ns: u64) -> Result<Vec<String>> {
         let Some(base) = self.catalog.load_latest()? else {
             return Ok(Vec::new());
@@ -2923,49 +3140,97 @@ impl StatelessCompactor {
         let now_ns = now_unix_nanos();
         let all_active = base.all_segments(self.store.as_ref())?;
         let active: HashSet<&str> = all_active.iter().map(|s| s.object_key.as_str()).collect();
-        let mut to_delete = Vec::new();
-        let mut keep_retired = Vec::new();
+        let mut eligible = Vec::new();
         for r in &base.retired_segments {
             if !active.contains(r.object_key.as_str())
                 && !self.is_object_key_pinned(&r.object_key)
                 && r.retired_at_ns.saturating_add(grace_period_ns) <= now_ns
             {
-                to_delete.push(r.object_key.clone());
-            } else {
-                keep_retired.push(r.clone());
+                eligible.push(r.clone());
             }
         }
-        if to_delete.is_empty() {
+        if eligible.is_empty() {
             return Ok(Vec::new());
         }
-        let next = ObjectStoreManifest {
-            epoch: base.epoch + 1,
-            parent_epoch: base.epoch,
-            raft_checkpoint: base.raft_checkpoint,
-            flushed_lsn: base.flushed_lsn,
-            next_segment_id: base.next_segment_id,
-            created_ns: now_ns,
-            writer_id: self.worker_id.clone(),
-            owner_id: Some(base.owner_id.unwrap_or(base.writer_id)),
-            commit_nonce: SpanId::new_random().to_hex(),
-            segments: base.segments,
-            segment_list_refs: base.segment_list_refs,
-            eval_ssts: base.eval_ssts,
-            retired_segments: keep_retired,
-            catalog_v3_root_key: base.catalog_v3_root_key,
-            custom_tables_manifest_key: base.custom_tables_manifest_key,
-            span_dedup_needed: base.span_dedup_needed,
-        };
-        if !self.catalog.try_commit(&next)? {
-            return Ok(Vec::new());
+
+        let mut deleted_keys: HashSet<String> = HashSet::new();
+        let mut deleted_list: Vec<String> = Vec::new();
+        let mut failed_count = 0usize;
+        let mut first_err: Option<String> = None;
+
+        for r in &eligible {
+            let tidx_key = crate::storage::fst_index::tidx_key_for_segment_key(&r.object_key);
+            let seg_res = match self.store.delete(&r.object_key) {
+                Ok(()) | Err(DbError::NotFound(_)) => Ok(()),
+                Err(e) => Err(e),
+            };
+            let tidx_res = match self.store.delete(&tidx_key) {
+                Ok(()) | Err(DbError::NotFound(_)) => Ok(()),
+                Err(e) => Err(e),
+            };
+            match (seg_res, tidx_res) {
+                (Ok(()), Ok(())) => {
+                    self.store.invalidate_cached(&r.object_key);
+                    self.store.invalidate_cached(&tidx_key);
+                    deleted_keys.insert(r.object_key.clone());
+                    deleted_list.push(r.object_key.clone());
+                }
+                (Err(e), _) | (Ok(()), Err(e)) => {
+                    failed_count += 1;
+                    if first_err.is_none() {
+                        first_err = Some(format!("{}: {e}", r.object_key));
+                    }
+                }
+            }
         }
-        for k in &to_delete {
-            let _ = self.store.delete(k);
-            let _ = self
-                .store
-                .delete(&crate::storage::fst_index::tidx_key_for_segment_key(k));
+
+        if !deleted_keys.is_empty() {
+            for _ in 0..4 {
+                let Some(cur) = self.catalog.load_latest()? else {
+                    break;
+                };
+                let cur_now_ns = now_unix_nanos();
+                let before_len = cur.retired_segments.len();
+                let keep_retired: Vec<_> = cur
+                    .retired_segments
+                    .into_iter()
+                    .filter(|r| !deleted_keys.contains(&r.object_key))
+                    .collect();
+                if keep_retired.len() == before_len {
+                    break;
+                }
+                let next = ObjectStoreManifest {
+                    epoch: cur.epoch + 1,
+                    parent_epoch: cur.epoch,
+                    raft_checkpoint: cur.raft_checkpoint,
+                    flushed_lsn: cur.flushed_lsn,
+                    next_segment_id: cur.next_segment_id,
+                    created_ns: cur_now_ns,
+                    writer_id: self.worker_id.clone(),
+                    owner_id: Some(cur.owner_id.unwrap_or(cur.writer_id)),
+                    commit_nonce: SpanId::new_random().to_hex(),
+                    segments: cur.segments,
+                    segment_list_refs: cur.segment_list_refs,
+                    eval_ssts: cur.eval_ssts,
+                    retired_segments: keep_retired,
+                    catalog_v3_root_key: cur.catalog_v3_root_key,
+                    custom_tables_manifest_key: cur.custom_tables_manifest_key,
+                    span_dedup_needed: cur.span_dedup_needed,
+                };
+                if self.catalog.try_commit(&next)? {
+                    break;
+                }
+            }
         }
-        Ok(to_delete)
+
+        if failed_count > 0 {
+            return Err(DbError::Storage(format!(
+                "gc_retired_segments: failed to delete {failed_count} retired segment(s) (deleted {}); kept failed entries in manifest queue for retry (first error: {})",
+                deleted_list.len(),
+                first_err.unwrap_or_default()
+            )));
+        }
+        Ok(deleted_list)
     }
 
     /// Retry compaction on transient CAS conflicts up to `max_attempts`.

@@ -9073,7 +9073,7 @@ impl ShardRaftGroup {
         if self.preserve_downgrade || self.shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let target = self.apply_level_max();
+        let max_supported = self.apply_level_max();
         let is_single_node = {
             let mut rt = self
                 .runtime
@@ -9083,12 +9083,15 @@ impl ShardRaftGroup {
                 return Ok(false);
             }
             let current = rt.effective_apply_level();
-            if target <= current {
+            if max_supported <= current {
                 return Ok(false);
             }
-            if Self::check_voters_support_apply_level_locked(&rt, target).is_err() {
+            let Some(target) = ((current + 1)..=max_supported)
+                .rev()
+                .find(|&lvl| Self::check_voters_support_apply_level_locked(&rt, lvl).is_ok())
+            else {
                 return Ok(false);
-            }
+            };
             let cur_term = rt.node.current_term;
             if self
                 .validate_fencing_term(cur_term, Some(self.node_id))
@@ -12436,7 +12439,7 @@ impl ShardRaftGroup {
     /// then update the runtime. Never lowers a shard already at or above `level`. Called under
     /// `apply_lock`, so no other apply or snapshot install changes the level meanwhile.
     fn record_active_apply_level(&self, level: u32) -> Result<()> {
-        let already_at_or_above = {
+        let prev_active_level = {
             let rt = self
                 .runtime
                 .lock()
@@ -12447,14 +12450,24 @@ impl ShardRaftGroup {
                     &rt.active_features,
                     rt.active_apply_level,
                 );
-                Some(rt.active_apply_level)
-            } else {
-                None
+                let cur = rt.active_apply_level;
+                drop(rt);
+                self.db.set_multi_raft_apply_level(cur)?;
+                return Ok(());
             }
+            rt.active_apply_level
         };
-        if let Some(cur_level) = already_at_or_above {
-            self.db.set_multi_raft_apply_level(cur_level)?;
-            return Ok(());
+        // Deterministically compact pre-existing SummingMergeTree tables owned by this shard
+        // under pre-level-3 rules before activating LEVEL_SUMMING_EXACT_WIDE_INT (level 3),
+        // so replicas compacted before AdoptApplyLevel(3) and replicas compacted afterward
+        // converge to identical table state.
+        if !self.db.is_read_only()
+            && prev_active_level < crate::cluster::apply_level::LEVEL_SUMMING_EXACT_WIDE_INT
+            && level >= crate::cluster::apply_level::LEVEL_SUMMING_EXACT_WIDE_INT
+        {
+            self.db
+                .custom_tables()
+                .compact_summing_tables_for_level_3_adoption(self.shard_id, prev_active_level)?;
         }
         // Checkpoint MVs and rollups and advance both watermarks to the current WAL tip before
         // persisting the higher apply level to either `raft_apply_level.state` or
