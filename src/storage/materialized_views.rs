@@ -9167,6 +9167,19 @@ impl MaterializedViewCatalog {
         caller_tenant: Option<&str>,
         is_admin: bool,
     ) -> Result<Vec<MvRow>> {
+        self.query_mv_rows_scoped_ex(mv_or_target_name, caller_tenant, is_admin, true)
+    }
+
+    /// Tenant-RLS-aware pre-aggregated read of an MV with optional suppression of the coarse
+    /// name-based tenant-key filter when the SQL executor enforces exact per-policy column filters.
+    /// Always enforces cross-tenant `def.tenant_scope` ownership isolation when `!is_admin`.
+    pub fn query_mv_rows_scoped_ex(
+        &self,
+        mv_or_target_name: &str,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+        apply_name_filter: bool,
+    ) -> Result<Vec<MvRow>> {
         let guard = self
             .mvs
             .read()
@@ -9196,9 +9209,13 @@ impl MaterializedViewCatalog {
         }
         let mut rows = mv.query_rows();
         if !is_admin
+            && apply_name_filter
             && let Some(ct) = caller_tenant
         {
+            let check_all_keys =
+                crate::cluster::apply_level::mv_shared_rls_read_filter_active();
             rows.retain(|row| {
+                let mut saw_tenant_key = false;
                 for (k, val) in &row.group_keys {
                     if matches!(
                         k.to_ascii_lowercase().as_str(),
@@ -9206,8 +9223,17 @@ impl MaterializedViewCatalog {
                     ) && let Some(s) = val.as_str()
                         && !s.is_empty()
                     {
-                        return s.eq_ignore_ascii_case(ct);
+                        if !check_all_keys {
+                            return s.eq_ignore_ascii_case(ct);
+                        }
+                        saw_tenant_key = true;
+                        if s.eq_ignore_ascii_case(ct) {
+                            return true;
+                        }
                     }
+                }
+                if saw_tenant_key {
+                    return false;
                 }
                 // If the MV has no tenant column in GROUP BY and isn't scoped to this tenant,
                 // only expose if MV itself is explicitly owned/scoped to `ct`.
