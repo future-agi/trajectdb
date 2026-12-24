@@ -2551,6 +2551,7 @@ mod tests {
         let dir_l2 = dir.join("comp_l2");
         let db_l2 = TrajectDb::open(DbConfig::new(&dir_l2)).unwrap();
         db_l2.ingest_spans(vec![spans[0].clone()]).unwrap();
+        db_l2.flush().unwrap();
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 45, || {
             let _l2 = ApplyLevelScope::enter(2);
             let recorded_eid = db_l2.record_compaction_edge(edge_raw.clone()).unwrap();
@@ -2560,7 +2561,139 @@ mod tests {
             );
         });
 
+        // (c.1) Direct read outside level 2 sees the level-2 dashed edge under canonical 32-hex
+        // and rejects cross-tenant reads under canonical 32-hex.
+        {
+            let guard = db_l2.merkle_write_lock().unwrap();
+            let direct_edges = guard
+                .merkle
+                .compaction_edges_for_trace(tid_hex, "default")
+                .unwrap();
+            assert_eq!(direct_edges.len(), 1);
+            assert_eq!(direct_edges[0].edge_id, raw_eid);
+            let cross_read = guard
+                .merkle
+                .compaction_edges_for_trace(tid_hex, "other-tenant");
+            assert!(
+                matches!(cross_read, Err(DbError::PermissionDenied(_))),
+                "direct read under canonical trace_id must reject cross-tenant access to level-2 dashed edge: {cross_read:?}"
+            );
+        }
+
+        // (c.2) Level-3 cross-tenant write against the level-2 dashed edge must be denied,
+        // same-tenant duplicate seq/turn must be rejected, and a valid level-3 continuation edge
+        // must succeed and survive reopen after restart.
+        let edge_other_tenant = CompactionEdge::new(
+            tid_hex,
+            "other-tenant",
+            2,
+            [0x66u8; 32],
+            vec![[0x66u8; 32]],
+            [0x77u8; 32],
+            None,
+            6_000,
+            100,
+            20,
+            "summary_v1",
+            BTreeMap::new(),
+        );
+        let edge_dup_seq = CompactionEdge::new(
+            tid_hex,
+            "default",
+            1,
+            [0x66u8; 32],
+            vec![[0x66u8; 32]],
+            [0x77u8; 32],
+            None,
+            6_000,
+            100,
+            20,
+            "summary_v1",
+            BTreeMap::new(),
+        );
+        let edge_l3_next = CompactionEdge::new(
+            tid_hex,
+            "default",
+            2,
+            [0x66u8; 32],
+            vec![[0x66u8; 32]],
+            [0x77u8; 32],
+            None,
+            6_000,
+            100,
+            20,
+            "summary_v1",
+            BTreeMap::new(),
+        );
+        let l3_next_eid = edge_l3_next.edge_id;
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 46, || {
+            let _l3 = ApplyLevelScope::enter(3);
+            {
+                let mut guard = db_l2.merkle_write_lock().unwrap();
+                let direct_cross_write = guard
+                    .merkle
+                    .record_compaction_edge(edge_other_tenant.clone());
+                assert!(
+                    matches!(direct_cross_write, Err(DbError::PermissionDenied(_))),
+                    "CompactionEdgeIndex level-3 cross-tenant write must be denied against existing level-2 dashed edge: {direct_cross_write:?}"
+                );
+            }
+            let cross_write = db_l2.record_compaction_edge(edge_other_tenant);
+            assert!(
+                matches!(cross_write, Err(DbError::PermissionDenied(_))),
+                "level-3 cross-tenant write must be denied against existing level-2 dashed edge: {cross_write:?}"
+            );
+            let dup_write = db_l2.record_compaction_edge(edge_dup_seq);
+            assert!(
+                matches!(dup_write, Err(DbError::InvalidArgument(_))),
+                "level-3 write with duplicate compaction_seq must be denied against existing level-2 dashed edge: {dup_write:?}"
+            );
+            let recorded_next = db_l2.record_compaction_edge(edge_l3_next).unwrap();
+            assert_eq!(recorded_next, l3_next_eid);
+        });
+        db_l2.flush().unwrap();
+        drop(db_l2);
+
+        // Reopen mixed level-2 dashed + level-3 canonical log cleanly and verify GDPR PURGE TRACE
+        // removes BOTH edges cleanly without leaving orphaned dashed records in `edges_by_id`.
+        let db_l2_reopened = TrajectDb::open(DbConfig::new(&dir_l2)).unwrap();
+        {
+            let guard = db_l2_reopened.merkle_write_lock().unwrap();
+            let merged = guard
+                .merkle
+                .compaction_edges_for_trace(tid_hex, "default")
+                .unwrap();
+            assert_eq!(merged.len(), 2);
+            assert_eq!(merged[0].edge_id, raw_eid);
+            assert_eq!(merged[1].edge_id, l3_next_eid);
+            assert!(matches!(
+                guard
+                    .merkle
+                    .compaction_edges_for_trace(tid_hex, "other-tenant"),
+                Err(DbError::PermissionDenied(_))
+            ));
+        }
+        db_l2_reopened.purge_trace(&tid).unwrap();
+        {
+            let guard = db_l2_reopened.merkle_write_lock().unwrap();
+            assert!(
+                guard.merkle.all_compaction_edges(None).unwrap().is_empty(),
+                "GDPR PURGE TRACE must remove level-2 dashed and level-3 canonical edges cleanly"
+            );
+        }
+        drop(db_l2_reopened);
+
+        let db_l2_after_purge = TrajectDb::open(DbConfig::new(&dir_l2)).unwrap();
+        {
+            let guard = db_l2_after_purge.merkle_write_lock().unwrap();
+            assert!(
+                guard.merkle.all_compaction_edges(None).unwrap().is_empty(),
+                "purged level-2 dashed compaction edge must remain absent after restart"
+            );
+        }
+        drop(db_l2_after_purge);
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 47, || {
             let _l3 = ApplyLevelScope::enter(3);
             let recorded_eid = db.record_compaction_edge(edge_raw).unwrap();
             assert_eq!(
@@ -2569,7 +2702,6 @@ mod tests {
             );
         });
 
-        drop(db_l2);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

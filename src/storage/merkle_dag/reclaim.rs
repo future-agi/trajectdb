@@ -1775,9 +1775,8 @@ impl MerkleDagStore {
             {
                 let mut idx = self.compaction_edges.write()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                idx.edges_by_id.retain(|_, e| {
-                    !remove.contains(super::canonical_compaction_trace_key(&e.trace_id).as_ref())
-                });
+                idx.edges_by_id
+                    .retain(|_, e| !remove.contains(e.trace_id.as_str()));
                 idx.by_trace.retain(|t, _| !remove.contains(t.as_ref()));
                 idx.trace_owner_tenant
                     .retain(|t, _| !remove.contains(t.as_ref()));

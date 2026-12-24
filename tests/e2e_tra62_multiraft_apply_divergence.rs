@@ -2193,6 +2193,79 @@ fn test_replay_missing_trace_does_not_commit_or_halt_followers() {
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(120));
+
+    // Explicit-tenant branch SELECT on `spans` and `scores` must honor `qctx.branch_tenant_scope`
+    // in `execute_select_leaf_inner` (matching tenant -> 200 with branch view; wrong tenant -> 404).
+    let mut auth_headers = std::collections::HashMap::new();
+    auth_headers.insert(
+        "authorization".to_string(),
+        format!("Bearer {admin_key}"),
+    );
+    let sel_spans_resp = trajectdb::server::routes::handle_request(
+        &dbs[leader_idx],
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: auth_headers.clone(),
+            body: br#"{"query":"SELECT count() AS n FROM spans","branch":"tenant_replay_br","tenant":"acme_replay"}"#.to_vec(),
+        },
+    );
+    assert_eq!(
+        sel_spans_resp.status,
+        200,
+        "explicit-tenant branch SELECT on spans must succeed, got: {}",
+        String::from_utf8_lossy(&sel_spans_resp.body)
+    );
+    let sel_spans_json =
+        trajectdb::codec::json::parse(&String::from_utf8_lossy(&sel_spans_resp.body))
+            .expect("valid JSON response from branch SELECT on spans");
+    assert!(
+        sel_spans_json
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("n"))
+            .and_then(|c| c.as_i64())
+            .unwrap_or(0)
+            >= 1,
+        "explicit-tenant branch SELECT on spans must return >= 1 span, got: {sel_spans_json:?}"
+    );
+    let sel_scores_resp = trajectdb::server::routes::handle_request(
+        &dbs[leader_idx],
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: auth_headers.clone(),
+            body: br#"{"query":"SELECT count() AS n FROM scores","branch":"tenant_replay_br","tenant":"acme_replay"}"#.to_vec(),
+        },
+    );
+    assert_eq!(
+        sel_scores_resp.status,
+        200,
+        "explicit-tenant branch SELECT on scores must succeed, got: {}",
+        String::from_utf8_lossy(&sel_scores_resp.body)
+    );
+    let sel_wrong_tenant_resp = trajectdb::server::routes::handle_request(
+        &dbs[leader_idx],
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: auth_headers,
+            body: br#"{"query":"SELECT count() AS n FROM spans","branch":"tenant_replay_br","tenant":"other_tenant"}"#.to_vec(),
+        },
+    );
+    let sel_wrong_body = String::from_utf8_lossy(&sel_wrong_tenant_resp.body);
+    assert!(
+        matches!(sel_wrong_tenant_resp.status, 400 | 404)
+            && sel_wrong_body.contains("not found for tenant 'other_tenant'"),
+        "explicit-tenant branch SELECT with mismatched tenant must fail with branch-not-found error, got status={} body={}",
+        sel_wrong_tenant_resp.status,
+        sel_wrong_body
+    );
+
     for (i, db) in dbs.iter().enumerate() {
         assert!(
             !db.is_multi_raft_apply_halted(),

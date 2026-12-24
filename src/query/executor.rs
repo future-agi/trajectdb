@@ -44148,7 +44148,11 @@ fn execute_select_leaf_inner(
     }
 
     if let Some(ref br_name) = non_main_branch {
-        let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+        let br_scope = if let Some(ref resolved) = qctx.branch_tenant_scope {
+            resolved.clone()
+        } else {
+            resolve_branch_tenant_scope_required(db, None, active_role)?
+        };
         let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
         let view = db.branches.resolve_branch_view(
             br_name,
@@ -44774,7 +44778,11 @@ fn execute_select_leaf_inner(
                     guard.eval_lsm.query_scores_filtered(&eff_filter)?
                 };
                 if let Some(ref br_name) = non_main_branch {
-                    let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+                    let br_scope = if let Some(ref resolved) = qctx.branch_tenant_scope {
+                        resolved.clone()
+                    } else {
+                        resolve_branch_tenant_scope_required(db, None, active_role)?
+                    };
                     let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
                     let view = db.branches.resolve_branch_view(br_name, &br_tenant, &[], &scores)?;
                     scores = view.evals;
