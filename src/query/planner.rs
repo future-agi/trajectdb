@@ -1537,8 +1537,8 @@ fn resolve_expr_aliases<'a>(
                 (expr, None)
             }
         }
-        Expr::Literal(Literal::Int(ord)) if *ord >= 1 => {
-            let idx = (*ord - 1) as usize;
+        Expr::Ordinal(ord) if *ord >= 1 => {
+            let idx = *ord - 1;
             if let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx) {
                 let (resolved, nested_alias) =
                     resolve_expr_aliases(proj_expr, projections, depth + 1);
@@ -2522,5 +2522,34 @@ mod tests {
         let mut hints_neg = PushdownHints::default();
         extract_pushdown_hints(&not_in, &mut hints_neg);
         assert!(hints_neg.trace_ids_in.is_empty());
+    }
+
+    #[test]
+    fn test_extract_hybrid_order_spec_handles_ordinal_and_ignores_constant() {
+        let stmt_vec = match crate::query::parser::parse_query(
+            "SELECT COSINE_DISTANCE(embedding, [1, 0, 0]) AS d, name FROM spans ORDER BY 1 LIMIT 5",
+        )
+        .unwrap()
+        {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected Select, got {other:?}"),
+        };
+        let spec_vec = extract_hybrid_order_spec(&stmt_vec)
+            .expect("ORDER BY 1 on COSINE_DISTANCE must resolve native vector top-k spec");
+        assert!(spec_vec.vector_metric.is_some());
+        assert_eq!(spec_vec.query_vector.as_deref(), Some(&[1.0f32, 0.0, 0.0][..]));
+
+        let stmt_const = match crate::query::parser::parse_query(
+            "SELECT COSINE_DISTANCE(embedding, [1, 0, 0]) AS d, name FROM spans ORDER BY (1) LIMIT 5",
+        )
+        .unwrap()
+        {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected Select, got {other:?}"),
+        };
+        assert!(
+            extract_hybrid_order_spec(&stmt_const).is_none(),
+            "ORDER BY (1) is a constant integer expression, not column ordinal 1"
+        );
     }
 }

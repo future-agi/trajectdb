@@ -697,9 +697,9 @@ fn resolve_gb_expr<'a>(
     gb_raw: &'a Expr,
     projections: &'a [SelectItem],
 ) -> &'a Expr {
-    if let Expr::Literal(Literal::Int(ord)) = gb_raw
+    if let Expr::Ordinal(ord) = gb_raw
         && *ord >= 1
-        && let Some(SelectItem::Expr { expr, .. }) = projections.get((*ord - 1) as usize)
+        && let Some(SelectItem::Expr { expr, .. }) = projections.get(*ord - 1)
     {
         return expr;
     }
@@ -889,11 +889,11 @@ pub fn try_transparent_mv_rewrite(
             if nulls_first.is_some() {
                 continue 'cand;
             }
-            if let Some(Expr::Literal(Literal::Int(ord))) = expr
+            if let Some(Expr::Ordinal(ord)) = expr
                 && *ord >= 1
-                && ((*ord - 1) as usize) < proj_plans.len()
+                && (*ord - 1) < proj_plans.len()
             {
-                order_cols.push(((*ord - 1) as usize, *desc));
+                order_cols.push((*ord - 1, *desc));
                 continue;
             }
             if let Some(pos) = proj_plans

@@ -24853,7 +24853,7 @@ fn build_mv_def_from_select(
     // Add any GROUP BY expressions not already present in SELECT projections (including
     // non-column expressions like `toStartOfInterval(...)` or `coalesce(...)`, skipping ordinals).
     for ge in &select.group_by_exprs {
-        if matches!(ge, Expr::Literal(Literal::Int(_))) {
+        if matches!(ge, Expr::Ordinal(_) | Expr::Literal(Literal::Int(_))) {
             continue;
         }
         let ge_sql = expr_to_sql(ge).to_ascii_lowercase();
@@ -31461,22 +31461,39 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     }
     for ob in &mut stmt.order_by {
         if let Some(ref mut oe) = ob.expr {
+            let had_col_expr = matches!(oe, Expr::Column(_));
             *oe = substitute_expr_columns(oe, &subst, Some(&outer_select_aliases));
-            if let Expr::Column(ref c) = *oe {
-                ob.column = c.clone();
-            } else if !matches!(oe, Expr::Ordinal(_)) {
-                ob.column.clear();
+            match oe {
+                Expr::Column(c) => {
+                    ob.column = c.clone();
+                }
+                Expr::Literal(_) => {
+                    ob.column.clear();
+                }
+                Expr::Ordinal(_) => {}
+                other => {
+                    if had_col_expr || ob.column.is_empty() {
+                        ob.column = default_expr_name(other);
+                    }
+                }
             }
         } else if !ob.column.is_empty() {
             let low = ob.column.to_ascii_lowercase();
             if !(!ob.column.contains('.') && outer_select_aliases.contains(&low))
                 && let Some(repl) = subst.get(&low)
             {
-                if let Expr::Column(rc) = repl {
-                    ob.column = rc.clone();
-                } else {
-                    ob.column.clear();
-                    ob.expr = Some(repl.clone());
+                match repl {
+                    Expr::Column(rc) => {
+                        ob.column = rc.clone();
+                    }
+                    Expr::Literal(_) => {
+                        ob.column.clear();
+                        ob.expr = Some(repl.clone());
+                    }
+                    other => {
+                        ob.column = default_expr_name(other);
+                        ob.expr = Some(other.clone());
+                    }
                 }
             }
         }
@@ -49725,8 +49742,8 @@ fn vector_distance_order(stmt: &SelectStmt) -> bool {
                 }) else { return false };
                 expr = next;
             }
-            Expr::Literal(Literal::Int(i)) if *i > 0 => {
-                let Some(SelectItem::Expr { expr: next, .. }) = stmt.projections.get(*i as usize - 1)
+            Expr::Ordinal(ord) if *ord >= 1 => {
+                let Some(SelectItem::Expr { expr: next, .. }) = stmt.projections.get(*ord - 1)
                 else { return false };
                 expr = next;
             }
@@ -67778,13 +67795,20 @@ fn execute_aggregation(
             }
         }
         for ob in &stmt.order_by {
-            if matches!(ob.expr, Some(Expr::Ordinal(_)))
+            if matches!(ob.expr, Some(Expr::Ordinal(_) | Expr::Literal(_)))
                 || (!legacy_order_by_window_apply()
                     && ob.expr.as_ref().is_some_and(expr_contains_window))
             {
                 continue;
             }
-            if !sort_env.contains_key(&ob.column) {
+            let ob_key = if !ob.column.is_empty() {
+                ob.column.clone()
+            } else if let Some(ref oe) = ob.expr {
+                format!("__agg_ord_{oe:?}")
+            } else {
+                continue;
+            };
+            if let std::collections::btree_map::Entry::Vacant(e) = sort_env.entry(ob_key) {
                 let val = if let Some(ref oe) = ob.expr {
                     let rolled_up = rollup_prefix_len.is_some()
                         && (is_rollup_key_in_range(oe, None, active_k..resolved_gb.len())
@@ -67813,7 +67837,7 @@ fn execute_aggregation(
                         eval_agg_expr(&col_e, group_rows, out, ctx, qctx)?
                     }
                 };
-                sort_env.insert(ob.column.clone(), val);
+                e.insert(val);
             }
         }
         for we in &win_agg_subexprs {
@@ -68524,12 +68548,19 @@ fn try_execute_spilled_aggregation(
 
     let mut extra_order_rewrites: Vec<(String, Expr)> = Vec::new();
     for ob in &stmt.order_by {
-        if matches!(ob.expr, Some(Expr::Ordinal(_))) {
+        if matches!(ob.expr, Some(Expr::Ordinal(_) | Expr::Literal(_))) {
             continue;
         }
-        if columns.iter().any(|c| c == &ob.column)
-            || stmt.group_by.iter().any(|g| g == &ob.column)
-            || extra_order_rewrites.iter().any(|(c, _)| c == &ob.column)
+        let ob_key = if !ob.column.is_empty() {
+            ob.column.clone()
+        } else if let Some(ref oe) = ob.expr {
+            format!("__agg_ord_{oe:?}")
+        } else {
+            continue;
+        };
+        if columns.iter().any(|c| c == &ob_key)
+            || stmt.group_by.iter().any(|g| g == &ob_key)
+            || extra_order_rewrites.iter().any(|(c, _)| c == &ob_key)
         {
             continue;
         }
@@ -68550,7 +68581,7 @@ fn try_execute_spilled_aggregation(
         ) else {
             return Ok(None);
         };
-        extra_order_rewrites.push((ob.column.clone(), rw));
+        extra_order_rewrites.push((ob_key, rw));
     }
 
     let mut agg = ExternalHashAggregator::new(spill_base, spill_thresh)
@@ -72168,6 +72199,11 @@ fn eval_order_key(
     if let Some(ref e) = ob.expr {
         if expr_contains_window(e)
             && let Some(v) = source.get(&format!("__win_ord_{e:?}"))
+        {
+            return v.clone();
+        }
+        if ob.column.is_empty()
+            && let Some(v) = source.get(&format!("__agg_ord_{e:?}"))
         {
             return v.clone();
         }
@@ -147017,6 +147053,357 @@ mod tests {
                 "unexpected error for `{ts_sql}`: {scoped_ts_err:?}"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derived_table_unprojected_order_by_aggregates() {
+        use crate::cluster::apply_level::{ApplyLevelScope, APPLY_LEVEL_MAX, APPLY_LEVEL_UNSTAMPED};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_derived_unproj_ob_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE items (name String, amount Int64) ENGINE = MergeTree ORDER BY name")
+            .unwrap();
+        db.query(
+            "INSERT INTO items VALUES ('a', 1), ('a', 2), ('b', 100), ('c', 10), ('c', 10), ('c', 10)",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE items_shadow (name String, k Int64, amount Int64) ENGINE = MergeTree ORDER BY name",
+        )
+        .unwrap();
+        db.query("INSERT INTO items_shadow VALUES ('low', 999, 1), ('high', 1, 50)")
+            .unwrap();
+
+        let check_queries = |tag: &str| {
+            let r_sum = db
+                .query(
+                    "SELECT name FROM (SELECT name, amount FROM items) s GROUP BY name ORDER BY sum(amount) DESC LIMIT 1",
+                )
+                .unwrap();
+            assert_eq!(
+                r_sum.rows,
+                vec![vec![JsonValue::String("b".into())]],
+                "{tag}: derived-table unprojected ORDER BY sum(amount) DESC LIMIT 1"
+            );
+
+            let r_cnt = db
+                .query(
+                    "SELECT name FROM (SELECT name, amount FROM items) s GROUP BY name ORDER BY count(*) DESC LIMIT 1",
+                )
+                .unwrap();
+            assert_eq!(
+                r_cnt.rows,
+                vec![vec![JsonValue::String("c".into())]],
+                "{tag}: derived-table unprojected ORDER BY count(*) DESC LIMIT 1"
+            );
+
+            let r_alias = db
+                .query(
+                    "SELECT name FROM (SELECT name, amount AS amt FROM items) s GROUP BY name ORDER BY sum(amt) DESC LIMIT 1",
+                )
+                .unwrap();
+            assert_eq!(
+                r_alias.rows,
+                vec![vec![JsonValue::String("b".into())]],
+                "{tag}: derived-table aliased unprojected ORDER BY sum(amt) DESC LIMIT 1"
+            );
+
+            let r_multi = db
+                .query(
+                    "SELECT name FROM (SELECT name, amount FROM items) s GROUP BY name ORDER BY sum(amount) DESC, count(*) DESC",
+                )
+                .unwrap();
+            assert_eq!(
+                r_multi.rows,
+                vec![
+                    vec![JsonValue::String("b".into())],
+                    vec![JsonValue::String("c".into())],
+                    vec![JsonValue::String("a".into())],
+                ],
+                "{tag}: derived-table multi-key unprojected ORDER BY aggregates"
+            );
+
+            let r_const = db
+                .query(
+                    "SELECT name, amount FROM (SELECT 1 AS prio, name, amount FROM items) s ORDER BY prio, amount DESC LIMIT 1",
+                )
+                .unwrap();
+            assert_eq!(
+                r_const.rows,
+                vec![vec![JsonValue::String("b".into()), JsonValue::Int(100)]],
+                "{tag}: derived constant column must stay constant"
+            );
+
+            let r_shadow = db
+                .query(
+                    "SELECT name FROM (SELECT name, amount * 2 AS k FROM items_shadow) s ORDER BY k DESC LIMIT 1",
+                )
+                .unwrap();
+            assert_eq!(
+                r_shadow.rows,
+                vec![vec![JsonValue::String("high".into())]],
+                "{tag}: derived expression alias shadowing base column must sort by expression"
+            );
+        };
+
+        check_queries("direct");
+        for lvl in [APPLY_LEVEL_UNSTAMPED, 2, APPLY_LEVEL_MAX] {
+            let _guard = ApplyLevelScope::enter(lvl);
+            check_queries(&format!("apply_level_{lvl}"));
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vector_distance_order_by_ordinal_spans_and_custom_table() {
+        use crate::cluster::apply_level::{ApplyLevelScope, APPLY_LEVEL_MAX, APPLY_LEVEL_UNSTAMPED};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+        use crate::model::ids::{SpanId, TraceId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_vec_ord_1_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let sp_no_emb = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "no_emb".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            embedding: None,
+            ..Span::default()
+        };
+        let sp_far = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "far".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            embedding: Some(vec![0.0, 1.0, 0.0]),
+            ..Span::default()
+        };
+        let sp_near = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "near".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            embedding: Some(vec![1.0, 0.0, 0.0]),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp_no_emb, sp_far, sp_near]).unwrap();
+
+        db.query(
+            "CREATE TABLE vec_docs (name String, emb Nullable(Array(Float32))) ENGINE = MergeTree ORDER BY name",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO vec_docs VALUES ('no_emb', NULL), ('far', [0.0, 1.0, 0.0]), ('near', [1.0, 0.0, 0.0])",
+        )
+        .unwrap();
+
+        let check_all = |tag: &str| {
+            let sp_lim_alias = db
+                .query(
+                    "SELECT COSINE_DISTANCE(embedding, [1, 0, 0]) AS d, name FROM spans ORDER BY d LIMIT 5",
+                )
+                .unwrap();
+            let sp_lim_ord = db
+                .query(
+                    "SELECT COSINE_DISTANCE(embedding, [1, 0, 0]) AS d, name FROM spans ORDER BY 1 LIMIT 5",
+                )
+                .unwrap();
+            let names_ord: Vec<&str> = sp_lim_ord
+                .rows
+                .iter()
+                .map(|r| r[1].as_str().unwrap())
+                .collect();
+            let names_alias: Vec<&str> = sp_lim_alias
+                .rows
+                .iter()
+                .map(|r| r[1].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                names_ord,
+                vec!["near", "far"],
+                "{tag}: spans ORDER BY 1 LIMIT 5 must exclude NULL distance and match ORDER BY d ({names_alias:?})"
+            );
+            assert_eq!(names_ord, names_alias, "{tag}: spans ORDER BY 1 must match ORDER BY d");
+
+            let sp_nolim = db
+                .query(
+                    "SELECT COSINE_DISTANCE(embedding, [1, 0, 0]) AS d, name FROM spans ORDER BY 1",
+                )
+                .unwrap();
+            let names_nolim: Vec<&str> = sp_nolim
+                .rows
+                .iter()
+                .map(|r| r[1].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                names_nolim,
+                vec!["near", "far", "no_emb"],
+                "{tag}: spans ORDER BY 1 without LIMIT must rank NULL distance last"
+            );
+
+            let ct_lim = db
+                .query(
+                    "SELECT COSINE_DISTANCE(emb, [1, 0, 0]) AS d, name FROM vec_docs ORDER BY 1 LIMIT 2",
+                )
+                .unwrap();
+            let ct_names: Vec<&str> = ct_lim
+                .rows
+                .iter()
+                .map(|r| r[1].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                ct_names,
+                vec!["near", "far"],
+                "{tag}: custom table ORDER BY 1 COSINE_DISTANCE LIMIT 2 must put NULL distance last"
+            );
+
+            let ct_round = db
+                .query(
+                    "SELECT ROUND(L2_DISTANCE(emb, [1, 0, 0]), 4) AS d, name FROM vec_docs ORDER BY 1 LIMIT 2",
+                )
+                .unwrap();
+            let ct_round_names: Vec<&str> = ct_round
+                .rows
+                .iter()
+                .map(|r| r[1].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                ct_round_names,
+                vec!["near", "far"],
+                "{tag}: custom table ORDER BY 1 ROUND(L2_DISTANCE) LIMIT 2 must put NULL distance last"
+            );
+        };
+
+        check_all("direct");
+        for lvl in [APPLY_LEVEL_UNSTAMPED, 2, APPLY_LEVEL_MAX] {
+            let _guard = ApplyLevelScope::enter(lvl);
+            check_all(&format!("apply_level_{lvl}"));
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_materialized_view_group_by_ordinal_across_apply_levels() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_MAX, APPLY_LEVEL_UNSTAMPED, LEVEL_MV_BODY_CHECKS,
+        };
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+        use crate::model::ids::{SpanId, TraceId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_gb_ord_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let sql_ord = "CREATE MATERIALIZED VIEW mv_ord_direct AS SELECT model, countState() AS c FROM spans GROUP BY 1";
+        let parsed = crate::query::parser::parse_query(sql_ord).unwrap();
+        pre_check_incremental_mv_create(&parsed)
+            .expect("pre_check_incremental_mv_create must accept GROUP BY 1");
+        db.query(sql_ord)
+            .expect("CREATE MATERIALIZED VIEW ... GROUP BY 1 must succeed");
+
+        let sql_two = "CREATE MATERIALIZED VIEW mv_ord_two AS SELECT toStartOfHour(start_ns) AS hr, model, countState() AS c FROM spans GROUP BY 1, 2";
+        db.query(sql_two)
+            .expect("CREATE MATERIALIZED VIEW ... GROUP BY 1, 2 must succeed");
+
+        let sql_const = "CREATE MATERIALIZED VIEW mv_const_lit AS SELECT model, countState() AS c FROM spans GROUP BY (1)";
+        db.query(sql_const)
+            .expect("CREATE MATERIALIZED VIEW ... GROUP BY (1) must succeed without adding a literal key");
+        let const_def = db.mv_catalog().get_mv("mv_const_lit").unwrap().unwrap();
+        assert_eq!(const_def.group_by_keys.len(), 1);
+
+        // Verify level-1, level-2, and level-3 replicated apply parity.
+        for (idx, lvl) in [APPLY_LEVEL_UNSTAMPED, LEVEL_MV_BODY_CHECKS, APPLY_LEVEL_MAX]
+            .into_iter()
+            .enumerate()
+        {
+            let _guard = ApplyLevelScope::enter(lvl);
+            let mv_name = format!("mv_ord_lvl_{lvl}_{idx}");
+            let sql = format!(
+                "CREATE MATERIALIZED VIEW {mv_name} AS SELECT model, countState() AS c FROM spans GROUP BY 1"
+            );
+            db.query(&sql)
+                .unwrap_or_else(|e| panic!("apply level {lvl} CREATE MV GROUP BY 1 failed: {e}"));
+            let def = db.mv_catalog().get_mv(&mv_name).unwrap().unwrap();
+            assert_eq!(def.group_by_keys.len(), 1);
+            assert_eq!(def.group_by_keys[0].output_name(), "model");
+        }
+
+        // Ingest spans and verify incremental MV materialized counts.
+        let spans = vec![
+            Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s1".into(),
+                model: "gpt-4o".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                ..Span::default()
+            },
+            Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s2".into(),
+                model: "gpt-4o".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                ..Span::default()
+            },
+            Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s3".into(),
+                model: "claude-3".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                ..Span::default()
+            },
+        ];
+        db.ingest_spans(spans).unwrap();
+
+        let res = db
+            .query("SELECT model, countMerge(c) AS cnt FROM mv_ord_direct GROUP BY model ORDER BY model")
+            .unwrap();
+        assert_eq!(
+            res.rows,
+            vec![
+                vec![JsonValue::String("claude-3".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(2)],
+            ]
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
