@@ -5296,3 +5296,139 @@ fn multiraft_level2_edge_sync_manifest_with_memories_is_accepted_while_push_enfo
         "refused push mode edge/sync must not append to Raft log"
     );
 }
+
+#[test]
+fn sensor_frame_omitted_pose_and_control_hz_are_absent_not_fabricated() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::robotics::SensorFrame;
+
+    let dir = TempDir::new("sensor_frame_optional_pose_hz");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    // Guide sample omitting both ee_pose and control_hz, plus a second frame with explicit nulls.
+    let r1 = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"sample-frame","embodiment_id":"arm-west","episode_id":"demo_absent","step_index":0,"joint_positions":[0.4,-0.2],"vla_latency_ms":7.5}"#.to_vec(),
+        },
+    );
+    assert_eq!(r1.status, 201, "absent pose/hz frame failed: {}", String::from_utf8_lossy(&r1.body));
+    let r2 = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"null-frame","embodiment_id":"arm-west","episode_id":"demo_absent","step_index":1,"control_hz":null,"ee_pose":null,"joint_positions":[0.5,-0.1]}"#.to_vec(),
+        },
+    );
+    assert_eq!(r2.status, 201, "explicit null pose/hz frame failed: {}", String::from_utf8_lossy(&r2.body));
+
+    // Positive control: explicit control_hz=15.0 and 7-element ee_pose are preserved accurately.
+    let r_ctrl = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"aa112233445566778899aabbccddeeff","frame_id":"explicit-frame","embodiment_id":"arm-west","episode_id":"demo_explicit","step_index":0,"control_hz":15.0,"ee_pose":[0.1,0.2,0.3,0.0,0.0,0.0,1.0],"joint_positions":[0.4,-0.2]}"#.to_vec(),
+        },
+    );
+    assert_eq!(r_ctrl.status, 201);
+
+    // Short ee_pose (< 7 elements) must be refused with 400 rather than padded with zeros.
+    let r_short = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"episode_id":"demo_short","frame_id":"short-pose","ee_pose":[0.1,0.2,0.3]}"#.to_vec(),
+        },
+    );
+    assert_eq!(
+        r_short.status,
+        400,
+        "ee_pose with fewer than 7 elements must be rejected with 400, got {}",
+        r_short.status
+    );
+
+    // Verify both live and across WAL reopen!
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+
+    // SQL control_hz must return NULL for demo_absent and 15.0 for demo_explicit.
+    let sql_abs = db
+        .query("SELECT control_hz FROM sensor_frames WHERE episode_id = 'demo_absent' ORDER BY step_index")
+        .unwrap();
+    assert_eq!(
+        sql_abs.rows,
+        vec![vec![JsonValue::Null], vec![JsonValue::Null]],
+        "omitted/null control_hz must return NULL in SQL, not fabricated 50 Hz"
+    );
+    let sql_exp = db
+        .query("SELECT control_hz FROM sensor_frames WHERE episode_id = 'demo_explicit'")
+        .unwrap();
+    assert_eq!(sql_exp.rows, vec![vec![JsonValue::Float(15.0)]]);
+    let desc = db.query("DESCRIBE sensor_frames").unwrap();
+    let hz_col = desc
+        .rows
+        .iter()
+        .find(|r| r.first().and_then(JsonValue::as_str) == Some("control_hz"))
+        .expect("DESCRIBE sensor_frames must include control_hz");
+    assert_eq!(
+        hz_col.get(1).and_then(JsonValue::as_str),
+        Some("Nullable(Float64)"),
+        "DESCRIBE sensor_frames control_hz must report Nullable(Float64)"
+    );
+
+    // LeRobot export for demo_absent must omit fps and omit observation.ee_pose on both steps.
+    let ep_abs = db.export_lerobot_episode("demo_absent").unwrap();
+    assert!(
+        ep_abs.get("fps").is_none(),
+        "LeRobot export must omit fps when control_hz is absent, got {:?}",
+        ep_abs.get("fps")
+    );
+    let steps = ep_abs.get("steps").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(steps.len(), 2);
+    for (i, st) in steps.iter().enumerate() {
+        assert!(
+            st.get("observation.ee_pose").is_none(),
+            "step {i} must omit observation.ee_pose when ee_pose was absent/null, got {:?}",
+            st.get("observation.ee_pose")
+        );
+    }
+
+    // Positive control export keeps fps=15.0 and observation.ee_pose.
+    let ep_exp = db.export_lerobot_episode("demo_explicit").unwrap();
+    assert_eq!(ep_exp.get("fps"), Some(&JsonValue::Float(15.0)));
+    assert!(
+        ep_exp.get("steps").and_then(JsonValue::as_array).unwrap()[0]
+            .get("observation.ee_pose")
+            .is_some()
+    );
+
+    // Rolling-upgrade parity: pre-upgrade level-2 record (only nan_positional=true) still decodes
+    // with 50.0 Hz and [0.0; 7], and apply level 2 preserves legacy defaults during replicated apply.
+    let legacy_l2_bytes = br#"{"nan_positional":true,"frame_id":"l2","episode_id":"ep_l2","joint_positions":[0.4,-0.2]}"#;
+    let decoded_l2 = SensorFrame::decode_bin(legacy_l2_bytes).unwrap();
+    assert_eq!(decoded_l2.control_hz, 50.0);
+    assert_eq!(decoded_l2.ee_pose, [0.0; 7]);
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let parsed_l2 = SensorFrame::from_json(
+            &json::parse(r#"{"frame_id":"l2_apply","episode_id":"ep_l2","ee_pose":[0.1,0.2,0.3]}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed_l2.control_hz, 50.0);
+        assert_eq!(parsed_l2.ee_pose, [0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 0.0]);
+    }
+}

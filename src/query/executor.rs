@@ -1277,6 +1277,9 @@ fn known_builtin_column_type(table_hint: Option<&str>, col_name: &str) -> Option
                 "compression_ratio" => return Some("Nullable(Float64)".into()),
                 _ => {}
             },
+            "sensor_frames" if low.as_str() == "control_hz" => {
+                return Some("Nullable(Float64)".into());
+            }
             "system.settings" => match low.as_str() {
                 "name" | "value" | "description" | "type" => return Some("String".into()),
                 "changed" | "readonly" => return Some("UInt8".into()),
@@ -13580,7 +13583,7 @@ fn execute_statement_inner_body(
                     ("episode_id", "String"),
                     ("trace_id", "String"),
                     ("step_index", "UInt32"),
-                    ("control_hz", "Float64"),
+                    ("control_hz", "Nullable(Float64)"),
                     ("vla_latency_ms", "Float64"),
                     ("safety_interlock", "Bool"),
                     ("battery_pct", "Float64"),
@@ -44948,7 +44951,14 @@ fn execute_select_leaf_inner(
                     r.insert("episode_id".into(), JsonValue::String(f.episode_id));
                     r.insert("trace_id".into(), JsonValue::String(f.trace_id.to_hex()));
                     r.insert("step_index".into(), JsonValue::Int(f.step_index as i64));
-                    r.insert("control_hz".into(), JsonValue::Float(f.control_hz as f64));
+                    r.insert(
+                        "control_hz".into(),
+                        if f.control_hz.is_finite() {
+                            JsonValue::Float(f.control_hz as f64)
+                        } else {
+                            JsonValue::Null
+                        },
+                    );
                     r.insert("vla_latency_ms".into(), JsonValue::Float(f.vla_latency_ms));
                     r.insert("safety_interlock".into(), JsonValue::Bool(f.safety_interlock_triggered));
                     r.insert("battery_pct".into(), JsonValue::Float(f.battery_pct as f64));
