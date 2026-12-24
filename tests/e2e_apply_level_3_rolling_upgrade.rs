@@ -366,6 +366,70 @@ fn e2e_apply_level_3_rolling_upgrade_parity_and_adoption() {
             def_sql.contains('=') && !def_sql.contains("LIKE"),
             "node {i}: at apply level 2, expr_to_sql must preserve v1.13.2 '=' rendering for LIKE, got '{def_sql}'"
         );
+        // `default_expr_name` must still print LIKE properly at level 2 (matching v1.13.2).
+        let _l2 = ApplyLevelScope::enter(2);
+        let lbl_res = db
+            .query("SELECT tag LIKE 'a%' FROM like_def_l2 LIMIT 1")
+            .expect("query LIKE label at level 2");
+        assert!(
+            lbl_res
+                .columns
+                .first()
+                .is_some_and(|c| c.contains("LIKE") && !c.contains('=')),
+            "node {i}: default_expr_name must keep LIKE at level 2, got {:?}",
+            lbl_res.columns
+        );
+    }
+
+    // --- 5b. RENAME COLUMN on a bracket-subscript MV column succeeds at level 2 (v1.13.2 parity) ---
+    {
+        use trajectdb::storage::materialized_views::{
+            MaterializedViewDef, MvAggregateFunc, MvAggregateSpec, MvGroupKey, MvSourceTable,
+        };
+        let idx = commit_sql(
+            &nodes,
+            "CREATE TABLE mv_ren_l2 (id Int64, metadata Map(String, String)) ENGINE = MergeTree ORDER BY id",
+        );
+        wait_all_applied(&nodes, idx, Duration::from_secs(10));
+        // Install an MV whose group key stores the raw bracket-subscript expression
+        // `coalesce(metadata['region'], 'none')` on all 3 replicas (as persisted or written via
+        // bracket subscript); v1.13.2 accepted RENAME COLUMN on `metadata` while level 3 refuses it.
+        for db in dbs.iter().flatten() {
+            let def = MaterializedViewDef::new(
+                "mv_ren_l2_v",
+                MvSourceTable::Custom("mv_ren_l2".into()),
+                None,
+                vec![MvGroupKey::Expr {
+                    expr: "coalesce(metadata['region'], 'none')".into(),
+                    alias: "r".into(),
+                }],
+                None,
+                vec![MvAggregateSpec {
+                    alias: "c".into(),
+                    func: MvAggregateFunc::Count,
+                    expr: "*".into(),
+                    condition: None,
+                }],
+            );
+            db.mv_catalog()
+                .create_mv(def, false)
+                .expect("install bracket-subscript MV on replica");
+        }
+    }
+    let idx = commit_sql(
+        &nodes,
+        "ALTER TABLE mv_ren_l2 RENAME COLUMN metadata TO meta_renamed",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let schema = db
+            .custom_tables()
+            .describe_table("mv_ren_l2")
+            .expect("mv_ren_l2 schema");
+        assert!(
+            schema.columns.iter().any(|c| c.name == "meta_renamed"),
+            "node {i}: RENAME COLUMN on bracket-subscript MV column must succeed at apply level 2"
+        );
     }
 
     // --- Upgrade replica 3 to level 3: cluster must adopt level 3 ---
@@ -539,9 +603,279 @@ fn e2e_apply_level_3_rolling_upgrade_parity_and_adoption() {
         "apply level 1 must also keep v1.13.2 '=' rendering for regex, got '{l1_def}'"
     );
 
+    // At apply level 3, RENAME COLUMN on a column referenced via `coalesce(metadata['region'], 'none')`
+    // in an MV must be refused.
+    {
+        let _l3 = ApplyLevelScope::enter(3);
+        db1.query(
+            "CREATE TABLE mv_ren_l3 (id Int64, metadata Map(String, String)) ENGINE = MergeTree ORDER BY id",
+        )
+        .expect("create mv_ren_l3");
+        db1.query(
+            "CREATE MATERIALIZED VIEW mv_ren_l3_v ENGINE = AggregatingMergeTree() ORDER BY r AS \
+             SELECT coalesce(metadata['region'], 'none') AS r, countState() AS c FROM mv_ren_l3 GROUP BY r",
+        )
+        .expect("create mv_ren_l3_v");
+        let ren_err = db1.query("ALTER TABLE mv_ren_l3 RENAME COLUMN metadata TO meta_l3_renamed");
+        assert!(
+            ren_err.is_err(),
+            "apply level 3 must refuse RENAME COLUMN on column referenced by MV bracket subscript, got {ren_err:?}"
+        );
+    }
+
     for n in nodes.drain(..).flatten() {
         n.stop();
     }
     dbs.clear();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_restart_view_catchup_honors_persisted_shard_apply_level_2() {
+    let dir = make_temp_dir("restart_catchup_l2");
+
+    // 1. Create a custom table + bracket-subscript MV and insert rows under apply level 2,
+    //    then rewind the MV's custom_table write_seq watermark by removing its checkpoint/WAL
+    //    so reopen must catch up the view from the base table's committed rows.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            db.query(
+                "CREATE TABLE ev_restart (id Int64, metadata Map(String, String)) ENGINE = MergeTree ORDER BY id",
+            )
+            .expect("create ev_restart");
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_restart_l2 ENGINE = AggregatingMergeTree() ORDER BY r AS \
+                 SELECT metadata['region'] AS r, countState() AS c FROM ev_restart GROUP BY r",
+            )
+            .expect("create mv_restart_l2");
+        }
+        // Commit base-table rows WITHOUT feeding the MV, simulating a crash right after base-table
+        // WAL/segment commit while the shard's persisted apply level is 2.
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            let mut r1 = std::collections::BTreeMap::new();
+            r1.insert("id".into(), JsonValue::Int(1));
+            let mut m1 = std::collections::BTreeMap::new();
+            m1.insert("region".into(), JsonValue::String("eu".into()));
+            r1.insert("metadata".into(), JsonValue::Object(m1));
+            let mut r2 = std::collections::BTreeMap::new();
+            r2.insert("id".into(), JsonValue::Int(2));
+            let mut m2 = std::collections::BTreeMap::new();
+            m2.insert("region".into(), JsonValue::String("us".into()));
+            r2.insert("metadata".into(), JsonValue::Object(m2));
+            db.custom_tables()
+                .insert_rows("ev_restart", vec![r1, r2])
+                .expect("insert base rows directly");
+        }
+        db.flush().expect("flush base table");
+    }
+
+    // Persist shard 0 at apply level 2 (`multi_raft/shard_0/apply_level.state`).
+    let shard0_dir = dir.join("multi_raft").join("shard_0");
+    fs::create_dir_all(&shard0_dir).expect("create multi_raft/shard_0");
+    fs::write(
+        shard0_dir.join("apply_level.state"),
+        trajectdb::cluster::apply_level::encode_apply_level_state(2),
+    )
+    .expect("write apply_level.state = 2");
+
+    // 2. Reopen: custom-table MV startup reconciliation MUST run at shard 0's persisted level 2
+    //    (grouping all 2 rows under "" like v1.13.2), NOT under level 3 rules ("eu"/"us")!
+    let reopened = TrajectDb::open(DbConfig::new(&dir)).expect("reopen at level 2");
+    let qr_l2 = reopened
+        .query("SELECT r, countMerge(c) AS cnt FROM mv_restart_l2 GROUP BY r ORDER BY r")
+        .expect("query mv_restart_l2 after level-2 catchup");
+    assert_eq!(
+        qr_l2.rows,
+        vec![vec![JsonValue::String(String::new()), JsonValue::Int(2)]],
+        "restart catch-up on a level-2 shard must run under level 2 rules, not level 3: got {:?}",
+        qr_l2.rows
+    );
+    drop(reopened);
+
+    // 3. Positive control: when shard 0's persisted apply level is 3 and a fresh MV catches up
+    //    on reopen, it uses level 3 rules and groups by "ap".
+    fs::write(
+        shard0_dir.join("apply_level.state"),
+        trajectdb::cluster::apply_level::encode_apply_level_state(3),
+    )
+    .expect("write apply_level.state = 3");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open at level 3");
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_restart_l3 ENGINE = AggregatingMergeTree() ORDER BY r AS \
+             SELECT metadata['region'] AS r, countState() AS c FROM ev_restart GROUP BY r",
+        )
+        .expect("create mv_restart_l3");
+        let mut r3 = std::collections::BTreeMap::new();
+        r3.insert("id".into(), JsonValue::Int(3));
+        let mut m3 = std::collections::BTreeMap::new();
+        m3.insert("region".into(), JsonValue::String("ap".into()));
+        r3.insert("metadata".into(), JsonValue::Object(m3));
+        db.custom_tables()
+            .insert_rows("ev_restart", vec![r3])
+            .expect("insert row 3 directly for catchup");
+        db.flush().expect("flush");
+    }
+    let reopened_l3 = TrajectDb::open(DbConfig::new(&dir)).expect("reopen at level 3");
+    let qr_l3 = reopened_l3
+        .query("SELECT r, countMerge(c) AS cnt FROM mv_restart_l3 GROUP BY r ORDER BY r")
+        .expect("query mv_restart_l3 after level-3 catchup");
+    assert_eq!(
+        qr_l3.rows,
+        vec![vec![JsonValue::String("ap".into()), JsonValue::Int(1)]],
+        "positive control: restart catch-up on a level-3 shard must group by map value 'ap': got {:?}",
+        qr_l3.rows
+    );
+
+    drop(reopened_l3);
+
+    // 4. Also verify open-time span-MV WAL replay (`src/engine.rs:8261-8299`) honors persisted
+    //    `apply_level.state = 2` vs `3`!
+    let span_dir = make_temp_dir("restart_span_wal_l2");
+    {
+        use trajectdb::model::ids::{SpanId, TraceId};
+        use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+        use trajectdb::storage::materialized_views::{
+            MaterializedViewCatalog, MaterializedViewDef, MvAggregateFunc, MvAggregateSpec,
+            MvGroupKey, MvSourceTable,
+        };
+
+        let db = TrajectDb::open(DbConfig::new(&span_dir)).expect("open span_dir db");
+        let mut sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "llm".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            model: "gpt-4".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_001_000_000_000,
+            ..Default::default()
+        };
+        sp.attributes
+            .insert("env".into(), JsonValue::String("prod".into()));
+        // Write span to WAL WITHOUT flushing segments so WAL replay feeds it to MVs on reopen.
+        db.ingest_spans(vec![sp]).expect("ingest span to wal");
+        drop(db);
+
+        // Add a span MV grouping on `attributes['env']` and rewind `mv_watermark.lsn` to 0 so
+        // open-time WAL replay feeds the unflushed WAL span into `mv_span_wal`.
+        let cat = MaterializedViewCatalog::open(&span_dir).expect("open mv cat");
+        let def = MaterializedViewDef::new(
+            "mv_span_wal",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Expr {
+                expr: "attributes['env']".into(),
+                alias: "env".into(),
+            }],
+            None,
+            vec![MvAggregateSpec {
+                alias: "cnt".into(),
+                func: MvAggregateFunc::Count,
+                expr: "*".into(),
+                condition: None,
+            }],
+        );
+        cat.create_mv(def, false).expect("create mv_span_wal");
+        cat.flush().expect("flush mv cat");
+        fs::write(span_dir.join("mv_watermark.lsn"), b"0\n").expect("rewind mv_watermark.lsn");
+
+        let s0 = span_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&s0).expect("create shard_0");
+        fs::write(
+            s0.join("apply_level.state"),
+            trajectdb::cluster::apply_level::encode_apply_level_state(2),
+        )
+        .expect("write level 2");
+    }
+
+    let span_reopened_l2 = TrajectDb::open(DbConfig::new(&span_dir)).expect("reopen span_dir l2");
+    let span_l2_rows = span_reopened_l2
+        .query("SELECT env, countMerge(cnt) FROM mv_span_wal GROUP BY env")
+        .expect("query mv_span_wal after level-2 WAL replay");
+    assert_eq!(
+        span_l2_rows.rows,
+        vec![vec![JsonValue::Null, JsonValue::Int(1)]],
+        "open-time span-MV WAL replay at persisted level 2 must use level 2 rules (NULL), not level 3: got {:?}",
+        span_l2_rows.rows
+    );
+    drop(span_reopened_l2);
+
+    // Positive control: open-time span-MV WAL replay at persisted level 3 evaluates attributes['env'] = "prod".
+    let span_dir_l3 = make_temp_dir("restart_span_wal_l3");
+    {
+        use trajectdb::model::ids::{SpanId, TraceId};
+        use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+        use trajectdb::storage::materialized_views::{
+            MaterializedViewCatalog, MaterializedViewDef, MvAggregateFunc, MvAggregateSpec,
+            MvGroupKey, MvSourceTable,
+        };
+
+        let db = TrajectDb::open(DbConfig::new(&span_dir_l3)).expect("open span_dir_l3 db");
+        let mut sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "llm".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            model: "gpt-4".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_001_000_000_000,
+            ..Default::default()
+        };
+        sp.attributes
+            .insert("env".into(), JsonValue::String("prod".into()));
+        db.ingest_spans(vec![sp]).expect("ingest span to wal");
+        drop(db);
+
+        let cat = MaterializedViewCatalog::open(&span_dir_l3).expect("open mv cat l3");
+        let def = MaterializedViewDef::new(
+            "mv_span_wal_l3",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Expr {
+                expr: "attributes['env']".into(),
+                alias: "env".into(),
+            }],
+            None,
+            vec![MvAggregateSpec {
+                alias: "cnt".into(),
+                func: MvAggregateFunc::Count,
+                expr: "*".into(),
+                condition: None,
+            }],
+        );
+        cat.create_mv(def, false).expect("create mv_span_wal_l3");
+        cat.flush().expect("flush mv cat l3");
+        fs::write(span_dir_l3.join("mv_watermark.lsn"), b"0\n").expect("rewind mv_watermark.lsn");
+
+        let s0 = span_dir_l3.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&s0).expect("create shard_0");
+        fs::write(
+            s0.join("apply_level.state"),
+            trajectdb::cluster::apply_level::encode_apply_level_state(3),
+        )
+        .expect("write level 3");
+    }
+
+    let span_reopened_l3 =
+        TrajectDb::open(DbConfig::new(&span_dir_l3)).expect("reopen span_dir_l3");
+    let span_l3_rows = span_reopened_l3
+        .query("SELECT env, countMerge(cnt) FROM mv_span_wal_l3 GROUP BY env")
+        .expect("query mv_span_wal_l3 after level-3 WAL replay");
+    assert_eq!(
+        span_l3_rows.rows,
+        vec![vec![JsonValue::String("prod".into()), JsonValue::Int(1)]],
+        "positive control: open-time span-MV WAL replay at persisted level 3 must evaluate 'prod': got {:?}",
+        span_l3_rows.rows
+    );
+    drop(span_reopened_l3);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&span_dir);
+    let _ = fs::remove_dir_all(&span_dir_l3);
 }

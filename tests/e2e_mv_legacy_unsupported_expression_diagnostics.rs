@@ -6,13 +6,14 @@
 use std::fs;
 use std::path::PathBuf;
 
+use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::storage::materialized_views::{
     MaterializedViewCatalog, MaterializedViewDef, MvAggregateFunc, MvAggregateSpec, MvFilter,
-    MvGroupKey, MvSourceTable,
+    MvGroupKey, MvSourceTable, eval_mv_expr_on_span,
 };
 
 fn make_temp_dir(tag: &str) -> PathBuf {
@@ -239,6 +240,53 @@ fn e2e_legacy_stored_mv_with_unsupported_filter_reported_on_open_show_system_and
             .is_none(),
         "query_span_rewrite_candidate_and_rows must exclude legacy unsupported MV mv_legacy_if"
     );
+
+    // At apply level < 3, unsupported MVs stay eligible for transparent query rewrite and
+    // `if(n % 2 != 0, ...)` / `if(n % 2 IS NULL, ...)` preserve v1.13.2 first-branch evaluation.
+    {
+        let _l2 = ApplyLevelScope::enter(2);
+        let l2_defs = db.mv_catalog().list_span_rewrite_defs();
+        assert!(
+            l2_defs.iter().any(|d| d.name == "mv_legacy_if"),
+            "apply level 2 list_span_rewrite_defs must include mv_legacy_if for v1.13.2 parity"
+        );
+        let l2_cands = db
+            .mv_catalog()
+            .list_span_rewrite_candidates()
+            .expect("l2 list span rewrite candidates");
+        assert!(
+            l2_cands.iter().any(|c| c.def.name == "mv_legacy_if"),
+            "apply level 2 list_span_rewrite_candidates must include mv_legacy_if"
+        );
+        assert!(
+            db.mv_catalog()
+                .query_span_rewrite_candidate_and_rows("mv_legacy_if", 0, None, true)
+                .expect("l2 query_span_rewrite_candidate_and_rows")
+                .is_some(),
+            "apply level 2 query_span_rewrite_candidate_and_rows must include mv_legacy_if"
+        );
+
+        let sp = sample_span("gpt-4", 10);
+        assert_eq!(
+            eval_mv_expr_on_span("if(input_tokens % 2 != 0, 1, 0)", &sp),
+            Some(JsonValue::Int(1)),
+            "apply level 2 must take first branch for `!=` when LHS cannot be computed (v1.13.2 parity)"
+        );
+        assert_eq!(
+            eval_mv_expr_on_span("if(input_tokens % 2 IS NULL, 1, 0)", &sp),
+            Some(JsonValue::Int(1)),
+            "apply level 2 must take first branch for `IS NULL` when LHS cannot be computed (v1.13.2 parity)"
+        );
+    }
+    // Positive control at apply level 3: unsupported MVs are excluded from query rewrite again.
+    {
+        let _l3 = ApplyLevelScope::enter(3);
+        let l3_defs = db.mv_catalog().list_span_rewrite_defs();
+        assert!(
+            !l3_defs.iter().any(|d| d.name == "mv_legacy_if"),
+            "apply level 3 list_span_rewrite_defs must exclude mv_legacy_if"
+        );
+    }
 
     // Positive control: valid MV still queries cleanly and accurately.
     let valid_res = db

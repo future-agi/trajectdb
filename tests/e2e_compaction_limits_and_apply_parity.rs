@@ -242,42 +242,17 @@ fn e2e_compaction_multiraft_replicas_with_different_index_sizes_do_not_diverge()
             .collect()
     };
 
-    // Pre-populate node 1's local compaction index up to its cap (simulating a replica holding
-    // pre-snapshot compaction history while nodes 2 & 3 were rebuilt from a snapshot).
-    let db1_dir = dir.join("db_n1");
-    let db1 = Arc::new(TrajectDb::open(DbConfig::new(&db1_dir)).expect("open db1"));
-    let mut filled_edges = 0u32;
-    for i in 1..=140u32 {
-        let edge = make_edge(&format!("pre-snap-trace-{i}"), "tenant-pre", i, 100_000);
-        match db1.record_compaction_edge(edge) {
-            Ok(_) => filled_edges += 1,
-            Err(DbError::PayloadTooLarge(_)) => break,
-            Err(other) => panic!("unexpected pre-fill error: {other:?}"),
-        }
-    }
-    // Top off remaining slack with 10k-turn edges so a 20k-turn edge (~1.8 MiB base64, well
-    // below the 8 MiB Raft AppendEntries RPC cap) overflows node 1's local compaction budget.
-    for i in 1..=30u32 {
-        let edge = make_edge(&format!("pre-snap-top-{i}"), "tenant-pre", 10_000 + i, 10_000);
-        match db1.record_compaction_edge(edge) {
-            Ok(_) => filled_edges += 1,
-            Err(DbError::PayloadTooLarge(_)) => break,
-            Err(other) => panic!("unexpected top-off error: {other:?}"),
-        }
-    }
-    assert!(filled_edges >= 1);
-    // Confirm a direct non-replicated 20k-turn edge for tenant-pre fails on node 1 because it is full.
-    assert!(
-        matches!(
-            db1.record_compaction_edge(make_edge("pre-snap-overflow", "tenant-pre", 500_000, 20_000)),
-            Err(DbError::PayloadTooLarge(_))
-        ),
-        "node 1 must be at its local compaction cap before joining cluster"
-    );
-
+    // Give all 3 replicas the exact same explicit compaction index budget (16 MiB total / 4 MiB
+    // per tenant) so we can deterministically saturate a follower or leader regardless of which
+    // node wins leader election.
+    let db1 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_n1"))).expect("open db1"));
     let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_n2"))).expect("open db2"));
     let db3 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_n3"))).expect("open db3"));
     let dbs = [Arc::clone(&db1), Arc::clone(&db2), Arc::clone(&db3)];
+    for db in &dbs {
+        db.set_compaction_index_budget(16 * 1024 * 1024, Some(4 * 1024 * 1024))
+            .expect("set explicit budget");
+    }
 
     let mut nodes = Vec::new();
     for (idx, &(id, ref addr)) in addrs.iter().enumerate() {
@@ -300,7 +275,10 @@ fn e2e_compaction_multiraft_replicas_with_different_index_sizes_do_not_diverge()
         nodes.push(node);
     }
 
-    // Wait for leader election.
+    // Wait for leader election FIRST so the test deterministically exercises BOTH:
+    //  (A) emptier leader committing an edge that exceeds a full follower's local cap (verifying
+    //      ALL 3 replicas apply it identically with zero halts or divergence), AND
+    //  (B) full leader rejecting an over-cap edge BEFORE appending to Raft (0 replicas change).
     let deadline = Instant::now() + Duration::from_secs(10);
     let leader_idx = loop {
         if let Some(li) = nodes.iter().position(|n| {
@@ -312,9 +290,10 @@ fn e2e_compaction_multiraft_replicas_with_different_index_sizes_do_not_diverge()
         assert!(Instant::now() < deadline, "timed out waiting for leader");
         std::thread::sleep(Duration::from_millis(20));
     };
+    let follower_idx = (leader_idx + 1) % 3;
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
 
     // Leader pre-proposal check: an oversized 600-byte trace_id must be rejected BEFORE commit.
-    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
     let oversized_body =
         make_compaction_record_body(&"q".repeat(600), "tenant-pre", "summary", 888_001);
     let pre_err = leader_group.propose_cmd_local(
@@ -335,109 +314,154 @@ fn e2e_compaction_multiraft_replicas_with_different_index_sizes_do_not_diverge()
         "leader must refuse 600-byte trace_id pre-proposal before Raft log, got {pre_err:?}"
     );
 
-    // Replicated apply on the full node 1 vs empty nodes 2 & 3: commit an edge for tenant-pre
-    // directly as a replicated entry (as happens when an emptier node leads), and verify ALL 3
-    // replicas store it identically without node 1 rejecting it at apply!
-    let rep_body =
-        make_compaction_record_body("replicated-parity-trace", "tenant-pre", "summary", 777_001);
-    let rep_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
-        fencing_term: 0,
-        method: "POST".into(),
-        path: "/api/v1/compaction/record".into(),
-        query: String::new(),
-        headers: BTreeMap::new(),
-        body_b64: base64_encode(&rep_body),
-        auth_token: None,
-        principal: None,
+    let fill_to_cap = |db: &TrajectDb, tag: &str, seed_base: u32| {
+        let mut filled = 0u32;
+        for i in 1..=20u32 {
+            let edge = make_edge(&format!("{tag}-big-{i}"), "tenant-pre", seed_base + i, 5_000);
+            match db.record_compaction_edge(edge) {
+                Ok(_) => filled += 1,
+                Err(DbError::PayloadTooLarge(_)) => break,
+                Err(other) => panic!("unexpected fill error: {other:?}"),
+            }
+        }
+        for i in 1..=20u32 {
+            let edge = make_edge(
+                &format!("{tag}-top-{i}"),
+                "tenant-pre",
+                seed_base + 1_000 + i,
+                1_000,
+            );
+            match db.record_compaction_edge(edge) {
+                Ok(_) => filled += 1,
+                Err(DbError::PayloadTooLarge(_)) => break,
+                Err(other) => panic!("unexpected top-off error: {other:?}"),
+            }
+        }
+        assert!(filled >= 1, "must fill at least one edge for {tag}");
+        assert!(
+            matches!(
+                db.record_compaction_edge(make_edge(
+                    &format!("{tag}-overflow-probe"),
+                    "tenant-pre",
+                    seed_base + 5_000,
+                    10_000,
+                )),
+                Err(DbError::PayloadTooLarge(_))
+            ),
+            "{tag} must be saturated so a 10k-turn edge overflows its local per-tenant cap"
+        );
     };
 
-    // If node 1 happens to be leader, verify its pre-check refuses a large over-cap edge, AND
-    // test replicated apply of a valid edge across all 3 replicas with identical final state.
-    let big_edge_body = {
-        let hashes: Vec<String> = make_turn_hashes(777_002, 20_000)
+    let make_big_cmd = |trace_id: &str, seed: u32| {
+        let hashes: Vec<String> = make_turn_hashes(seed, 10_000)
             .into_iter()
             .map(|h| format!("\"{}\"", hex_encode(&h)))
             .collect();
         let pre = hex_encode(&[0x41u8; 32]);
         let sum = hex_encode(&[0x42u8; 32]);
-        format!(
-            r#"{{"trace_id":"replicated-big-parity","tenant_id":"tenant-pre","compaction_seq":1,"pre_compaction_head":"{pre}","compacted_turn_hashes":[{}],"summary_node_hash":"{sum}","strategy":"summary","timestamp_ns":1000002}}"#,
+        let body = format!(
+            r#"{{"trace_id":"{trace_id}","tenant_id":"tenant-pre","compaction_seq":1,"pre_compaction_head":"{pre}","compacted_turn_hashes":[{}],"summary_node_hash":"{sum}","strategy":"summary","timestamp_ns":1000002}}"#,
             hashes.join(",")
         )
-        .into_bytes()
-    };
-    let big_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
-        fencing_term: 0,
-        method: "POST".into(),
-        path: "/api/v1/compaction/record".into(),
-        query: String::new(),
-        headers: BTreeMap::new(),
-        body_b64: base64_encode(&big_edge_body),
-        auth_token: None,
-        principal: None,
-    };
-    if leader_idx == 0 {
-        // Full node 1 leads: pre-check must reject BEFORE appending to Raft log -> 0 nodes store it.
-        let res = leader_group.propose_cmd_local(big_cmd, None);
-        assert!(
-            matches!(res, Err(DbError::PayloadTooLarge(_))),
-            "full leader must reject over-cap compaction record before Raft commit, got {res:?}"
-        );
-        // Also verify direct replicated apply on full node 1 (as follower) succeeds under ApplyLevelScope!
-        let _l3 = ApplyLevelScope::enter(3);
-        assert_eq!(
-            post_compaction_record(&db1, big_edge_body),
-            201,
-            "replicated apply must NOT reject an edge due to node-local compaction budget"
-        );
-    } else {
-        // Emptier node 2 or 3 leads: proposal succeeds and EVERY replica (including full node 1)
-        // must store the edge identically!
-        let before_mem: Vec<usize> = dbs
-            .iter()
-            .map(|db| db.compaction_index_mem_stats().expect("mem stats before").0)
-            .collect();
-        let (idx, term, n) = leader_group
-            .propose_cmd_local(big_cmd, None)
-            .expect("emptier leader propose ok")
-            .expect("leader");
-        leader_group
-            .wait_for_commit(idx, term, n, Duration::from_secs(10))
-            .expect("commit big_cmd");
-        let wait_dl = Instant::now() + Duration::from_secs(10);
-        while !nodes
-            .iter()
-            .all(|node| node.shard_status(0).is_ok_and(|s| s.last_applied >= idx))
-        {
-            assert!(Instant::now() < wait_dl, "wait apply big_cmd");
-            std::thread::sleep(Duration::from_millis(20));
+        .into_bytes();
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/compaction/record".into(),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body_b64: base64_encode(&body),
+            auth_token: None,
+            principal: None,
         }
-        // Verify ALL 3 replicas stored the 20,000-turn edge identically (same index memory growth,
-        // and full node 0 stored it even above its local cap rather than rejecting at apply!).
-        let deltas: Vec<usize> = dbs
-            .iter()
-            .enumerate()
-            .map(|(i, db)| {
-                let (after, _, _) = db.compaction_index_mem_stats().expect("mem stats after");
-                let delta = after.saturating_sub(before_mem[i]);
-                assert!(
-                    delta >= 2 * 1024 * 1024,
-                    "replica {i} must store replicated 20k-turn compaction edge regardless of local index size (before={}, after={}, delta={delta})",
-                    before_mem[i],
-                    after
-                );
-                delta
-            })
-            .collect();
+    };
+
+    // Scenario A: Saturate `follower_idx`'s local compaction index while `leader_idx` is empty.
+    // Proposing a 10,000-turn edge (~1.76 MiB) on the emptier leader MUST commit and apply
+    // identically on ALL 3 replicas — including the full follower!
+    fill_to_cap(&dbs[follower_idx], "follower-pre", 10_000);
+    let before_mem: Vec<usize> = dbs
+        .iter()
+        .map(|db| db.compaction_index_mem_stats().expect("mem stats before").0)
+        .collect();
+    let (idx, term, n) = leader_group
+        .propose_cmd_local(make_big_cmd("replicated-big-parity", 777_002), None)
+        .expect("emptier leader propose ok")
+        .expect("leader");
+    leader_group
+        .wait_for_commit(idx, term, n, Duration::from_secs(10))
+        .expect("commit big_cmd");
+    let wait_dl = Instant::now() + Duration::from_secs(10);
+    while !nodes
+        .iter()
+        .all(|node| node.shard_status(0).is_ok_and(|s| s.last_applied >= idx))
+    {
+        assert!(Instant::now() < wait_dl, "wait apply big_cmd on all 3 replicas");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        let st = node.shard_status(0).expect("shard status");
+        assert!(
+            st.last_apply_error.is_none()
+                && st.apply_error_count == 0
+                && st.apply_results_mismatch_peers.is_empty(),
+            "replica {i} must NOT halt or report mismatch when applying replicated compaction edge above local cap: last_apply_error={:?}, apply_error_count={}, mismatch={:?}",
+            st.last_apply_error,
+            st.apply_error_count,
+            st.apply_results_mismatch_peers
+        );
+    }
+    let deltas: Vec<usize> = dbs
+        .iter()
+        .enumerate()
+        .map(|(i, db)| {
+            let (after, _, _) = db.compaction_index_mem_stats().expect("mem stats after");
+            let delta = after.saturating_sub(before_mem[i]);
+            assert!(
+                delta >= 1_500_000,
+                "replica {i} (leader={leader_idx}, full_follower={follower_idx}) must store replicated 10k-turn edge (before={}, after={}, delta={delta})",
+                before_mem[i],
+                after
+            );
+            delta
+        })
+        .collect();
+    assert_eq!(
+        deltas[0], deltas[1],
+        "replica 0 and replica 1 must record identical compaction index growth: {deltas:?}"
+    );
+    assert_eq!(
+        deltas[1], deltas[2],
+        "replica 1 and replica 2 must record identical compaction index growth: {deltas:?}"
+    );
+
+    // Scenario B: Now saturate `leader_idx` as well; the full leader MUST refuse the next
+    // over-cap proposal BEFORE appending to the Raft log, leaving ALL 3 replicas unchanged!
+    fill_to_cap(&dbs[leader_idx], "leader-pre", 20_000);
+    let mem_before_reject: Vec<usize> = dbs
+        .iter()
+        .map(|db| db.compaction_index_mem_stats().expect("mem before reject").0)
+        .collect();
+    let applied_before_reject: Vec<u64> = nodes
+        .iter()
+        .map(|n| n.shard_status(0).expect("status").last_applied)
+        .collect();
+    let res = leader_group.propose_cmd_local(make_big_cmd("rejected-full-leader", 777_003), None);
+    assert!(
+        matches!(res, Err(DbError::PayloadTooLarge(_))),
+        "full leader must reject over-cap compaction record before Raft commit, got {res:?}"
+    );
+    for (i, db) in dbs.iter().enumerate() {
+        let (after, _, _) = db.compaction_index_mem_stats().expect("mem after reject");
         assert_eq!(
-            deltas[0], deltas[1],
-            "replica 0 (full) and replica 1 must record identical index growth: {deltas:?}"
+            after, mem_before_reject[i],
+            "rejected leader proposal must leave replica {i} compaction index unchanged"
         );
         assert_eq!(
-            deltas[1], deltas[2],
-            "replica 1 and replica 2 must record identical index growth: {deltas:?}"
+            nodes[i].shard_status(0).expect("status").last_applied,
+            applied_before_reject[i],
+            "rejected leader proposal must not append to Raft log on replica {i}"
         );
-        let _ = rep_cmd;
     }
 
     for n in nodes {

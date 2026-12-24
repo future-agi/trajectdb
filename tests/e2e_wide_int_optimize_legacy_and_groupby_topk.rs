@@ -286,3 +286,151 @@ fn e2e_wide_int_groupby_order_limit_single_and_multi_segment() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_tde_encrypted_multi_col_topk_large_uint128_no_false_corruption() {
+    let dir = make_temp_dir("tde_multicol_u128");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.encryption_key = Some([0x42u8; 32]);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).expect("open TDE db");
+
+    db.query("CREATE TABLE t_tde_u128 (ts Int64, id UInt128) ENGINE = MergeTree ORDER BY ts")
+        .expect("create t_tde_u128");
+
+    // Populate > 2 tiles (> 4,096 rows) in a single flushed TDE segment where ONLY the final tile
+    // holds the maximum `ts` (999_999) rows with large UInt128 `id` values (> u64::MAX).
+    // That makes Phase 2b load `id` with a partial `tie_active` tile mask before falling back to
+    // full-column row decoding on the non-Int64 UInt128 block.
+    for chunk in 0..10usize {
+        let mut vals = Vec::with_capacity(500);
+        for j in 0..500usize {
+            let idx = chunk * 500 + j;
+            let (ts, id_str) = if idx < 4_900 {
+                (idx as i64, format!("{}", 10_000_000_000_000_000_000u128 + idx as u128))
+            } else {
+                let k = (idx - 4_900) as u128;
+                // Mix 20-digit and 21-digit UInt128 values to prove true numeric tie-break ordering.
+                let v = if k.is_multiple_of(2) {
+                    100_000_000_000_000_000_000u128 + k
+                } else {
+                    20_000_000_000_000_000_000u128 + k
+                };
+                (999_999i64, v.to_string())
+            };
+            vals.push(format!("({ts}, '{id_str}')"));
+        }
+        db.query(&format!("INSERT INTO t_tde_u128 VALUES {}", vals.join(",")))
+            .expect("insert tde batch");
+    }
+    db.flush().expect("flush single multi-tile TDE segment");
+
+    let qr = db
+        .query("SELECT ts, id FROM t_tde_u128 ORDER BY ts DESC, id DESC LIMIT 50")
+        .expect("encrypted ORDER BY ts DESC, id DESC LIMIT 50 must not throw false corruption");
+    assert_eq!(qr.rows.len(), 50);
+    // Top 50 ties at ts=999_999 must be all 50 even 21-digit values in strict descending numeric order!
+    for (pos, row) in qr.rows.iter().enumerate() {
+        assert_eq!(row[0], JsonValue::Int(999_999));
+        let expected = 100_000_000_000_000_000_000u128 + (98 - 2 * pos as u128);
+        assert_eq!(
+            cell_as_text(&row[1]),
+            expected.to_string(),
+            "position {pos} numeric UInt128 DESC mismatch"
+        );
+    }
+
+    // Replicated-style DELETE using the exact same subquery must also succeed cleanly under TDE.
+    db.query(
+        "DELETE FROM t_tde_u128 WHERE id IN (SELECT id FROM t_tde_u128 ORDER BY ts DESC, id DESC LIMIT 50)",
+    )
+    .expect("DELETE with encrypted multi-col UInt128 Top-K subquery must succeed");
+    let after = db
+        .query("SELECT count() FROM t_tde_u128")
+        .expect("count after delete");
+    assert_eq!(after.rows, vec![vec![JsonValue::Int(4_950)]]);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_wide_int_optimize_level2_preserves_v1132_sort_order() {
+    // Test BOTH row-based OPTIMIZE (`ReplacingMergeTree`) and columnar OPTIMIZE (`MergeTree`),
+    // each in its own fresh store because `set_shard_apply_level` is monotonic per shard.
+    for (tbl, eng) in [
+        ("ev_rmt", "ReplacingMergeTree"),
+        ("ev_mt", "MergeTree"),
+    ] {
+        let dir = make_temp_dir(&format!("opt_level2_{tbl}"));
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, v UInt128) ENGINE = {eng} ORDER BY v"
+        ))
+        .expect("create table");
+        db.query(&format!(
+            "INSERT INTO {tbl} VALUES (1, '20000000000000000000'), (2, '100000000000000000000')"
+        ))
+        .expect("insert batch 1");
+        db.flush().expect("flush 1");
+        db.query(&format!(
+            "INSERT INTO {tbl} VALUES (3, '30000000000000000000')"
+        ))
+        .expect("insert batch 2");
+        db.flush().expect("flush 2");
+
+        // Simulate a Multi-Raft shard currently at apply level 2: node-local OPTIMIZE must keep
+        // v1.13.2 text order ("10000..." < "20000..." < "30000..."), NOT numeric order!
+        db.custom_tables().set_multi_raft_member(true);
+        db.custom_tables().set_shard_apply_level(0, 2);
+        db.query(&format!("OPTIMIZE TABLE {tbl} FINAL"))
+            .expect("node-local OPTIMIZE on level-2 shard");
+
+        // Replicated level-2 DELETE ... WHERE v IN (SELECT v FROM ev ORDER BY v LIMIT 1) must
+        // remove the exact same row as v1.13.2 ("100000000000000000000", id=2)!
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            db.query(&format!(
+                "DELETE FROM {tbl} WHERE v IN (SELECT v FROM {tbl} ORDER BY v LIMIT 1)"
+            ))
+            .expect("level-2 delete");
+        }
+        let rem_l2 = db
+            .query(&format!("SELECT id FROM {tbl} ORDER BY id ASC"))
+            .expect("remaining after l2 delete");
+        assert_eq!(
+            rem_l2.rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(3)]],
+            "{tbl}: after level-2 OPTIMIZE, level-2 DELETE ORDER BY v LIMIT 1 must match v1.13.2 (delete id=2)"
+        );
+
+        // Positive control: once shard adopts level 3, OPTIMIZE + level-3 DELETE removes numeric min (id=1).
+        db.custom_tables().set_shard_apply_level(0, 3);
+        db.query(&format!(
+            "INSERT INTO {tbl} VALUES (4, '100000000000000000000')"
+        ))
+        .expect("re-insert large u128");
+        db.flush().expect("flush 3");
+        db.query(&format!("OPTIMIZE TABLE {tbl} FINAL"))
+            .expect("level-3 OPTIMIZE");
+        {
+            let _l3 = ApplyLevelScope::enter(3);
+            db.query(&format!(
+                "DELETE FROM {tbl} WHERE v IN (SELECT v FROM {tbl} ORDER BY v LIMIT 1)"
+            ))
+            .expect("level-3 delete");
+        }
+        let rem_l3 = db
+            .query(&format!("SELECT id FROM {tbl} ORDER BY id ASC"))
+            .expect("remaining after l3 delete");
+        assert_eq!(
+            rem_l3.rows,
+            vec![vec![JsonValue::Int(3)], vec![JsonValue::Int(4)]],
+            "{tbl}: after level-3 OPTIMIZE, level-3 DELETE ORDER BY v LIMIT 1 must delete numeric min (id=1)"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

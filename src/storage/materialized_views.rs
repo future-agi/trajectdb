@@ -6252,6 +6252,11 @@ impl MvDefIndex {
     }
 }
 
+struct SpanRewriteDefsCache {
+    all: Arc<Vec<Arc<MaterializedViewDef>>>,
+    supported: Arc<Vec<Arc<MaterializedViewDef>>>,
+}
+
 /// Catalog and incremental execution engine for `AggregatingMergeTree` Materialized Views.
 pub struct MaterializedViewCatalog {
     catalog_log: super::catalog_log::CatalogLog,
@@ -6271,9 +6276,11 @@ pub struct MaterializedViewCatalog {
     /// A rebuild in this process completed an erasure it could not prove was applied
     /// to the base rows, and no later settled rebuild has recorded a newer position.
     span_erasure_unsettled: AtomicBool,
-    /// Cached sorted list of `Arc<MaterializedViewDef>` for unfiltered `spans`-sourced MVs with
-    /// an unconditional `COUNT(*)`, rebuilt only on MV DDL/open/import.
-    span_rewrite_defs_cache: RwLock<Arc<Vec<Arc<MaterializedViewDef>>>>,
+    /// Cached sorted lists of `Arc<MaterializedViewDef>` for unfiltered `spans`-sourced MVs with
+    /// an unconditional `COUNT(*)`, rebuilt only on MV DDL/open/import. Apply levels `< 3` read
+    /// `all` for `v1.13.2` rolling-upgrade parity; apply level `>= 3` and standalone reads use
+    /// `supported`.
+    span_rewrite_defs_cache: RwLock<SpanRewriteDefsCache>,
     /// Immutable definition lookup index rebuilt only on MV DDL/open/import so `get_mv`,
     /// `has_mv`, `list_mvs`, and attribute checks never contend with `mvs` ingest locks.
     defs_index_cache: RwLock<Arc<MvDefIndex>>,
@@ -6526,7 +6533,7 @@ impl MaterializedViewCatalog {
             span_rebuild_pending: AtomicBool::new(false),
             span_rebuild_error: std::sync::Mutex::new(None),
             span_erasure_unsettled: AtomicBool::new(false),
-            span_rewrite_defs_cache: RwLock::new(Arc::new(init_rewrite_defs)),
+            span_rewrite_defs_cache: RwLock::new(init_rewrite_defs),
             defs_index_cache: RwLock::new(Arc::new(init_defs_index)),
             io_lock: std::sync::Mutex::new(()),
             score_io: std::sync::Mutex::new(()),
@@ -6541,21 +6548,27 @@ impl MaterializedViewCatalog {
         Ok(catalog)
     }
 
-    fn build_span_rewrite_defs_cache(
-        mvs: &HashMap<String, LoadedMv>,
-    ) -> Vec<Arc<MaterializedViewDef>> {
-        let mut defs: Vec<Arc<MaterializedViewDef>> = mvs
-            .values()
-            .filter(|mv| {
-                mv.def.source_table == MvSourceTable::Spans
-                    && mv.def.where_filter.is_none()
-                    && mv.uncond_count_idx.is_some()
-                    && mv.unsupported_eval_reason.is_none()
-            })
-            .map(|mv| Arc::new(mv.def.clone()))
-            .collect();
-        defs.sort_by(|a, b| a.name.cmp(&b.name));
-        defs
+    fn build_span_rewrite_defs_cache(mvs: &HashMap<String, LoadedMv>) -> SpanRewriteDefsCache {
+        let mut all_defs: Vec<Arc<MaterializedViewDef>> = Vec::new();
+        let mut supported_defs: Vec<Arc<MaterializedViewDef>> = Vec::new();
+        for mv in mvs.values() {
+            if mv.def.source_table == MvSourceTable::Spans
+                && mv.def.where_filter.is_none()
+                && mv.uncond_count_idx.is_some()
+            {
+                let arc_def = Arc::new(mv.def.clone());
+                if mv.unsupported_eval_reason.is_none() {
+                    supported_defs.push(Arc::clone(&arc_def));
+                }
+                all_defs.push(arc_def);
+            }
+        }
+        all_defs.sort_by(|a, b| a.name.cmp(&b.name));
+        supported_defs.sort_by(|a, b| a.name.cmp(&b.name));
+        SpanRewriteDefsCache {
+            all: Arc::new(all_defs),
+            supported: Arc::new(supported_defs),
+        }
     }
 
     fn refresh_span_rewrite_cache_locked(&self, mvs: &HashMap<String, LoadedMv>) {
@@ -6566,7 +6579,7 @@ impl MaterializedViewCatalog {
         self.span_mv_count.store(span_cnt, AtomicOrdering::Release);
         let defs = Self::build_span_rewrite_defs_cache(mvs);
         if let Ok(mut cache) = self.span_rewrite_defs_cache.write() {
-            *cache = Arc::new(defs);
+            *cache = defs;
         }
     }
 
@@ -6576,9 +6589,16 @@ impl MaterializedViewCatalog {
         if self.span_mv_count.load(AtomicOrdering::Acquire) == 0 {
             return Arc::new(Vec::new());
         }
+        let legacy_mv = crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
         self.span_rewrite_defs_cache
             .read()
-            .map(|g| Arc::clone(&g))
+            .map(|g| {
+                if legacy_mv {
+                    Arc::clone(&g.all)
+                } else {
+                    Arc::clone(&g.supported)
+                }
+            })
             .unwrap_or_else(|_| Arc::new(Vec::new()))
     }
 
@@ -6946,9 +6966,11 @@ impl MaterializedViewCatalog {
         if self.span_rebuild_pending() {
             return Ok(out);
         }
+        let exclude_unsupported =
+            !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
         for mv in guard.views.values() {
             if !mv.coverage_valid
-                || mv.unsupported_eval_reason.is_some()
+                || (exclude_unsupported && mv.unsupported_eval_reason.is_some())
                 || mv.def.source_table != MvSourceTable::Spans
                 || mv.def.where_filter.is_some()
                 || mv.uncond_count_idx.is_none()
@@ -7032,9 +7054,11 @@ impl MaterializedViewCatalog {
             return Ok(None);
         };
         let mv = &guard.views[&resolved];
+        let exclude_unsupported =
+            !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
         if self.span_rebuild_pending()
             || !mv.coverage_valid
-            || mv.unsupported_eval_reason.is_some()
+            || (exclude_unsupported && mv.unsupported_eval_reason.is_some())
             || mv.def.source_table != MvSourceTable::Spans
             || mv.def.where_filter.is_some()
         {
@@ -10495,8 +10519,11 @@ fn mv_expr_references_column_depth(
         };
     }
 
-    // Bracket subscript `col['key']`
-    if let Some((col_part, key_part)) = split_mv_bracket_subscript(s) {
+    // Bracket subscript `col['key']` (active from apply level 3 so level 1/2 `RENAME COLUMN`
+    // retains pre-upgrade behaviour).
+    if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
+        && let Some((col_part, key_part)) = split_mv_bracket_subscript(s)
+    {
         let bare = mv_bare_column(strip_outer_parens(col_part));
         return (!bare.is_empty() && !ignored.contains(&bare) && bare == target)
             || mv_expr_references_column_depth(key_part, target, ignored, depth + 1);
@@ -11255,11 +11282,13 @@ fn eval_mv_condition_outcome(
     row: &dyn RowAccessor,
     depth: usize,
 ) -> std::result::Result<bool, String> {
+    let legacy_mv = crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
     let s = strip_outer_parens(raw.trim());
     let upper = s.to_ascii_uppercase();
     if let Some(pos) = upper.rfind(" IS NOT NULL") {
         let lhs = &s[..pos];
         return match eval_mv_expr_outcome_depth(lhs, row, depth + 1) {
+            MvEvalOutcome::Unsupported(_) if legacy_mv => Ok(false),
             MvEvalOutcome::Unsupported(msg) => Err(msg),
             MvEvalOutcome::Value(v) => Ok(!matches!(v, JsonValue::Null)),
             MvEvalOutcome::Missing => Ok(false),
@@ -11268,6 +11297,7 @@ fn eval_mv_condition_outcome(
     if let Some(pos) = upper.rfind(" IS NULL") {
         let lhs = &s[..pos];
         return match eval_mv_expr_outcome_depth(lhs, row, depth + 1) {
+            MvEvalOutcome::Unsupported(_) if legacy_mv => Ok(true),
             MvEvalOutcome::Unsupported(msg) => Err(msg),
             MvEvalOutcome::Value(v) => Ok(matches!(v, JsonValue::Null)),
             MvEvalOutcome::Missing => Ok(true),
@@ -11276,10 +11306,12 @@ fn eval_mv_condition_outcome(
     for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
         if let Some((lhs, rhs)) = split_top_level_op(s, op) {
             let lv = match eval_mv_expr_outcome_depth(lhs, row, depth + 1) {
+                MvEvalOutcome::Unsupported(_) if legacy_mv => None,
                 MvEvalOutcome::Unsupported(msg) => return Err(msg),
                 other => other.into_option(),
             };
             let rv = match eval_mv_expr_outcome_depth(rhs, row, depth + 1) {
+                MvEvalOutcome::Unsupported(_) if legacy_mv => None,
                 MvEvalOutcome::Unsupported(msg) => return Err(msg),
                 other => other.into_option(),
             };
@@ -11313,6 +11345,7 @@ fn eval_mv_condition_outcome(
         }
     }
     match eval_mv_expr_outcome_depth(s, row, depth + 1) {
+        MvEvalOutcome::Unsupported(_) if legacy_mv => Ok(false),
         MvEvalOutcome::Unsupported(msg) => Err(msg),
         MvEvalOutcome::Value(JsonValue::Bool(b)) => Ok(b),
         MvEvalOutcome::Value(JsonValue::Int(i)) => Ok(i != 0),

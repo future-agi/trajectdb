@@ -13746,6 +13746,9 @@ impl ShardRaftGroup {
                             } if old_name != new_name
                                 && schema.columns.iter().any(|c| c.name == *old_name) =>
                             {
+                                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                    self.effective_apply_level(),
+                                );
                                 let deps = self
                                     .db
                                     .mv_catalog()

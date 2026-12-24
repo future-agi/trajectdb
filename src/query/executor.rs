@@ -65601,18 +65601,6 @@ fn default_expr_name(expr: &Expr) -> String {
                 BinOp::Div => "/",
                 BinOp::Mod => "%",
                 BinOp::Concat => "||",
-                BinOp::Like
-                | BinOp::ILike
-                | BinOp::NotLike
-                | BinOp::NotILike
-                | BinOp::Regex
-                | BinOp::IRegex
-                | BinOp::NotRegex
-                | BinOp::NotIRegex
-                    if crate::cluster::apply_level::legacy_expr_to_sql_like_regex_active() =>
-                {
-                    "="
-                }
                 BinOp::Like => "LIKE",
                 BinOp::ILike => "ILIKE",
                 BinOp::NotLike => "NOT LIKE",

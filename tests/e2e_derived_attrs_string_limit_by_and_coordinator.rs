@@ -310,6 +310,56 @@ fn e2e_coordinator_two_shards_derived_json_paths_and_alias_filters() {
         "coordinator WHERE filter on JSON-path SELECT alias must match rows"
     );
 
+    // 5. Self-referential and mutually cyclic outer aliases over missing inner columns must NOT
+    //    hang/recurse in the coordinator.
+    let t_self = std::time::Instant::now();
+    let (st6, j6) = http_sql(
+        &coord.addr,
+        "SELECT id, if(status = '', 'unknown', status) AS status FROM (SELECT id FROM ev) s ORDER BY id ASC",
+    );
+    assert!(
+        t_self.elapsed() < Duration::from_secs(2),
+        "self-referential alias query must terminate immediately, took {:?}",
+        t_self.elapsed()
+    );
+    assert_eq!(st6, 200, "self-referential alias query failed: {j6:?}");
+    assert_eq!(
+        extract_row_pairs(&j6, "status"),
+        vec![
+            (JsonValue::Int(1), JsonValue::Null),
+            (JsonValue::Int(2), JsonValue::Null),
+        ],
+        "self-referential alias over missing inner column must stop expanding cleanly"
+    );
+
+    let t_cyc = std::time::Instant::now();
+    let (st7, j7) = http_sql(
+        &coord.addr,
+        "SELECT id, if(a = '', 'x', b) AS b, if(b = '', 'y', a) AS a FROM (SELECT id FROM ev) s ORDER BY id ASC",
+    );
+    assert!(
+        t_cyc.elapsed() < Duration::from_secs(2),
+        "mutually cyclic alias query must terminate immediately, took {:?}",
+        t_cyc.elapsed()
+    );
+    assert_eq!(st7, 200, "mutually cyclic alias query failed: {j7:?}");
+
+    // Positive control: when the inner query DOES project the same column name, `if(...) AS name`
+    // reads the inner column cleanly.
+    let (st8, j8) = http_sql(
+        &coord.addr,
+        "SELECT id, if(name = 'col_ann', 'matched', name) AS name FROM (SELECT id, name FROM ev) s ORDER BY id ASC",
+    );
+    assert_eq!(st8, 200, "inner-present alias query failed: {j8:?}");
+    assert_eq!(
+        extract_row_pairs(&j8, "name"),
+        vec![
+            (JsonValue::Int(1), JsonValue::String("matched".into())),
+            (JsonValue::Int(2), JsonValue::String("col_bob".into())),
+        ],
+        "positive control: same-name alias over present inner column must resolve inner column"
+    );
+
     drop(coord);
     drop(s0);
     drop(s1);

@@ -8267,6 +8267,8 @@ impl TrajectDb {
             async_secondary_indexing: config.async_secondary_indexing,
         };
         if has_mvs_at_open && !read_only {
+            let _mv_replay_level_scope =
+                replay_apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let wal_had_mv_replay_spans = !mv_replay_spans.is_empty();
             // Replay collects inserts before it sees later erasures. Never feed
             // those rows back into the MV when the final snapshot is authoritative.
@@ -9433,6 +9435,8 @@ impl TrajectDb {
             // recovery. This reader's snapshot may predate the manifest commit.
             opened.mv_catalog.set_span_rebuild_pending(true);
         } else if rebuild_views {
+            let _mv_rebuild_level_scope =
+                replay_apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let (_gate, db) = opened.quiesce_bg_flush_and_lock_write()?;
             opened.mv_catalog.set_span_rebuild_pending(pending_rebuild);
             opened.begin_span_view_rebuild(&db)?;
@@ -9522,6 +9526,14 @@ impl TrajectDb {
             if max_seq <= min_seq && !has_unbridged_updates {
                 continue;
             }
+            let table_replay_level = load_custom_table_replay_apply_level(
+                &opened.storage_root,
+                &opened.custom_tables,
+                &table_name,
+                replay_apply_level,
+            );
+            let _mv_reconcile_level_scope =
+                table_replay_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let table_schema = opened.custom_tables.describe_table(&table_name).ok();
             let needed_cols = opened
                 .mv_catalog
@@ -42317,6 +42329,38 @@ fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
         }
     }
     level
+}
+
+/// Determine the Multi-Raft apply level to use when catching up materialized views for custom
+/// table `table_name` on open. When `table_name` records owning shard IDs, reads those shards'
+/// persisted `multi_raft/shard_<id>/apply_level.state` files (falling back to
+/// `raft_apply_level.state` / `fallback_level`) and takes their minimum so a shard at level 2
+/// never catches up views under level 3 rules.
+fn load_custom_table_replay_apply_level(
+    storage_root: &Path,
+    custom_tables: &CustomTableStore,
+    table_name: &str,
+    fallback_level: Option<u32>,
+) -> Option<u32> {
+    let owning_shards = custom_tables.owning_shard_ids(table_name);
+    if owning_shards.is_empty() {
+        return fallback_level;
+    }
+    let mr_dir = storage_root.join("multi_raft");
+    let mut level: Option<u32> = None;
+    for sid in owning_shards {
+        let shard_dir = mr_dir.join(format!("shard_{sid}"));
+        if shard_dir.is_dir() {
+            let state_path = shard_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+            let shard_level =
+                match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                    Ok(Some(l)) => l,
+                    Ok(None) | Err(_) => crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+                };
+            level = Some(level.map_or(shard_level, |cur| cur.min(shard_level)));
+        }
+    }
+    level.or(fallback_level)
 }
 
 /// Drop replayed live spans that are logically identical to a pre-watermark stored span (from

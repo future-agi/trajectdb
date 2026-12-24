@@ -5369,35 +5369,10 @@ type CtBuildHasher = std::hash::BuildHasherDefault<CtFastHasher>;
 type CtFastHashMap<K, V> = HashMap<K, V, CtBuildHasher>;
 type CtFastHashSet<K> = HashSet<K, CtBuildHasher>;
 
-#[cold]
-fn ct_hash_seed_init(slot: &AtomicU64) -> u64 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = RandomState::new().build_hasher();
-    h.write_u64(0x243F_6A88_85A3_08D3);
-    let cand = h.finish() | 1;
-    match slot.compare_exchange(0, cand, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed) {
-        Ok(_) => cand,
-        Err(existing) => existing,
-    }
-}
-
-#[inline(always)]
-fn ct_hash_seed() -> u64 {
-    static SEED: AtomicU64 = AtomicU64::new(0);
-    let s = SEED.load(AtomicOrdering::Relaxed);
-    if s != 0 {
-        return s;
-    }
-    ct_hash_seed_init(&SEED)
-}
-
 #[inline(always)]
 pub(crate) fn ct_mul_hash_u64(x: u64) -> u64 {
-    let mut h = x.wrapping_add(ct_hash_seed());
-    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^ (h >> 31)
+    let h = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ (h >> 32)
 }
 
 #[inline(always)]
@@ -5480,6 +5455,38 @@ impl FlatI64Set {
                 return;
             }
             idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    fn insert_checked(&mut self, v: i64) -> Result<()> {
+        if v == Self::EMPTY {
+            self.has_min = true;
+            return Ok(());
+        }
+        if self.slots.is_empty() {
+            self.slots = vec![Self::EMPTY; 16];
+            self.mask = 15;
+        } else if (self.len + 1) * 3 >= self.slots.len() * 2 {
+            self.grow();
+        }
+        let mut idx = (ct_mul_hash_u64(v as u64) as usize) & self.mask;
+        let mut probes = 1usize;
+        loop {
+            let cur = self.slots[idx];
+            if cur == v {
+                return Ok(());
+            }
+            if cur == Self::EMPTY {
+                self.slots[idx] = v;
+                self.len += 1;
+                return Ok(());
+            }
+            idx = (idx + 1) & self.mask;
+            probes = probes.wrapping_add(1);
+            if (probes & 4095) == 0 {
+                ct_query_check()?;
+            }
         }
     }
 
@@ -25779,6 +25786,7 @@ impl CustomTableStore {
                 }
 
                 // Phase 2b: Lazily load tie-breaker columns `order_by[1..]` ONLY for surviving `k0_cands`!
+                let mut partial_tie_cids: Vec<u32> = Vec::new();
                 if handled_fast && !k0_cands.is_empty() {
                     let missing_tie_cids: Vec<u32> = ord_defs_ref[1..]
                         .iter()
@@ -25804,6 +25812,9 @@ impl CustomTableStore {
                             } else {
                                 None
                             };
+                        if tie_active.is_some() {
+                            partial_tie_cids.extend_from_slice(&missing_tie_cids);
+                        }
                         read_ctseg_raw_blocks_selective_lazy(
                             &mut file_opt,
                             seg,
@@ -26067,6 +26078,9 @@ impl CustomTableStore {
                             publish_multi_thresh(target_heap, shared_thresh);
                         }
                     } else {
+                        for cid in &partial_tie_cids {
+                            raw_cache.remove(cid);
+                        }
                         handled_fast = false;
                     }
                 }
@@ -26545,6 +26559,23 @@ impl CustomTableStore {
             .get(table)
             .map(|st| st.applied_raft_steps.clone())
             .unwrap_or_default()
+    }
+
+    /// Return the Multi-Raft shard IDs recorded as owning `table` (union of
+    /// `applied_raft_indices` and `applied_raft_steps` keys).
+    pub fn owning_shard_ids(&self, table: &str) -> Vec<u32> {
+        let Ok(st) = self.tables.get(table) else {
+            return Vec::new();
+        };
+        let mut sids: Vec<u32> = st
+            .applied_raft_indices
+            .keys()
+            .chain(st.applied_raft_steps.keys())
+            .copied()
+            .collect();
+        sids.sort_unstable();
+        sids.dedup();
+        sids
     }
 
     /// Return the coalesced `write_seq` ranges allocated by `ALTER TABLE ... UPDATE` rewrites
@@ -36455,15 +36486,18 @@ impl CustomTableStore {
         }
     }
 
-    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+    fn shard_apply_level_below(&self, shard_id: u32, min_level: u32) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && let Some(&lvl) = levels.get(&shard_id)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
         }
-        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let data_dir = self.root_dir.parent();
+        let multi_raft_dir = data_dir.map(|p| p.join("multi_raft"));
         let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
-        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+        let direct_state_path = data_dir.map(|p| p.join("raft_apply_level.state"));
+        let has_direct_state = direct_state_path.as_ref().is_some_and(|p| p.is_file());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir && !has_direct_state {
             return false;
         }
         if let Some(state_path) = multi_raft_dir.map(|p| {
@@ -36471,9 +36505,21 @@ impl CustomTableStore {
                 .join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE)
         }) && let Ok(Some(lvl)) = crate::cluster::apply_level::load_apply_level_state(&state_path)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
+        }
+        if let Some(state_path) = direct_state_path
+            && let Ok(Some(lvl)) = crate::cluster::apply_level::load_apply_level_state(&state_path)
+        {
+            return lvl < min_level;
         }
         true
+    }
+
+    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+        self.shard_apply_level_below(
+            shard_id,
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
     }
 
     /// Returns `true` when a node-local maintenance rewrite (`flush_state_locked`,
@@ -36509,46 +36555,89 @@ impl CustomTableStore {
         self.node_local_legacy_relational_coercion_store_wide()
     }
 
-    fn node_local_legacy_relational_coercion_store_wide(&self) -> bool {
+    fn node_local_shard_apply_level_below_store_wide(&self, min_level: u32) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && !levels.is_empty()
         {
-            return levels
-                .values()
-                .any(|&lvl| lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION);
+            return levels.values().any(|&lvl| lvl < min_level);
         }
-        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let data_dir = self.root_dir.parent();
+        let multi_raft_dir = data_dir.map(|p| p.join("multi_raft"));
         let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
-        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+        let direct_state_path = data_dir.map(|p| p.join("raft_apply_level.state"));
+        let has_direct_state = direct_state_path.as_ref().is_some_and(|p| p.is_file());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir && !has_direct_state {
             return false;
         }
-        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
-            return true;
-        };
-        let Ok(entries) = fs::read_dir(&mr_dir) else {
-            return true;
-        };
         let mut saw_shard = false;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
+        if let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) {
+            let Ok(entries) = fs::read_dir(&mr_dir) else {
+                return true;
             };
-            if !name.starts_with("shard_") {
-                continue;
-            }
-            saw_shard = true;
-            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
-            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
-                Ok(Some(lvl))
-                    if lvl >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION => {}
-                _ => return true,
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with("shard_") {
+                    continue;
+                }
+                saw_shard = true;
+                let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+                match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                    Ok(Some(lvl)) if lvl >= min_level => {}
+                    _ => return true,
+                }
             }
         }
-        !saw_shard
+        if saw_shard {
+            return false;
+        }
+        if let Some(state_path) = direct_state_path {
+            return match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                Ok(Some(lvl)) => lvl < min_level,
+                _ => true,
+            };
+        }
+        true
+    }
+
+    fn node_local_legacy_relational_coercion_store_wide(&self) -> bool {
+        self.node_local_shard_apply_level_below_store_wide(
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
+    }
+
+    /// Returns `true` when segment layout sorting (row-based and columnar `OPTIMIZE` / flush) on
+    /// `state` must preserve pre-level-3 wide-integer text ordering so replicas at apply levels
+    /// 1 and 2 sort segments identically to `v1.13.2`.
+    fn node_local_legacy_wide_int_topk_for_table(&self, state: &TableState) -> bool {
+        if crate::cluster::apply_level::legacy_wide_int_topk_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
+            return state
+                .applied_raft_indices
+                .keys()
+                .chain(state.applied_raft_steps.keys())
+                .any(|&sid| {
+                    self.shard_apply_level_below(
+                        sid,
+                        crate::cluster::apply_level::LEVEL_WIDE_INT_TOPK,
+                    )
+                });
+        }
+        self.node_local_shard_apply_level_below_store_wide(
+            crate::cluster::apply_level::LEVEL_WIDE_INT_TOPK,
+        )
     }
 
     /// Compact `table` with explicit TTL and delete-row options.
@@ -36918,8 +37007,14 @@ impl CustomTableStore {
         // Restore true ascending `schema.order_by` order (numeric/temporal/string via `TopKKey`)
         // so compacted segments get tight zone maps, `PgmIndex`, and mathematically guaranteed
         // `order_by` sortedness for Top-K tail fast paths!
+        let wide_int_numeric = !self.node_local_legacy_wide_int_topk_for_table(state);
         if !state.schema.order_by.is_empty() && compacted.len() >= 2 {
-            sort_stored_rows_by_order_by_cancellable(&mut compacted, &state.schema, shutdown_cancel)?;
+            sort_stored_rows_by_order_by_cancellable(
+                &mut compacted,
+                &state.schema,
+                shutdown_cancel,
+                wide_int_numeric,
+            )?;
         }
         check_shutdown()?;
         let rows_after = compacted.len();
@@ -37414,7 +37509,7 @@ impl CustomTableStore {
                             all_keys_supported = false;
                             break;
                         }
-                    } else if !crate::cluster::apply_level::legacy_wide_int_topk_active()
+                    } else if !self.node_local_legacy_wide_int_topk_for_table(state)
                         && CtWideIntKind::from_col_type(&col.col_type) != CtWideIntKind::None
                     {
                         let wide = CtWideIntKind::from_col_type(&col.col_type);
@@ -40268,6 +40363,7 @@ impl CustomTableStore {
         let mut written_paths: Vec<PathBuf> = Vec::new();
         let mut next_seg_id = state.next_seg_id;
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let wide_int_numeric = !self.node_local_legacy_wide_int_topk_for_table(state);
         let part_spec = parse_time_partition_spec(&state.schema);
         crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
             legacy_coercion,
@@ -40285,7 +40381,11 @@ impl CustomTableStore {
                         if !state.schema.order_by.is_empty()
                             && !state.schema.engine.has_final_merge_semantics()
                         {
-                            sort_stored_rows_by_order_by(&mut b_rows, &state.schema);
+                            sort_stored_rows_by_order_by(
+                                &mut b_rows,
+                                &state.schema,
+                                wide_int_numeric,
+                            );
                         }
                         let b_total = b_rows.len();
                         let mut offset = 0usize;
@@ -40689,6 +40789,7 @@ impl CustomTableStore {
             } else {
                 MAX_CTSEG_RAW_BYTES
             };
+            let wide_int_numeric = !self.node_local_legacy_wide_int_topk_for_table(state);
             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
                 || -> Result<()> {
@@ -40712,6 +40813,7 @@ impl CustomTableStore {
                                     &mut b_rows,
                                     &state.schema,
                                     shutdown_cancel,
+                                    wide_int_numeric,
                                 )
                             {
                                 for p in &written_paths {
@@ -90659,14 +90761,19 @@ fn parse_time_partition_spec(schema: &CustomTableSchema) -> Option<CtTimePartiti
     }
 }
 
-fn sort_stored_rows_by_order_by(rows: &mut [StoredRow], schema: &CustomTableSchema) {
-    let _ = sort_stored_rows_by_order_by_cancellable(rows, schema, None);
+fn sort_stored_rows_by_order_by(
+    rows: &mut [StoredRow],
+    schema: &CustomTableSchema,
+    wide_int_numeric: bool,
+) {
+    let _ = sort_stored_rows_by_order_by_cancellable(rows, schema, None, wide_int_numeric);
 }
 
 fn sort_stored_rows_by_order_by_cancellable(
     rows: &mut [StoredRow],
     schema: &CustomTableSchema,
     shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    wide_int_numeric: bool,
 ) -> Result<()> {
     let check_shutdown = || -> Result<()> {
         if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
@@ -90682,19 +90789,20 @@ fn sort_stored_rows_by_order_by_cancellable(
     if rows.len() < 2 || schema.order_by.is_empty() {
         return Ok(());
     }
-    // Layout sort is strictly context-free (never reads thread-local apply-level state) so
-    // background flush/compaction and replicated apply threads produce identical segment order.
+    // Layout sort takes `wide_int_numeric` explicitly from the owning table's apply level so
+    // background/node-local maintenance and replicated apply threads agree at every apply level.
     let key_defs: Vec<(String, bool, CtWideIntKind)> = schema
         .order_by
         .iter()
         .filter_map(|ob| {
             let ci = find_schema_col_index(schema, ob)?;
             let col = &schema.columns[ci];
-            Some((
-                col.name.clone(),
-                col.col_type.is_temporal(),
-                CtWideIntKind::from_col_type(&col.col_type),
-            ))
+            let wide = if wide_int_numeric {
+                CtWideIntKind::from_col_type(&col.col_type)
+            } else {
+                CtWideIntKind::None
+            };
+            Some((col.name.clone(), col.col_type.is_temporal(), wide))
         })
         .collect();
     if key_defs.is_empty() {
@@ -97969,7 +98077,7 @@ fn run_ungrouped_count_distinct_int_pass2(
                     ct_query_check()?;
                 }
                 for v in chunk {
-                    set.insert(v);
+                    set.insert_checked(v)?;
                 }
             }
             local_total += set.len() as u64;
@@ -148026,23 +148134,16 @@ mod tests {
     }
 
     #[test]
-    fn test_ungrouped_count_distinct_int_pass2_observes_cancel_deadline_and_keyed_hash_spread() {
-        // 1. Keyed per-process `ct_mul_hash_u64` spreads the unkeyed Fibonacci collision family
-        //    across top-byte radix partitions rather than collapsing every key into partition 0.
-        const INV_FIB: u64 = 0xF1DE_83E1_9937_733D;
-        let mut seen_parts = [false; 256];
-        for k in 1..=2_048u64 {
-            let h = k << 19;
-            let y = h ^ (h >> 32);
-            let x = y.wrapping_mul(INV_FIB);
-            let p = (ct_mul_hash_u64(x) >> 56) as usize;
-            seen_parts[p] = true;
+    fn test_ungrouped_count_distinct_int_pass2_observes_cancel_deadline_and_deterministic_hash() {
+        // 1. `ct_mul_hash_u64` stays strictly deterministic across replicas/processes (matching
+        //    the fixed Fibonacci hash so unordered `GROUP BY ... LIMIT` output never diverges).
+        for x in [0u64, 1, 42, 123_456_789, u64::MAX] {
+            let expected = {
+                let h = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                h ^ (h >> 32)
+            };
+            assert_eq!(ct_mul_hash_u64(x), expected);
         }
-        let distinct_parts = seen_parts.iter().filter(|&&b| b).count();
-        assert!(
-            distinct_parts >= 128,
-            "keyed ct_mul_hash_u64 must spread keys across radix partitions, got {distinct_parts}/256"
-        );
 
         let build_parts = || {
             let parts = RadixPartChunks::<i64>::new(64);
@@ -148110,6 +148211,34 @@ mod tests {
             assert_eq!(
                 remaining, 64,
                 "expired pass 2 must stop before taking partitions (remaining={remaining})"
+            );
+        }
+
+        // 5. Probe-bounded `insert_checked` aborts promptly on colliding keys under tight deadline.
+        {
+            const INV_FIB: u64 = 0xF1DE_83E1_9937_733D;
+            let parts = RadixPartChunks::<i64>::new(1);
+            let mut colliding = Vec::with_capacity(16_384);
+            for k in 1..=16_384u64 {
+                let h = k << 16;
+                let y = h ^ (h >> 32);
+                colliding.push(y.wrapping_mul(INV_FIB) as i64);
+            }
+            parts.push_chunk(0, colliding);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1);
+            let budget = CtQueryBudget::new(
+                Some(deadline),
+                Arc::new(AtomicBool::new(false)),
+                0,
+                Arc::new(AtomicUsize::new(0)),
+            );
+            let _scope = enter_ct_query_budget(Some(budget));
+            let t0 = std::time::Instant::now();
+            let res = run_ungrouped_count_distinct_int_pass2(&parts, 1);
+            let elapsed = t0.elapsed();
+            assert!(
+                matches!(res, Err(DbError::Timeout(_))) || elapsed < std::time::Duration::from_millis(100),
+                "colliding pass 2 must either time out promptly or finish fast: res={res:?}, elapsed={elapsed:?}"
             );
         }
     }
