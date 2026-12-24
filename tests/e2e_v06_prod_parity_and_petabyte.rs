@@ -1976,3 +1976,112 @@ fn test_v06_audit_cluster_entities_no_tenant_starvation_past_50k() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn traces_policy_project_filter() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_policy_traces_proj_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let base_ns = 1_746_000_000_000_000_000u64;
+
+    let make_pair = |proj: Option<&str>, offset: u64| -> (TraceId, Vec<Span>) {
+        let tid = TraceId::new_random();
+        let root_id = SpanId::new_random();
+        let child_id = SpanId::new_random();
+        let mut attrs = BTreeMap::new();
+        if let Some(pv) = proj {
+            attrs.insert("project_id".into(), JsonValue::String(pv.into()));
+        }
+        let root = Span {
+            trace_id: tid,
+            span_id: root_id,
+            name: "root".into(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: base_ns + offset,
+            end_ns: base_ns + offset + 10_000,
+            status: SpanStatus::Ok,
+            attributes: attrs.clone(),
+            ..Default::default()
+        };
+        let child = Span {
+            trace_id: tid,
+            span_id: child_id,
+            parent_span_id: Some(root_id),
+            name: "child".into(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: base_ns + offset + 2_000,
+            end_ns: base_ns + offset + 8_000,
+            status: SpanStatus::Ok,
+            attributes: attrs,
+            ..Default::default()
+        };
+        (tid, vec![root, child])
+    };
+
+    let (tid_p, sp_p) = make_pair(Some("p"), 0);
+    let (_tid_q, sp_q) = make_pair(Some("q"), 100_000);
+    let (_tid_none, sp_none) = make_pair(None, 200_000);
+    db.ingest_spans(sp_p).unwrap();
+    db.ingest_spans(sp_q).unwrap();
+    db.ingest_spans(sp_none).unwrap();
+    db.flush().unwrap();
+
+    db.query("CREATE ROLE admin_pol_p SUPERUSER API_KEY 'sk_adm_pol_p'").unwrap();
+    db.query_as_role("CREATE ROLE role_span_p API_KEY 'sk_span_p'", Some("admin_pol_p"))
+        .unwrap();
+    db.query_as_role("GRANT SELECT ON * TO role_span_p", Some("admin_pol_p"))
+        .unwrap();
+    db.query_as_role(
+        "CREATE POLICY pol_span_p ON spans FOR role_span_p USING (project_id = 'p')",
+        Some("admin_pol_p"),
+    )
+    .unwrap();
+
+    db.query_as_role("CREATE ROLE role_trace_p API_KEY 'sk_trace_p'", Some("admin_pol_p"))
+        .unwrap();
+    db.query_as_role("GRANT SELECT ON * TO role_trace_p", Some("admin_pol_p"))
+        .unwrap();
+    db.query_as_role(
+        "CREATE POLICY pol_trace_p ON traces FOR role_trace_p USING (project_id = 'p')",
+        Some("admin_pol_p"),
+    )
+    .unwrap();
+
+    for role in ["role_span_p", "role_trace_p"] {
+        let r_p = db
+            .query_as_role("SELECT * FROM traces WHERE project_id = 'p'", Some(role))
+            .unwrap();
+        assert_eq!(r_p.rows.len(), 1, "{role}: SELECT * WHERE project_id = 'p' must return 1");
+        assert_eq!(r_p.rows[0][0].as_str(), Some(tid_p.to_hex().as_str()));
+
+        let r_p_depth = db
+            .query_as_role(
+                "SELECT trace_id, max_depth FROM traces WHERE project_id = 'p'",
+                Some(role),
+            )
+            .unwrap();
+        assert_eq!(
+            r_p_depth.rows.len(),
+            1,
+            "{role}: SELECT trace_id, max_depth WHERE project_id = 'p' must return 1"
+        );
+
+        let r_q = db
+            .query_as_role("SELECT * FROM traces WHERE project_id = 'q'", Some(role))
+            .unwrap();
+        assert_eq!(r_q.rows.len(), 0, "{role}: SELECT * WHERE project_id = 'q' must always return 0");
+
+        let r_null = db
+            .query_as_role("SELECT * FROM traces WHERE project_id IS NULL", Some(role))
+            .unwrap();
+        assert_eq!(r_null.rows.len(), 0, "{role}: SELECT * WHERE project_id IS NULL must return 0");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

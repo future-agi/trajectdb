@@ -1385,3 +1385,183 @@ fn test_08_otlp_lossless_raw_ids_and_tix2_vs_legacy_tix1_compat() {
         "legacy TIX1 must fall back to scan on 'i' queries to prevent Turkish 'İ' false negatives"
     );
 }
+
+
+
+#[test]
+fn traces_filter_with_versions() {
+    let dir = make_temp_dir("traces_versions");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let base_ns = 1_742_000_000_000_000_000u64;
+
+    // Org-scoped RLS role stamps a single `lww_tenant_scope` (`org_id=o1`) so rewriting
+    // `project_id` from `'p'` to `'q2'` with higher `_version` shares the exact same `SpanLwwKey`.
+    db.query("CREATE ROLE admin_ver SUPERUSER API_KEY 'sk_adm_ver'")
+        .unwrap();
+    db.query_as_role(
+        "CREATE ROLE org_writer WRITE API_KEY 'sk_org_w'",
+        Some("admin_ver"),
+    )
+    .unwrap();
+    db.query_as_role("GRANT WRITE ON * TO org_writer", Some("admin_ver"))
+        .unwrap();
+    db.query_as_role(
+        "CREATE POLICY pol_org_w ON spans FOR org_writer USING (org_id = 'o1')",
+        Some("admin_ver"),
+    )
+    .unwrap();
+
+    let make_versioned_trace =
+        |proj: Option<&str>, env: Option<&str>, ver: i64, offset: u64| -> (TraceId, SpanId, SpanId, Vec<Span>) {
+            let tid = TraceId::new_random();
+            let root_id = SpanId::new_random();
+            let child_id = SpanId::new_random();
+            let mut attrs = BTreeMap::new();
+            attrs.insert("_version".into(), JsonValue::Int(ver));
+            attrs.insert("org_id".into(), JsonValue::String("o1".into()));
+            if let Some(pv) = proj {
+                attrs.insert("project_id".into(), JsonValue::String(pv.into()));
+            }
+            if let Some(ev) = env {
+                attrs.insert("environment".into(), JsonValue::String(ev.into()));
+            }
+            let root = Span {
+                trace_id: tid,
+                span_id: root_id,
+                parent_span_id: None,
+                name: "root".into(),
+                kind: SpanKind::Llm,
+                model: "gpt-4o".into(),
+                start_ns: base_ns + offset,
+                end_ns: base_ns + offset + 10_000,
+                status: SpanStatus::Ok,
+                attributes: attrs.clone(),
+                ..Default::default()
+            };
+            let child = Span {
+                trace_id: tid,
+                span_id: child_id,
+                parent_span_id: Some(root_id),
+                name: "child".into(),
+                kind: SpanKind::Llm,
+                model: "gpt-4o".into(),
+                start_ns: base_ns + offset + 2_000,
+                end_ns: base_ns + offset + 8_000,
+                status: SpanStatus::Ok,
+                attributes: attrs,
+                ..Default::default()
+            };
+            (tid, root_id, child_id, vec![root, child])
+        };
+
+    let (tid_p, root_p, child_p, spans_p) = make_versioned_trace(Some("p"), Some("env_p"), 1, 0);
+    let (_tid_q, _, _, spans_q) = make_versioned_trace(Some("q"), Some("env_q"), 1, 100_000);
+    let (_tid_none, _, _, spans_none) = make_versioned_trace(None, None, 1, 200_000);
+    db.ingest_spans_as_role(spans_p, Some("org_writer"))
+        .expect("ingest p v1");
+    db.ingest_spans_as_role(spans_q, Some("org_writer"))
+        .expect("ingest q v1");
+    db.ingest_spans_as_role(spans_none, Some("org_writer"))
+        .expect("ingest none v1");
+    db.flush().expect("flush v1");
+
+    // Rewrite trace `p` spans to project_id = 'q2' and environment = 'env_q2' with higher `_version = 2`.
+    let mut v2_attrs = BTreeMap::new();
+    v2_attrs.insert("_version".into(), JsonValue::Int(2));
+    v2_attrs.insert("org_id".into(), JsonValue::String("o1".into()));
+    v2_attrs.insert("project_id".into(), JsonValue::String("q2".into()));
+    v2_attrs.insert("environment".into(), JsonValue::String("env_q2".into()));
+    let root_v2 = Span {
+        trace_id: tid_p,
+        span_id: root_p,
+        parent_span_id: None,
+        name: "root".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: base_ns,
+        end_ns: base_ns + 10_000,
+        status: SpanStatus::Ok,
+        attributes: v2_attrs.clone(),
+        ..Default::default()
+    };
+    let child_v2 = Span {
+        trace_id: tid_p,
+        span_id: child_p,
+        parent_span_id: Some(root_p),
+        name: "child".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: base_ns + 2_000,
+        end_ns: base_ns + 8_000,
+        status: SpanStatus::Ok,
+        attributes: v2_attrs,
+        ..Default::default()
+    };
+    db.ingest_spans_as_role(vec![root_v2, child_v2], Some("org_writer"))
+        .expect("ingest p->q2 v2");
+
+    let check = |db: &TrajectDb, stage: &str| {
+        assert_eq!(
+            db.query("SELECT * FROM traces WHERE project_id = 'p'")
+                .unwrap()
+                .rows
+                .len(),
+            0,
+            "{stage}: SELECT * WHERE project_id = 'p' must be 0 after LWW rewrite"
+        );
+        assert_eq!(
+            db.query("SELECT trace_id FROM traces WHERE project_id = 'p'")
+                .unwrap()
+                .rows
+                .len(),
+            0,
+            "{stage}: SELECT trace_id WHERE project_id = 'p' must be 0 after LWW rewrite"
+        );
+        assert_eq!(
+            db.query("SELECT * FROM traces WHERE environment = 'env_p'")
+                .unwrap()
+                .rows
+                .len(),
+            0,
+            "{stage}: SELECT * WHERE environment = 'env_p' must be 0 after LWW rewrite"
+        );
+        let r_star = db
+            .query("SELECT * FROM traces WHERE project_id = 'q2'")
+            .unwrap();
+        assert_eq!(
+            r_star.rows.len(),
+            1,
+            "{stage}: SELECT * WHERE project_id = 'q2' must return rewritten trace"
+        );
+        assert_eq!(r_star.rows[0][0].as_str(), Some(tid_p.to_hex().as_str()));
+        let r_tid = db
+            .query("SELECT trace_id FROM traces WHERE project_id = 'q2'")
+            .unwrap();
+        assert_eq!(
+            r_tid.rows.len(),
+            1,
+            "{stage}: SELECT trace_id WHERE project_id = 'q2' must return rewritten trace"
+        );
+        let r_depth = db
+            .query("SELECT trace_id, max_depth FROM traces WHERE project_id = 'q2'")
+            .unwrap();
+        assert_eq!(
+            r_depth.rows.len(),
+            1,
+            "{stage}: SELECT trace_id, max_depth WHERE project_id = 'q2' must return rewritten trace"
+        );
+        let r_env = db
+            .query("SELECT * FROM traces WHERE environment = 'env_q2'")
+            .unwrap();
+        assert_eq!(r_env.rows.len(), 1);
+    };
+
+    check(&db, "mem+seg");
+    db.flush().expect("flush v2");
+    check(&db, "flushed");
+    drop(db);
+    let reopened = TrajectDb::open(DbConfig::new(&dir)).expect("reopen db");
+    check(&reopened, "reopened");
+
+    let _ = fs::remove_dir_all(&dir);
+}

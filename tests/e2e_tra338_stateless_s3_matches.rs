@@ -183,3 +183,101 @@ fn test_tra338_stateless_s3_matches_tokens_negation_reader_pod_and_lww_tombstone
         vec![vec![JsonValue::Int(5)]]
     );
 }
+
+
+#[test]
+fn stateless_traces_filter() {
+    let tmp = TempDir::new("traces_promoted");
+    let bucket_dir = tmp.0.join("bucket");
+    fs::create_dir_all(&bucket_dir).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
+
+    let writer_cfg = StatelessS3Config {
+        prefix: "traces-promoted-test".into(),
+        durability: StatelessDurability::Sync,
+        local_cache_dir: tmp.0.join("writer_cache"),
+        manifest_poll_ttl_ms: 0,
+        ..Default::default()
+    };
+    let writer = TrajectDb::open_stateless_s3(Arc::clone(&store), writer_cfg, None).unwrap();
+
+    let base_ns = 1_751_000_000_000_000_000u64;
+    let make_pair = |proj: Option<&str>, offset: u64| -> (TraceId, Vec<Span>) {
+        let tid = TraceId::new_random();
+        let root_id = SpanId::new_random();
+        let child_id = SpanId::new_random();
+        let mut attrs = BTreeMap::new();
+        if let Some(pv) = proj {
+            attrs.insert("project_id".into(), JsonValue::String(pv.into()));
+        }
+        let root = Span {
+            trace_id: tid,
+            span_id: root_id,
+            name: "root".into(),
+            kind: SpanKind::Llm,
+            start_ns: base_ns + offset,
+            end_ns: base_ns + offset + 10_000,
+            attributes: attrs.clone(),
+            ..Span::default()
+        };
+        let child = Span {
+            trace_id: tid,
+            span_id: child_id,
+            parent_span_id: Some(root_id),
+            name: "child".into(),
+            kind: SpanKind::Llm,
+            start_ns: base_ns + offset + 2_000,
+            end_ns: base_ns + offset + 8_000,
+            attributes: attrs,
+            ..Span::default()
+        };
+        (tid, vec![root, child])
+    };
+
+    let (tid_p, sp_p) = make_pair(Some("p"), 0);
+    let (_tid_q, sp_q) = make_pair(Some("q"), 100_000);
+    let (tid_none, sp_none) = make_pair(None, 200_000);
+    let mut all = Vec::new();
+    all.extend(sp_p);
+    all.extend(sp_q);
+    all.extend(sp_none);
+    writer.ingest_spans(all).unwrap();
+
+    let reader_cfg = StatelessS3Config {
+        prefix: "traces-promoted-test".into(),
+        durability: StatelessDurability::Sync,
+        local_cache_dir: tmp.0.join("reader_cache"),
+        manifest_poll_ttl_ms: 0,
+        ..Default::default()
+    };
+    let reader = TrajectDb::open_stateless_s3(Arc::clone(&store), reader_cfg, None).unwrap();
+
+    for (label, db) in [("writer", &writer), ("reader", &reader)] {
+        let r_star = db
+            .query("SELECT * FROM traces WHERE project_id = 'p'")
+            .unwrap();
+        assert_eq!(r_star.rows.len(), 1, "{label}: SELECT * WHERE project_id = 'p'");
+        assert_eq!(r_star.rows[0][0].as_str(), Some(tid_p.to_hex().as_str()));
+
+        let r_tid = db
+            .query("SELECT trace_id FROM traces WHERE project_id = 'p'")
+            .unwrap();
+        assert_eq!(r_tid.rows.len(), 1, "{label}: SELECT trace_id WHERE project_id = 'p'");
+        assert_eq!(r_tid.rows[0][0].as_str(), Some(tid_p.to_hex().as_str()));
+
+        let r_depth = db
+            .query("SELECT trace_id, max_depth FROM traces WHERE project_id = 'p'")
+            .unwrap();
+        assert_eq!(
+            r_depth.rows.len(),
+            1,
+            "{label}: SELECT trace_id, max_depth WHERE project_id = 'p'"
+        );
+
+        let r_null = db
+            .query("SELECT * FROM traces WHERE project_id IS NULL")
+            .unwrap();
+        assert_eq!(r_null.rows.len(), 1, "{label}: SELECT * WHERE project_id IS NULL");
+        assert_eq!(r_null.rows[0][0].as_str(), Some(tid_none.to_hex().as_str()));
+    }
+}

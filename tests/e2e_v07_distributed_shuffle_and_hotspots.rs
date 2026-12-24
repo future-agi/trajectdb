@@ -1900,3 +1900,167 @@ fn test_07_wave3_tdv_export_pagination_cold_tape_archival_and_catalog_masking() 
 
     let _ = fs::remove_dir_all(&base);
 }
+
+
+#[test]
+fn shards_filter_by_service() {
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+
+    let base = std::env::temp_dir().join(format!(
+        "trajectdb_shards_svc_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let base_ns = 1_745_000_000_000_000_000u64;
+
+    let mut ring = ConsistentHashRing::new(64);
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(base.join(format!("shard_{sid}")));
+        cfg.node_id = format!("shard-{sid}");
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("open shard db");
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn shard http");
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        servers.push(srv);
+    }
+
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0"))
+        .expect("spawn coordinator");
+
+    let make_pair = |uid: &str, svc: Option<&str>, offset: u64| -> (TraceId, Vec<Span>) {
+        let tid = TraceId::new_random();
+        let root_id = SpanId::new_random();
+        let child_id = SpanId::new_random();
+        let mut attrs = BTreeMap::new();
+        if let Some(s) = svc {
+            attrs.insert("service_name".into(), JsonValue::String(s.into()));
+        }
+        let root = Span {
+            trace_id: tid,
+            span_id: root_id,
+            user_id: uid.into(),
+            conversation_id: format!("conv_{uid}"),
+            name: "root".into(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: base_ns + offset,
+            end_ns: base_ns + offset + 10_000,
+            cost_usd: 0.05,
+            status: SpanStatus::Ok,
+            attributes: attrs.clone(),
+            ..Span::default()
+        };
+        let child = Span {
+            trace_id: tid,
+            span_id: child_id,
+            parent_span_id: Some(root_id),
+            user_id: uid.into(),
+            conversation_id: format!("conv_{uid}"),
+            name: "child".into(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: base_ns + offset + 2_000,
+            end_ns: base_ns + offset + 8_000,
+            cost_usd: 0.05,
+            status: SpanStatus::Ok,
+            attributes: attrs,
+            ..Span::default()
+        };
+        (tid, vec![root, child])
+    };
+
+    let (tid_p, sp_p) = make_pair("user_p", Some("svc_p"), 0);
+    let (tid_q, sp_q) = make_pair("user_q", Some("svc_q"), 100_000);
+    let (tid_none, sp_none) = make_pair("user_none", None, 200_000);
+
+    // Put traces on shard 0 and scores on shard 1 so cross-shard shuffle MUST run.
+    let mut s0_spans = Vec::new();
+    s0_spans.extend(sp_p);
+    s0_spans.extend(sp_none);
+    dbs[0].ingest_spans(s0_spans).unwrap();
+    dbs[0].flush().unwrap();
+
+    dbs[1].ingest_spans(sp_q).unwrap();
+    for (idx, (tid, name)) in [(0, (tid_p, "sc_p")), (1, (tid_q, "sc_q")), (2, (tid_none, "sc_none"))] {
+        dbs[1]
+            .put_score(EvalScore {
+                score_id: format!("sc_{idx}"),
+                trace_id: tid,
+                span_id: None,
+                name: name.into(),
+                value_num: Some(0.9),
+                value_bool: Some(true),
+                value_cat: None,
+                source: ScoreSource::LlmJudge,
+                evaluator_version: "v1".into(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: base_ns,
+                version_ns: base_ns,
+            })
+            .unwrap();
+    }
+    dbs[1].flush().unwrap();
+
+    // 1. Coordinator traces-scores join filtered by `service_name` (in WHERE and in ON).
+    for (label, sql) in [
+        (
+            "join WHERE t.service_name",
+            "SELECT t.trace_id, sc.name FROM traces t JOIN scores sc ON t.trace_id = sc.trace_id WHERE t.service_name = 'svc_p'",
+        ),
+        (
+            "join ON t.service_name",
+            "SELECT t.trace_id, sc.name FROM traces t JOIN scores sc ON t.trace_id = sc.trace_id AND t.service_name = 'svc_p'",
+        ),
+    ] {
+        let body = format!("{{\"query\":{}}}", JsonValue::String(sql.into()).to_canonical_string());
+        let (st, resp) = http_call_headers(
+            &coord.addr,
+            "POST",
+            "/api/v1/query",
+            &[],
+            Some(body.as_bytes()),
+        );
+        assert_eq!(st, 200, "{label}: {}", String::from_utf8_lossy(&resp));
+        let parsed = json::parse(std::str::from_utf8(&resp).unwrap()).unwrap();
+        let rows = parsed.get("rows").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(rows.len(), 1, "{label}: expected 1 row, got {rows:?}");
+        assert_eq!(
+            rows[0].get("trace_id").and_then(|v| v.as_str()),
+            Some(tid_p.to_hex().as_str())
+        );
+        assert_eq!(rows[0].get("name").and_then(|v| v.as_str()), Some("sc_p"));
+    }
+
+    // 2. Coordinator cross-shard `users` query filtered by `service_name` (bare and qualified).
+    for (label, sql) in [
+        ("users bare service_name", "SELECT user_id FROM users WHERE service_name = 'svc_p'"),
+        ("users qualified service_name", "SELECT u.user_id FROM users u WHERE u.service_name = 'svc_p'"),
+    ] {
+        let body = format!("{{\"query\":{}}}", JsonValue::String(sql.into()).to_canonical_string());
+        let (st, resp) = http_call_headers(
+            &coord.addr,
+            "POST",
+            "/api/v1/query",
+            &[],
+            Some(body.as_bytes()),
+        );
+        assert_eq!(st, 200, "{label}: {}", String::from_utf8_lossy(&resp));
+        let parsed = json::parse(std::str::from_utf8(&resp).unwrap()).unwrap();
+        let rows = parsed.get("rows").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(rows.len(), 1, "{label}: expected 1 row, got {rows:?}");
+        assert_eq!(rows[0].get("user_id").and_then(|v| v.as_str()), Some("user_p"));
+    }
+
+    drop(coord);
+    drop(servers);
+    drop(dbs);
+    let _ = fs::remove_dir_all(&base);
+}
