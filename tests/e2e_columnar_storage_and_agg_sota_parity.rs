@@ -1691,3 +1691,161 @@ fn variant_column_selects_exact_fit_member_before_first_kind() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn variant_level2_snapshot_export_and_node_local_rewrites_preserve_declared_order() {
+    let dir = temp_dir("variant_l2_snap_and_rewrites");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 1. Snapshot export (`stream_snapshot_chunks_at_level` + `export_state_bytes_with_internal_floats`)
+    //    on an evolved segment (`Int64` -> `Variant(UInt8, Int64)`): level 2 must coerce `300`
+    //    using declared-order `UInt8` clamping (`255`), while level 3 selects exact-fit `Int64`
+    //    (`300`).
+    db.query("CREATE TABLE v_ev_exp (id Int64, x Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO v_ev_exp VALUES (1, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_exp").unwrap();
+    db.query("ALTER TABLE v_ev_exp MODIFY COLUMN x Variant(UInt8, Int64)")
+        .unwrap();
+
+    let extract_exported_x = |chunks: &[String]| -> i64 {
+        for c in chunks {
+            let v = trajectdb::codec::json::parse(c).unwrap();
+            if v.get("table").and_then(|t| t.as_str()) == Some("v_ev_exp")
+                && let Some(rows) = v.get("rows").and_then(|r| r.as_array())
+                && let Some(first) = rows.first()
+            {
+                return first
+                    .get("data")
+                    .and_then(|d| d.get("x"))
+                    .and_then(|x| x.as_i64())
+                    .expect("exported x must be Int");
+            }
+        }
+        panic!("v_ev_exp row chunk not found in {chunks:?}");
+    };
+
+    let mut l2_chunks = Vec::new();
+    db.custom_tables()
+        .stream_snapshot_chunks_at_level(64 * 1024, 2, |c| {
+            l2_chunks.push(c);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        extract_exported_x(&l2_chunks),
+        255,
+        "level-2 snapshot export must preserve declared-order Variant clamping"
+    );
+
+    let mut l3_chunks = Vec::new();
+    db.custom_tables()
+        .stream_snapshot_chunks_at_level(64 * 1024, 3, |c| {
+            l3_chunks.push(c);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        extract_exported_x(&l3_chunks),
+        300,
+        "level-3 snapshot export must use exact-fit Variant dispatch"
+    );
+
+    let state_bytes = db
+        .custom_tables()
+        .export_state_bytes_with_internal_floats(false)
+        .unwrap();
+    let state_json =
+        trajectdb::codec::json::parse(std::str::from_utf8(&state_bytes).unwrap()).unwrap();
+    let exported_state_x = state_json
+        .get("tables")
+        .and_then(|t| t.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|e| e.get("schema").and_then(|s| s.get("name")).and_then(|n| n.as_str()) == Some("v_ev_exp"))
+        })
+        .and_then(|e| e.get("rows"))
+        .and_then(|r| r.as_array())
+        .and_then(|rows| rows.first())
+        .and_then(|r| r.get("data"))
+        .and_then(|d| d.get("x"))
+        .and_then(|x| x.as_i64())
+        .expect("exported state x must be Int");
+    assert_eq!(
+        exported_state_x, 255,
+        "legacy export_state_bytes_with_internal_floats must preserve declared-order Variant clamping"
+    );
+
+    // 2. Node-local `compact_table`, `upgrade_to_tde_key_ring`, and encrypted `RENAME TABLE`
+    //    outside `ApplyLevelScope` on a shard at apply level 2 must preserve level-2 Variant
+    //    clamping during segment-evolution rewrites.
+    db.custom_tables().set_shard_apply_level(0, 2);
+
+    db.query("CREATE TABLE v_ev_cmp (id Int64, x Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO v_ev_cmp VALUES (1, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_cmp").unwrap();
+    db.query("ALTER TABLE v_ev_cmp MODIFY COLUMN x Variant(UInt8, Int64)")
+        .unwrap();
+    db.query("INSERT INTO v_ev_cmp VALUES (2, 42)").unwrap();
+    db.custom_tables().flush_table("v_ev_cmp").unwrap();
+    db.custom_tables().compact_table("v_ev_cmp").unwrap();
+    let cmp_rows = db
+        .query("SELECT id, x FROM v_ev_cmp ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        cmp_rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Int(255)],
+            vec![JsonValue::Int(2), JsonValue::Int(42)],
+        ],
+        "node-local compact_table on level-2 shard must preserve declared-order Variant clamping"
+    );
+
+    db.query("CREATE TABLE v_ev_tde (id Int64, x Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO v_ev_tde VALUES (1, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_tde").unwrap();
+    db.query("ALTER TABLE v_ev_tde MODIFY COLUMN x Variant(UInt8, Int64)")
+        .unwrap();
+    db.custom_tables()
+        .upgrade_to_tde_key_ring(|| {
+            Ok(trajectdb::crypto::aead::KeyRing::new(
+                1,
+                trajectdb::crypto::aead::derive_key_from_secret("variant-l2-tde-test"),
+            ))
+        })
+        .unwrap();
+    let tde_rows = db
+        .query("SELECT id, x FROM v_ev_tde ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        tde_rows,
+        vec![vec![JsonValue::Int(1), JsonValue::Int(255)]],
+        "node-local upgrade_to_tde_key_ring on level-2 shard must preserve declared-order Variant clamping"
+    );
+
+    db.query("CREATE TABLE v_ev_ren (id Int64, x Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO v_ev_ren VALUES (1, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_ren").unwrap();
+    db.query("ALTER TABLE v_ev_ren MODIFY COLUMN x Variant(UInt8, Int64)")
+        .unwrap();
+    db.query("RENAME TABLE v_ev_ren TO v_ev_ren2").unwrap();
+    let ren_rows = db
+        .query("SELECT id, x FROM v_ev_ren2 ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        ren_rows,
+        vec![vec![JsonValue::Int(1), JsonValue::Int(255)]],
+        "encrypted RENAME TABLE on level-2 shard must preserve declared-order Variant clamping"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

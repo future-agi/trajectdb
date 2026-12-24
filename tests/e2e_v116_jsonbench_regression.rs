@@ -825,3 +825,189 @@ fn json_path_object_segment_not_treated_as_null_after_flush() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn json_shred_node_local_flush_compact_ndjson_and_snapshot_import_respect_shard_apply_level() {
+    let dir = temp_test_dir("json_shred_node_local_l2");
+    let db = open_db(&dir, None);
+    // Simulate a Multi-Raft node whose shard 0 is still at apply level 2, running maintenance
+    // paths OUTSIDE any `ApplyLevelScope`.
+    db.custom_tables().set_shard_apply_level(0, 2);
+
+    // 1. Node-local flush_table outside ApplyLevelScope.
+    db.query("CREATE TABLE t_obj_l2_flush (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t_obj_l2_flush VALUES (1, '{\"args\":\"x\"}')")
+        .unwrap();
+    db.custom_tables().flush_table("t_obj_l2_flush").unwrap();
+    db.query(
+        "INSERT INTO t_obj_l2_flush VALUES (2, '{\"args\":{\"q\":1}}'), (3, '{\"other\":9}')",
+    )
+    .unwrap();
+    db.custom_tables().flush_table("t_obj_l2_flush").unwrap();
+
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_flush")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            1,
+            "node-local flush on level-2 shard must preserve pre-level-3 Bloom behavior"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_flush")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            2,
+            "level-3 read must recover object-valued args on level-2 flushed segment"
+        );
+    }
+
+    // 2. Node-local compact_table outside ApplyLevelScope (time-partitioned so scalar and object
+    //    partitions remain distinct segments across compaction rewrite).
+    db.query(
+        "CREATE TABLE t_obj_l2_cmp (id Int64, ts DateTime, payload JSON) \
+         ENGINE = MergeTree PARTITION BY toStartOfHour(ts) ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO t_obj_l2_cmp VALUES (1, 0, '{\"args\":\"x\"}')")
+        .unwrap();
+    db.custom_tables().flush_table("t_obj_l2_cmp").unwrap();
+    db.query("INSERT INTO t_obj_l2_cmp VALUES (2, 3600, '{\"args\":{\"q\":1}}')")
+        .unwrap();
+    db.custom_tables().flush_table("t_obj_l2_cmp").unwrap();
+    db.query("INSERT INTO t_obj_l2_cmp VALUES (3, 3600, '{\"other\":9}')")
+        .unwrap();
+    db.custom_tables().flush_table("t_obj_l2_cmp").unwrap();
+    db.custom_tables().compact_table("t_obj_l2_cmp").unwrap();
+
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_cmp")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            1,
+            "node-local compact_table on level-2 shard must preserve pre-level-3 Bloom behavior"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_cmp")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            2,
+            "level-3 read must count both partitions after level-2 compaction"
+        );
+    }
+
+    // 3. Node-local ingest_ndjson_json_column_no_wal outside ApplyLevelScope.
+    db.query("CREATE TABLE t_obj_l2_ndjson (payload JSON) ENGINE = MergeTree")
+        .unwrap();
+    let s1: [&[u8]; 1] = [br#"{"args":"x"}"#];
+    let s2: [&[u8]; 2] = [br#"{"args":{"q":1}}"#, br#"{"other":9}"#];
+    db.ingest_ndjson_json_column_no_wal("t_obj_l2_ndjson", "payload", &s1)
+        .unwrap();
+    db.ingest_ndjson_json_column_no_wal("t_obj_l2_ndjson", "payload", &s2)
+        .unwrap();
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_ndjson")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            1,
+            "node-local NDJSON ingest on level-2 shard must preserve pre-level-3 Bloom behavior"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_ndjson")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            2,
+            "level-3 read must count both segments after level-2 NDJSON ingest"
+        );
+    }
+
+    // 4. Node-local import_snapshot_chunk_bytes into a level-2 store outside ApplyLevelScope:
+    //    import one chunk with scalar `args` and a second chunk with object `args`.
+    let dir_imp = temp_test_dir("json_shred_node_local_l2_imp");
+    let db_imp = open_db(&dir_imp, None);
+    db_imp.custom_tables().set_shard_apply_level(0, 2);
+
+    let mut exported_chunks: Vec<String> = Vec::new();
+    db.custom_tables()
+        .stream_snapshot_chunks_at_level(64 * 1024, 2, |chunk| {
+            exported_chunks.push(chunk);
+            Ok(())
+        })
+        .unwrap();
+    let reset_chunk = exported_chunks
+        .iter()
+        .find(|c| c.contains(r#""reset":true"#))
+        .expect("reset chunk")
+        .clone();
+    db_imp
+        .custom_tables()
+        .import_snapshot_chunk_bytes(reset_chunk.as_bytes())
+        .unwrap();
+    let chunk_scalar = r#"{"v":2,"table":"t_obj_l2_flush","rows":[{"write_seq":1,"data":{"id":1,"payload":{"args":"x"}}}]}"#;
+    let chunk_object = r#"{"v":2,"table":"t_obj_l2_flush","rows":[{"write_seq":2,"data":{"id":2,"payload":{"args":{"q":1}}}},{"write_seq":3,"data":{"id":3,"payload":{"other":9}}}]}"#;
+    db_imp
+        .custom_tables()
+        .import_snapshot_chunk_bytes(chunk_scalar.as_bytes())
+        .unwrap();
+    db_imp
+        .custom_tables()
+        .import_snapshot_chunk_bytes(chunk_object.as_bytes())
+        .unwrap();
+
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let cnt = db_imp
+            .query("SELECT count(payload.args) FROM t_obj_l2_flush")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            1,
+            "import_snapshot_chunk_bytes on level-2 shard must preserve pre-level-3 Bloom behavior"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let cnt = db_imp
+            .query("SELECT count(payload.args) FROM t_obj_l2_flush")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            2,
+            "level-3 read must recover object-valued args after level-2 snapshot chunk import"
+        );
+    }
+
+    drop(db_imp);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir_imp);
+    let _ = fs::remove_dir_all(&dir);
+}

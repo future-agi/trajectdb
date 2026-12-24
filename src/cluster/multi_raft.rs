@@ -11066,14 +11066,27 @@ impl ShardRaftGroup {
                     .add_part(p.as_bytes())?;
             }
         }
+        let legacy_json_shred =
+            apply_level < crate::cluster::apply_level::LEVEL_JSON_SHRED_ALT_SPELLING_AND_OBJ;
+        let legacy_variant =
+            apply_level < crate::cluster::apply_level::LEVEL_VARIANT_EXACT_FIT_DISPATCH;
         if let Some(ref ct_json) = part.custom_tables_json {
-            let remap = self
-                .db
-                .custom_tables()
-                .import_state_bytes_with_id_remap_and_internal_floats(
-                    ct_json.as_bytes(),
-                    use_internal_floats,
-                )?;
+            let remap = crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                legacy_json_shred,
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || {
+                            self.db
+                                .custom_tables()
+                                .import_state_bytes_with_id_remap_and_internal_floats(
+                                    ct_json.as_bytes(),
+                                    use_internal_floats,
+                                )
+                        },
+                    )
+                },
+            )?;
             if !remap.is_empty() && import.dict_json_installed {
                 self.db
                     .dictionaries()
@@ -11083,14 +11096,22 @@ impl ShardRaftGroup {
             self.db.bump_data_generation();
         }
         if let Some(ref ct_chunk) = part.custom_tables_chunk_json {
-            if let Some(remap) = self
-                .db
-                .custom_tables()
-                .import_snapshot_chunk_bytes_with_id_remap_and_internal_floats(
-                    ct_chunk.as_bytes(),
-                    use_internal_floats,
-                )?
-            {
+            if let Some(remap) = crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                legacy_json_shred,
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || {
+                            self.db
+                                .custom_tables()
+                                .import_snapshot_chunk_bytes_with_id_remap_and_internal_floats(
+                                    ct_chunk.as_bytes(),
+                                    use_internal_floats,
+                                )
+                        },
+                    )
+                },
+            )? {
                 if !remap.is_empty() && import.dict_json_installed {
                     self.db
                         .dictionaries()
@@ -11342,12 +11363,26 @@ impl ShardRaftGroup {
         }
         let mut table_id_remap = HashMap::new();
         if let Some(ref ct_json) = snap.custom_tables_json {
-            table_id_remap = self
-                .db
-                .custom_tables()
-                .import_state_bytes_with_id_remap_and_internal_floats(
-                    ct_json.as_bytes(),
-                    use_internal_floats,
+            let legacy_json_shred =
+                snap_apply_level < crate::cluster::apply_level::LEVEL_JSON_SHRED_ALT_SPELLING_AND_OBJ;
+            let legacy_variant =
+                snap_apply_level < crate::cluster::apply_level::LEVEL_VARIANT_EXACT_FIT_DISPATCH;
+            table_id_remap =
+                crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                    legacy_json_shred,
+                    || {
+                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                            legacy_variant,
+                            || {
+                                self.db
+                                    .custom_tables()
+                                    .import_state_bytes_with_id_remap_and_internal_floats(
+                                        ct_json.as_bytes(),
+                                        use_internal_floats,
+                                    )
+                            },
+                        )
+                    },
                 )?;
             self.db.bump_data_generation();
         }

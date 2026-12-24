@@ -2115,7 +2115,17 @@ impl CustomTableStore {
         // Phase 1: Acquire write lock to validate, flush any buffered memtable rows so no
         // `.ctseg` segment is registered with `next_write_seq` above unflushed WAL rows (`TRA-37`),
         // and reserve `(seg_id, write_seq)`.
-        let (actual_table, schema, target_ci, seg_id, start_seq, end_seq, table_dir, profile) = {
+        let (
+            actual_table,
+            schema,
+            target_ci,
+            seg_id,
+            start_seq,
+            end_seq,
+            table_dir,
+            profile,
+            legacy_jshred,
+        ) = {
             let lease = self.tables.lease(table, true)?;
             let mut guard = lease.edit(table)?;
             let state = &mut *guard;
@@ -2169,6 +2179,7 @@ impl CustomTableStore {
             let end_seq = start_seq.saturating_add(row_count as u64);
             state.next_seq = end_seq;
             let table_dir = self.table_dir(&actual_table);
+            let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
             (
                 actual_table,
                 state.schema.clone(),
@@ -2178,6 +2189,7 @@ impl CustomTableStore {
                 end_seq,
                 table_dir,
                 self.compression_profile(),
+                legacy_jshred,
             )
         };
 
@@ -2261,89 +2273,96 @@ impl CustomTableStore {
         let mut node_seen_gen = vec![0u64; trie.nodes.len()];
         let mut str_scratch = Vec::with_capacity(256);
 
-        for (row_idx, &line) in lines.iter().enumerate() {
-            if std::str::from_utf8(line).is_err() {
-                return Err(DbError::InvalidArgument(format!(
-                    "invalid UTF-8 in NDJSON line at row {row_idx}"
-                )));
-            }
-            let mut pos = 0usize;
-            skip_ws(line, &mut pos);
-            if pos >= line.len() {
-                return Err(DbError::InvalidArgument(format!(
-                    "empty NDJSON line at row {row_idx}"
-                )));
-            }
-            match line[pos] {
-                b'{' => {
-                    parent_non_null += 1;
-                    let len_pos = residual_raw.len();
-                    residual_raw.extend_from_slice(&0u32.to_le_bytes());
-                    let row_gen = (row_idx as u64) + 1;
-                    shred_ndjson_obj_streaming(
-                        line,
-                        &mut pos,
-                        &trie,
-                        0,
-                        FNV_OFFSET_64,
-                        0,
-                        row_idx,
-                        row_gen,
-                        false,
-                        &mut residual_raw,
-                        &mut bufs,
-                        &mut overflows,
-                        &mut res_bloom,
-                        &mut node_seen_gen,
-                        &mut key_scratch,
-                        &mut str_scratch,
-                    )?;
-                    skip_ws(line, &mut pos);
-                    if pos != line.len() {
+        crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+            legacy_jshred,
+            || -> Result<()> {
+                for (row_idx, &line) in lines.iter().enumerate() {
+                    if std::str::from_utf8(line).is_err() {
                         return Err(DbError::InvalidArgument(format!(
-                            "trailing bytes after JSON object at row {row_idx}"
+                            "invalid UTF-8 in NDJSON line at row {row_idx}"
                         )));
                     }
-                    let res_len = residual_raw.len() - len_pos - 4;
-                    let res_len_u32 = u32::try_from(res_len).map_err(|_| {
-                        DbError::InvalidArgument("residual JSON row overflows u32".into())
-                    })?;
-                    residual_raw[len_pos..len_pos + 4].copy_from_slice(&res_len_u32.to_le_bytes());
-                }
-                b'n' if line.get(pos..pos + 4) == Some(b"null") => {
-                    pos += 4;
+                    let mut pos = 0usize;
                     skip_ws(line, &mut pos);
-                    if pos != line.len() {
+                    if pos >= line.len() {
                         return Err(DbError::InvalidArgument(format!(
-                            "trailing bytes after null at row {row_idx}"
+                            "empty NDJSON line at row {row_idx}"
                         )));
                     }
-                    residual_raw.extend_from_slice(&0u32.to_le_bytes());
-                }
-                _ => {
-                    let (vs, ve) = skip_json_value_and_bloom(
-                        line,
-                        &mut pos,
-                        0,
-                        JSON_SHRED_MAX_DEPTH,
-                        0,
-                        None,
-                    )?;
-                    skip_ws(line, &mut pos);
-                    if pos != line.len() {
-                        return Err(DbError::InvalidArgument(format!(
-                            "trailing bytes after JSON value at row {row_idx}"
-                        )));
+                    match line[pos] {
+                        b'{' => {
+                            parent_non_null += 1;
+                            let len_pos = residual_raw.len();
+                            residual_raw.extend_from_slice(&0u32.to_le_bytes());
+                            let row_gen = (row_idx as u64) + 1;
+                            shred_ndjson_obj_streaming(
+                                line,
+                                &mut pos,
+                                &trie,
+                                0,
+                                FNV_OFFSET_64,
+                                0,
+                                row_idx,
+                                row_gen,
+                                false,
+                                &mut residual_raw,
+                                &mut bufs,
+                                &mut overflows,
+                                &mut res_bloom,
+                                &mut node_seen_gen,
+                                &mut key_scratch,
+                                &mut str_scratch,
+                            )?;
+                            skip_ws(line, &mut pos);
+                            if pos != line.len() {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "trailing bytes after JSON object at row {row_idx}"
+                                )));
+                            }
+                            let res_len = residual_raw.len() - len_pos - 4;
+                            let res_len_u32 = u32::try_from(res_len).map_err(|_| {
+                                DbError::InvalidArgument("residual JSON row overflows u32".into())
+                            })?;
+                            residual_raw[len_pos..len_pos + 4]
+                                .copy_from_slice(&res_len_u32.to_le_bytes());
+                        }
+                        b'n' if line.get(pos..pos + 4) == Some(b"null") => {
+                            pos += 4;
+                            skip_ws(line, &mut pos);
+                            if pos != line.len() {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "trailing bytes after null at row {row_idx}"
+                                )));
+                            }
+                            residual_raw.extend_from_slice(&0u32.to_le_bytes());
+                        }
+                        _ => {
+                            let (vs, ve) = skip_json_value_and_bloom(
+                                line,
+                                &mut pos,
+                                0,
+                                JSON_SHRED_MAX_DEPTH,
+                                0,
+                                None,
+                            )?;
+                            skip_ws(line, &mut pos);
+                            if pos != line.len() {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "trailing bytes after JSON value at row {row_idx}"
+                                )));
+                            }
+                            parent_non_null += 1;
+                            let vlen = u32::try_from(ve - vs).map_err(|_| {
+                                DbError::InvalidArgument("JSON value overflows u32".into())
+                            })?;
+                            residual_raw.extend_from_slice(&vlen.to_le_bytes());
+                            residual_raw.extend_from_slice(&line[vs..ve]);
+                        }
                     }
-                    parent_non_null += 1;
-                    let vlen = u32::try_from(ve - vs).map_err(|_| {
-                        DbError::InvalidArgument("JSON value overflows u32".into())
-                    })?;
-                    residual_raw.extend_from_slice(&vlen.to_le_bytes());
-                    residual_raw.extend_from_slice(&line[vs..ve]);
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
 
         // Encode `WRITE_SEQ_COL_ID`, parent residual block, any default columns, and all promoted
         // sub-columns in parallel!

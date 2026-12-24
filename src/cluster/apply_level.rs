@@ -1162,6 +1162,40 @@ pub(crate) fn with_worker_legacy_relational_type_coercion<R>(
     f()
 }
 
+/// Run `f` with this thread's [`legacy_variant_exact_fit_dispatch_active`] worker flag set to
+/// `legacy`, restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_legacy_variant_exact_fit_dispatch<R>(
+    legacy: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_VARIANT_EXACT_FIT_DISPATCH.with(|c| c.set(self.0));
+        }
+    }
+    let _restore =
+        Restore(WORKER_LEGACY_VARIANT_EXACT_FIT_DISPATCH.with(|c| c.replace(legacy)));
+    f()
+}
+
+/// Run `f` with this thread's [`legacy_json_shred_alt_spelling_and_obj_active`] worker flag set
+/// to `legacy`, restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_legacy_json_shred_alt_spelling_and_obj<R>(
+    legacy: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_JSON_SHRED_ALT_SPELLING_AND_OBJ.with(|c| c.set(self.0));
+        }
+    }
+    let _restore =
+        Restore(WORKER_LEGACY_JSON_SHRED_ALT_SPELLING_AND_OBJ.with(|c| c.replace(legacy)));
+    f()
+}
+
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
 /// replicated-apply state) so unrelated worker-side gates remain unchanged at level 1.
 #[inline]

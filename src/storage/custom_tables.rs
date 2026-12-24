@@ -18234,9 +18234,15 @@ impl CustomTableStore {
                 continue;
             };
             let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(&snap);
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(&snap);
             let rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
-                || read_all_rows_evolved_locked(&snap, true, old_kr.as_ref()),
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || read_all_rows_evolved_locked(&snap, true, old_kr.as_ref()),
+                    )
+                },
             )?;
             snapshots.push((
                 tname.clone(),
@@ -18321,10 +18327,16 @@ impl CustomTableStore {
             let (rows, was_clean, was_clean_l2) = if TdeTableVersion::of(&cur) != snap_info.version
             {
                 let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(&cur);
+                let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(&cur);
                 let fresh_rows =
                     crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                         legacy_coercion,
-                        || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                            )
+                        },
                     )?;
                 (fresh_rows, cur.clean_deduped, cur.clean_deduped_level2)
             } else {
@@ -18472,10 +18484,17 @@ impl CustomTableStore {
                         };
                         let legacy_coercion =
                             self.node_local_legacy_relational_coercion_for_table(&cur);
+                        let legacy_variant =
+                            self.node_local_legacy_variant_exact_fit_for_table(&cur);
                         let fresh_rows =
                             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                                 legacy_coercion,
-                                || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                                || {
+                                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                        legacy_variant,
+                                        || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                                    )
+                                },
                             )?;
                         let was_clean = cur.clean_deduped;
                         let was_clean_l2 = cur.clean_deduped_level2;
@@ -36161,14 +36180,24 @@ impl CustomTableStore {
                         let meta = match crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                             self.node_local_legacy_relational_coercion_for_table(state),
                             || {
-                                write_ctseg_file_with_profile(
-                                    &new_path,
-                                    new_id,
-                                    &state.schema,
-                                    &out_rows,
-                                    next_seq,
-                                    kr.as_ref(),
-                                    self.compression_profile(),
+                                crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                                    self.node_local_legacy_json_shred_for_table(state),
+                                    || {
+                                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                            self.node_local_legacy_variant_exact_fit_for_table(state),
+                                            || {
+                                                write_ctseg_file_with_profile(
+                                                    &new_path,
+                                                    new_id,
+                                                    &state.schema,
+                                                    &out_rows,
+                                                    next_seq,
+                                                    kr.as_ref(),
+                                                    self.compression_profile(),
+                                                )
+                                            },
+                                        )
+                                    },
                                 )
                             },
                         ) {
@@ -36597,7 +36626,17 @@ impl CustomTableStore {
             st.clean_deduped_level2 = state.clean_deduped_level2;
             st.applied_raft_indices = state.applied_raft_indices.clone();
             st.applied_raft_steps = state.applied_raft_steps.clone();
-            let rows = read_all_rows_evolved_locked(state, true, kr.as_ref())?;
+            let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
+            let rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                legacy_coercion,
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || read_all_rows_evolved_locked(state, true, kr.as_ref()),
+                    )
+                },
+            )?;
             let committed = self
                 .replace_all_data_in_dir_locked(
                     new_name,
@@ -36952,11 +36991,11 @@ impl CustomTableStore {
         }
     }
 
-    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+    fn shard_apply_level_below(&self, shard_id: u32, min_level: u32) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && let Some(&lvl) = levels.get(&shard_id)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
         }
         let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
         let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
@@ -36968,9 +37007,55 @@ impl CustomTableStore {
                 .join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE)
         }) && let Ok(Some(lvl)) = crate::cluster::apply_level::load_apply_level_state(&state_path)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
         }
         true
+    }
+
+    fn store_wide_apply_level_below(&self, min_level: u32) -> bool {
+        if let Ok(levels) = self.shard_apply_levels.read()
+            && !levels.is_empty()
+        {
+            return levels.values().any(|&lvl| lvl < min_level);
+        }
+        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+            return false;
+        }
+        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
+            return true;
+        };
+        let Ok(entries) = fs::read_dir(&mr_dir) else {
+            return true;
+        };
+        let mut saw_shard = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("shard_") {
+                continue;
+            }
+            saw_shard = true;
+            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                Ok(Some(lvl)) if lvl >= min_level => {}
+                _ => return true,
+            }
+        }
+        !saw_shard
+    }
+
+    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+        self.shard_apply_level_below(
+            shard_id,
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
     }
 
     /// Returns `true` when a node-local maintenance rewrite (`flush_state_locked`,
@@ -37007,45 +37092,90 @@ impl CustomTableStore {
     }
 
     fn node_local_legacy_relational_coercion_store_wide(&self) -> bool {
-        if let Ok(levels) = self.shard_apply_levels.read()
-            && !levels.is_empty()
-        {
-            return levels
-                .values()
-                .any(|&lvl| lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION);
+        self.store_wide_apply_level_below(
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
+    }
+
+    /// Returns `true` when a node-local segment write (`flush_state_locked`, compaction, TDE
+    /// rewrite, snapshot chunk import, or NDJSON ingest) on `state` must preserve pre-level-3
+    /// shredded JSON residual Bloom behavior.
+    fn node_local_legacy_json_shred_for_table(&self, state: &TableState) -> bool {
+        if crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active() {
+            return true;
         }
-        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
-        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
-        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
             return false;
         }
-        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
-            return true;
-        };
-        let Ok(entries) = fs::read_dir(&mr_dir) else {
-            return true;
-        };
-        let mut saw_shard = false;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("shard_") {
-                continue;
-            }
-            saw_shard = true;
-            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
-            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
-                Ok(Some(lvl))
-                    if lvl >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION => {}
-                _ => return true,
-            }
+        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
+            return state
+                .applied_raft_indices
+                .keys()
+                .chain(state.applied_raft_steps.keys())
+                .any(|&sid| {
+                    self.shard_apply_level_below(
+                        sid,
+                        crate::cluster::apply_level::LEVEL_JSON_SHRED_ALT_SPELLING_AND_OBJ,
+                    )
+                });
         }
-        !saw_shard
+        self.node_local_legacy_json_shred_store_wide()
+    }
+
+    fn node_local_legacy_json_shred_store_wide(&self) -> bool {
+        if crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        self.store_wide_apply_level_below(
+            crate::cluster::apply_level::LEVEL_JSON_SHRED_ALT_SPELLING_AND_OBJ,
+        )
+    }
+
+    /// Returns `true` when a node-local segment-evolution read/rewrite on `state` must preserve
+    /// pre-level-3 declared-order `Variant` member dispatch.
+    fn node_local_legacy_variant_exact_fit_for_table(&self, state: &TableState) -> bool {
+        if crate::cluster::apply_level::legacy_variant_exact_fit_dispatch_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
+            return state
+                .applied_raft_indices
+                .keys()
+                .chain(state.applied_raft_steps.keys())
+                .any(|&sid| {
+                    self.shard_apply_level_below(
+                        sid,
+                        crate::cluster::apply_level::LEVEL_VARIANT_EXACT_FIT_DISPATCH,
+                    )
+                });
+        }
+        self.node_local_legacy_variant_exact_fit_store_wide()
+    }
+
+    fn node_local_legacy_variant_exact_fit_store_wide(&self) -> bool {
+        if crate::cluster::apply_level::legacy_variant_exact_fit_dispatch_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        self.store_wide_apply_level_below(
+            crate::cluster::apply_level::LEVEL_VARIANT_EXACT_FIT_DISPATCH,
+        )
     }
 
     /// Compact `table` with explicit TTL and delete-row options.
@@ -37345,16 +37475,22 @@ impl CustomTableStore {
         verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
         check_shutdown()?;
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
         let all_rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
             legacy_coercion,
             || {
-                read_all_rows_evolved_projected_locked_cancellable(
-                    state,
-                    required_compact_cols.as_ref(),
-                    true,
-                    true,
-                    kr.as_ref(),
-                    shutdown_cancel,
+                crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                    legacy_variant,
+                    || {
+                        read_all_rows_evolved_projected_locked_cancellable(
+                            state,
+                            required_compact_cols.as_ref(),
+                            true,
+                            true,
+                            kr.as_ref(),
+                            shutdown_cancel,
+                        )
+                    },
                 )
             },
         )?;
@@ -37371,12 +37507,17 @@ impl CustomTableStore {
                 crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                     legacy_coercion,
                     || {
-                        resolve_engine_final_for_compaction_cancellable(
-                            &all_rows,
-                            &state.schema,
-                            &state.col_types,
-                            opts.keep_delete_rows,
-                            shutdown_cancel,
+                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                            legacy_variant,
+                            || {
+                                resolve_engine_final_for_compaction_cancellable(
+                                    &all_rows,
+                                    &state.schema,
+                                    &state.col_types,
+                                    opts.keep_delete_rows,
+                                    shutdown_cancel,
+                                )
+                            },
                         )
                     },
                 )?
@@ -38778,38 +38919,53 @@ impl CustomTableStore {
         };
 
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
+        let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
         let merged_cols: Option<Vec<MergedColOut>> =
             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
-                || -> Result<Option<Vec<MergedColOut>>> {
-                    if cols_slice.len() >= 2 {
-                        let cap_workers = if total_rows >= 2_000_000 {
-                            4
-                        } else {
-                            cols_slice.len()
-                        };
-                        let workers = ct_worker_count().min(cols_slice.len()).min(cap_workers);
-                        let results = run_scoped_map(workers, cols_slice.len(), |idx| {
-                            merge_one_col(&cols_slice[idx])
-                        });
-                        let mut out = Vec::with_capacity(cols_slice.len());
-                        for item in results {
-                            let Some(triple) = item? else {
-                                return Ok(None);
-                            };
-                            out.push(triple);
-                        }
-                        Ok(Some(out))
-                    } else {
-                        let mut out = Vec::with_capacity(cols_slice.len());
-                        for col in cols_slice {
-                            let Some(triple) = merge_one_col(col)? else {
-                                return Ok(None);
-                            };
-                            out.push(triple);
-                        }
-                        Ok(Some(out))
-                    }
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                        legacy_jshred,
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || -> Result<Option<Vec<MergedColOut>>> {
+                                    if cols_slice.len() >= 2 {
+                                        let cap_workers = if total_rows >= 2_000_000 {
+                                            4
+                                        } else {
+                                            cols_slice.len()
+                                        };
+                                        let workers = ct_worker_count()
+                                            .min(cols_slice.len())
+                                            .min(cap_workers);
+                                        let results =
+                                            run_scoped_map(workers, cols_slice.len(), |idx| {
+                                                merge_one_col(&cols_slice[idx])
+                                            });
+                                        let mut out = Vec::with_capacity(cols_slice.len());
+                                        for item in results {
+                                            let Some(triple) = item? else {
+                                                return Ok(None);
+                                            };
+                                            out.push(triple);
+                                        }
+                                        Ok(Some(out))
+                                    } else {
+                                        let mut out = Vec::with_capacity(cols_slice.len());
+                                        for col in cols_slice {
+                                            let Some(triple) = merge_one_col(col)? else {
+                                                return Ok(None);
+                                            };
+                                            out.push(triple);
+                                        }
+                                        Ok(Some(out))
+                                    }
+                                },
+                            )
+                        },
+                    )
                 },
             )?;
         let Some(merged_cols) = merged_cols else {
@@ -39672,10 +39828,16 @@ impl CustomTableStore {
         for name in names {
             let st = &guard[name];
             // Keep the unversioned state-object encoding identical to earlier builds (legacy
-            // segment-evolution coercion and no `non_finite_floats` side list).
+            // segment-evolution coercion, legacy Variant dispatch, and no `non_finite_floats`
+            // side list).
             let all_rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 true,
-                || read_all_rows_evolved_locked(st, true, kr.as_ref()),
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        true,
+                        || read_all_rows_evolved_locked(st, true, kr.as_ref()),
+                    )
+                },
             )?;
             let mut obj = BTreeMap::new();
             obj.insert("schema".into(), st.schema.to_json());
@@ -39847,13 +40009,25 @@ impl CustomTableStore {
                 let mut next_seg_id = 1u64;
                 if !rows.is_empty() {
                     let seg_path = ctseg_path_in(&stage_table_dir, next_seg_id);
-                    let meta = write_ctseg_file(
-                        &seg_path,
-                        next_seg_id,
-                        schema,
-                        rows,
-                        *next_seq,
-                        kr.as_ref(),
+                    let legacy_jshred = self.node_local_legacy_json_shred_store_wide();
+                    let legacy_variant = self.node_local_legacy_variant_exact_fit_store_wide();
+                    let meta = crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                        legacy_jshred,
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || {
+                                    write_ctseg_file(
+                                        &seg_path,
+                                        next_seg_id,
+                                        schema,
+                                        rows,
+                                        *next_seq,
+                                        kr.as_ref(),
+                                    )
+                                },
+                            )
+                        },
                     )?;
                     segments.push(meta);
                     next_seg_id += 1;
@@ -40068,6 +40242,8 @@ impl CustomTableStore {
         let encode_non_finite =
             snapshot_apply_level >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
         let legacy_coercion = !encode_non_finite;
+        let legacy_variant =
+            snapshot_apply_level < crate::cluster::apply_level::LEVEL_VARIANT_EXACT_FIT_DISPATCH;
         if let Ok(unavail) = self.corrupt_unavailable_tables.read()
             && !unavail.is_empty()
         {
@@ -40234,7 +40410,20 @@ impl CustomTableStore {
                 let seg_rows =
                     crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                         legacy_coercion,
-                        || read_segment_rows_evolved(seg, &st.schema, None, true, kr.as_ref()),
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || {
+                                    read_segment_rows_evolved(
+                                        seg,
+                                        &st.schema,
+                                        None,
+                                        true,
+                                        kr.as_ref(),
+                                    )
+                                },
+                            )
+                        },
                     )?;
                 self.check_snapshot_export_pin(&st, name, cancel_generation)?;
                 for r in &seg_rows {
@@ -40245,7 +40434,12 @@ impl CustomTableStore {
             for mr in &st.memtable {
                 let r = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                     legacy_coercion,
-                    || materialize_memtable_row(mr, &st.schema, None),
+                    || {
+                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                            legacy_variant,
+                            || materialize_memtable_row(mr, &st.schema, None),
+                        )
+                    },
                 );
                 push_row(&r)?;
             }
@@ -40562,13 +40756,25 @@ impl CustomTableStore {
             let next_seg_id = seg_id.saturating_add(1);
             let next_seq = state.next_seq.max(max_seq.saturating_add(1));
             let seg_path = ctseg_path_in(&table_dir, seg_id);
-            let meta = write_ctseg_file(
-                &seg_path,
-                seg_id,
-                &state.schema,
-                &rows,
-                next_seq,
-                kr.as_ref(),
+            let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
+            let meta = crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                legacy_jshred,
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || {
+                            write_ctseg_file(
+                                &seg_path,
+                                seg_id,
+                                &state.schema,
+                                &rows,
+                                next_seq,
+                                kr.as_ref(),
+                            )
+                        },
+                    )
+                },
             )?;
             let clean_snap =
                 !state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty();
@@ -40683,119 +40889,133 @@ impl CustomTableStore {
         let mut written_paths: Vec<PathBuf> = Vec::new();
         let mut next_seg_id = state.next_seg_id;
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
+        let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
         let part_spec = parse_time_partition_spec(&state.schema);
         crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
             legacy_coercion,
-            || -> Result<()> {
-                if let Some(ref spec) = part_spec {
-                    let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
-                    let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
-                    for row in &state.memtable {
-                        let b = spec
-                            .bucket_for_json(row.data.get(pcol_name).unwrap_or(&JsonValue::Null));
-                        buckets.entry(b).or_default().push(row.clone());
-                    }
-                    let num_buckets = buckets.len();
-                    for (b_idx, (_, mut b_rows)) in buckets.into_iter().enumerate() {
-                        if !state.schema.order_by.is_empty()
-                            && !state.schema.engine.has_final_merge_semantics()
-                        {
-                            sort_stored_rows_by_order_by(&mut b_rows, &state.schema);
-                        }
-                        let b_total = b_rows.len();
-                        let mut offset = 0usize;
-                        while offset < b_total {
-                            let end = next_ctseg_chunk_end(
-                                &b_rows,
-                                offset,
-                                chunk_size,
-                                MAX_CTSEG_RAW_BYTES,
-                            );
-                            let slice = &b_rows[offset..end];
-                            let chunk_next_seq = if b_idx + 1 == num_buckets && end == b_total {
-                                state.next_seq
-                            } else {
-                                slice
-                                    .iter()
-                                    .map(|r| r.write_seq)
-                                    .max()
-                                    .unwrap_or(0)
-                                    .saturating_add(1)
-                            };
-                            let seg_id = next_seg_id;
-                            next_seg_id = next_seg_id.saturating_add(1);
-                            let seg_path = ctseg_path_in(&table_dir, seg_id);
-                            let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                                &seg_path,
-                                seg_id,
-                                &state.schema,
-                                slice,
-                                chunk_next_seq,
-                                kr.as_ref(),
-                                self.compression_profile(),
-                                &retired_keys,
-                            ) {
-                                Ok(m) => m,
-                                Err(err) => {
-                                    for p in &written_paths {
-                                        remove_ctseg_and_sidecars(p);
+            || {
+                crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                    legacy_jshred,
+                    || {
+                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                            legacy_variant,
+                            || -> Result<()> {
+                                if let Some(ref spec) = part_spec {
+                                    let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
+                                    let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
+                                    for row in &state.memtable {
+                                        let b = spec.bucket_for_json(
+                                            row.data.get(pcol_name).unwrap_or(&JsonValue::Null),
+                                        );
+                                        buckets.entry(b).or_default().push(row.clone());
                                     }
-                                    return Err(err);
+                                    let num_buckets = buckets.len();
+                                    for (b_idx, (_, mut b_rows)) in buckets.into_iter().enumerate() {
+                                        if !state.schema.order_by.is_empty()
+                                            && !state.schema.engine.has_final_merge_semantics()
+                                        {
+                                            sort_stored_rows_by_order_by(&mut b_rows, &state.schema);
+                                        }
+                                        let b_total = b_rows.len();
+                                        let mut offset = 0usize;
+                                        while offset < b_total {
+                                            let end = next_ctseg_chunk_end(
+                                                &b_rows,
+                                                offset,
+                                                chunk_size,
+                                                MAX_CTSEG_RAW_BYTES,
+                                            );
+                                            let slice = &b_rows[offset..end];
+                                            let chunk_next_seq =
+                                                if b_idx + 1 == num_buckets && end == b_total {
+                                                    state.next_seq
+                                                } else {
+                                                    slice
+                                                        .iter()
+                                                        .map(|r| r.write_seq)
+                                                        .max()
+                                                        .unwrap_or(0)
+                                                        .saturating_add(1)
+                                                };
+                                            let seg_id = next_seg_id;
+                                            next_seg_id = next_seg_id.saturating_add(1);
+                                            let seg_path = ctseg_path_in(&table_dir, seg_id);
+                                            let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                                                &seg_path,
+                                                seg_id,
+                                                &state.schema,
+                                                slice,
+                                                chunk_next_seq,
+                                                kr.as_ref(),
+                                                self.compression_profile(),
+                                                &retired_keys,
+                                            ) {
+                                                Ok(m) => m,
+                                                Err(err) => {
+                                                    for p in &written_paths {
+                                                        remove_ctseg_and_sidecars(p);
+                                                    }
+                                                    return Err(err);
+                                                }
+                                            };
+                                            written_paths.push(seg_path);
+                                            new_metas.push(meta);
+                                            offset = end;
+                                        }
+                                    }
+                                } else {
+                                    let total = state.memtable.len();
+                                    let mut offset = 0usize;
+                                    while offset < total {
+                                        let end = next_ctseg_chunk_end(
+                                            &state.memtable,
+                                            offset,
+                                            chunk_size,
+                                            MAX_CTSEG_RAW_BYTES,
+                                        );
+                                        let slice = &state.memtable[offset..end];
+                                        let chunk_next_seq = if end == total {
+                                            state.next_seq
+                                        } else {
+                                            slice
+                                                .iter()
+                                                .map(|r| r.write_seq)
+                                                .max()
+                                                .unwrap_or(0)
+                                                .saturating_add(1)
+                                        };
+                                        let seg_id = next_seg_id;
+                                        next_seg_id = next_seg_id.saturating_add(1);
+                                        let seg_path = ctseg_path_in(&table_dir, seg_id);
+                                        let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                                            &seg_path,
+                                            seg_id,
+                                            &state.schema,
+                                            slice,
+                                            chunk_next_seq,
+                                            kr.as_ref(),
+                                            self.compression_profile(),
+                                            &retired_keys,
+                                        ) {
+                                            Ok(m) => m,
+                                            Err(err) => {
+                                                for p in &written_paths {
+                                                    remove_ctseg_and_sidecars(p);
+                                                }
+                                                return Err(err);
+                                            }
+                                        };
+                                        written_paths.push(seg_path);
+                                        new_metas.push(meta);
+                                        offset = end;
+                                    }
                                 }
-                            };
-                            written_paths.push(seg_path);
-                            new_metas.push(meta);
-                            offset = end;
-                        }
-                    }
-                } else {
-                    let total = state.memtable.len();
-                    let mut offset = 0usize;
-                    while offset < total {
-                        let end = next_ctseg_chunk_end(
-                            &state.memtable,
-                            offset,
-                            chunk_size,
-                            MAX_CTSEG_RAW_BYTES,
-                        );
-                        let slice = &state.memtable[offset..end];
-                        let chunk_next_seq = if end == total {
-                            state.next_seq
-                        } else {
-                            slice
-                                .iter()
-                                .map(|r| r.write_seq)
-                                .max()
-                                .unwrap_or(0)
-                                .saturating_add(1)
-                        };
-                        let seg_id = next_seg_id;
-                        next_seg_id = next_seg_id.saturating_add(1);
-                        let seg_path = ctseg_path_in(&table_dir, seg_id);
-                        let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                            &seg_path,
-                            seg_id,
-                            &state.schema,
-                            slice,
-                            chunk_next_seq,
-                            kr.as_ref(),
-                            self.compression_profile(),
-                            &retired_keys,
-                        ) {
-                            Ok(m) => m,
-                            Err(err) => {
-                                for p in &written_paths {
-                                    remove_ctseg_and_sidecars(p);
-                                }
-                                return Err(err);
-                            }
-                        };
-                        written_paths.push(seg_path);
-                        new_metas.push(meta);
-                        offset = end;
-                    }
-                }
-                Ok(())
+                                Ok(())
+                            },
+                        )
+                    },
+                )
             },
         )?;
 
@@ -41099,6 +41319,8 @@ impl CustomTableStore {
             } else {
                 self.node_local_legacy_relational_coercion_for_table(state)
             };
+            let legacy_jshred = self.node_local_legacy_json_shred_for_table(state);
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
             let chunk_raw_budget = if mark_clean_deduped {
                 COMPACT_CTSEG_MAX_RAW_BYTES
             } else {
@@ -41106,104 +41328,123 @@ impl CustomTableStore {
             };
             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
-                || -> Result<()> {
-                    if let Some(spec) = parse_time_partition_spec(&state.schema) {
-                        let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
-                        let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
-                        for (ridx, row) in rows.iter().enumerate() {
-                            if (ridx & 1023) == 0 {
-                                check_shutdown(&written_paths)?;
-                            }
-                            let b = spec.bucket_for_json(
-                                row.data.get(pcol_name).unwrap_or(&JsonValue::Null),
-                            );
-                            buckets.entry(b).or_default().push(row.clone());
-                        }
-                        for (_, mut b_rows) in buckets {
-                            check_shutdown(&written_paths)?;
-                            if !state.schema.order_by.is_empty()
-                                && !state.schema.engine.has_final_merge_semantics()
-                                && let Err(err) = sort_stored_rows_by_order_by_cancellable(
-                                    &mut b_rows,
-                                    &state.schema,
-                                    shutdown_cancel,
-                                )
-                            {
-                                for p in &written_paths {
-                                    remove_ctseg_and_sidecars(p);
-                                }
-                                return Err(err);
-                            }
-                            let mut offset = 0usize;
-                            while offset < b_rows.len() {
-                                check_shutdown(&written_paths)?;
-                                let end = next_ctseg_chunk_end(
-                                    &b_rows,
-                                    offset,
-                                    b_rows.len(),
-                                    chunk_raw_budget,
-                                );
-                                let slice = &b_rows[offset..end];
-                                let seg_id = next_seg_id;
-                                next_seg_id = next_seg_id.saturating_add(1);
-                                let seg_path = ctseg_path_in(&table_dir, seg_id);
-                                let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                                    &seg_path,
-                                    seg_id,
-                                    &state.schema,
-                                    slice,
-                                    state.next_seq,
-                                    kr,
-                                    self.compression_profile(),
-                                    &retired_keys,
-                                ) {
-                                    Ok(m) => m,
-                                    Err(err) => {
-                                        for p in &written_paths {
-                                            remove_ctseg_and_sidecars(p);
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_json_shred_alt_spelling_and_obj(
+                        legacy_jshred,
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || -> Result<()> {
+                                    if let Some(spec) = parse_time_partition_spec(&state.schema) {
+                                        let pcol_name =
+                                            state.schema.columns[spec.col_idx()].name.as_str();
+                                        let mut buckets: BTreeMap<i64, Vec<StoredRow>> =
+                                            BTreeMap::new();
+                                        for (ridx, row) in rows.iter().enumerate() {
+                                            if (ridx & 1023) == 0 {
+                                                check_shutdown(&written_paths)?;
+                                            }
+                                            let b = spec.bucket_for_json(
+                                                row.data
+                                                    .get(pcol_name)
+                                                    .unwrap_or(&JsonValue::Null),
+                                            );
+                                            buckets.entry(b).or_default().push(row.clone());
                                         }
-                                        return Err(err);
+                                        for (_, mut b_rows) in buckets {
+                                            check_shutdown(&written_paths)?;
+                                            if !state.schema.order_by.is_empty()
+                                                && !state.schema.engine.has_final_merge_semantics()
+                                                && let Err(err) =
+                                                    sort_stored_rows_by_order_by_cancellable(
+                                                        &mut b_rows,
+                                                        &state.schema,
+                                                        shutdown_cancel,
+                                                    )
+                                            {
+                                                for p in &written_paths {
+                                                    remove_ctseg_and_sidecars(p);
+                                                }
+                                                return Err(err);
+                                            }
+                                            let mut offset = 0usize;
+                                            while offset < b_rows.len() {
+                                                check_shutdown(&written_paths)?;
+                                                let end = next_ctseg_chunk_end(
+                                                    &b_rows,
+                                                    offset,
+                                                    b_rows.len(),
+                                                    chunk_raw_budget,
+                                                );
+                                                let slice = &b_rows[offset..end];
+                                                let seg_id = next_seg_id;
+                                                next_seg_id = next_seg_id.saturating_add(1);
+                                                let seg_path = ctseg_path_in(&table_dir, seg_id);
+                                                let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                                                    &seg_path,
+                                                    seg_id,
+                                                    &state.schema,
+                                                    slice,
+                                                    state.next_seq,
+                                                    kr,
+                                                    self.compression_profile(),
+                                                    &retired_keys,
+                                                ) {
+                                                    Ok(m) => m,
+                                                    Err(err) => {
+                                                        for p in &written_paths {
+                                                            remove_ctseg_and_sidecars(p);
+                                                        }
+                                                        return Err(err);
+                                                    }
+                                                };
+                                                written_paths.push(seg_path);
+                                                new_segments.push(meta);
+                                                offset = end;
+                                            }
+                                        }
+                                    } else {
+                                        let mut offset = 0usize;
+                                        while offset < rows.len() {
+                                            check_shutdown(&written_paths)?;
+                                            let end = next_ctseg_chunk_end(
+                                                rows,
+                                                offset,
+                                                rows.len(),
+                                                chunk_raw_budget,
+                                            );
+                                            let slice = &rows[offset..end];
+                                            let seg_id = next_seg_id;
+                                            next_seg_id = next_seg_id.saturating_add(1);
+                                            let seg_path = ctseg_path_in(&table_dir, seg_id);
+                                            let meta = match write_ctseg_file_with_profile_and_retired_keys(
+                                                &seg_path,
+                                                seg_id,
+                                                &state.schema,
+                                                slice,
+                                                state.next_seq,
+                                                kr,
+                                                self.compression_profile(),
+                                                &retired_keys,
+                                            ) {
+                                                Ok(m) => m,
+                                                Err(err) => {
+                                                    for p in &written_paths {
+                                                        remove_ctseg_and_sidecars(p);
+                                                    }
+                                                    return Err(err);
+                                                }
+                                            };
+                                            written_paths.push(seg_path);
+                                            new_segments.push(meta);
+                                            offset = end;
+                                        }
                                     }
-                                };
-                                written_paths.push(seg_path);
-                                new_segments.push(meta);
-                                offset = end;
-                            }
-                        }
-                    } else {
-                        let mut offset = 0usize;
-                        while offset < rows.len() {
-                            check_shutdown(&written_paths)?;
-                            let end =
-                                next_ctseg_chunk_end(rows, offset, rows.len(), chunk_raw_budget);
-                            let slice = &rows[offset..end];
-                            let seg_id = next_seg_id;
-                            next_seg_id = next_seg_id.saturating_add(1);
-                            let seg_path = ctseg_path_in(&table_dir, seg_id);
-                            let meta = match write_ctseg_file_with_profile_and_retired_keys(
-                                &seg_path,
-                                seg_id,
-                                &state.schema,
-                                slice,
-                                state.next_seq,
-                                kr,
-                                self.compression_profile(),
-                                &retired_keys,
-                            ) {
-                                Ok(m) => m,
-                                Err(err) => {
-                                    for p in &written_paths {
-                                        remove_ctseg_and_sidecars(p);
-                                    }
-                                    return Err(err);
-                                }
-                            };
-                            written_paths.push(seg_path);
-                            new_segments.push(meta);
-                            offset = end;
-                        }
-                    }
-                    Ok(())
+                                    Ok(())
+                                },
+                            )
+                        },
+                    )
                 },
             )?;
         }
