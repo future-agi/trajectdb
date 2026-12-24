@@ -235,7 +235,7 @@ pub use abort_hook::{
 
 /// Returns true iff `pattern` ends with an unescaped `$` or `\z` end-of-text anchor.
 /// Counts consecutive preceding backslashes so `\\z` (literal `\z`) and `\$` (literal `$`)
-/// are NOT misclassified as end anchors, while `\\$` and `\\\z` ARE (`TRA-12`).
+/// are NOT misclassified as end anchors, while `\\$` and `\\\z` ARE.
 pub fn pattern_ends_with_end_anchor(pattern: &str) -> bool {
     let bytes = pattern.as_bytes();
     if bytes.is_empty() {
@@ -416,7 +416,7 @@ impl LinearRegex {
 
     /// Find the leftmost-first match starting at or after byte offset `start_byte` in `text`,
     /// returning capture byte spans `(start, end)` for group 0 (full match) and groups
-    /// `1..=num_captures()` using a PikeVM simulation (`TRA-182`).
+    /// `1..=num_captures` using a PikeVM simulation.
     ///
     /// Cost of one call: it first collects every character position of `text[start_byte..]`,
     /// then makes one pass over at most those positions. At each position every NFA state is
@@ -668,7 +668,7 @@ impl LinearRegex {
     }
 
     /// Expand a `REGEXP_REPLACE` replacement template (`\0`–`\9`, `$0`–`$9`, `${N}`, `\\`, `$$`)
-    /// using capture byte spans returned by [`Self::find_captures_from`] (`TRA-67`).
+    /// using capture byte spans returned by [`Self::find_captures_from`].
     pub fn expand_replacement(
         repl: &str,
         text: &str,
@@ -1013,7 +1013,7 @@ impl LinearRegex {
 
     /// Returns true iff this regex matches the ENTIRE `text` slice when evaluated in the context
     /// of a larger haystack (`at_input_start` controls `^`/`\A` at byte 0 of `text`, and
-    /// `at_input_end` controls `$`/`\z` at `text.len()`). Guaranteed O(N * M) time (`TRA-12`).
+    /// `at_input_end` controls `$`/`\z` at `text.len`). Guaranteed O(N * M) time.
     pub fn is_full_match_in_context(
         &self,
         text: &str,
@@ -1179,11 +1179,11 @@ fn match_http_scheme_prefix(items: &[&Ast]) -> Option<usize> {
 }
 
 /// Structural AST check for URL domain extraction regexes equivalent to
-/// `^https?://(?:www\.)?([^/]+)/.*$` with replacement `\1`, `$1`, or `${1}` (`TRA-98`).
+/// `^https?://(?:www\.)?([^/]+)/.*$` with replacement `\1`, `$1`, or `${1}`.
 ///
 /// Inspects the parsed `LinearRegex` `Ast` directly (ignoring non-capturing `(?:...)` grouping
 /// and equivalent character classes like `[.]`) so any equivalent spelling uses the fast O(N)
-/// domain extractor and Q28 radix path, without hardcoding literal pattern strings.
+/// domain extractor and radix path, without hardcoding literal pattern strings.
 pub fn is_url_domain_extract_pattern(
     pattern: &str,
     replacement: &str,
@@ -1302,7 +1302,7 @@ pub fn is_url_domain_extract_pattern(
     matches!(items[idx + 2], Ast::AnchorEnd)
 }
 
-/// Fast NEON (aarch64) + 8-byte SWAR newline detector (`TRA-98`).
+/// Fast NEON (aarch64) + 8-byte SWAR newline detector.
 #[inline(always)]
 pub fn bytes_contains_newline(hay: &[u8]) -> bool {
     let n = hay.len();
@@ -1360,7 +1360,7 @@ pub fn bytes_contains_newline(hay: &[u8]) -> bool {
     false
 }
 
-/// Extract the domain slice from a URL matching `^https?://(?:www\.)?([^/]+)/.*$` (`TRA-98`).
+/// Extract the domain slice from a URL matching `^https?://(?:www\.)?([^/]+)/.*$`.
 /// Returns `Some(domain)` on match, or `None` if the input does not match.
 #[inline]
 pub fn extract_url_domain_bytes(b: &[u8]) -> Option<&[u8]> {
@@ -2279,7 +2279,7 @@ mod tests {
         assert!(re_rb.is_match("]"));
         assert!(!re_rb.is_match("a"));
 
-        // Unsupported alphanumeric escapes inside [...] fail closed (TRA-12).
+        // Unsupported alphanumeric escapes inside [...] fail closed.
         assert!(LinearRegex::compile(r"^[\0-\9]$", false).is_err());
         assert!(LinearRegex::compile(r"^[\b]$", false).is_err());
 

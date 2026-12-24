@@ -15,7 +15,7 @@ use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::storage::custom_tables::{
-    CustomTableStore, ct_sota_fast_path_hits, with_ct_2pass_dup_min_rows_for_test,
+    CustomTableStore, columnar_accel_hits, with_ct_2pass_dup_min_rows_for_test,
     with_ct_int_expr_legacy_for_test,
 };
 use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
@@ -25,7 +25,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(tag: &str) -> PathBuf {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "tdb_col_sota_parity_{tag}_{}_{id}",
+        "tdb_col_agg_parity_{tag}_{}_{id}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&p);
@@ -195,120 +195,120 @@ fn columnar_strict_cte_parity_engagement_and_replicated_stand_down() {
         ..DbConfig::new(&dir)
     };
     let db = TrajectDb::open(cfg).unwrap();
-    build_multi_segment_table(&db, "events_sota", false);
+    build_multi_segment_table(&db, "events_col", false);
 
     // Every query exercises one or more new optimized columnar fast paths (`expect_engaged = true`
     // for ALL 18/18 cases!) and is verified against:
-    // 1. Generic CTE fallback (`WITH x AS (SELECT * FROM events_sota) ...`),
+    // 1. Generic CTE fallback (`WITH x AS (SELECT * FROM events_col) ...`),
     // 2. Replicated-apply stand-down (`with_ct_int_expr_legacy_for_test(true)` + `ApplyLevelScope(1)`),
     // 3. Strict typed JSON equality (`Int != Float`).
     let cases: &[(&str, &str, &str, bool)] = &[
         (
             "cts1_ungrouped_meta",
-            "SELECT COUNT(*), SUM(val), AVG(val), MIN(val), MAX(val), SUM(grp_i + 7), COUNT(opt_i) FROM events_sota",
-            "WITH x AS (SELECT * FROM events_sota) SELECT COUNT(*), SUM(val), AVG(val), MIN(val), MAX(val), SUM(grp_i + 7), COUNT(opt_i) FROM x",
+            "SELECT COUNT(*), SUM(val), AVG(val), MIN(val), MAX(val), SUM(grp_i + 7), COUNT(opt_i) FROM events_col",
+            "WITH x AS (SELECT * FROM events_col) SELECT COUNT(*), SUM(val), AVG(val), MIN(val), MAX(val), SUM(grp_i + 7), COUNT(opt_i) FROM x",
             true,
         ),
         (
             "v2_char_len_utf8_having",
-            "SELECT grp_i, AVG(STRLEN(url)) AS l, COUNT(*) AS c FROM events_sota WHERE url <> '' GROUP BY grp_i HAVING COUNT(*) > 5 ORDER BY l DESC, grp_i ASC LIMIT 10",
-            "WITH x AS (SELECT * FROM events_sota) SELECT grp_i, AVG(STRLEN(url)) AS l, COUNT(*) AS c FROM x WHERE url <> '' GROUP BY grp_i HAVING COUNT(*) > 5 ORDER BY l DESC, grp_i ASC LIMIT 10",
+            "SELECT grp_i, AVG(STRLEN(url)) AS l, COUNT(*) AS c FROM events_col WHERE url <> '' GROUP BY grp_i HAVING COUNT(*) > 5 ORDER BY l DESC, grp_i ASC LIMIT 10",
+            "WITH x AS (SELECT * FROM events_col) SELECT grp_i, AVG(STRLEN(url)) AS l, COUNT(*) AS c FROM x WHERE url <> '' GROUP BY grp_i HAVING COUNT(*) > 5 ORDER BY l DESC, grp_i ASC LIMIT 10",
             true,
         ),
         (
             "count_distinct_int_ungrouped_uid",
-            "SELECT COUNT(DISTINCT uid) FROM events_sota",
-            "WITH x AS (SELECT * FROM events_sota) SELECT COUNT(DISTINCT uid) FROM x",
+            "SELECT COUNT(DISTINCT uid) FROM events_col",
+            "WITH x AS (SELECT * FROM events_col) SELECT COUNT(DISTINCT uid) FROM x",
             true,
         ),
         (
             "count_distinct_int_ungrouped_nullable",
-            "SELECT COUNT(DISTINCT opt_i) FROM events_sota",
-            "WITH x AS (SELECT * FROM events_sota) SELECT COUNT(DISTINCT opt_i) FROM x",
+            "SELECT COUNT(DISTINCT opt_i) FROM events_col",
+            "WITH x AS (SELECT * FROM events_col) SELECT COUNT(DISTINCT opt_i) FROM x",
             true,
         ),
         (
             "count_distinct_str_ungrouped",
-            "SELECT COUNT(DISTINCT url) FROM events_sota",
-            "WITH x AS (SELECT * FROM events_sota) SELECT COUNT(DISTINCT url) FROM x",
+            "SELECT COUNT(DISTINCT url) FROM events_col",
+            "WITH x AS (SELECT * FROM events_col) SELECT COUNT(DISTINCT url) FROM x",
             true,
         ),
         (
             "1int_count_distinct_int_topk",
-            "SELECT grp_i, COUNT(DISTINCT uid) AS u FROM events_sota GROUP BY grp_i ORDER BY u DESC, grp_i ASC LIMIT 8",
-            "WITH x AS (SELECT * FROM events_sota) SELECT grp_i, COUNT(DISTINCT uid) AS u FROM x GROUP BY grp_i ORDER BY u DESC, grp_i ASC LIMIT 8",
+            "SELECT grp_i, COUNT(DISTINCT uid) AS u FROM events_col GROUP BY grp_i ORDER BY u DESC, grp_i ASC LIMIT 8",
+            "WITH x AS (SELECT * FROM events_col) SELECT grp_i, COUNT(DISTINCT uid) AS u FROM x GROUP BY grp_i ORDER BY u DESC, grp_i ASC LIMIT 8",
             true,
         ),
         (
             "1int_count_distinct_int_non_dist_order",
-            "SELECT grp_i, SUM(val) AS s, COUNT(*) AS c, COUNT(DISTINCT uid) AS u FROM events_sota GROUP BY grp_i ORDER BY c DESC, grp_i ASC LIMIT 8",
-            "WITH x AS (SELECT * FROM events_sota) SELECT grp_i, SUM(val) AS s, COUNT(*) AS c, COUNT(DISTINCT uid) AS u FROM x GROUP BY grp_i ORDER BY c DESC, grp_i ASC LIMIT 8",
+            "SELECT grp_i, SUM(val) AS s, COUNT(*) AS c, COUNT(DISTINCT uid) AS u FROM events_col GROUP BY grp_i ORDER BY c DESC, grp_i ASC LIMIT 8",
+            "WITH x AS (SELECT * FROM events_col) SELECT grp_i, SUM(val) AS s, COUNT(*) AS c, COUNT(DISTINCT uid) AS u FROM x GROUP BY grp_i ORDER BY c DESC, grp_i ASC LIMIT 8",
             true,
         ),
         (
             "1str_count_distinct_int_pigeonhole",
-            "SELECT phrase, COUNT(DISTINCT uid) AS u FROM events_sota WHERE phrase <> '' GROUP BY phrase ORDER BY u DESC, phrase ASC LIMIT 8",
-            "WITH x AS (SELECT * FROM events_sota) SELECT phrase, COUNT(DISTINCT uid) AS u FROM x WHERE phrase <> '' GROUP BY phrase ORDER BY u DESC, phrase ASC LIMIT 8",
+            "SELECT phrase, COUNT(DISTINCT uid) AS u FROM events_col WHERE phrase <> '' GROUP BY phrase ORDER BY u DESC, phrase ASC LIMIT 8",
+            "WITH x AS (SELECT * FROM events_col) SELECT phrase, COUNT(DISTINCT uid) AS u FROM x WHERE phrase <> '' GROUP BY phrase ORDER BY u DESC, phrase ASC LIMIT 8",
             true,
         ),
         (
             "1str_topk_pigeonhole_and_const_key",
-            "SELECT 1, url, COUNT(*) AS c FROM events_sota GROUP BY 1, url ORDER BY c DESC, url ASC LIMIT 10",
-            "WITH x AS (SELECT * FROM events_sota) SELECT 1, url, COUNT(*) AS c FROM x GROUP BY 1, url ORDER BY c DESC, url ASC LIMIT 10",
+            "SELECT 1, url, COUNT(*) AS c FROM events_col GROUP BY 1, url ORDER BY c DESC, url ASC LIMIT 10",
+            "WITH x AS (SELECT * FROM events_col) SELECT 1, url, COUNT(*) AS c FROM x GROUP BY 1, url ORDER BY c DESC, url ASC LIMIT 10",
             true,
         ),
         (
             "dict_counts_like_utf8_and_not_like",
-            "SELECT COUNT(*) FROM events_sota WHERE phrase LIKE '%café%'",
-            "WITH x AS (SELECT * FROM events_sota) SELECT COUNT(*) FROM x WHERE phrase LIKE '%café%'",
+            "SELECT COUNT(*) FROM events_col WHERE phrase LIKE '%café%'",
+            "WITH x AS (SELECT * FROM events_col) SELECT COUNT(*) FROM x WHERE phrase LIKE '%café%'",
             true,
         ),
         (
             "dict_counts_not_like_needle",
-            "SELECT COUNT(*) FROM events_sota WHERE url NOT LIKE '%needle%'",
-            "WITH x AS (SELECT * FROM events_sota) SELECT COUNT(*) FROM x WHERE url NOT LIKE '%needle%'",
+            "SELECT COUNT(*) FROM events_col WHERE url NOT LIKE '%needle%'",
+            "WITH x AS (SELECT * FROM events_col) SELECT COUNT(*) FROM x WHERE url NOT LIKE '%needle%'",
             true,
         ),
         (
             "1str_like_agg_utf8",
-            "SELECT phrase, COUNT(*) AS c, SUM(val) AS s FROM events_sota WHERE phrase LIKE '%needle%' GROUP BY phrase ORDER BY c DESC, phrase ASC LIMIT 8",
-            "WITH x AS (SELECT * FROM events_sota) SELECT phrase, COUNT(*) AS c, SUM(val) AS s FROM x WHERE phrase LIKE '%needle%' GROUP BY phrase ORDER BY c DESC, phrase ASC LIMIT 8",
+            "SELECT phrase, COUNT(*) AS c, SUM(val) AS s FROM events_col WHERE phrase LIKE '%needle%' GROUP BY phrase ORDER BY c DESC, phrase ASC LIMIT 8",
+            "WITH x AS (SELECT * FROM events_col) SELECT phrase, COUNT(*) AS c, SUM(val) AS s FROM x WHERE phrase LIKE '%needle%' GROUP BY phrase ORDER BY c DESC, phrase ASC LIMIT 8",
             true,
         ),
         (
             "1int_1str_not_empty_topk",
-            "SELECT grp_i, phrase, COUNT(*) AS c FROM events_sota WHERE phrase <> '' GROUP BY grp_i, phrase ORDER BY c DESC, grp_i ASC, phrase ASC LIMIT 10",
-            "WITH x AS (SELECT * FROM events_sota) SELECT grp_i, phrase, COUNT(*) AS c FROM x WHERE phrase <> '' GROUP BY grp_i, phrase ORDER BY c DESC, grp_i ASC, phrase ASC LIMIT 10",
+            "SELECT grp_i, phrase, COUNT(*) AS c FROM events_col WHERE phrase <> '' GROUP BY grp_i, phrase ORDER BY c DESC, grp_i ASC, phrase ASC LIMIT 10",
+            "WITH x AS (SELECT * FROM events_col) SELECT grp_i, phrase, COUNT(*) AS c FROM x WHERE phrase <> '' GROUP BY grp_i, phrase ORDER BY c DESC, grp_i ASC, phrase ASC LIMIT 10",
             true,
         ),
         (
             "shape_d_3key_with_empty_strings",
-            "SELECT uid, phrase, grp_i, COUNT(*) AS c FROM events_sota GROUP BY uid, phrase, grp_i ORDER BY c DESC, uid ASC, phrase ASC, grp_i ASC LIMIT 10",
-            "WITH x AS (SELECT * FROM events_sota) SELECT uid, phrase, grp_i, COUNT(*) AS c FROM x GROUP BY uid, phrase, grp_i ORDER BY c DESC, uid ASC, phrase ASC, grp_i ASC LIMIT 10",
+            "SELECT uid, phrase, grp_i, COUNT(*) AS c FROM events_col GROUP BY uid, phrase, grp_i ORDER BY c DESC, uid ASC, phrase ASC, grp_i ASC LIMIT 10",
+            "WITH x AS (SELECT * FROM events_col) SELECT uid, phrase, grp_i, COUNT(*) AS c FROM x GROUP BY uid, phrase, grp_i ORDER BY c DESC, uid ASC, phrase ASC, grp_i ASC LIMIT 10",
             true,
         ),
         (
             "2int_high_card_topk_2pass_dup",
-            "SELECT uid, grp_i, COUNT(*) AS c, SUM(val) AS s FROM events_sota GROUP BY uid, grp_i ORDER BY c DESC, uid ASC, grp_i ASC LIMIT 10",
-            "WITH x AS (SELECT * FROM events_sota) SELECT uid, grp_i, COUNT(*) AS c, SUM(val) AS s FROM x GROUP BY uid, grp_i ORDER BY c DESC, uid ASC, grp_i ASC LIMIT 10",
+            "SELECT uid, grp_i, COUNT(*) AS c, SUM(val) AS s FROM events_col GROUP BY uid, grp_i ORDER BY c DESC, uid ASC, grp_i ASC LIMIT 10",
+            "WITH x AS (SELECT * FROM events_col) SELECT uid, grp_i, COUNT(*) AS c, SUM(val) AS s FROM x GROUP BY uid, grp_i ORDER BY c DESC, uid ASC, grp_i ASC LIMIT 10",
             true,
         ),
         (
             "regexp_replace_having_with_newlines_and_utf8",
-            "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(STRLEN(referer)) AS l, COUNT(*) AS c, MIN(referer) FROM events_sota WHERE referer <> '' GROUP BY k HAVING COUNT(*) > 10 ORDER BY l DESC, k ASC LIMIT 10",
-            "WITH x AS (SELECT * FROM events_sota) SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(STRLEN(referer)) AS l, COUNT(*) AS c, MIN(referer) FROM x WHERE referer <> '' GROUP BY k HAVING COUNT(*) > 10 ORDER BY l DESC, k ASC LIMIT 10",
+            "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(STRLEN(referer)) AS l, COUNT(*) AS c, MIN(referer) FROM events_col WHERE referer <> '' GROUP BY k HAVING COUNT(*) > 10 ORDER BY l DESC, k ASC LIMIT 10",
+            "WITH x AS (SELECT * FROM events_col) SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(STRLEN(referer)) AS l, COUNT(*) AS c, MIN(referer) FROM x WHERE referer <> '' GROUP BY k HAVING COUNT(*) > 10 ORDER BY l DESC, k ASC LIMIT 10",
             true,
         ),
         (
             "fd_group_by_key_elimination",
-            "SELECT grp_i, grp_i - 1, grp_i - 2, COUNT(*) AS c FROM events_sota GROUP BY grp_i, grp_i - 1, grp_i - 2 ORDER BY c DESC, grp_i ASC LIMIT 8",
-            "WITH x AS (SELECT * FROM events_sota) SELECT grp_i, grp_i - 1, grp_i - 2, COUNT(*) AS c FROM x GROUP BY grp_i, grp_i - 1, grp_i - 2 ORDER BY c DESC, grp_i ASC LIMIT 8",
+            "SELECT grp_i, grp_i - 1, grp_i - 2, COUNT(*) AS c FROM events_col GROUP BY grp_i, grp_i - 1, grp_i - 2 ORDER BY c DESC, grp_i ASC LIMIT 8",
+            "WITH x AS (SELECT * FROM events_col) SELECT grp_i, grp_i - 1, grp_i - 2, COUNT(*) AS c FROM x GROUP BY grp_i, grp_i - 1, grp_i - 2 ORDER BY c DESC, grp_i ASC LIMIT 8",
             true,
         ),
         (
             "nullable_str_group_by_and_count_distinct",
-            "SELECT opt_s, COUNT(*) AS c, COUNT(DISTINCT opt_i) AS d FROM events_sota GROUP BY opt_s ORDER BY c DESC, opt_s ASC LIMIT 10",
-            "WITH x AS (SELECT * FROM events_sota) SELECT opt_s, COUNT(*) AS c, COUNT(DISTINCT opt_i) AS d FROM x GROUP BY opt_s ORDER BY c DESC, opt_s ASC LIMIT 10",
+            "SELECT opt_s, COUNT(*) AS c, COUNT(DISTINCT opt_i) AS d FROM events_col GROUP BY opt_s ORDER BY c DESC, opt_s ASC LIMIT 10",
+            "WITH x AS (SELECT * FROM events_col) SELECT opt_s, COUNT(*) AS c, COUNT(DISTINCT opt_i) AS d FROM x GROUP BY opt_s ORDER BY c DESC, opt_s ASC LIMIT 10",
             true,
         ),
     ];
@@ -318,13 +318,13 @@ fn columnar_strict_cte_parity_engagement_and_replicated_stand_down() {
         // Clear block cache before each case so cold V2 partial-pread paths (`V2_CHAR_LENS`,
         // `V2_SUPERBLOCKS`, etc.) are not shadowed by the prior iteration's `SELECT *` CTE scan!
         db.custom_tables().clear_block_cache();
-        let hits_before = ct_sota_fast_path_hits();
+        let hits_before = columnar_accel_hits();
         let fast_res = with_ct_2pass_dup_min_rows_for_test(1000, || db.query(fast_sql).unwrap());
-        let hits_after = ct_sota_fast_path_hits();
+        let hits_after = columnar_accel_hits();
         if expect_engaged {
             assert!(
                 hits_after > hits_before,
-                "[{label}] expected SOTA fast path to engage (non-vacuous check), hits stayed at {hits_before}"
+                "[{label}] expected columnar fast path to engage (non-vacuous check), hits stayed at {hits_before}"
             );
         }
         total_engaged += hits_after - hits_before;
@@ -334,23 +334,23 @@ fn columnar_strict_cte_parity_engagement_and_replicated_stand_down() {
 
         // Replicated-apply stand-down check: under ApplyLevelScope(1) + legacy replicated apply,
         // ZERO optimized columnar fast paths may engage and output MUST match bit-for-bit!
-        let repl_before = ct_sota_fast_path_hits();
+        let repl_before = columnar_accel_hits();
         let repl_res = with_ct_2pass_dup_min_rows_for_test(1000, || {
             with_ct_int_expr_legacy_for_test(true, || {
                 let _lvl = ApplyLevelScope::enter(1);
                 db.query(fast_sql).unwrap()
             })
         });
-        let repl_after = ct_sota_fast_path_hits();
+        let repl_after = columnar_accel_hits();
         assert_eq!(
             repl_after, repl_before,
-            "[{label}] SOTA fast path must stand down during replicated apply"
+            "[{label}] columnar fast path must stand down during replicated apply"
         );
         assert_json_exact(&format!("{label}_replicated"), &repl_res.rows, &cte_res.rows);
     }
     assert!(
         total_engaged >= cases.len() as u64,
-        "expected >= {} distinct SOTA fast-path engagements, got {total_engaged}",
+        "expected >= {} distinct columnar fast-path engagements, got {total_engaged}",
         cases.len()
     );
 
@@ -371,7 +371,7 @@ fn columnar_strict_cte_parity_engagement_and_replicated_stand_down() {
     // Add live memtable tail rows and verify mixed flushed + memtable parity!
     reopened
         .query(
-            "INSERT INTO events_sota VALUES \
+            "INSERT INTO events_col VALUES \
             (99, 100, 777, 500, NULL, 'café needle alpha', 'https://www.café.example/über/search?q=needle', 'https://www.alpha.example/tail', NULL),\
             (99, -42, -999, -250, -10, '', 'https://tail.example/x', '', 'opt_1')",
         )
@@ -721,7 +721,7 @@ fn tight_memory_budget_and_ctb_layout_independence() {
     }
     {
         let ok_db = TrajectDb::open(make_cfg(64 * 1024 * 1024)).unwrap();
-        let hits_before = ct_sota_fast_path_hits();
+        let hits_before = columnar_accel_hits();
         let r_shaped = ok_db
             .query(
                 "SELECT uid, phrase, grp_i, COUNT(*) AS c \
@@ -729,7 +729,7 @@ fn tight_memory_budget_and_ctb_layout_independence() {
             )
             .unwrap();
         assert!(
-            ct_sota_fast_path_hits() > hits_before,
+            columnar_accel_hits() > hits_before,
             "Shape-D CMS/radix fast path must engage on 24,000-row table"
         );
         let r_cte = ok_db

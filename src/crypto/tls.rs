@@ -1519,7 +1519,7 @@ impl MaybeTlsStream {
     /// Return verified client-certificate `(san_entries, subject_common_names)` on a TLS server
     /// connection (`(tag, value)` where `0x82` is `dNSName` and `0x86` is `URI`, plus X.509
     /// Subject `CN` OID `2.5.4.3` values). Returns `None` if plaintext or no client certificate
-    /// was presented (`TRA-14`).
+    /// was presented.
     #[allow(clippy::type_complexity)]
     pub fn peer_cert_identities(&self) -> Option<(Vec<(u8, String)>, Vec<String>)> {
         let Self::TlsServer(g) = self else {

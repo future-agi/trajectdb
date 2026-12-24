@@ -2566,7 +2566,7 @@ pub mod jni {
     /// `GetStringChars` -> `String::from_utf16` -> `ReleaseStringChars`).
     ///
     /// Immune to Modified UTF-8 (`MUTF-8`) `SIGABRT` crashes on Android ART & JVM with 4-byte
-    /// emojis (`🚀`/`🤖`) and checks `GetStringLength <= max_len` BEFORE pinning or copying!
+    /// 4-byte UTF-8 symbols and checks `GetStringLength <= max_len` BEFORE pinning or copying!
     unsafe fn read_jstring_opt(
         env: JNIEnv,
         jstr: JString,
@@ -2622,7 +2622,7 @@ pub mod jni {
     }
 
     /// Construct a JNI `jstring` safely via UTF-16 (`NewString`), handling ALL valid Unicode
-    /// including 4-byte UTF-8 emojis (`🚀`/`🤖`) and CJK without MUTF-8 `SIGABRT` on Android ART!
+    /// including 4-byte UTF-8 symbols and CJK without MUTF-8 `SIGABRT` on Android ART!
     unsafe fn new_jstring(env: JNIEnv, s: &str) -> Result<JString> {
         let vt = unsafe { jni_vtable(env)? };
         let new_fn = vt

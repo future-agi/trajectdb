@@ -1,4 +1,4 @@
-//! TRA-242 acceptance checks 1-4 and 6. While an online `BACKUP TO` is copying (its first file
+//! acceptance checks 1-4 and 6. While an online `BACKUP TO` is copying (its first file
 //! is published under the destination and `BACKUP_MANIFEST.json` does not exist yet),
 //! span ingest, a score write, a custom-table `INSERT` and a custom-table `SELECT` all
 //! return. The copy holds no engine, custom-table or materialized-view lock. Ordering is
@@ -37,7 +37,7 @@ fn pin_dirs(data: &Path) -> usize {
 }
 
 #[test]
-fn tra242_writes_and_reads_return_while_the_online_copy_is_in_progress() {
+fn writes_and_reads_return_while_the_online_copy_is_in_progress() {
     let root =
         std::env::temp_dir().join(format!("tra242-pause-{}", SpanId::new_random().to_hex()));
     let data = root.join("db");
@@ -123,7 +123,7 @@ fn tra242_writes_and_reads_return_while_the_online_copy_is_in_progress() {
 }
 
 #[test]
-fn tra242_failed_copy_releases_pins() {
+fn failed_copy_releases_pins() {
     let root =
         std::env::temp_dir().join(format!("tra242-failed-{}", SpanId::new_random().to_hex()));
     let data = root.join("db");
@@ -184,7 +184,7 @@ fn tra242_failed_copy_releases_pins() {
 /// still verifies, restores a point-in-time prefix inside the live count window, and
 /// the live node keeps every write made during the copy.
 #[test]
-fn tra242_flush_and_optimize_during_the_paused_copy_restore_a_consistent_prefix() {
+fn flush_and_optimize_during_the_paused_copy_restore_a_consistent_prefix() {
     const ROUNDS: i64 = 4;
     let root =
         std::env::temp_dir().join(format!("tra242-load-{}", SpanId::new_random().to_hex()));
