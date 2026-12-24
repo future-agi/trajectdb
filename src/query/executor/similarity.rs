@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::{
     BuiltinColumnExtension, EvalContext, FastHashMap, QueryExecutionContext, RlsPolicy, RowMap,
     VecPred, collect_col_refs_deep_expr, collect_vec_pred_col_mask, compile_vec_pred, eval_bool,
-    eval_vec_pred_bitmask, eval_vec_pred_span, row_satisfies_rls, span_to_row_with_exts,
-    vec_pred_has_unindexed_attr,
+    eval_vec_pred_bitmask, eval_vec_pred_span, extract_alias_only_where, row_satisfies_rls,
+    span_to_row_with_exts, vec_pred_has_unindexed_attr,
 };
 use crate::codec::json::JsonValue;
 use crate::engine::{sketchable_kind, span_sketch_text};
 use crate::error::{DbError, Result};
 use crate::model::ids::{Hash256, SpanId, TraceId};
 use crate::model::span::Span;
-use crate::query::ast::{BinOp, Expr};
+use crate::query::ast::{BinOp, Expr, JoinKind, SelectItem, SelectStmt};
 use crate::query::simd::simd_dot_f32;
 use crate::storage::columnar_seg::{ColMask, ColumnarSegment};
 use crate::storage::merkle_dag::MerkleReadHandle;
@@ -258,7 +258,12 @@ impl Predicate {
 
 pub(super) struct Ranking {
     predicates: Vec<Predicate>,
+    where_pred_count: usize,
+    join_on_start: usize,
     prefilter: Option<Expr>,
+    /// True when every `SIMILAR_TO` predicate outside `WHERE` received the complete `WHERE`/RLS
+    /// filter in `p.filter` (or there are no predicates outside `WHERE`).
+    columnar_filter_complete: bool,
     pending_bytes: usize,
     scratch: Scratch,
 }
@@ -353,7 +358,7 @@ fn references_erased_payload(sp: &Span, erased: Option<&HashSet<Hash256>>) -> bo
 }
 
 impl Ranking {
-    pub(super) fn new(w: &mut Expr, db: &crate::engine::DbInner) -> Result<Self> {
+    pub(super) fn new_for_stmt(stmt: &mut SelectStmt, db: &crate::engine::DbInner) -> Result<Self> {
         let dim = db
             .indexes
             .read()
@@ -361,10 +366,96 @@ impl Ranking {
             .vector
             .dim();
         let mut predicates = Vec::new();
-        let prefilter = bind(w, dim, &mut predicates);
+        let had_where = stmt.where_clause.is_some();
+        let legacy_atql = crate::cluster::apply_level::legacy_atql_extended_eval_active();
+        let prefilter = stmt.where_clause.as_mut().and_then(|w| {
+            if legacy_atql {
+                bind_legacy(w, dim, &mut predicates)
+            } else {
+                bind(w, dim, &mut predicates)
+            }
+        });
+        let where_pred_count = predicates.len();
+        let join_on_start;
+        if legacy_atql {
+            join_on_start = predicates.len();
+        } else {
+            for p in &mut stmt.projections {
+                if let SelectItem::Expr { expr, .. } = p {
+                    bind_unfiltered(expr, dim, &mut predicates);
+                }
+            }
+            for e in &mut stmt.group_by_exprs {
+                bind_unfiltered(e, dim, &mut predicates);
+            }
+            if let Some(ref mut h) = stmt.having {
+                bind_unfiltered(h, dim, &mut predicates);
+            }
+            for ob in &mut stmt.order_by {
+                if let Some(ref mut e) = ob.expr {
+                    bind_unfiltered(e, dim, &mut predicates);
+                }
+            }
+            if let Some((_, ref mut lb_exprs)) = stmt.limit_by {
+                for e in lb_exprs {
+                    bind_unfiltered(e, dim, &mut predicates);
+                }
+            }
+            join_on_start = predicates.len();
+            for jc in &mut stmt.joins {
+                if let Some(ref mut on_e) = jc.on {
+                    bind_unfiltered(on_e, dim, &mut predicates);
+                }
+            }
+        }
+        // Propagate the query's WHERE/RLS prefilter onto every non-JOIN-ON SIMILAR_TO predicate
+        // bound outside WHERE so columnar and post-join ranking never rank spans excluded by WHERE
+        // or tenant RLS policies. JOIN ON predicates execute against left-side rows prior to
+        // `execute_join`, so only left-alias-only WHERE conjuncts (for INNER/LEFT joins) may be
+        // attached to them.
+        let has_non_where = predicates.len() > where_pred_count;
+        let mut expanded_select_alias_filter = false;
+        if join_on_start > where_pred_count {
+            let non_where_filter = prefilter.as_ref().map(|pf| {
+                let alias_map = build_safe_where_alias_map(stmt);
+                if alias_map.is_empty() {
+                    pf.clone()
+                } else {
+                    let sub = super::substitute_select_aliases_in_expr(pf, &alias_map, 0);
+                    if sub != *pf {
+                        expanded_select_alias_filter = true;
+                    }
+                    sub
+                }
+            });
+            for p in &mut predicates[where_pred_count..join_on_start] {
+                p.filter = non_where_filter.clone();
+            }
+        }
+        if join_on_start < predicates.len() {
+            let join_on_filter = if stmt
+                .joins
+                .iter()
+                .all(|j| matches!(j.kind, JoinKind::Inner | JoinKind::Left))
+            {
+                stmt.from_alias
+                    .as_deref()
+                    .and_then(|al| extract_alias_only_where(prefilter.as_ref(), al))
+            } else {
+                None
+            };
+            for p in &mut predicates[join_on_start..] {
+                p.filter = join_on_filter.clone();
+            }
+        }
+        let columnar_filter_complete = !expanded_select_alias_filter
+            && (!has_non_where || !had_where || (where_pred_count == 0 && prefilter.is_some()));
         Ok(Self {
             predicates,
+            where_pred_count,
+            join_on_start,
             prefilter,
+            columnar_filter_complete,
             pending_bytes: 0,
             scratch: Scratch {
                 auto_sketch: db.config.auto_sketch_embeddings,
@@ -563,6 +654,9 @@ impl Ranking {
         ctx: &mut EvalContext,
         qctx: &QueryExecutionContext,
     ) -> Result<bool> {
+        if !self.columnar_filter_complete {
+            return Ok(false);
+        }
         let [p] = self.predicates.as_slice() else {
             return Ok(false);
         };
@@ -712,24 +806,205 @@ impl Ranking {
         Ok(())
     }
 
-    pub(super) fn rank_rows(
+    pub(super) fn has_join_on_predicates(&self) -> bool {
+        self.join_on_start < self.predicates.len()
+    }
+
+    /// Evaluate `SIMILAR_TO` predicates bound inside `JOIN ON` against left-side rows prior to
+    /// `execute_join`. Returns `Ok(true)` if all predicates in this `Ranking` have now been
+    /// ranked (and `ROW_SCORES` removed), or `Ok(false)` if non-`JOIN ON` predicates remain to be
+    /// ranked after joins complete.
+    pub(super) fn rank_join_on(
         &mut self,
         rows: &mut [RowMap],
         trace: bool,
         ctx: &mut EvalContext,
         qctx: &QueryExecutionContext,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let start = self.join_on_start;
+        let end = self.predicates.len();
+        if start >= end {
+            return Ok(false);
+        }
+        let remove_scores = start == 0;
+        let mut reserved = 0usize;
         if !trace {
-            for p in &mut self.predicates {
+            for p in &mut self.predicates[start..end] {
                 p.distances.reserve(p.k.min(rows.len()));
-                qctx.reserve_memory(p.distances.capacity() * DISTANCE_ENTRY_BYTES)?;
+                let cap_bytes = p.distances.capacity() * DISTANCE_ENTRY_BYTES;
+                qctx.reserve_memory(cap_bytes)?;
+                reserved += cap_bytes;
             }
         }
-        let reserved: usize = self
-            .predicates
-            .iter()
-            .map(|p| p.distances.capacity() * DISTANCE_ENTRY_BYTES)
-            .sum();
+        for (i, row) in rows.iter_mut().enumerate() {
+            if i.is_multiple_of(1024) {
+                qctx.check()?;
+            }
+            let owned_scores = if trace || !remove_scores {
+                None
+            } else {
+                row.remove(ROW_SCORES)
+            };
+            let borrowed_scores = if trace || remove_scores {
+                None
+            } else {
+                row.get(ROW_SCORES)
+            };
+            let scores_ref = owned_scores.as_ref().or(borrowed_scores);
+            let Some(tid) = row.get("trace_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let sid = if trace {
+                SpanId::ZERO
+            } else if let Some(s) = row.get("span_id").and_then(|v| v.as_str()) {
+                SpanId::parse_flexible(s)?
+            } else {
+                continue;
+            };
+            let key = (TraceId::parse_flexible(tid)?, sid);
+            for (offset, p) in self.predicates[start..end].iter_mut().enumerate() {
+                let j = start + offset;
+                if p.filter.as_ref().is_some_and(|f| !eval_bool(f, row, ctx)) {
+                    continue;
+                }
+                if trace {
+                    if let Some(d) = p.distances.remove(&key) {
+                        p.offer_unique(key, d);
+                    }
+                } else if let Some(value) = scores_ref {
+                    let score = match value {
+                        JsonValue::Array(all) => all.get(j),
+                        v => Some(v),
+                    };
+                    if let Some(JsonValue::Int(distance)) = score {
+                        p.offer(key, *distance as u32);
+                    }
+                }
+            }
+        }
+        for p in &mut self.predicates[start..end] {
+            p.distances = FastHashMap::default();
+        }
+        let release = if remove_scores {
+            reserved + std::mem::take(&mut self.pending_bytes)
+        } else {
+            reserved
+        };
+        qctx.release_memory(release);
+        self.install_range(start, end, ctx, trace);
+        Ok(remove_scores)
+    }
+
+    pub(super) fn rank_rows(
+        &mut self,
+        rows: &mut [RowMap],
+        trace: bool,
+        deferred_where: Option<&Expr>,
+        ctx: &mut EvalContext,
+        qctx: &QueryExecutionContext,
+    ) -> Result<()> {
+        let end = self.join_on_start;
+        let two_stage = self.where_pred_count > 0
+            && self.where_pred_count < end
+            && deferred_where.is_some();
+        let mut reserved = 0usize;
+        if !trace {
+            for p in &mut self.predicates[..end] {
+                p.distances.reserve(p.k.min(rows.len()));
+                let cap_bytes = p.distances.capacity() * DISTANCE_ENTRY_BYTES;
+                qctx.reserve_memory(cap_bytes)?;
+                reserved += cap_bytes;
+            }
+        }
+        if two_stage {
+            let split = self.where_pred_count;
+            // Stage 1: rank WHERE-bound SIMILAR_TO predicates so `deferred_where` can be evaluated
+            // accurately when gating SELECT/HAVING/ORDER BY SIMILAR_TO predicates in Stage 2.
+            for (i, row) in rows.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    qctx.check()?;
+                }
+                let scores_ref = if trace { None } else { row.get(ROW_SCORES) };
+                let Some(tid) = row.get("trace_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let sid = if trace {
+                    SpanId::ZERO
+                } else if let Some(s) = row.get("span_id").and_then(|v| v.as_str()) {
+                    SpanId::parse_flexible(s)?
+                } else {
+                    continue;
+                };
+                let key = (TraceId::parse_flexible(tid)?, sid);
+                for (j, p) in self.predicates[..split].iter_mut().enumerate() {
+                    if p.filter.as_ref().is_some_and(|f| !eval_bool(f, row, ctx)) {
+                        continue;
+                    }
+                    if trace {
+                        if let Some(d) = p.distances.remove(&key) {
+                            p.offer_unique(key, d);
+                        }
+                    } else if let Some(value) = scores_ref {
+                        let score = match value {
+                            JsonValue::Array(all) => all.get(j),
+                            v => Some(v),
+                        };
+                        if let Some(JsonValue::Int(distance)) = score {
+                            p.offer(key, *distance as u32);
+                        }
+                    }
+                }
+            }
+            for p in &mut self.predicates[..split] {
+                p.distances = FastHashMap::default();
+            }
+            self.install_range(0, split, ctx, trace);
+
+            // Stage 2: rank non-WHERE SIMILAR_TO predicates strictly over rows satisfying the full
+            // deferred WHERE clause.
+            for (i, row) in rows.iter_mut().enumerate() {
+                if i.is_multiple_of(1024) {
+                    qctx.check()?;
+                }
+                let scores = if trace { None } else { row.remove(ROW_SCORES) };
+                if deferred_where.is_some_and(|dw| !eval_bool(dw, row, ctx)) {
+                    continue;
+                }
+                let Some(tid) = row.get("trace_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let sid = if trace {
+                    SpanId::ZERO
+                } else if let Some(s) = row.get("span_id").and_then(|v| v.as_str()) {
+                    SpanId::parse_flexible(s)?
+                } else {
+                    continue;
+                };
+                let key = (TraceId::parse_flexible(tid)?, sid);
+                for (offset, p) in self.predicates[split..end].iter_mut().enumerate() {
+                    let j = split + offset;
+                    if trace {
+                        if let Some(d) = p.distances.remove(&key) {
+                            p.offer_unique(key, d);
+                        }
+                    } else if let Some(value) = &scores {
+                        let score = match value {
+                            JsonValue::Array(all) => all.get(j),
+                            v => Some(v),
+                        };
+                        if let Some(JsonValue::Int(distance)) = score {
+                            p.offer(key, *distance as u32);
+                        }
+                    }
+                }
+            }
+            for p in &mut self.predicates[split..end] {
+                p.distances = FastHashMap::default();
+            }
+            qctx.release_memory(reserved + std::mem::take(&mut self.pending_bytes));
+            self.install_range(split, end, ctx, trace);
+            return Ok(());
+        }
         for (i, row) in rows.iter_mut().enumerate() {
             if i.is_multiple_of(1024) {
                 qctx.check()?;
@@ -746,7 +1021,7 @@ impl Ranking {
                 continue;
             };
             let key = (TraceId::parse_flexible(tid)?, sid);
-            for (j, p) in self.predicates.iter_mut().enumerate() {
+            for (j, p) in self.predicates[..end].iter_mut().enumerate() {
                 if p.filter.as_ref().is_some_and(|f| !eval_bool(f, row, ctx)) {
                     continue;
                 }
@@ -765,16 +1040,21 @@ impl Ranking {
                 }
             }
         }
-        for p in &mut self.predicates {
+        for p in &mut self.predicates[..end] {
             p.distances = FastHashMap::default();
         }
         qctx.release_memory(reserved + std::mem::take(&mut self.pending_bytes));
-        self.install(ctx, trace);
+        self.install_range(0, end, ctx, trace);
         Ok(())
     }
 
     fn install(&mut self, ctx: &mut EvalContext, trace: bool) {
-        for (i, p) in self.predicates.iter_mut().enumerate() {
+        self.install_range(0, self.predicates.len(), ctx, trace);
+    }
+
+    fn install_range(&mut self, start: usize, end: usize, ctx: &mut EvalContext, trace: bool) {
+        for (offset, p) in self.predicates[start..end].iter_mut().enumerate() {
+            let i = start + offset;
             let hits = p.best.drain().map(|(_, key)| key);
             if trace {
                 ctx.vector_traces
@@ -840,6 +1120,147 @@ pub(super) fn projection_candidates(
     Ok(rows)
 }
 
+/// Build a map of safe SELECT-list aliases (excluding aliases that collide with standard span/trace
+/// columns or wrap `SIMILAR_TO`/aggregates/windows) so `WHERE <select_alias> = ...` prefilters
+/// attached to non-`WHERE` `SIMILAR_TO` predicates evaluate against raw span rows.
+fn build_safe_where_alias_map(stmt: &SelectStmt) -> std::collections::HashMap<String, Expr> {
+    let mut map = std::collections::HashMap::new();
+    for item in &stmt.projections {
+        if let SelectItem::Expr {
+            expr,
+            alias: Some(al),
+        } = item
+        {
+            let low = al.to_ascii_lowercase();
+            let is_core = matches!(
+                low.as_str(),
+                "trace_id"
+                    | "span_id"
+                    | "id"
+                    | "parent_span_id"
+                    | "name"
+                    | "kind"
+                    | "status"
+                    | "model"
+                    | "provider"
+                    | "tool_name"
+                    | "agent_name"
+                    | "user_id"
+                    | "session_id"
+                    | "conversation_id"
+                    | "experiment_id"
+                    | "project_id"
+                    | "tenant_id"
+                    | "start_ns"
+                    | "end_ns"
+                    | "duration_ms"
+                    | "step_index"
+                    | "cost_usd"
+                    | "input_tokens"
+                    | "output_tokens"
+                    | "total_tokens"
+                    | "output_text"
+                    | "input_text"
+                    | "status_message"
+                    | "attributes"
+            );
+            if !is_core
+                && !super::expr_contains_agg(expr)
+                && !super::expr_contains_window(expr)
+                && !expr_contains_similar_to(expr)
+            {
+                map.insert(low, expr.clone());
+            }
+        }
+    }
+    map
+}
+
+fn expr_contains_similar_to(expr: &Expr) -> bool {
+    match expr {
+        Expr::SimilarTo { .. } => true,
+        Expr::Binary { left, right, .. } => {
+            expr_contains_similar_to(left) || expr_contains_similar_to(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => expr_contains_similar_to(e),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => expr_contains_similar_to(e) || expr_contains_similar_to(low) || expr_contains_similar_to(high),
+        Expr::Function { args, .. } => args.iter().any(expr_contains_similar_to),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_similar_to)
+                || branches
+                    .iter()
+                    .any(|(c, r)| expr_contains_similar_to(c) || expr_contains_similar_to(r))
+                || else_expr.as_deref().is_some_and(expr_contains_similar_to)
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_contains_similar_to)
+                || partition_by_exprs.iter().any(expr_contains_similar_to)
+                || order_by
+                    .iter()
+                    .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_similar_to))
+        }
+        _ => false,
+    }
+}
+
+/// Exact `v1.13.2` collector for apply levels 1–2: walks ONLY binary operators and `NOT`
+/// (never `CASE`, functions, `CAST`, `BETWEEN`, `IN`, or `IS NULL`).
+fn bind_legacy(expr: &mut Expr, dim: usize, out: &mut Vec<Predicate>) -> Option<Expr> {
+    let start = out.len();
+    match expr {
+        Expr::SimilarTo { text, top_k } => {
+            let query = embed_text_sketch(text, dim);
+            *text = start.to_string();
+            out.push(Predicate {
+                query,
+                k: *top_k,
+                filter: None,
+                best: BinaryHeap::with_capacity(*top_k),
+                distances: FastHashMap::default(),
+            });
+        }
+        Expr::Binary { left, op, right } => {
+            let lhs = bind_legacy(left, dim, out);
+            let mid = out.len();
+            let rhs = bind_legacy(right, dim, out);
+            if *op == BinOp::And {
+                for p in &mut out[start..mid] {
+                    p.filter = and(p.filter.take(), rhs.clone());
+                }
+                for p in &mut out[mid..] {
+                    p.filter = and(p.filter.take(), lhs.clone());
+                }
+                return and(lhs, rhs);
+            }
+        }
+        Expr::Not(inner) => {
+            let _ = bind_legacy(inner, dim, out);
+        }
+        _ => {}
+    }
+    (start == out.len()).then(|| expr.clone())
+}
+
 /// Give each occurrence its own membership set (even for identical text with
 /// different TOPs). Only independent AND conjuncts narrow the pool. An OR
 /// containing another ranking cannot be evaluated until all sets are known.
@@ -874,9 +1295,153 @@ fn bind(expr: &mut Expr, dim: usize, out: &mut Vec<Predicate>) -> Option<Expr> {
         Expr::Not(inner) => {
             let _ = bind(inner, dim, out);
         }
+        Expr::Function { args, .. } => {
+            for a in args {
+                bind_unfiltered(a, dim, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                bind_unfiltered(op, dim, out);
+            }
+            for (cond, res) in branches {
+                bind_unfiltered(cond, dim, out);
+                bind_unfiltered(res, dim, out);
+            }
+            if let Some(el) = else_expr {
+                bind_unfiltered(el, dim, out);
+            }
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            bind_unfiltered(inner, dim, out);
+            bind_unfiltered(low, dim, out);
+            bind_unfiltered(high, dim, out);
+        }
+        Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::UnaryNeg(inner)
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::Lambda { body: inner, .. }
+        | Expr::CountDistinct(inner)
+        | Expr::InSubquery { expr: inner, .. }
+        | Expr::NotInSubquery { expr: inner, .. } => {
+            bind_unfiltered(inner, dim, out);
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                bind_unfiltered(a, dim, out);
+            }
+            for e in partition_by_exprs {
+                bind_unfiltered(e, dim, out);
+            }
+            for ob in order_by {
+                if let Some(ref mut e) = ob.expr {
+                    bind_unfiltered(e, dim, out);
+                }
+            }
+        }
         _ => {}
     }
     (start == out.len()).then(|| expr.clone())
+}
+
+/// Bind `SIMILAR_TO` occurrences outside top-level `WHERE` conjunctions without narrowing their
+/// candidate pool with sibling predicates.
+fn bind_unfiltered(expr: &mut Expr, dim: usize, out: &mut Vec<Predicate>) {
+    match expr {
+        Expr::SimilarTo { text, top_k } => {
+            let query = embed_text_sketch(text, dim);
+            *text = out.len().to_string();
+            out.push(Predicate {
+                query,
+                k: *top_k,
+                filter: None,
+                best: BinaryHeap::with_capacity(*top_k),
+                distances: FastHashMap::default(),
+            });
+        }
+        Expr::Binary { left, right, .. } => {
+            bind_unfiltered(left, dim, out);
+            bind_unfiltered(right, dim, out);
+        }
+        Expr::Not(inner)
+        | Expr::UnaryNeg(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::Lambda { body: inner, .. }
+        | Expr::CountDistinct(inner)
+        | Expr::InSubquery { expr: inner, .. }
+        | Expr::NotInSubquery { expr: inner, .. } => {
+            bind_unfiltered(inner, dim, out);
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            bind_unfiltered(inner, dim, out);
+            bind_unfiltered(low, dim, out);
+            bind_unfiltered(high, dim, out);
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                bind_unfiltered(a, dim, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                bind_unfiltered(op, dim, out);
+            }
+            for (cond, res) in branches {
+                bind_unfiltered(cond, dim, out);
+                bind_unfiltered(res, dim, out);
+            }
+            if let Some(el) = else_expr {
+                bind_unfiltered(el, dim, out);
+            }
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                bind_unfiltered(a, dim, out);
+            }
+            for e in partition_by_exprs {
+                bind_unfiltered(e, dim, out);
+            }
+            for ob in order_by {
+                if let Some(ref mut e) = ob.expr {
+                    bind_unfiltered(e, dim, out);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn and(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {

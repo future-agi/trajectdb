@@ -73,15 +73,29 @@ pub fn build_replay_plan_with_ctx(
         .unwrap_or(&spans[0])
         .span_id;
 
+    let legacy_replay = crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_REPLAY_PROMPT_SPLIT_AND_ERRORS,
+    );
+
     // Pick the latest conversation across both storage forms, not the latest tool span.
-    let prompt = spans.iter_mut().rev().find(|s| {
-        s.step_index <= target_step && (s.context_dag_head.is_some() || !s.input_messages.is_empty())
+    let prompt_idx = spans.iter().rposition(|s| {
+        s.step_index <= target_step
+            && (s.context_dag_head.is_some() || !s.input_messages.is_empty())
     });
-    let dag_head = prompt.as_ref().and_then(|s| s.context_dag_head);
-    let reconstructed_messages = match prompt {
-        Some(s) if !s.input_messages.is_empty() => std::mem::take(&mut s.input_messages),
+    let dag_head = prompt_idx.and_then(|i| spans[i].context_dag_head);
+    let reconstructed_messages = match prompt_idx {
+        Some(i) if !spans[i].input_messages.is_empty() => {
+            std::mem::take(&mut spans[i].input_messages)
+        }
         _ => match dag_head {
-            Some(head) => dag.reconstruct_messages(head)?,
+            Some(head) => {
+                if legacy_replay {
+                    dag.reconstruct_messages(head)?
+                } else {
+                    dag.reconstruct_messages(head)
+                        .map_err(crate::engine::map_replicated_hydration_error)?
+                }
+            }
             None => Vec::new(),
         },
     };
@@ -99,21 +113,49 @@ pub fn build_replay_plan_with_ctx(
             qctx.check()?;
         }
         if matches!(s.kind, SpanKind::Tool | SpanKind::Mcp) && !s.tool_name.is_empty() {
-            let args_text = match s.tool_args_ref {
-                Some(h) => dag
-                    .read_blob(h)
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .unwrap_or_else(|| s.tool_args.clone()),
-                None => s.tool_args.clone(),
+            let args_text = if legacy_replay {
+                match s.tool_args_ref {
+                    Some(h) => dag
+                        .read_blob(h)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .unwrap_or_else(|| s.tool_args.clone()),
+                    None => s.tool_args.clone(),
+                }
+            } else if s.tool_args.is_empty() {
+                match s.tool_args_ref {
+                    Some(h) => {
+                        let b = dag
+                            .read_blob(h)
+                            .map_err(crate::engine::map_replicated_hydration_error)?;
+                        String::from_utf8_lossy(&b).into_owned()
+                    }
+                    None => String::new(),
+                }
+            } else {
+                s.tool_args.clone()
             };
-            let result_text = match s.tool_result_ref {
-                Some(h) => dag
-                    .read_blob(h)
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .unwrap_or_else(|| s.tool_result.clone()),
-                None => s.tool_result.clone(),
+            let result_text = if legacy_replay {
+                match s.tool_result_ref {
+                    Some(h) => dag
+                        .read_blob(h)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .unwrap_or_else(|| s.tool_result.clone()),
+                    None => s.tool_result.clone(),
+                }
+            } else if s.tool_result.is_empty() {
+                match s.tool_result_ref {
+                    Some(h) => {
+                        let b = dag
+                            .read_blob(h)
+                            .map_err(crate::engine::map_replicated_hydration_error)?;
+                        String::from_utf8_lossy(&b).into_owned()
+                    }
+                    None => String::new(),
+                }
+            } else {
+                s.tool_result.clone()
             };
             qctx.reserve_memory(s.tool_name.len() + args_text.len() + result_text.len() + 128)?;
             let cassette = ToolCassette {
@@ -125,7 +167,20 @@ pub fn build_replay_plan_with_ctx(
                 status: s.status,
                 duration_ns: s.duration_ns(),
             };
-            if s.step_index <= target_step {
+            // Keep tool cassettes aligned with `reconstructed_messages`: only tool calls strictly
+            // preceding the chosen prompt span are already reflected in the reconstructed history.
+            // Any tool call at or after the prompt span (such as when `target_step` itself is a
+            // tool step) stays in `remaining_cassettes`. Below level 3 during replicated apply,
+            // preserve the earlier step-index split so mixed-version replicas match `v1.13.2`.
+            let is_prior = if legacy_replay {
+                s.step_index <= target_step
+            } else {
+                match prompt_idx {
+                    Some(p_idx) => s.step_index <= target_step && idx < p_idx,
+                    None => s.step_index <= target_step,
+                }
+            };
+            if is_prior {
                 prior_cassettes.push(cassette);
             } else {
                 remaining_cassettes.push(cassette);

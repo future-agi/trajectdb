@@ -1457,3 +1457,787 @@ fn test_e2e_9_concurrent_thread_safe_rehydration() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_rehydrate_sees_turns_ingested_after_recorded_trace_head() {
+    use trajectdb::{Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("rehydrate_after_recorded_head");
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    let tid_with_head = TraceId::new_random();
+    let tid_without_head = TraceId::new_random();
+    let tid_with_hex = tid_with_head.to_hex();
+    let tid_without_hex = tid_without_head.to_hex();
+
+    let m0 = ChatMessage::new("system", "You are a systems assistant.");
+    let m1 = ChatMessage::new("user", "Inspect module alpha.");
+    let m2 = ChatMessage::new("assistant", "Module alpha checked.");
+    let summary = ChatMessage::new("system", "[Summary] Inspected module alpha.");
+    let post_p = ChatMessage::new("user", "Proceed to phase two.");
+    let user2 = ChatMessage::new("user", "Now check module beta.");
+    let assistant2 = ChatMessage::new("assistant", "Module beta checked.");
+
+    for (tid, tid_hex, record_head) in [
+        (tid_with_head, &tid_with_hex, true),
+        (tid_without_head, &tid_without_hex, false),
+    ] {
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            input_messages: vec![m0.clone(), m1.clone(), m2.clone()],
+            ..Span::default()
+        })
+        .unwrap();
+        let pre_spans = db.get_trace_spans(&tid).unwrap();
+        let pre_head = pre_spans[0].context_dag_head.expect("pre_head");
+
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 3_000,
+            end_ns: 4_000,
+            step_index: 2,
+            input_messages: vec![summary.clone(), post_p.clone()],
+            ..Span::default()
+        })
+        .unwrap();
+        let spans_after_p = db.get_trace_spans(&tid).unwrap();
+        let p_head = spans_after_p
+            .iter()
+            .find(|s| s.step_index == 2)
+            .unwrap()
+            .context_dag_head
+            .expect("p_head");
+
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 2_500,
+            end_ns: 2_600,
+            step_index: 2,
+            input_messages: vec![summary.clone()],
+            ..Span::default()
+        })
+        .unwrap();
+        let spans_all = db.get_trace_spans(&tid).unwrap();
+        let sum_head = spans_all
+            .iter()
+            .find(|s| s.start_ns == 2_500)
+            .unwrap()
+            .context_dag_head
+            .expect("sum_head");
+
+        let edge = CompactionEdge::new(
+            tid_hex.clone(),
+            "default",
+            1,
+            pre_head.0,
+            vec![pre_head.0],
+            sum_head.0,
+            Some(p_head.0),
+            2_900,
+            100,
+            20,
+            "summary_v1",
+            BTreeMap::new(),
+        );
+        db.record_compaction_edge(edge).unwrap();
+        if record_head {
+            db.record_compaction_trace_head(tid_hex, "default", p_head.0)
+                .unwrap();
+        }
+
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 5_000,
+            end_ns: 6_000,
+            step_index: 3,
+            input_messages: vec![
+                summary.clone(),
+                post_p.clone(),
+                user2.clone(),
+                assistant2.clone(),
+            ],
+            ..Span::default()
+        })
+        .unwrap();
+    }
+
+    // Positive control: trace without recorded head sees all 4 live turns.
+    let ctrl_exact = db
+        .rehydrate_trajectory(&tid_without_hex, "default", RehydrateMode::ExactLlmView)
+        .unwrap();
+    assert_eq!(ctrl_exact.turns.len(), 4);
+    let ctrl_full = db
+        .rehydrate_trajectory(&tid_without_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+
+    // Trigger: trace WITH recorded head must match the control in BOTH modes.
+    let got_exact = db
+        .rehydrate_trajectory(&tid_with_hex, "default", RehydrateMode::ExactLlmView)
+        .unwrap();
+    assert_eq!(
+        got_exact.turns.len(),
+        ctrl_exact.turns.len(),
+        "EXACT_LLM with recorded trace_head must see turns ingested after compaction"
+    );
+    let got_full = db
+        .rehydrate_trajectory(&tid_with_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    assert_eq!(
+        got_full.turns.len(),
+        ctrl_full.turns.len(),
+        "FULL_LOSSLESS with recorded trace_head must see turns ingested after compaction"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_analyze_compaction_missing_trace_and_uuid_spelling_parity() {
+    use trajectdb::{Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("analyze_compaction_spelling");
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    // (a) Missing trace must return NotFound (both engine API and SQL).
+    let missing = db.analyze_compaction("ffffffffffffffffffffffffffffffff", "default");
+    assert!(
+        matches!(missing, Err(DbError::NotFound(_))),
+        "analyze_compaction on unknown trace must return NotFound, got: {missing:?}"
+    );
+    let missing_sql = db.query("ANALYZE COMPACTION 'ffffffffffffffffffffffffffffffff'");
+    assert!(
+        missing_sql.is_err(),
+        "SQL ANALYZE COMPACTION on unknown trace must return an error, got: {missing_sql:?}"
+    );
+
+    // (b) Trace ingested as plain hex, compaction recorded with dashed UUID spelling.
+    let hex_tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let dashed_tid = "4bf92f35-77b3-4da6-a3ce-929d0e0e4736";
+    let tid = TraceId::from_hex(hex_tid).unwrap();
+
+    let m0 = ChatMessage::new("user", "Initial question about src/engine.rs.");
+    let m1 = ChatMessage::new("assistant", "Detailed inspection of src/engine.rs.");
+    let summary = ChatMessage::new("system", "[Summary] Inspected src/engine.rs.");
+    let next_u = ChatMessage::new("user", "Follow-up question.");
+
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![m0.clone(), m1.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 2_500,
+        end_ns: 2_600,
+        step_index: 2,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 3_000,
+        end_ns: 4_000,
+        step_index: 3,
+        input_messages: vec![summary.clone(), next_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+
+    let spans = db.get_trace_spans(&tid).unwrap();
+    let pre_head = spans.iter().find(|s| s.step_index == 1).unwrap().context_dag_head.unwrap();
+    let sum_head = spans.iter().find(|s| s.step_index == 2).unwrap().context_dag_head.unwrap();
+    let post_head = spans.iter().find(|s| s.step_index == 3).unwrap().context_dag_head.unwrap();
+
+    let edge = CompactionEdge::new(
+        dashed_tid,
+        "default",
+        1,
+        pre_head.0,
+        vec![pre_head.0],
+        sum_head.0,
+        Some(post_head.0),
+        2_800,
+        200,
+        40,
+        "summary_v1",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+
+    // Positive control: dashed spelling sees the compaction edge.
+    let dashed_report = db.analyze_compaction(dashed_tid, "default").unwrap();
+    assert_eq!(dashed_report.compaction_count, 1);
+
+    // Trigger: plain hex spelling must see the exact same compaction count and full-lossless turns.
+    let hex_report = db.analyze_compaction(hex_tid, "default").unwrap();
+    assert_eq!(
+        hex_report.compaction_count, 1,
+        "ANALYZE COMPACTION with plain hex spelling must match dashed UUID compaction record"
+    );
+    let dashed_full = db
+        .rehydrate_trajectory(dashed_tid, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let hex_full = db
+        .rehydrate_trajectory(hex_tid, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    assert_eq!(
+        hex_full.turns.len(),
+        dashed_full.turns.len(),
+        "REHYDRATE FULL_LOSSLESS must return identical turns for hex vs dashed trace_id"
+    );
+
+    // (c) Cross-tenant lockout across spellings: a legacy dashed-UUID edge owned by tenant-a
+    // must reject cross-tenant plain-hex writes and reads in CompactionEdgeIndex.
+    {
+        let dag_dir = temp_dir("compaction_xtenant_spelling");
+        let mut dag = MerkleDagStore::open(&dag_dir).unwrap();
+        let n1 = dag.intern_messages(std::slice::from_ref(&m0)).unwrap().0.unwrap();
+        let n2 = dag.intern_messages(std::slice::from_ref(&summary)).unwrap().0.unwrap();
+        let n3 = dag.intern_messages(std::slice::from_ref(&next_u)).unwrap().0.unwrap();
+        let edge_a = CompactionEdge::new(
+            dashed_tid,
+            "tenant-a",
+            1,
+            n1.0,
+            vec![n1.0],
+            n2.0,
+            None,
+            1_000,
+            100,
+            20,
+            "summary_v1",
+            BTreeMap::new(),
+        );
+        dag.record_compaction_edge(edge_a).unwrap();
+
+        // Cross-tenant write with plain-hex spelling must fail with PermissionDenied.
+        let edge_b = CompactionEdge::new(
+            hex_tid,
+            "tenant-b",
+            2,
+            n3.0,
+            vec![n3.0],
+            n1.0,
+            None,
+            2_000,
+            50,
+            10,
+            "summary_v1",
+            BTreeMap::new(),
+        );
+        assert!(
+            matches!(dag.record_compaction_edge(edge_b), Err(DbError::PermissionDenied(_))),
+            "cross-tenant write under alternate UUID spelling must be denied"
+        );
+        assert!(
+            matches!(dag.compaction_edges_for_trace(hex_tid, "tenant-b"), Err(DbError::PermissionDenied(_))),
+            "cross-tenant read under alternate UUID spelling must be denied"
+        );
+        // Same-tenant read under plain-hex spelling sees the dashed edge directly from index.
+        assert_eq!(dag.compaction_edges_for_trace(hex_tid, "tenant-a").unwrap().len(), 1);
+        drop(dag);
+        let _ = fs::remove_dir_all(&dag_dir);
+    }
+
+    // (d) HTTP POST /api/v1/compaction/record with dashed UUID returns matching top-level and
+    // nested edge_id and trace_id.
+    {
+        use std::collections::HashMap;
+        use trajectdb::codec::base64;
+        use trajectdb::codec::json;
+        use trajectdb::server::http::HttpRequest;
+        use trajectdb::server::routes::handle_request;
+
+        let hex_tid2 = "5bf92f3577b34da6a3ce929d0e0e4737";
+        let dashed_tid2 = "5bf92f35-77b3-4da6-a3ce-929d0e0e4737";
+        let body = format!(
+            r#"{{"trace_id":"{dashed_tid2}","compaction_seq":1,"pre_compaction_head":"{}","compacted_turn_hashes":["{}"],"summary_node_hash":"{}","strategy":"summary_v1","tokens_before":100,"tokens_after":20}}"#,
+            base64::hex_encode(&pre_head.0),
+            base64::hex_encode(&pre_head.0),
+            base64::hex_encode(&sum_head.0),
+        );
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/compaction/record".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body.into_bytes(),
+            },
+        );
+        assert_eq!(resp.status, 201, "expected 201: {}", String::from_utf8_lossy(&resp.body));
+        let parsed = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        let top_eid = parsed.get("edge_id").and_then(|v| v.as_str()).unwrap();
+        let nested_eid = parsed
+            .get("edge")
+            .and_then(|e| e.get("edge_id"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        let top_tid = parsed.get("trace_id").and_then(|v| v.as_str()).unwrap();
+        let nested_tid = parsed
+            .get("edge")
+            .and_then(|e| e.get("trace_id"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(top_eid, nested_eid, "HTTP 201 edge_id must match nested edge.edge_id");
+        assert_eq!(top_tid, hex_tid2, "HTTP 201 trace_id must be canonical hex");
+        assert_eq!(top_tid, nested_tid, "HTTP 201 trace_id must match nested edge.trace_id");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_branch_rehydrate_preserves_newer_compaction_head_over_stale_span() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+    let dir = temp_dir("branch_rehydrate_newer_head");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let tid = TraceId::from_hex("7bf92f3577b34da6a3ce929d0e0e4739").unwrap();
+    let tid_hex = tid.to_hex();
+
+    let m0 = ChatMessage::new("user", "Initial pre-compaction user turn.");
+    let m1 = ChatMessage::new("assistant", "Initial pre-compaction assistant turn.");
+    let summary = ChatMessage::new("system", "[Summary] Compacted conversation.");
+    let post_u = ChatMessage::new("user", "Post-compaction follow-up turn.");
+
+    // Ingest only the pre-compaction span on main, then fork branch `rehydrate_br`.
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![m0.clone(), m1.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let spans = db.get_trace_spans(&tid).unwrap();
+    let pre_head = spans[0].context_dag_head.unwrap();
+
+    // Intern a post-compaction summary + follow-up chain into the Merkle-DAG under the same
+    // tenant (via a sibling helper trace) and record a compaction edge + newer post-compaction
+    // trace head while `tid`'s only span on the branch still carries `pre_head`.
+    let tid_helper = TraceId::from_hex("8bf92f3577b34da6a3ce929d0e0e4740").unwrap();
+    db.ingest_span(Span {
+        trace_id: tid_helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 2_000,
+        end_ns: 2_500,
+        step_index: 1,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid_helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 3_000,
+        end_ns: 3_500,
+        step_index: 2,
+        input_messages: vec![summary.clone(), post_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let helper_spans = db.get_trace_spans(&tid_helper).unwrap();
+    let sum_head = helper_spans
+        .iter()
+        .find(|s| s.step_index == 1)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let post_head = helper_spans
+        .iter()
+        .find(|s| s.step_index == 2)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let edge = CompactionEdge::new(
+        &tid_hex,
+        "default",
+        1,
+        pre_head.0,
+        vec![pre_head.0],
+        sum_head.0,
+        Some(post_head.0),
+        3_000,
+        200,
+        50,
+        "summary_v1",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+    db.record_compaction_trace_head(&tid_hex, "default", post_head.0)
+        .unwrap();
+
+    db.create_branch("rehydrate_br", Some("main"), "default", "branch compaction head test")
+        .unwrap();
+
+    // Branch rehydration must preserve the newer recorded `post_head` rather than reverting to
+    // the stale pre-compaction `span_head`.
+    let exact = db
+        .rehydrate_trajectory_on_branch(&tid_hex, "rehydrate_br", "default", RehydrateMode::ExactLlmView)
+        .unwrap();
+    let exact_contents: Vec<&str> = exact.turns.iter().map(|t| t.content.as_str()).collect();
+    assert!(
+        exact_contents.iter().any(|c| c.contains("Post-compaction follow-up turn.")),
+        "branch ExactLlmView must include post-compaction head turns, got: {exact_contents:?}"
+    );
+    assert!(
+        exact_contents.iter().any(|c| c.contains("[Summary] Compacted conversation.")),
+        "branch ExactLlmView must include compaction summary, got: {exact_contents:?}"
+    );
+
+    let full = db
+        .rehydrate_trajectory_on_branch(&tid_hex, "rehydrate_br", "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let full_contents: Vec<&str> = full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert!(
+        full_contents.iter().any(|c| c.contains("Initial pre-compaction assistant turn.")),
+        "branch FullLossless must preserve compacted pre-compaction turns, got: {full_contents:?}"
+    );
+    assert!(
+        full_contents.iter().any(|c| c.contains("Post-compaction follow-up turn.")),
+        "branch FullLossless must preserve post-compaction head turns, got: {full_contents:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_full_lossless_main_and_branch_when_summary_sent_outside_input_messages() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("detached_summary_outside_input_messages");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let tid = TraceId::new_random();
+    let tid_hex = tid.to_hex();
+
+    let pre_u = ChatMessage::new("user", "Initial user question before compaction.");
+    let pre_a = ChatMessage::new("assistant", "Initial assistant answer before compaction.");
+    let summary = ChatMessage::new("system", "[Summary] Condensed initial exchange.");
+    let post_u = ChatMessage::new("user", "Post-compaction prompt sent without summary.");
+    let post_a = ChatMessage::new("assistant", "Second post-compaction follow-up turn.");
+
+    // 1. Ingest two initial turns and compact them into a recorded summary.
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "pre_turns".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![pre_u.clone(), pre_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_head = db.get_trace_spans(&tid).unwrap()[0]
+        .context_dag_head
+        .expect("pre head");
+
+    let helper_tid = TraceId::new_random();
+    db.ingest_span(Span {
+        trace_id: helper_tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "helper_pre0".into(),
+        start_ns: 1_100,
+        end_ns: 1_200,
+        step_index: 1,
+        input_messages: vec![pre_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: helper_tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "helper_summary".into(),
+        start_ns: 2_100,
+        end_ns: 2_200,
+        step_index: 2,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let helper_spans = db.get_trace_spans(&helper_tid).unwrap();
+    let pre_turn0_hash = helper_spans
+        .iter()
+        .find(|s| s.step_index == 1)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let summary_hash = helper_spans
+        .iter()
+        .find(|s| s.step_index == 2)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+
+    let edge = CompactionEdge::new(
+        &tid_hex,
+        "default",
+        1,
+        pre_head.0,
+        vec![pre_turn0_hash.0, pre_head.0],
+        summary_hash.0,
+        None,
+        64,
+        16,
+        3_000,
+        "summary",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+    db.record_compaction_trace_head(&tid_hex, "default", summary_hash.0)
+        .unwrap();
+
+    // 2. Send a post-compaction prompt WITHOUT the summary in input_messages, then one more turn.
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "post_turn_1".into(),
+        start_ns: 4_000,
+        end_ns: 5_000,
+        step_index: 2,
+        input_messages: vec![post_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "post_turn_2".into(),
+        start_ns: 6_000,
+        end_ns: 7_000,
+        step_index: 3,
+        input_messages: vec![post_u.clone(), post_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+
+    // 3. FULL_LOSSLESS on main MUST return all 4 turns (both compacted turns + both post turns).
+    let main_full = db
+        .rehydrate_trajectory(&tid_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let main_contents: Vec<&str> = main_full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(
+        main_contents,
+        vec![
+            "Initial user question before compaction.",
+            "Initial assistant answer before compaction.",
+            "Post-compaction prompt sent without summary.",
+            "Second post-compaction follow-up turn.",
+        ],
+        "FULL_LOSSLESS on main must preserve compacted turns and later detached turns"
+    );
+
+    // 4. Mirror check on a branch as well.
+    db.create_branch("detached_br", Some("main"), "default", "detached test")
+        .unwrap();
+    let branch_full = db
+        .rehydrate_trajectory_on_branch(&tid_hex, "detached_br", "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let branch_contents: Vec<&str> = branch_full
+        .turns
+        .iter()
+        .map(|t| t.content.as_str())
+        .collect();
+    assert_eq!(
+        branch_contents, main_contents,
+        "FULL_LOSSLESS on branch must match main for detached post-compaction turns"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_full_lossless_detached_post_compaction_sharing_system_prompt_prefix() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("detached_shared_system_prompt");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let tid = TraceId::new_random();
+    let tid_hex = tid.to_hex();
+
+    let sys = ChatMessage::new("system", "You are a helpful SRE agent.");
+    let pre_u = ChatMessage::new("user", "Inspect shard 0 lag.");
+    let pre_a = ChatMessage::new("assistant", "Shard 0 lag is 2ms.");
+    let summary = ChatMessage::new("system", "[Summary] Checked shard 0 lag (2ms).");
+    let post_u = ChatMessage::new("user", "Now check shard 1.");
+    let post_a = ChatMessage::new("assistant", "Shard 1 is healthy.");
+
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "pre_turns".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![sys.clone(), pre_u.clone(), pre_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_head = db.get_trace_spans(&tid).unwrap()[0]
+        .context_dag_head
+        .expect("pre head");
+
+    // Intern prefix hashes so compacted_turn_hashes explicitly includes the shared SystemPrompt!
+    let helper = TraceId::new_random();
+    db.ingest_span(Span {
+        trace_id: helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 1_100,
+        end_ns: 1_200,
+        step_index: 1,
+        input_messages: vec![sys.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 1_300,
+        end_ns: 1_400,
+        step_index: 2,
+        input_messages: vec![sys.clone(), pre_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 2_100,
+        end_ns: 2_200,
+        step_index: 3,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let hspans = db.get_trace_spans(&helper).unwrap();
+    let sys_hash = hspans
+        .iter()
+        .find(|s| s.step_index == 1)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let pre_u_hash = hspans
+        .iter()
+        .find(|s| s.step_index == 2)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let summary_hash = hspans
+        .iter()
+        .find(|s| s.step_index == 3)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+
+    let edge = CompactionEdge::new(
+        &tid_hex,
+        "default",
+        1,
+        pre_head.0,
+        vec![sys_hash.0, pre_u_hash.0, pre_head.0],
+        summary_hash.0,
+        None,
+        96,
+        24,
+        3_000,
+        "summary",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+    db.record_compaction_trace_head(&tid_hex, "default", summary_hash.0)
+        .unwrap();
+
+    // Post-compaction prompt shares the exact same SystemPrompt root (which is in
+    // compacted_turn_hashes!) while omitting the compaction summary from input_messages.
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "post_turns".into(),
+        start_ns: 4_000,
+        end_ns: 5_000,
+        step_index: 2,
+        input_messages: vec![sys.clone(), post_u.clone(), post_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+
+    let main_full = db
+        .rehydrate_trajectory(&tid_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let main_contents: Vec<&str> = main_full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(
+        main_contents,
+        vec![
+            "You are a helpful SRE agent.",
+            "Inspect shard 0 lag.",
+            "Shard 0 lag is 2ms.",
+            "You are a helpful SRE agent.",
+            "Now check shard 1.",
+            "Shard 1 is healthy.",
+        ],
+        "FULL_LOSSLESS must prepend summary/compacted turns even when post-compaction prompt shares a SystemPrompt root included in compacted_turn_hashes"
+    );
+
+    db.create_branch("shared_sys_br", Some("main"), "default", "shared sys test")
+        .unwrap();
+    let br_full = db
+        .rehydrate_trajectory_on_branch(
+            &tid_hex,
+            "shared_sys_br",
+            "default",
+            RehydrateMode::FullLossless,
+        )
+        .unwrap();
+    let br_contents: Vec<&str> = br_full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(br_contents, main_contents);
+
+    let _ = fs::remove_dir_all(&dir);
+}

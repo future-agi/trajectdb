@@ -334,6 +334,10 @@ pub struct QueryExecutionContext {
     pub read_only_request: bool,
     /// Optional TrajectDB CoW data branch name (`?branch=` / `X-TrajectDB-Branch`).
     pub branch: Option<String>,
+    /// Optional pre-resolved branch tenant scope from an authenticated HTTP/MCP principal.
+    pub branch_tenant_scope: Option<crate::engine::BranchTenantScope>,
+    /// Optional extra RLS policies (e.g. OIDC claim predicates) propagated from an HTTP/MCP principal.
+    pub extra_rls: Vec<RlsPolicy>,
     /// Optional LSN floor for incremental Iceberg refresh (skip segments with `max_lsn <= wm`).
     pub min_lsn_exclusive: Option<u64>,
     /// Optional LSN ceiling for incremental Iceberg refresh (keep segments with `max_lsn <= cutoff`).
@@ -488,6 +492,8 @@ impl QueryExecutionContext {
             exclude_migrated_ring: None,
             read_only_request: false,
             branch: None,
+            branch_tenant_scope: None,
+            extra_rls: Vec::new(),
             min_lsn_exclusive: None,
             max_lsn_inclusive: None,
             skip_memtable: false,
@@ -567,6 +573,21 @@ impl QueryExecutionContext {
         if !trimmed.trim().is_empty() {
             self.active_database = Some(trimmed);
         }
+        self
+    }
+
+    /// Attach a pre-resolved branch tenant scope for authenticated HTTP/MCP branch queries/replays.
+    pub(crate) fn with_branch_tenant_scope(
+        mut self,
+        scope: crate::engine::BranchTenantScope,
+    ) -> Self {
+        self.branch_tenant_scope = Some(scope);
+        self
+    }
+
+    /// Attach extra RLS policies (e.g. OIDC tenant predicates) from an authenticated principal.
+    pub(crate) fn with_extra_rls(mut self, extra_rls: Vec<RlsPolicy>) -> Self {
+        self.extra_rls = extra_rls;
         self
     }
 
@@ -7414,59 +7435,6 @@ fn enforce_snapshot_mv_rls(
     Ok(())
 }
 
-/// Decide whether `SELECT ... FROM traces` should target an explicitly created physical custom
-/// `traces` table or fall back to TrajectDB's built-in virtual `traces` rollup.
-///
-/// Rules:
-/// - If physical `traces` has at least 1 row (`table_has_rows`), ALWAYS query physical `traces`.
-/// - If physical `traces` exists with 0 rows (e.g. schema migration ran, only `spans` ingested),
-///   fall back to the virtual `traces` rollup when the query references virtual-only rollup columns
-///   (such as `trace_id`, `attributes`, `span_count`, `cost_usd`, `duration_ms`, `critical_path_ms`,
-///   `anomalies`, `start_ns`, `end_ns`, `total_tokens`, `avg_score`) not present in the physical
-fn expr_contains_trajectory(expr: &Expr) -> bool {
-    match expr {
-        Expr::Trajectory(_) | Expr::QualifiedTrajectory(_) => true,
-        Expr::Binary { left, right, .. } => {
-            expr_contains_trajectory(left) || expr_contains_trajectory(right)
-        }
-        Expr::Not(e)
-        | Expr::UnaryNeg(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull { expr: e, .. }
-        | Expr::CountDistinct(e)
-        | Expr::InList { expr: e, .. }
-        | Expr::NotInList { expr: e, .. }
-        | Expr::InSubquery { expr: e, .. }
-        | Expr::NotInSubquery { expr: e, .. } => expr_contains_trajectory(e),
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            expr_contains_trajectory(e)
-                || expr_contains_trajectory(low)
-                || expr_contains_trajectory(high)
-        }
-        Expr::Function { args, .. } | Expr::Window { args, .. } => {
-            args.iter().any(expr_contains_trajectory)
-        }
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|op| expr_contains_trajectory(op))
-                || branches
-                    .iter()
-                    .any(|(c, v)| expr_contains_trajectory(c) || expr_contains_trajectory(v))
-                || else_expr
-                    .as_ref()
-                    .is_some_and(|e| expr_contains_trajectory(e))
-        }
-        _ => false,
-    }
-}
-
 /// Extract top-level conjunctive `TRAJECTORY '...'` trace ID intersection from `where_clause`
 /// once `evaluate_trajectory_patterns_columnar` has populated `ctx.trajectory_traces`.
 fn extract_conjunctive_trajectory_tids(
@@ -7497,7 +7465,60 @@ fn extract_conjunctive_trajectory_tids(
     acc
 }
 
+/// Decide whether `SELECT ... FROM traces` should target an explicitly created physical custom
+/// `traces` table or fall back to TrajectDB's built-in virtual `traces` rollup.
+///
+/// Rules:
+/// - If physical `traces` has at least 1 row (`table_has_rows`), ALWAYS query physical `traces`.
+/// - If physical `traces` exists with 0 rows (e.g. schema migration ran, only `spans` ingested),
+///   fall back to the virtual `traces` rollup when the query references virtual-only rollup columns
+///   (such as `trace_id`, `attributes`, `span_count`, `cost_usd`, `duration_ms`, `critical_path_ms`,
+///   `anomalies`, `start_ns`, `end_ns`, `total_tokens`, `avg_score`) not present in the physical
 ///   table schema; otherwise query the physical `traces` table.
+fn expr_contains_trajectory_legacy(expr: &Expr) -> bool {
+    match expr {
+        Expr::Trajectory(_) | Expr::QualifiedTrajectory(_) => true,
+        Expr::Binary { left, right, .. } => {
+            expr_contains_trajectory_legacy(left) || expr_contains_trajectory_legacy(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => expr_contains_trajectory_legacy(e),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            expr_contains_trajectory_legacy(e)
+                || expr_contains_trajectory_legacy(low)
+                || expr_contains_trajectory_legacy(high)
+        }
+        Expr::Function { args, .. } | Expr::Window { args, .. } => {
+            args.iter().any(expr_contains_trajectory_legacy)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|op| expr_contains_trajectory_legacy(op))
+                || branches.iter().any(|(c, v)| {
+                    expr_contains_trajectory_legacy(c) || expr_contains_trajectory_legacy(v)
+                })
+                || else_expr
+                    .as_ref()
+                    .is_some_and(|e| expr_contains_trajectory_legacy(e))
+        }
+        _ => false,
+    }
+}
+
 fn should_use_physical_traces_table(
     db: &TrajectDb,
     actual_name: &str,
@@ -7506,13 +7527,24 @@ fn should_use_physical_traces_table(
     // Structural `TRAJECTORY '...'` queries ALWAYS operate on the virtual `traces` span rollup
     // (even when the physical ClickHouse `traces` metadata table has 500k+ rows!), so `LightTrajSpan`
     // columnar matching + `trace_id IN (...)` runs in < 20ms without touching `.ctseg` segments!
-    if stmt
-        .where_clause
-        .as_ref()
-        .is_some_and(expr_contains_trajectory)
-        || stmt.having.as_ref().is_some_and(expr_contains_trajectory)
-    {
-        return false;
+    if crate::cluster::apply_level::legacy_atql_extended_eval_active() {
+        if stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(expr_contains_trajectory_legacy)
+            || stmt
+                .having
+                .as_ref()
+                .is_some_and(expr_contains_trajectory_legacy)
+        {
+            return false;
+        }
+    } else {
+        let mut stmt_hints = PushdownHints::default();
+        collect_stmt_index_predicates(stmt, &mut stmt_hints);
+        if !stmt_hints.trajectory_patterns.is_empty() {
+            return false;
+        }
     }
     let Ok(schema) = db.custom_tables().describe_table(actual_name) else {
         return false;
@@ -16880,9 +16912,28 @@ fn execute_statement_inner_body(
             let plan = if let Some(ref br) = qctx.branch
                 && br != crate::storage::branching::MAIN_BRANCH
             {
-                let scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
-                let tenant = db.resolve_existing_branch_tenant(br, &scope);
-                db.create_replay_plan_on_branch(&tid, from_step, br, &tenant)?
+                if crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_REPLAY_PROMPT_SPLIT_AND_ERRORS,
+                ) {
+                    let scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+                    let tenant = db.resolve_existing_branch_tenant(br, &scope);
+                    db.create_replay_plan_on_branch(&tid, from_step, br, &tenant)?
+                } else {
+                    let scope = if let Some(ref resolved) = qctx.branch_tenant_scope {
+                        resolved.clone()
+                    } else {
+                        resolve_branch_tenant_scope_required(db, None, active_role)?
+                    };
+                    let tenant = db.resolve_existing_branch_tenant(br, &scope);
+                    db.create_replay_plan_on_branch_for_role(
+                        &tid,
+                        from_step,
+                        br,
+                        &tenant,
+                        active_role,
+                        &qctx.extra_rls,
+                    )?
+                }
             } else {
                 db.create_replay_plan_with_ctx(&tid, from_step, qctx)?
             };
@@ -16928,13 +16979,14 @@ fn execute_statement_inner_body(
             if let Some(ref w) = where_clause {
                 validate_constant_regexes_in_expr(w)?;
             }
-            let clusters = db.cluster_entities_with_filter(
+            let clusters = db.cluster_entities_with_filter_and_ctx(
                 &entity,
                 k,
                 experiment.as_deref(),
                 where_clause.as_ref(),
                 active_role,
                 qctx.exclude_migrated_ring.as_deref(),
+                Some(qctx),
             )?;
             let rows = clusters
                 .iter()
@@ -18792,6 +18844,10 @@ struct EvalContextExtras {
     hybrid_rrf_scores: Option<HybridScoreCache>,
     /// One complete vector of scores per hybrid expression, indexed by filtered row.
     ranked_rrf: Option<Arc<HashMap<String, Vec<f64>>>>,
+    /// Conversation IDs whose visible traces match a `TRAJECTORY` pattern (any-trace semantics).
+    trajectory_conversations: HashMap<String, HashSet<String>>,
+    /// User IDs whose visible traces match a `TRAJECTORY` pattern (any-trace semantics).
+    trajectory_users: HashMap<String, HashSet<String>>,
     /// `(optional_col_lower, bm25_query_string, (trace_id, span_id) -> bm25_score)`
     hybrid_bm25_scores: Option<HybridBm25ScoreCache>,
     /// `(col_name_lower, query_str) -> exact corpus-wide Okapi BM25 stats for custom tables`
@@ -21052,6 +21108,14 @@ pub(crate) fn resolve_alert_tenant_scope(
 /// verifies `spans` table access in `allowed_tables`, rejects any explicit `TENANT '<other>'` outside
 /// the role's RLS tenant scope with `DbError::PermissionDenied`, and injects the caller's tenant
 /// scope when `TENANT` is omitted.
+pub(crate) fn resolve_merkle_tenant_scope_pub(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+) -> Result<Option<String>> {
+    resolve_merkle_tenant_scope(db, requested_tenant, active_role)
+}
+
 pub(crate) fn resolve_merkle_tenant_scope(
     db: &TrajectDb,
     requested_tenant: Option<&str>,
@@ -21282,6 +21346,14 @@ pub(crate) fn resolve_branch_tenant_scope_full(
         filter_spec: c,
         legacy_bare: None,
     }))
+}
+
+pub(crate) fn resolve_branch_tenant_scope_required_pub(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+) -> Result<crate::engine::BranchTenantScope> {
+    resolve_branch_tenant_scope_required(db, requested_tenant, active_role)
 }
 
 fn resolve_branch_tenant_scope_required(
@@ -40369,8 +40441,16 @@ fn execute_select_leaf_inner(
     let specialized_covers_rrf = !has_rrf || (rrf_calls.len() == 1
         && extract_canonical_rrf_args_key(&stmt).is_some_and(|key| rrf_calls.contains_key(&key)));
     drop(rrf_calls);
-    if let Some(w) = &stmt.where_clause {
-        collect_all_index_predicates(w, &mut all_hints);
+    let legacy_atql = crate::cluster::apply_level::legacy_atql_extended_eval_active();
+    if legacy_atql {
+        if let Some(ref w) = stmt.where_clause {
+            collect_all_index_predicates_legacy(w, &mut all_hints);
+        }
+    } else {
+        collect_stmt_index_predicates(&stmt, &mut all_hints);
+        if !all_hints.trajectory_patterns.is_empty() {
+            validate_aggregated_trajectory_usage(&stmt)?;
+        }
     }
     // `compile_vec_pred` charges each `MATCHES` / `SIMILAR TO` hit-set copy it makes for a
     // `VecPred` through `extras.qctx`. That was set only for correlated or scalar subqueries,
@@ -40558,6 +40638,19 @@ fn execute_select_leaf_inner(
                 role.role_name, table_name_lower
             )));
         }
+        // Evaluating `TRAJECTORY` (or `SIMILAR_TO` on non-span tables) reads underlying span
+        // traces/embeddings; require explicit `SELECT` privilege on `spans` (matching `CLUSTER`).
+        if !legacy_atql
+            && !role.is_superuser
+            && (!all_hints.trajectory_patterns.is_empty()
+                || (!all_hints.vector_queries.is_empty() && !matches!(stmt.from, TableRef::Spans)))
+            && !role.allows_table("spans")
+        {
+            return Err(DbError::PermissionDenied(format!(
+                "role '{}' lacks SELECT privilege on table 'spans'",
+                role.role_name
+            )));
+        }
         let is_admin_only_system_tbl = (matches!(
             &stmt.from,
             TableRef::QueryLog | TableRef::TableStats | TableRef::StorageTiers
@@ -40649,6 +40742,16 @@ fn execute_select_leaf_inner(
                 "permission denied for role '{}' on table '{}' while tenant spans RLS is active",
                 role.role_name, table_name_lower
             )));
+        }
+    }
+    if !qctx.extra_rls.is_empty() {
+        for p in &qctx.extra_rls {
+            if p.table_name == "spans" || p.table_name == "*" {
+                span_rls_policies.push(p.clone());
+            }
+        }
+        if !span_rls_policies.is_empty() {
+            *redact_budget_errs = true;
         }
     }
 
@@ -40765,7 +40868,10 @@ fn execute_select_leaf_inner(
                         .match_indices(['.', '['])
                         .any(|(i, _)| guard.memtable_has_cdc_attr_key(&ak[..i]))
             }));
-    let span_extensions = if matches!(stmt.from, TableRef::Spans) {
+    let span_extensions = if matches!(stmt.from, TableRef::Spans)
+        || !all_hints.trajectory_patterns.is_empty()
+        || (!legacy_atql && !all_hints.vector_queries.is_empty())
+    {
         db.builtin_table_extensions("spans")
     } else {
         Vec::new()
@@ -40780,7 +40886,14 @@ fn execute_select_leaf_inner(
         .filter(|&b| b != crate::storage::branching::MAIN_BRANCH)
         .map(str::to_string);
     if let Some(ref br_name) = non_main_branch {
-        let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+        let br_scope = if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_REPLAY_PROMPT_SPLIT_AND_ERRORS,
+        ) && let Some(ref resolved) = qctx.branch_tenant_scope
+        {
+            resolved.clone()
+        } else {
+            resolve_branch_tenant_scope_required(db, None, active_role)?
+        };
         let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
         let _ = db.branches.get_branch(br_name, &br_tenant)?;
     }
@@ -40888,14 +41001,22 @@ fn execute_select_leaf_inner(
             stmt.from,
             TableRef::Spans | TableRef::Traces | TableRef::ExperimentNamed { .. }
         )
-        && let Some(w) = &mut stmt.where_clause
     {
-        Some(Box::new(similarity::Ranking::new(w, &guard)?))
+        Some(Box::new(similarity::Ranking::new_for_stmt(&mut stmt, &guard)?))
     } else {
         None
     };
-    // Keep the previous index-only behavior for tables without span payloads.
+    // Keep the previous index-only behavior for tables without span payloads, except when
+    // caller RLS policies, non-main branches, or rebalance exclusions are active (at level 3 or
+    // direct calls), in which case we rank strictly over caller-visible spans!
     let index_only_vectors = ranking.is_none() && !all_hints.vector_queries.is_empty();
+    let rls_scoped_aux_vectors = index_only_vectors
+        && !legacy_atql
+        && (!span_rls_policies.is_empty()
+            || non_main_branch.is_some()
+            || qctx.exclude_migrated_ring.is_some());
+    let mut aux_vector_dim: usize = 0;
+    let mut aux_vector_auto_sketch: bool = false;
     if !all_hints.fulltext_queries.is_empty() || index_only_vectors {
         // Ensure any in-flight async secondary indexing batches have settled before checking
         // completeness (`TRA-11`).
@@ -40940,18 +41061,23 @@ fn execute_select_leaf_inner(
                 }
             }
             if index_only_vectors {
-                for (q, k) in &all_hints.vector_queries {
-                    let emb = embed_text_sketch(q, idx.vector.dim());
-                    let hits = idx.vector.search(&emb, *k);
-                    qctx.reserve_memory(hits.len().saturating_mul(192))?;
-                    let mut sp_set = HashSet::new();
-                    let mut tr_set = HashSet::new();
-                    for h in hits {
-                        sp_set.insert((h.trace_id, h.span_id));
-                        tr_set.insert(h.trace_id);
+                if rls_scoped_aux_vectors {
+                    aux_vector_dim = idx.vector.dim();
+                    aux_vector_auto_sketch = guard.config.auto_sketch_embeddings;
+                } else {
+                    for (q, k) in &all_hints.vector_queries {
+                        let emb = embed_text_sketch(q, idx.vector.dim());
+                        let hits = idx.vector.search(&emb, *k);
+                        qctx.reserve_memory(hits.len().saturating_mul(192))?;
+                        let mut sp_set = HashSet::new();
+                        let mut tr_set = HashSet::new();
+                        for h in hits {
+                            sp_set.insert((h.trace_id, h.span_id));
+                            tr_set.insert(h.trace_id);
+                        }
+                        ctx.vector_hits.insert(q.clone(), sp_set);
+                        ctx.vector_traces.insert(q.clone(), tr_set);
                     }
-                    ctx.vector_hits.insert(q.clone(), sp_set);
-                    ctx.vector_traces.insert(q.clone(), tr_set);
                 }
             }
         }
@@ -41033,6 +41159,39 @@ fn execute_select_leaf_inner(
                 ctx.fulltext_hits.insert(q.clone(), sp_set);
                 ctx.fulltext_traces.insert(q, tr_set);
             }
+            guard = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        }
+        if rls_scoped_aux_vectors {
+            let aux_merkle = guard.merkle.read_handle();
+            drop(guard);
+            let span_pol_needs_payload = span_rls_policies.iter().any(|p| {
+                let c = p.filter_column.trim().to_ascii_lowercase();
+                matches!(
+                    c.as_str(),
+                    "input_text"
+                        | "output_text"
+                        | "tool_args"
+                        | "tool_result"
+                        | "attributes"
+                ) || c.starts_with("attributes.")
+            });
+            populate_rls_scoped_aux_vector_hits(
+                db,
+                &aux_merkle,
+                aux_vector_dim,
+                aux_vector_auto_sketch,
+                &all_hints.vector_queries,
+                non_main_branch.as_deref(),
+                active_role,
+                &span_rls_policies,
+                span_pol_needs_payload,
+                &span_extensions,
+                qctx,
+                &mut ctx,
+            )?;
             guard = db
                 .inner
                 .read()
@@ -41275,6 +41434,7 @@ fn execute_select_leaf_inner(
                 stmt.where_clause.as_ref(),
                 &plan.hints,
                 stmt.joins.is_empty(),
+                None,
                 &mut ctx,
                 qctx,
                 !legacy_traj_eval,
@@ -42099,7 +42259,9 @@ fn execute_select_leaf_inner(
                     && matches!(
                         stmt.from,
                         TableRef::Traces | TableRef::Users | TableRef::Conversations
-                    ) && qctx.exclude_migrated_ring.is_none()
+                    ) && (all_hints.trajectory_patterns.is_empty()
+                        || matches!(stmt.from, TableRef::Traces))
+                    && qctx.exclude_migrated_ring.is_none()
                     && stmt.joins.is_empty()
                     && stmt.sample.is_none()
                     && !stmt_has_window(&stmt)
@@ -42309,6 +42471,7 @@ fn execute_select_leaf_inner(
                 stmt.where_clause.as_ref(),
                 &plan.hints,
                 stmt.joins.is_empty(),
+                None,
                 &mut ctx,
                 qctx,
                 !legacy_traj_eval,
@@ -43880,10 +44043,27 @@ fn execute_select_leaf_inner(
                 && !stmt_uses_bm25
                 && traj_filter_ready
             {
+                let pre_where_excluded: HashSet<String> = if !legacy_atql {
+                    let alias_names = collect_select_alias_names(&stmt.projections);
+                    if alias_names.is_empty() {
+                        no_prefilter_ext_cols.clone()
+                    } else {
+                        let span_cols = builtin_wildcard_columns("spans", &span_extensions);
+                        let mut merged = no_prefilter_ext_cols.clone();
+                        for al in alias_names {
+                            if !span_cols.iter().any(|c| c.eq_ignore_ascii_case(&al)) {
+                                merged.insert(al);
+                            }
+                        }
+                        merged
+                    }
+                } else {
+                    no_prefilter_ext_cols.clone()
+                };
                 extract_core_span_pre_where(
                     stmt.where_clause.as_ref(),
                     stmt.from_alias.as_deref(),
-                    &no_prefilter_ext_cols,
+                    &pre_where_excluded,
                 )
             } else {
                 None
@@ -44145,7 +44325,14 @@ fn execute_select_leaf_inner(
     }
 
     if let Some(ref br_name) = non_main_branch {
-        let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+        let br_scope = if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_REPLAY_PROMPT_SPLIT_AND_ERRORS,
+        ) && let Some(ref resolved) = qctx.branch_tenant_scope
+        {
+            resolved.clone()
+        } else {
+            resolve_branch_tenant_scope_required(db, None, active_role)?
+        };
         let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
         let view = db.branches.resolve_branch_view(
             br_name,
@@ -44223,63 +44410,107 @@ fn execute_select_leaf_inner(
         }
     }
 
+    let need_entity_traj_maps = !legacy_atql
+        && !all_hints.trajectory_patterns.is_empty()
+        && (matches!(stmt.from, TableRef::Conversations | TableRef::Users)
+            || stmt
+                .joins
+                .iter()
+                .any(|jc| matches!(jc.table, TableRef::Conversations | TableRef::Users)));
+    let mut aux_traj_populated = need_spans || all_hints.trajectory_patterns.is_empty() || legacy_atql;
+
     if !all_hints.trajectory_patterns.is_empty() {
-        let missing: Vec<String> = all_hints
-            .trajectory_patterns
-            .iter()
-            .filter(|p| !ctx.trajectory_traces.contains_key(*p))
-            .cloned()
-            .collect();
-        if !missing.is_empty() {
-            if !legacy_traj_eval {
-                let mut traj_prefilter_attrs: Vec<String> = Vec::new();
-                let traj_prefilter = build_trajectory_prefilter(
-                    stmt.where_clause.as_ref(),
-                    &mut traj_prefilter_attrs,
-                    &ctx,
-                );
-                let check_span_rls = !derived_span_rollup_rls && !span_rls_policies.is_empty();
-                let needs_attr_hydrate = |sp: &Span| -> bool {
-                    traj_prefilter_attrs.iter().any(|k| {
-                        sp.attributes
-                            .get(k)
-                            .and_then(JsonValue::as_str)
-                            .is_some_and(|v| {
-                                v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
-                                    || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
-                            })
-                    })
-                };
-                if let Some(ref mh) = merkle_handle_opt {
-                    for sp in &mut loaded_spans {
-                        let hydrate_for_rls = check_span_rls
-                            && (span_policy_needs_payload
-                                || deferred_policy_value(sp, &span_rls_policies, &span_extensions));
-                        if hydrate_for_rls || needs_attr_hydrate(sp) {
-                            let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
-                            if hbytes > 0 {
-                                qctx.reserve_memory(hbytes)?;
+        if !legacy_atql {
+            let active_db = qctx.active_database.as_deref();
+            let from_ok = table_ref_may_support_trajectory(db, &stmt.from, active_db);
+            let join_ok = stmt
+                .joins
+                .iter()
+                .any(|jc| table_ref_may_support_trajectory(db, &jc.table, active_db));
+            if !from_ok && !join_ok {
+                return Err(DbError::InvalidArgument(
+                    "TRAJECTORY requires a span, trace, score, conversation, user, or trace_id-bearing table source".into(),
+                ));
+            }
+        }
+
+        if need_spans {
+            let missing: Vec<String> = all_hints
+                .trajectory_patterns
+                .iter()
+                .filter(|p| !ctx.trajectory_traces.contains_key(*p))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                if !legacy_traj_eval {
+                    let mut traj_prefilter_attrs: Vec<String> = Vec::new();
+                    let traj_prefilter = if matches!(stmt.from, TableRef::Spans) {
+                        build_trajectory_prefilter(
+                            stmt.where_clause.as_ref(),
+                            &mut traj_prefilter_attrs,
+                            &ctx,
+                        )
+                    } else {
+                        None
+                    };
+                    let check_span_rls = !derived_span_rollup_rls && !span_rls_policies.is_empty();
+                    let needs_attr_hydrate = |sp: &Span| -> bool {
+                        traj_prefilter_attrs.iter().any(|k| {
+                            sp.attributes
+                                .get(k)
+                                .and_then(JsonValue::as_str)
+                                .is_some_and(|v| {
+                                    v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                        || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                                })
+                        })
+                    };
+                    if let Some(ref mh) = merkle_handle_opt {
+                        for sp in &mut loaded_spans {
+                            let hydrate_for_rls = check_span_rls
+                                && (span_policy_needs_payload
+                                    || deferred_policy_value(
+                                        sp,
+                                        &span_rls_policies,
+                                        &span_extensions,
+                                    ));
+                            if hydrate_for_rls || needs_attr_hydrate(sp) {
+                                let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
+                                if hbytes > 0 {
+                                    qctx.reserve_memory(hbytes)?;
+                                }
                             }
                         }
                     }
+                    let visible_spans: Vec<&Span> = loaded_spans
+                        .iter()
+                        .filter(|sp| {
+                            let rls_ok = !check_span_rls || {
+                                let row = span_to_row_with_exts(sp, &span_extensions);
+                                row_satisfies_rls(&row, &span_rls_policies)
+                            };
+                            rls_ok
+                                && traj_prefilter
+                                    .as_ref()
+                                    .is_none_or(|p| eval_vec_pred_span(p, sp))
+                        })
+                        .collect();
+                    evaluate_trajectory_patterns_over_spans(&missing, &visible_spans, &mut ctx)?;
+                } else {
+                    let all_refs: Vec<&Span> = loaded_spans.iter().collect();
+                    evaluate_trajectory_patterns_over_spans(&missing, &all_refs, &mut ctx)?;
                 }
-                let visible_spans: Vec<&Span> = loaded_spans
-                    .iter()
-                    .filter(|sp| {
-                        let rls_ok = !check_span_rls || {
-                            let row = span_to_row_with_exts(sp, &span_extensions);
-                            row_satisfies_rls(&row, &span_rls_policies)
-                        };
-                        rls_ok
-                            && traj_prefilter
-                                .as_ref()
-                                .is_none_or(|p| eval_vec_pred_span(p, sp))
-                    })
-                    .collect();
-                evaluate_trajectory_patterns_over_spans(&missing, &visible_spans, &mut ctx)?;
-            } else {
-                let all_refs: Vec<&Span> = loaded_spans.iter().collect();
-                evaluate_trajectory_patterns_over_spans(&missing, &all_refs, &mut ctx)?;
+            }
+
+            if need_entity_traj_maps {
+                let check_span_rls = !derived_span_rollup_rls && !span_rls_policies.is_empty();
+                populate_entity_trajectory_maps(
+                    &loaded_spans,
+                    check_span_rls,
+                    &span_rls_policies,
+                    &span_extensions,
+                    &mut ctx,
+                );
             }
         }
     }
@@ -44333,9 +44564,24 @@ fn execute_select_leaf_inner(
                             .group_by_exprs
                             .iter()
                             .any(expr_needs_payload_hydration);
+                    let where_refs_select_alias = !legacy_atql
+                        && stmt.where_clause.as_ref().is_some_and(|w| {
+                            let alias_names = collect_select_alias_names(&stmt.projections);
+                            if alias_names.is_empty() {
+                                return false;
+                            }
+                            let mut refs = Vec::new();
+                            let mut wc = false;
+                            expr_collect_col_refs(w, &mut refs, &mut wc);
+                            refs.iter().any(|r| {
+                                alias_names.contains(&r.to_ascii_lowercase())
+                                    && !cols.iter().any(|c| c.eq_ignore_ascii_case(r))
+                            })
+                        });
                     let can_prefilter_where = stmt.joins.is_empty()
                         && !stmt_uses_bm25
                         && bare_row_where
+                        && !where_refs_select_alias
                         && (ranking.is_none()
                             || (stmt.from_alias.is_none() && stmt.array_joins.is_empty()));
                     // When nothing can still change the candidate set, rank on light
@@ -44381,7 +44627,7 @@ fn execute_select_leaf_inner(
                                 qctx.check()?;
                                 rank.record_span(sp, row, Some(mh), qctx)?;
                             }
-                            rank.rank_rows(&mut rows, false, &mut ctx, qctx)?;
+                            rank.rank_rows(&mut rows, false, Some(w), &mut ctx, qctx)?;
                             let mut kept = 0;
                             for (i, row) in rows.into_iter().enumerate() {
                                 if i.is_multiple_of(1024) {
@@ -44727,7 +44973,14 @@ fn execute_select_leaf_inner(
                     guard.eval_lsm.query_scores_filtered(&eff_filter)?
                 };
                 if let Some(ref br_name) = non_main_branch {
-                    let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+                    let br_scope = if !crate::cluster::apply_level::replicated_apply_below(
+                        crate::cluster::apply_level::LEVEL_REPLAY_PROMPT_SPLIT_AND_ERRORS,
+                    ) && let Some(ref resolved) = qctx.branch_tenant_scope
+                    {
+                        resolved.clone()
+                    } else {
+                        resolve_branch_tenant_scope_required(db, None, active_role)?
+                    };
                     let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
                     let view = db.branches.resolve_branch_view(br_name, &br_tenant, &[], &scores)?;
                     scores = view.evals;
@@ -46228,7 +46481,7 @@ fn execute_select_leaf_inner(
                     } else {
                         (None, all_where_pushed)
                     };
-                    if fast_all_pushed {
+                    if fast_all_pushed && all_hints.trajectory_patterns.is_empty() {
                         let fast_preds_slice = fast_preds_owned.as_deref().unwrap_or(&ct_preds);
                         if let Some(fast_res) = try_custom_table_fast_agg(
                             db,
@@ -46621,6 +46874,7 @@ fn execute_select_leaf_inner(
                 // Zero-RowMap exact corpus-wide Okapi BM25 Top-K fast path for custom tables
                 // (`ORDER BY BM25_SCORE(col, 'query') DESC LIMIT k`, SearchBench Q33–Q53!).
                 if !rls_applies_to_custom
+                    && (legacy_atql || all_hints.trajectory_patterns.is_empty())
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46847,13 +47101,28 @@ fn execute_select_leaf_inner(
                         if *need_all {
                             return;
                         }
+                        let legacy_atql =
+                            crate::cluster::apply_level::legacy_atql_extended_eval_active();
                         match expr {
-                            Expr::Literal(_)
-                            | Expr::Ordinal(_)
-                            | Expr::Matches(_)
-                            | Expr::SimilarTo { .. }
-                            | Expr::Trajectory(_)
-                            | Expr::QualifiedTrajectory(_) => {}
+                            Expr::Literal(_) | Expr::Ordinal(_) => {}
+                            Expr::Trajectory(_) | Expr::QualifiedTrajectory(_) => {
+                                if !legacy_atql {
+                                    for k in ["trace_id", "conversation_id", "user_id"] {
+                                        if let Some(actual) = declared_by_low.get(k) {
+                                            out.insert(actual.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            Expr::Matches(_) | Expr::SimilarTo { .. } => {
+                                if !legacy_atql {
+                                    for k in ["trace_id", "span_id"] {
+                                        if let Some(actual) = declared_by_low.get(k) {
+                                            out.insert(actual.clone());
+                                        }
+                                    }
+                                }
+                            }
                             Expr::Exists(_) | Expr::ScalarSubquery(_) => {
                                 *need_all = true;
                             }
@@ -47202,6 +47471,23 @@ fn execute_select_leaf_inner(
                         } else {
                             all_declared = false;
                             break;
+                        }
+                    }
+                    if all_declared && !all_hints.trajectory_patterns.is_empty() {
+                        for k in ["trace_id", "conversation_id", "user_id"] {
+                            if let Some(actual) = declared_by_low.get(k) {
+                                out_cols.insert(actual.clone());
+                            }
+                        }
+                    }
+                    if all_declared
+                        && (!all_hints.fulltext_queries.is_empty()
+                            || !all_hints.vector_queries.is_empty())
+                    {
+                        for k in ["trace_id", "span_id"] {
+                            if let Some(actual) = declared_by_low.get(k) {
+                                out_cols.insert(actual.clone());
+                            }
                         }
                     }
                     if all_declared && !caller_is_admin {
@@ -48251,6 +48537,76 @@ fn execute_select_leaf_inner(
         extras.span_bm25_stats = Some(Arc::new(stats));
     }
 
+    // Defer auxiliary span scanning for non-span `TRAJECTORY` sources until source schema/columns
+    // are known so keyless CTEs/subqueries/views fail fast without scanning spans. When a join's
+    // `ON` clause or left-only `WHERE` pre-filter references `TRAJECTORY`, evaluate auxiliary spans
+    // here; otherwise defer until after join column validation below.
+    if !aux_traj_populated {
+        if stmt.joins.is_empty() {
+            if !has_traj_key_col(&default_cols) {
+                return Err(DbError::InvalidArgument(
+                    "TRAJECTORY requires a source with a trace_id, conversation_id, or user_id column"
+                        .into(),
+                ));
+            }
+            let source_tids = if !need_entity_traj_maps && has_trace_id_col(&default_cols) {
+                Some(extract_row_trace_ids(&source_rows))
+            } else {
+                None
+            };
+            populate_aux_trajectory_context(
+                db,
+                &all_hints.trajectory_patterns,
+                source_tids.as_ref(),
+                need_entity_traj_maps,
+                non_main_branch.as_deref(),
+                active_role,
+                &span_rls_policies,
+                span_policy_needs_payload,
+                &span_extensions,
+                qctx,
+                &mut ctx,
+            )?;
+            aux_traj_populated = true;
+        } else {
+            let join_needs_traj_early = stmt.joins.iter().any(|jc| {
+                jc.on.as_ref().is_some_and(|on_e| {
+                    let mut h = PushdownHints::default();
+                    collect_all_index_predicates(on_e, &mut h);
+                    !h.trajectory_patterns.is_empty()
+                }) || jc.alias.as_deref().is_some_and(|ral| {
+                    extract_alias_only_where(stmt.where_clause.as_ref(), ral).is_some_and(|rw| {
+                        let mut h = PushdownHints::default();
+                        collect_all_index_predicates(&rw, &mut h);
+                        !h.trajectory_patterns.is_empty()
+                    })
+                })
+            }) || stmt.from_alias.as_deref().is_some_and(|al| {
+                extract_alias_only_where(stmt.where_clause.as_ref(), al).is_some_and(|lw| {
+                    let mut h = PushdownHints::default();
+                    collect_all_index_predicates(&lw, &mut h);
+                    !h.trajectory_patterns.is_empty()
+                })
+            });
+            if join_needs_traj_early {
+                populate_aux_trajectory_context(
+                    db,
+                    &all_hints.trajectory_patterns,
+                    None,
+                    need_entity_traj_maps,
+                    non_main_branch.as_deref(),
+                    active_role,
+                    &span_rls_policies,
+                    span_policy_needs_payload,
+                    &span_extensions,
+                    qctx,
+                    &mut ctx,
+                )?;
+                aux_traj_populated = true;
+            }
+        }
+    }
+
     // P0-5: Pre-filter left `source_rows` using necessary left-only WHERE predicates BEFORE
     // executing INNER/LEFT JOINs so semi-join keys are minimal and empty left sides short-circuit!
     if !stmt.joins.is_empty()
@@ -48273,6 +48629,16 @@ fn execute_select_leaf_inner(
         reorder_inner_joins_with_cbo(db, &mut stmt);
     }
 
+    // If any JOIN ON predicate references `SIMILAR_TO`, evaluate those JOIN ON predicates against
+    // left-side rows prior to `execute_join` so `ctx.vector_hits` / `ctx.vector_traces` are
+    // populated for ON evaluation, while keeping any non-JOIN-ON predicates for post-join ranking.
+    if let Some(rank) = ranking.as_mut()
+        && rank.has_join_on_predicates()
+        && rank.rank_join_on(&mut source_rows, !is_span_table, &mut ctx, qctx)?
+    {
+        ranking = None;
+    }
+
     // Execute JOINs (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS` with O(N+M) Multi-Key Hash Join,
     // right-side projection pushdown, predicate pushdown, and generic semi-join pushdown!)
     for (join_idx, jc) in stmt.joins.iter().enumerate() {
@@ -48284,9 +48650,11 @@ fn execute_select_leaf_inner(
         });
         if source_rows.is_empty() && matches!(jc.kind, JoinKind::Inner) {
             if has_later_right_or_full {
+                merge_skipped_join_cols(db, std::slice::from_ref(jc), ctes, &mut default_cols);
                 source_rows.clear();
                 continue;
             }
+            merge_skipped_join_cols(db, &stmt.joins[join_idx..], ctes, &mut default_cols);
             break;
         }
         let join_raw_name = if jc
@@ -48411,7 +48779,9 @@ fn execute_select_leaf_inner(
                 let mut right_only_conjs: Vec<Expr> = Vec::new();
                 let mut kept_on_conjs: Vec<Expr> = Vec::new();
                 for conj in split_and_conjuncts_vec(on_expr) {
-                    if expr_contains_subquery_or_volatile(&conj) {
+                    if expr_contains_subquery_or_volatile(&conj)
+                        || expr_contains_special_pred(&conj)
+                    {
                         kept_on_conjs.push(conj);
                         continue;
                     }
@@ -48600,8 +48970,10 @@ fn execute_select_leaf_inner(
                 if matches!(jc.kind, JoinKind::Inner) {
                     source_rows.clear();
                     if has_later_right_or_full {
+                        merge_skipped_join_cols(db, std::slice::from_ref(jc), ctes, &mut default_cols);
                         continue;
                     }
+                    merge_skipped_join_cols(db, &stmt.joins[join_idx..], ctes, &mut default_cols);
                     break;
                 }
                 let r_pad_cols: Vec<String> =
@@ -48651,6 +49023,23 @@ fn execute_select_leaf_inner(
                         for rc in &ref_cols {
                             let actual = r_declared_by_low.get(&rc.to_ascii_lowercase())?;
                             needed.insert(actual.clone());
+                        }
+                        if !legacy_atql && !all_hints.trajectory_patterns.is_empty() {
+                            for k in ["trace_id", "conversation_id", "user_id"] {
+                                if let Some(actual) = r_declared_by_low.get(k) {
+                                    needed.insert(actual.clone());
+                                }
+                            }
+                        }
+                        if !legacy_atql
+                            && (!all_hints.fulltext_queries.is_empty()
+                                || !all_hints.vector_queries.is_empty())
+                        {
+                            for k in ["trace_id", "span_id"] {
+                                if let Some(actual) = r_declared_by_low.get(k) {
+                                    needed.insert(actual.clone());
+                                }
+                            }
                         }
                         if let Some(ref rw) = residual_right_where {
                             let mut extra_refs = Vec::new();
@@ -48925,8 +49314,15 @@ fn execute_select_leaf_inner(
             continue;
         }
 
-        // 1. Projection pushdown: request ONLY columns referenced on `jc.alias` instead of `*`!
-        let pushed_projections: Vec<SelectItem> = if !jc.using_cols.is_empty() {
+        // 1. Projection pushdown: request ONLY columns referenced on `jc.alias` instead of `*`,
+        //    except when special scan predicates (`TRAJECTORY`, `MATCHES`, `SIMILAR_TO`) need the
+        //    joined table's key columns (`trace_id`/`span_id`/`conversation_id`/`user_id`)!
+        let preserve_special_pred_join_cols = !legacy_atql
+            && (!all_hints.trajectory_patterns.is_empty()
+                || !all_hints.fulltext_queries.is_empty()
+                || !all_hints.vector_queries.is_empty());
+        let pushed_projections: Vec<SelectItem> =
+            if !jc.using_cols.is_empty() || preserve_special_pred_join_cols {
             vec![SelectItem::Wildcard]
         } else {
             jc.alias
@@ -49067,8 +49463,10 @@ fn execute_select_leaf_inner(
             if matches!(jc.kind, JoinKind::Inner) {
                 source_rows.clear();
                 if has_later_right_or_full {
+                    merge_skipped_join_cols(db, std::slice::from_ref(jc), ctes, &mut default_cols);
                     continue;
                 }
+                merge_skipped_join_cols(db, &stmt.joins[join_idx..], ctes, &mut default_cols);
                 break;
             }
             let r_pad_cols: Vec<String> = {
@@ -49218,6 +49616,35 @@ fn execute_select_leaf_inner(
         )?;
     }
 
+    if !legacy_atql && !all_hints.trajectory_patterns.is_empty() {
+        if !has_traj_key_col(&default_cols) {
+            return Err(DbError::InvalidArgument(
+                "TRAJECTORY requires a source with a trace_id, conversation_id, or user_id column"
+                    .into(),
+            ));
+        }
+        if !aux_traj_populated {
+            let source_tids = if !need_entity_traj_maps && has_trace_id_col(&default_cols) {
+                Some(extract_row_trace_ids(&source_rows))
+            } else {
+                None
+            };
+            populate_aux_trajectory_context(
+                db,
+                &all_hints.trajectory_patterns,
+                source_tids.as_ref(),
+                need_entity_traj_maps,
+                non_main_branch.as_deref(),
+                active_role,
+                &span_rls_policies,
+                span_policy_needs_payload,
+                &span_extensions,
+                qctx,
+                &mut ctx,
+            )?;
+        }
+    }
+
     // ClickHouse `[LEFT] ARRAY JOIN <expr> [AS <alias>]` clause row expansion!
     for aj in &stmt.array_joins {
         let target_col = aj
@@ -49276,7 +49703,13 @@ fn execute_select_leaf_inner(
     }
 
     if let Some(mut rank) = ranking {
-        rank.rank_rows(&mut source_rows, !is_span_table, &mut ctx, qctx)?;
+        rank.rank_rows(
+            &mut source_rows,
+            !is_span_table,
+            deferred_where.as_ref(),
+            &mut ctx,
+            qctx,
+        )?;
     }
     if deferred_where.is_some() {
         stmt.where_clause = deferred_where;
@@ -50393,18 +50826,222 @@ fn finish_select_with_scratch(
     })
 }
 
-fn collect_all_index_predicates(expr: &Expr, hints: &mut PushdownHints) {
+/// Returns `true` when `tref` is a source that carries `trace_id`, `conversation_id`, or `user_id`
+/// for `TRAJECTORY` evaluation (or is a derived/view/CTE source whose output columns may include
+/// `trace_id`). Built-in metadata tables, tableless `__dual__`, and custom tables lacking a
+/// `trace_id` column return `false` so `TRAJECTORY` is rejected explicitly rather than silently
+/// returning zero rows.
+fn table_ref_may_support_trajectory(
+    db: &TrajectDb,
+    tref: &TableRef,
+    active_db: Option<&str>,
+) -> bool {
+    match tref {
+        TableRef::Spans
+        | TableRef::Traces
+        | TableRef::Conversations
+        | TableRef::Users
+        | TableRef::Scores
+        | TableRef::DatasetNamed { .. }
+        | TableRef::ExperimentNamed { .. }
+        | TableRef::Checkpoints
+        | TableRef::PromptCacheStats
+        | TableRef::RlSignals
+        | TableRef::SensorFrames
+        | TableRef::Plans
+        | TableRef::MediaAssets
+        | TableRef::ComputerActions
+        | TableRef::VoiceSessions
+        | TableRef::VoiceTurns
+        | TableRef::MediaTracks
+        | TableRef::Subquery(_)
+        | TableRef::ExternalParquet { .. }
+        | TableRef::ExternalIceberg { .. }
+        | TableRef::RollupView { .. }
+        | TableRef::RolloutForest { .. } => true,
+        TableRef::Datasets
+        | TableRef::Experiments
+        | TableRef::Memories
+        | TableRef::Generations
+        | TableRef::StorageTiers
+        | TableRef::QueryLog
+        | TableRef::TableStats
+        | TableRef::AttributeCatalog => false,
+        TableRef::MaterializedView(name) => {
+            let low = name.trim().to_ascii_lowercase();
+            if low.is_empty()
+                || low == "__dual__"
+                || low.starts_with("system.")
+                || low.starts_with("pg_catalog.")
+                || low.starts_with("information_schema.")
+            {
+                return false;
+            }
+            let candidates = [
+                active_db
+                    .filter(|d| !d.eq_ignore_ascii_case("default"))
+                    .map(|d| format!("{d}.{name}")),
+                Some(name.clone()),
+            ];
+            for cand in candidates.into_iter().flatten() {
+                if let Ok(schema) = db.custom_tables().describe_table(&cand) {
+                    return schema
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case("trace_id"));
+                }
+            }
+            true
+        }
+    }
+}
+
+fn collect_stmt_index_predicates(stmt: &SelectStmt, hints: &mut PushdownHints) {
+    if let Some(w) = &stmt.where_clause {
+        collect_all_index_predicates(w, hints);
+    }
+    for p in &stmt.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            collect_all_index_predicates(expr, hints);
+        }
+    }
+    for e in &stmt.group_by_exprs {
+        collect_all_index_predicates(e, hints);
+    }
+    if let Some(h) = &stmt.having {
+        collect_all_index_predicates(h, hints);
+    }
+    for ob in &stmt.order_by {
+        if let Some(e) = &ob.expr {
+            collect_all_index_predicates(e, hints);
+        }
+    }
+    if let Some((_, lb_exprs)) = &stmt.limit_by {
+        for e in lb_exprs {
+            collect_all_index_predicates(e, hints);
+        }
+    }
+    for jc in &stmt.joins {
+        if let Some(on_e) = &jc.on {
+            collect_all_index_predicates(on_e, hints);
+        }
+    }
+}
+
+/// Exact `v1.13.2` index-predicate collector for apply levels 1–2: walks ONLY binary operators
+/// and `NOT` (never `CASE`, functions, `CAST`, `BETWEEN`, `IN`, or `IS NULL`).
+fn collect_all_index_predicates_legacy(expr: &Expr, hints: &mut PushdownHints) {
     match expr {
         Expr::Matches(q) => hints.fulltext_queries.push(q.clone()),
         Expr::SimilarTo { text, top_k } => hints.vector_queries.push((text.clone(), *top_k)),
         Expr::Trajectory(pat) => hints.trajectory_patterns.push(pat.clone()),
         Expr::QualifiedTrajectory(qp) => hints.trajectory_patterns.push(qp.1.clone()),
         Expr::Binary { left, right, .. } => {
+            collect_all_index_predicates_legacy(left, hints);
+            collect_all_index_predicates_legacy(right, hints);
+        }
+        Expr::Not(inner) => collect_all_index_predicates_legacy(inner, hints),
+        _ => {}
+    }
+}
+
+fn collect_all_index_predicates(expr: &Expr, hints: &mut PushdownHints) {
+    match expr {
+        Expr::Matches(q) => {
+            if !hints.fulltext_queries.contains(q) {
+                hints.fulltext_queries.push(q.clone());
+            }
+        }
+        Expr::SimilarTo { text, top_k } => {
+            if !hints
+                .vector_queries
+                .iter()
+                .any(|(t, k)| t == text && *k == *top_k)
+            {
+                hints.vector_queries.push((text.clone(), *top_k));
+            }
+        }
+        Expr::Trajectory(pat) => {
+            if !hints.trajectory_patterns.contains(pat) {
+                hints.trajectory_patterns.push(pat.clone());
+            }
+        }
+        Expr::QualifiedTrajectory(qp) => {
+            if !hints.trajectory_patterns.contains(&qp.1) {
+                hints.trajectory_patterns.push(qp.1.clone());
+            }
+        }
+        Expr::Binary { left, right, .. } => {
             collect_all_index_predicates(left, hints);
             collect_all_index_predicates(right, hints);
         }
-        Expr::Not(inner) => collect_all_index_predicates(inner, hints),
-        _ => {}
+        Expr::Not(inner)
+        | Expr::UnaryNeg(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::Lambda { body: inner, .. }
+        | Expr::CountDistinct(inner)
+        | Expr::InSubquery { expr: inner, .. }
+        | Expr::NotInSubquery { expr: inner, .. } => {
+            collect_all_index_predicates(inner, hints);
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            collect_all_index_predicates(inner, hints);
+            collect_all_index_predicates(low, hints);
+            collect_all_index_predicates(high, hints);
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_all_index_predicates(a, hints);
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_all_index_predicates(op, hints);
+            }
+            for (cond, res) in branches {
+                collect_all_index_predicates(cond, hints);
+                collect_all_index_predicates(res, hints);
+            }
+            if let Some(el) = else_expr {
+                collect_all_index_predicates(el, hints);
+            }
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                collect_all_index_predicates(a, hints);
+            }
+            for e in partition_by_exprs {
+                collect_all_index_predicates(e, hints);
+            }
+            for ob in order_by {
+                if let Some(e) = &ob.expr {
+                    collect_all_index_predicates(e, hints);
+                }
+            }
+        }
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => {}
     }
 }
 
@@ -53126,37 +53763,111 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             eval_literal_list(lhs, &eval_expr(lhs, row, ctx), list, negated, ctx)
         }
         Expr::Matches(q) => {
+            if !ctx.fulltext_hits.contains_key(q) && !ctx.fulltext_traces.contains_key(q) {
+                if crate::cluster::apply_level::legacy_atql_extended_eval_active() {
+                    return JsonValue::Bool(false);
+                }
+                ctx.record_eval_error(DbError::InvalidArgument(format!(
+                    "MATCHES query '{q}' was not evaluated in this query context"
+                )));
+                return JsonValue::Bool(false);
+            }
             let matched = match_row_against_index(row, ctx.fulltext_hits.get(q), ctx.fulltext_traces.get(q));
             JsonValue::Bool(matched)
         }
         Expr::SimilarTo { text, .. } => {
+            if !ctx.vector_hits.contains_key(text) && !ctx.vector_traces.contains_key(text) {
+                if crate::cluster::apply_level::legacy_atql_extended_eval_active() {
+                    return JsonValue::Bool(false);
+                }
+                ctx.record_eval_error(DbError::InvalidArgument(format!(
+                    "SIMILAR_TO query '{text}' was not evaluated in this query context"
+                )));
+                return JsonValue::Bool(false);
+            }
             let matched = match_row_against_index(row, ctx.vector_hits.get(text), ctx.vector_traces.get(text));
             JsonValue::Bool(matched)
         }
         Expr::Trajectory(pat) => {
-            let matched = row
-                .get("trace_id")
-                .and_then(|v| v.as_str())
-                .map(|s| TraceId::parse_lossless(s).0)
-                .map(|tid| ctx.trajectory_traces.get(pat).map(|set| set.contains(&tid)).unwrap_or(false))
-                .unwrap_or(false);
+            let Some(set) = ctx.trajectory_traces.get(pat) else {
+                if trajectory_prefilter_legacy()
+                    || crate::cluster::apply_level::legacy_atql_extended_eval_active()
+                {
+                    return JsonValue::Bool(false);
+                }
+                ctx.record_eval_error(DbError::InvalidArgument(format!(
+                    "TRAJECTORY pattern '{pat}' was not evaluated in this query context"
+                )));
+                return JsonValue::Bool(false);
+            };
+            let matched = if let Some(tid_str) = row.get("trace_id").and_then(|v| v.as_str()) {
+                let tid = TraceId::parse_lossless(tid_str).0;
+                set.contains(&tid)
+            } else if let Some(cid) = row.get("conversation_id").and_then(|v| v.as_str())
+                && let Some(cset) = ctx
+                    .extras
+                    .as_deref()
+                    .and_then(|ex| ex.trajectory_conversations.get(pat))
+            {
+                cset.contains(cid)
+            } else if let Some(uid) = row.get("user_id").and_then(|v| v.as_str())
+                && let Some(uset) = ctx
+                    .extras
+                    .as_deref()
+                    .and_then(|ex| ex.trajectory_users.get(pat))
+            {
+                uset.contains(uid)
+            } else {
+                false
+            };
             JsonValue::Bool(matched)
         }
         Expr::QualifiedTrajectory(qp) => {
             let (alias, pattern) = qp.as_ref();
+            let Some(set) = ctx.trajectory_traces.get(pattern) else {
+                if trajectory_prefilter_legacy()
+                    || crate::cluster::apply_level::legacy_atql_extended_eval_active()
+                {
+                    return JsonValue::Bool(false);
+                }
+                ctx.record_eval_error(DbError::InvalidArgument(format!(
+                    "TRAJECTORY pattern '{pattern}' was not evaluated in this query context"
+                )));
+                return JsonValue::Bool(false);
+            };
             let qual_tid = format!("{alias}.trace_id");
-            let matched = row
+            let qual_cid = format!("{alias}.conversation_id");
+            let qual_uid = format!("{alias}.user_id");
+            let matched = if let Some(tid_str) = row
                 .get(&qual_tid)
                 .or_else(|| row.get("trace_id"))
                 .and_then(|v| v.as_str())
-                .map(|s| TraceId::parse_lossless(s).0)
-                .map(|tid| {
-                    ctx.trajectory_traces
-                        .get(pattern)
-                        .map(|set| set.contains(&tid))
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false);
+            {
+                let tid = TraceId::parse_lossless(tid_str).0;
+                set.contains(&tid)
+            } else if let Some(cid) = row
+                .get(&qual_cid)
+                .or_else(|| row.get("conversation_id"))
+                .and_then(|v| v.as_str())
+                && let Some(cset) = ctx
+                    .extras
+                    .as_deref()
+                    .and_then(|ex| ex.trajectory_conversations.get(pattern))
+            {
+                cset.contains(cid)
+            } else if let Some(uid) = row
+                .get(&qual_uid)
+                .or_else(|| row.get("user_id"))
+                .and_then(|v| v.as_str())
+                && let Some(uset) = ctx
+                    .extras
+                    .as_deref()
+                    .and_then(|ex| ex.trajectory_users.get(pattern))
+            {
+                uset.contains(uid)
+            } else {
+                false
+            };
             JsonValue::Bool(matched)
         }
         Expr::Binary { left, op, right } => match op {
@@ -64474,24 +65185,159 @@ fn bm25_target_key(e: &Expr) -> String {
     unwrap_bm25_col_key(e).unwrap_or_else(|| format!("__expr:{e:?}"))
 }
 
-pub(crate) fn stmt_uses_special_scan_predicates(stmt: &SelectStmt) -> bool {
+fn expr_has_special_scan_predicates_deep(expr: &Expr, depth: usize) -> bool {
+    if depth > 32 {
+        return true;
+    }
+    match expr {
+        Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => true,
+        Expr::Binary { left, right, .. } => {
+            expr_has_special_scan_predicates_deep(left, depth + 1)
+                || expr_has_special_scan_predicates_deep(right, depth + 1)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. }
+        | Expr::CountDistinct(e) => expr_has_special_scan_predicates_deep(e, depth + 1),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            expr_has_special_scan_predicates_deep(e, depth + 1)
+                || expr_has_special_scan_predicates_deep(low, depth + 1)
+                || expr_has_special_scan_predicates_deep(high, depth + 1)
+        }
+        Expr::Function { args, .. } => args
+            .iter()
+            .any(|a| expr_has_special_scan_predicates_deep(a, depth + 1)),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_has_special_scan_predicates_deep(o, depth + 1))
+                || branches.iter().any(|(c, r)| {
+                    expr_has_special_scan_predicates_deep(c, depth + 1)
+                        || expr_has_special_scan_predicates_deep(r, depth + 1)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_has_special_scan_predicates_deep(e, depth + 1))
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter()
+                .any(|a| expr_has_special_scan_predicates_deep(a, depth + 1))
+                || partition_by_exprs
+                    .iter()
+                    .any(|e| expr_has_special_scan_predicates_deep(e, depth + 1))
+                || order_by.iter().any(|ob| {
+                    ob.expr
+                        .as_ref()
+                        .is_some_and(|e| expr_has_special_scan_predicates_deep(e, depth + 1))
+                })
+        }
+        Expr::InSubquery { expr: e, subquery } | Expr::NotInSubquery { expr: e, subquery } => {
+            expr_has_special_scan_predicates_deep(e, depth + 1)
+                || stmt_uses_special_scan_predicates_inner(subquery, depth + 1)
+        }
+        Expr::Exists(sub) | Expr::ScalarSubquery(sub) => {
+            stmt_uses_special_scan_predicates_inner(sub, depth + 1)
+        }
+        Expr::Literal(_) | Expr::Ordinal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => false,
+    }
+}
+
+fn stmt_uses_special_scan_predicates_inner(stmt: &SelectStmt, depth: usize) -> bool {
+    if depth > 32 {
+        return true;
+    }
     if stmt_has_bm25_call(stmt)
         || stmt_has_hybrid_order(stmt)
         || !rank_fusion::calls(stmt).is_empty()
     {
         return true;
     }
-    if let Some(ref w) = stmt.where_clause {
-        let mut hints = PushdownHints::default();
-        collect_all_index_predicates(w, &mut hints);
-        if !hints.fulltext_queries.is_empty()
-            || !hints.vector_queries.is_empty()
-            || !hints.trajectory_patterns.is_empty()
+    let mut hints = PushdownHints::default();
+    collect_stmt_index_predicates(stmt, &mut hints);
+    if !hints.fulltext_queries.is_empty()
+        || !hints.vector_queries.is_empty()
+        || !hints.trajectory_patterns.is_empty()
+    {
+        return true;
+    }
+    if stmt.where_clause.as_ref().is_some_and(|w| expr_has_special_scan_predicates_deep(w, depth + 1))
+        || stmt.having.as_ref().is_some_and(|h| expr_has_special_scan_predicates_deep(h, depth + 1))
+        || stmt.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_has_special_scan_predicates_deep(expr, depth + 1),
+            SelectItem::Wildcard => false,
+        })
+        || stmt
+            .group_by_exprs
+            .iter()
+            .any(|e| expr_has_special_scan_predicates_deep(e, depth + 1))
+        || stmt.order_by.iter().any(|ob| {
+            ob.expr
+                .as_ref()
+                .is_some_and(|e| expr_has_special_scan_predicates_deep(e, depth + 1))
+        })
+        || stmt.limit_by.as_ref().is_some_and(|(_, exprs)| {
+            exprs
+                .iter()
+                .any(|e| expr_has_special_scan_predicates_deep(e, depth + 1))
+        })
+        || stmt.array_joins.iter().any(|aj| expr_has_special_scan_predicates_deep(&aj.expr, depth + 1))
+    {
+        return true;
+    }
+    if stmt
+        .ctes
+        .iter()
+        .any(|cte| stmt_uses_special_scan_predicates_inner(&cte.query, depth + 1))
+    {
+        return true;
+    }
+    if let TableRef::Subquery(ref sub) = stmt.from
+        && stmt_uses_special_scan_predicates_inner(sub, depth + 1)
+    {
+        return true;
+    }
+    for jc in &stmt.joins {
+        if let TableRef::Subquery(ref sub) = jc.table
+            && stmt_uses_special_scan_predicates_inner(sub, depth + 1)
+        {
+            return true;
+        }
+        if jc
+            .on
+            .as_ref()
+            .is_some_and(|e| expr_has_special_scan_predicates_deep(e, depth + 1))
         {
             return true;
         }
     }
+    for (_, rhs) in &stmt.set_ops {
+        if stmt_uses_special_scan_predicates_inner(rhs, depth + 1) {
+            return true;
+        }
+    }
     false
+}
+
+pub(crate) fn stmt_uses_special_scan_predicates(stmt: &SelectStmt) -> bool {
+    stmt_uses_special_scan_predicates_inner(stmt, 0)
 }
 
 pub(crate) fn stmt_has_bm25_call(stmt: &SelectStmt) -> bool {
@@ -97686,6 +98532,7 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
     Ok(hit)
 }
 
+#[allow(dead_code)]
 pub(crate) fn eval_where_on_span_with_dialect_checked(
     expr: &Expr,
     sp: &Span,
@@ -98999,6 +99846,7 @@ fn evaluate_trajectory_patterns_columnar(
     where_clause: Option<&Expr>,
     hints: &PushdownHints,
     can_narrow_to_matching_traces: bool,
+    explicit_candidate_tids: Option<&HashSet<TraceId>>,
     ctx: &mut EvalContext,
     qctx: &QueryExecutionContext,
     strict_prefilter: bool,
@@ -99044,7 +99892,24 @@ fn evaluate_trajectory_patterns_columnar(
     let (candidate_tids_opt, scan_segs_owned): (
         Option<HashSet<TraceId>>,
         Option<Vec<Arc<ColumnarSegment>>>,
-    ) = if legacy_traj {
+    ) = if let Some(explicit) = explicit_candidate_tids {
+        if explicit.is_empty() {
+            for (pat_str, _) in parsed_pats {
+                ctx.trajectory_traces.insert(pat_str, HashSet::new());
+            }
+            return Ok(true);
+        }
+        let segs = if explicit.len() <= 4096 {
+            traj_all_segs
+                .iter()
+                .filter(|seg| explicit.iter().any(|tid| seg.zonemap.may_match_trace(tid)))
+                .cloned()
+                .collect()
+        } else {
+            traj_all_segs.to_vec()
+        };
+        (None, Some(segs))
+    } else if legacy_traj {
         (None, None)
     } else if can_narrow_to_matching_traces && matching_segs.len() < traj_all_segs.len() {
         let cand = collect_candidate_trace_ids(matching_segs, memtable_snap, qctx)?;
@@ -99072,7 +99937,7 @@ fn evaluate_trajectory_patterns_columnar(
     } else {
         scan_segs_owned.as_deref().unwrap_or(traj_all_segs)
     };
-    let candidate_tids = candidate_tids_opt.as_ref();
+    let candidate_tids = explicit_candidate_tids.or(candidate_tids_opt.as_ref());
 
     let mut rls_attrs: Vec<String> = Vec::new();
     let Some(rls_pred) = compile_trajectory_rls_pred(
@@ -99198,6 +100063,25 @@ fn evaluate_trajectory_patterns_columnar(
         }
     };
 
+    struct AtomicScratchGuard<'a> {
+        qctx: &'a QueryExecutionContext,
+        bytes: &'a AtomicUsize,
+    }
+    impl Drop for AtomicScratchGuard<'_> {
+        fn drop(&mut self) {
+            let b = self.bytes.swap(0, AtomicOrdering::Relaxed);
+            if b > 0 {
+                self.qctx.release_memory(b);
+            }
+        }
+    }
+    let transient_bytes_atom = AtomicUsize::new(0);
+    let transient_bytes = &transient_bytes_atom;
+    let _transient_guard = AtomicScratchGuard {
+        qctx,
+        bytes: transient_bytes,
+    };
+
     let scan_traj_seg = |seg: &ColumnarSegment,
                          local_by_trace: &mut HashMap<TraceId, Vec<LightTrajSpan>>,
                          local_entries: &mut usize|
@@ -99295,7 +100179,9 @@ fn evaluate_trajectory_patterns_columnar(
             *local_entries += 1;
             if (*local_entries).is_multiple_of(4096) {
                 qctx.check()?;
-                qctx.reserve_memory(4096 * std::mem::size_of::<LightTrajSpan>())?;
+                let chunk = 4096 * std::mem::size_of::<LightTrajSpan>();
+                qctx.reserve_memory(chunk)?;
+                transient_bytes.fetch_add(chunk, AtomicOrdering::Relaxed);
             }
             local_by_trace.entry(tid).or_default().push(LightTrajSpan {
                 start_ns: start_ns_col.map_or(0, |v| v[i]),
@@ -117312,11 +118198,99 @@ fn expr_collect_col_refs(expr: &Expr, out: &mut Vec<String>, has_wildcard: &mut 
     }
 }
 
+fn expr_contains_special_pred(expr: &Expr) -> bool {
+    let mut h = PushdownHints::default();
+    collect_all_index_predicates(expr, &mut h);
+    !h.trajectory_patterns.is_empty()
+        || !h.fulltext_queries.is_empty()
+        || !h.vector_queries.is_empty()
+}
+
+fn expr_special_preds_only_use_alias(expr: &Expr, alias: &str, saw_qualified: &mut bool) -> bool {
+    match expr {
+        Expr::Trajectory(_) | Expr::Matches(_) | Expr::SimilarTo { .. } => false,
+        Expr::QualifiedTrajectory(qp) => {
+            if qp.0.eq_ignore_ascii_case(alias) {
+                *saw_qualified = true;
+                true
+            } else {
+                false
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_special_preds_only_use_alias(left, alias, saw_qualified)
+                && expr_special_preds_only_use_alias(right, alias, saw_qualified)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. } => {
+            expr_special_preds_only_use_alias(e, alias, saw_qualified)
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            expr_special_preds_only_use_alias(e, alias, saw_qualified)
+                && expr_special_preds_only_use_alias(low, alias, saw_qualified)
+                && expr_special_preds_only_use_alias(high, alias, saw_qualified)
+        }
+        Expr::Function { args, .. } => args
+            .iter()
+            .all(|a| expr_special_preds_only_use_alias(a, alias, saw_qualified)),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(|o| expr_special_preds_only_use_alias(o, alias, saw_qualified))
+                && branches.iter().all(|(c, t)| {
+                    expr_special_preds_only_use_alias(c, alias, saw_qualified)
+                        && expr_special_preds_only_use_alias(t, alias, saw_qualified)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|e| expr_special_preds_only_use_alias(e, alias, saw_qualified))
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter()
+                .all(|a| expr_special_preds_only_use_alias(a, alias, saw_qualified))
+                && partition_by_exprs
+                    .iter()
+                    .all(|e| expr_special_preds_only_use_alias(e, alias, saw_qualified))
+                && order_by.iter().all(|ob| {
+                    ob.expr
+                        .as_ref()
+                        .is_none_or(|e| expr_special_preds_only_use_alias(e, alias, saw_qualified))
+                })
+        }
+        Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => false,
+        Expr::Literal(_) | Expr::Ordinal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => true,
+    }
+}
+
 fn expr_only_uses_alias(expr: &Expr, alias: &str) -> bool {
+    let mut saw_qualified_traj = false;
+    if !expr_special_preds_only_use_alias(expr, alias, &mut saw_qualified_traj) {
+        return false;
+    }
     let mut cols = Vec::new();
     let mut wc = false;
     expr_collect_col_refs(expr, &mut cols, &mut wc);
-    if wc || cols.is_empty() {
+    if wc || (cols.is_empty() && !saw_qualified_traj) {
         return false;
     }
     let prefix = format!("{}.", alias.to_ascii_lowercase());
@@ -117431,6 +118405,9 @@ fn strip_alias_prefix_expr(expr: &Expr, alias: &str) -> Expr {
                 .as_ref()
                 .map(|e| Box::new(strip_alias_prefix_expr(e, alias))),
         },
+        Expr::QualifiedTrajectory(qp) if qp.0.eq_ignore_ascii_case(alias) => {
+            Expr::Trajectory(qp.1.clone())
+        }
         other => other.clone(),
     }
 }
@@ -122749,6 +123726,1183 @@ fn reorder_inner_joins_with_cbo(db: &TrajectDb, stmt: &mut SelectStmt) {
     stmt.joins = ordered;
 }
 
+/// Collect `TRAJECTORY`, `MATCHES`, and `SIMILAR_TO` predicates from a `CLUSTER ... WHERE`
+/// expression while rejecting unsupported subquery, window, and aggregate expressions.
+pub(crate) fn collect_and_validate_cluster_where(
+    expr: &Expr,
+    trajectory_patterns: &mut Vec<String>,
+    fulltext_queries: &mut Vec<String>,
+    vector_queries: &mut Vec<(String, usize)>,
+) -> Result<()> {
+    match expr {
+        Expr::Literal(_) | Expr::Ordinal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => Ok(()),
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_and_validate_cluster_where(
+                    a,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            Ok(())
+        }
+        Expr::Lambda { body, .. } | Expr::UnaryNeg(body) | Expr::Not(body) => {
+            collect_and_validate_cluster_where(
+                body,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )
+        }
+        Expr::Cast { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. } => collect_and_validate_cluster_where(
+            inner,
+            trajectory_patterns,
+            fulltext_queries,
+            vector_queries,
+        ),
+        Expr::Binary { left, right, .. } => {
+            collect_and_validate_cluster_where(
+                left,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )?;
+            collect_and_validate_cluster_where(
+                right,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            collect_and_validate_cluster_where(
+                inner,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )?;
+            collect_and_validate_cluster_where(
+                low,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )?;
+            collect_and_validate_cluster_where(
+                high,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_and_validate_cluster_where(
+                    op,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            for (cond, res) in branches {
+                collect_and_validate_cluster_where(
+                    cond,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+                collect_and_validate_cluster_where(
+                    res,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            if let Some(el) = else_expr {
+                collect_and_validate_cluster_where(
+                    el,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            Ok(())
+        }
+        Expr::Trajectory(pat) => {
+            if !trajectory_patterns.contains(pat) {
+                trajectory_patterns.push(pat.clone());
+            }
+            Ok(())
+        }
+        Expr::QualifiedTrajectory(qp) => {
+            if !trajectory_patterns.contains(&qp.1) {
+                trajectory_patterns.push(qp.1.clone());
+            }
+            Ok(())
+        }
+        Expr::Matches(q) => {
+            if !fulltext_queries.contains(q) {
+                fulltext_queries.push(q.clone());
+            }
+            Ok(())
+        }
+        Expr::SimilarTo { text, top_k } => {
+            if !vector_queries.iter().any(|(t, k)| t == text && *k == *top_k) {
+                vector_queries.push((text.clone(), *top_k));
+            }
+            Ok(())
+        }
+        Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => Err(DbError::InvalidArgument(
+            "WHERE clause in CLUSTER does not support subqueries".into(),
+        )),
+        Expr::Window { .. } | Expr::CountDistinct(_) => Err(DbError::InvalidArgument(
+            "WHERE clause in CLUSTER cannot contain window or aggregate expressions".into(),
+        )),
+    }
+}
+
+/// Populate an [`EvalContext`] with `TRAJECTORY`, `MATCHES`, and `SIMILAR_TO` hit sets for
+/// `CLUSTER ... WHERE` evaluation strictly scoped to the caller's RLS-visible `visible_spans`,
+/// enforcing the caller's `qctx` deadline, cancellation, and memory budgets.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn populate_cluster_where_context(
+    db: &TrajectDb,
+    merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
+    vector_dim: usize,
+    only_errors: bool,
+    trajectory_patterns: &[String],
+    fulltext_queries: &[String],
+    vector_queries: &[(String, usize)],
+    visible_spans: &[&Span],
+    qctx: &QueryExecutionContext,
+    ctx: &mut EvalContext,
+) -> Result<()> {
+    qctx.check()?;
+    if !trajectory_patterns.is_empty() {
+        let missing: Vec<String> = trajectory_patterns
+            .iter()
+            .filter(|p| !ctx.trajectory_traces.contains_key(*p))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            evaluate_trajectory_patterns_over_spans(&missing, visible_spans, ctx)?;
+        }
+    }
+    let mut transient = QueryScratch::new(qctx);
+    if !fulltext_queries.is_empty() {
+        db.sync_secondary_indexes();
+        let visible_keys: HashSet<(TraceId, SpanId)> = visible_spans
+            .iter()
+            .map(|s| (s.trace_id, s.span_id))
+            .collect();
+        let mut local_ft_opt: Option<crate::storage::fulltext::FullTextIndex> = None;
+        for q in fulltext_queries {
+            qctx.check()?;
+            validate_fulltext_query_operands("MATCHES", q)?;
+            let fast_hits: Option<Vec<(TraceId, SpanId)>> = {
+                let guard = db
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let lww_dedup = guard.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
+                let corpus_rows = (guard.columnar.total_rows() as u64)
+                    .saturating_add(guard.total_memtable_len() as u64);
+                let idx = guard
+                    .indexes
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let ft_wan_hidden =
+                    !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+                        && idx
+                            .fulltext
+                            .has_live_json_path_attr(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
+                if db.stateless_s3().is_none()
+                    && idx.fulltext_complete
+                    && !lww_dedup
+                    && !ft_wan_hidden
+                    && (idx.fulltext.primary_doc_count() as u64) == corpus_rows
+                {
+                    Some(idx.fulltext.matching_docs_budgeted(q, Some(qctx))?)
+                } else {
+                    None
+                }
+            };
+            let mut sp_set = HashSet::new();
+            let mut tr_set = HashSet::new();
+            if let Some(hits) = fast_hits {
+                for (tid, sid) in hits {
+                    if visible_keys.contains(&(tid, sid)) {
+                        sp_set.insert((tid, sid));
+                        tr_set.insert(tid);
+                    }
+                }
+            } else {
+                if local_ft_opt.is_none() {
+                    let mut ft = crate::storage::fulltext::FullTextIndex::new();
+                    for (i, &sp) in visible_spans.iter().enumerate() {
+                        if i.is_multiple_of(64) {
+                            qctx.check()?;
+                        }
+                        let mut hydrated = sp.clone();
+                        let hbytes =
+                            crate::engine::hydrate_span_with_handle(&mut hydrated, merkle_handle)?;
+                        let mut owned_chunks: Vec<String> = Vec::new();
+                        if !hydrated.name.is_empty() {
+                            owned_chunks.push(hydrated.name.clone());
+                        }
+                        if !hydrated.status_message.is_empty() {
+                            owned_chunks.push(hydrated.status_message.clone());
+                        }
+                        if !hydrated.output_text.is_empty() {
+                            owned_chunks.push(hydrated.output_text.clone());
+                        }
+                        if !hydrated.tool_name.is_empty() {
+                            owned_chunks.push(hydrated.tool_name.clone());
+                        }
+                        if !hydrated.tool_args.is_empty() {
+                            owned_chunks.push(hydrated.tool_args.clone());
+                        }
+                        if !hydrated.tool_result.is_empty() {
+                            owned_chunks.push(hydrated.tool_result.clone());
+                        }
+                        for msg in &hydrated.input_messages {
+                            if !msg.content.is_empty() {
+                                owned_chunks.push(msg.content.clone());
+                            }
+                        }
+                        let mut json_paths: Vec<(String, String)> = Vec::new();
+                        for (ak, av) in &hydrated.attributes {
+                            av.flatten_paths(ak, &mut json_paths);
+                        }
+                        let chunk_bytes: usize = owned_chunks
+                            .iter()
+                            .map(String::len)
+                            .sum::<usize>()
+                            .saturating_add(
+                                json_paths
+                                    .iter()
+                                    .map(|(k, v)| k.len().saturating_add(v.len()))
+                                    .sum::<usize>(),
+                            );
+                        transient.reserve(hbytes.saturating_add(chunk_bytes).saturating_add(256))?;
+                        let refs: Vec<&str> = owned_chunks.iter().map(String::as_str).collect();
+                        ft.index_document(hydrated.trace_id, hydrated.span_id, &refs, &json_paths);
+                    }
+                    local_ft_opt = Some(ft);
+                }
+                let local_ft = local_ft_opt.as_ref().expect("initialized above");
+                for (tid, sid) in local_ft.matching_docs_budgeted(q, Some(qctx))? {
+                    sp_set.insert((tid, sid));
+                    tr_set.insert(tid);
+                }
+            }
+            qctx.reserve_memory(sp_set.len().saturating_mul(64))?;
+            ctx.fulltext_hits.insert(q.clone(), sp_set);
+            ctx.fulltext_traces.insert(q.clone(), tr_set);
+        }
+    }
+    if !vector_queries.is_empty() {
+        let auto_sketch = {
+            let guard = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard.config.auto_sketch_embeddings
+        };
+        let mut span_vecs: Vec<((TraceId, SpanId), Vec<f32>)> =
+            Vec::with_capacity(visible_spans.len());
+        let vec_entry_bytes = vector_dim
+            .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_add(64);
+        let mut text_buf = String::new();
+        for (i, &sp) in visible_spans.iter().enumerate() {
+            if i.is_multiple_of(64) {
+                qctx.check()?;
+            }
+            if only_errors && sp.status != crate::model::span::SpanStatus::Error {
+                continue;
+            }
+            if let Some(ref emb) = sp.embedding
+                && emb.len() == vector_dim
+            {
+                transient.reserve(vec_entry_bytes)?;
+                span_vecs.push(((sp.trace_id, sp.span_id), emb.clone()));
+            } else if auto_sketch
+                && crate::engine::span_sketch_text(sp, Some(merkle_handle), &mut text_buf, qctx)?
+            {
+                transient.reserve(vec_entry_bytes)?;
+                let v = embed_text_sketch(&text_buf, vector_dim);
+                span_vecs.push(((sp.trace_id, sp.span_id), v));
+            }
+        }
+        for (q, k) in vector_queries {
+            qctx.check()?;
+            let qv = embed_text_sketch(q, vector_dim);
+            let mut scored: Vec<(f32, (TraceId, SpanId))> = span_vecs
+                .iter()
+                .map(|(key, v)| {
+                    let norm = crate::query::simd::simd_dot_f32(v, v).sqrt();
+                    let cos = if norm > 0.0 && norm.is_finite() {
+                        (crate::query::simd::simd_dot_f32(&qv, v) / norm).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (1.0 - cos, *key)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            scored.truncate(*k);
+            let mut sp_set = HashSet::with_capacity(scored.len());
+            let mut tr_set = HashSet::new();
+            for (_, (tid, sid)) in scored {
+                sp_set.insert((tid, sid));
+                tr_set.insert(tid);
+            }
+            qctx.reserve_memory(sp_set.len().saturating_mul(64))?;
+            ctx.vector_hits.insert(q.clone(), sp_set);
+            ctx.vector_traces.insert(q.clone(), tr_set);
+        }
+    }
+    Ok(())
+}
+
+fn has_traj_key_col(cols: &[String]) -> bool {
+    cols.iter().any(|c| {
+        let bare = c.rsplit('.').next().unwrap_or(c);
+        bare.eq_ignore_ascii_case("trace_id")
+            || bare.eq_ignore_ascii_case("conversation_id")
+            || bare.eq_ignore_ascii_case("user_id")
+    })
+}
+
+fn has_trace_id_col(cols: &[String]) -> bool {
+    cols.iter().any(|c| {
+        let bare = c.rsplit('.').next().unwrap_or(c);
+        bare.eq_ignore_ascii_case("trace_id")
+    })
+}
+
+fn extract_row_trace_ids(rows: &[RowMap]) -> HashSet<TraceId> {
+    let mut out = HashSet::new();
+    for row in rows {
+        for (k, v) in row {
+            let bare = k.rsplit('.').next().unwrap_or(k);
+            if bare.eq_ignore_ascii_case("trace_id")
+                && let Some(s) = v.as_str()
+            {
+                out.insert(TraceId::parse_lossless(s).0);
+            }
+        }
+    }
+    out
+}
+
+fn infer_select_schema_cols(
+    db: &TrajectDb,
+    sel: &SelectStmt,
+    ctes: &CteMap,
+    depth: usize,
+) -> Vec<String> {
+    if depth > 8 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for item in &sel.projections {
+        match item {
+            SelectItem::Wildcard => {
+                out.extend(resolve_table_ref_schema_cols(
+                    db,
+                    &sel.from,
+                    sel.from_raw_name.as_deref(),
+                    ctes,
+                    depth + 1,
+                ));
+            }
+            SelectItem::Expr { expr, alias } => {
+                let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_table_ref_schema_cols(
+    db: &TrajectDb,
+    tref: &TableRef,
+    raw_name: Option<&str>,
+    ctes: &CteMap,
+    depth: usize,
+) -> Vec<String> {
+    if depth > 8 {
+        return Vec::new();
+    }
+    match tref {
+        TableRef::Subquery(sub) => infer_select_schema_cols(db, sub, ctes, depth + 1),
+        TableRef::MaterializedView(name) => {
+            let low = name.trim().to_ascii_lowercase();
+            if let Some(cte_res) = ctes.get(&low) {
+                return cte_res.0.clone();
+            }
+            if let Some(actual) = resolve_custom_table_name(db, name)
+                && let Ok(schema) = db.custom_tables().describe_table(&actual)
+            {
+                return schema.columns.into_iter().map(|c| c.name).collect();
+            }
+            if let Ok(g) = db.inner.read()
+                && let Ok(Some(mv)) = g.eval_lsm.get_materialized_view(name)
+                    .or_else(|_| g.eval_lsm.get_materialized_view(&low))
+            {
+                if !mv.columns.is_empty() {
+                    return mv.columns;
+                }
+                let raw_sql = mv
+                    .query_sql
+                    .strip_prefix(LIVE_VIEW_PREFIX)
+                    .unwrap_or(&mv.query_sql);
+                if let Ok(Statement::Select(vsel)) = crate::query::parser::parse_query(raw_sql) {
+                    return infer_select_schema_cols(db, &vsel, ctes, depth + 1);
+                }
+            }
+            if let Some(mv_def) = db
+                .mv_catalog()
+                .get_mv(name)
+                .ok()
+                .flatten()
+                .or_else(|| db.mv_catalog().get_mv(&low).ok().flatten())
+            {
+                let mut cols: Vec<String> = mv_def
+                    .group_by_keys
+                    .iter()
+                    .map(|k| k.output_name().to_string())
+                    .collect();
+                cols.extend(mv_def.aggregates.iter().map(|a| a.alias.clone()));
+                if !cols.is_empty() {
+                    return cols;
+                }
+            }
+            if let Some(builtin) = builtin_table_core_columns(&low) {
+                return builtin.into_iter().map(|(c, _)| c.to_string()).collect();
+            }
+            Vec::new()
+        }
+        other => {
+            let rn = raw_name
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| table_ref_name_lower(other));
+            let base = table_ref_name_lower(other);
+            if let Some(builtin) = builtin_table_core_columns(&base)
+                .or_else(|| builtin_table_core_columns(&rn))
+            {
+                return builtin.into_iter().map(|(c, _)| c.to_string()).collect();
+            }
+            if let Ok(schema) = db.custom_tables().describe_table(&rn) {
+                return schema.columns.into_iter().map(|c| c.name).collect();
+            }
+            Vec::new()
+        }
+    }
+}
+
+fn merge_skipped_join_cols(
+    db: &TrajectDb,
+    skipped_joins: &[JoinClause],
+    ctes: &CteMap,
+    default_cols: &mut Vec<String>,
+) {
+    for jc in skipped_joins {
+        let r_cols = if !jc.column_aliases.is_empty() {
+            jc.column_aliases.clone()
+        } else {
+            resolve_table_ref_schema_cols(db, &jc.table, jc.table_raw_name.as_deref(), ctes, 0)
+        };
+        if !r_cols.is_empty() {
+            merge_join_default_cols(default_cols, &r_cols, jc);
+        }
+    }
+}
+
+/// Reject bare (non-aggregated) `TRAJECTORY` predicates in `SELECT`, `HAVING`, or `ORDER BY`
+/// of an aggregated query unless the grouping key uniquely determines the trace/entity (or the
+/// `TRAJECTORY` expression itself is a `GROUP BY` key without `WITH ROLLUP`).
+fn validate_aggregated_trajectory_usage(stmt: &SelectStmt) -> Result<()> {
+    let is_agg = !stmt.group_by.is_empty()
+        || !stmt.group_by_exprs.is_empty()
+        || stmt.having.is_some()
+        || stmt.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
+            SelectItem::Wildcard => false,
+        });
+    if !is_agg {
+        return Ok(());
+    }
+
+    let mut grouped_cols: HashSet<String> = HashSet::new();
+    let mut grouped_traj_pats: HashSet<String> = HashSet::new();
+    let mut grouped_qual_traj: HashSet<(String, String)> = HashSet::new();
+
+    if !stmt.with_rollup {
+        let allow_bare_strip = stmt.joins.is_empty();
+        fn record_gb_expr(
+            e: &Expr,
+            allow_bare_strip: bool,
+            grouped_cols: &mut HashSet<String>,
+            grouped_traj_pats: &mut HashSet<String>,
+            grouped_qual_traj: &mut HashSet<(String, String)>,
+        ) {
+            match e {
+                Expr::Column(c) => {
+                    let low = c.to_ascii_lowercase();
+                    if allow_bare_strip && let Some((_, bare)) = low.rsplit_once('.') {
+                        grouped_cols.insert(bare.to_string());
+                    }
+                    grouped_cols.insert(low);
+                }
+                Expr::Trajectory(pat) => {
+                    grouped_traj_pats.insert(pat.clone());
+                }
+                Expr::QualifiedTrajectory(qp) => {
+                    grouped_qual_traj.insert((qp.0.to_ascii_lowercase(), qp.1.clone()));
+                }
+                _ => {}
+            }
+        }
+        for g in &stmt.group_by {
+            let low = g.to_ascii_lowercase();
+            if allow_bare_strip && let Some((_, bare)) = low.rsplit_once('.') {
+                grouped_cols.insert(bare.to_string());
+            }
+            grouped_cols.insert(low.clone());
+            // Resolve SELECT alias referenced in GROUP BY
+            for p in &stmt.projections {
+                if let SelectItem::Expr {
+                    expr,
+                    alias: Some(al),
+                } = p
+                    && al.eq_ignore_ascii_case(g)
+                {
+                    record_gb_expr(
+                        expr,
+                        allow_bare_strip,
+                        &mut grouped_cols,
+                        &mut grouped_traj_pats,
+                        &mut grouped_qual_traj,
+                    );
+                }
+            }
+        }
+        for ge in &stmt.group_by_exprs {
+            if let Expr::Ordinal(ord) = ge
+                && *ord >= 1
+                && let Some(SelectItem::Expr { expr, .. }) = stmt.projections.get(*ord - 1)
+            {
+                record_gb_expr(
+                    expr,
+                    allow_bare_strip,
+                    &mut grouped_cols,
+                    &mut grouped_traj_pats,
+                    &mut grouped_qual_traj,
+                );
+            } else if let Expr::Column(c) = ge {
+                record_gb_expr(
+                    ge,
+                    allow_bare_strip,
+                    &mut grouped_cols,
+                    &mut grouped_traj_pats,
+                    &mut grouped_qual_traj,
+                );
+                for p in &stmt.projections {
+                    if let SelectItem::Expr {
+                        expr,
+                        alias: Some(al),
+                    } = p
+                        && al.eq_ignore_ascii_case(c)
+                    {
+                        record_gb_expr(
+                            expr,
+                            allow_bare_strip,
+                            &mut grouped_cols,
+                            &mut grouped_traj_pats,
+                            &mut grouped_qual_traj,
+                        );
+                    }
+                }
+            } else {
+                record_gb_expr(
+                    ge,
+                    allow_bare_strip,
+                    &mut grouped_cols,
+                    &mut grouped_traj_pats,
+                    &mut grouped_qual_traj,
+                );
+            }
+        }
+    }
+
+    let allow_conv = matches!(stmt.from, TableRef::Conversations) && stmt.joins.is_empty();
+    let allow_user = matches!(stmt.from, TableRef::Users) && stmt.joins.is_empty();
+    let is_grouped_key = |alias_opt: Option<&str>| -> bool {
+        if let Some(al) = alias_opt {
+            let q = format!("{}.trace_id", al.to_ascii_lowercase());
+            grouped_cols.contains(&q)
+                || grouped_cols.contains("trace_id")
+                || (allow_conv && grouped_cols.contains("conversation_id"))
+                || (allow_user && grouped_cols.contains("user_id"))
+        } else {
+            grouped_cols.contains("trace_id")
+                || (allow_conv && grouped_cols.contains("conversation_id"))
+                || (allow_user && grouped_cols.contains("user_id"))
+        }
+    };
+
+    fn has_ungrouped_traj(
+        expr: &Expr,
+        grouped_traj_pats: &HashSet<String>,
+        grouped_qual_traj: &HashSet<(String, String)>,
+        is_grouped_key: &dyn Fn(Option<&str>) -> bool,
+    ) -> bool {
+        match expr {
+            Expr::Trajectory(pat) => !is_grouped_key(None) && !grouped_traj_pats.contains(pat),
+            Expr::QualifiedTrajectory(qp) => {
+                !is_grouped_key(Some(&qp.0))
+                    && !grouped_qual_traj.contains(&(qp.0.to_ascii_lowercase(), qp.1.clone()))
+            }
+            Expr::CountDistinct(_) => false,
+            Expr::Function { name, args } => {
+                if is_known_agg_function(name)
+                    || is_mv_state_function(name)
+                    || is_internal_dremel_agg_function(name)
+                {
+                    return false;
+                }
+                args.iter()
+                    .any(|a| has_ungrouped_traj(a, grouped_traj_pats, grouped_qual_traj, is_grouped_key))
+            }
+            Expr::Binary { left, right, .. } => {
+                has_ungrouped_traj(left, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+                    || has_ungrouped_traj(right, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+            }
+            Expr::Not(e)
+            | Expr::UnaryNeg(e)
+            | Expr::Cast { expr: e, .. }
+            | Expr::IsNull { expr: e, .. }
+            | Expr::InList { expr: e, .. }
+            | Expr::NotInList { expr: e, .. }
+            | Expr::Lambda { body: e, .. }
+            | Expr::InSubquery { expr: e, .. }
+            | Expr::NotInSubquery { expr: e, .. } => {
+                has_ungrouped_traj(e, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+            }
+            Expr::Between {
+                expr: e, low, high, ..
+            } => {
+                has_ungrouped_traj(e, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+                    || has_ungrouped_traj(low, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+                    || has_ungrouped_traj(high, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                operand.as_deref().is_some_and(|o| {
+                    has_ungrouped_traj(o, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+                }) || branches.iter().any(|(c, r)| {
+                    has_ungrouped_traj(c, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+                        || has_ungrouped_traj(r, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+                }) || else_expr.as_deref().is_some_and(|e| {
+                    has_ungrouped_traj(e, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+                })
+            }
+            Expr::Window {
+                args,
+                partition_by_exprs,
+                order_by,
+                ..
+            } => {
+                args.iter().any(|a| {
+                    has_ungrouped_traj(a, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+                }) || partition_by_exprs.iter().any(|e| {
+                    has_ungrouped_traj(e, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+                }) || order_by.iter().any(|ob| {
+                    ob.expr.as_ref().is_some_and(|e| {
+                        has_ungrouped_traj(e, grouped_traj_pats, grouped_qual_traj, is_grouped_key)
+                    })
+                })
+            }
+            Expr::Literal(_)
+            | Expr::Ordinal(_)
+            | Expr::Column(_)
+            | Expr::JsonExtract { .. }
+            | Expr::Matches(_)
+            | Expr::SimilarTo { .. }
+            | Expr::Exists(_)
+            | Expr::ScalarSubquery(_) => false,
+        }
+    }
+
+    for p in &stmt.projections {
+        if let SelectItem::Expr { expr, .. } = p
+            && has_ungrouped_traj(expr, &grouped_traj_pats, &grouped_qual_traj, &is_grouped_key)
+        {
+            return Err(DbError::InvalidArgument(
+                "TRAJECTORY in SELECT of an aggregated query requires trace_id in GROUP BY (or wrap inside an aggregate such as countIf)"
+                    .into(),
+            ));
+        }
+    }
+    if let Some(ref h) = stmt.having
+        && has_ungrouped_traj(h, &grouped_traj_pats, &grouped_qual_traj, &is_grouped_key)
+    {
+        return Err(DbError::InvalidArgument(
+            "TRAJECTORY in HAVING requires trace_id in GROUP BY (or wrap inside an aggregate such as countIf)"
+                .into(),
+        ));
+    }
+    for ob in &stmt.order_by {
+        if let Some(ref oe) = ob.expr
+            && has_ungrouped_traj(oe, &grouped_traj_pats, &grouped_qual_traj, &is_grouped_key)
+        {
+            return Err(DbError::InvalidArgument(
+                "TRAJECTORY in ORDER BY of an aggregated query requires trace_id in GROUP BY (or wrap inside an aggregate such as countIf)"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Evaluate `TRAJECTORY` patterns directly over columnar `LightTrajSpan` projections (24 bytes/span,
+/// zero full `Span` materialization, optional `target_trace_ids` bloom pruning), returning `Ok(true)`
+/// when evaluated or `Ok(false)` when callers must fall back to full `Span` scanning.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_trajectory_patterns_for_db_columnar(
+    db: &TrajectDb,
+    patterns: &[String],
+    target_trace_ids: Option<&HashSet<TraceId>>,
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
+    exclude: Option<&RebalanceExcludeFilter>,
+    qctx: &QueryExecutionContext,
+    ctx: &mut EvalContext,
+) -> Result<bool> {
+    if db.is_stateless_s3() || exclude.is_some() {
+        return Ok(false);
+    }
+    let missing: Vec<String> = patterns
+        .iter()
+        .filter(|p| !ctx.trajectory_traces.contains_key(*p))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return Ok(true);
+    }
+    let (all_segs, memtable_snap) = {
+        let g = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let lww_active = g.lww_read_dedup_needed.load(AtomicOrdering::Acquire)
+            || g.memtable_has_lww_attrs()
+            || g.has_active_lww_tombstones();
+        if lww_active {
+            return Ok(false);
+        }
+        let mut segs = Vec::with_capacity(g.columnar.segments.len());
+        for seg in &g.columnar.segments {
+            seg.verify_legacy_crc()?;
+            if let Some(tids) = target_trace_ids {
+                if tids.is_empty() {
+                    continue;
+                }
+                if tids.len() <= 4096
+                    && !tids.iter().any(|tid| seg.zonemap.may_match_trace(tid))
+                {
+                    continue;
+                }
+            }
+            segs.push(seg.clone());
+        }
+        (segs, g.snapshot_all_memtable())
+    };
+    let empty_hints = PushdownHints::default();
+    evaluate_trajectory_patterns_columnar(
+        &missing,
+        &all_segs,
+        &all_segs,
+        &memtable_snap,
+        span_rls_policies,
+        span_extensions,
+        None,
+        &empty_hints,
+        false,
+        target_trace_ids,
+        ctx,
+        qctx,
+        true,
+    )
+}
+
+/// Evaluate `SIMILAR_TO` on non-span tables (`scores`, custom tables, CTEs, views) strictly over
+/// the caller's RLS-visible spans using bounded `O(k)` per-query top-k heaps.
+#[allow(clippy::too_many_arguments)]
+fn populate_rls_scoped_aux_vector_hits(
+    db: &TrajectDb,
+    merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
+    vector_dim: usize,
+    auto_sketch: bool,
+    vector_queries: &[(String, usize)],
+    non_main_branch: Option<&str>,
+    active_role: Option<&str>,
+    span_rls_policies: &[RlsPolicy],
+    span_policy_needs_payload: bool,
+    span_extensions: &[BuiltinColumnExtension],
+    qctx: &QueryExecutionContext,
+    ctx: &mut EvalContext,
+) -> Result<()> {
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+
+    #[derive(Clone, Copy)]
+    struct HeapEntry {
+        dist: f32,
+        key: (TraceId, SpanId),
+    }
+    impl PartialEq for HeapEntry {
+        fn eq(&self, other: &Self) -> bool {
+            self.dist.to_bits() == other.dist.to_bits() && self.key == other.key
+        }
+    }
+    impl Eq for HeapEntry {}
+    impl PartialOrd for HeapEntry {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for HeapEntry {
+        fn cmp(&self, other: &Self) -> Ordering {
+            // Max-heap by (dist, key) so peek() is the worst element in top-k.
+            self.dist
+                .total_cmp(&other.dist)
+                .then_with(|| self.key.cmp(&other.key))
+        }
+    }
+
+    if vector_queries.is_empty() || vector_dim == 0 {
+        return Ok(());
+    }
+    qctx.check()?;
+    let qvecs: Vec<(&String, usize, Vec<f32>)> = vector_queries
+        .iter()
+        .map(|(q, k)| (q, *k, embed_text_sketch(q, vector_dim)))
+        .collect();
+    let mut heaps: Vec<BinaryHeap<HeapEntry>> = qvecs
+        .iter()
+        .map(|(_, k, _)| BinaryHeap::with_capacity(k.saturating_add(1).min(4096)))
+        .collect();
+
+    let span_filter = crate::engine::SpanScanFilter {
+        rls_policies: if span_rls_policies.is_empty() {
+            None
+        } else {
+            Some(span_rls_policies)
+        },
+        qctx: Some(qctx),
+        ..Default::default()
+    };
+    let mut spans = db.scan_spans_bounded(&span_filter)?;
+    let mut transient = QueryScratch::new(qctx);
+    transient.reserve(spans.len().saturating_mul(512))?;
+    if let Some(br_name) = non_main_branch {
+        let br_scope = if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_REPLAY_PROMPT_SPLIT_AND_ERRORS,
+        ) && let Some(ref resolved) = qctx.branch_tenant_scope
+        {
+            resolved.clone()
+        } else {
+            resolve_branch_tenant_scope_required(db, None, active_role)?
+        };
+        let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
+        let view = db
+            .branches
+            .resolve_branch_view(br_name, &br_tenant, &spans, &[])?;
+        let extra = view.spans.len().saturating_sub(spans.len());
+        if extra > 0 {
+            transient.reserve(extra.saturating_mul(512))?;
+        }
+        spans = view.spans;
+    }
+    if let Some(ref ex) = qctx.exclude_migrated_ring {
+        spans.retain(|sp| !ex.should_exclude_span(sp));
+    }
+
+    let mut text_buf = String::new();
+    let mut sketch_buf = vec![0.0f32; vector_dim];
+    let mut bigram_buf = String::new();
+    for (i, mut sp) in spans.into_iter().enumerate() {
+        if i.is_multiple_of(64) {
+            qctx.check()?;
+        }
+        if !span_rls_policies.is_empty() {
+            if span_policy_needs_payload
+                || deferred_policy_value(&sp, span_rls_policies, span_extensions)
+            {
+                let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
+                if hbytes > 0 {
+                    transient.reserve(hbytes)?;
+                }
+            }
+            let row = span_to_row_with_exts(&sp, span_extensions);
+            if !row_satisfies_rls(&row, span_rls_policies) {
+                continue;
+            }
+        }
+        let vec_slice: &[f32] = if let Some(ref emb) = sp.embedding
+            && emb.len() == vector_dim
+        {
+            emb.as_slice()
+        } else if auto_sketch
+            && crate::engine::span_sketch_text(&sp, Some(merkle_handle), &mut text_buf, qctx)?
+        {
+            crate::storage::vector::embed_text_sketch_into(&text_buf, &mut sketch_buf, &mut bigram_buf);
+            sketch_buf.as_slice()
+        } else {
+            continue;
+        };
+        let norm = crate::query::simd::simd_dot_f32(vec_slice, vec_slice).sqrt();
+        let key = (sp.trace_id, sp.span_id);
+        for ((_, k, qv), heap) in qvecs.iter().zip(heaps.iter_mut()) {
+            if *k == 0 {
+                continue;
+            }
+            let cos = if norm > 0.0 && norm.is_finite() {
+                (crate::query::simd::simd_dot_f32(qv, vec_slice) / norm).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let entry = HeapEntry {
+                dist: 1.0 - cos,
+                key,
+            };
+            if heap.len() < *k {
+                heap.push(entry);
+            } else if let Some(&worst) = heap.peek()
+                && entry < worst
+            {
+                heap.pop();
+                heap.push(entry);
+            }
+        }
+    }
+
+    for ((q, _, _), heap) in qvecs.into_iter().zip(heaps) {
+        qctx.reserve_memory(heap.len().saturating_mul(192))?;
+        let mut sp_set = HashSet::with_capacity(heap.len());
+        let mut tr_set = HashSet::new();
+        for entry in heap {
+            sp_set.insert(entry.key);
+            tr_set.insert(entry.key.0);
+        }
+        ctx.vector_hits.insert(q.clone(), sp_set);
+        ctx.vector_traces.insert(q.clone(), tr_set);
+    }
+    Ok(())
+}
+
+fn populate_entity_trajectory_maps(
+    entity_spans: &[Span],
+    check_span_rls: bool,
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
+    ctx: &mut EvalContext,
+) {
+    let mut traj_convs: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut traj_users: HashMap<String, HashSet<String>> = HashMap::new();
+    for (pat, matched_tids) in &ctx.trajectory_traces {
+        let mut cset = HashSet::new();
+        let mut uset = HashSet::new();
+        for sp in entity_spans {
+            if !matched_tids.contains(&sp.trace_id) {
+                continue;
+            }
+            if check_span_rls {
+                let row = span_to_row_with_exts(sp, span_extensions);
+                if !row_satisfies_rls(&row, span_rls_policies) {
+                    continue;
+                }
+            }
+            let cid = if !sp.conversation_id.is_empty() {
+                sp.conversation_id.clone()
+            } else if !sp.session_id.is_empty() {
+                sp.session_id.clone()
+            } else {
+                sp.display_trace_id().into_owned()
+            };
+            cset.insert(cid);
+            let uid = if !sp.user_id.is_empty() {
+                sp.user_id.clone()
+            } else {
+                "anonymous".to_string()
+            };
+            uset.insert(uid);
+        }
+        traj_convs.insert(pat.clone(), cset);
+        traj_users.insert(pat.clone(), uset);
+    }
+    let ex = ctx
+        .extras
+        .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
+    ex.trajectory_conversations = traj_convs;
+    ex.trajectory_users = traj_users;
+}
+
+/// Scan RLS-visible spans for non-span `TRAJECTORY` sources while enforcing `qctx` budgets
+/// incrementally and releasing the transient span buffer memory as soon as hit sets are populated.
+#[allow(clippy::too_many_arguments)]
+fn populate_aux_trajectory_context(
+    db: &TrajectDb,
+    trajectory_patterns: &[String],
+    target_trace_ids: Option<&HashSet<TraceId>>,
+    need_entity_traj_maps: bool,
+    non_main_branch: Option<&str>,
+    active_role: Option<&str>,
+    span_rls_policies: &[RlsPolicy],
+    span_policy_needs_payload: bool,
+    span_extensions: &[BuiltinColumnExtension],
+    qctx: &QueryExecutionContext,
+    ctx: &mut EvalContext,
+) -> Result<()> {
+    let missing: Vec<String> = trajectory_patterns
+        .iter()
+        .filter(|p| !ctx.trajectory_traces.contains_key(*p))
+        .cloned()
+        .collect();
+    if missing.is_empty() && !need_entity_traj_maps {
+        return Ok(());
+    }
+    qctx.check()?;
+    if !need_entity_traj_maps && target_trace_ids.is_some_and(HashSet::is_empty) {
+        // Validate pattern syntax even when no candidate rows exist, without scanning any spans!
+        for pat_str in &missing {
+            let _ = TrajectoryPattern::parse(pat_str)?;
+            ctx.trajectory_traces.insert(pat_str.clone(), HashSet::new());
+        }
+        return Ok(());
+    }
+    // Fast path for non-entity auxiliary sources (e.g. `scores`, custom tables, CTEs, views):
+    // evaluate over columnar `LightTrajSpan` (24 bytes/span + trace_id bloom pruning) so queries
+    // with `trace_id = '...'` prune segments and queries over 500k+ spans never hit the full-`Span`
+    // materialization limit.
+    if !need_entity_traj_maps
+        && non_main_branch.is_none()
+        && db.stateless_s3().is_none()
+        && qctx.exclude_migrated_ring.is_none()
+        && evaluate_trajectory_patterns_for_db_columnar(
+            db,
+            &missing,
+            target_trace_ids,
+            span_rls_policies,
+            span_extensions,
+            None,
+            qctx,
+            ctx,
+        )?
+    {
+        return Ok(());
+    }
+    let span_filter = crate::engine::SpanScanFilter {
+        trace_ids: if need_entity_traj_maps {
+            None
+        } else {
+            target_trace_ids
+        },
+        rls_policies: if span_rls_policies.is_empty() {
+            None
+        } else {
+            Some(span_rls_policies)
+        },
+        qctx: Some(qctx),
+        ..Default::default()
+    };
+    let mut aux_traj_spans = db.scan_spans_bounded(&span_filter)?;
+    let mut transient = QueryScratch::new(qctx);
+    transient.reserve(aux_traj_spans.len().saturating_mul(512))?;
+    if let Some(br_name) = non_main_branch {
+        let br_scope = if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_REPLAY_PROMPT_SPLIT_AND_ERRORS,
+        ) && let Some(ref resolved) = qctx.branch_tenant_scope
+        {
+            resolved.clone()
+        } else {
+            resolve_branch_tenant_scope_required(db, None, active_role)?
+        };
+        let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
+        let view = db
+            .branches
+            .resolve_branch_view(br_name, &br_tenant, &aux_traj_spans, &[])?;
+        let extra_spans = view.spans.len().saturating_sub(aux_traj_spans.len());
+        if extra_spans > 0 {
+            transient.reserve(extra_spans.saturating_mul(512))?;
+        }
+        aux_traj_spans = view.spans;
+        aux_traj_spans.sort_by_key(|a| (a.start_ns, a.step_index));
+    }
+    if let Some(ref ex) = qctx.exclude_migrated_ring {
+        aux_traj_spans.retain(|sp| !ex.should_exclude_span(sp));
+    }
+    if !span_rls_policies.is_empty() {
+        let mh = {
+            let g = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            g.merkle.read_handle()
+        };
+        let mut kept = Vec::with_capacity(aux_traj_spans.len());
+        for (i, mut sp) in aux_traj_spans.into_iter().enumerate() {
+            if i.is_multiple_of(256) {
+                qctx.check()?;
+            }
+            if span_policy_needs_payload
+                || deferred_policy_value(&sp, span_rls_policies, span_extensions)
+            {
+                let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, &mh)?;
+                if hbytes > 0 {
+                    transient.reserve(hbytes)?;
+                }
+            }
+            let row = span_to_row_with_exts(&sp, span_extensions);
+            if row_satisfies_rls(&row, span_rls_policies) {
+                kept.push(sp);
+            }
+        }
+        aux_traj_spans = kept;
+    }
+    if !missing.is_empty() {
+        let visible_refs: Vec<&Span> = aux_traj_spans.iter().collect();
+        evaluate_trajectory_patterns_over_spans(&missing, &visible_refs, ctx)?;
+    }
+    if need_entity_traj_maps {
+        populate_entity_trajectory_maps(&aux_traj_spans, false, span_rls_policies, span_extensions, ctx);
+    }
+    Ok(())
+}
+
 /// Collect `TRAJECTORY` patterns and verify that a `WHERE` expression in `ANALYZE KV_CACHE` /
 /// `DETECT AGENT_LOOPS` uses only predicates supported by direct span evaluation.
 fn collect_and_validate_analysis_where(
@@ -127840,6 +129994,7 @@ fn is_read_only_stmt(s: &Statement) -> bool {
         | Statement::ProveTrace { .. }
         | Statement::ProveErasure { .. }
         | Statement::VerifyProof { .. }
+        | Statement::RehydrateTrajectory { .. }
         | Statement::AnalyzeCompaction { .. }
         | Statement::ClusterFailures { .. }
         | Statement::HybridSearch { .. }
