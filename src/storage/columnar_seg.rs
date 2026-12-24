@@ -1944,7 +1944,7 @@ impl ColumnarSegment {
         merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
     ) -> Result<Self> {
         let rh = merkle.map(|m| m.read_handle());
-        Self::write_with_options(
+        Self::write_with_segment_options(
             dir,
             segment_id,
             spans_in,
@@ -1960,15 +1960,44 @@ impl ColumnarSegment {
         )
     }
 
-    /// Write a `.tseg` file with explicit control over whether the resulting segment maps itself
-    /// via `mmap` (`allow_mmap = false` enforces bounded `max_mmap_segments` with zero `mmap` syscalls!).
-    pub fn write_with_options(
+    /// Write a `.tseg` columnar segment configured via a typed [`SegmentWriteOptions`] bundle.
+    pub fn write_with_segment_options(
         dir: &Path,
         segment_id: u64,
         spans_in: &[Span],
         opts: SegmentWriteOptions<'_>,
     ) -> Result<Self> {
         Self::write_with_options_handle_ext(dir, segment_id, spans_in, opts)
+    }
+
+    /// Write a `.tseg` file with explicit control over whether the resulting segment maps itself
+    /// via `mmap` (`allow_mmap = false` enforces bounded `max_mmap_segments` with zero `mmap` syscalls!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_with_options(
+        dir: &Path,
+        segment_id: u64,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
+        allow_mmap: bool,
+    ) -> Result<Self> {
+        let rh = merkle.map(|m| m.read_handle());
+        Self::write_with_segment_options(
+            dir,
+            segment_id,
+            spans_in,
+            SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring,
+                merkle_handle: rh.as_ref(),
+                allow_mmap,
+                build_fst: true,
+                profile: CompressionProfile::Balanced,
+            },
+        )
     }
 
     /// Write a `.tseg` columnar segment directly without building a `.tidx` full-text sidecar
@@ -2027,13 +2056,31 @@ impl ColumnarSegment {
 
     /// Lock-free segment writer taking an optional `MerkleReadHandle` (used by background
     /// immutable memtable flushes so writers NEVER stall during `.tseg` + `.tidx` creation!).
+    #[allow(clippy::too_many_arguments)]
     pub fn write_with_options_handle(
         dir: &Path,
         segment_id: u64,
+        min_lsn: u64,
+        max_lsn: u64,
         spans_in: &[Span],
-        opts: SegmentWriteOptions<'_>,
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        allow_mmap: bool,
     ) -> Result<Self> {
-        Self::write_with_options_handle_ext(dir, segment_id, spans_in, opts)
+        Self::write_with_segment_options(
+            dir,
+            segment_id,
+            spans_in,
+            SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring,
+                merkle_handle,
+                allow_mmap,
+                build_fst: true,
+                profile: CompressionProfile::Balanced,
+            },
+        )
     }
 
     /// Write `spans_in` into one or more segments whose `.tidx` sidecars each stay within the
@@ -2214,13 +2261,32 @@ impl ColumnarSegment {
     }
 
     /// Lock-free segment writer with explicit [`CompressionProfile`] control.
+    #[allow(clippy::too_many_arguments)]
     pub fn write_with_options_handle_profile(
         dir: &Path,
         segment_id: u64,
+        min_lsn: u64,
+        max_lsn: u64,
         spans_in: &[Span],
-        opts: SegmentWriteOptions<'_>,
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        allow_mmap: bool,
+        profile: CompressionProfile,
     ) -> Result<Self> {
-        Self::write_with_options_handle_ext(dir, segment_id, spans_in, opts)
+        Self::write_with_segment_options(
+            dir,
+            segment_id,
+            spans_in,
+            SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring,
+                merkle_handle,
+                allow_mmap,
+                build_fst: true,
+                profile,
+            },
+        )
     }
 
     fn write_with_options_handle_ext(
@@ -8108,7 +8174,7 @@ impl ColumnarStore {
                     let spans = seg.read_all_spans()?;
                     let stage_id = next_id;
                     next_id += 1;
-                    let ns = ColumnarSegment::write_with_options_handle_profile(
+                    let ns = ColumnarSegment::write_with_segment_options(
                         &self.dir,
                         stage_id,
                         &spans,
@@ -8131,7 +8197,7 @@ impl ColumnarStore {
                 let new_id = next_id;
                 next_id += 1;
                 let allow_mmap = self.max_mmap_segments > 0 && seg.is_mmapped();
-                let mut ns = ColumnarSegment::write_with_options_handle_profile(
+                let mut ns = ColumnarSegment::write_with_segment_options(
                     &self.dir,
                     new_id,
                     &spans,
@@ -8726,7 +8792,7 @@ impl ColumnarStore {
                         let new_id = next_id;
                         next_id += 1;
                         let allow_mmap = self.max_mmap_segments > 0;
-                        let ns = ColumnarSegment::write_with_options_handle_profile(
+                        let ns = ColumnarSegment::write_with_segment_options(
                             &self.dir,
                             new_id,
                             &kept,
@@ -9315,7 +9381,7 @@ impl ColumnarStore {
                     }
                     let new_seg_id = next_id;
                     next_id = next_id.saturating_add(1);
-                    let live_seg = ColumnarSegment::write_with_options_handle_profile(
+                    let live_seg = ColumnarSegment::write_with_segment_options(
                         &self.dir,
                         new_seg_id,
                         &live_spans,
@@ -9758,7 +9824,7 @@ impl ColumnarStore {
         let seg_id = self.next_segment_id;
         let allow_mmap = self.prepare_mmap_slot();
         let rh = merkle.map(|m| m.read_handle());
-        let seg = ColumnarSegment::write_with_options_handle_profile(
+        let seg = ColumnarSegment::write_with_segment_options(
             &self.dir,
             seg_id,
             spans,
@@ -9805,7 +9871,7 @@ impl ColumnarStore {
             }
             let allow_mmap = self.prepare_mmap_slot_with_pending(pending_mmaps);
             let rh = merkle.map(|m| m.read_handle());
-            match ColumnarSegment::write_with_options_handle_profile(
+            match ColumnarSegment::write_with_segment_options(
                 &self.dir,
                 next_id,
                 bucket,
@@ -10943,7 +11009,7 @@ impl ColumnarStore {
                     let new_id = next_id;
                     next_id += 1;
                     let allow_mmap = self.max_mmap_segments > 0 && seg.is_mmapped();
-                    let ns = ColumnarSegment::write_with_options_handle_profile(
+                    let ns = ColumnarSegment::write_with_segment_options(
                         &self.dir,
                         new_id,
                         &kept,

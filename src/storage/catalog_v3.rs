@@ -768,7 +768,7 @@ impl CatalogV3 {
         max_cached_leaves: usize,
     ) -> Result<Self> {
         let nonce = Self::generate_commit_nonce();
-        Self::build_and_store_with_nonce(
+        Self::build_and_store_with_nonce_opts(
             store,
             prefix,
             inputs,
@@ -784,7 +784,33 @@ impl CatalogV3 {
 
     /// Build a 2-level `CatalogV3` over `inputs` tagged with explicit `nonce` so concurrent CAS
     /// writers at the same `epoch` write strictly disjoint root and leaf keys.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_and_store_with_nonce(
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        epoch: u64,
+        nonce: u64,
+        inputs: &[SegmentCatalogInput],
+        key_ring: Option<KeyRing>,
+        max_cached_leaves: usize,
+        publish_latest_hint: bool,
+    ) -> Result<Self> {
+        Self::build_and_store_with_nonce_opts(
+            store,
+            prefix,
+            inputs,
+            CatalogBuildOptions {
+                epoch,
+                nonce,
+                key_ring,
+                max_cached_leaves,
+                publish_latest_hint,
+            },
+        )
+    }
+
+    /// Build a 2-level `CatalogV3` over `inputs` using a structured [`CatalogBuildOptions`] bundle.
+    pub fn build_and_store_with_nonce_opts(
         store: Arc<dyn ObjectStore>,
         prefix: &str,
         inputs: &[SegmentCatalogInput],
@@ -901,7 +927,7 @@ impl CatalogV3 {
                 .filter(|s| !removed_object_keys.contains(&s.object_key))
                 .cloned()
                 .collect();
-            return Self::build_and_store_with_nonce(
+            return Self::build_and_store_with_nonce_opts(
                 store,
                 prefix,
                 &filtered,

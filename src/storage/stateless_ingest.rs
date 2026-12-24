@@ -2750,7 +2750,7 @@ impl StatelessIngestorCore {
         let min_lsn = seg_id;
         let max_lsn = seg_id.saturating_add(batch.len() as u64);
         let kr_owned = self.key_ring.as_deref().cloned();
-        let seg = ColumnarSegment::write_with_options(
+        let seg = ColumnarSegment::write_with_segment_options(
             &scratch_dir,
             seg_id,
             batch,

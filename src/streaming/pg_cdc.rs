@@ -84,12 +84,12 @@ use crate::streaming::{
     NetworkEndpointPolicy, SecretString, MAX_STREAMING_STATE_FILE_BYTES,
 };
 
-/// Hard cap on any single PostgreSQL wire message body (64 MiB) enforced before allocation.
 type LivePgColumnAttribute = (String, u32, Option<i32>, Option<i16>);
 #[cfg(test)]
 type RelationSchemaOutcome = (bool, Vec<(String, String)>, PgRelation, Vec<String>);
 type RelationSchemaInnerOutcome = (bool, Vec<(String, String)>, PgRelation, Vec<String>, bool);
 
+/// Hard cap on any single PostgreSQL wire message body (64 MiB) enforced before allocation.
 pub const MAX_PG_WIRE_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Hard cap on a single PostgreSQL `COPY ... TO STDOUT` row line (64 MiB).
 pub const MAX_PG_COPY_LINE_BYTES: usize = 64 * 1024 * 1024;

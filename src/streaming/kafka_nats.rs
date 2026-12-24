@@ -2919,7 +2919,32 @@ impl KafkaWireClient {
 
     /// `Produce` (API key `0`, v3) enforcing one overall wall-clock `deadline` and polling
     /// optional `cancel` during writes and response reads.
+    #[allow(clippy::too_many_arguments)]
     pub fn produce_with_deadline_cancel(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        acks: i16,
+        timeout_ms: i32,
+        records: &[KafkaProduceRecord],
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<KafkaProducePartitionResponse> {
+        self.produce_with_opts(
+            KafkaProduceTarget {
+                topic,
+                partition,
+                acks,
+                timeout_ms,
+            },
+            records,
+            KafkaIoControl { deadline, cancel },
+        )
+    }
+
+    /// `Produce` (API key `0`, v3) using typed [`KafkaProduceTarget`] and [`KafkaIoControl`]
+    /// options.
+    pub fn produce_with_opts(
         &mut self,
         target: KafkaProduceTarget<'_>,
         records: &[KafkaProduceRecord],

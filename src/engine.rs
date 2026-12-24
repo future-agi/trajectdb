@@ -17133,7 +17133,7 @@ impl TrajectDb {
                         let owned_spans: Vec<Span> =
                             job.spans.iter().map(|s| (**s).clone()).collect();
                         let write_res =
-                            crate::storage::columnar_seg::ColumnarSegment::write_with_options_handle_profile(
+                            crate::storage::columnar_seg::ColumnarSegment::write_with_segment_options(
                                 &job.seg_dir,
                                 job.seg_id,
                                 &owned_spans,

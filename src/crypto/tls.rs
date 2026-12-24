@@ -35,11 +35,11 @@ use crate::crypto::x25519::{X25519_KEY_LEN, X25519PublicKey, X25519SecretKey};
 use crate::crypto::xchacha20::zeroize_bytes;
 use crate::error::{DbError, Result};
 
-/// Wire length of an IETF `X25519MLKEM768` (`0x11ec`) client key share:
-/// `ML-KEM-768 ek (1184 B) || X25519 pk (32 B) = 1216 B`.
 /// Verified peer certificate `(san_entries, subject_common_names)` extracted from an X.509 leaf.
 pub type PeerCertIdentities = (Vec<(u8, String)>, Vec<String>);
 
+/// Wire length of an IETF `X25519MLKEM768` (`0x11ec`) client key share:
+/// `ML-KEM-768 ek (1184 B) || X25519 pk (32 B) = 1216 B`.
 pub const X25519MLKEM768_CLIENT_SHARE_LEN: usize = MLKEM768_EK_LEN + X25519_KEY_LEN;
 /// Wire length of an IETF `X25519MLKEM768` (`0x11ec`) server key share:
 /// `ML-KEM-768 ct (1088 B) || X25519 pk (32 B) = 1120 B`.

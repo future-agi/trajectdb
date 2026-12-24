@@ -2332,7 +2332,32 @@ impl ShmTensorProducer {
     }
 
     /// Write raw tensor bytes directly into the next `mmap` slot with ZERO intermediate heap copy.
+    #[allow(clippy::too_many_arguments)]
     pub fn push_tensor_bytes(
+        &mut self,
+        dtype: DLDataType,
+        shape: &[i64],
+        data: &[u8],
+        epoch: u32,
+        rank: u32,
+        world_size: u32,
+        timeout: Duration,
+    ) -> Result<u64> {
+        self.push_tensor_bytes_with_meta(
+            dtype,
+            shape,
+            data,
+            TensorPushMeta {
+                epoch,
+                rank,
+                world_size,
+                timeout,
+            },
+        )
+    }
+
+    /// Write raw tensor bytes directly into the next `mmap` slot using a typed [`TensorPushMeta`].
+    pub fn push_tensor_bytes_with_meta(
         &mut self,
         dtype: DLDataType,
         shape: &[i64],
@@ -2443,7 +2468,7 @@ impl ShmTensorProducer {
         let raw = unsafe {
             std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
         };
-        self.push_tensor_bytes(
+        self.push_tensor_bytes_with_meta(
             DLDataType::f32(),
             &[rows as i64, cols as i64],
             raw,
@@ -2479,7 +2504,7 @@ impl ShmTensorProducer {
         let raw = unsafe {
             std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
         };
-        self.push_tensor_bytes(
+        self.push_tensor_bytes_with_meta(
             DLDataType::i64(),
             &[rows as i64, cols as i64],
             raw,
@@ -2508,7 +2533,7 @@ impl ShmTensorProducer {
                     .map_err(|_| DbError::InvalidArgument(format!("dim {d} exceeds i64::MAX")))
             })
             .collect::<Result<Vec<_>>>()?;
-        self.push_tensor_bytes(
+        self.push_tensor_bytes_with_meta(
             DLDataType::u8(),
             &shape_i64,
             data,
@@ -6545,7 +6570,32 @@ impl GrpoStreamSampler {
     }
 
     /// Decode a `TDBCUR01` token and resume with strict `(tenant, epoch, rank, world_size, seed)` validation.
+    #[allow(clippy::too_many_arguments)]
     pub fn resume_rank_batches_from_token_checked(
+        &self,
+        config: &GrpoSamplerConfig,
+        cursor_token: &str,
+        expected_tenant: &str,
+        expected_epoch: u64,
+        expected_rank: u32,
+        expected_world_size: u32,
+        expected_seed: u64,
+    ) -> Result<(Vec<GrpoMicroBatch>, GrpoSamplingStats)> {
+        self.resume_rank_batches_from_token_with_identity(
+            config,
+            cursor_token,
+            ExpectedCursorIdentity {
+                tenant: expected_tenant,
+                epoch: expected_epoch,
+                rank: expected_rank,
+                world_size: expected_world_size,
+                seed: expected_seed,
+            },
+        )
+    }
+
+    /// Decode a `TDBCUR01` token and resume with strict [`ExpectedCursorIdentity`] validation.
+    pub fn resume_rank_batches_from_token_with_identity(
         &self,
         config: &GrpoSamplerConfig,
         cursor_token: &str,
@@ -6567,7 +6617,33 @@ impl GrpoStreamSampler {
     }
 
     /// Stream all GRPO micro-batches for a rank directly into a zero-copy `ShmTensorRing` (`TDBSHM01`).
+    #[allow(clippy::too_many_arguments)]
     pub fn stream_rank_to_ring(
+        &self,
+        config: &GrpoSamplerConfig,
+        rank: u32,
+        world_size: u32,
+        epoch: u64,
+        seed: u64,
+        producer: &mut ShmTensorProducer,
+        timeout: Duration,
+    ) -> Result<usize> {
+        self.stream_rank_to_ring_with_spec(
+            config,
+            RankStreamSpec {
+                rank,
+                world_size,
+                epoch,
+                seed,
+            },
+            producer,
+            timeout,
+        )
+    }
+
+    /// Stream all GRPO micro-batches for a rank specified by [`RankStreamSpec`] into a zero-copy
+    /// `ShmTensorRing` (`TDBSHM01`).
+    pub fn stream_rank_to_ring_with_spec(
         &self,
         config: &GrpoSamplerConfig,
         spec: RankStreamSpec,

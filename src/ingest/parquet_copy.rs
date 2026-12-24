@@ -1663,7 +1663,7 @@ where
 fn bulk_columns_to_custom_rows(
     row_count: usize,
     columns: Vec<(String, BulkColumnInput)>,
-) -> Vec<CustomRow> {
+) -> Result<Vec<CustomRow>> {
     let mut rows: Vec<CustomRow> = (0..row_count).map(|_| BTreeMap::new()).collect();
     for (col_name, col_input) in columns {
         match col_input {
@@ -1740,14 +1740,18 @@ fn bulk_columns_to_custom_rows(
                         row.insert(col_name.clone(), JsonValue::Null);
                     } else {
                         let s = &data[offsets[i] as usize..offsets[i + 1] as usize];
-                        let txt = String::from_utf8(s.to_vec()).unwrap_or_default();
+                        let txt = String::from_utf8(s.to_vec()).map_err(|e| {
+                            DbError::Corruption(format!(
+                                "invalid UTF-8 in StrArena column '{col_name}': {e}"
+                            ))
+                        })?;
                         row.insert(col_name.clone(), JsonValue::String(txt));
                     }
                 }
             }
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// Stream one or more Parquet files inside `allowed_dir` into an existing custom table
@@ -1815,7 +1819,7 @@ pub(crate) fn copy_parquet_into_table_checked(
         // leaves a partial import committed.
         for task in &tasks {
             stream_task_to_segments(task, &plans, GUARDED_INSERT_BATCH_ROWS, |rc, cols| {
-                let mut rows = bulk_columns_to_custom_rows(rc, cols);
+                let mut rows = bulk_columns_to_custom_rows(rc, cols)?;
                 if !rls_policies.is_empty() {
                     for row in &rows {
                         if !crate::query::executor::row_satisfies_rls(row, rls_policies) {
@@ -1834,7 +1838,7 @@ pub(crate) fn copy_parquet_into_table_checked(
         let mut total = 0usize;
         for task in &tasks {
             stream_task_to_segments(task, &plans, GUARDED_INSERT_BATCH_ROWS, |rc, cols| {
-                let mut rows = bulk_columns_to_custom_rows(rc, cols);
+                let mut rows = bulk_columns_to_custom_rows(rc, cols)?;
                 if !rls_policies.is_empty() {
                     for row in &rows {
                         if !crate::query::executor::row_satisfies_rls(row, rls_policies) {
