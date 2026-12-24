@@ -367,6 +367,7 @@ impl TrajectDb {
                     };
                 }
             }
+            self.indexer.sync_barrier();
             let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
             if generation != db.data_generation.load(Ordering::Acquire)
                 || before != IvfVectorIndex::file_fingerprint(&current_path).ok()

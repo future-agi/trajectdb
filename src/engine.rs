@@ -1142,24 +1142,338 @@ struct IndexWorkItem {
     ft_truncated: bool,
 }
 
-enum IndexMsg {
-    Batch(Vec<IndexWorkItem>),
-    Remove(Vec<(TraceId, SpanId)>),
+/// Point-in-time snapshot of `AsyncIndexer` queue depth, reserved permits, and hard bounds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AsyncIndexQueueStats {
+    pub pending_batches: usize,
+    pub reserved_batches: usize,
+    pub pending_total_bytes: usize,
+    pub reserved_total_bytes: usize,
+    pub pending_embedding_batches: usize,
+    pub reserved_embedding_batches: usize,
+    pub pending_embedding_bytes: usize,
+    pub reserved_embedding_bytes: usize,
+    pub pending_vector_bytes: usize,
+    pub max_total_batches: usize,
+    pub max_total_bytes: usize,
+    pub max_embedding_batches: usize,
+    pub max_embedding_bytes: usize,
+}
+
+struct MultimodalIndexOp {
+    trace_id: TraceId,
+    span_id: SpanId,
+    text: String,
+    json_paths: Vec<(String, String)>,
+    embedding: Option<Vec<f32>>,
+    auto_sketch: bool,
+    mark_linked_vector_id: bool,
+    tenant_tags: Vec<String>,
+    ivf_tenant_tags: ivf_delta::DeltaTenantHashes,
+}
+
+struct EraseIndexOp {
+    id_pairs: Vec<(TraceId, SpanId)>,
+    excluded_ids: HashSet<[u8; 24]>,
+    excluded_traces: HashSet<TraceId>,
+    surviving_collisions: Vec<Span>,
+    merkle_handle: crate::storage::merkle_dag::MerkleReadHandle,
+    span_clear_epoch: u64,
+    auto_sketch: bool,
+    extra_lsm_nonempty: bool,
+    surviving_media: Vec<MediaAsset>,
+    surviving_actions: Vec<ComputerAction>,
+    surviving_voices: Vec<VoiceTurn>,
+    surviving_chunks: Vec<(TraceId, String, MediaChunkRef)>,
+    surviving_chunk_tenants: Vec<(TraceId, SpanId, Vec<String>)>,
+}
+
+enum QueuedIndexMsg {
+    Batch {
+        seq: u64,
+        total_bytes: usize,
+        embedding_bytes: usize,
+        vec_bytes: usize,
+        is_embedding: bool,
+        has_non_explicit: bool,
+        items: Vec<IndexWorkItem>,
+    },
+    Multimodal {
+        seq: u64,
+        total_bytes: usize,
+        embedding_bytes: usize,
+        vec_bytes: usize,
+        is_embedding: bool,
+        has_non_explicit: bool,
+        op: Box<MultimodalIndexOp>,
+    },
+    Remove {
+        seq: u64,
+        ids: Vec<(TraceId, SpanId)>,
+    },
+    Erase {
+        seq: u64,
+        op: Box<EraseIndexOp>,
+    },
     Sync(std::sync::mpsc::SyncSender<()>),
     Shutdown,
 }
 
+/// Hard upper bound on queued + reserved batches across all async secondary-index lanes.
+const MAX_ASYNC_INDEX_QUEUE_BATCHES: usize = 64;
+/// Hard upper bound (128 MiB) on queued + reserved payload bytes across all lanes (including
+/// pending-tail vector copies) so steady ingest above indexer speed never grows memory unboundedly.
+const MAX_ASYNC_INDEX_QUEUE_BYTES: usize = 128 * 1024 * 1024;
+/// Hard upper bound on queued + reserved explicit-embedding batches, reserving the remaining
+/// capacity for non-vector span writes and multimodal indexing so an embedding backlog never
+/// starves non-vector writers.
+const MAX_EMBEDDING_QUEUE_BATCHES: usize = 32;
+/// Hard upper bound (96 MiB) on queued + reserved explicit-embedding lane bytes.
+const MAX_EMBEDDING_QUEUE_BYTES: usize = 96 * 1024 * 1024;
+/// Maximum items applied per brief `indexes.write()` slice in the background indexer so
+/// concurrent readers and vector queries never observe multi-batch write-lock stalls.
+const INDEXER_WRITE_LOCK_CHUNK: usize = 64;
+
+fn estimate_index_work_items_bytes(items: &[IndexWorkItem]) -> (usize, usize) {
+    let mut total_bytes = 0usize;
+    let mut vec_bytes = 0usize;
+    for item in items {
+        let mut item_bytes =
+            std::mem::size_of::<IndexWorkItem>().saturating_add(item.tenant_scope.len());
+        if let Some(ref emb) = item.embedding {
+            let eb = emb.len().saturating_mul(std::mem::size_of::<f32>());
+            vec_bytes = vec_bytes.saturating_add(eb);
+            // Account for both the queued `IndexWorkItem` vector and its `PendingVectorTail` copy.
+            item_bytes = item_bytes.saturating_add(eb.saturating_mul(2));
+        }
+        for c in &item.chunks {
+            item_bytes = item_bytes.saturating_add(c.len().saturating_add(24));
+        }
+        for (k, v) in &item.json_paths {
+            item_bytes = item_bytes.saturating_add(k.len().saturating_add(v.len()).saturating_add(48));
+        }
+        if let Some(ref sk) = item.sketch_input {
+            item_bytes = item_bytes.saturating_add(sk.len());
+        }
+        total_bytes = total_bytes.saturating_add(item_bytes);
+    }
+    (total_bytes, vec_bytes)
+}
+
+fn estimate_multimodal_index_bytes(
+    text_len: usize,
+    jpaths: &[(String, String)],
+    embedding_len: usize,
+) -> (usize, usize) {
+    let vec_bytes = embedding_len.saturating_mul(std::mem::size_of::<f32>());
+    let jp_bytes: usize = jpaths
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(48))
+        .sum();
+    let total_bytes = std::mem::size_of::<MultimodalIndexOp>()
+        .saturating_add(text_len)
+        .saturating_add(jp_bytes)
+        .saturating_add(vec_bytes.saturating_mul(2));
+    (total_bytes, vec_bytes)
+}
+
+fn multimodal_delta_tenant_hashes(tags: &[String]) -> ivf_delta::DeltaTenantHashes {
+    let mut out = ivf_delta::DeltaTenantHashes::default();
+    for t in tags {
+        out.push_str(t);
+    }
+    out
+}
+
+#[derive(Clone)]
+struct PendingTailEntry {
+    seq: u64,
+    vector: Option<Vec<f32>>,
+    tenant_tags: ivf_delta::DeltaTenantHashes,
+}
+
+#[derive(Default)]
+struct PendingVectorTail {
+    next_seq: u64,
+    entries: HashMap<(TraceId, SpanId), PendingTailEntry>,
+    erased_traces: HashMap<TraceId, u64>,
+}
+
+struct PendingTailSnapshot {
+    excluded: HashSet<(TraceId, SpanId)>,
+    excluded_traces: HashSet<TraceId>,
+    live: Vec<(TraceId, SpanId, Vec<f32>)>,
+}
+
+struct IndexQueueState {
+    queue: std::collections::VecDeque<QueuedIndexMsg>,
+    pending_batches: usize,
+    reserved_batches: usize,
+    pending_total_bytes: usize,
+    reserved_total_bytes: usize,
+    pending_embedding_batches: usize,
+    reserved_embedding_batches: usize,
+    pending_embedding_bytes: usize,
+    reserved_embedding_bytes: usize,
+    pending_vector_bytes: usize,
+    pending_non_explicit_batches: usize,
+    max_total_batches: usize,
+    max_total_bytes: usize,
+    max_embedding_batches: usize,
+    max_embedding_bytes: usize,
+    closed: bool,
+    #[cfg(test)]
+    hold_until_sync: bool,
+    #[cfg(test)]
+    pause_all: bool,
+    #[cfg(test)]
+    discard_batches: bool,
+}
+
+impl IndexQueueState {
+    fn can_reserve(&self, total_bytes: usize, is_embedding: bool) -> bool {
+        let total_batches = self.pending_batches.saturating_add(self.reserved_batches);
+        let total_bytes_used = self
+            .pending_total_bytes
+            .saturating_add(self.reserved_total_bytes);
+        // Always permit a single oversized batch when the queue is completely empty so large
+        // individual requests never deadlock.
+        if total_batches == 0 && total_bytes_used == 0 {
+            return true;
+        }
+        if total_batches >= self.max_total_batches
+            || total_bytes_used.saturating_add(total_bytes) > self.max_total_bytes
+        {
+            return false;
+        }
+        if is_embedding {
+            let emb_batches = self
+                .pending_embedding_batches
+                .saturating_add(self.reserved_embedding_batches);
+            let emb_bytes_used = self
+                .pending_embedding_bytes
+                .saturating_add(self.reserved_embedding_bytes);
+            if emb_batches == 0 && emb_bytes_used == 0 {
+                return true;
+            }
+            if emb_batches >= self.max_embedding_batches
+                || emb_bytes_used.saturating_add(total_bytes) > self.max_embedding_bytes
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn release_reservation_locked(
+        &mut self,
+        total_bytes: usize,
+        embedding_bytes: usize,
+        is_embedding: bool,
+    ) {
+        self.reserved_batches = self.reserved_batches.saturating_sub(1);
+        self.reserved_total_bytes = self.reserved_total_bytes.saturating_sub(total_bytes);
+        if is_embedding {
+            self.reserved_embedding_batches = self.reserved_embedding_batches.saturating_sub(1);
+            self.reserved_embedding_bytes =
+                self.reserved_embedding_bytes.saturating_sub(embedding_bytes);
+        }
+    }
+
+    fn complete_work_locked(
+        &mut self,
+        total_bytes: usize,
+        embedding_bytes: usize,
+        vec_bytes: usize,
+        is_embedding: bool,
+        has_non_explicit: bool,
+    ) {
+        self.pending_batches = self.pending_batches.saturating_sub(1);
+        self.pending_total_bytes = self.pending_total_bytes.saturating_sub(total_bytes);
+        self.pending_vector_bytes = self.pending_vector_bytes.saturating_sub(vec_bytes);
+        if is_embedding {
+            self.pending_embedding_batches = self.pending_embedding_batches.saturating_sub(1);
+            self.pending_embedding_bytes =
+                self.pending_embedding_bytes.saturating_sub(embedding_bytes);
+        }
+        if has_non_explicit {
+            self.pending_non_explicit_batches =
+                self.pending_non_explicit_batches.saturating_sub(1);
+        }
+    }
+
+    fn stats(&self) -> AsyncIndexQueueStats {
+        AsyncIndexQueueStats {
+            pending_batches: self.pending_batches,
+            reserved_batches: self.reserved_batches,
+            pending_total_bytes: self.pending_total_bytes,
+            reserved_total_bytes: self.reserved_total_bytes,
+            pending_embedding_batches: self.pending_embedding_batches,
+            reserved_embedding_batches: self.reserved_embedding_batches,
+            pending_embedding_bytes: self.pending_embedding_bytes,
+            reserved_embedding_bytes: self.reserved_embedding_bytes,
+            pending_vector_bytes: self.pending_vector_bytes,
+            max_total_batches: self.max_total_batches,
+            max_total_bytes: self.max_total_bytes,
+            max_embedding_batches: self.max_embedding_batches,
+            max_embedding_bytes: self.max_embedding_bytes,
+        }
+    }
+}
+
+/// RAII capacity reservation acquired STRICTLY OFF-LOCK before entering `DbInner::write()` or
+/// `GroupCommitQueue`, guaranteeing hard memory/batch bounds without ever blocking under engine
+/// locks or leaking capacity on early write errors.
+struct IndexQueuePermit {
+    indexer: Arc<AsyncIndexer>,
+    total_bytes: usize,
+    embedding_bytes: usize,
+    is_embedding: bool,
+    consumed: bool,
+}
+
+impl Drop for IndexQueuePermit {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        self.consumed = true;
+        let (lock, _) = &*self.indexer.queue_state;
+        if let Ok(mut st) = lock.lock() {
+            st.release_reservation_locked(
+                self.total_bytes,
+                self.embedding_bytes,
+                self.is_embedding,
+            );
+            self.indexer.backpressure_cv.notify_all();
+        }
+    }
+}
+
 pub(crate) struct AsyncIndexer {
-    tx: Mutex<Option<std::sync::mpsc::SyncSender<IndexMsg>>>,
+    queue_state: Arc<(Mutex<IndexQueueState>, std::sync::Condvar)>,
+    backpressure_cv: Arc<std::sync::Condvar>,
+    pending_tail: Arc<RwLock<PendingVectorTail>>,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     fulltext_full: Arc<AtomicBool>,
     vector_full: Arc<AtomicBool>,
+    pending_tail_scans_total: Arc<AtomicU64>,
+}
+
+struct PreparedChunkItem {
+    item: IndexWorkItem,
+    prepared_explicit: Option<crate::storage::vector::PreparedHnswNode>,
+    prepared_sketch: Option<crate::storage::vector::PreparedHnswNode>,
 }
 
 impl AsyncIndexer {
     fn spawn(indexes: Arc<RwLock<SecondaryIndexes>>, disable_inmem: bool) -> Self {
-        let (init_ft_full, init_vec_full) = if disable_inmem {
-            (true, true)
+        let (init_ft_full, init_vec_full, primary_dim, primary_metric) = if disable_inmem {
+            let (dim, metric) = indexes
+                .read()
+                .map(|g| (g.vector.dim(), g.vector.metric()))
+                .unwrap_or((crate::storage::vector::DEFAULT_SKETCH_DIM, DistanceMetric::Cosine));
+            (true, true, dim, metric)
         } else {
             indexes
                 .read()
@@ -1167,53 +1481,213 @@ impl AsyncIndexer {
                     (
                         g.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
                         g.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                        g.vector.dim(),
+                        g.vector.metric(),
                     )
                 })
-                .unwrap_or((false, false))
+                .unwrap_or((
+                    false,
+                    false,
+                    crate::storage::vector::DEFAULT_SKETCH_DIM,
+                    DistanceMetric::Cosine,
+                ))
         };
         let fulltext_full = Arc::new(AtomicBool::new(init_ft_full));
         let vector_full = Arc::new(AtomicBool::new(init_vec_full));
         let ft_flag = fulltext_full.clone();
         let vec_flag = vector_full.clone();
-        // Bounded backpressure channel (16 batches) prevents unbounded RAM buildup if writers
-        // outrun the background indexer before `MAX_INMEM_FULLTEXT_DOCS` is reached!
-        let (tx, rx) = std::sync::mpsc::sync_channel::<IndexMsg>(16);
+        let queue_state = Arc::new((
+            Mutex::new(IndexQueueState {
+                queue: std::collections::VecDeque::new(),
+                pending_batches: 0,
+                reserved_batches: 0,
+                pending_total_bytes: 0,
+                reserved_total_bytes: 0,
+                pending_embedding_batches: 0,
+                reserved_embedding_batches: 0,
+                pending_embedding_bytes: 0,
+                reserved_embedding_bytes: 0,
+                pending_vector_bytes: 0,
+                pending_non_explicit_batches: 0,
+                max_total_batches: MAX_ASYNC_INDEX_QUEUE_BATCHES,
+                max_total_bytes: MAX_ASYNC_INDEX_QUEUE_BYTES,
+                max_embedding_batches: MAX_EMBEDDING_QUEUE_BATCHES,
+                max_embedding_bytes: MAX_EMBEDDING_QUEUE_BYTES,
+                closed: false,
+                #[cfg(test)]
+                hold_until_sync: false,
+                #[cfg(test)]
+                pause_all: false,
+                #[cfg(test)]
+                discard_batches: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let backpressure_cv = Arc::new(std::sync::Condvar::new());
+        let pending_tail = Arc::new(RwLock::new(PendingVectorTail::default()));
+        let pending_tail_scans_total = Arc::new(AtomicU64::new(0));
+
+        let qs_worker = queue_state.clone();
+        let bp_worker = backpressure_cv.clone();
+        let tail_worker = pending_tail.clone();
+
         let handle = std::thread::Builder::new()
             .name("trajectdb-indexer".into())
             .spawn(move || {
-                while let Ok(msg) = rx.recv() {
+                let mut cur_primary_dim = primary_dim;
+                let mut cur_primary_metric = primary_metric;
+                loop {
+                    let msg = {
+                        let (lock, cv) = &*qs_worker;
+                        let mut st = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        loop {
+                            #[cfg(test)]
+                            if st.pause_all && !st.closed {
+                                st = match cv.wait(st) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                                continue;
+                            }
+                            #[cfg(test)]
+                            if st.hold_until_sync && !st.closed {
+                                let has_barrier = st.queue.iter().any(|m| {
+                                    matches!(
+                                        m,
+                                        QueuedIndexMsg::Sync(_) | QueuedIndexMsg::Shutdown
+                                    )
+                                });
+                                if !has_barrier {
+                                    st = match cv.wait(st) {
+                                        Ok(g) => g,
+                                        Err(_) => return,
+                                    };
+                                    continue;
+                                }
+                                st.hold_until_sync = false;
+                            }
+                            if let Some(m) = st.queue.pop_front() {
+                                break m;
+                            }
+                            if st.closed {
+                                return;
+                            }
+                            st = match cv.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+
                     match msg {
-                        IndexMsg::Batch(mut items) => {
-                            // Drain up to 3 additional contiguous queued batches to amortize lock
-                            // acquisition while still updating `ft_flag`/`vec_flag` promptly!
-                            let mut sync_waiters = Vec::new();
-                            let mut deferred_remove: Option<Vec<(TraceId, SpanId)>> = None;
-                            let mut should_stop = false;
-                            let mut drained = 0usize;
-                            while drained < 3
-                                && let Ok(next) = rx.try_recv()
+                        QueuedIndexMsg::Batch {
+                            seq,
+                            total_bytes,
+                            embedding_bytes,
+                            vec_bytes,
+                            is_embedding,
+                            has_non_explicit,
+                            items,
+                        } => {
+                            #[cfg(test)]
                             {
-                                match next {
-                                    IndexMsg::Batch(more) => {
-                                        items.extend(more);
-                                        drained += 1;
+                                let discard = qs_worker
+                                    .0
+                                    .lock()
+                                    .map(|st| st.discard_batches)
+                                    .unwrap_or(false);
+                                if discard {
+                                    if let Ok(mut st) = qs_worker.0.lock() {
+                                        st.complete_work_locked(
+                                            total_bytes,
+                                            embedding_bytes,
+                                            vec_bytes,
+                                            is_embedding,
+                                            has_non_explicit,
+                                        );
+                                        bp_worker.notify_all();
                                     }
-                                    IndexMsg::Remove(ids) => {
-                                        deferred_remove = Some(ids);
-                                        break;
-                                    }
-                                    IndexMsg::Sync(w) => sync_waiters.push(w),
-                                    IndexMsg::Shutdown => {
-                                        should_stop = true;
-                                        break;
-                                    }
+                                    continue;
                                 }
                             }
-                            if let Ok(mut idx) = indexes.write() {
-                                apply_index_work_items(&mut idx, items);
-                                if let Some(ids) = deferred_remove {
-                                    apply_remove_index_ids(&mut idx, &ids);
+
+                            if let Ok(idx_r) = indexes.read() {
+                                cur_primary_dim = idx_r.vector.dim();
+                                cur_primary_metric = idx_r.vector.metric();
+                            }
+
+                            // Process in bounded slices so `indexes.write()` is held for only
+                            // microseconds per slice while parallel encoding & read-lock neighbor
+                            // discovery utilize available CPU cores without stalling readers.
+                            let mut iter = items.into_iter();
+                            loop {
+                                let chunk: Vec<IndexWorkItem> =
+                                    iter.by_ref().take(INDEXER_WRITE_LOCK_CHUNK).collect();
+                                if chunk.is_empty() {
+                                    break;
                                 }
+                                apply_index_work_chunk_parallel(
+                                    &indexes,
+                                    chunk,
+                                    cur_primary_dim,
+                                    cur_primary_metric,
+                                    disable_inmem,
+                                    &ft_flag,
+                                    &vec_flag,
+                                );
+                            }
+
+                            if let Ok(mut t) = tail_worker.write() {
+                                t.entries.retain(|_, e| e.seq > seq);
+                                t.erased_traces.retain(|_, es| *es > seq);
+                            }
+                            if let Ok(mut st) = qs_worker.0.lock() {
+                                st.complete_work_locked(
+                                    total_bytes,
+                                    embedding_bytes,
+                                    vec_bytes,
+                                    is_embedding,
+                                    has_non_explicit,
+                                );
+                                bp_worker.notify_all();
+                            }
+                        }
+                        QueuedIndexMsg::Multimodal {
+                            seq,
+                            total_bytes,
+                            embedding_bytes,
+                            vec_bytes,
+                            is_embedding,
+                            has_non_explicit,
+                            op,
+                        } => {
+                            #[cfg(test)]
+                            {
+                                let discard = qs_worker
+                                    .0
+                                    .lock()
+                                    .map(|st| st.discard_batches)
+                                    .unwrap_or(false);
+                                if discard {
+                                    if let Ok(mut st) = qs_worker.0.lock() {
+                                        st.complete_work_locked(
+                                            total_bytes,
+                                            embedding_bytes,
+                                            vec_bytes,
+                                            is_embedding,
+                                            has_non_explicit,
+                                        );
+                                        bp_worker.notify_all();
+                                    }
+                                    continue;
+                                }
+                            }
+
+                            if let Ok(mut idx) = indexes.write() {
+                                apply_multimodal_index_op(&mut idx, *op);
                                 if !disable_inmem {
                                     ft_flag.store(
                                         idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
@@ -1225,72 +1699,508 @@ impl AsyncIndexer {
                                     );
                                 }
                             }
-                            for w in sync_waiters {
-                                let _ = w.send(());
+                            if let Ok(mut t) = tail_worker.write() {
+                                t.entries.retain(|_, e| e.seq > seq);
+                                t.erased_traces.retain(|_, es| *es > seq);
                             }
-                            if should_stop {
-                                break;
+                            if let Ok(mut st) = qs_worker.0.lock() {
+                                st.complete_work_locked(
+                                    total_bytes,
+                                    embedding_bytes,
+                                    vec_bytes,
+                                    is_embedding,
+                                    has_non_explicit,
+                                );
+                                bp_worker.notify_all();
                             }
                         }
-                        IndexMsg::Remove(ids) => {
+                        QueuedIndexMsg::Remove { seq, ids } => {
                             if let Ok(mut idx) = indexes.write() {
                                 apply_remove_index_ids(&mut idx, &ids);
-                                ft_flag.store(
-                                    idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
-                                    Ordering::Relaxed,
-                                );
-                                vec_flag.store(
-                                    idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
-                                    Ordering::Relaxed,
-                                );
+                                if !disable_inmem {
+                                    ft_flag.store(
+                                        idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                                        Ordering::Relaxed,
+                                    );
+                                    vec_flag.store(
+                                        idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                                        Ordering::Relaxed,
+                                    );
+                                }
                             }
+                            if let Ok(mut t) = tail_worker.write() {
+                                t.entries.retain(|_, e| e.seq > seq);
+                                t.erased_traces.retain(|_, es| *es > seq);
+                            }
+                            bp_worker.notify_all();
                         }
-                        IndexMsg::Sync(w) => {
+                        QueuedIndexMsg::Erase { seq, op } => {
+                            if let Ok(mut idx) = indexes.write() {
+                                apply_erase_index_op(&mut idx, *op);
+                                if !disable_inmem {
+                                    ft_flag.store(
+                                        idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                                        Ordering::Relaxed,
+                                    );
+                                    vec_flag.store(
+                                        idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                            }
+                            if let Ok(mut t) = tail_worker.write() {
+                                t.entries.retain(|_, e| e.seq > seq);
+                                t.erased_traces.retain(|_, es| *es > seq);
+                            }
+                            bp_worker.notify_all();
+                        }
+                        QueuedIndexMsg::Sync(w) => {
                             let _ = w.send(());
                         }
-                        IndexMsg::Shutdown => break,
+                        QueuedIndexMsg::Shutdown => break,
                     }
                 }
             })
             .expect("spawn trajectdb background indexer thread");
         Self {
-            tx: Mutex::new(Some(tx)),
+            queue_state,
+            backpressure_cv,
+            pending_tail,
             handle: Mutex::new(Some(handle)),
             fulltext_full,
             vector_full,
+            pending_tail_scans_total,
         }
     }
 
-    fn enqueue(&self, items: Vec<IndexWorkItem>) {
+    /// Acquire a hard-bounded queue reservation strictly OFF-LOCK before entering `DbInner::write()`
+    /// or `GroupCommitQueue`. Blocks only when the queue or lane reaches its hard batch/byte bound
+    /// and never drops the cap under sustained ingest above indexer speed.
+    fn acquire_permit(
+        self: &Arc<Self>,
+        total_bytes: usize,
+        is_embedding: bool,
+    ) -> IndexQueuePermit {
+        let embedding_bytes = if is_embedding { total_bytes } else { 0 };
+        let (lock, _) = &*self.queue_state;
+        let Ok(mut st) = lock.lock() else {
+            return IndexQueuePermit {
+                indexer: Arc::clone(self),
+                total_bytes: 0,
+                embedding_bytes: 0,
+                is_embedding,
+                consumed: true,
+            };
+        };
+        while !st.closed && !st.can_reserve(total_bytes, is_embedding) {
+            match self.backpressure_cv.wait(st) {
+                Ok(g) => st = g,
+                Err(_) => {
+                    return IndexQueuePermit {
+                        indexer: Arc::clone(self),
+                        total_bytes: 0,
+                        embedding_bytes: 0,
+                        is_embedding,
+                        consumed: true,
+                    };
+                }
+            }
+        }
+        if st.closed {
+            return IndexQueuePermit {
+                indexer: Arc::clone(self),
+                total_bytes: 0,
+                embedding_bytes: 0,
+                is_embedding,
+                consumed: true,
+            };
+        }
+        st.reserved_batches = st.reserved_batches.saturating_add(1);
+        st.reserved_total_bytes = st.reserved_total_bytes.saturating_add(total_bytes);
+        if is_embedding {
+            st.reserved_embedding_batches = st.reserved_embedding_batches.saturating_add(1);
+            st.reserved_embedding_bytes =
+                st.reserved_embedding_bytes.saturating_add(embedding_bytes);
+        }
+        IndexQueuePermit {
+            indexer: Arc::clone(self),
+            total_bytes,
+            embedding_bytes,
+            is_embedding,
+            consumed: false,
+        }
+    }
+
+    /// Non-blocking O(1) hand-off of a coalesced span work batch using pre-acquired off-lock
+    /// permits. NEVER blocks while holding `DbInner::write()`.
+    fn enqueue_batch_with_permits(
+        &self,
+        items: Vec<IndexWorkItem>,
+        mut permits: Vec<IndexQueuePermit>,
+    ) {
         if items.is_empty() {
+            drop(permits);
             return;
         }
-        if let Ok(g) = self.tx.lock()
-            && let Some(ref tx) = *g
-        {
-            let _ = tx.send(IndexMsg::Batch(items));
+        let (total_bytes, vec_bytes) = estimate_index_work_items_bytes(&items);
+        let is_embedding = vec_bytes > 0;
+        let embedding_bytes = if is_embedding { total_bytes } else { 0 };
+        let has_non_explicit = items.iter().any(|i| i.embedding.is_none());
+        let seq = if let Ok(mut tail) = self.pending_tail.write() {
+            tail.next_seq = tail.next_seq.saturating_add(1);
+            let s = tail.next_seq;
+            for item in &items {
+                if let Some(ref emb) = item.embedding {
+                    tail.entries.insert(
+                        (item.trace_id, item.span_id),
+                        PendingTailEntry {
+                            seq: s,
+                            vector: Some(emb.clone()),
+                            tenant_tags: item.ivf_tenant_tags,
+                        },
+                    );
+                } else if !item.append_mode {
+                    tail.entries.insert(
+                        (item.trace_id, item.span_id),
+                        PendingTailEntry {
+                            seq: s,
+                            vector: None,
+                            tenant_tags: item.ivf_tenant_tags,
+                        },
+                    );
+                }
+            }
+            s
+        } else {
+            0
+        };
+        let (lock, cv) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock() {
+            let had_permits = !permits.is_empty();
+            for p in &mut permits {
+                if !p.consumed {
+                    p.consumed = true;
+                    st.release_reservation_locked(p.total_bytes, p.embedding_bytes, p.is_embedding);
+                }
+            }
+            if !st.closed {
+                st.pending_batches = st.pending_batches.saturating_add(1);
+                st.pending_total_bytes = st.pending_total_bytes.saturating_add(total_bytes);
+                st.pending_vector_bytes = st.pending_vector_bytes.saturating_add(vec_bytes);
+                if is_embedding {
+                    st.pending_embedding_batches = st.pending_embedding_batches.saturating_add(1);
+                    st.pending_embedding_bytes =
+                        st.pending_embedding_bytes.saturating_add(embedding_bytes);
+                }
+                if has_non_explicit {
+                    st.pending_non_explicit_batches =
+                        st.pending_non_explicit_batches.saturating_add(1);
+                }
+                st.queue.push_back(QueuedIndexMsg::Batch {
+                    seq,
+                    total_bytes,
+                    embedding_bytes,
+                    vec_bytes,
+                    is_embedding,
+                    has_non_explicit,
+                    items,
+                });
+                cv.notify_one();
+            }
+            // Coalescing multiple group-commit permits into a single batch frees batch slots.
+            if had_permits {
+                self.backpressure_cv.notify_all();
+            }
         }
     }
 
+    /// Non-blocking O(1) hand-off of a voice/media/computer-use indexing op using a pre-acquired
+    /// off-lock permit. NEVER calls `sync_barrier()` or blocks while holding `DbInner::write()`.
+    fn enqueue_multimodal_with_permit(
+        &self,
+        op: MultimodalIndexOp,
+        mut permit: Option<IndexQueuePermit>,
+    ) {
+        let emb_len = op.embedding.as_ref().map_or(0, Vec::len);
+        let (total_bytes, vec_bytes) =
+            estimate_multimodal_index_bytes(op.text.len(), &op.json_paths, emb_len);
+        let is_embedding = vec_bytes > 0;
+        let embedding_bytes = if is_embedding { total_bytes } else { 0 };
+        let has_non_explicit = !is_embedding;
+        let seq = if let Ok(mut tail) = self.pending_tail.write() {
+            tail.next_seq = tail.next_seq.saturating_add(1);
+            let s = tail.next_seq;
+            if let Some(ref emb) = op.embedding {
+                tail.entries.insert(
+                    (op.trace_id, op.span_id),
+                    PendingTailEntry {
+                        seq: s,
+                        vector: Some(emb.clone()),
+                        tenant_tags: op.ivf_tenant_tags,
+                    },
+                );
+            }
+            s
+        } else {
+            0
+        };
+        let (lock, cv) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock() {
+            let mut released = false;
+            if let Some(ref mut p) = permit
+                && !p.consumed
+            {
+                p.consumed = true;
+                st.release_reservation_locked(p.total_bytes, p.embedding_bytes, p.is_embedding);
+                released = true;
+            }
+            if !st.closed {
+                st.pending_batches = st.pending_batches.saturating_add(1);
+                st.pending_total_bytes = st.pending_total_bytes.saturating_add(total_bytes);
+                st.pending_vector_bytes = st.pending_vector_bytes.saturating_add(vec_bytes);
+                if is_embedding {
+                    st.pending_embedding_batches = st.pending_embedding_batches.saturating_add(1);
+                    st.pending_embedding_bytes =
+                        st.pending_embedding_bytes.saturating_add(embedding_bytes);
+                }
+                if has_non_explicit {
+                    st.pending_non_explicit_batches =
+                        st.pending_non_explicit_batches.saturating_add(1);
+                }
+                st.queue.push_back(QueuedIndexMsg::Multimodal {
+                    seq,
+                    total_bytes,
+                    embedding_bytes,
+                    vec_bytes,
+                    is_embedding,
+                    has_non_explicit,
+                    op: Box::new(op),
+                });
+                cv.notify_one();
+            }
+            if released {
+                self.backpressure_cv.notify_all();
+            }
+        }
+    }
+
+    /// Non-blocking enqueue of index removals, immediately recording tombstones in the pending
+    /// tail so non-stalling vector searches never return freshly deleted spans.
     fn enqueue_remove(&self, ids: Vec<(TraceId, SpanId)>) {
         if ids.is_empty() {
             return;
         }
-        if let Ok(g) = self.tx.lock()
-            && let Some(ref tx) = *g
+        let seq = if let Ok(mut tail) = self.pending_tail.write() {
+            tail.next_seq = tail.next_seq.saturating_add(1);
+            let s = tail.next_seq;
+            for &(tid, sid) in &ids {
+                tail.entries.insert(
+                    (tid, sid),
+                    PendingTailEntry {
+                        seq: s,
+                        vector: None,
+                        tenant_tags: ivf_delta::DeltaTenantHashes::default(),
+                    },
+                );
+            }
+            s
+        } else {
+            0
+        };
+        let (lock, cv) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock()
+            && !st.closed
         {
-            let _ = tx.send(IndexMsg::Remove(ids));
+            st.queue.push_back(QueuedIndexMsg::Remove { seq, ids });
+            cv.notify_one();
+        }
+    }
+
+    /// Non-blocking enqueue of a targeted erasure + surviving-collision/multimodal re-index op.
+    /// Immediately records span and trace tombstones in `PendingVectorTail` (preserving any
+    /// surviving cross-tenant collision vectors at the same sequence) so deletes NEVER wait for
+    /// the async queue while holding `DbInner::write()`.
+    fn enqueue_erase(&self, op: EraseIndexOp) {
+        let seq = if let Ok(mut tail) = self.pending_tail.write() {
+            tail.next_seq = tail.next_seq.saturating_add(1);
+            let s = tail.next_seq;
+            for &(tid, sid) in &op.id_pairs {
+                tail.entries.insert(
+                    (tid, sid),
+                    PendingTailEntry {
+                        seq: s,
+                        vector: None,
+                        tenant_tags: ivf_delta::DeltaTenantHashes::default(),
+                    },
+                );
+            }
+            for &tid in &op.excluded_traces {
+                tail.erased_traces.insert(tid, s);
+            }
+            for sp in &op.surviving_collisions {
+                if let Some(ref emb) = sp.embedding {
+                    tail.entries.insert(
+                        (sp.trace_id, sp.span_id),
+                        PendingTailEntry {
+                            seq: s,
+                            vector: Some(emb.clone()),
+                            tenant_tags: ivf_delta::DeltaTenantHashes::from_span(sp),
+                        },
+                    );
+                }
+            }
+            for vt in &op.surviving_voices {
+                if let Some(ref emb) = vt.embedding {
+                    let sid = vt
+                        .span_id
+                        .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+                    let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                    tail.entries.insert(
+                        (vt.trace_id, sid),
+                        PendingTailEntry {
+                            seq: s,
+                            vector: Some(emb.clone()),
+                            tenant_tags: multimodal_delta_tenant_hashes(&tags),
+                        },
+                    );
+                }
+            }
+            s
+        } else {
+            0
+        };
+        let (lock, cv) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock()
+            && !st.closed
+        {
+            st.queue.push_back(QueuedIndexMsg::Erase {
+                seq,
+                op: Box::new(op),
+            });
+            cv.notify_one();
+        }
+    }
+
+    fn stats(&self) -> AsyncIndexQueueStats {
+        let (lock, _) = &*self.queue_state;
+        lock.lock().map(|st| st.stats()).unwrap_or_default()
+    }
+
+    /// Snapshot pending explicit vectors and tombstones for non-stalling vector search.
+    fn snapshot_pending_tail(
+        &self,
+        query_dim: usize,
+        tenant_id: Option<&str>,
+    ) -> Option<PendingTailSnapshot> {
+        let tail = self.pending_tail.read().ok()?;
+        if tail.entries.is_empty() && tail.erased_traces.is_empty() {
+            return None;
+        }
+        let want_hash = tenant_id.and_then(|t| {
+            let trimmed = t.trim();
+            (!trimmed.is_empty()).then(|| crate::storage::ivf_vector::tenant_hash_u64(trimmed))
+        });
+        let excluded_traces: HashSet<TraceId> = tail.erased_traces.keys().copied().collect();
+        let mut excluded = HashSet::with_capacity(tail.entries.len());
+        let mut live = Vec::new();
+        for (&id, entry) in &tail.entries {
+            excluded.insert(id);
+            if tail
+                .erased_traces
+                .get(&id.0)
+                .is_some_and(|&erased_seq| entry.seq < erased_seq)
+            {
+                continue;
+            }
+            if let Some(ref vec) = entry.vector
+                && vec.len() == query_dim
+            {
+                if let Some(h) = want_hash
+                    && !entry.tenant_tags.contains_hash(h)
+                {
+                    continue;
+                }
+                live.push((id.0, id.1, vec.clone()));
+            }
+        }
+        self.pending_tail_scans_total
+            .fetch_add(1, Ordering::Relaxed);
+        Some(PendingTailSnapshot {
+            excluded,
+            excluded_traces,
+            live,
+        })
+    }
+
+    /// Wait for pending sketch-only items ONLY when no large explicit-embedding backlog is active.
+    fn should_sync_before_vector_search(&self, query_dim: usize, primary_dim: usize) -> bool {
+        if query_dim != primary_dim {
+            return false;
+        }
+        let (lock, _) = &*self.queue_state;
+        lock.lock()
+            .map(|st| st.pending_non_explicit_batches > 0 && st.pending_vector_bytes == 0)
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    fn set_hold_until_sync_for_test(&self, hold: bool) {
+        let (lock, cv) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock() {
+            st.hold_until_sync = hold;
+            cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn set_pause_all_for_test(&self, pause: bool) {
+        let (lock, cv) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock() {
+            st.pause_all = pause;
+            cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn set_discard_batches_for_test(&self, discard: bool) {
+        let (lock, cv) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock() {
+            st.discard_batches = discard;
+            cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn set_queue_limits_for_test(
+        &self,
+        max_total_batches: usize,
+        max_total_bytes: usize,
+        max_embedding_batches: usize,
+        max_embedding_bytes: usize,
+    ) {
+        let (lock, _) = &*self.queue_state;
+        if let Ok(mut st) = lock.lock() {
+            st.max_total_batches = max_total_batches.max(1);
+            st.max_total_bytes = max_total_bytes.max(1);
+            st.max_embedding_batches = max_embedding_batches.max(1).min(st.max_total_batches);
+            st.max_embedding_bytes = max_embedding_bytes.max(1).min(st.max_total_bytes);
+            self.backpressure_cv.notify_all();
         }
     }
 
     pub(crate) fn sync_barrier(&self) {
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let sent = if let Ok(g) = self.tx.lock()
-            && let Some(ref tx) = *g
-        {
-            tx.send(IndexMsg::Sync(done_tx)).is_ok()
-        } else {
-            false
+        let sent = {
+            let (lock, cv) = &*self.queue_state;
+            if let Ok(mut st) = lock.lock()
+                && !st.closed
+            {
+                st.queue.push_back(QueuedIndexMsg::Sync(done_tx));
+                cv.notify_one();
+                true
+            } else {
+                false
+            }
         };
         if sent {
             let _ = done_rx.recv();
@@ -1300,16 +2210,203 @@ impl AsyncIndexer {
 
 impl Drop for AsyncIndexer {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.tx.lock()
-            && let Some(tx) = g.take() {
-                let _ = tx.send(IndexMsg::Shutdown);
+        {
+            let (lock, cv) = &*self.queue_state;
+            if let Ok(mut st) = lock.lock() {
+                st.closed = true;
+                #[cfg(test)]
+                {
+                    st.pause_all = false;
+                    st.hold_until_sync = false;
+                }
+                st.queue.push_back(QueuedIndexMsg::Shutdown);
+                cv.notify_all();
             }
+            self.backpressure_cv.notify_all();
+        }
         if let Ok(mut h) = self.handle.lock()
             && let Some(jh) = h.take()
         {
             let _ = jh.join();
         }
     }
+}
+
+fn apply_multimodal_index_op(idx: &mut SecondaryIndexes, op: MultimodalIndexOp) {
+    let has_text = !op.text.trim().is_empty();
+    if has_text {
+        idx.fulltext.append_to_document(
+            op.trace_id,
+            op.span_id,
+            &[op.text.as_str()],
+            &op.json_paths,
+        );
+        idx.dirty = true;
+    }
+    let profile = idx.compression_profile;
+    let indexed_emb = op.embedding.as_deref().is_some_and(|emb| {
+        insert_multimodal_vector_for_dim(
+            op.trace_id,
+            op.span_id,
+            emb,
+            &mut idx.vector,
+            &mut idx.vector_partitions,
+            &mut idx.vector_partition_dims,
+            profile,
+        )
+    });
+    if indexed_emb {
+        if op.mark_linked_vector_id {
+            idx.linked_vector_ids.insert((op.trace_id, op.span_id));
+        }
+        if !op.tenant_tags.is_empty() {
+            idx.multimodal_vector_tenants
+                .insert((op.trace_id, op.span_id), op.tenant_tags);
+        }
+        idx.dirty = true;
+    } else if op.auto_sketch && has_text {
+        let emb = embed_text_sketch(&op.text, idx.vector.dim());
+        idx.vector.insert(op.trace_id, op.span_id, &emb);
+        if op.mark_linked_vector_id {
+            idx.linked_vector_ids.insert((op.trace_id, op.span_id));
+        }
+        if !op.tenant_tags.is_empty() {
+            idx.multimodal_vector_tenants
+                .insert((op.trace_id, op.span_id), op.tenant_tags);
+        }
+        idx.dirty = true;
+    } else if !op.tenant_tags.is_empty() {
+        idx.multimodal_vector_tenants
+            .insert((op.trace_id, op.span_id), op.tenant_tags);
+    }
+}
+
+fn apply_erase_index_op(idx: &mut SecondaryIndexes, op: EraseIndexOp) {
+    if !op.id_pairs.is_empty() {
+        apply_remove_index_ids(idx, &op.id_pairs);
+    }
+    if !op.excluded_traces.is_empty() {
+        idx.fulltext.remove_traces(&op.excluded_traces);
+        idx.vector.remove_traces(&op.excluded_traces);
+        for part in idx.vector_partitions.values_mut() {
+            part.remove_traces(&op.excluded_traces);
+        }
+        idx.vector_partitions.retain(|_, p| !p.is_empty());
+        idx.vector_partition_dims
+            .retain(|(tid, _), _| !op.excluded_traces.contains(tid));
+        idx.multimodal_vector_tenants
+            .retain(|(tid, _), _| !op.excluded_traces.contains(tid));
+        idx.ivf_delta.retain(|packed| {
+            let mut tid = [0u8; 16];
+            tid.copy_from_slice(&packed[0..16]);
+            !op.excluded_traces.contains(&TraceId(tid))
+        });
+        let SecondaryIndexes {
+            ref ivf_delta,
+            ref mut ivf_delta_tenants,
+            ..
+        } = *idx;
+        ivf_delta::prune_tenants(ivf_delta_tenants, ivf_delta);
+        idx.ivf_delta_dirty = true;
+    }
+    if !op.excluded_ids.is_empty() {
+        idx.ivf_delta
+            .retain(|packed| !op.excluded_ids.contains(packed));
+        let SecondaryIndexes {
+            ref ivf_delta,
+            ref mut ivf_delta_tenants,
+            ..
+        } = *idx;
+        ivf_delta::prune_tenants(ivf_delta_tenants, ivf_delta);
+        idx.ivf_delta_dirty = true;
+    }
+    if !op.surviving_collisions.is_empty() {
+        for sp in &op.surviving_collisions {
+            if !index_span_into_secondary_indexes(
+                sp,
+                &op.merkle_handle,
+                idx,
+                op.auto_sketch,
+                true,
+                op.span_clear_epoch,
+            ) {
+                idx.fulltext_complete = false;
+            }
+        }
+    }
+    if op.extra_lsm_nonempty && !op.surviving_collisions.is_empty() {
+        idx.fulltext_complete = false;
+    }
+    if !op.surviving_media.is_empty()
+        || !op.surviving_actions.is_empty()
+        || !op.surviving_voices.is_empty()
+        || !op.surviving_chunks.is_empty()
+    {
+        let removed_pairs: HashSet<(TraceId, SpanId)> = op.id_pairs.iter().copied().collect();
+        let profile = idx.compression_profile;
+        let SecondaryIndexes {
+            ref mut fulltext,
+            ref mut vector,
+            ref mut vector_partitions,
+            ref mut vector_partition_dims,
+            ..
+        } = *idx;
+        insert_matching_multimodal_records(
+            &op.surviving_media,
+            &op.surviving_actions,
+            &op.surviving_voices,
+            &op.surviving_chunks,
+            &op.excluded_traces,
+            &removed_pairs,
+            fulltext,
+            vector,
+            vector_partitions,
+            vector_partition_dims,
+            profile,
+            op.auto_sketch,
+        );
+        for vt in &op.surviving_voices {
+            let sid = vt
+                .span_id
+                .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+            if op.excluded_traces.contains(&vt.trace_id)
+                || removed_pairs.contains(&(vt.trace_id, sid))
+            {
+                let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                if !tags.is_empty() {
+                    idx.multimodal_vector_tenants
+                        .insert((vt.trace_id, sid), tags);
+                }
+            }
+        }
+        for (trace_id, sid, tags) in op.surviving_chunk_tenants {
+            if !tags.is_empty() {
+                idx.multimodal_vector_tenants.insert((trace_id, sid), tags);
+            }
+        }
+    }
+    if idx.ivf_vector.is_some() || idx.remote_ivf_dim.is_some() {
+        let remote_dim = idx.remote_ivf_dim;
+        let carried_delta = std::mem::take(&mut idx.ivf_delta);
+        let mut carried_tenants = std::mem::take(&mut idx.ivf_delta_tenants);
+        let kept_delta = ivf_delta::retain_after_rebuild_with_partitions(
+            carried_delta,
+            &op.excluded_ids,
+            &op.excluded_traces,
+            idx.ivf_vector.as_deref(),
+            remote_dim,
+            &idx.vector,
+            &idx.vector_partitions,
+            false,
+        );
+        ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
+        idx.ivf_delta = kept_delta;
+        idx.ivf_delta_tenants = carried_tenants;
+        idx.ivf_delta_overflowed &= idx.ivf_vector.is_some() || remote_dim.is_some();
+        idx.ivf_delta_dirty = true;
+    }
+    idx.dirty = true;
+    idx.has_unpersisted_erasure = true;
 }
 
 /// Bound automatic text-sketch HNSW nodes so petabyte-scale telemetry ingest NEVER OOMs RAM
@@ -1848,6 +2945,305 @@ fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)])
     removed
 }
 
+fn prepare_chunk_items_offlock(
+    items: Vec<IndexWorkItem>,
+    primary_dim: usize,
+    primary_metric: DistanceMetric,
+) -> Vec<PreparedChunkItem> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8)
+        .min(items.len());
+    let prep_one = |item: IndexWorkItem| -> PreparedChunkItem {
+        let prepared_explicit = item.embedding.as_ref().and_then(|emb| {
+            if emb.is_empty() || emb.len() > MAX_EXPLICIT_VECTOR_DIM {
+                None
+            } else {
+                let metric = if emb.len() == primary_dim {
+                    primary_metric
+                } else {
+                    DistanceMetric::Cosine
+                };
+                Some(HnswIndex::prepare_node_offlock(
+                    emb.len(),
+                    metric,
+                    item.trace_id,
+                    item.span_id,
+                    emb,
+                ))
+            }
+        });
+        let prepared_sketch = if item.embedding.is_none() {
+            item.sketch_input.as_ref().map(|text| {
+                let sketch = embed_text_sketch(text, primary_dim);
+                HnswIndex::prepare_node_offlock(
+                    primary_dim,
+                    primary_metric,
+                    item.trace_id,
+                    item.span_id,
+                    &sketch,
+                )
+            })
+        } else {
+            None
+        };
+        PreparedChunkItem {
+            item,
+            prepared_explicit,
+            prepared_sketch,
+        }
+    };
+    if workers <= 1 || items.len() < 4 {
+        return items.into_iter().map(prep_one).collect();
+    }
+    let chunk_size = items.len().div_ceil(workers);
+    let mut slices: Vec<Vec<IndexWorkItem>> = Vec::with_capacity(workers);
+    let mut it = items.into_iter();
+    loop {
+        let part: Vec<IndexWorkItem> = it.by_ref().take(chunk_size).collect();
+        if part.is_empty() {
+            break;
+        }
+        slices.push(part);
+    }
+    let mut out = Vec::new();
+    let per_worker: Vec<Vec<PreparedChunkItem>> = std::thread::scope(|s| {
+        let handles: Vec<_> = slices
+            .into_iter()
+            .map(|slice| s.spawn(move || slice.into_iter().map(prep_one).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("index prep worker panicked"))
+            .collect()
+    });
+    for mut v in per_worker {
+        out.append(&mut v);
+    }
+    out
+}
+
+fn apply_index_work_chunk_parallel(
+    indexes: &Arc<RwLock<SecondaryIndexes>>,
+    items: Vec<IndexWorkItem>,
+    primary_dim: usize,
+    primary_metric: DistanceMetric,
+    disable_inmem: bool,
+    ft_flag: &AtomicBool,
+    vec_flag: &AtomicBool,
+) {
+    // Phase 1 (zero locks held): parallel SQ8 + RaBitQ encoding and text-sketch generation.
+    let mut prepared = prepare_chunk_items_offlock(items, primary_dim, primary_metric);
+
+    // Phase 2 (`indexes.read()` ONLY — never blocks concurrent readers or searches!):
+    // parallel read-only HNSW neighbor discovery per target dimension.
+    let mut prelinked_by_dim: BTreeMap<usize, Vec<crate::storage::vector::PrelinkedHnswNode>> =
+        BTreeMap::new();
+    let mut explicit_by_dim: BTreeMap<usize, Vec<crate::storage::vector::PreparedHnswNode>> =
+        BTreeMap::new();
+    let mut sketch_prepared: Vec<crate::storage::vector::PreparedHnswNode> = Vec::new();
+    for p in &mut prepared {
+        if let Some(node) = p.prepared_explicit.take() {
+            explicit_by_dim.entry(node.dim).or_default().push(node);
+        } else if let Some(node) = p.prepared_sketch.take() {
+            sketch_prepared.push(node);
+        }
+    }
+    let mut prelinked_sketches: Vec<crate::storage::vector::PrelinkedHnswNode> = Vec::new();
+    if (!explicit_by_dim.is_empty() || !sketch_prepared.is_empty())
+        && let Ok(idx_r) = indexes.read()
+    {
+        let p_dim = idx_r.vector.dim();
+        for (dim, nodes) in explicit_by_dim {
+            if dim == p_dim {
+                prelinked_by_dim.insert(dim, idx_r.vector.prelink_prepared_parallel(nodes));
+            } else if let Some(part) = idx_r.vector_partitions.get(&dim) {
+                prelinked_by_dim.insert(dim, part.prelink_prepared_parallel(nodes));
+            } else {
+                // New partition does not exist yet; create empty neighbor lists so Phase 3
+                // inserts cleanly using the already-computed SQ8/RaBitQ codes.
+                let fallback = HnswIndex::new(dim, DistanceMetric::Cosine);
+                prelinked_by_dim.insert(dim, fallback.prelink_prepared_parallel(nodes));
+            }
+        }
+        if !sketch_prepared.is_empty() && idx_r.vector.len() < MAX_AUTO_SKETCH_HNSW_NODES {
+            prelinked_sketches = idx_r.vector.prelink_prepared_parallel(sketch_prepared);
+        }
+    }
+
+    // Index prelinked nodes by `(trace_id, span_id)` in FIFO order per dim so Phase 3 preserves
+    // exact LWW / eviction / IVF-delta semantics under a tiny write lock.
+    let mut prelinked_explicit_queues: BTreeMap<
+        usize,
+        std::collections::VecDeque<crate::storage::vector::PrelinkedHnswNode>,
+    > = prelinked_by_dim
+        .into_iter()
+        .map(|(d, v)| (d, v.into()))
+        .collect();
+    let mut prelinked_sketch_queue: std::collections::VecDeque<
+        crate::storage::vector::PrelinkedHnswNode,
+    > = prelinked_sketches.into();
+
+    // Phase 3 (brief `indexes.write()` for at most `INDEXER_WRITE_LOCK_CHUNK` items):
+    if let Ok(mut idx_guard) = indexes.write() {
+        let idx = &mut *idx_guard;
+        let mut primary_batch: Vec<crate::storage::vector::PrelinkedHnswNode> = Vec::new();
+        let mut part_batches: BTreeMap<usize, Vec<crate::storage::vector::PrelinkedHnswNode>> =
+            BTreeMap::new();
+        let p_dim = idx.vector.dim();
+        for p in prepared {
+            let item = p.item;
+            if item.ft_truncated {
+                idx.fulltext_complete = false;
+            }
+            if !item.chunks.is_empty() || !item.json_paths.is_empty() {
+                if item.append_mode || idx.fulltext.doc_count() < MAX_INMEM_FULLTEXT_DOCS {
+                    let refs: Vec<&str> = item.chunks.iter().map(|s| s.as_str()).collect();
+                    if item.append_mode {
+                        idx.fulltext.append_to_document_scoped(
+                            &item.tenant_scope,
+                            item.trace_id,
+                            item.span_id,
+                            &refs,
+                            &item.json_paths,
+                        );
+                    } else {
+                        idx.fulltext.index_document_scoped(
+                            &item.tenant_scope,
+                            item.trace_id,
+                            item.span_id,
+                            &refs,
+                            &item.json_paths,
+                        );
+                    }
+                    idx.dirty = true;
+                } else {
+                    idx.fulltext_complete = false;
+                }
+            } else if !item.append_mode {
+                idx.fulltext_complete = false;
+            }
+            if let Some(emb) = item.embedding {
+                if emb.is_empty() {
+                    continue;
+                }
+                if emb.len() > MAX_EXPLICIT_VECTOR_DIM {
+                    idx.skipped_explicit_dims.insert(emb.len());
+                    continue;
+                }
+                let dim = emb.len();
+                let pre = prelinked_explicit_queues
+                    .get_mut(&dim)
+                    .and_then(|q| q.pop_front());
+                let packed = pack_ivf_id(item.trace_id, item.span_id);
+                let was_in_delta = idx.ivf_delta.contains(&packed);
+                let had_prev_vector = if !item.append_mode {
+                    idx.remove_span_vector_identity(item.trace_id, item.span_id)
+                } else {
+                    false
+                };
+                if dim == p_dim {
+                    if let Some(node) = pre {
+                        primary_batch.push(node);
+                    } else {
+                        idx.vector.insert(item.trace_id, item.span_id, &emb);
+                    }
+                    idx.dirty = true;
+                } else if idx.vector_partitions.contains_key(&dim)
+                    || idx.vector_partitions.len() < MAX_EXPLICIT_PARTITION_DIMS
+                {
+                    if !idx.vector_partitions.contains_key(&dim) {
+                        let profile = idx.compression_profile;
+                        let mut h = HnswIndex::new(dim, DistanceMetric::Cosine);
+                        h.set_compression_profile(profile);
+                        idx.vector_partitions.insert(dim, h);
+                    }
+                    if let Some(node) = pre {
+                        part_batches.entry(dim).or_default().push(node);
+                    } else if let Some(part) = idx.vector_partitions.get_mut(&dim) {
+                        part.insert(item.trace_id, item.span_id, &emb);
+                    }
+                    idx.vector_partition_dims
+                        .insert((item.trace_id, item.span_id), dim);
+                    idx.dirty = true;
+                } else {
+                    idx.skipped_explicit_dims.insert(dim);
+                }
+                if !item.append_mode
+                    && let Some(target_dim) = idx.target_ivf_dim()
+                    && target_dim == dim
+                {
+                    let should_note = match &idx.ivf_vector {
+                        Some(ivf) => ivf.is_deleted(item.trace_id, item.span_id) || was_in_delta,
+                        None => {
+                            had_prev_vector
+                                || was_in_delta
+                                || idx.remote_excluded_ids.contains(&packed)
+                                || idx.remote_excluded_traces.contains(&item.trace_id)
+                        }
+                    };
+                    if should_note {
+                        let overflowed = ivf_delta::note_indexed_for_dim(
+                            &mut idx.ivf_delta,
+                            &mut idx.ivf_delta_tenants,
+                            target_dim,
+                            item.trace_id,
+                            item.span_id,
+                            dim,
+                            item.ivf_tenant_tags,
+                        );
+                        if overflowed {
+                            if !idx.ivf_delta_overflowed {
+                                eprintln!(
+                                    "[trajectdb] warning: IVF delta exceeded {} live updates; falling back to HNSW until the IVF index is rebuilt",
+                                    ivf_delta::MAX_IVF_DELTA_IDS
+                                );
+                            }
+                            idx.ivf_delta_overflowed = true;
+                        }
+                        idx.ivf_delta_dirty = true;
+                    }
+                }
+            } else if let Some(text) = &item.sketch_input {
+                let pre = prelinked_sketch_queue.pop_front();
+                if !item.append_mode {
+                    idx.remove_span_vector_identity_preserving_linked(item.trace_id, item.span_id);
+                }
+                if idx.vector.len() + primary_batch.len() < MAX_AUTO_SKETCH_HNSW_NODES {
+                    if let Some(node) = pre {
+                        primary_batch.push(node);
+                    } else {
+                        let sketch = embed_text_sketch(text, p_dim);
+                        idx.vector.insert(item.trace_id, item.span_id, &sketch);
+                    }
+                    idx.dirty = true;
+                }
+            } else if !item.append_mode {
+                idx.remove_span_vector_identity_preserving_linked(item.trace_id, item.span_id);
+            }
+        }
+        if !primary_batch.is_empty() {
+            idx.vector.insert_prelinked_chunk(primary_batch);
+        }
+        for (dim, batch) in part_batches {
+            if let Some(part) = idx.vector_partitions.get_mut(&dim) {
+                part.insert_prelinked_chunk(batch);
+            }
+        }
+        if !disable_inmem {
+            ft_flag.store(
+                idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                Ordering::Relaxed,
+            );
+            vec_flag.store(
+                idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
+
 fn apply_index_work_items(idx: &mut SecondaryIndexes, items: Vec<IndexWorkItem>) {
     let dim = idx.vector.dim();
     for item in items {
@@ -2312,6 +3708,7 @@ struct GroupCommitReq {
     span_ids: Vec<(TraceId, SpanId)>,
     pre_merkle: Option<crate::storage::merkle_dag::PreparedMerkleBatch>,
     work_items: Vec<IndexWorkItem>,
+    index_permit: Option<IndexQueuePermit>,
     pii_redactions: u64,
     has_lww_attrs: bool,
     already_lww_reconciled: bool,
@@ -12478,8 +13875,15 @@ impl TrajectDb {
         self.indexer.sync_barrier();
     }
 
+    /// Return current async secondary-index queue depth, reserved permits, and hard bounds.
+    pub fn async_index_queue_stats(&self) -> AsyncIndexQueueStats {
+        self.indexer.stats()
+    }
+
     /// Explicitly rebuild BM25 + HNSW secondary indexes from all mounted local/remote segments.
     pub fn rebuild_secondary_indexes(&self) -> Result<usize> {
+        // Pre-drain off-lock so any existing backlog finishes without holding `DbInner::write()`.
+        self.indexer.sync_barrier();
         let mut db = self
             .inner
             .write()
@@ -15528,19 +16932,24 @@ impl TrajectDb {
                                     .to_string(),
                             );
                         }
-                        if sp.input_messages.len() > 1 {
-                            ft_truncated = true;
-                        }
-                        if let Some(last_msg) = sp.input_messages.last()
-                            && !last_msg.content.is_empty()
-                        {
-                            if last_msg.content.len() > MAX_SECONDARY_FIELD_BYTES {
+                        let mut msg_budget = MAX_SECONDARY_TEXT_BYTES_PER_SPAN;
+                        for msg in &sp.input_messages {
+                            if msg.content.is_empty() {
+                                continue;
+                            }
+                            if msg_budget == 0 {
+                                ft_truncated = true;
+                                break;
+                            }
+                            let cap = MAX_SECONDARY_FIELD_BYTES.min(msg_budget);
+                            if msg.content.len() > cap {
                                 ft_truncated = true;
                             }
-                            chunks.push(
-                                truncate_utf8_prefix(&last_msg.content, MAX_SECONDARY_FIELD_BYTES)
-                                    .to_string(),
-                            );
+                            let piece = truncate_utf8_prefix(&msg.content, cap);
+                            msg_budget = msg_budget.saturating_sub(piece.len());
+                            if !piece.is_empty() {
+                                chunks.push(piece.to_string());
+                            }
                         }
                     }
                     let mut json_paths = Vec::new();
@@ -15951,6 +17360,18 @@ impl TrajectDb {
         // and clone heavy raw payloads BEFORE Merkle offload ONLY if an MV actually inspects heavy
         // payloads, or reads an attribute (including its scope) that offload could replace with a
         // pointer. Never group by a Merkle pointer.
+        // Enforce hard async secondary-index queue bounds strictly OFF-LOCK before taking any
+        // rollup, MV, flush, group-commit, or engine locks so steady ingest above indexer speed
+        // stays strictly memory-bounded without stalling concurrent readers or non-vector writers.
+        let index_permit = if flags.async_secondary_indexing && !work_items.is_empty() {
+            let (est_total_bytes, est_vec_bytes) = estimate_index_work_items_bytes(&work_items);
+            Some(
+                self.indexer
+                    .acquire_permit(est_total_bytes, est_vec_bytes > 0),
+            )
+        } else {
+            None
+        };
         let rollup_guard = rollup_spans
             .is_some()
             .then(|| self.rollup_ingest_guard())
@@ -16181,6 +17602,7 @@ impl TrajectDb {
             span_ids: out.clone(),
             pre_merkle,
             work_items,
+            index_permit,
             pii_redactions: local_pii_redactions,
             has_lww_attrs: req_has_lww_attrs,
             already_lww_reconciled,
@@ -17072,10 +18494,18 @@ impl TrajectDb {
             }
         }
 
+        let index_permits: Vec<IndexQueuePermit> = reqs
+            .iter_mut()
+            .filter_map(|r| r.index_permit.take())
+            .collect();
         if async_idx {
-            db.indexer.enqueue(all_work_items);
-        } else if let Ok(mut idx) = db.indexes.write() {
-            apply_index_work_items(&mut idx, all_work_items);
+            db.indexer
+                .enqueue_batch_with_permits(all_work_items, index_permits);
+        } else {
+            drop(index_permits);
+            if let Ok(mut idx) = db.indexes.write() {
+                apply_index_work_items(&mut idx, all_work_items);
+            }
         }
         let check_references = db.merkle.pending_references();
         let reclaim_watch = db.merkle.reclaim_watch();
@@ -17497,6 +18927,21 @@ impl TrajectDb {
                         // only logs: dedup fails open.
                         if let Err(e) = alerts_arc.checkpoint_lww_dedup() {
                             eprintln!("[trajectdb] alert LWW dedup checkpoint failed: {e}");
+                        }
+
+                        // Pre-drain any queued async index backlog OFF-LOCK when an IVF index is
+                        // attached so `inner_arc.write()` is never held across indexer waits.
+                        let bg_ivf_indexer = inner_arc.read().ok().and_then(|db| {
+                            (db.config.stateless_s3.is_none()
+                                && db
+                                    .indexes
+                                    .read()
+                                    .ok()
+                                    .is_some_and(|idx| idx.target_ivf_dim().is_some()))
+                            .then(|| Arc::clone(&db.indexer))
+                        });
+                        if let Some(idxr) = bg_ivf_indexer {
+                            idxr.sync_barrier();
                         }
 
                         if let Ok(mut db) = inner_arc.write() {
@@ -19922,6 +21367,20 @@ impl TrajectDb {
             &asset.user_id,
             Some(&asset.trace_id),
         )?;
+        let search_txt = asset.searchable_text();
+        let has_search_txt = !search_txt.trim().is_empty();
+        let mut jpaths = Vec::new();
+        if has_search_txt {
+            for (k, v) in asset.attributes.iter().take(32) {
+                v.flatten_paths(k, &mut jpaths);
+            }
+        }
+        let index_permit = if self.ingest_flags.async_secondary_indexing && has_search_txt {
+            let (est_bytes, _) = estimate_multimodal_index_bytes(search_txt.len(), &jpaths, 0);
+            Some(self.indexer.acquire_permit(est_bytes, false))
+        } else {
+            None
+        };
         let mut db = self.merkle_write_lock()?;
         let hash = db.merkle.intern_blob(raw_bytes)?;
         asset.blob_hash = hash;
@@ -19933,28 +21392,31 @@ impl TrajectDb {
         db.eval_lsm.put_media_asset(&asset)?;
         db.merkle.reference_payload(&hash);
 
-        let search_txt = asset.searchable_text();
-        if !search_txt.trim().is_empty() {
+        if has_search_txt {
             let sid = asset
                 .span_id
                 .unwrap_or_else(|| synthetic_multimodal_span_id("media", &asset.asset_id));
-            let mut jpaths = Vec::new();
-            for (k, v) in asset.attributes.iter().take(32) {
-                v.flatten_paths(k, &mut jpaths);
-            }
-            db.indexer.sync_barrier();
-            if let Ok(mut idx) = db.indexes.write() {
-                idx.fulltext
-                    .append_to_document(asset.trace_id, sid, &[search_txt.as_str()], &jpaths);
-                if db.config.auto_sketch_embeddings {
-                    let emb = embed_text_sketch(&search_txt, idx.vector.dim());
-                    idx.vector.insert(asset.trace_id, sid, &emb);
-                    if asset.span_id.is_some() {
-                        idx.linked_vector_ids.insert((asset.trace_id, sid));
-                    }
+            let op = MultimodalIndexOp {
+                trace_id: asset.trace_id,
+                span_id: sid,
+                text: search_txt,
+                json_paths: jpaths,
+                embedding: None,
+                auto_sketch: db.config.auto_sketch_embeddings,
+                mark_linked_vector_id: asset.span_id.is_some(),
+                tenant_tags: Vec::new(),
+                ivf_tenant_tags: ivf_delta::DeltaTenantHashes::default(),
+            };
+            if db.config.async_secondary_indexing {
+                db.indexer.enqueue_multimodal_with_permit(op, index_permit);
+            } else {
+                drop(index_permit);
+                if let Ok(mut idx) = db.indexes.write() {
+                    apply_multimodal_index_op(&mut idx, op);
                 }
-                idx.dirty = true;
             }
+        } else {
+            drop(index_permit);
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         self.media_acl.grant_asset_owners(&asset, scopes, || drop(db))?;
@@ -20109,6 +21571,20 @@ impl TrajectDb {
                 Some(&action.trace_id),
             )?;
         }
+        let search_txt = action.searchable_text();
+        let has_search_txt = !search_txt.trim().is_empty();
+        let mut jpaths = Vec::new();
+        if has_search_txt {
+            for (k, v) in action.attributes.iter().take(32) {
+                v.flatten_paths(k, &mut jpaths);
+            }
+        }
+        let index_permit = if self.ingest_flags.async_secondary_indexing && has_search_txt {
+            let (est_bytes, _) = estimate_multimodal_index_bytes(search_txt.len(), &jpaths, 0);
+            Some(self.indexer.acquire_permit(est_bytes, false))
+        } else {
+            None
+        };
         let mut db = self
             .inner
             .write()
@@ -20116,28 +21592,31 @@ impl TrajectDb {
         db.wal
             .append(WalRecordType::ComputerAction, &action.encode_bin())?;
         db.eval_lsm.put_computer_action(&action)?;
-        let search_txt = action.searchable_text();
-        if !search_txt.trim().is_empty() {
+        if has_search_txt {
             let sid = action
                 .span_id
                 .unwrap_or_else(|| synthetic_multimodal_span_id("action", &action.action_id));
-            let mut jpaths = Vec::new();
-            for (k, v) in action.attributes.iter().take(32) {
-                v.flatten_paths(k, &mut jpaths);
-            }
-            db.indexer.sync_barrier();
-            if let Ok(mut idx) = db.indexes.write() {
-                idx.fulltext
-                    .append_to_document(action.trace_id, sid, &[search_txt.as_str()], &jpaths);
-                if db.config.auto_sketch_embeddings {
-                    let emb = embed_text_sketch(&search_txt, idx.vector.dim());
-                    idx.vector.insert(action.trace_id, sid, &emb);
-                    if action.span_id.is_some() {
-                        idx.linked_vector_ids.insert((action.trace_id, sid));
-                    }
+            let op = MultimodalIndexOp {
+                trace_id: action.trace_id,
+                span_id: sid,
+                text: search_txt,
+                json_paths: jpaths,
+                embedding: None,
+                auto_sketch: db.config.auto_sketch_embeddings,
+                mark_linked_vector_id: action.span_id.is_some(),
+                tenant_tags: Vec::new(),
+                ivf_tenant_tags: ivf_delta::DeltaTenantHashes::default(),
+            };
+            if db.config.async_secondary_indexing {
+                db.indexer.enqueue_multimodal_with_permit(op, index_permit);
+            } else {
+                drop(index_permit);
+                if let Ok(mut idx) = db.indexes.write() {
+                    apply_multimodal_index_op(&mut idx, op);
                 }
-                idx.dirty = true;
             }
+        } else {
+            drop(index_permit);
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -20260,6 +21739,23 @@ impl TrajectDb {
             )?;
         }
         turn.normalize_latencies();
+        let pre_search_txt = turn.searchable_text();
+        let mut pre_jpaths = Vec::new();
+        if !pre_search_txt.trim().is_empty() {
+            for (k, v) in turn.attributes.iter().take(32) {
+                v.flatten_paths(k, &mut pre_jpaths);
+            }
+        }
+        let voice_emb_len = turn.embedding.as_ref().map_or(0, Vec::len);
+        let index_permit = if self.ingest_flags.async_secondary_indexing
+            && (!pre_search_txt.trim().is_empty() || voice_emb_len > 0)
+        {
+            let (est_bytes, est_vec_bytes) =
+                estimate_multimodal_index_bytes(pre_search_txt.len(), &pre_jpaths, voice_emb_len);
+            Some(self.indexer.acquire_permit(est_bytes, est_vec_bytes > 0))
+        } else {
+            None
+        };
         let mut db = self
             .inner
             .write()
@@ -20283,55 +21779,35 @@ impl TrajectDb {
             .span_id
             .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &turn.turn_id));
         let search_txt = turn.searchable_text();
-        db.indexer.sync_barrier();
-        if let Ok(mut idx) = db.indexes.write() {
-            if !search_txt.trim().is_empty() {
-                let mut jpaths = Vec::new();
-                for (k, v) in turn.attributes.iter().take(32) {
-                    v.flatten_paths(k, &mut jpaths);
+        if !search_txt.trim().is_empty() || turn.embedding.is_some() {
+            let jpaths = if !search_txt.trim().is_empty() {
+                pre_jpaths
+            } else {
+                Vec::new()
+            };
+            let tags = extract_multimodal_tenant_tags(&turn.attributes);
+            let ivf_tags = multimodal_delta_tenant_hashes(&tags);
+            let op = MultimodalIndexOp {
+                trace_id: turn.trace_id,
+                span_id: sid,
+                text: search_txt,
+                json_paths: jpaths,
+                embedding: turn.embedding.clone(),
+                auto_sketch: db.config.auto_sketch_embeddings,
+                mark_linked_vector_id: turn.span_id.is_some(),
+                tenant_tags: tags,
+                ivf_tenant_tags: ivf_tags,
+            };
+            if db.config.async_secondary_indexing {
+                db.indexer.enqueue_multimodal_with_permit(op, index_permit);
+            } else {
+                drop(index_permit);
+                if let Ok(mut idx) = db.indexes.write() {
+                    apply_multimodal_index_op(&mut idx, op);
                 }
-                idx.fulltext
-                    .append_to_document(turn.trace_id, sid, &[search_txt.as_str()], &jpaths);
-                idx.dirty = true;
             }
-            let profile = idx.compression_profile;
-            let idx_ref = &mut *idx;
-            let indexed_emb = turn.embedding.as_deref().is_some_and(|emb| {
-                insert_multimodal_vector_for_dim(
-                    turn.trace_id,
-                    sid,
-                    emb,
-                    &mut idx_ref.vector,
-                    &mut idx_ref.vector_partitions,
-                    &mut idx_ref.vector_partition_dims,
-                    profile,
-                )
-            });
-            if indexed_emb {
-                if turn.span_id.is_some() {
-                    idx_ref.linked_vector_ids.insert((turn.trace_id, sid));
-                }
-                let tags = extract_multimodal_tenant_tags(&turn.attributes);
-                if !tags.is_empty() {
-                    idx_ref
-                        .multimodal_vector_tenants
-                        .insert((turn.trace_id, sid), tags);
-                }
-                idx_ref.dirty = true;
-            } else if db.config.auto_sketch_embeddings && !search_txt.trim().is_empty() {
-                let emb = embed_text_sketch(&search_txt, idx_ref.vector.dim());
-                idx_ref.vector.insert(turn.trace_id, sid, &emb);
-                if turn.span_id.is_some() {
-                    idx_ref.linked_vector_ids.insert((turn.trace_id, sid));
-                }
-                let tags = extract_multimodal_tenant_tags(&turn.attributes);
-                if !tags.is_empty() {
-                    idx_ref
-                        .multimodal_vector_tenants
-                        .insert((turn.trace_id, sid), tags);
-                }
-                idx_ref.dirty = true;
-            }
+        } else {
+            drop(index_permit);
         }
 
         // Fire cached in-memory CDC triggers on `voice_turns` (zero SST scans!)
@@ -20582,6 +22058,17 @@ impl TrajectDb {
                 prechecked_geo = Some((t.trace_id, t.user_id, t.attributes));
             }
         }
+        let chunk_emb_len = embedding.map_or(0, <[f32]>::len);
+        let chunk_txt_len = transcript.map_or(0, str::len);
+        let index_permit = if self.ingest_flags.async_secondary_indexing
+            && (chunk_txt_len > 0 || chunk_emb_len > 0)
+        {
+            let (est_bytes, est_vec_bytes) =
+                estimate_multimodal_index_bytes(chunk_txt_len, &[], chunk_emb_len);
+            Some(self.indexer.acquire_permit(est_bytes, est_vec_bytes > 0))
+        } else {
+            None
+        };
         let mut db = self.merkle_write_lock()?;
         let mut track = db
             .eval_lsm
@@ -20816,48 +22303,30 @@ impl TrajectDb {
 
         // Index transcript or multimodal embedding into BM25 + SQ8 HNSW (including per-width partitions)!
         if !clean_transcript.is_empty() || embedding.is_some() {
-            db.indexer.sync_barrier();
-            if let Ok(mut idx) = db.indexes.write() {
-                let sid = synthetic_multimodal_span_id(
-                    "chunk",
-                    &format!("{track_id}:{chunk_index}"),
-                );
-                let profile = idx.compression_profile;
-                let idx_ref = &mut *idx;
-                if !clean_transcript.is_empty() {
-                    idx_ref.fulltext.append_to_document(
-                        track.trace_id,
-                        sid,
-                        &[clean_transcript.as_str()],
-                        &[],
-                    );
-                    idx_ref.dirty = true;
-                }
-                let indexed_emb = embedding.is_some_and(|emb| {
-                    insert_multimodal_vector_for_dim(
-                        track.trace_id,
-                        sid,
-                        emb,
-                        &mut idx_ref.vector,
-                        &mut idx_ref.vector_partitions,
-                        &mut idx_ref.vector_partition_dims,
-                        profile,
-                    )
-                });
-                if indexed_emb {
-                    idx_ref.dirty = true;
-                } else if db.config.auto_sketch_embeddings && !clean_transcript.is_empty() {
-                    let emb = embed_text_sketch(&clean_transcript, idx_ref.vector.dim());
-                    idx_ref.vector.insert(track.trace_id, sid, &emb);
-                    idx_ref.dirty = true;
-                }
-                let tags = extract_multimodal_tenant_tags(&track.attributes);
-                if !tags.is_empty() {
-                    idx_ref
-                        .multimodal_vector_tenants
-                        .insert((track.trace_id, sid), tags);
+            let sid = synthetic_multimodal_span_id("chunk", &format!("{track_id}:{chunk_index}"));
+            let tags = extract_multimodal_tenant_tags(&track.attributes);
+            let ivf_tags = multimodal_delta_tenant_hashes(&tags);
+            let op = MultimodalIndexOp {
+                trace_id: track.trace_id,
+                span_id: sid,
+                text: clean_transcript,
+                json_paths: Vec::new(),
+                embedding: embedding.map(|e| e.to_vec()),
+                auto_sketch: db.config.auto_sketch_embeddings,
+                mark_linked_vector_id: false,
+                tenant_tags: tags,
+                ivf_tenant_tags: ivf_tags,
+            };
+            if db.config.async_secondary_indexing {
+                db.indexer.enqueue_multimodal_with_permit(op, index_permit);
+            } else {
+                drop(index_permit);
+                if let Ok(mut idx) = db.indexes.write() {
+                    apply_multimodal_index_op(&mut idx, op);
                 }
             }
+        } else {
+            drop(index_permit);
         }
 
         db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -23303,7 +24772,6 @@ impl TrajectDb {
             qc.check()?;
         }
         self.require_audit_intent(None, "gdpr.delete")?;
-        self.sync_secondary_indexes();
         let _s3_pub = self
             .s3_publish_lock
             .lock()
@@ -23783,6 +25251,9 @@ impl TrajectDb {
         drop(_flush_write_guard);
         drop(_mv_erasure);
         drop(_s3_pub);
+        // Drain the enqueued erasure completely OFF-LOCK so concurrent reads and writes never
+        // stall behind the async indexer while still guaranteeing erasure visibility before return.
+        self.indexer.sync_barrier();
         if wan_feed_on {
             self.flush_wan_feed();
         }
@@ -23852,7 +25323,6 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
-        self.sync_secondary_indexes();
         let _s3_pub = self
             .s3_publish_lock
             .lock()
@@ -24268,6 +25738,9 @@ impl TrajectDb {
         drop(_flush_write_guard);
         drop(_mv_erasure);
         drop(_s3_pub);
+        if removed > 0 {
+            self.indexer.sync_barrier();
+        }
         if wan_feed_on {
             self.flush_wan_feed();
         }
@@ -24349,6 +25822,9 @@ impl TrajectDb {
         drop(_flush_write_guard);
         drop(_mv_erasure);
         drop(_s3_pub);
+        if mem_removed + seg_removed > 0 {
+            self.indexer.sync_barrier();
+        }
         erase_res?;
         if need_local_ivf_compact {
             let ivf_res = self.compact_local_ivf_off_lock(&HashSet::new(), &target_set);
@@ -24551,7 +26027,9 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
-        self.sync_secondary_indexes();
+        if snapshot_keys.is_some() {
+            self.sync_secondary_indexes();
+        }
         let _s3_pub = self
             .s3_publish_lock
             .lock()
@@ -24811,6 +26289,9 @@ impl TrajectDb {
         drop(_flush_write_guard);
         drop(_mv_erasure);
         drop(_s3_pub);
+        if snapshot_keys.is_none() {
+            self.indexer.sync_barrier();
+        }
         if wan_feed_on {
             self.flush_wan_feed();
         }
@@ -31522,25 +33003,103 @@ impl TrajectDb {
         Ok(idx.vector.search(&emb, k.min(10_000)))
     }
 
-    pub fn search_vector_raw(&self, query_vec: &[f32], k: usize) -> Result<Vec<VectorHit>> {
-        self.sync_secondary_indexes();
-        let db = self
+    fn sync_for_vector_search(&self, query_dim: usize) {
+        let primary_dim = self
             .inner
             .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let idx = db
-            .indexes
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if let Some(ref ivf) = idx.ivf_vector
-            && ivf.dim() == query_vec.len()
-            && !idx.ivf_delta_overflowed
-            && (!idx.has_nonempty_hnsw_for_dim(query_vec.len())
-                || ivf.len() as usize > idx.vector.len())
+            .ok()
+            .map(|db| db.config.vector_dim)
+            .unwrap_or(crate::storage::vector::DEFAULT_SKETCH_DIM);
+        if self
+            .indexer
+            .should_sync_before_vector_search(query_dim, primary_dim)
         {
-            return ivf.search(query_vec, k.min(10_000), 0, None);
+            self.sync_secondary_indexes();
         }
-        Ok(idx.search_hnsw_for_dim(query_vec, k.min(10_000)))
+    }
+
+    fn merge_pending_vector_tail(
+        &self,
+        mut committed: Vec<VectorHit>,
+        tail: Option<PendingTailSnapshot>,
+        query_vec: &[f32],
+        metric: DistanceMetric,
+        k: usize,
+    ) -> Vec<VectorHit> {
+        let Some(tail) = tail else {
+            return committed;
+        };
+        if !tail.excluded.is_empty() || !tail.excluded_traces.is_empty() {
+            committed.retain(|h| {
+                !tail.excluded.contains(&(h.trace_id, h.span_id))
+                    && !tail.excluded_traces.contains(&h.trace_id)
+            });
+        }
+        for (trace_id, span_id, vec) in tail.live {
+            if let Some((distance, similarity)) =
+                crate::storage::vector::exact_distance_and_similarity(query_vec, &vec, metric)
+            {
+                committed.push(VectorHit {
+                    node_id: u32::MAX,
+                    trace_id,
+                    span_id,
+                    raw_trace_id: None,
+                    raw_span_id: None,
+                    distance,
+                    similarity,
+                });
+            }
+        }
+        committed.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        committed.truncate(k);
+        committed
+    }
+
+    /// Returns `true` when the in-memory fulltext index covers every live span without truncation
+    /// or cap overflow (so BM25 / `MATCHES` stays on the fast index without full corpus scans).
+    pub fn is_fulltext_complete(&self) -> bool {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|db| db.indexes.read().ok().map(|idx| idx.fulltext_complete))
+            .unwrap_or(false)
+    }
+
+    pub fn search_vector_raw(&self, query_vec: &[f32], k: usize) -> Result<Vec<VectorHit>> {
+        self.sync_for_vector_search(query_vec.len());
+        let k = k.min(10_000);
+        let tail = self.indexer.snapshot_pending_tail(query_vec.len(), None);
+        let fetch_k = tail
+            .as_ref()
+            .map(|t| k.saturating_add(t.excluded.len().min(512)).min(10_000))
+            .unwrap_or(k);
+        let (committed, metric) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let idx = db
+                .indexes
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if let Some(ref ivf) = idx.ivf_vector
+                && ivf.dim() == query_vec.len()
+                && !idx.ivf_delta_overflowed
+                && (!idx.has_nonempty_hnsw_for_dim(query_vec.len())
+                    || ivf.len() as usize > idx.vector.len())
+            {
+                let hits = ivf.search(query_vec, fetch_k, 0, None)?;
+                (hits, ivf.summary().metric)
+            } else {
+                let metric = if query_vec.len() == idx.vector.dim() {
+                    idx.vector.metric()
+                } else {
+                    DistanceMetric::Cosine
+                };
+                (idx.search_hnsw_for_dim(query_vec, fetch_k), metric)
+            }
+        };
+        Ok(self.merge_pending_vector_tail(committed, tail, query_vec, metric, k))
     }
 
     /// Build and attach `indexes/vectors.tivf` from a complete in-memory vector corpus.
@@ -32033,6 +33592,8 @@ impl TrajectDb {
                 configured_ring.as_ref(),
             )?;
         }
+        // Pre-drain any queued async indexing backlog OFF-LOCK before taking `DbInner::write()`.
+        self.indexer.sync_barrier();
         // The write lock orders the attach with journal appends, which hold it too, so no
         // delete or update falls between the journal loads below and the install.
         let db = self
@@ -32295,7 +33856,7 @@ impl TrajectDb {
         nprobe: usize,
         tenant_id: Option<&str>,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats, &'static str)> {
-        self.sync_secondary_indexes();
+        self.sync_for_vector_search(query_vec.len());
         match self.attached_ivf()?.0 {
             Some(index) => {
                 if index.dim() != query_vec.len() {
@@ -32381,11 +33942,25 @@ impl TrajectDb {
                 None,
             )
         });
+        let tail = self
+            .indexer
+            .snapshot_pending_tail(query_vec.len(), tenant_id);
+        let fetch_k = tail
+            .as_ref()
+            .map(|t| k.saturating_add(t.excluded.len().min(512)).min(10_000))
+            .unwrap_or(k);
         let (hits, stats) =
-            index.search_with_stats_budgeted(query_vec, k, nprobe, tenant_id, qctx.as_ref())?;
-        let mut delta_hits = self.ivf_delta_hits(index, query_vec, k, tenant_id)?;
+            index.search_with_stats_budgeted(query_vec, fetch_k, nprobe, tenant_id, qctx.as_ref())?;
+        let mut delta_hits = self.ivf_delta_hits(index, query_vec, fetch_k, tenant_id)?;
         self.attach_span_raw_ids_to_vector_hits(&mut delta_hits);
-        let mut merged = ivf_delta::merge(hits, delta_hits, k);
+        let merged = ivf_delta::merge(hits, delta_hits, fetch_k);
+        let mut merged = self.merge_pending_vector_tail(
+            merged,
+            tail,
+            query_vec,
+            index.summary().metric,
+            k,
+        );
         self.attach_span_raw_ids_to_vector_hits(&mut merged);
         Ok((merged, stats))
     }
@@ -32402,7 +33977,7 @@ impl TrajectDb {
         tenant_id: Option<&str>,
         require_ivf: bool,
     ) -> Result<Option<VectorSearchOutcome>> {
-        self.sync_secondary_indexes();
+        self.sync_for_vector_search(query_vec.len());
         let (ivf, unavailable_reason) = self.attached_ivf()?;
         match ivf {
             Some(index) => {
@@ -35551,6 +37126,20 @@ impl TrajectDb {
             rollups_clean: bool,
         }
 
+        // Pre-drain any async secondary-index backlog OFF-LOCK when this flush will persist
+        // secondary indexes or IVF deltas so `DbInner::write()` is not held across queue waits.
+        if include_secondary_indexes
+            || self.inner.read().ok().is_some_and(|db| {
+                db.config.stateless_s3.is_none()
+                    && db
+                        .indexes
+                        .read()
+                        .ok()
+                        .is_some_and(|idx| idx.target_ivf_dim().is_some())
+            })
+        {
+            self.indexer.sync_barrier();
+        }
         // Snapshot the applied floor before staging any files, never after the off-lock uploads.
         let checkpoint = self.raft_checkpoint();
         let offlock_ctx: Option<OffLockUploadCtx> = {
@@ -47229,7 +48818,6 @@ fn prune_secondary_indexes_for_erasure(
     excluded_traces: &HashSet<TraceId>,
     extra_lsm_ids: &[(TraceId, SpanId)],
 ) -> Result<bool> {
-    db.indexer.sync_barrier();
     let mut id_pairs: Vec<(TraceId, SpanId)> =
         Vec::with_capacity(excluded_ids.len() + extra_lsm_ids.len());
     for packed in excluded_ids {
@@ -47294,151 +48882,35 @@ fn prune_secondary_indexes_for_erasure(
     }
     let removed_pairs: HashSet<(TraceId, SpanId)> = id_pairs.iter().copied().collect();
 
-    let existing_ivf = db
-        .indexes
-        .read()
-        .ok()
-        .and_then(|g| g.ivf_vector.clone());
-
-    let auto_sketch = db.config.auto_sketch_embeddings;
-    if let Ok(mut idx) = db.indexes.write() {
-        if !id_pairs.is_empty() {
-            apply_remove_index_ids(&mut idx, &id_pairs);
-        }
-        if idx.remote_ivf_dim.is_some() {
-            idx.remote_excluded_ids.extend(excluded_ids.iter().copied());
-            idx.remote_excluded_traces
-                .extend(excluded_traces.iter().copied());
-        }
-        if !excluded_traces.is_empty() {
-            idx.fulltext.remove_traces(excluded_traces);
-            idx.vector.remove_traces(excluded_traces);
-            for part in idx.vector_partitions.values_mut() {
-                part.remove_traces(excluded_traces);
-            }
-            idx.vector_partitions.retain(|_, p| !p.is_empty());
-            idx.vector_partition_dims
-                .retain(|(tid, _), _| !excluded_traces.contains(tid));
-            idx.multimodal_vector_tenants
-                .retain(|(tid, _), _| !excluded_traces.contains(tid));
-            idx.ivf_delta.retain(|packed| {
-                let mut tid = [0u8; 16];
-                tid.copy_from_slice(&packed[0..16]);
-                !excluded_traces.contains(&TraceId(tid))
-            });
-            let SecondaryIndexes {
-                ref ivf_delta,
-                ref mut ivf_delta_tenants,
-                ..
-            } = *idx;
-            ivf_delta::prune_tenants(ivf_delta_tenants, ivf_delta);
-            idx.ivf_delta_dirty = true;
-            if let Some(ref ivf) = idx.ivf_vector {
-                ivf.mark_deleted_traces(excluded_traces);
-            }
-        }
-        if !surviving_collisions.is_empty() {
-            let merkle_handle = db.merkle.read_handle();
-            let span_clear_epoch = db.span_clear_epoch.load(Ordering::Acquire);
-            for sp in &surviving_collisions {
-                if !index_span_into_secondary_indexes(
-                    sp,
-                    &merkle_handle,
-                    &mut idx,
-                    auto_sketch,
-                    true,
-                    span_clear_epoch,
-                ) {
-                    idx.fulltext_complete = false;
-                }
-            }
-        }
-        if !extra_lsm_ids.is_empty() && !surviving_collisions.is_empty() {
-            idx.fulltext_complete = false;
-        }
-        idx.dirty = true;
-        idx.has_unpersisted_erasure = true;
-        db.indexer.fulltext_full.store(
-            idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
-            Ordering::Relaxed,
-        );
-        db.indexer.vector_full.store(
-            idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
-            Ordering::Relaxed,
-        );
-    }
-
-    // Re-index surviving `eval_lsm` multimodal records AFTER removals are applied so a failed
-    // `eval_lsm` read never leaves erased span entries in BM25/HNSW or skips the IVF mask below.
+    // Capture surviving `eval_lsm` multimodal records and chunk tenant tags while holding
+    // `DbInner::write()` so the background worker applies them in exact FIFO order after any
+    // previously queued ingest batches without blocking `DbInner::write()` on `sync_barrier()`.
+    let mut surviving_media = Vec::new();
+    let mut surviving_actions = Vec::new();
+    let mut surviving_voices = Vec::new();
+    let mut surviving_chunks = Vec::new();
+    let mut surviving_chunk_tenants = Vec::new();
     let mm_res: Result<()> = match db.eval_lsm.multimodal_records_for_traces(&affected_traces) {
-        Ok((surviving_media, surviving_actions, surviving_voices, surviving_chunks)) => {
-            if (!surviving_media.is_empty()
-                || !surviving_actions.is_empty()
-                || !surviving_voices.is_empty()
-                || !surviving_chunks.is_empty())
-                && let Ok(mut idx) = db.indexes.write()
-            {
-                let profile = idx.compression_profile;
-                let SecondaryIndexes {
-                    ref mut fulltext,
-                    ref mut vector,
-                    ref mut vector_partitions,
-                    ref mut vector_partition_dims,
-                    ..
-                } = *idx;
-                insert_matching_multimodal_records(
-                    &surviving_media,
-                    &surviving_actions,
-                    &surviving_voices,
-                    &surviving_chunks,
-                    excluded_traces,
-                    &removed_pairs,
-                    fulltext,
-                    vector,
-                    vector_partitions,
-                    vector_partition_dims,
-                    profile,
-                    auto_sketch,
+        Ok((media, actions, voices, chunks)) => {
+            for (trace_id, track_id, chunk) in &chunks {
+                let sid = synthetic_multimodal_span_id(
+                    "chunk",
+                    &format!("{track_id}:{}", chunk.chunk_index),
                 );
-                for vt in &surviving_voices {
-                    let sid = vt
-                        .span_id
-                        .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
-                    if excluded_traces.contains(&vt.trace_id)
-                        || removed_pairs.contains(&(vt.trace_id, sid))
-                    {
-                        let tags = extract_multimodal_tenant_tags(&vt.attributes);
-                        if !tags.is_empty() {
-                            idx.multimodal_vector_tenants
-                                .insert((vt.trace_id, sid), tags);
-                        }
+                if (excluded_traces.contains(trace_id)
+                    || removed_pairs.contains(&(*trace_id, sid)))
+                    && let Ok(Some(track)) = db.eval_lsm.get_media_track_meta(track_id)
+                {
+                    let tags = extract_multimodal_tenant_tags(&track.attributes);
+                    if !tags.is_empty() {
+                        surviving_chunk_tenants.push((*trace_id, sid, tags));
                     }
                 }
-                for (trace_id, track_id, chunk) in &surviving_chunks {
-                    let sid = synthetic_multimodal_span_id(
-                        "chunk",
-                        &format!("{track_id}:{}", chunk.chunk_index),
-                    );
-                    if (excluded_traces.contains(trace_id)
-                        || removed_pairs.contains(&(*trace_id, sid)))
-                        && let Ok(Some(track)) = db.eval_lsm.get_media_track_meta(track_id)
-                    {
-                        let tags = extract_multimodal_tenant_tags(&track.attributes);
-                        if !tags.is_empty() {
-                            idx.multimodal_vector_tenants
-                                .insert((*trace_id, sid), tags);
-                        }
-                    }
-                }
-                db.indexer.fulltext_full.store(
-                    idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
-                    Ordering::Relaxed,
-                );
-                db.indexer.vector_full.store(
-                    idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
-                    Ordering::Relaxed,
-                );
             }
+            surviving_media = media;
+            surviving_actions = actions;
+            surviving_voices = voices;
+            surviving_chunks = chunks;
             Ok(())
         }
         Err(e) => {
@@ -47448,6 +48920,61 @@ fn prune_secondary_indexes_for_erasure(
             Err(e)
         }
     };
+
+    let existing_ivf = db
+        .indexes
+        .read()
+        .ok()
+        .and_then(|g| g.ivf_vector.clone());
+
+    if let Ok(mut idx) = db.indexes.write() {
+        if idx.remote_ivf_dim.is_some() {
+            idx.remote_excluded_ids.extend(excluded_ids.iter().copied());
+            idx.remote_excluded_traces
+                .extend(excluded_traces.iter().copied());
+        }
+        if let Some(ref ivf) = idx.ivf_vector {
+            if !id_pairs.is_empty() {
+                ivf.mark_deleted(&id_pairs);
+            }
+            if !excluded_traces.is_empty() {
+                ivf.mark_deleted_traces(excluded_traces);
+            }
+        }
+        idx.dirty = true;
+        idx.has_unpersisted_erasure = true;
+    }
+
+    let erase_op = EraseIndexOp {
+        id_pairs,
+        excluded_ids: excluded_ids.clone(),
+        excluded_traces: excluded_traces.clone(),
+        surviving_collisions,
+        merkle_handle: db.merkle.read_handle(),
+        span_clear_epoch: db.span_clear_epoch.load(Ordering::Acquire),
+        auto_sketch: db.config.auto_sketch_embeddings,
+        extra_lsm_nonempty: !extra_lsm_ids.is_empty(),
+        surviving_media,
+        surviving_actions,
+        surviving_voices,
+        surviving_chunks,
+        surviving_chunk_tenants,
+    };
+    if db.config.async_secondary_indexing {
+        // Non-blocking FIFO hand-off: records pending-tail tombstones immediately while callers
+        // wait in `self.indexer.sync_barrier()` AFTER releasing `DbInner::write()`.
+        db.indexer.enqueue_erase(erase_op);
+    } else if let Ok(mut idx) = db.indexes.write() {
+        apply_erase_index_op(&mut idx, erase_op);
+        db.indexer.fulltext_full.store(
+            idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+            Ordering::Relaxed,
+        );
+        db.indexer.vector_full.store(
+            idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+            Ordering::Relaxed,
+        );
+    }
 
     let Some(ivf_arc) = existing_ivf else {
         mm_res?;
@@ -47680,6 +49207,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
     explicit_excluded_ids: &HashSet<[u8; 24]>,
     excluded_traces: &HashSet<TraceId>,
 ) -> Result<()> {
+    db.indexer.sync_barrier();
     let dim = db.config.vector_dim;
     let auto_sketch = db.config.auto_sketch_embeddings;
     let secondary_rebuild::Built {
@@ -59100,33 +60628,32 @@ fn index_span_text_and_sketch_with_handle(
             ft_complete = false;
         }
     }
-    // Index latest message (or reconstruct bounded from Merkle-DAG on WAL crash recovery!)
+    // Index all input messages within the per-span text budget (or reconstruct bounded from
+    // Merkle-DAG on WAL crash recovery / rebuild).
     if !sp.input_messages.is_empty() {
-        if sp.input_messages.len() > 1 {
-            ft_complete = false;
-        }
-        if let Some(last_msg) = sp.input_messages.last() {
-            push_capped(
-                &mut chunks,
-                &mut text_budget,
-                &last_msg.content,
-                &mut ft_complete,
-            );
-        }
-    } else if let Some(head) = sp.context_dag_head {
-        if text_budget > 0
-            && let Ok(Some(msgs)) = merkle.reconstruct_messages_bounded(head, MAX_SECONDARY_FIELD_BYTES)
-        {
-            if msgs.len() > 1 {
-                ft_complete = false;
-            }
-            if let Some(last_msg) = msgs.last() {
+        for msg in &sp.input_messages {
+            if !msg.content.is_empty() {
                 push_capped(
                     &mut chunks,
                     &mut text_budget,
-                    &last_msg.content,
+                    &msg.content,
                     &mut ft_complete,
                 );
+            }
+        }
+    } else if let Some(head) = sp.context_dag_head {
+        if text_budget > 0
+            && let Ok(Some(msgs)) = merkle.reconstruct_messages_bounded(head, text_budget)
+        {
+            for msg in &msgs {
+                if !msg.content.is_empty() {
+                    push_capped(
+                        &mut chunks,
+                        &mut text_budget,
+                        &msg.content,
+                        &mut ft_complete,
+                    );
+                }
             }
         } else {
             ft_complete = false;
@@ -68047,21 +69574,7 @@ mod tests {
         ));
         let db = TrajectDb::open_path(&dir).unwrap();
         // Hold the real ingest batch until the next barrier, independent of worker speed.
-        let (tx, rx) = std::sync::mpsc::sync_channel(16);
-        let original = db.indexer.tx.lock().unwrap().replace(tx).unwrap();
-        let worker = original.clone();
-        let relay = std::thread::spawn(move || {
-            let mut pending = Vec::new();
-            for msg in rx {
-                let drain = matches!(msg, IndexMsg::Sync(_) | IndexMsg::Shutdown);
-                pending.push(msg);
-                if drain {
-                    for item in pending.drain(..) {
-                        worker.send(item).unwrap();
-                    }
-                }
-            }
-        });
+        db.indexer.set_hold_until_sync_for_test(true);
         let mut sp = make_test_span(TraceId::new_random(), "a", 1);
         sp.kind = SpanKind::Retriever;
         sp.embedding = Some(embed_text_sketch("alpha", DEFAULT_SKETCH_DIM));
@@ -68074,8 +69587,7 @@ mod tests {
             assert_eq!(inner.indexes.read().unwrap().vector.len(), 0);
         }
         let result = db.query("SELECT span_id FROM spans WHERE SIMILAR_TO 'alpha' TOP 1");
-        *db.indexer.tx.lock().unwrap() = Some(original);
-        relay.join().unwrap();
+        db.indexer.set_hold_until_sync_for_test(false);
         let result = result.unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0][0].as_str(), Some(expected.as_str()));
@@ -68108,20 +69620,9 @@ mod tests {
             db.ingest_span(seed).unwrap();
             db.flush().unwrap();
 
-            // Hold all subsequent async indexer work so `flush_with_mode(false)` flushes to
-            // columnar storage and prunes WAL while secondary-index items are still queued.
-            let (tx, rx) = std::sync::mpsc::sync_channel(16);
-            let original = db.indexer.tx.lock().unwrap().replace(tx).unwrap();
-            let discard = std::thread::spawn(move || {
-                // Drain and discard queued batches on drop (simulating process crash before the
-                // background indexer applied them); still unblock Shutdown cleanly.
-                for msg in rx {
-                    if matches!(msg, IndexMsg::Shutdown) {
-                        let _ = original.send(IndexMsg::Shutdown);
-                        break;
-                    }
-                }
-            });
+            // Discard subsequent async indexer work so `flush_with_mode(false)` flushes to
+            // columnar storage and prunes WAL while secondary-index items remain unapplied.
+            db.indexer.set_discard_batches_for_test(true);
 
             let mut sp128 = make_test_span(t_128, "queued_vec_128", 2);
             sp128.output_text = "uniquexyzqueuedft".into();
@@ -68148,7 +69649,6 @@ mod tests {
                 assert!(!idx.contains_span_vector(t_3, s_3));
             }
             drop(db);
-            discard.join().unwrap();
         }
 
         // Reopen: WAL was already pruned by `flush_with_mode(false)`, yet post-watermark catch-up
@@ -72785,6 +74285,7 @@ mod tests {
                     span_ids: vec![id],
                     pre_merkle: None,
                     work_items: Vec::new(),
+                    index_permit: None,
                     pii_redactions: 0,
                     has_lww_attrs: false,
                     already_lww_reconciled: false,
@@ -76375,5 +77876,484 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_follower);
+    }
+
+    #[test]
+    fn async_index_queue_strictly_bounded_under_sustained_ingest_above_indexer_speed() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_bounded_idxq_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = Arc::new(TrajectDb::open_path(&dir).unwrap());
+        // Tight bounds: 4 total batches / 256 KiB total, 2 embedding batches / 128 KiB embedding lane.
+        db.indexer
+            .set_queue_limits_for_test(4, 256 * 1024, 2, 128 * 1024);
+        db.indexer.set_pause_all_for_test(true);
+
+        fn make_emb(seed: usize) -> Vec<f32> {
+            let mut v = vec![0.0f32; 768];
+            v[seed % 768] = 1.0;
+            v[(seed * 7 + 13) % 768] = 0.5;
+            v
+        }
+        let make_emb_span = |seed: usize| -> Span {
+            let mut sp = make_test_span(TraceId::new_random(), &format!("emb_{seed}"), seed as u64 + 1);
+            sp.embedding = Some(make_emb(seed));
+            sp
+        };
+
+        // Fill the 2-batch embedding lane completely while the indexer is paused.
+        db.ingest_spans(vec![make_emb_span(1), make_emb_span(2)]).unwrap();
+        db.ingest_spans(vec![make_emb_span(3), make_emb_span(4)]).unwrap();
+        let st_after_two = db.async_index_queue_stats();
+        assert_eq!(st_after_two.pending_embedding_batches, 2);
+        assert_eq!(st_after_two.pending_batches, 2);
+
+        // Sustained embedding ingest above indexer speed MUST block strictly off-lock (no 250ms
+        // escape hatch) and never exceed the configured batch or byte bounds.
+        let emb_done = Arc::new(AtomicUsize::new(0));
+        let db_emb = Arc::clone(&db);
+        let emb_done_w = Arc::clone(&emb_done);
+        let emb_writer = std::thread::spawn(move || {
+            for b in 0..6 {
+                let base = 100 + b * 2;
+                db_emb
+                    .ingest_spans(vec![make_emb_span(base), make_emb_span(base + 1)])
+                    .unwrap();
+                emb_done_w.fetch_add(1, Ordering::Release);
+            }
+        });
+
+        // Wait longer than 250ms and sample queue bounds repeatedly: the 3rd embedding batch must
+        // remain strictly blocked and queue depth/bytes must never breach limits.
+        let sample_end = std::time::Instant::now() + std::time::Duration::from_millis(350);
+        while std::time::Instant::now() < sample_end {
+            let st = db.async_index_queue_stats();
+            assert!(
+                st.pending_embedding_batches + st.reserved_embedding_batches <= st.max_embedding_batches,
+                "embedding lane exceeded cap: {st:?}"
+            );
+            assert!(
+                st.pending_batches + st.reserved_batches <= st.max_total_batches,
+                "total batch cap exceeded: {st:?}"
+            );
+            assert!(
+                st.pending_total_bytes + st.reserved_total_bytes <= st.max_total_bytes,
+                "total byte cap exceeded: {st:?}"
+            );
+            assert_eq!(
+                emb_done.load(Ordering::Acquire),
+                0,
+                "embedding writer must stay blocked while embedding lane is full"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // While the embedding writer is blocked off-lock, SQL reads and non-vector writes within
+        // the reserved headroom (2 remaining batch slots) must proceed immediately.
+        let t_read = std::time::Instant::now();
+        let cnt = db.query("SELECT COUNT(*) FROM spans").unwrap();
+        assert!(
+            t_read.elapsed().as_millis() < 150,
+            "SQL read stalled while embedding writer waited on backpressure: {:?}",
+            t_read.elapsed()
+        );
+        assert_eq!(cnt.rows[0][0], JsonValue::Int(4));
+
+        for k in 0..2 {
+            let t_nv = std::time::Instant::now();
+            db.ingest_span(make_test_span(
+                TraceId::new_random(),
+                &format!("nv_headroom_{k}"),
+                50 + k,
+            ))
+            .unwrap();
+            assert!(
+                t_nv.elapsed().as_millis() < 150,
+                "non-vector write stalled despite reserved headroom: {:?}",
+                t_nv.elapsed()
+            );
+        }
+        assert_eq!(db.async_index_queue_stats().pending_batches, 4);
+
+        // A 3rd non-vector write hits the hard total cap (4) and also blocks strictly off-lock
+        // without blocking SQL reads.
+        let nv_done = Arc::new(AtomicUsize::new(0));
+        let db_nv = Arc::clone(&db);
+        let nv_done_w = Arc::clone(&nv_done);
+        let nv_writer = std::thread::spawn(move || {
+            db_nv
+                .ingest_span(make_test_span(TraceId::new_random(), "nv_blocked", 99))
+                .unwrap();
+            nv_done_w.fetch_add(1, Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(
+            nv_done.load(Ordering::Acquire),
+            0,
+            "non-vector writer must respect hard total queue bound once headroom is full"
+        );
+        let st_full = db.async_index_queue_stats();
+        assert_eq!(st_full.pending_batches + st_full.reserved_batches, 4);
+        assert!(
+            db.query("SELECT COUNT(*) FROM spans").is_ok(),
+            "reads must remain non-blocking when all writer lanes are full"
+        );
+
+        // Release the indexer: all blocked writers drain cleanly and remain 100% searchable.
+        db.indexer.set_pause_all_for_test(false);
+        emb_writer.join().unwrap();
+        nv_writer.join().unwrap();
+        assert_eq!(emb_done.load(Ordering::Acquire), 6);
+        assert_eq!(nv_done.load(Ordering::Acquire), 1);
+
+        db.sync_secondary_indexes();
+        let st_drained = db.async_index_queue_stats();
+        assert_eq!(st_drained.pending_batches, 0);
+        assert_eq!(st_drained.reserved_batches, 0);
+        assert_eq!(st_drained.pending_total_bytes, 0);
+        assert_eq!(st_drained.reserved_total_bytes, 0);
+
+        let final_cnt = db.query("SELECT COUNT(*) FROM spans").unwrap();
+        assert_eq!(final_cnt.rows[0][0], JsonValue::Int(19));
+        let hits = db.search_vector_raw(&make_emb(111), 3).unwrap();
+        assert!(!hits.is_empty() && hits[0].similarity > 0.99);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deletes_voice_and_media_do_not_hold_engine_lock_across_index_queue_drain() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_nonblock_del_mm_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = Arc::new(TrajectDb::open_path(&dir).unwrap());
+
+        let basis_vec = |idx: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; 64];
+            v[idx % 64] = 1.0;
+            v
+        };
+
+        let t_where = TraceId::new_random();
+        let t_user = TraceId::new_random();
+        let t_purge = TraceId::new_random();
+
+        let mut sp_where = make_test_span(t_where, "user_where", 1);
+        sp_where.name = "del_where_target".into();
+        sp_where.output_text = "uniquewheretoken_alpha".into();
+        sp_where.embedding = Some(basis_vec(1));
+
+        let mut sp_user = make_test_span(t_user, "del_user_target", 2);
+        sp_user.user_id = "user_gdpr_beta".into();
+        sp_user.output_text = "uniqueusertoken_beta".into();
+        sp_user.embedding = Some(basis_vec(2));
+
+        let mut sp_purge = make_test_span(t_purge, "del_purge_target", 3);
+        sp_purge.user_id = "user_purge_gamma".into();
+        sp_purge.output_text = "uniquepurgetoken_gamma".into();
+        sp_purge.embedding = Some(basis_vec(3));
+
+        db.ingest_spans(vec![sp_where, sp_user, sp_purge]).unwrap();
+        db.sync_secondary_indexes();
+        assert_eq!(db.search_vector_raw(&basis_vec(1), 1).unwrap()[0].trace_id, t_where);
+        assert_eq!(db.search_vector_raw(&basis_vec(2), 1).unwrap()[0].trace_id, t_user);
+        assert_eq!(db.search_vector_raw(&basis_vec(3), 1).unwrap()[0].trace_id, t_purge);
+
+        // Pause the indexer and enqueue a live embedding batch so any synchronous queue wait
+        // would stall indefinitely.
+        db.indexer.set_pause_all_for_test(true);
+        let mut backlog_sp = make_test_span(TraceId::new_random(), "backlog_emb", 4);
+        backlog_sp.embedding = Some(basis_vec(4));
+        db.ingest_span(backlog_sp).unwrap();
+
+        // 1. Voice, media asset, computer action, and streaming media chunk MUST NOT wait on the
+        // paused indexer or hold the engine lock across queue drains.
+        let t_mm = TraceId::new_random();
+        let voice_vec = basis_vec(10);
+        let chunk_vec = basis_vec(11);
+
+        let t0 = std::time::Instant::now();
+        let voice_turn = VoiceTurn {
+            turn_id: "turn_nonblock_1".into(),
+            session_id: "sess_nonblock".into(),
+            trace_id: t_mm,
+            user_id: "mm_user".into(),
+            spoken_text: "uniquevoicetoken_nonblock".into(),
+            embedding: Some(voice_vec.clone()),
+            ..VoiceTurn::default()
+        };
+        db.put_voice_turn(voice_turn).unwrap();
+        assert!(
+            t0.elapsed().as_millis() < 250,
+            "put_voice_turn stalled on paused async indexer: {:?}",
+            t0.elapsed()
+        );
+
+        let t1 = std::time::Instant::now();
+        let media_asset = crate::multimodal::MediaAsset {
+            asset_id: "asset_nonblock_1".into(),
+            trace_id: t_mm,
+            span_id: None,
+            user_id: "mm_user".into(),
+            step_index: 1,
+            timestamp_ns: 1_000,
+            modality: crate::multimodal::MediaModality::Screenshot,
+            mime_type: "image/png".into(),
+            blob_hash: Hash256::ZERO,
+            byte_len: 0,
+            width: Some(16),
+            height: Some(16),
+            duration_ms: None,
+            sample_rate_hz: None,
+            fps: None,
+            codec: "png".into(),
+            transcript: "uniquemediatoken_nonblock".into(),
+            caption: String::new(),
+            storage_tier: "hot".into(),
+            attributes: BTreeMap::new(),
+        };
+        db.put_media_blob(b"fakepngbytes", media_asset).unwrap();
+        assert!(
+            t1.elapsed().as_millis() < 250,
+            "put_media_blob stalled on paused async indexer: {:?}",
+            t1.elapsed()
+        );
+
+        let t2 = std::time::Instant::now();
+        let action = crate::multimodal::ComputerAction {
+            action_id: "act_nonblock_1".into(),
+            trace_id: t_mm,
+            span_id: None,
+            user_id: "mm_user".into(),
+            step_index: 2,
+            timestamp_ns: 2_000,
+            action_type: crate::multimodal::ComputerActionType::Click,
+            x: Some(10),
+            y: Some(20),
+            end_x: None,
+            end_y: None,
+            button: "left".into(),
+            text_input: "uniqueactiontoken_nonblock".into(),
+            key_combo: String::new(),
+            scroll_dx: 0,
+            scroll_dy: 0,
+            target_selector: "#submit".into(),
+            app_name: "browser".into(),
+            window_title: "checkout".into(),
+            url: "https://example.invalid".into(),
+            viewport_w: Some(1280),
+            viewport_h: Some(720),
+            before_media_id: None,
+            after_media_id: None,
+            audio_media_id: None,
+            latency_ms: 5.0,
+            succeeded: true,
+            attributes: BTreeMap::new(),
+        };
+        db.put_computer_action(action).unwrap();
+        assert!(
+            t2.elapsed().as_millis() < 250,
+            "put_computer_action stalled on paused async indexer: {:?}",
+            t2.elapsed()
+        );
+
+        let t3 = std::time::Instant::now();
+        db.create_media_track(crate::multimodal::MediaTrack {
+            track_id: "trk_nonblock_1".into(),
+            trace_id: t_mm,
+            session_id: "sess_nonblock".into(),
+            user_id: "mm_user".into(),
+            track_name: "audio".into(),
+            modality: "AUDIO".into(),
+            codec: "pcm16".into(),
+            sample_rate_hz: Some(16_000),
+            channels: Some(1),
+            width: None,
+            height: None,
+            fps: None,
+            start_ns: 1_000,
+            total_duration_ms: 0,
+            raw_bytes_total: 0,
+            stored_bytes_total: 0,
+            dedup_chunks: 0,
+            silence_chunks: 0,
+            delta_chunks: 0,
+            chunks: Vec::new(),
+            last_keyframe_hash: None,
+            last_keyframe_dhash: None,
+            attributes: BTreeMap::new(),
+        })
+        .unwrap();
+        db.append_media_chunk(
+            "trk_nonblock_1",
+            0,
+            100,
+            &[1u8; 64],
+            Some("uniquechunktoken_nonblock"),
+            Some(&chunk_vec),
+        )
+        .unwrap();
+        assert!(
+            t3.elapsed().as_millis() < 250,
+            "append_media_chunk stalled on paused async indexer: {:?}",
+            t3.elapsed()
+        );
+
+        // Explicit multimodal embeddings are immediately visible via PendingVectorTail even while
+        // the indexer remains paused.
+        assert_eq!(
+            db.search_vector_raw(&voice_vec, 1).unwrap()[0].trace_id,
+            t_mm
+        );
+        assert_eq!(
+            db.search_vector_raw(&chunk_vec, 1).unwrap()[0].trace_id,
+            t_mm
+        );
+
+        // Helper proving that while a delete/purge awaits off-lock `sync_barrier()`, concurrent
+        // engine write locks, span writes, voice writes, and SQL reads proceed immediately, AND
+        // vector search already hides the erased trace via pending-tail tombstones!
+        let verify_offlock_delete =
+            |label: &str,
+             check_sql: &str,
+             erased_trace: TraceId,
+             erased_vec: Vec<f32>,
+             run_delete: Box<dyn FnOnce(Arc<TrajectDb>) + Send>| {
+                assert_eq!(
+                    db.query(check_sql).unwrap().rows[0][0],
+                    JsonValue::Int(1),
+                    "{label}: target span must exist before delete"
+                );
+                db.indexer.set_pause_all_for_test(true);
+                let finished = Arc::new(AtomicBool::new(false));
+                let fin_w = Arc::clone(&finished);
+                let db_w = Arc::clone(&db);
+                let h = std::thread::spawn(move || {
+                    run_delete(db_w);
+                    fin_w.store(true, Ordering::Release);
+                });
+
+                // Wait until the delete commits under `DbInner::write()` and releases the lock.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    let r = db.query(check_sql).unwrap();
+                    if r.rows[0][0] == JsonValue::Int(0) {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{label}: timed out waiting for delete commit"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+
+                // Confirm the delete thread is still actively waiting in off-lock `sync_barrier()`.
+                assert!(
+                    !finished.load(Ordering::Acquire),
+                    "{label}: expected delete to wait on paused indexer off-lock"
+                );
+
+                // Prove `DbInner::write()`, span ingest, and voice writes are NOT blocked!
+                let t_lock = std::time::Instant::now();
+                {
+                    let _g = db.inner.write().unwrap();
+                }
+                assert!(
+                    t_lock.elapsed().as_millis() < 100,
+                    "{label}: DbInner::write() stalled during delete queue drain: {:?}",
+                    t_lock.elapsed()
+                );
+                let t_ing = std::time::Instant::now();
+                db.ingest_span(make_test_span(
+                    TraceId::new_random(),
+                    &format!("concurrent_{label}"),
+                    500,
+                ))
+                .unwrap();
+                assert!(
+                    t_ing.elapsed().as_millis() < 100,
+                    "{label}: concurrent span ingest stalled during delete queue drain: {:?}",
+                    t_ing.elapsed()
+                );
+                let t_vt = std::time::Instant::now();
+                db.put_voice_turn(VoiceTurn {
+                    turn_id: format!("vt_during_{label}"),
+                    session_id: "sess_nonblock".into(),
+                    trace_id: t_mm,
+                    user_id: "mm_user".into(),
+                    spoken_text: format!("voice during {label}"),
+                    ..VoiceTurn::default()
+                })
+                .unwrap();
+                assert!(
+                    t_vt.elapsed().as_millis() < 100,
+                    "{label}: concurrent voice write stalled during delete queue drain: {:?}",
+                    t_vt.elapsed()
+                );
+
+                // Even before the indexer unpauses, pending-tail tombstones hide erased vectors.
+                let pre_hits = db.search_vector_raw(&erased_vec, 5).unwrap();
+                assert!(
+                    pre_hits.iter().all(|hit| hit.trace_id != erased_trace),
+                    "{label}: erased trace leaked through pending tail before drain: {pre_hits:?}"
+                );
+
+                // Unpause and verify the delete completes and indexes are cleanly pruned.
+                db.indexer.set_pause_all_for_test(false);
+                h.join().unwrap();
+                assert!(finished.load(Ordering::Acquire));
+                let post_hits = db.search_vector_raw(&erased_vec, 5).unwrap();
+                assert!(
+                    post_hits.iter().all(|hit| hit.trace_id != erased_trace),
+                    "{label}: erased trace remained in HNSW after drain: {post_hits:?}"
+                );
+            };
+
+        verify_offlock_delete(
+            "delete_spans_where",
+            "SELECT COUNT(*) FROM spans WHERE name = 'del_where_target'",
+            t_where,
+            basis_vec(1),
+            Box::new(|d| {
+                d.query("DELETE FROM spans WHERE name = 'del_where_target'")
+                    .unwrap();
+            }),
+        );
+        verify_offlock_delete(
+            "delete_user_data",
+            "SELECT COUNT(*) FROM spans WHERE user_id = 'user_gdpr_beta'",
+            t_user,
+            basis_vec(2),
+            Box::new(|d| {
+                d.delete_user_data("user_gdpr_beta").unwrap();
+            }),
+        );
+        verify_offlock_delete(
+            "purge_trace",
+            &format!(
+                "SELECT COUNT(*) FROM spans WHERE trace_id = '{}'",
+                t_purge.to_hex()
+            ),
+            t_purge,
+            basis_vec(3),
+            Box::new(move |d| {
+                d.purge_trace(&t_purge).unwrap();
+            }),
+        );
+
+        // Verify all deleted fulltext tokens are gone and all surviving multimodal docs are indexed.
+        assert!(db.search_fulltext("uniquewheretoken_alpha", 5).unwrap().is_empty());
+        assert!(db.search_fulltext("uniqueusertoken_beta", 5).unwrap().is_empty());
+        assert!(db.search_fulltext("uniquepurgetoken_gamma", 5).unwrap().is_empty());
+        assert!(!db.search_fulltext("uniquevoicetoken_nonblock", 5).unwrap().is_empty());
+        assert!(!db.search_fulltext("uniquemediatoken_nonblock", 5).unwrap().is_empty());
+        assert!(!db.search_fulltext("uniqueactiontoken_nonblock", 5).unwrap().is_empty());
+        assert!(!db.search_fulltext("uniquechunktoken_nonblock", 5).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

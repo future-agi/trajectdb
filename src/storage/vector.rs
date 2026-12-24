@@ -273,6 +273,45 @@ impl Clone for ExactStatsCache {
     }
 }
 
+/// Off-lock pre-encoded HNSW node payload (`Sq8Vec` + `RaBitQCode` + adapted/exact vectors).
+#[derive(Debug, Clone)]
+pub struct PreparedHnswNode {
+    pub trace_id: TraceId,
+    pub span_id: SpanId,
+    pub dim: usize,
+    pub metric: DistanceMetric,
+    adapted_vec: Vec<f32>,
+    exact_vec: Vec<f32>,
+    vector: Sq8Vec,
+    rabitq: RaBitQCode,
+    is_zero_norm: bool,
+    level: usize,
+}
+
+/// Read-lock pre-linked HNSW node ready for fast short-write-lock insertion.
+#[derive(Debug, Clone)]
+pub struct PrelinkedHnswNode {
+    prepared: PreparedHnswNode,
+    neighbors: Vec<Vec<u32>>,
+    graph_generation: u64,
+}
+
+/// Deterministic exponential HNSW layer draw derived from `(trace_id, span_id)` so off-lock
+/// parallel node preparation needs no shared mutable RNG state.
+#[inline]
+fn deterministic_hnsw_level(trace_id: TraceId, span_id: SpanId, level_mult: f64) -> usize {
+    let mut z = u64::from_le_bytes(trace_id.0[0..8].try_into().unwrap())
+        ^ u64::from_le_bytes(trace_id.0[8..16].try_into().unwrap()).rotate_left(17)
+        ^ u64::from_le_bytes(span_id.0).rotate_left(31)
+        ^ 0x9e37_79b9_7f4a_7c15u64;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let u = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let u = u.clamp(1e-9, 1.0 - 1e-9);
+    ((-u.ln()) * level_mult).floor().clamp(0.0, 12.0) as usize
+}
+
 /// Arena-allocated HNSW vector index with SQ8 + 1-bit RaBitQ search codes and
 /// bit-exact lossless full-precision `f32` vector storage (`TV01` persistence).
 #[derive(Debug, Clone)]
@@ -297,6 +336,8 @@ pub struct HnswIndex {
     exact_vectors: Vec<f32>,
     /// Cached compressed byte count for `exact_vectors` (`TV01` frame length).
     exact_stats_cache: ExactStatsCache,
+    /// Monotonic structural generation incremented whenever existing node IDs are compacted/reset.
+    generation: u64,
 }
 
 impl HnswIndex {
@@ -320,7 +361,12 @@ impl HnswIndex {
             exact_start_node: 0,
             exact_vectors: Vec::new(),
             exact_stats_cache: ExactStatsCache::new(0, 0),
+            generation: 0,
         }
+    }
+
+    pub fn metric(&self) -> DistanceMetric {
+        self.metric
     }
 
     pub fn set_compression_profile(&mut self, profile: CompressionProfile) {
@@ -442,6 +488,314 @@ impl HnswIndex {
         };
         self.exact_stats_cache.set(elems, comp_bytes);
         (raw_bytes, comp_bytes)
+    }
+
+    /// Pre-encode a single vector off-lock (`adapt_to_dim`, `Sq8Vec`, `RaBitQCode`, exact copy,
+    /// and deterministic HNSW layer) without touching any index lock.
+    pub fn prepare_node_offlock(
+        dim: usize,
+        metric: DistanceMetric,
+        trace_id: TraceId,
+        span_id: SpanId,
+        raw_vec: &[f32],
+    ) -> PreparedHnswNode {
+        let dim = dim.max(1);
+        let adapted_vec = adapt_to_dim(raw_vec, dim, metric == DistanceMetric::Cosine);
+        let exact_vec = if raw_vec.len() == dim {
+            raw_vec.to_vec()
+        } else {
+            let mut adapted = vec![0.0f32; dim];
+            for (i, &val) in raw_vec.iter().enumerate() {
+                if val.is_finite() {
+                    adapted[i % dim] += val;
+                }
+            }
+            adapted
+        };
+        let is_zero_norm = vec_is_zero_norm(&adapted_vec);
+        let vector = Sq8Vec::encode(&adapted_vec);
+        let rabitq = RaBitQCode::encode(&adapted_vec);
+        let level_mult = 1.0 / 16.0_f64.ln();
+        let level = deterministic_hnsw_level(trace_id, span_id, level_mult);
+        PreparedHnswNode {
+            trace_id,
+            span_id,
+            dim,
+            metric,
+            adapted_vec,
+            exact_vec,
+            vector,
+            rabitq,
+            is_zero_norm,
+            level,
+        }
+    }
+
+    /// Read-only parallel neighbor discovery across up to 8 worker threads under `indexes.read()`,
+    /// so concurrent vector searches and SQL reads are never blocked during heavy HNSW indexing.
+    pub fn prelink_prepared_parallel(
+        &self,
+        prepared: Vec<PreparedHnswNode>,
+    ) -> Vec<PrelinkedHnswNode> {
+        if prepared.is_empty() {
+            return Vec::new();
+        }
+        let graph_gen = self.generation;
+        if self.nodes.len() < 32 || self.entry_point.is_none() {
+            return prepared
+                .into_iter()
+                .map(|p| PrelinkedHnswNode {
+                    prepared: p,
+                    neighbors: Vec::new(),
+                    graph_generation: graph_gen,
+                })
+                .collect();
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 8)
+            .min(prepared.len());
+        if workers <= 1 || prepared.len() < 4 {
+            return prepared
+                .into_iter()
+                .map(|p| {
+                    let neighbors = self.find_insert_neighbors_readonly(&p.adapted_vec, p.level);
+                    PrelinkedHnswNode {
+                        prepared: p,
+                        neighbors,
+                        graph_generation: graph_gen,
+                    }
+                })
+                .collect();
+        }
+
+        let chunk_size = prepared.len().div_ceil(workers);
+        let mut results: Vec<Vec<Vec<u32>>> = vec![Vec::new(); prepared.len()];
+        std::thread::scope(|s| {
+            let mut rest = results.as_mut_slice();
+            let mut offset = 0usize;
+            while offset < prepared.len() {
+                let take = chunk_size.min(prepared.len() - offset);
+                let in_slice = &prepared[offset..offset + take];
+                let (out_slice, tail) = rest.split_at_mut(take);
+                rest = tail;
+                offset += take;
+                s.spawn(move || {
+                    for (p, dst) in in_slice.iter().zip(out_slice.iter_mut()) {
+                        *dst = self.find_insert_neighbors_readonly(&p.adapted_vec, p.level);
+                    }
+                });
+            }
+        });
+        prepared
+            .into_iter()
+            .zip(results)
+            .map(|(p, neighbors)| PrelinkedHnswNode {
+                prepared: p,
+                neighbors,
+                graph_generation: graph_gen,
+            })
+            .collect()
+    }
+
+    fn find_insert_neighbors_readonly(&self, vec: &[f32], level: usize) -> Vec<Vec<u32>> {
+        let Some(mut curr_ep) = self.entry_point else {
+            return Vec::new();
+        };
+        let mut curr_dist = self.dist_to_node(vec, curr_ep);
+        for lc in (level + 1..=self.max_level).rev() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                if let Some(nbrs) = self.nodes[curr_ep as usize].neighbors.get(lc) {
+                    for &nbr in nbrs {
+                        let d = self.dist_to_node(vec, nbr);
+                        if d < curr_dist {
+                            curr_dist = d;
+                            curr_ep = nbr;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        let top_connect = level.min(self.max_level);
+        let mut out = vec![Vec::new(); top_connect + 1];
+        for lc in (0..=top_connect).rev() {
+            let candidates = self.search_layer(vec, curr_ep, self.ef_construction, lc, false);
+            let m_limit = if lc == 0 { self.m_max0 } else { self.m };
+            let mut selected: Vec<u32> = candidates
+                .iter()
+                .filter(|c| !self.deleted_nodes.contains(&c.id))
+                .take(m_limit)
+                .map(|c| c.id)
+                .collect();
+            if selected.is_empty() {
+                selected = candidates.iter().take(m_limit).map(|c| c.id).collect();
+            }
+            if let Some(first) = candidates.first() {
+                curr_ep = first.id;
+            }
+            out[lc] = selected;
+        }
+        out
+    }
+
+    /// Insert a single off-lock pre-encoded node (skips redundant SQ8/RaBitQ encoding).
+    pub fn insert_prepared(&mut self, prepared: PreparedHnswNode) -> u32 {
+        if prepared.dim != self.dim || prepared.metric != self.metric {
+            return self.insert(prepared.trace_id, prepared.span_id, &prepared.exact_vec);
+        }
+        if let Some(&existing) = self.lookup.get(&(prepared.trace_id, prepared.span_id)) {
+            return existing;
+        }
+        let id = self.nodes.len() as u32;
+        let level = prepared.level.min(12);
+        let vec = prepared.adapted_vec;
+        self.nodes.push(HnswNode {
+            trace_id: prepared.trace_id,
+            span_id: prepared.span_id,
+            vector: prepared.vector,
+            rabitq: prepared.rabitq,
+            is_zero_norm: prepared.is_zero_norm,
+            neighbors: vec![Vec::new(); level + 1],
+        });
+        self.exact_vectors.extend_from_slice(&prepared.exact_vec);
+        self.exact_stats_cache.set(0, 0);
+        self.lookup.insert((prepared.trace_id, prepared.span_id), id);
+
+        let Some(mut curr_ep) = self.entry_point else {
+            self.entry_point = Some(id);
+            self.max_level = level;
+            return id;
+        };
+
+        let mut curr_dist = self.dist_to_node(&vec, curr_ep);
+        for lc in (level + 1..=self.max_level).rev() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &nbr in &self.nodes[curr_ep as usize].neighbors[lc] {
+                    let d = self.dist_to_node(&vec, nbr);
+                    if d < curr_dist {
+                        curr_dist = d;
+                        curr_ep = nbr;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        let top_connect = level.min(self.max_level);
+        for lc in (0..=top_connect).rev() {
+            let candidates = self.search_layer(&vec, curr_ep, self.ef_construction, lc, false);
+            let m_limit = if lc == 0 { self.m_max0 } else { self.m };
+            let mut selected: Vec<u32> = candidates
+                .iter()
+                .filter(|c| c.id != id && !self.deleted_nodes.contains(&c.id))
+                .take(m_limit)
+                .map(|c| c.id)
+                .collect();
+            if selected.is_empty() {
+                selected = candidates
+                    .iter()
+                    .filter(|c| c.id != id)
+                    .take(m_limit)
+                    .map(|c| c.id)
+                    .collect();
+            }
+            if let Some(first) = candidates.first() {
+                curr_ep = first.id;
+            }
+            self.nodes[id as usize].neighbors[lc] = selected.clone();
+            for &nbr in &selected {
+                if !self.nodes[nbr as usize].neighbors[lc].contains(&id) {
+                    self.nodes[nbr as usize].neighbors[lc].push(id);
+                }
+                if self.nodes[nbr as usize].neighbors[lc].len() > m_limit {
+                    self.prune_neighbors(nbr, lc, m_limit);
+                }
+            }
+        }
+
+        if level > self.max_level {
+            self.max_level = level;
+            self.entry_point = Some(id);
+        }
+        id
+    }
+
+    /// Apply a chunk of read-lock pre-linked nodes under a brief write lock.
+    pub fn insert_prelinked_chunk(&mut self, chunk: Vec<PrelinkedHnswNode>) {
+        for item in chunk {
+            let p = item.prepared;
+            if p.dim != self.dim || p.metric != self.metric {
+                self.insert(p.trace_id, p.span_id, &p.exact_vec);
+                continue;
+            }
+            if self.lookup.contains_key(&(p.trace_id, p.span_id)) {
+                continue;
+            }
+            if item.neighbors.is_empty()
+                || item.graph_generation != self.generation
+                || self.entry_point.is_none()
+            {
+                self.insert_prepared(p);
+                continue;
+            }
+            let id = self.nodes.len() as u32;
+            let level = p.level.min(12);
+            self.nodes.push(HnswNode {
+                trace_id: p.trace_id,
+                span_id: p.span_id,
+                vector: p.vector,
+                rabitq: p.rabitq,
+                is_zero_norm: p.is_zero_norm,
+                neighbors: vec![Vec::new(); level + 1],
+            });
+            self.exact_vectors.extend_from_slice(&p.exact_vec);
+            self.exact_stats_cache.set(0, 0);
+            self.lookup.insert((p.trace_id, p.span_id), id);
+
+            let top_connect = level.min(self.max_level).min(item.neighbors.len().saturating_sub(1));
+            for lc in 0..=top_connect {
+                let m_limit = if lc == 0 { self.m_max0 } else { self.m };
+                let mut selected: Vec<u32> = Vec::with_capacity(item.neighbors[lc].len());
+                for &nbr in &item.neighbors[lc] {
+                    if nbr < id
+                        && !self.deleted_nodes.contains(&nbr)
+                        && lc < self.nodes[nbr as usize].neighbors.len()
+                        && !selected.contains(&nbr)
+                    {
+                        selected.push(nbr);
+                        if selected.len() >= m_limit {
+                            break;
+                        }
+                    }
+                }
+                if selected.is_empty()
+                    && let Some(ep) = self.entry_point
+                    && ep < id
+                    && lc < self.nodes[ep as usize].neighbors.len()
+                {
+                    selected.push(ep);
+                }
+                self.nodes[id as usize].neighbors[lc] = selected.clone();
+                for &nbr in &selected {
+                    if !self.nodes[nbr as usize].neighbors[lc].contains(&id) {
+                        self.nodes[nbr as usize].neighbors[lc].push(id);
+                    }
+                    if self.nodes[nbr as usize].neighbors[lc].len() > m_limit {
+                        self.prune_neighbors(nbr, lc, m_limit);
+                    }
+                }
+            }
+            if level > self.max_level {
+                self.max_level = level;
+                self.entry_point = Some(id);
+            }
+        }
     }
 
     /// Insert a vector for `(trace_id, span_id)`. Preserves exact `f32` bits when `raw_vec.len() == dim`
@@ -1301,6 +1655,44 @@ fn adapt_to_dim(raw: &[f32], dim: usize, normalize: bool) -> Vec<f32> {
 
 fn distance_sq8(a: &[f32], b: &Sq8Vec, metric: DistanceMetric) -> f32 {
     crate::query::simd::simd_sq8_distance(a, &b.codes, b.min, b.scale, metric as u8)
+}
+
+/// Compute `(distance, similarity)` between two equal-dimension vectors under `metric`.
+/// Returns `None` for cosine metric when either vector has zero or non-finite L2 norm.
+pub fn exact_distance_and_similarity(
+    query: &[f32],
+    target: &[f32],
+    metric: DistanceMetric,
+) -> Option<(f32, f32)> {
+    if query.len() != target.len() || query.is_empty() {
+        return None;
+    }
+    match metric {
+        DistanceMetric::Cosine => {
+            if vec_is_zero_norm(query) || vec_is_zero_norm(target) {
+                return None;
+            }
+            let sim = cosine_similarity(query, target).clamp(-1.0, 1.0);
+            let dist = (1.0 - sim).max(0.0);
+            Some((dist, sim))
+        }
+        DistanceMetric::L2 => {
+            let mut sum = 0.0f32;
+            for (&a, &b) in query.iter().zip(target.iter()) {
+                let d = a - b;
+                sum += d * d;
+            }
+            let dist = sum.sqrt();
+            Some((dist, 1.0 / (1.0 + dist)))
+        }
+        DistanceMetric::Dot => {
+            let mut dot = 0.0f32;
+            for (&a, &b) in query.iter().zip(target.iter()) {
+                dot += a * b;
+            }
+            Some((-dot, dot))
+        }
+    }
 }
 
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {

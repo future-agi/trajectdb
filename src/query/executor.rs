@@ -40897,9 +40897,16 @@ fn execute_select_leaf_inner(
     // Keep the previous index-only behavior for tables without span payloads.
     let index_only_vectors = ranking.is_none() && !all_hints.vector_queries.is_empty();
     if !all_hints.fulltext_queries.is_empty() || index_only_vectors {
-        // Ensure any in-flight async secondary indexing batches have settled before checking
-        // completeness (`TRA-11`).
-        guard.indexer.sync_barrier();
+        // Release `db.inner.read()` before waiting on the async index queue so waiting writers
+        // never stall behind a fulltext or index-only vector barrier.
+        drop(zms);
+        drop(guard);
+        db.sync_secondary_indexes();
+        guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        plan.segments_total = guard.columnar.segments.len();
         let lww_dedup_ft = guard.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
         let corpus_rows_ft = (guard.columnar.total_rows() as u64)
             .saturating_add(guard.total_memtable_len() as u64);
@@ -130516,13 +130523,12 @@ fn try_execute_cbo_hybrid_search(
         ft_is_complete,
         plan,
     ) = {
+        // Drain in-flight async secondary indexing OFF-LOCK before acquiring `db.inner.read()`.
+        db.sync_secondary_indexes();
         let guard = db
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-
-        // Ensure in-flight async secondary indexing has completed before checking BM25 coverage (`TRA-11`).
-        guard.indexer.sync_barrier();
 
         let zms: Vec<_> = guard.columnar.segments.iter().map(|s| &s.zonemap).collect();
         let seg_rows: u64 = zms.iter().map(|z| z.row_count as u64).sum();
