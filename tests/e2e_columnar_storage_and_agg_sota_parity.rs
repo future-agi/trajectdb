@@ -2010,6 +2010,86 @@ fn variant_out_of_range_mixed_list_and_single_node_migration_parity() {
 }
 
 #[test]
+fn from_column_aliases_extra_columns_preserves_span_row_level_filter() {
+    let dir = temp_dir("from_col_aliases_extra_span_rls");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE t_extra_rls (a Int64, b String) ENGINE = MergeTree ORDER BY a")
+        .unwrap();
+    db.query("CREATE ROLE reader_a").unwrap();
+    db.query("GRANT SELECT ON t_extra_rls TO reader_a").unwrap();
+    db.query("CREATE POLICY pol_a ON spans FOR reader_a USING (project_id = 'tenant_a')")
+        .unwrap();
+
+    let mk_row = |a: i64, b: &str, tenant: &str| {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("a".to_string(), JsonValue::Int(a));
+        m.insert("b".to_string(), JsonValue::String(b.to_string()));
+        m.insert("project_id".to_string(), JsonValue::String(tenant.to_string()));
+        m
+    };
+    db.custom_tables()
+        .insert_rows(
+            "t_extra_rls",
+            vec![
+                mk_row(1, "a1", "tenant_a"),
+                mk_row(2, "b1", "tenant_b"),
+                mk_row(3, "a2", "tenant_a"),
+                mk_row(4, "b2", "tenant_b"),
+            ],
+        )
+        .unwrap();
+
+    let expected = vec![
+        vec![JsonValue::Int(1), JsonValue::String("a1".into())],
+        vec![JsonValue::Int(3), JsonValue::String("a2".into())],
+    ];
+    for phase in ["memtable", "flushed"] {
+        let res = db
+            .query_as_role(
+                "SELECT x, y FROM t_extra_rls AS u(x, y) ORDER BY x",
+                Some("reader_a"),
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows, expected,
+            "{phase}: aliased select must apply span row-level filter on undeclared extra column"
+        );
+
+        let lim = db
+            .query_as_role(
+                "SELECT x, y FROM t_extra_rls AS u(x, y) ORDER BY x LIMIT 10",
+                Some("reader_a"),
+            )
+            .unwrap();
+        assert_eq!(
+            lim.rows, expected,
+            "{phase}: aliased LIMIT select must apply span row-level filter on undeclared extra column"
+        );
+
+        let cnt = db
+            .query_as_role(
+                "SELECT count() FROM t_extra_rls AS u(x, y)",
+                Some("reader_a"),
+            )
+            .unwrap();
+        assert_eq!(
+            cnt.rows,
+            vec![vec![JsonValue::Int(2)]],
+            "{phase}: aliased COUNT(*) must count only rows matching span row-level filter"
+        );
+
+        if phase == "memtable" {
+            db.custom_tables().flush_table("t_extra_rls").unwrap();
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn from_column_aliases_extra_columns_limit_and_count_star_parity() {
     use trajectdb::storage::custom_tables::{
         CustomColDef, CustomColType, CustomRow, CustomTableEngine, CustomTableSchema,

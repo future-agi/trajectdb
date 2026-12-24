@@ -47579,9 +47579,9 @@ fn execute_select_leaf_inner(
                     plan.segments_pruned = pruned;
                     plan.segments_scanned = scanned;
                 }
+                let mut extra_cols: BTreeSet<String> = BTreeSet::new();
                 if schema.allow_extra_columns {
                     let declared: HashSet<String> = cols.iter().cloned().collect();
-                    let mut extra_cols: BTreeSet<String> = BTreeSet::new();
                     for row in &rows {
                         for k in row.keys() {
                             if !declared.contains(k) && !k.starts_with("__trajectdb_") {
@@ -47600,13 +47600,16 @@ fn execute_select_leaf_inner(
                             || stmt.from_column_aliases.is_empty()
                             || stmt.from_column_aliases.len() != cols.len()
                         {
-                            cols.extend(extra_cols);
+                            cols.extend(extra_cols.iter().cloned());
                         }
                     }
                 }
                 if !caller_id.is_admin && !span_rls_policies.is_empty() {
-                    let col_set: HashSet<String> =
-                        cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                    let col_set: HashSet<String> = cols
+                        .iter()
+                        .chain(extra_cols.iter())
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect();
                     let applicable: Vec<&RlsPolicy> = span_rls_policies
                         .iter()
                         .filter(|p| col_set.contains(&p.filter_column.to_ascii_lowercase()))
