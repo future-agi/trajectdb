@@ -1419,7 +1419,7 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
     }
     assert_eq!(sj_col_maps.len(), NUM_SEGS);
 
-    // 1. Cold remote Q84 self-join (`a.TraceId != ''`)!
+    // 1. Cold remote Q84 self-join (`a.TraceId != ''`) with single-term `matchPhrase` (zero Body GETs)!
     {
         let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
         let res = db
@@ -1427,7 +1427,7 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
                 "SELECT count(DISTINCT a.TraceId) \
                  FROM otel_sj a JOIN otel_sj b ON a.TraceId = b.TraceId \
                  WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
-                 AND hasAllTokens(a.Body, ['failed']) AND b.ServiceName = 'payment'",
+                 AND matchPhrase(a.Body, 'failed') AND b.ServiceName = 'payment'",
             )
             .unwrap();
         let io = counting.snapshot();
@@ -1548,6 +1548,32 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
             upper_res.rows[0][0].as_i64(),
             Some(0),
             "case-sensitive Q84 hasToken(a.Body, 'FAILED') must not match lowercase 'failed'"
+        );
+        let all_lower_res = db
+            .query(
+                "SELECT count(DISTINCT a.TraceId) \
+                 FROM otel_sj a JOIN otel_sj b ON a.TraceId = b.TraceId \
+                 WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
+                 AND hasAllTokens(a.Body, ['failed']) AND b.ServiceName = 'payment'",
+            )
+            .unwrap();
+        assert_eq!(
+            all_lower_res.rows[0][0].as_i64(),
+            Some(expected_cnt),
+            "case-sensitive Q84 hasAllTokens(a.Body, ['failed']) must match exact-case 'failed'"
+        );
+        let all_upper_res = db
+            .query(
+                "SELECT count(DISTINCT a.TraceId) \
+                 FROM otel_sj a JOIN otel_sj b ON a.TraceId = b.TraceId \
+                 WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
+                 AND hasAllTokens(a.Body, ['FAILED']) AND b.ServiceName = 'payment'",
+            )
+            .unwrap();
+        assert_eq!(
+            all_upper_res.rows[0][0].as_i64(),
+            Some(0),
+            "case-sensitive Q84 hasAllTokens(a.Body, ['FAILED']) must not match lowercase 'failed'"
         );
     }
 

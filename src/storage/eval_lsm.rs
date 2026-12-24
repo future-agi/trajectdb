@@ -445,6 +445,18 @@ impl SstScoreRollup {
 type TopByCreatedEntry =
     std::cmp::Reverse<(u64, std::cmp::Reverse<String>, std::cmp::Reverse<String>)>;
 
+#[inline]
+fn check_score_deadline(deadline: Option<std::time::Instant>) -> Result<()> {
+    if let Some(dl) = deadline
+        && std::time::Instant::now() >= dl
+    {
+        return Err(DbError::Timeout(
+            "query exceeded max_query_ms deadline during execution".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Bounded result set of [`EvalLsmStore::query_scores_top_by_created_desc`]: the best `limit`
 /// winners by `created_ns DESC, score_id ASC`, then score key ascending so that ties resolve
 /// the same way whatever order the sources are read in, plus the score keys already resolved.
@@ -3627,10 +3639,22 @@ impl EvalLsmStore {
         full_prefix: String,
         score_filter: Option<&EvalScoreFilter>,
     ) -> Result<BTreeMap<String, LsmEntry>> {
+        self.merged_prefix_until(full_prefix, score_filter, None)
+    }
+
+    fn merged_prefix_until(
+        &self,
+        full_prefix: String,
+        score_filter: Option<&EvalScoreFilter>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<BTreeMap<String, LsmEntry>> {
+        check_score_deadline(deadline)?;
         let mut merged: BTreeMap<String, LsmEntry> = BTreeMap::new();
+        let mut visited = 0usize;
 
         // Read SSTables (oldest to newest; version_ns resolves LWW accurately)
         for sst in &self.ssts {
+            check_score_deadline(deadline)?;
             if !sst.max_key.is_empty() && sst.max_key < full_prefix {
                 continue;
             }
@@ -3645,12 +3669,36 @@ impl EvalLsmStore {
             {
                 continue;
             }
-            for (k, entry) in read_sst_prefix(sst, &full_prefix, self.key_ring.as_ref())? {
-                if k.starts_with(&full_prefix) {
-                    match merged.get(&k) {
-                        Some(curr) if curr.version_ns > entry.version_ns => {}
-                        _ => {
-                            merged.insert(k, entry);
+            if deadline.is_some() {
+                visit_sst_prefix_streaming(
+                    sst,
+                    &full_prefix,
+                    self.key_ring.as_ref(),
+                    |k, entry| {
+                        visited += 1;
+                        if visited.is_multiple_of(1024) {
+                            check_score_deadline(deadline)?;
+                        }
+                        if !k.starts_with(&full_prefix) {
+                            return Ok(k.as_str() < full_prefix.as_str());
+                        }
+                        match merged.get(&k) {
+                            Some(curr) if curr.version_ns > entry.version_ns => {}
+                            _ => {
+                                merged.insert(k, entry);
+                            }
+                        }
+                        Ok(true)
+                    },
+                )?;
+            } else {
+                for (k, entry) in read_sst_prefix(sst, &full_prefix, self.key_ring.as_ref())? {
+                    if k.starts_with(&full_prefix) {
+                        match merged.get(&k) {
+                            Some(curr) if curr.version_ns > entry.version_ns => {}
+                            _ => {
+                                merged.insert(k, entry);
+                            }
                         }
                     }
                 }
@@ -3659,6 +3707,10 @@ impl EvalLsmStore {
 
         // Overlay active memtable
         for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+            visited += 1;
+            if visited.is_multiple_of(1024) {
+                check_score_deadline(deadline)?;
+            }
             if !k.starts_with(&full_prefix) {
                 break;
             }
@@ -4592,15 +4644,16 @@ impl EvalLsmStore {
         self.query_scores_filtered_until(filter, None)
     }
 
-    /// [`Self::query_scores_filtered`] with a query deadline. The bounded-memory disk fallback
-    /// stops with `DbError::Timeout` once `deadline` passes: between SSTs, on every winner point
-    /// lookup and every 1,024 streamed entries. The fast paths and the warm hot-cache paths do
-    /// not read SSTs and are unchanged.
+    /// [`Self::query_scores_filtered`] with a query deadline. Cold `trace_id` seeks, cold
+    /// `ORDER BY created_ns DESC LIMIT` scans, hot-cache builds, and the bounded-memory disk
+    /// fallback all stop with `DbError::Timeout` once `deadline` passes: at entry, before each
+    /// SST, on every candidate winner point lookup, and every 1,024 streamed or decoded entries.
     pub fn query_scores_filtered_until(
         &self,
         filter: &EvalScoreFilter,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<EvalScore>> {
+        check_score_deadline(deadline)?;
         if filter.limit == Some(0) || filter.is_statically_empty() {
             return Ok(Vec::new());
         }
@@ -4617,7 +4670,7 @@ impl EvalLsmStore {
             if let Some(hot) = cached {
                 return Ok(hot.query(filter));
             }
-            return self.query_scores_by_trace_cold(filter);
+            return self.query_scores_by_trace_cold_until(filter, deadline);
         }
 
         // Fast Path B: Check if all SSTs + memtable are statically pruned before touching disk!
@@ -4639,7 +4692,7 @@ impl EvalLsmStore {
             if let Some(hot) = cached {
                 return Ok(hot.query(filter));
             }
-            return self.query_scores_top_by_created_desc(filter, limit);
+            return self.query_scores_top_by_created_desc_until(filter, limit, deadline);
         }
 
         // For sparse lookups (experiment-scoped scores or human annotations), use the hot cache
@@ -4654,7 +4707,7 @@ impl EvalLsmStore {
             if let Some(hot) = cached {
                 return Ok(hot.query(filter));
             }
-        } else if let Some(hot) = self.get_or_build_hot_score_index()? {
+        } else if let Some(hot) = self.get_or_build_hot_score_index_until(deadline)? {
             return Ok(hot.query(filter));
         }
 
@@ -4693,17 +4746,28 @@ impl EvalLsmStore {
     /// [`Self::read_top_candidates`]); deleted winners never count, and winners are ranked by
     /// their own `created_ns`. The read stops before the first SST whose highest `created_ns` is
     /// below the `limit`-th result held so far.
+    #[allow(dead_code)]
     fn query_scores_top_by_created_desc(
         &self,
         filter: &EvalScoreFilter,
         limit: usize,
     ) -> Result<Vec<EvalScore>> {
+        self.query_scores_top_by_created_desc_until(filter, limit, None)
+    }
+
+    fn query_scores_top_by_created_desc_until(
+        &self,
+        filter: &EvalScoreFilter,
+        limit: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<EvalScore>> {
+        check_score_deadline(deadline)?;
         if limit == 0 {
             return Ok(Vec::new());
         }
         let mut top = TopByCreatedDesc::new(limit);
 
-        self.read_top_candidates(&mut top, filter, TopCandidateSource::Memtable)?;
+        self.read_top_candidates(&mut top, filter, TopCandidateSource::Memtable, deadline)?;
 
         let mut order: Vec<(u64, usize)> = Vec::new();
         for (idx, sst) in self.ssts.iter().enumerate() {
@@ -4720,11 +4784,17 @@ impl EvalLsmStore {
         order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
 
         for (newest, idx) in order {
+            check_score_deadline(deadline)?;
             // Ties at the boundary break on `score_id`, so stop only when strictly below it.
             if top.below_floor(newest) {
                 break;
             }
-            self.read_top_candidates(&mut top, filter, TopCandidateSource::Sst(&self.ssts[idx]))?;
+            self.read_top_candidates(
+                &mut top,
+                filter,
+                TopCandidateSource::Sst(&self.ssts[idx]),
+                deadline,
+            )?;
         }
 
         note_score_entries_buffered(top.resolved.len() as u64);
@@ -4736,11 +4806,18 @@ impl EvalLsmStore {
     fn visit_top_candidate_source(
         &self,
         source: TopCandidateSource<'_>,
+        deadline: Option<std::time::Instant>,
         mut on_entry: impl FnMut(&str, &LsmEntry) -> Result<()>,
     ) -> Result<()> {
+        check_score_deadline(deadline)?;
+        let mut visited = 0usize;
         match source {
             TopCandidateSource::Memtable => {
                 for (k, entry) in self.memtable.range(SCORE_NS_PREFIX.to_string()..) {
+                    visited += 1;
+                    if visited.is_multiple_of(1024) {
+                        check_score_deadline(deadline)?;
+                    }
                     if !k.starts_with(SCORE_NS_PREFIX) {
                         break;
                     }
@@ -4753,6 +4830,10 @@ impl EvalLsmStore {
                 SCORE_NS_PREFIX,
                 self.key_ring.as_ref(),
                 |k, entry| {
+                    visited += 1;
+                    if visited.is_multiple_of(1024) {
+                        check_score_deadline(deadline)?;
+                    }
                     if !k.starts_with(SCORE_NS_PREFIX) {
                         // Keys before the prefix are skipped; the first key after it ends the read.
                         return Ok(k.as_str() < SCORE_NS_PREFIX);
@@ -4784,14 +4865,16 @@ impl EvalLsmStore {
         top: &mut TopByCreatedDesc,
         filter: &EvalScoreFilter,
         source: TopCandidateSource<'_>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<()> {
+        check_score_deadline(deadline)?;
         let limit = top.limit;
         // Min-heap on `(created_ns, key)`: its top is the weakest kept entry.
         let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, String)>> =
             std::collections::BinaryHeap::with_capacity(limit.min(1024) + 1);
         // Highest `created_ns` among the entries dropped from the heap.
         let mut best_dropped: Option<u64> = None;
-        self.visit_top_candidate_source(source, |key, entry| {
+        self.visit_top_candidate_source(source, deadline, |key, entry| {
             if entry.deleted
                 || top.resolved.contains(key)
                 || !raw_score_payload_may_match_filter(&entry.payload, filter)
@@ -4800,7 +4883,7 @@ impl EvalLsmStore {
             }
             let Some(created_ns) = extract_score_meta_from_bin(&entry.payload).map(|m| m.created_ns)
             else {
-                return self.resolve_top_candidate(top, filter, key);
+                return self.resolve_top_candidate(top, filter, key, deadline);
             };
             if top.below_floor(created_ns) {
                 return Ok(());
@@ -4827,10 +4910,11 @@ impl EvalLsmStore {
             .last()
             .map(|std::cmp::Reverse((ns, key))| (*ns, key.clone()));
         for std::cmp::Reverse((created_ns, key)) in kept {
+            check_score_deadline(deadline)?;
             if top.below_floor(created_ns) {
                 break;
             }
-            self.resolve_top_candidate(top, filter, &key)?;
+            self.resolve_top_candidate(top, filter, &key, deadline)?;
         }
         let (Some(dropped_ns), Some((cutoff_ns, cutoff_key))) = (best_dropped, cutoff) else {
             return Ok(());
@@ -4838,7 +4922,7 @@ impl EvalLsmStore {
         if top.below_floor(dropped_ns) {
             return Ok(());
         }
-        self.visit_top_candidate_source(source, |key, entry| {
+        self.visit_top_candidate_source(source, deadline, |key, entry| {
             if entry.deleted
                 || top.resolved.contains(key)
                 || !raw_score_payload_may_match_filter(&entry.payload, filter)
@@ -4851,7 +4935,7 @@ impl EvalLsmStore {
             {
                 return Ok(());
             }
-            self.resolve_top_candidate(top, filter, key)
+            self.resolve_top_candidate(top, filter, key, deadline)
         })
     }
 
@@ -4862,7 +4946,9 @@ impl EvalLsmStore {
         top: &mut TopByCreatedDesc,
         filter: &EvalScoreFilter,
         key: &str,
+        deadline: Option<std::time::Instant>,
     ) -> Result<()> {
+        check_score_deadline(deadline)?;
         if !top.resolved.insert(key.to_string()) {
             return Ok(());
         }
@@ -4892,10 +4978,25 @@ impl EvalLsmStore {
     /// Zero-clone streaming visitor over all live `EvalScore` entries matching `filter`.
     /// Avoids allocating/cloning a `Vec<EvalScore>` when callers compute custom aggregations
     /// or projections (e.g. `GROUP BY name`, `GROUP BY toStartOfHour(created_at)`).
-    pub fn for_each_score_filtered<F>(&self, filter: &EvalScoreFilter, mut f: F) -> Result<()>
+    pub fn for_each_score_filtered<F>(&self, filter: &EvalScoreFilter, f: F) -> Result<()>
     where
         F: FnMut(&EvalScore),
     {
+        self.for_each_score_filtered_until(filter, None, f)
+    }
+
+    /// [`Self::for_each_score_filtered`] with a query deadline enforced across cold trace seeks,
+    /// hot-cache construction, and disk streaming.
+    pub fn for_each_score_filtered_until<F>(
+        &self,
+        filter: &EvalScoreFilter,
+        deadline: Option<std::time::Instant>,
+        mut f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&EvalScore),
+    {
+        check_score_deadline(deadline)?;
         if filter.limit == Some(0) || filter.is_statically_empty() {
             return Ok(());
         }
@@ -4910,7 +5011,7 @@ impl EvalLsmStore {
                 hot.for_each(filter, f);
                 return Ok(());
             }
-            let scores = self.query_scores_by_trace_cold(filter)?;
+            let scores = self.query_scores_by_trace_cold_until(filter, deadline)?;
             for sc in &scores {
                 f(sc);
             }
@@ -4921,12 +5022,12 @@ impl EvalLsmStore {
             return Ok(());
         }
 
-        if let Some(hot) = self.get_or_build_hot_score_index()? {
+        if let Some(hot) = self.get_or_build_hot_score_index_until(deadline)? {
             hot.for_each(filter, f);
             return Ok(());
         }
 
-        self.for_each_score_filtered_disk(filter, f)
+        self.for_each_score_filtered_disk_until(filter, deadline, f)
     }
 
     /// Streams experiment-scoped scores for a target `metric` with metric pushdown and
@@ -5413,6 +5514,18 @@ impl EvalLsmStore {
         filter: &EvalScoreFilter,
         group_by: EvalScoreGroupBy,
     ) -> Result<Vec<EvalScoreGroupAgg>> {
+        self.aggregate_scores_filtered_until(filter, group_by, None)
+    }
+
+    /// [`Self::aggregate_scores_filtered`] with a query deadline enforced across cold trace
+    /// seeks, hot-cache builds, disjoint SST streaming, and disk streaming.
+    pub fn aggregate_scores_filtered_until(
+        &self,
+        filter: &EvalScoreFilter,
+        group_by: EvalScoreGroupBy,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<EvalScoreGroupAgg>> {
+        check_score_deadline(deadline)?;
         if filter.is_statically_empty() || self.all_sources_pruned_by_zonemap(filter) {
             return Ok(empty_score_agg_result(group_by));
         }
@@ -5437,17 +5550,17 @@ impl EvalLsmStore {
             scan_filter.limit = None;
             scan_filter.desc_created_at = false;
             if self.is_disjoint_compacted_scores() {
-                self.aggregate_scores_disjoint_streaming(&scan_filter, &mut acc)?;
+                self.aggregate_scores_disjoint_streaming(&scan_filter, &mut acc, deadline)?;
                 return Ok(acc.finalize());
             }
-            let scores = self.query_scores_by_trace_cold(&scan_filter)?;
+            let scores = self.query_scores_by_trace_cold_until(&scan_filter, deadline)?;
             for sc in &scores {
                 acc.add_score(sc);
             }
             return Ok(acc.finalize());
         }
 
-        if let Some(hot) = self.get_or_build_hot_score_index()? {
+        if let Some(hot) = self.get_or_build_hot_score_index_until(deadline)? {
             return Ok(hot.aggregate(filter, group_by));
         }
 
@@ -5456,10 +5569,10 @@ impl EvalLsmStore {
         scan_filter.limit = None;
         scan_filter.desc_created_at = false;
         if self.is_disjoint_compacted_scores() {
-            self.aggregate_scores_disjoint_streaming(&scan_filter, &mut acc)?;
+            self.aggregate_scores_disjoint_streaming(&scan_filter, &mut acc, deadline)?;
             return Ok(acc.finalize());
         }
-        self.for_each_score_filtered_disk(&scan_filter, |sc| {
+        self.for_each_score_filtered_disk_until(&scan_filter, deadline, |sc| {
             acc.add_score(sc);
         })?;
         Ok(acc.finalize())
@@ -5478,12 +5591,16 @@ impl EvalLsmStore {
         &self,
         filter: &EvalScoreFilter,
         acc: &mut ScoreAggAccumulator,
+        deadline: Option<std::time::Instant>,
     ) -> Result<()> {
+        check_score_deadline(deadline)?;
         let full_prefix = match filter.trace_id {
             Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
             None => SCORE_NS_PREFIX.to_string(),
         };
+        let mut visited = 0usize;
         for sst in &self.ssts {
+            check_score_deadline(deadline)?;
             if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
                 continue;
             }
@@ -5508,6 +5625,10 @@ impl EvalLsmStore {
                 &full_prefix,
                 self.key_ring.as_ref(),
                 |k, deleted, payload| {
+                    visited += 1;
+                    if visited.is_multiple_of(1024) {
+                        check_score_deadline(deadline)?;
+                    }
                     if deleted || !k.starts_with(&full_prefix) {
                         return Ok(true);
                     }
@@ -5806,7 +5927,16 @@ impl EvalLsmStore {
         true
     }
 
+    #[allow(dead_code)]
     fn get_or_build_hot_score_index(&self) -> Result<Option<Arc<ScoreHotIndex>>> {
+        self.get_or_build_hot_score_index_until(None)
+    }
+
+    fn get_or_build_hot_score_index_until(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<Arc<ScoreHotIndex>>> {
+        check_score_deadline(deadline)?;
         if let Ok(guard) = self.hot_score_cache.read()
             && let Some(ref hot) = *guard
         {
@@ -5824,7 +5954,7 @@ impl EvalLsmStore {
         }
         let mut live_scores = Vec::with_capacity(self.estimated_score_count().min(65_536));
         let empty_filter = EvalScoreFilter::default();
-        self.for_each_score_filtered_disk(&empty_filter, |sc| {
+        self.for_each_score_filtered_disk_until(&empty_filter, deadline, |sc| {
             live_scores.push(sc.clone());
         })?;
         if live_scores.len() > MAX_HOT_SCORE_CACHE_ENTRIES {
@@ -5839,14 +5969,27 @@ impl EvalLsmStore {
     /// prunes SSTs via key range + `trace_id_bloom`, opens each surviving SST ONCE,
     /// binary searches `sst.blocks` for `1:{tid_hex}:`, and resolves LWW over only
     /// that single trace's entries!
+    #[allow(dead_code)]
     fn query_scores_by_trace_cold(&self, filter: &EvalScoreFilter) -> Result<Vec<EvalScore>> {
+        self.query_scores_by_trace_cold_until(filter, None)
+    }
+
+    fn query_scores_by_trace_cold_until(
+        &self,
+        filter: &EvalScoreFilter,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<EvalScore>> {
+        check_score_deadline(deadline)?;
         let Some(tid) = filter.trace_id else {
             return Ok(Vec::new());
         };
         let full_prefix = format!("{SCORE_NS_PREFIX}{}:", tid.to_hex());
-        let merged = self.merged_prefix(full_prefix, Some(filter))?;
+        let merged = self.merged_prefix_until(full_prefix, Some(filter), deadline)?;
         let mut out = Vec::new();
-        for (_, entry) in merged {
+        for (idx, (_, entry)) in merged.into_iter().enumerate() {
+            if idx.is_multiple_of(1024) {
+                check_score_deadline(deadline)?;
+            }
             if entry.deleted {
                 continue;
             }
@@ -5880,6 +6023,7 @@ impl EvalLsmStore {
 
     /// Disk-streaming filtered score visitor with zone-map pruning, single-file-handle
     /// sequential block I/O, and zero-`BTreeMap` streaming on disjoint compacted L1 runs.
+    #[allow(dead_code)]
     fn for_each_score_filtered_disk<F>(&self, filter: &EvalScoreFilter, f: F) -> Result<()>
     where
         F: FnMut(&EvalScore),
@@ -6286,13 +6430,13 @@ impl EvalLsmStore {
     pub(crate) fn put_sensor_frame_with_marker(
         &mut self,
         frame: &SensorFrame,
-        nan_positional: bool,
+        mode: crate::robotics::SensorFrameCodecMode,
     ) -> Result<()> {
         self.put_raw(
             LsmNamespace::SensorFrame,
             &frame.lsm_key(),
             frame.timestamp_ns,
-            frame.encode_bin_with_marker(nan_positional),
+            frame.encode_bin_with_marker(mode),
         )
     }
 

@@ -1772,6 +1772,9 @@ pub struct ColumnarSegment {
     /// Cached exact distinct `(trace_id, user_id, conversation_id)` summary keyed by `.tdv`
     /// deleted row count so `/metrics` and `stats()` stay O(1)-I/O at >16 segments and cold tier.
     cardinality_cache: Arc<RwLock<Option<Arc<SegmentCardinalitySummary>>>>,
+    /// Lazily-cached unfinished-span presence flag for legacy segments written without an
+    /// explicit `has_unfinished_spans` / `no_unfinished_spans` footer marker.
+    unfinished_spans_cache: Arc<std::sync::OnceLock<bool>>,
 }
 
 impl std::fmt::Debug for ColumnarSegment {
@@ -3127,6 +3130,15 @@ impl ColumnarSegment {
         if zonemap.unique_attr_keys != 0 {
             sections.push(("typed_attr_values".into(), vec![1]));
         }
+        // Record exact unfinished-span presence in the footer directory so finished JSON-ingested
+        // segments (which carry `ATTR_PARTIAL_MASK` with `BIT_END_NS` set) keep vectorized fast
+        // paths active with zero extra I/O on both hot and cold remote segments.
+        let any_unfinished_spans = spans_in.iter().any(|s| s.is_unfinished());
+        if any_unfinished_spans {
+            sections.push(("has_unfinished_spans".into(), vec![1]));
+        } else {
+            sections.push(("no_unfinished_spans".into(), vec![1]));
+        }
         sections.extend(rg_sections);
 
         let uses_zstd_section = sections.iter().any(|(name, raw_bytes)| {
@@ -3307,6 +3319,7 @@ impl ColumnarSegment {
             sa02_dir: sa02_dir_arc,
             granule_marks_cache: gm_cache,
             cardinality_cache: Arc::new(RwLock::new(Some(init_cardinality))),
+            unfinished_spans_cache: Arc::new(std::sync::OnceLock::from(any_unfinished_spans)),
         };
         Ok((seg, order))
     }
@@ -3478,6 +3491,7 @@ impl ColumnarSegment {
             sa02_dir: None,
             granule_marks_cache: Arc::new(std::sync::OnceLock::new()),
             cardinality_cache: Arc::new(RwLock::new(None)),
+            unfinished_spans_cache: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -3698,6 +3712,7 @@ impl ColumnarSegment {
             sa02_dir: None,
             granule_marks_cache: Arc::new(std::sync::OnceLock::new()),
             cardinality_cache: Arc::new(RwLock::new(None)),
+            unfinished_spans_cache: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -4012,6 +4027,7 @@ impl ColumnarSegment {
             sa02_dir,
             granule_marks_cache,
             cardinality_cache: Arc::new(RwLock::new(None)),
+            unfinished_spans_cache: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -6227,8 +6243,126 @@ impl ColumnarSegment {
         if self.incomplete_attr_index() {
             return Ok(None);
         }
+        // Check the pre-loaded in-memory `sa02_dir` first to avoid downloading the entire
+        // `shredded_attrs` section from cold object storage.
+        if let Some(ref dir) = self.sa02_dir {
+            if keys.iter().any(|k| dir.subcols.contains_key(*k)) {
+                return Ok(Some(true));
+            }
+            if dir.tail_section_len == 0
+                || !keys.iter().any(|k| dir.key_bloom.may_contain(k.as_bytes()))
+            {
+                return Ok(Some(false));
+            }
+            return Ok(None);
+        }
         let sec = self.read_section_cow("shredded_attrs")?;
         ShreddedAttrBlock::has_any_key_in_bytes(&sec, keys)
+    }
+
+    /// Returns `true` if this segment may contain any unfinished span (a span carrying
+    /// `ATTR_PARTIAL_MASK` without `BIT_END_NS`). Uses zero-I/O footer markers for all current
+    /// segments and falls back to a lazily-cached check of the `ATTR_PARTIAL_MASK` subcolumn
+    /// for legacy segments written before those markers existed.
+    pub fn may_have_unfinished_spans(&self) -> bool {
+        if self.footer.section_offsets.contains_key("has_unfinished_spans") {
+            return true;
+        }
+        if self.footer.section_offsets.contains_key("no_unfinished_spans") {
+            return false;
+        }
+        if let Some(&cached) = self.unfinished_spans_cache.get() {
+            return cached;
+        }
+        let probe = match self.has_any_shredded_attr_key(&[crate::model::ids::ATTR_PARTIAL_MASK]) {
+            Ok(Some(false)) => Some(false),
+            Ok(None) => Some(true),
+            Err(_) => None,
+            Ok(Some(true)) => {
+                let key = crate::model::ids::ATTR_PARTIAL_MASK.to_string();
+                match self.read_shredded_attributes_cached(std::slice::from_ref(&key)) {
+                    Ok(cols) => {
+                        let any_unfin = match cols.get(&key) {
+                            None => false,
+                            Some(col) => {
+                                use crate::model::span::PartialSpanMask;
+                                use crate::storage::attr_store::DecodedAttrColRepr;
+                                let mask_is_unfinished = |s: &str| {
+                                    PartialSpanMask::decode(s)
+                                        .is_some_and(|m| !m.has(PartialSpanMask::BIT_END_NS))
+                                };
+                                match &col.repr {
+                                    DecodedAttrColRepr::Empty => false,
+                                    DecodedAttrColRepr::DictStr { dict, .. }
+                                    | DecodedAttrColRepr::DictStrRle { dict, .. } => {
+                                        dict.iter().any(|s| mask_is_unfinished(s))
+                                    }
+                                    DecodedAttrColRepr::DirectStr { vals, .. } => {
+                                        vals.iter().any(|s| mask_is_unfinished(s))
+                                    }
+                                    DecodedAttrColRepr::FsstStr { col: fsst, .. } => {
+                                        (0..fsst.len())
+                                            .any(|idx| mask_is_unfinished(&fsst.get_owned(idx)))
+                                    }
+                                    DecodedAttrColRepr::Map(m) => m.values().any(|v| {
+                                        v.as_str().is_some_and(mask_is_unfinished)
+                                    }),
+                                    _ => true,
+                                }
+                            }
+                        };
+                        Some(any_unfin)
+                    }
+                    Err(_) => None,
+                }
+            }
+        };
+        match probe {
+            Some(v) => {
+                let _ = self.unfinished_spans_cache.set(v);
+                v
+            }
+            None => true,
+        }
+    }
+
+    /// Deadline-checked variant of [`Self::may_have_unfinished_spans`]. Zero-I/O footer markers
+    /// and cached probe results return immediately; legacy segments that require reading the
+    /// `ATTR_PARTIAL_MASK` subcolumn check `qctx` before performing I/O.
+    #[inline]
+    pub fn has_unfinished_spans_footer_marker(&self) -> bool {
+        self.footer.section_offsets.contains_key("has_unfinished_spans")
+    }
+
+    /// Returns `Some(bool)` without any I/O when footer markers or the lazy probe cache already
+    /// know whether this segment may contain unfinished spans, or `None` for an unprobed legacy
+    /// segment written before footer markers existed.
+    #[inline]
+    pub fn may_have_unfinished_spans_cached(&self) -> Option<bool> {
+        if self.footer.section_offsets.contains_key("has_unfinished_spans") {
+            return Some(true);
+        }
+        if self.footer.section_offsets.contains_key("no_unfinished_spans") {
+            return Some(false);
+        }
+        self.unfinished_spans_cache.get().copied()
+    }
+
+    pub fn may_have_unfinished_spans_checked(
+        &self,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> Result<bool> {
+        if self.footer.section_offsets.contains_key("has_unfinished_spans") {
+            return Ok(true);
+        }
+        if self.footer.section_offsets.contains_key("no_unfinished_spans") {
+            return Ok(false);
+        }
+        if let Some(&cached) = self.unfinished_spans_cache.get() {
+            return Ok(cached);
+        }
+        qctx.check()?;
+        Ok(self.may_have_unfinished_spans())
     }
 
     /// Return the shredded attribute catalog (key -> type, non_null_count, min/max zonemap)
@@ -13997,6 +14131,98 @@ mod tests {
         assert!(segment_may_match(&inverted, &range_hints, true));
 
         drop(seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_segment_shredded_attr_and_unfinished_marker_zero_range_gets() {
+        use crate::model::ids::ATTR_PARTIAL_MASK;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_sa02_unfin_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let obj_dir = dir.join("obj");
+        let seg_dir = dir.join("segs");
+        fs::create_dir_all(&seg_dir).unwrap();
+
+        let tid = TraceId::new_random();
+        // Finished JSON-ingested spans carry ATTR_PARTIAL_MASK with BIT_END_NS set.
+        let finished_spans: Vec<Span> = (0..16u64)
+            .map(|i| {
+                let mut m = BTreeMap::new();
+                m.insert("trace_id".into(), JsonValue::String(tid.to_hex()));
+                m.insert("span_id".into(), JsonValue::String(SpanId::new_random().to_hex()));
+                m.insert("name".into(), JsonValue::String(format!("fin_{i}")));
+                m.insert("start_ns".into(), JsonValue::Int(1_000_000_000 + i as i64 * 1000));
+                m.insert("end_ns".into(), JsonValue::Int(2_000_000_000 + i as i64 * 1000));
+                let mut attrs = BTreeMap::new();
+                attrs.insert("custom_tag".into(), JsonValue::String("alpha".into()));
+                m.insert("attributes".into(), JsonValue::Object(attrs));
+                Span::from_json(&JsonValue::Object(m)).unwrap()
+            })
+            .collect();
+        assert!(finished_spans[0].attributes.contains_key(ATTR_PARTIAL_MASK));
+        assert!(!finished_spans[0].is_unfinished());
+
+        let local_fin = ColumnarSegment::write(&seg_dir, 8001, 1, 16, &finished_spans).unwrap();
+        let raw_fin = fs::read(&local_fin.path).unwrap();
+        let store = Arc::new(CountingStore::new(&obj_dir));
+        let store_dyn: Arc<dyn ObjectStore> = store.clone();
+        store_dyn.put("segs/seg_8001.tseg", &raw_fin).unwrap();
+        let remote_fin = ColumnarSegment::open_remote_with_keyring(
+            dir.join("cold_8001.tseg"),
+            "segs/seg_8001.tseg".into(),
+            raw_fin.len() as u64,
+            store_dyn.clone(),
+            None,
+        )
+        .unwrap();
+        assert!(remote_fin.has_sa02_dir());
+
+        store.reset();
+        // Finished JSON segment records no_unfinished_spans marker -> zero remote range GETs.
+        assert!(!remote_fin.may_have_unfinished_spans());
+        assert_eq!(remote_fin.has_any_shredded_attr_key(&[ATTR_PARTIAL_MASK]).unwrap(), Some(true));
+        assert_eq!(remote_fin.has_any_shredded_attr_key(&["custom_tag"]).unwrap(), Some(true));
+        assert_eq!(remote_fin.has_any_shredded_attr_key(&["nonexistent_attr_key"]).unwrap(), Some(false));
+        assert_eq!(
+            store.range_gets(),
+            0,
+            "unfinished marker and sa02_dir attribute presence checks must issue 0 remote range GETs"
+        );
+
+        // Segment containing an unfinished JSON span (omitted end_ns) records has_unfinished_spans.
+        let mut um = BTreeMap::new();
+        um.insert("trace_id".into(), JsonValue::String(tid.to_hex()));
+        um.insert("span_id".into(), JsonValue::String(SpanId::new_random().to_hex()));
+        um.insert("name".into(), JsonValue::String("unfin_0".into()));
+        um.insert("start_ns".into(), JsonValue::Int(3_000_000_000));
+        let unfin_span = Span::from_json(&JsonValue::Object(um)).unwrap();
+        assert!(unfin_span.is_unfinished());
+        let local_unfin = ColumnarSegment::write(&seg_dir, 8002, 17, 17, &[unfin_span]).unwrap();
+        let raw_unfin = fs::read(&local_unfin.path).unwrap();
+        store_dyn.put("segs/seg_8002.tseg", &raw_unfin).unwrap();
+        let remote_unfin = ColumnarSegment::open_remote_with_keyring(
+            dir.join("cold_8002.tseg"),
+            "segs/seg_8002.tseg".into(),
+            raw_unfin.len() as u64,
+            store_dyn.clone(),
+            None,
+        )
+        .unwrap();
+        store.reset();
+        assert!(remote_unfin.may_have_unfinished_spans());
+        assert_eq!(
+            store.range_gets(),
+            0,
+            "has_unfinished_spans footer marker must answer with 0 remote range GETs"
+        );
+
+        drop(remote_fin);
+        drop(remote_unfin);
+        drop(local_fin);
+        drop(local_unfin);
         let _ = fs::remove_dir_all(&dir);
     }
 }

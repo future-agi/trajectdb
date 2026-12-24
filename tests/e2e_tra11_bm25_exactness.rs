@@ -442,6 +442,7 @@ fn test_tra11_r6_two_arg_bm25_sort_and_r7_linked_media_voice_actions() {
                 caption: "screenshot caption".into(),
                 storage_tier: "HOT".into(),
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             },
         )
         .unwrap();
@@ -475,6 +476,7 @@ fn test_tra11_r6_two_arg_bm25_sort_and_r7_linked_media_voice_actions() {
             latency_ms: 0.0,
             succeeded: true,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         })
         .unwrap();
 
@@ -646,6 +648,7 @@ fn test_tra11_media_before_span_orphan_docs_and_rls_scope_consistency() {
                 caption: String::new(),
                 storage_tier: "HOT".into(),
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             },
         )
         .unwrap();
@@ -708,6 +711,7 @@ fn test_tra11_media_before_span_orphan_docs_and_rls_scope_consistency() {
                 caption: String::new(),
                 storage_tier: "HOT".into(),
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             },
         )
         .unwrap();
@@ -737,6 +741,7 @@ fn test_tra11_media_before_span_orphan_docs_and_rls_scope_consistency() {
                 last_keyframe_hash: None,
                 last_keyframe_dhash: None,
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             })
             .unwrap();
         db.append_media_chunk(
@@ -943,6 +948,7 @@ fn dangling_span_id_linked_text_same_on_index_and_exact_scan() {
                 caption: String::new(),
                 storage_tier: "HOT".into(),
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             },
         )
         .unwrap();

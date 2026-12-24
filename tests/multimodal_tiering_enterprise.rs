@@ -934,6 +934,7 @@ fn test_multimodal_computer_use_cold_tape_and_enterprise_sql() {
                 caption: "Banking portal showing Approve Wire Transfer button".into(),
                 storage_tier: "HOT".into(),
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             },
         )
         .unwrap();
@@ -961,6 +962,7 @@ fn test_multimodal_computer_use_cold_tape_and_enterprise_sql() {
                 caption: "Static confirmation view".into(),
                 storage_tier: "HOT".into(),
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             },
         )
         .unwrap();
@@ -996,6 +998,7 @@ fn test_multimodal_computer_use_cold_tape_and_enterprise_sql() {
                 caption: "User voice instruction".into(),
                 storage_tier: "HOT".into(),
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             },
         )
         .unwrap();
@@ -1024,6 +1027,7 @@ fn test_multimodal_computer_use_cold_tape_and_enterprise_sql() {
                 caption: "Full screen video capture of checkout flow".into(),
                 storage_tier: "HOT".into(),
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             },
         )
         .unwrap();
@@ -1058,6 +1062,7 @@ fn test_multimodal_computer_use_cold_tape_and_enterprise_sql() {
         latency_ms: 24.5,
         succeeded: true,
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     })
     .unwrap();
 

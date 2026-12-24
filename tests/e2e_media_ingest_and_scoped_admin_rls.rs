@@ -222,10 +222,17 @@ fn media_ingest_enforces_table_acl_rls_trace_ownership_and_asset_overwrite() {
         201
     );
     let res_a = db
-        .query_as_role("SELECT asset_id FROM media_assets", Some("tenant_a"))
+        .query_as_role(
+            "SELECT asset_id FROM media_assets ORDER BY asset_id",
+            Some("tenant_a"),
+        )
         .unwrap();
-    assert_eq!(res_a.rows.len(), 1);
-    assert_eq!(res_a.rows[0][0].as_str(), Some("traced_a"));
+    let ids_a: Vec<&str> = res_a
+        .rows
+        .iter()
+        .filter_map(|r| r[0].as_str())
+        .collect();
+    assert_eq!(ids_a, vec!["shared_id", "traced_a"]);
     let res_b = db
         .query_as_role("SELECT asset_id FROM media_assets", Some("tenant_b"))
         .unwrap();
@@ -809,4 +816,648 @@ fn policy_bound_admin_role_is_scoped_across_http_engine_mv_and_clickhouse_tcp() 
         1,
         "policy-bound admin A can write its own proj_a rows into its dictionary via ClickHouse TCP"
     );
+}
+
+#[test]
+fn voice_and_media_api_only_rows_visible_to_owning_tenant_and_isolated() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let dir = TempDirGuard::new("voice_media_stamped_rls");
+    let su_key = "su-voice-rls-0123456789";
+    let acme_key = "acme-voice-rls-0123456789";
+    let globex_key = "globex-voice-rls-0123456789";
+
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.api_keys = vec![su_key.into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    create_role_with_project_policy(&db, "voice_acme", acme_key, false, "spans", "acme");
+    create_role_with_project_policy(&db, "voice_globex", globex_key, false, "spans", "globex");
+
+    // 1. Tenant acme writes a voice session, voice turn (explicit trace with no spans),
+    //    another voice turn (no trace_id at all), a media track, and a media asset.
+    let trace_no_spans = TraceId::new_random();
+    let r_sess = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/sessions",
+        "",
+        acme_key,
+        &[],
+        &format!(r#"{{"session_id":"vs_acme_1","trace_id":"{}"}}"#, trace_no_spans.to_hex()),
+    );
+    assert_eq!(r_sess.status, 201, "voice session failed: {}", String::from_utf8_lossy(&r_sess.body));
+
+    let r_turn1 = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/turns",
+        "",
+        acme_key,
+        &[],
+        &format!(
+            r#"{{"turn_id":"vt_acme_1","session_id":"vs_acme_1","trace_id":"{}","speaker":"user","spoken_text":"hello"}}"#,
+            trace_no_spans.to_hex()
+        ),
+    );
+    assert_eq!(r_turn1.status, 201, "voice turn 1 failed: {}", String::from_utf8_lossy(&r_turn1.body));
+
+    let r_turn2 = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/turns",
+        "",
+        acme_key,
+        &[],
+        r#"{"turn_id":"vt_acme_notrace","speaker":"agent","spoken_text":"hi there"}"#,
+    );
+    assert_eq!(r_turn2.status, 201, "voice turn 2 failed: {}", String::from_utf8_lossy(&r_turn2.body));
+
+    let r_track = http_call(
+        &db,
+        "POST",
+        "/api/v1/media/tracks",
+        "",
+        acme_key,
+        &[],
+        &format!(
+            r#"{{"track_id":"mt_acme_1","session_id":"vs_acme_1","trace_id":"{}","modality":"audio"}}"#,
+            trace_no_spans.to_hex()
+        ),
+    );
+    assert_eq!(r_track.status, 201, "media track failed: {}", String::from_utf8_lossy(&r_track.body));
+
+    let r_asset = http_call(
+        &db,
+        "POST",
+        "/api/v1/media",
+        "",
+        acme_key,
+        &[],
+        &format!(
+            r#"{{"asset_id":"ma_acme_1","trace_id":"{}","data_text":"audio-clip"}}"#,
+            trace_no_spans.to_hex()
+        ),
+    );
+    assert_eq!(r_asset.status, 201, "media asset failed: {}", String::from_utf8_lossy(&r_asset.body));
+
+    // Negative control 1: admin writes an UNSTAMPED voice turn on an empty trace -> must stay
+    // hidden from both acme and globex (no row becomes visible merely because a trace has no spans).
+    let r_unstamped = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/turns",
+        "",
+        su_key,
+        &[],
+        &format!(
+            r#"{{"turn_id":"vt_admin_unstamped","trace_id":"{}","speaker":"user","spoken_text":"secret"}}"#,
+            TraceId::new_random().to_hex()
+        ),
+    );
+    assert_eq!(r_unstamped.status, 201);
+
+    // Negative control 2 (cross-tenant stamp conflict): trace_shared has a globex span,
+    // and admin writes a turn stamped project_id='acme' on trace_shared -> globex must NOT see it!
+    let trace_shared = TraceId::new_random();
+    db.ingest_spans(vec![make_span(trace_shared, "globex", "g_span")]).unwrap();
+    let r_foreign_stamp = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/turns",
+        "",
+        su_key,
+        &[],
+        &format!(
+            r#"{{"turn_id":"vt_stamped_acme_on_globex_trace","trace_id":"{}","speaker":"user","attributes":{{"project_id":"acme"}}}}"#,
+            trace_shared.to_hex()
+        ),
+    );
+    assert_eq!(r_foreign_stamp.status, 201);
+
+    // Tenant acme MUST see its own API-only voice session, turns, track, and asset.
+    let sess_acme = db
+        .query_as_role("SELECT session_id FROM voice_sessions ORDER BY session_id", Some("voice_acme"))
+        .unwrap();
+    assert_eq!(
+        sess_acme.rows,
+        vec![vec![JsonValue::String("vs_acme_1".into())]],
+        "tenant acme must see its own voice session without spans"
+    );
+    let turns_acme = db
+        .query_as_role("SELECT turn_id FROM voice_turns ORDER BY turn_id", Some("voice_acme"))
+        .unwrap();
+    assert_eq!(
+        turns_acme.rows,
+        vec![
+            vec![JsonValue::String("vt_acme_1".into())],
+            vec![JsonValue::String("vt_acme_notrace".into())],
+            vec![JsonValue::String("vt_stamped_acme_on_globex_trace".into())],
+        ],
+        "tenant acme must see its stamped voice turns and never unstamped admin rows"
+    );
+    let tracks_acme = db
+        .query_as_role("SELECT track_id FROM media_tracks ORDER BY track_id", Some("voice_acme"))
+        .unwrap();
+    assert_eq!(tracks_acme.rows, vec![vec![JsonValue::String("mt_acme_1".into())]]);
+    let assets_acme = db
+        .query_as_role("SELECT asset_id FROM media_assets ORDER BY asset_id", Some("voice_acme"))
+        .unwrap();
+    assert_eq!(assets_acme.rows, vec![vec![JsonValue::String("ma_acme_1".into())]]);
+
+    // Tenant globex MUST see ZERO of acme's rows (including vt_stamped_acme_on_globex_trace!).
+    for sql in [
+        "SELECT session_id FROM voice_sessions",
+        "SELECT turn_id FROM voice_turns",
+        "SELECT track_id FROM media_tracks",
+        "SELECT asset_id FROM media_assets",
+    ] {
+        let rows = db.query_as_role(sql, Some("voice_globex")).unwrap().rows;
+        assert!(
+            rows.is_empty(),
+            "tenant globex must see 0 rows for `{sql}`, got {rows:?}"
+        );
+    }
+
+    // Rolling-upgrade parity: under apply level 2, linked RLS falls back to pure span visibility.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let l2_rows = db
+            .query_as_role("SELECT session_id FROM voice_sessions", Some("voice_acme"))
+            .unwrap()
+            .rows;
+        assert!(l2_rows.is_empty(), "level-2 parity must preserve pure span-linked RLS");
+    }
+}
+
+#[test]
+fn from_table_column_aliases_apply_after_linked_rls() {
+    let dir = TempDirGuard::new("linked_rls_col_alias");
+    let su_key = "su-alias-rls-0123456789";
+    let key_a = "key-alias-owner-a-0123456789";
+    let key_b = "key-alias-owner-b-0123456789";
+
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.api_keys = vec![su_key.into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let create_user_role = |role_name: &str, api_key: Option<&str>, user_val: &str| {
+        db.create_role(RoleDef {
+            role_name: role_name.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        if let Some(k) = api_key {
+            db.set_role_api_key(role_name, Some(k)).unwrap();
+        }
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{role_name}"),
+            table_name: "spans".into(),
+            role_name: role_name.into(),
+            filter_column: "user_id".into(),
+            filter_value: user_val.into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    };
+
+    create_user_role("role_user_one", None, "1");
+    create_user_role("role_owner_a", Some(key_a), "owner_a");
+    create_user_role("role_owner_b", Some(key_b), "owner_b");
+
+    let r_a = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/sessions",
+        "",
+        key_a,
+        &[],
+        r#"{"session_id":"vs_alias_a","channels":1}"#,
+    );
+    assert_eq!(r_a.status, 201, "owner_a voice session write failed: {}", String::from_utf8_lossy(&r_a.body));
+    let r_b = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/sessions",
+        "",
+        key_b,
+        &[],
+        r#"{"session_id":"vs_alias_b","channels":1}"#,
+    );
+    assert_eq!(r_b.status, 201, "owner_b voice session write failed: {}", String::from_utf8_lossy(&r_b.body));
+
+    // Renaming `channels` (index 9, value 1) to `user_id` via FROM-table column aliases must NOT
+    // match `user_id = '1'` because linked RLS evaluates on stored columns before alias renaming.
+    let aliased_sql = "SELECT v.c0 FROM voice_sessions AS v(c0, c1, c2, c3, c4, c5, c6, c7, c8, user_id, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30) ORDER BY v.c0";
+    let denied_rows = db.query_as_role(aliased_sql, Some("role_user_one")).unwrap().rows;
+    assert!(
+        denied_rows.is_empty(),
+        "role_user_one must see 0 rows when aliasing channels to user_id, got {denied_rows:?}"
+    );
+
+    // Positive control: owning tenant still sees its own row with the renamed output column.
+    let owner_a_rows = db.query_as_role(aliased_sql, Some("role_owner_a")).unwrap().rows;
+    assert_eq!(
+        owner_a_rows,
+        vec![vec![JsonValue::String("vs_alias_a".into())]],
+        "owner_a must see only its own session through column aliases"
+    );
+}
+
+#[test]
+fn mcap_and_voice_payload_client_attrs_do_not_grant_cross_tenant_visibility() {
+    use std::collections::BTreeMap;
+    use trajectdb::codec::base64::base64_encode;
+    use trajectdb::ingest::mcap::{
+        McapCompression, McapHeader, McapMessage, McapWriteOptions, McapWriter,
+    };
+    use trajectdb::model::ids::ATTR_LINKED_RLS_STAMP;
+
+    let dir = TempDirGuard::new("mcap_voice_client_attrs_rls");
+    let su_key = "su-mcap-rls-0123456789";
+    let bob_key = "bob-mcap-rls-0123456789";
+
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.api_keys = vec![su_key.into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Role bob is scoped by project_id = 'bob'; role alice is scoped by user_id = 'alice'.
+    create_role_with_project_policy(&db, "role_bob", bob_key, false, "spans", "bob");
+    db.create_role(RoleDef {
+        role_name: "role_alice".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_role_alice".into(),
+        table_name: "spans".into(),
+        role_name: "role_alice".into(),
+        filter_column: "user_id".into(),
+        filter_value: "alice".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    // Build an MCAP episode whose JSON message payload includes user_id='alice' and an internal stamp key.
+    let mut writer = McapWriter::new(
+        McapHeader {
+            profile: "ros2".into(),
+            library: "tdb-test".into(),
+        },
+        McapWriteOptions {
+            compression: McapCompression::None,
+            ..McapWriteOptions::default()
+        },
+    );
+    let schema_id = writer.add_schema("telemetry", "jsonschema", b"{}").unwrap();
+    let ch = writer
+        .add_channel(schema_id, "/planner/state", "json", BTreeMap::new())
+        .unwrap();
+    let payload = format!(
+        r#"{{"user_id":"alice","{ATTR_LINKED_RLS_STAMP}":{{"user_id":"alice"}},"temp":42.0}}"#
+    );
+    writer
+        .write_message(&McapMessage {
+            channel_id: ch,
+            sequence: 0,
+            log_time: 1_700_000_000_000_000_000,
+            publish_time: 1_700_000_000_000_000_000,
+            data: payload.into_bytes(),
+        })
+        .unwrap();
+    let mcap_bytes = writer.finish().unwrap();
+    let mcap_body = format!(
+        r#"{{"mcap_base64":"{}","tenant_id":"bob"}}"#,
+        base64_encode(&mcap_bytes)
+    );
+    let r_mcap = http_call(
+        &db,
+        "POST",
+        "/api/v1/robotics/mcap",
+        "",
+        bob_key,
+        &[],
+        &mcap_body,
+    );
+    assert_eq!(
+        r_mcap.status,
+        201,
+        "MCAP ingest by bob failed: {}",
+        String::from_utf8_lossy(&r_mcap.body)
+    );
+
+    // Alice (user_id='alice') must see 0 sensor_frames and 0 spans from bob's MCAP upload.
+    let alice_sf = db
+        .query_as_role("SELECT frame_id FROM sensor_frames", Some("role_alice"))
+        .unwrap()
+        .rows;
+    assert!(
+        alice_sf.is_empty(),
+        "alice must see 0 sensor_frames from bob's MCAP upload, got {alice_sf:?}"
+    );
+    let alice_spans = db
+        .query_as_role("SELECT span_id FROM spans", Some("role_alice"))
+        .unwrap()
+        .rows;
+    assert!(
+        alice_spans.is_empty(),
+        "alice must see 0 spans from bob's MCAP upload, got {alice_spans:?}"
+    );
+
+    // Bob sees the ingested sensor_frame and its attributes omit both the internal stamp and client user_id.
+    let bob_sf = db
+        .query_as_role("SELECT frame_id, attributes FROM sensor_frames", Some("role_bob"))
+        .unwrap()
+        .rows;
+    assert_eq!(bob_sf.len(), 1, "bob must see its own MCAP sensor frame");
+    let sf_attrs_str = bob_sf[0][1].to_canonical_string();
+    assert!(
+        !sf_attrs_str.contains(ATTR_LINKED_RLS_STAMP) && !sf_attrs_str.contains("\"user_id\""),
+        "MCAP sensor_frame attributes must omit internal stamp and reserved user_id: {sf_attrs_str}"
+    );
+
+    // Voice session written by bob containing client user_id='alice' and internal stamp key:
+    let voice_body = format!(
+        r#"{{"session_id":"vs_bob_client_attr","attributes":{{"user_id":"alice","{ATTR_LINKED_RLS_STAMP}":{{"user_id":"alice"}},"note":"ok"}}}}"#
+    );
+    let r_vs = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/sessions",
+        "",
+        bob_key,
+        &[],
+        &voice_body,
+    );
+    assert_eq!(
+        r_vs.status,
+        201,
+        "bob voice session write failed: {}",
+        String::from_utf8_lossy(&r_vs.body)
+    );
+    let vs_resp_str = String::from_utf8_lossy(&r_vs.body);
+    assert!(
+        !vs_resp_str.contains(ATTR_LINKED_RLS_STAMP),
+        "HTTP 201 voice session response must not expose internal stamp: {vs_resp_str}"
+    );
+
+    let alice_vs = db
+        .query_as_role("SELECT session_id FROM voice_sessions", Some("role_alice"))
+        .unwrap()
+        .rows;
+    assert!(
+        alice_vs.is_empty(),
+        "alice must see 0 voice_sessions from bob's write with client user_id attr, got {alice_vs:?}"
+    );
+    let bob_vs = db
+        .query_as_role("SELECT session_id, attributes FROM voice_sessions", Some("role_bob"))
+        .unwrap()
+        .rows;
+    assert_eq!(bob_vs.len(), 1);
+    assert_eq!(bob_vs[0][0], JsonValue::String("vs_bob_client_attr".into()));
+    assert!(
+        !bob_vs[0][1].to_canonical_string().contains(ATTR_LINKED_RLS_STAMP),
+        "SQL voice_sessions attributes must not expose internal stamp"
+    );
+}
+
+#[test]
+fn timeline_and_voice_cdc_omit_internal_rls_stamp() {
+    use trajectdb::model::ids::ATTR_LINKED_RLS_STAMP;
+    use trajectdb::streaming::TriggerDef;
+
+    let dir = TempDirGuard::new("timeline_cdc_strip_stamp");
+    let su_key = "su-tl-cdc-0123456789";
+    let acme_key = "acme-tl-cdc-0123456789";
+
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.api_keys = vec![su_key.into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    create_role_with_project_policy(&db, "tl_acme", acme_key, false, "spans", "acme");
+    db.create_trigger(TriggerDef {
+        trigger_name: "trig_voice_interrupted".into(),
+        table_name: "voice_turns".into(),
+        field_name: "interrupted".into(),
+        expected_value: "true".into(),
+        notify_channel: "voice_cdc_ch".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    let tid = TraceId::new_random();
+    db.ingest_spans(vec![make_span(tid, "acme", "root_call")]).unwrap();
+
+    // Write a voice turn, computer action, media asset, and sensor frame as scoped tenant acme.
+    let r_turn = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/turns",
+        "",
+        acme_key,
+        &[],
+        &format!(
+            r#"{{"turn_id":"vt_tl_1","trace_id":"{}","speaker":"user","spoken_text":"stop","interrupted":true}}"#,
+            tid.to_hex()
+        ),
+    );
+    assert_eq!(r_turn.status, 201, "voice turn failed: {}", String::from_utf8_lossy(&r_turn.body));
+
+    let r_act = http_call(
+        &db,
+        "POST",
+        "/api/v1/computer-use",
+        "",
+        acme_key,
+        &[],
+        &format!(
+            r#"{{"action_id":"ca_tl_1","trace_id":"{}","action_type":"click","x":10,"y":20,"succeeded":true}}"#,
+            tid.to_hex()
+        ),
+    );
+    assert_eq!(r_act.status, 201, "computer action failed: {}", String::from_utf8_lossy(&r_act.body));
+
+    let r_media = http_call(
+        &db,
+        "POST",
+        "/api/v1/media",
+        "",
+        acme_key,
+        &[],
+        &format!(
+            r#"{{"asset_id":"ma_tl_1","trace_id":"{}","data_text":"clip"}}"#,
+            tid.to_hex()
+        ),
+    );
+    assert_eq!(r_media.status, 201, "media asset failed: {}", String::from_utf8_lossy(&r_media.body));
+
+    let r_sf = http_call(
+        &db,
+        "POST",
+        "/api/v1/robotics/frames",
+        "",
+        acme_key,
+        &[],
+        &format!(
+            r#"{{"frame_id":"sf_tl_1","trace_id":"{}","embodiment_id":"arm1","episode_id":"ep1","step_index":0,"joint_positions":[0.1]}}"#,
+            tid.to_hex()
+        ),
+    );
+    assert_eq!(r_sf.status, 201, "sensor frame failed: {}", String::from_utf8_lossy(&r_sf.body));
+
+    // 1. CDC event published for the interrupted voice turn must omit the internal stamp.
+    let cdc_events = db.poll_events(Some("voice_cdc_ch"), 0, 10).unwrap();
+    assert_eq!(cdc_events.len(), 1, "expected 1 voice CDC event");
+    assert!(
+        !cdc_events[0].payload.contains(ATTR_LINKED_RLS_STAMP),
+        "voice CDC payload must omit internal RLS stamp: {}",
+        cdc_events[0].payload
+    );
+
+    // 2. Multimodal timeline JSON (voice turn, computer action, media asset, sensor frame)
+    // must omit the internal stamp on every event detail.
+    let timeline = db.get_multimodal_timeline(&tid).unwrap();
+    assert!(
+        timeline.len() >= 4,
+        "expected >= 4 timeline events (span + voice + computer + media + robotics), got {}",
+        timeline.len()
+    );
+    for ev in &timeline {
+        let detail_str = ev.detail.to_canonical_string();
+        assert!(
+            !detail_str.contains(ATTR_LINKED_RLS_STAMP),
+            "timeline event {} ({}) must omit internal RLS stamp: {detail_str}",
+            ev.category,
+            ev.entity_id
+        );
+    }
+}
+
+
+#[test]
+fn top_level_rls_stamp_ignores_attribute_key_covers_plans_and_gates_level2() {
+    use trajectdb::model::ids::{ATTR_LINKED_RLS_STAMP, ROW_INTERNAL_RLS_STAMP};
+    use trajectdb::multimodal::voice::VoiceSession;
+
+    let tmp = TempDirGuard::new("top_level_stamp_plans_l2");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    let acme_key = "tdb_acme_plans_key";
+    let beta_key = "tdb_beta_plans_key";
+    for (role_name, key, tenant) in [
+        ("r_acme_plans", acme_key, "acme"),
+        ("r_beta_plans", beta_key, "beta"),
+    ] {
+        let mut allowed = HashSet::new();
+        for t in [
+            "spans",
+            "voice_sessions",
+            "voice_turns",
+            "media_tracks",
+            "media_assets",
+            "computer_actions",
+            "sensor_frames",
+            "plans",
+            "plan_graphs",
+        ] {
+            allowed.insert(t.to_string());
+        }
+        db.create_role(RoleDef {
+            role_name: role_name.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: allowed,
+            api_key: Some(key.into()),
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{role_name}"),
+            table_name: "spans".into(),
+            role_name: role_name.into(),
+            filter_column: "project_id".into(),
+            filter_value: tenant.into(),
+            created_ns: 1,
+        })
+        .unwrap();
+    }
+
+    // 1. A pre-upgrade row carrying `__trajectdb_rls_stamp` inside `attributes` (with no dedicated
+    // top-level `rls_stamp` and no matching span) must NOT be trusted as a policy stamp.
+    let mut legacy_vs = VoiceSession {
+        session_id: "vs_legacy_attr_only".into(),
+        trace_id: TraceId::new_random(),
+        ..Default::default()
+    };
+    let mut nested = BTreeMap::new();
+    nested.insert("project_id".into(), JsonValue::String("acme".into()));
+    legacy_vs
+        .attributes
+        .insert(ATTR_LINKED_RLS_STAMP.into(), JsonValue::Object(nested));
+    legacy_vs.rls_stamp = None;
+    db.put_voice_session(legacy_vs).unwrap();
+
+    let acme_vs = db
+        .query_as_role(
+            "SELECT session_id FROM voice_sessions WHERE session_id = 'vs_legacy_attr_only'",
+            Some("r_acme_plans"),
+        )
+        .unwrap();
+    assert!(
+        acme_vs.rows.is_empty(),
+        "pre-upgrade attribute key must be ignored when evaluating linked RLS: {:?}",
+        acme_vs.rows
+    );
+
+    // 2. `POST /api/v1/robotics/plans` without any prior span must succeed with 201 and be
+    // visible to the owning tenant in `SELECT * FROM plans` while hidden from other tenants.
+    let plan_tid = TraceId::new_random();
+    let r_plan = http_call(
+        &db,
+        "POST",
+        "/api/v1/robotics/plans",
+        "",
+        acme_key,
+        &[],
+        &format!(
+            r#"{{"plan_id":"plan_acme_1","trace_id":"{}","agent_name":"arm_bot","goal":"pick cube","steps":[{{"node_id":"s1","description":"grasp","status":"DONE"}}]}}"#,
+            plan_tid.to_hex()
+        ),
+    );
+    assert_eq!(
+        r_plan.status,
+        201,
+        "plan ingest failed: {}",
+        String::from_utf8_lossy(&r_plan.body)
+    );
+
+    let acme_plans = db
+        .query_as_role("SELECT * FROM plans ORDER BY plan_id", Some("r_acme_plans"))
+        .unwrap();
+    assert_eq!(acme_plans.rows.len(), 1, "owning tenant must see its plan");
+    assert!(
+        !acme_plans.columns.iter().any(|c| c == ROW_INTERNAL_RLS_STAMP || c == ATTR_LINKED_RLS_STAMP),
+        "internal stamp column must never appear in projected columns: {:?}",
+        acme_plans.columns
+    );
+    let beta_plans = db
+        .query_as_role("SELECT plan_id FROM plans", Some("r_beta_plans"))
+        .unwrap();
+    assert!(
+        beta_plans.rows.is_empty(),
+        "other tenant must not see acme plan: {:?}",
+        beta_plans.rows
+    );
+
 }

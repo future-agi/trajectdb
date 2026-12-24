@@ -127,6 +127,7 @@ fn test_voice_telemetry_and_multimodal_media_streams_e2e() {
         hangup_reason: "user_hangup".into(),
         total_cost_usd: 0.045,
         attributes: sess_attrs,
+        rls_stamp: None,
     })
     .expect("put voice session");
 
@@ -155,6 +156,7 @@ fn test_voice_telemetry_and_multimodal_media_streams_e2e() {
         last_keyframe_hash: None,
         last_keyframe_dhash: None,
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     })
     .expect("create audio track");
 
@@ -253,6 +255,7 @@ fn test_voice_telemetry_and_multimodal_media_streams_e2e() {
         last_keyframe_hash: None,
         last_keyframe_dhash: None,
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     })
     .expect("create screen track");
 
@@ -414,6 +417,7 @@ fn test_voice_telemetry_and_multimodal_media_streams_e2e() {
         latency_ms: 14.0,
         succeeded: true,
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     })
     .expect("put click");
 

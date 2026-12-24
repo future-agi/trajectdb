@@ -11580,7 +11580,11 @@ pub enum CtTextPred {
     TermExact(String),
     TermAsciiCi(String),
     AllTerms(Vec<String>),
+    AllTermsExact(Vec<String>),
+    AllTermsAsciiCi(Vec<String>),
     AnyTerms(Vec<String>),
+    AnyTermsExact(Vec<String>),
+    AnyTermsAsciiCi(Vec<String>),
     Phrase(Vec<String>),
     Proximity { terms: Vec<String>, slop: usize },
     TokenPrefix(String),
@@ -15376,6 +15380,7 @@ struct CustomTableTtlDeleteRule {
 /// unsupported storage-movement / recompression / `GROUP BY` actions are rejected at DDL time.
 pub(crate) struct CustomTableTtlPlan {
     delete_rules: Vec<CustomTableTtlDeleteRule>,
+    col_types: std::sync::Arc<HashMap<String, CustomColType>>,
 }
 
 impl CustomTableTtlPlan {
@@ -15422,7 +15427,11 @@ impl CustomTableTtlPlan {
                 let cond_ok = match rule.where_expr.as_ref() {
                     None => true,
                     Some(e) => {
-                        crate::query::executor::eval_standalone_where_expr_checked(e, &row.data)?
+                        crate::query::executor::eval_standalone_where_expr_with_types_checked(
+                            e,
+                            &row.data,
+                            Some(std::sync::Arc::clone(&self.col_types)),
+                        )?
                     }
                 };
                 if cond_ok {
@@ -15983,7 +15992,15 @@ pub(crate) fn parse_ttl_for_dialect(
         }
     }
 
-    Ok(CustomTableTtlPlan { delete_rules })
+    let mut col_types: HashMap<String, CustomColType> =
+        HashMap::with_capacity(schema.columns.len());
+    for col in &schema.columns {
+        col_types.insert(col.name.to_ascii_lowercase(), col.col_type.clone());
+    }
+    Ok(CustomTableTtlPlan {
+        delete_rules,
+        col_types: std::sync::Arc::new(col_types),
+    })
 }
 
 impl CustomTableStore {
@@ -58551,7 +58568,12 @@ fn lower_single_text_pred_to_ctidx(
     use crate::storage::ct_text_index::CtTextQuery;
     match pred {
         CtTextPred::Term(t) => Some(CtTextQuery::Term(t.to_lowercase())),
-        CtTextPred::TermExact(_) | CtTextPred::TermAsciiCi(_) => None,
+        CtTextPred::TermExact(_)
+        | CtTextPred::TermAsciiCi(_)
+        | CtTextPred::AllTermsExact(_)
+        | CtTextPred::AllTermsAsciiCi(_)
+        | CtTextPred::AnyTermsExact(_)
+        | CtTextPred::AnyTermsAsciiCi(_) => None,
         CtTextPred::AllTerms(ts) if !ts.is_empty() => Some(CtTextQuery::AllTerms(
             ts.iter().map(|s| s.to_lowercase()).collect(),
         )),
@@ -58559,9 +58581,13 @@ fn lower_single_text_pred_to_ctidx(
             ts.iter().map(|s| s.to_lowercase()).collect(),
         )),
         CtTextPred::Phrase(ts) if !ts.is_empty() && (ts.len() < 2 || pos_enabled) => {
-            Some(CtTextQuery::Phrase(
-                ts.iter().map(|s| s.to_lowercase()).collect(),
-            ))
+            if ts.len() == 1 {
+                Some(CtTextQuery::Term(ts[0].to_lowercase()))
+            } else {
+                Some(CtTextQuery::Phrase(
+                    ts.iter().map(|s| s.to_lowercase()).collect(),
+                ))
+            }
         }
         CtTextPred::Proximity { terms, slop }
             if !terms.is_empty() && (terms.len() < 2 || pos_enabled) =>
@@ -58593,17 +58619,19 @@ fn lower_single_text_pred_to_ctidx(
 /// Exact combinatorial check: detects symmetric `k`-of-`n` combinations (e.g., SearchBench Q09/Q42:
 /// all `C(4, 2) = 6` pairs of `hasAllTokens(Body, [t_i, t_j])`) and folds them into
 /// `CtTextQuery::MinShouldMatch { terms, min_match: k }`.
-fn try_fold_min_should_match_ctidx(
+fn try_fold_min_should_match_ctidx_inner(
     branches: &[Vec<CtColPred>],
     target_col_idx: usize,
     schema: &CustomTableSchema,
-) -> Option<crate::storage::ct_text_index::CtTextQuery> {
+    allow_exact_candidates: bool,
+) -> Option<(crate::storage::ct_text_index::CtTextQuery, bool)> {
     if branches.len() < 3 {
         return None;
     }
     let mut subsets: BTreeSet<Vec<String>> = BTreeSet::new();
     let mut expected_k: Option<usize> = None;
     let mut union_terms: BTreeSet<String> = BTreeSet::new();
+    let mut needs_residual = false;
 
     for branch in branches {
         if branch.is_empty() {
@@ -58630,6 +58658,25 @@ fn try_fold_min_should_match_ctidx(
                             return None;
                         }
                         terms.push(t.to_lowercase());
+                    }
+                }
+                CtTextPred::TermExact(t) | CtTextPred::TermAsciiCi(t)
+                    if allow_exact_candidates
+                        && !t.is_empty()
+                        && t.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+                {
+                    needs_residual = true;
+                    terms.push(t.to_ascii_lowercase());
+                }
+                CtTextPred::AllTermsExact(ts) | CtTextPred::AllTermsAsciiCi(ts)
+                    if allow_exact_candidates && !ts.is_empty() =>
+                {
+                    needs_residual = true;
+                    for t in ts {
+                        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                            return None;
+                        }
+                        terms.push(t.to_ascii_lowercase());
                     }
                 }
                 _ => return None,
@@ -58668,10 +58715,22 @@ fn try_fold_min_should_match_ctidx(
     if subsets.len() != cnk {
         return None;
     }
-    Some(crate::storage::ct_text_index::CtTextQuery::MinShouldMatch {
-        terms: union_terms.into_iter().collect(),
-        min_match: k,
-    })
+    Some((
+        crate::storage::ct_text_index::CtTextQuery::MinShouldMatch {
+            terms: union_terms.into_iter().collect(),
+            min_match: k,
+        },
+        needs_residual,
+    ))
+}
+
+fn try_fold_min_should_match_ctidx(
+    branches: &[Vec<CtColPred>],
+    target_col_idx: usize,
+    schema: &CustomTableSchema,
+) -> Option<crate::storage::ct_text_index::CtTextQuery> {
+    try_fold_min_should_match_ctidx_inner(branches, target_col_idx, schema, false)
+        .map(|(q, _)| q)
 }
 
 fn lower_or_pred_for_col_to_ctidx(
@@ -58731,28 +58790,59 @@ fn lower_or_pred_for_col_to_ctidx(
     })
 }
 
-/// Lower a positive `TermExact` or `TermAsciiCi` predicate to a case-folded `.ctidx` candidate
-/// pre-filter query when the token is non-empty pure ASCII alphanumeric. Callers MUST retain the
-/// original predicate in `residual_preds` and MUST NEVER use this for negated predicates (since
-/// a case-folded `.ctidx` match on e.g. `"Error"` or `"café"`/`"100K"` does not prove negation).
+/// Lower a positive exact or ASCII-CI token predicate to a case-folded `.ctidx` candidate
+/// pre-filter query when tokens are non-empty pure ASCII alphanumeric. Callers MUST retain the
+/// original predicate in `residual_preds` and MUST NEVER use this for negated predicates.
 fn lower_term_exact_candidate_to_ctidx(
     pred: &CtTextPred,
 ) -> Option<crate::storage::ct_text_index::CtTextQuery> {
-    let t = match pred {
-        CtTextPred::TermExact(t) | CtTextPred::TermAsciiCi(t) => t,
-        _ => return None,
-    };
-    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        Some(crate::storage::ct_text_index::CtTextQuery::Term(
-            t.to_ascii_lowercase(),
-        ))
-    } else {
-        None
+    use crate::storage::ct_text_index::CtTextQuery;
+    match pred {
+        CtTextPred::TermExact(t) | CtTextPred::TermAsciiCi(t) => {
+            if !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                Some(CtTextQuery::Term(t.to_ascii_lowercase()))
+            } else {
+                None
+            }
+        }
+        CtTextPred::AllTermsExact(ts) | CtTextPred::AllTermsAsciiCi(ts) if !ts.is_empty() => {
+            if ts.iter().any(|t| t.is_empty()) {
+                return None;
+            }
+            let folded: Vec<String> = ts
+                .iter()
+                .filter(|t| t.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            if folded.is_empty() {
+                None
+            } else if folded.len() == 1 {
+                Some(CtTextQuery::Term(folded.into_iter().next().unwrap()))
+            } else {
+                Some(CtTextQuery::AllTerms(folded))
+            }
+        }
+        CtTextPred::AnyTermsExact(ts) | CtTextPred::AnyTermsAsciiCi(ts) if !ts.is_empty() => {
+            if ts
+                .iter()
+                .all(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
+                let folded: Vec<String> = ts.iter().map(|t| t.to_ascii_lowercase()).collect();
+                if folded.len() == 1 {
+                    Some(CtTextQuery::Term(folded.into_iter().next().unwrap()))
+                } else {
+                    Some(CtTextQuery::AnyTerms(folded))
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
 /// Lower an `OR` disjunction on `target_col_idx` to a `.ctidx` query, optionally using case-folded
-/// candidate pre-filters for positive `TermExact` / `TermAsciiCi` leaves. Returns
+/// candidate pre-filters for positive exact / ASCII-CI token leaves. Returns
 /// `(query, needs_residual)`: whenever `needs_residual` is `true`, the caller MUST retain the
 /// original `CtColPred::Or` in `residual_preds` to re-verify exact tokens on candidate rows.
 fn lower_or_pred_for_col_to_ctidx_with_candidates(
@@ -58769,6 +58859,11 @@ fn lower_or_pred_for_col_to_ctidx_with_candidates(
         lower_or_pred_for_col_to_ctidx(branches, target_col_idx, schema, pos_enabled)
     {
         return Some((exact_q, false));
+    }
+    if let Some(msm_cand) =
+        try_fold_min_should_match_ctidx_inner(branches, target_col_idx, schema, true)
+    {
+        return Some(msm_cand);
     }
     let mut lowered_branches: Vec<CtTextQuery> = Vec::with_capacity(branches.len());
     let mut needs_residual = false;
@@ -62993,6 +63088,70 @@ pub(crate) fn has_token_case_insensitive_bytes(hay: &[u8], tok: &[u8]) -> bool {
     false
 }
 
+/// Split `s` into exact-case tokens using the ClickHouse `hasToken` byte rule: ASCII alphanumeric
+/// and non-ASCII UTF-8 bytes belong to tokens; ASCII non-alphanumeric bytes are separators.
+pub(crate) fn byte_tokenize_exact(s: &str) -> Vec<String> {
+    #[inline]
+    fn is_tok_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || !b.is_ascii()
+    }
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && !is_tok_byte(bytes[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < n && is_tok_byte(bytes[i]) {
+            i += 1;
+        }
+        if i > start {
+            out.push(s[start..i].to_string());
+        }
+    }
+    out
+}
+
+/// Case-sensitive multi-token check: returns `true` if ALL tokens in `terms` appear as exact
+/// tokens in `hay` (empty `terms` -> `true`).
+#[inline]
+pub(crate) fn has_all_tokens_exact_bytes(hay: &[u8], terms: &[Vec<u8>]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    terms.iter().all(|t| has_token_exact_bytes(hay, t))
+}
+
+/// Case-sensitive multi-token check: returns `true` if ANY token in `terms` appears as an exact
+/// token in `hay` (empty `terms` -> `false`).
+#[inline]
+pub(crate) fn has_any_tokens_exact_bytes(hay: &[u8], terms: &[Vec<u8>]) -> bool {
+    terms.iter().any(|t| has_token_exact_bytes(hay, t))
+}
+
+/// ASCII case-insensitive multi-token check: returns `true` if ALL tokens in `terms` appear in
+/// `hay` under ClickHouse ASCII case-folding (empty `terms` -> `true`).
+#[inline]
+pub(crate) fn has_all_tokens_case_insensitive_bytes(hay: &[u8], terms: &[Vec<u8>]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    terms
+        .iter()
+        .all(|t| has_token_case_insensitive_bytes(hay, t))
+}
+
+/// ASCII case-insensitive multi-token check: returns `true` if ANY token in `terms` appears in
+/// `hay` under ClickHouse ASCII case-folding (empty `terms` -> `false`).
+#[inline]
+pub(crate) fn has_any_tokens_case_insensitive_bytes(hay: &[u8], terms: &[Vec<u8>]) -> bool {
+    terms
+        .iter()
+        .any(|t| has_token_case_insensitive_bytes(hay, t))
+}
+
 /// Zero-alloc check whether `hay` contains `tok_lower` as an exact case-folded ASCII
 /// `[A-Za-z0-9]+` token (legacy Unicode-folded matching for `hasAllTokens`/`hasAnyTokens`
 /// and replicated apply below `LEVEL_HASTOKEN_CASE_SENSITIVE`).
@@ -63631,7 +63790,11 @@ enum CompiledTextPred {
     TermExact(Vec<u8>),
     TermAsciiCi(Vec<u8>),
     AllTerms(Vec<Vec<u8>>),
+    AllTermsExact(Vec<Vec<u8>>),
+    AllTermsAsciiCi(Vec<Vec<u8>>),
     AnyTerms(Vec<Vec<u8>>),
+    AnyTermsExact(Vec<Vec<u8>>),
+    AnyTermsAsciiCi(Vec<Vec<u8>>),
     Phrase(Vec<Vec<u8>>),
     Proximity {
         terms: Vec<Vec<u8>>,
@@ -63668,8 +63831,20 @@ impl CompiledTextPred {
             CtTextPred::AllTerms(ts) => {
                 Self::AllTerms(ts.iter().map(|t| t.to_lowercase().into_bytes()).collect())
             }
+            CtTextPred::AllTermsExact(ts) => {
+                Self::AllTermsExact(ts.iter().map(|t| t.as_bytes().to_vec()).collect())
+            }
+            CtTextPred::AllTermsAsciiCi(ts) => {
+                Self::AllTermsAsciiCi(ts.iter().map(|t| t.as_bytes().to_vec()).collect())
+            }
             CtTextPred::AnyTerms(ts) => {
                 Self::AnyTerms(ts.iter().map(|t| t.to_lowercase().into_bytes()).collect())
+            }
+            CtTextPred::AnyTermsExact(ts) => {
+                Self::AnyTermsExact(ts.iter().map(|t| t.as_bytes().to_vec()).collect())
+            }
+            CtTextPred::AnyTermsAsciiCi(ts) => {
+                Self::AnyTermsAsciiCi(ts.iter().map(|t| t.as_bytes().to_vec()).collect())
             }
             CtTextPred::Phrase(ts) => {
                 Self::Phrase(ts.iter().map(|t| t.to_lowercase().into_bytes()).collect())
@@ -63720,7 +63895,11 @@ impl CompiledTextPred {
             Self::TermExact(t) => has_token_exact_bytes(bytes, t),
             Self::TermAsciiCi(t) => has_token_case_insensitive_bytes(bytes, t),
             Self::AllTerms(ts) => ascii_alnum_has_all_tokens_bytes(bytes, ts),
+            Self::AllTermsExact(ts) => has_all_tokens_exact_bytes(bytes, ts),
+            Self::AllTermsAsciiCi(ts) => has_all_tokens_case_insensitive_bytes(bytes, ts),
             Self::AnyTerms(ts) => ascii_alnum_has_any_tokens_bytes(bytes, ts),
+            Self::AnyTermsExact(ts) => has_any_tokens_exact_bytes(bytes, ts),
+            Self::AnyTermsAsciiCi(ts) => has_any_tokens_case_insensitive_bytes(bytes, ts),
             Self::Phrase(ts) => ascii_alnum_match_phrase_bytes(bytes, ts),
             Self::Proximity { terms, slop } => {
                 ascii_alnum_match_proximity_bytes(bytes, terms, *slop)

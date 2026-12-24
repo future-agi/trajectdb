@@ -1112,6 +1112,7 @@ fn test_rt5_p0_4_geo_residency_universal_write_paths_case_int_oidc_and_default_d
         caption: String::new(),
         storage_tier: "hot".into(),
         attributes: media_attrs,
+        rls_stamp: None,
     };
     assert!(matches!(
         db.put_media_blob(b"png-bytes", eu_asset),

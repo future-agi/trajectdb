@@ -134,12 +134,31 @@ fn searchbench_sql_functions_bm25_minute_agg_and_shredded_maps() {
     let q_all = db
         .query("SELECT count() FROM logs_sb WHERE hasAllTokens(Body, ['failed', 'order'])")
         .unwrap();
-    assert_eq!(q_all.rows[0][0], JsonValue::Int(2));
+    assert_eq!(q_all.rows[0][0], JsonValue::Int(1));
 
-    let q_any = db
+    let q_all_ci = db
+        .query(
+            "SELECT count() FROM logs_sb WHERE hasAllTokensCaseInsensitive(Body, ['failed', 'order'])",
+        )
+        .unwrap();
+    assert_eq!(q_all_ci.rows[0][0], JsonValue::Int(2));
+
+    let q_any_exact_lower = db
         .query("SELECT count() FROM logs_sb WHERE hasAnyTokens(Body, ['payment', 'charging'])")
         .unwrap();
-    assert_eq!(q_any.rows[0][0], JsonValue::Int(2));
+    assert_eq!(q_any_exact_lower.rows[0][0], JsonValue::Int(0));
+
+    let q_any_exact = db
+        .query("SELECT count() FROM logs_sb WHERE hasAnyTokens(Body, ['Payment', 'Charging'])")
+        .unwrap();
+    assert_eq!(q_any_exact.rows[0][0], JsonValue::Int(2));
+
+    let q_any_ci = db
+        .query(
+            "SELECT count() FROM logs_sb WHERE hasAnyTokensCaseInsensitive(Body, ['payment', 'charging'])",
+        )
+        .unwrap();
+    assert_eq!(q_any_ci.rows[0][0], JsonValue::Int(2));
 
     let q_phrase = db
         .query("SELECT count() FROM logs_sb WHERE matchPhrase(Body, 'failed to place order')")

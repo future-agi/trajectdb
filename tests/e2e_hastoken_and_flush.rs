@@ -451,3 +451,328 @@ fn test_ttl_delete_where_hastoken_is_case_sensitive() {
         "OPTIMIZE TABLE FINAL with TTL DELETE WHERE NOT hasToken(Body, 'ERROR') must keep only exact-case 'ERROR x'"
     );
 }
+
+#[test]
+fn has_hasany_hasall_and_multi_tokens_are_case_and_type_exact() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let tmp = make_temp_dir("has_exact_and_tokens");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).expect("open db");
+
+    db.query("CREATE TABLE docs (id UInt64, groups Array(String)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO docs VALUES (1, ['AB1']), (2, ['ab1'])")
+        .unwrap();
+
+    // Positive controls: exact match and indexOf/countEqual agree.
+    let ctrl = db
+        .query("SELECT id, indexOf(groups, 'ab1'), countEqual(groups, 'ab1') FROM docs ORDER BY id")
+        .unwrap();
+    assert_eq!(
+        ctrl.rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Int(0), JsonValue::Int(0)],
+            vec![JsonValue::Int(2), JsonValue::Int(1), JsonValue::Int(1)],
+        ]
+    );
+    assert_eq!(
+        db.query("SELECT has(['AB1'], 'AB1')").unwrap().rows[0][0],
+        JsonValue::Bool(true)
+    );
+
+    // has / hasAny / hasAll must be case-sensitive and match only row 2 ('ab1').
+    for sql in [
+        "SELECT id FROM docs WHERE has(groups, 'ab1') ORDER BY id",
+        "SELECT id FROM docs WHERE hasAny(groups, ['ab1']) ORDER BY id",
+        "SELECT id FROM docs WHERE hasAny(groups, 'ab1') ORDER BY id",
+        "SELECT id FROM docs WHERE hasAll(groups, ['ab1']) ORDER BY id",
+        "SELECT id FROM docs WHERE hasAll(groups, 'ab1') ORDER BY id",
+    ] {
+        let rows = db.query(sql).unwrap().rows;
+        assert_eq!(
+            rows,
+            vec![vec![JsonValue::Int(2)]],
+            "case-exact array membership failed for: {sql}"
+        );
+    }
+
+    // Explicit *CaseInsensitive variants match both rows.
+    for sql in [
+        "SELECT id FROM docs WHERE hasCaseInsensitive(groups, 'ab1') ORDER BY id",
+        "SELECT id FROM docs WHERE hasAnyCaseInsensitive(groups, ['ab1']) ORDER BY id",
+        "SELECT id FROM docs WHERE hasAllCaseInsensitive(groups, 'ab1') ORDER BY id",
+    ] {
+        let rows = db.query(sql).unwrap().rows;
+        assert_eq!(
+            rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+            "case-insensitive array membership failed for: {sql}"
+        );
+    }
+
+    // Type-exact checks: string '1' != int 1, string 'null' != NULL, while [NULL] contains NULL.
+    let type_check = db
+        .query("SELECT has(['1'], 1), has(['null'], NULL), has([NULL], NULL)")
+        .unwrap();
+    assert_eq!(
+        type_check.rows[0],
+        vec![
+            JsonValue::Bool(false),
+            JsonValue::Bool(false),
+            JsonValue::Bool(true),
+        ],
+        "has() must not conflate strings with numbers or NULL"
+    );
+
+    // Rolling-upgrade parity: apply level 2 preserves legacy case-folded has() and multi-tokens.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let l2_rows = db
+            .query("SELECT id FROM docs WHERE has(groups, 'ab1') ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l2_rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+        );
+        let l2_tok = db
+            .query("SELECT hasAnyTokens('Error x', ['error']), hasAllTokens('Error x', ['error'])")
+            .unwrap();
+        assert_eq!(
+            l2_tok.rows[0],
+            vec![JsonValue::Bool(true), JsonValue::Bool(true)]
+        );
+    }
+
+    // DELETE WHERE has(groups, 'ab1') must remove only row 2 and keep row 1 ('AB1').
+    db.query("DELETE FROM docs WHERE has(groups, 'ab1')").unwrap();
+    let remaining = db.query("SELECT id FROM docs ORDER BY id").unwrap().rows;
+    assert_eq!(
+        remaining,
+        vec![vec![JsonValue::Int(1)]],
+        "DELETE WHERE has(groups, 'ab1') must preserve row 1 ('AB1')"
+    );
+
+    // hasAnyTokens / hasAllTokens match hasToken case-sensitivity; *CaseInsensitive matches ASCII-CI.
+    let tok_check = db
+        .query(
+            "SELECT hasToken('Error x', 'error'), \
+                    hasAnyTokens('Error x', ['error']), \
+                    hasAllTokens('Error x', ['error']), \
+                    hasAnyTokens('Error x', ['Error']), \
+                    hasAllTokens('Error x', ['Error', 'x']), \
+                    hasAnyTokensCaseInsensitive('Error x', ['error']), \
+                    hasAllTokensCaseInsensitive('Error x', ['error', 'X'])",
+        )
+        .unwrap();
+    assert_eq!(
+        tok_check.rows[0],
+        vec![
+            JsonValue::Bool(false),
+            JsonValue::Bool(false),
+            JsonValue::Bool(false),
+            JsonValue::Bool(true),
+            JsonValue::Bool(true),
+            JsonValue::Bool(true),
+            JsonValue::Bool(true),
+        ],
+        "hasAnyTokens/hasAllTokens and *CaseInsensitive variants must match hasToken semantics"
+    );
+
+    // Flushed custom table with .ctidx candidate pre-filter + exact residual recheck.
+    db.query(
+        "CREATE TABLE tok_logs (id Int64, Body String, INDEX idx_body Body TYPE inverted GRANULARITY 1) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO tok_logs VALUES \
+         (1, 'Error timeout in gateway'), \
+         (2, 'error timeout in gateway'), \
+         (3, 'ERROR retry ok')",
+    )
+    .unwrap();
+    db.custom_tables().flush_table("tok_logs").unwrap();
+
+    assert_eq!(
+        db.query("SELECT id FROM tok_logs WHERE hasAllTokens(Body, ['Error', 'timeout']) ORDER BY id")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(1)]]
+    );
+    assert_eq!(
+        db.query("SELECT id FROM tok_logs WHERE hasAnyTokens(Body, ['ERROR', 'Error']) ORDER BY id")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(3)]]
+    );
+    assert_eq!(
+        db.query(
+            "SELECT id FROM tok_logs WHERE hasAllTokensCaseInsensitive(Body, ['error', 'TIMEOUT']) ORDER BY id"
+        )
+        .unwrap()
+        .rows,
+        vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+    );
+    assert_eq!(
+        db.query(
+            "SELECT id FROM tok_logs WHERE hasAnyTokensCaseInsensitive(Body, ['error']) ORDER BY id"
+        )
+        .unwrap()
+        .rows,
+        vec![
+            vec![JsonValue::Int(1)],
+            vec![JsonValue::Int(2)],
+            vec![JsonValue::Int(3)],
+        ]
+    );
+}
+
+#[test]
+fn array_membership_handles_large_uint64_values_and_delete_predicate() {
+    let dir = TempDirGuard(std::env::temp_dir().join(format!(
+        "tdb_large_u64_has_{}",
+        SpanId::new_random().to_hex()
+    )));
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    db.query(
+        "CREATE TABLE u64_arr_t (id Int64, ids Array(UInt64)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO u64_arr_t VALUES          (1, [14695981039346656037, 7]),          (2, [42, 99])",
+    )
+    .unwrap();
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("u64_arr_t").unwrap();
+        }
+        assert_eq!(
+            db.query("SELECT id FROM u64_arr_t WHERE has(ids, 14695981039346656037)")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "flushed={flushed}: has() must match UInt64 > i64::MAX"
+        );
+        assert_eq!(
+            db.query("SELECT id FROM u64_arr_t WHERE has(ids, '14695981039346656037')")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "flushed={flushed}: has() with text-encoded parameter must match UInt64 > i64::MAX"
+        );
+        assert_eq!(
+            db.query("SELECT id FROM u64_arr_t WHERE hasAny(ids, [14695981039346656037, 1234])")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "flushed={flushed}: hasAny() must match UInt64 > i64::MAX"
+        );
+        assert_eq!(
+            db.query("SELECT id FROM u64_arr_t WHERE hasAll(ids, [14695981039346656037, 7])")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "flushed={flushed}: hasAll() must match UInt64 > i64::MAX"
+        );
+    }
+
+    // DELETE ... WHERE NOT has(ids, <large u64>) must delete only row 2 and preserve row 1.
+    db.query("DELETE FROM u64_arr_t WHERE NOT has(ids, 14695981039346656037)")
+        .unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM u64_arr_t ORDER BY id").unwrap().rows,
+        vec![vec![JsonValue::Int(1)]],
+        "DELETE WHERE NOT has(ids, large_u64) must keep the matching row"
+    );
+
+    // Exact Decimal array comparison must not collapse high-precision values via f64 rounding.
+    db.query(
+        "CREATE TABLE dec_arr_t (id Int64, vals Array(Decimal(38, 10))) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO dec_arr_t VALUES          (1, ['123456789012345678.0000000001']),          (2, ['123456789012345678.0000000002'])",
+    )
+    .unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM dec_arr_t WHERE has(vals, '123456789012345678.0000000001')")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(1)]],
+        "exact Decimal array membership must distinguish values beyond f64 precision"
+    );
+    assert_eq!(
+        db.query("SELECT id FROM dec_arr_t WHERE has(vals, '123456789012345678.000000000100')")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(1)]],
+        "exact Decimal array membership must match equivalent trailing-zero scales"
+    );
+}
+
+
+#[test]
+fn alter_delete_ttl_delete_and_array_concat_preserve_large_u64_array_rows() {
+
+    let tmp = make_temp_dir("alter_ttl_concat_u64_arr");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    db.query(
+        "CREATE TABLE docs_u64_ttl (
+            id UInt64,
+            ts DateTime64(9),
+            ids Array(UInt64),
+            more Array(UInt64)
+        ) ENGINE = MergeTree ORDER BY id
+        TTL ts + INTERVAL 1 SECOND DELETE WHERE NOT has(ids, 14695981039346656037)",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO docs_u64_ttl VALUES
+         (1, '2020-01-01 00:00:00', [14695981039346656037, 7], [10]),
+         (2, '2020-01-01 00:00:00', [42], [14695981039346656037]),
+         (3, '2020-01-01 00:00:00', [99], [100])",
+    )
+    .unwrap();
+
+    // 1. Computed array expression (`arrayConcat`) preserves declared Array(UInt64) element type.
+    assert_eq!(
+        db.query("SELECT id FROM docs_u64_ttl WHERE has(arrayConcat(ids, more), 14695981039346656037) ORDER BY id")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+        "has(arrayConcat(ids, more), large_u64) must match rows from both columns"
+    );
+
+    // 2. Replicated level-3 `ALTER TABLE ... DELETE WHERE NOT has(...)` must preserve matching rows
+    // for both large u64 > i64::MAX and string-encoded integer parameters ('7').
+    db.query(
+        "CREATE TABLE docs_u64_alter (id UInt64, ids Array(UInt64)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO docs_u64_alter VALUES (1, [14695981039346656037, 7]), (2, [42])",
+    )
+    .unwrap();
+    db.query("ALTER TABLE docs_u64_alter DELETE WHERE NOT has(ids, 14695981039346656037)")
+        .unwrap();
+    db.query("ALTER TABLE docs_u64_alter DELETE WHERE NOT has(ids, '7')")
+        .unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM docs_u64_alter ORDER BY id").unwrap().rows,
+        vec![vec![JsonValue::Int(1)]],
+        "replicated level-3 ALTER TABLE DELETE WHERE NOT has(...) must keep row 1"
+    );
+
+    // 3. `TTL ... DELETE WHERE NOT has(ids, large_u64)` enforced via OPTIMIZE TABLE must keep row 1
+    // and expire rows 2 and 3.
+    db.query("OPTIMIZE TABLE docs_u64_ttl FINAL").unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM docs_u64_ttl ORDER BY id").unwrap().rows,
+        vec![vec![JsonValue::Int(1)]],
+        "TTL DELETE WHERE NOT has(ids, large_u64) must keep row 1 and delete rows without the target"
+    );
+}

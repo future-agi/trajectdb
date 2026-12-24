@@ -874,9 +874,22 @@ impl NumField {
 
     #[inline(always)]
     fn extract(&self, span: &Span) -> Option<f64> {
+        let null_unfinished = !crate::cluster::apply_level::legacy_unfinished_span_duration_active();
         let v = match self {
-            Self::DurationMs => span.duration_ms(),
-            Self::DurationNs => span.duration_ns() as f64,
+            Self::DurationMs => {
+                if null_unfinished {
+                    span.finished_duration_ms()?
+                } else {
+                    span.duration_ms()
+                }
+            }
+            Self::DurationNs => {
+                if null_unfinished {
+                    span.finished_duration_ns()? as f64
+                } else {
+                    span.duration_ns() as f64
+                }
+            }
             Self::CostUsd => span.cost_usd,
             Self::InputTokens => span.input_tokens as f64,
             Self::OutputTokens => span.output_tokens as f64,

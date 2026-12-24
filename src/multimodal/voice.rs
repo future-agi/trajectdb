@@ -53,12 +53,15 @@ fn known_finite_f64(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
-/// Returns `true` when Multi-Raft level-1 replicated apply must preserve legacy voice defaults
-/// (e.g., `speaker = AGENT`, `language = "en-US"`, `0.0` stage latencies) during a rolling
-/// upgrade. Direct calls and level-2+ replicated apply use `VoiceSpeaker::Unknown` and `NULL`.
+/// Returns `true` when Multi-Raft replicated apply below `LEVEL_VOICE_TELEMETRY_NULLS` (levels 1
+/// and 2) must preserve legacy voice defaults (e.g., `speaker = AGENT`, `language = "en-US"`,
+/// `0.0` stage latencies) during a rolling upgrade. Direct calls and level-3+ replicated apply use
+/// `VoiceSpeaker::Unknown` and `NULL`.
 #[inline]
 pub(crate) fn legacy_voice_telemetry_defaults_active() -> bool {
-    crate::cluster::apply_level::replicated_apply_below(crate::cluster::apply_level::APPLY_LEVEL_MAX)
+    !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_VOICE_TELEMETRY_NULLS,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +178,8 @@ pub struct VoiceSession {
     pub hangup_reason: String,
     pub total_cost_usd: f64,
     pub attributes: BTreeMap<String, JsonValue>,
+    /// Server-stamped row-level security metadata persisted outside `attributes`.
+    pub rls_stamp: Option<BTreeMap<String, JsonValue>>,
 }
 
 impl PartialEq for VoiceSession {
@@ -209,6 +214,7 @@ impl PartialEq for VoiceSession {
             && self.hangup_reason == other.hangup_reason
             && f64_eq_or_both_nan(self.total_cost_usd, other.total_cost_usd)
             && self.attributes == other.attributes
+            && self.rls_stamp == other.rls_stamp
     }
 }
 
@@ -246,6 +252,7 @@ impl Default for VoiceSession {
             hangup_reason: String::new(),
             total_cost_usd: 0.0,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         }
     }
 }
@@ -528,16 +535,33 @@ impl VoiceSession {
                 .and_then(|x| x.as_f64())
                 .unwrap_or(0.0),
             attributes,
+            rls_stamp: None,
         })
     }
 
     pub fn encode_bin(&self) -> Vec<u8> {
-        self.to_json().to_canonical_string().into_bytes()
+        let mut v = self.to_json();
+        if let (Some(stamp), JsonValue::Object(m)) = (&self.rls_stamp, &mut v)
+            && !stamp.is_empty()
+        {
+            m.insert(
+                crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
+                JsonValue::Object(stamp.clone()),
+            );
+        }
+        v.to_canonical_string().into_bytes()
     }
 
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
-        Self::from_json(&json::parse(s)?)
+        let v = json::parse(s)?;
+        let mut rec = Self::from_json(&v)?;
+        rec.rls_stamp = v
+            .get(crate::model::ids::ATTR_LINKED_RLS_STAMP)
+            .and_then(|x| x.as_object())
+            .filter(|m| !m.is_empty())
+            .cloned();
+        Ok(rec)
     }
 }
 
@@ -597,6 +621,8 @@ pub struct VoiceTurn {
     /// Optional audio/multimodal dense vector embedding (e.g. CLAP / Whisper / HuBERT / WavLM).
     pub embedding: Option<Vec<f32>>,
     pub attributes: BTreeMap<String, JsonValue>,
+    /// Server-stamped row-level security metadata persisted outside `attributes`.
+    pub rls_stamp: Option<BTreeMap<String, JsonValue>>,
 }
 
 impl PartialEq for VoiceTurn {
@@ -642,6 +668,7 @@ impl PartialEq for VoiceTurn {
             && self.words == other.words
             && self.embedding == other.embedding
             && self.attributes == other.attributes
+            && self.rls_stamp == other.rls_stamp
     }
 }
 
@@ -690,6 +717,7 @@ impl Default for VoiceTurn {
             words: Vec::new(),
             embedding: None,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         }
     }
 }
@@ -1145,18 +1173,35 @@ impl VoiceTurn {
             words,
             embedding,
             attributes,
+            rls_stamp: None,
         };
         turn.normalize_latencies();
         Ok(turn)
     }
 
     pub fn encode_bin(&self) -> Vec<u8> {
-        self.to_json().to_canonical_string().into_bytes()
+        let mut v = self.to_json();
+        if let (Some(stamp), JsonValue::Object(m)) = (&self.rls_stamp, &mut v)
+            && !stamp.is_empty()
+        {
+            m.insert(
+                crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
+                JsonValue::Object(stamp.clone()),
+            );
+        }
+        v.to_canonical_string().into_bytes()
     }
 
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
-        Self::from_json(&json::parse(s)?)
+        let v = json::parse(s)?;
+        let mut rec = Self::from_json(&v)?;
+        rec.rls_stamp = v
+            .get(crate::model::ids::ATTR_LINKED_RLS_STAMP)
+            .and_then(|x| x.as_object())
+            .filter(|m| !m.is_empty())
+            .cloned();
+        Ok(rec)
     }
 }
 

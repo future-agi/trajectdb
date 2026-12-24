@@ -1277,6 +1277,22 @@ fn known_builtin_column_type(table_hint: Option<&str>, col_name: &str) -> Option
                 "compression_ratio" => return Some("Nullable(Float64)".into()),
                 _ => {}
             },
+            "spans" if !crate::cluster::apply_level::legacy_unfinished_span_duration_active() => {
+                match low.as_str() {
+                    "end_time" => return Some("Nullable(DateTime64(9))".into()),
+                    "end_ns" => return Some("Nullable(Int64)".into()),
+                    "duration_ns" => return Some("Nullable(UInt64)".into()),
+                    "duration_ms" | "latency_ms" => return Some("Nullable(Float64)".into()),
+                    _ => {}
+                }
+            }
+            "sensor_frames"
+                if !crate::cluster::apply_level::legacy_optional_sensor_frame_pose_hz_active() =>
+            {
+                if low == "control_hz" {
+                    return Some("Nullable(Float64)".into());
+                }
+            }
             "system.settings" => match low.as_str() {
                 "name" | "value" | "description" | "type" => return Some("String".into()),
                 "changed" | "readonly" => return Some("UInt8".into()),
@@ -2417,6 +2433,17 @@ fn infer_expr_ch_type_depth(
             | "FUZZY_SEARCH" | "ST_DWITHIN" | "ST_WITHIN_BBOX" | "ST_BBOX_INTERSECTS"
             | "HASALLTOKENS" | "HASANYTOKENS" | "MATCHPHRASE" | "MATCHPROXIMITY" => {
                 Some("Bool".into())
+            }
+            "HASCASEINSENSITIVE"
+            | "HASANYCASEINSENSITIVE"
+            | "HASALLCASEINSENSITIVE"
+            | "HASALLTOKENSCASEINSENSITIVE"
+            | "HASANYTOKENSCASEINSENSITIVE" => {
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() {
+                    Some("Bool".into())
+                } else {
+                    None
+                }
             }
             "HASTOKEN" => {
                 if crate::cluster::apply_level::hastoken_legacy_for_current_thread() {
@@ -5978,6 +6005,17 @@ pub(crate) fn span_satisfies_rls_policies(span: &Span, policies: &[RlsPolicy]) -
 pub(crate) fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
     policies.iter().all(|pol| {
         row.get(&pol.filter_column)
+            .or_else(|| {
+                row.get(crate::model::ids::ROW_INTERNAL_RLS_STAMP)
+                    .and_then(|a| a.as_object())
+                    .and_then(|m| {
+                        m.get(&pol.filter_column).or_else(|| {
+                            m.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                                .map(|(_, v)| v)
+                        })
+                    })
+            })
             .or_else(|| {
                 row.get("attributes")
                     .and_then(|a| a.as_object())
@@ -9969,6 +10007,12 @@ fn execute_statement_inner_body(
                                     if !table.eq_ignore_ascii_case(&actual_name) {
                                         ctx.bind_temporal_subscript_types(&schema, &table);
                                     }
+                                    if !crate::cluster::apply_level::legacy_strict_array_and_multi_token_active() {
+                                        ctx.bind_array_subscript_types(&schema, &actual_name);
+                                        if !table.eq_ignore_ascii_case(&actual_name) {
+                                            ctx.bind_array_subscript_types(&schema, &table);
+                                        }
+                                    }
                                 } else {
                                     ctx.bind_subscript_types(&schema, &actual_name);
                                     if !table.eq_ignore_ascii_case(&actual_name) {
@@ -10047,6 +10091,12 @@ fn execute_statement_inner_body(
                                     ctx.bind_temporal_subscript_types(&schema, &actual_name);
                                     if !table.eq_ignore_ascii_case(&actual_name) {
                                         ctx.bind_temporal_subscript_types(&schema, &table);
+                                    }
+                                    if !crate::cluster::apply_level::legacy_strict_array_and_multi_token_active() {
+                                        ctx.bind_array_subscript_types(&schema, &actual_name);
+                                        if !table.eq_ignore_ascii_case(&actual_name) {
+                                            ctx.bind_array_subscript_types(&schema, &table);
+                                        }
                                     }
                                 } else {
                                     ctx.bind_subscript_types(&schema, &actual_name);
@@ -13216,11 +13266,39 @@ fn execute_statement_inner_body(
                         ("tool_name", "String"),
                         ("status", "LowCardinality(String)"),
                         ("start_time", "DateTime64(9)"),
-                        ("end_time", "DateTime64(9)"),
+                        (
+                            "end_time",
+                            if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                                "DateTime64(9)"
+                            } else {
+                                "Nullable(DateTime64(9))"
+                            },
+                        ),
                         ("start_ns", "Int64"),
-                        ("end_ns", "Int64"),
-                        ("duration_ns", "UInt64"),
-                        ("duration_ms", "Float64"),
+                        (
+                            "end_ns",
+                            if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                                "Int64"
+                            } else {
+                                "Nullable(Int64)"
+                            },
+                        ),
+                        (
+                            "duration_ns",
+                            if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                                "UInt64"
+                            } else {
+                                "Nullable(UInt64)"
+                            },
+                        ),
+                        (
+                            "duration_ms",
+                            if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                                "Float64"
+                            } else {
+                                "Nullable(Float64)"
+                            },
+                        ),
                         ("ttft_ms", "Float64"),
                         ("input_tokens", "UInt64"),
                         ("output_tokens", "UInt64"),
@@ -13580,7 +13658,15 @@ fn execute_statement_inner_body(
                     ("episode_id", "String"),
                     ("trace_id", "String"),
                     ("step_index", "UInt32"),
-                    ("control_hz", "Float64"),
+                    (
+                        "control_hz",
+                        if crate::cluster::apply_level::legacy_optional_sensor_frame_pose_hz_active()
+                        {
+                            "Float64"
+                        } else {
+                            "Nullable(Float64)"
+                        },
+                    ),
                     ("vla_latency_ms", "Float64"),
                     ("safety_interlock", "Bool"),
                     ("battery_pct", "Float64"),
@@ -19678,6 +19764,27 @@ impl EvalContext {
         }
     }
 
+    fn bind_array_subscript_types(&mut self, schema: &CustomTableSchema, qualifier: &str) {
+        let qual_low = qualifier.to_ascii_lowercase();
+        for col in &schema.columns {
+            if !matches!(
+                unwrap_custom_col_type(&col.col_type),
+                CustomColType::Array(_)
+            ) {
+                continue;
+            }
+            let extras = self.extras.get_or_insert_with(Default::default);
+            let types = Arc::make_mut(
+                extras
+                    .subscript_column_types
+                    .get_or_insert_with(Default::default),
+            );
+            let name = col.name.to_ascii_lowercase();
+            types.insert(format!("{qual_low}.{name}"), col.col_type.clone());
+            types.entry(name).or_insert_with(|| col.col_type.clone());
+        }
+    }
+
     fn bind_subscript_types_map(
         &mut self,
         col_types: &HashMap<String, CustomColType>,
@@ -19901,11 +20008,31 @@ impl EvalContext {
 /// (used by enforced custom-table `TTL ... DELETE WHERE <expr>` compaction rules — `TRA-9`).
 /// Evaluate a standalone `WHERE` expression (e.g. custom-table `TTL ... DELETE WHERE`) and
 /// propagate any runtime evaluation error instead of silently swallowing it (`TRA-9`).
-pub(crate) fn eval_standalone_where_expr_checked(
+pub(crate) fn eval_standalone_where_expr_with_types_checked(
     expr: &Expr,
     row_data: &BTreeMap<String, JsonValue>,
+    col_types: Option<Arc<HashMap<String, crate::storage::custom_tables::CustomColType>>>,
 ) -> Result<bool> {
-    let ctx = EvalContext::default();
+    let mut ctx = EvalContext::default();
+    if let Some(types) = col_types
+        && !crate::cluster::apply_level::legacy_strict_array_and_multi_token_active()
+    {
+        let mut bound: HashMap<String, crate::storage::custom_tables::CustomColType> =
+            HashMap::new();
+        for (k, v) in types.iter() {
+            if matches!(
+                unwrap_custom_col_type(v),
+                crate::storage::custom_tables::CustomColType::Array(_)
+            ) {
+                bound.insert(k.clone(), v.clone());
+            }
+        }
+        if !bound.is_empty() {
+            ctx.extras
+                .get_or_insert_with(Default::default)
+                .subscript_column_types = Some(Arc::new(bound));
+        }
+    }
     let mut row: RowMap = RowMap::new();
     for (k, v) in row_data {
         row.insert(k.clone(), v.clone());
@@ -23249,6 +23376,27 @@ fn extract_ct_literal_str_list(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
+fn extract_ct_literal_str_list_exact(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Function { name, args } if name == "ARRAY" => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                let JsonValue::String(s) = extract_ct_literal_json(a)? else {
+                    return None;
+                };
+                out.push(s);
+            }
+            Some(out)
+        }
+        _ => {
+            let JsonValue::String(s) = extract_ct_literal_json(expr)? else {
+                return None;
+            };
+            Some(crate::storage::custom_tables::byte_tokenize_exact(&s))
+        }
+    }
+}
+
 fn unwrap_lower_col_expr(expr: &Expr) -> Option<&Expr> {
     if let Expr::Function { name, args } = expr
         && matches!(name.as_str(), "LOWER" | "LOWERUTF8")
@@ -23370,11 +23518,18 @@ fn extract_ct_text_pred(
         "HASALLTOKENS" if args.len() == 2 => {
             let (col, is_declared) =
                 resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
-            let toks = extract_ct_literal_str_list(&args[1])?;
+            let pred = if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread()
+            {
+                let toks = extract_ct_literal_str_list_exact(&args[1])?;
+                CtTextPred::AllTermsExact(toks)
+            } else {
+                let toks = extract_ct_literal_str_list(&args[1])?;
+                CtTextPred::AllTerms(toks)
+            };
             Some((
                 CtColPred::Text {
                     col,
-                    pred: CtTextPred::AllTerms(toks),
+                    pred,
                     negated,
                 },
                 is_declared,
@@ -23383,11 +23538,50 @@ fn extract_ct_text_pred(
         "HASANYTOKENS" if args.len() == 2 => {
             let (col, is_declared) =
                 resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
-            let toks = extract_ct_literal_str_list(&args[1])?;
+            let pred = if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread()
+            {
+                let toks = extract_ct_literal_str_list_exact(&args[1])?;
+                CtTextPred::AnyTermsExact(toks)
+            } else {
+                let toks = extract_ct_literal_str_list(&args[1])?;
+                CtTextPred::AnyTerms(toks)
+            };
             Some((
                 CtColPred::Text {
                     col,
-                    pred: CtTextPred::AnyTerms(toks),
+                    pred,
+                    negated,
+                },
+                is_declared,
+            ))
+        }
+        "HASALLTOKENSCASEINSENSITIVE"
+            if args.len() == 2
+                && crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+        {
+            let (col, is_declared) =
+                resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
+            let toks = extract_ct_literal_str_list_exact(&args[1])?;
+            Some((
+                CtColPred::Text {
+                    col,
+                    pred: CtTextPred::AllTermsAsciiCi(toks),
+                    negated,
+                },
+                is_declared,
+            ))
+        }
+        "HASANYTOKENSCASEINSENSITIVE"
+            if args.len() == 2
+                && crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+        {
+            let (col, is_declared) =
+                resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
+            let toks = extract_ct_literal_str_list_exact(&args[1])?;
+            Some((
+                CtColPred::Text {
+                    col,
+                    pred: CtTextPred::AnyTermsAsciiCi(toks),
                     negated,
                 },
                 is_declared,
@@ -26133,7 +26327,9 @@ fn inspect_expr_for_fast_path(
                     | "HASTOKEN"
                     | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
+                    | "HASALLTOKENSCASEINSENSITIVE"
                     | "HASANYTOKENS"
+                    | "HASANYTOKENSCASEINSENSITIVE"
                     | "MATCHPHRASE"
                     | "MATCHPROXIMITY"
                     | "TOKENS"
@@ -41303,11 +41499,42 @@ fn execute_select_leaf_inner(
                 (HashMap::new(), FstVerifiedCache::default())
             };
 
+        // Lazily check whether unfinished spans exist only for execution paths that cannot
+        // partition clean vs. unfinished segments per-segment (columnar similarity ranking,
+        // LWW fast count/agg, and raw columnar span scan). First-page LIMIT queries that do not
+        // filter or order on end/duration columns avoid scanning legacy segments altogether.
+        let null_unfinished_active =
+            !crate::cluster::apply_level::legacy_unfinished_span_duration_active();
+        let stmt_touches_end_or_dur =
+            null_unfinished_active && stmt_touches_span_end_or_duration(&stmt);
+        let mut unfinished_probe_cache: Option<bool> = None;
+        let unfinished_segs_for_probe = if is_lww_now {
+            &lww_candidate_segs
+        } else {
+            &matching_segs
+        };
+        let mut stmt_has_unfinished_spans = || -> Result<bool> {
+            if !stmt_touches_end_or_dur {
+                return Ok(false);
+            }
+            if let Some(v) = unfinished_probe_cache {
+                return Ok(v);
+            }
+            let v = spans_may_have_unfinished_checked(
+                unfinished_segs_for_probe,
+                &memtable_snap,
+                qctx,
+            )?;
+            unfinished_probe_cache = Some(v);
+            Ok(v)
+        };
         // Only rank here when every other predicate (including injected RLS)
         // is exact on the projected columns. Otherwise use the live row snapshot.
         if !is_lww_now
             && !fast_traj_fallback
             && !needs_raw_id
+            && ranking.is_some()
+            && !stmt_has_unfinished_spans()?
             && let Some(rank) = &mut ranking
             && rank.try_columnar(
                 &matching_segs,
@@ -41399,7 +41626,8 @@ fn execute_select_leaf_inner(
             && !stmt_has_non_projection_raw_id(&stmt)
             && stmt.having.is_none()
             && !stmt.distinct
-            && stmt.limit_by.is_none();
+            && stmt.limit_by.is_none()
+            && !stmt_has_unfinished_spans()?;
         if raw_id_scan_eligible
             && let Some(mut scan_res) = try_vectorized_span_scan(
                 &stmt,
@@ -41453,6 +41681,7 @@ fn execute_select_leaf_inner(
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
         if is_lww_now
             && lww_fast_agg_allowed
+            && !stmt_has_unfinished_spans()?
             && ranking.is_none()
             && !stmt_uses_bm25
             && all_hints.trajectory_patterns.is_empty()
@@ -41524,9 +41753,10 @@ fn execute_select_leaf_inner(
             qctx.exec_stats.note_vectorized_span_agg();
             return Ok(vec_res);
         }
-        if needs_payload_fallback {
+        if needs_payload_fallback || stmt_has_unfinished_spans()? {
             // Query needed Merkle-offloaded payloads (`SEARCH_TEXT` or `any(input)`/`any(output)`)
-            // and bailed out of vectorized agg -> route to full streaming span path (NEVER lightweight)!
+            // or projects/filters nullable end/duration columns over unfinished spans
+            // and did not take vectorized agg -> route to full streaming span path (NEVER lightweight)!
             lww_span_fallback = Some(LwwSpanSnapshot {
                 segs: matching_segs,
                 traj_all_segs,
@@ -42603,6 +42833,31 @@ fn execute_select_leaf_inner(
             let mut collected: Vec<(RowMap, Span, usize)> = Vec::with_capacity(target.min(4096));
             let mut collected_spans: Vec<Span> = Vec::with_capacity(target.min(4096));
             let is_ordered = !stmt.order_by.is_empty();
+            let mut limit_excl_cols = no_prefilter_ext_cols.clone();
+            let limit_uses_end_or_dur = stmt
+                .where_clause
+                .as_ref()
+                .is_some_and(expr_touches_span_end_or_duration)
+                || stmt.order_by.iter().any(|ob| {
+                    ob.expr
+                        .as_ref()
+                        .is_some_and(expr_touches_span_end_or_duration)
+                        || is_span_end_or_duration_col(&ob.column)
+                });
+            if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                && limit_uses_end_or_dur
+                && spans_may_have_unfinished_checked(&matching_segs, &memtable_snap, qctx)?
+            {
+                for c in [
+                    "end_ns",
+                    "end_time",
+                    "duration_ns",
+                    "duration_ms",
+                    "latency_ms",
+                ] {
+                    limit_excl_cols.insert(c.to_string());
+                }
+            }
             let primary_order: Option<(PrimaryOrderCol, bool)> = stmt.order_by.first().and_then(|ob| {
                 if let Some(ref e) = ob.expr
                     && !matches!(e, Expr::Column(_))
@@ -42611,9 +42866,10 @@ fn execute_select_leaf_inner(
                 }
                 let bare = ob.column.rsplit('.').next().unwrap_or(&ob.column);
                 let bare_low = bare.to_ascii_lowercase();
-                // A lossy, renamed or cleared extension column orders by its extension value, not
-                // the core field the columnar keys and segment bounds below read.
-                if no_prefilter_ext_cols.contains(&bare_low) {
+                // A lossy, renamed or cleared extension column (or nullable end/duration column
+                // when unfinished spans may exist) orders by its materialized value, not the raw
+                // columnar keys and segment bounds below.
+                if limit_excl_cols.contains(&bare_low) {
                     return None;
                 }
                 let col = match bare_low.as_str() {
@@ -42867,7 +43123,7 @@ fn execute_select_leaf_inner(
                     scan_where,
                     &mut p0_attrs,
                     Some(&ctx),
-                    &no_prefilter_ext_cols,
+                    &limit_excl_cols,
                 );
                 let mut p0_mask = crate::storage::columnar_seg::ColMask::default();
                 if let Some(ref vp) = p0_vec_pred {
@@ -42924,7 +43180,7 @@ fn execute_select_leaf_inner(
                     scan_where,
                     &mut pre_filter_attrs,
                     Some(&ctx),
-                    &no_prefilter_ext_cols,
+                    &limit_excl_cols,
                 );
                 let mut pre_filter_mask = crate::storage::columnar_seg::ColMask::default();
                 if let Some(ref vp) = pre_vec_pred {
@@ -42935,12 +43191,12 @@ fn execute_select_leaf_inner(
                         .iter()
                         .any(|seg| vec_pred_has_unindexed_attr(vp, seg))
                 });
-                // A conjunct withheld from `pre_vec_pred` because it reads a lossy, renamed or
-                // cleared extension column is NOT covered: it still needs the per-row check in
+                // A conjunct withheld from `pre_vec_pred` because it reads an excluded extension or
+                // nullable end/duration column is NOT covered: it still needs the per-row check in
                 // `process_span`, so the top-K truncations below must not cut candidates first.
                 let all_cheap_covered_by_pre_vec = !any_pre_vec_relaxed
                     && cheap_conjuncts.iter().all(|c| {
-                        if conjunct_reads_prefilter_unsafe_ext(c, &no_prefilter_ext_cols) {
+                        if conjunct_reads_prefilter_unsafe_ext(c, &limit_excl_cols) {
                             return false;
                         }
                         let mut tmp_attrs = Vec::new();
@@ -43703,12 +43959,27 @@ fn execute_select_leaf_inner(
                 Ok(())
             };
 
+            let mut hyd_excl_cols = no_prefilter_ext_cols.clone();
+            if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                && scan_where.is_some_and(expr_touches_span_end_or_duration)
+                && spans_may_have_unfinished_checked(&matching_segs, &memtable_snap, qctx)?
+            {
+                for c in [
+                    "end_ns",
+                    "end_time",
+                    "duration_ns",
+                    "duration_ms",
+                    "latency_ms",
+                ] {
+                    hyd_excl_cols.insert(c.to_string());
+                }
+            }
             let mut hyd_filter_attrs: Vec<String> = Vec::new();
             let hyd_vec_pred = extract_pushable_vec_pred_excluding(
                 scan_where,
                 &mut hyd_filter_attrs,
                 Some(&ctx),
-                &no_prefilter_ext_cols,
+                &hyd_excl_cols,
             );
             let mut hyd_filter_mask = crate::storage::columnar_seg::ColMask::default();
             if let Some(ref vp) = hyd_vec_pred {
@@ -43829,12 +44100,29 @@ fn execute_select_leaf_inner(
                 } else {
                     None
                 };
+            let mut fb_excl_cols = no_prefilter_ext_cols.clone();
+            if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                && fb_where_owned
+                    .as_ref()
+                    .is_some_and(expr_touches_span_end_or_duration)
+                && spans_may_have_unfinished_checked(&matching_segs, &memtable_snap, qctx)?
+            {
+                for c in [
+                    "end_ns",
+                    "end_time",
+                    "duration_ns",
+                    "duration_ms",
+                    "latency_ms",
+                ] {
+                    fb_excl_cols.insert(c.to_string());
+                }
+            }
             let fb_vec_pred = if fb_where_owned.is_some() {
                 extract_pushable_vec_pred_excluding(
                     fb_where_owned.as_ref(),
                     &mut fb_filter_attrs,
                     Some(&ctx),
-                    &no_prefilter_ext_cols,
+                    &fb_excl_cols,
                 )
             } else if is_span_table
                 && !lww_active
@@ -43849,7 +44137,13 @@ fn execute_select_leaf_inner(
                     &mut fb_filter_attrs,
                     &ctx,
                 )
-                .filter(|p| !vec_pred_references_col(p, "conversation_id"))
+                .filter(|p| {
+                    !vec_pred_references_col(p, "conversation_id")
+                        && (!fb_excl_cols.contains("end_ns")
+                            || (!vec_pred_references_col(p, "end_ns")
+                                && !vec_pred_references_col(p, "duration_ns")
+                                && !vec_pred_references_col(p, "duration_ms")))
+                })
             } else {
                 None
             };
@@ -44664,6 +44958,11 @@ fn execute_select_leaf_inner(
                         stmt.joins.is_empty(),
                         !stmt.joins.is_empty(),
                     );
+                let score_deadline = if in_replicated_apply_context() {
+                    None
+                } else {
+                    qctx.deadline
+                };
                 // Zero-RowMap fast aggregation path over `EvalLsmStore::aggregate_scores_filtered`!
                 if !score_stat_empty
                     && non_main_branch.is_none()
@@ -44685,6 +44984,7 @@ fn execute_select_leaf_inner(
                         &ctx,
                         &plan,
                         start,
+                        score_deadline,
                     )?
                 {
                     if let Some(err) = ctx.take_eval_error() {
@@ -44724,7 +45024,9 @@ fn execute_select_leaf_inner(
                 let mut scores = if score_stat_empty {
                     Vec::new()
                 } else {
-                    guard.eval_lsm.query_scores_filtered(&eff_filter)?
+                    guard
+                        .eval_lsm
+                        .query_scores_filtered_until(&eff_filter, score_deadline)?
                 };
                 if let Some(ref br_name) = non_main_branch {
                     let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
@@ -44943,13 +45245,23 @@ fn execute_select_leaf_inner(
                     r.insert("episode_id".into(), JsonValue::String(f.episode_id));
                     r.insert("trace_id".into(), JsonValue::String(f.trace_id.to_hex()));
                     r.insert("step_index".into(), JsonValue::Int(f.step_index as i64));
-                    r.insert("control_hz".into(), JsonValue::Float(f.control_hz as f64));
+                    r.insert(
+                        "control_hz".into(),
+                        if f.control_hz.is_finite() {
+                            JsonValue::Float(f.control_hz as f64)
+                        } else {
+                            JsonValue::Null
+                        },
+                    );
                     r.insert("vla_latency_ms".into(), JsonValue::Float(f.vla_latency_ms));
                     r.insert("safety_interlock".into(), JsonValue::Bool(f.safety_interlock_triggered));
                     r.insert("battery_pct".into(), JsonValue::Float(f.battery_pct as f64));
                     r.insert("thermal_c".into(), JsonValue::Float(f.thermal_c as f64));
                     r.insert("reward".into(), f.reward.map(JsonValue::Float).unwrap_or(JsonValue::Null));
                     r.insert("attributes".into(), JsonValue::Object(f.attributes));
+                    if let Some(stamp) = f.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -44971,6 +45283,9 @@ fn execute_select_leaf_inner(
                     r.insert("step_count".into(), JsonValue::Int(sc as i64));
                     r.insert("mean_prediction_error".into(), JsonValue::Float(mpe));
                     r.insert("goal".into(), JsonValue::String(p.goal));
+                    if let Some(stamp) = p.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -45012,6 +45327,9 @@ fn execute_select_leaf_inner(
                     r.insert("caption".into(), JsonValue::String(a.caption));
                     r.insert("storage_tier".into(), JsonValue::String(a.storage_tier));
                     r.insert("attributes".into(), JsonValue::Object(a.attributes));
+                    if let Some(stamp) = a.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -45060,6 +45378,9 @@ fn execute_select_leaf_inner(
                     r.insert("latency_ms".into(), JsonValue::Float(c.latency_ms));
                     r.insert("succeeded".into(), JsonValue::Bool(c.succeeded));
                     r.insert("attributes".into(), JsonValue::Object(c.attributes));
+                    if let Some(stamp) = c.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -45214,6 +45535,9 @@ fn execute_select_leaf_inner(
                     );
                     r.insert("total_cost_usd".into(), JsonValue::Float(s.total_cost_usd));
                     r.insert("attributes".into(), JsonValue::Object(s.attributes));
+                    if let Some(stamp) = s.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -45397,6 +45721,9 @@ fn execute_select_leaf_inner(
                             .unwrap_or(JsonValue::Null),
                     );
                     r.insert("attributes".into(), JsonValue::Object(t.attributes));
+                    if let Some(stamp) = t.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -45511,6 +45838,9 @@ fn execute_select_leaf_inner(
                     r.insert("attributes".into(), JsonValue::Object(t.attributes));
                     if mask_physical_stats {
                         crate::multimodal::stream::mask_media_track_physical_stats(&mut r);
+                    }
+                    if let Some(stamp) = t.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
                     }
                     r
                 })
@@ -47345,10 +47675,16 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
-                    let ct_push_rls: &[RlsPolicy] = if stmt.from_column_aliases.is_empty() {
-                        &rls_policies
-                    } else {
+                    let legacy_post_rename_rls =
+                        !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                            crate::cluster::apply_level::LEVEL_PRE_RENAME_RLS,
+                        );
+                    let use_aliased_ct_rls =
+                        legacy_post_rename_rls && !stmt.from_column_aliases.is_empty();
+                    let ct_push_rls: &[RlsPolicy] = if use_aliased_ct_rls {
                         &[]
+                    } else {
+                        &rls_policies
                     };
                     push_rls_ct_preds(
                         &schema,
@@ -47373,17 +47709,15 @@ fn execute_select_leaf_inner(
                     };
                     let apply_table_rls = !caller_is_admin
                         && !rls_policies.is_empty()
-                        && (stmt.from_column_aliases.is_empty()
+                        && (!use_aliased_ct_rls
                             || (!schema.allow_extra_columns
                                 && stmt.from_column_aliases.len() == cols.len()));
                     let ct_cols_have_dups = apply_table_rls
-                        && !stmt.from_column_aliases.is_empty()
+                        && use_aliased_ct_rls
                         && has_ci_duplicate_cols(&cols);
                     let rls_filter = |row: &CustomRow| -> bool {
                         if apply_table_rls {
-                            let visible = if stmt.from_column_aliases.is_empty() {
-                                row_satisfies_rls(row, &rls_policies)
-                            } else {
+                            let visible = if use_aliased_ct_rls {
                                 row_satisfies_rls_aliased(
                                     row,
                                     &cols,
@@ -47391,6 +47725,8 @@ fn execute_select_leaf_inner(
                                     &rls_policies,
                                     ct_cols_have_dups,
                                 )
+                            } else {
+                                row_satisfies_rls(row, &rls_policies)
                             };
                             if !visible {
                                 return false;
@@ -47543,8 +47879,12 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
+                    let use_aliased_mv_rls =
+                        !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                            crate::cluster::apply_level::LEVEL_PRE_RENAME_RLS,
+                        ) && !stmt.from_column_aliases.is_empty();
                     let mv_cols_have_dups = !rls_policies.is_empty()
-                        && !stmt.from_column_aliases.is_empty()
+                        && use_aliased_mv_rls
                         && has_ci_duplicate_cols(&cols);
                     let mut rows = Vec::with_capacity(if rls_policies.is_empty() {
                         mv_rows.len().min(4096)
@@ -47555,9 +47895,7 @@ fn execute_select_leaf_inner(
                     for (i, vals) in mv_rows.into_iter().enumerate() {
                         let visible = if rls_policies.is_empty() {
                             true
-                        } else if stmt.from_column_aliases.is_empty() {
-                            slice_row_satisfies_rls(&cols, &vals, &rls_policies)
-                        } else {
+                        } else if use_aliased_mv_rls {
                             aliased_slice_row_satisfies_rls(
                                 &cols,
                                 &stmt.from_column_aliases,
@@ -47565,6 +47903,8 @@ fn execute_select_leaf_inner(
                                 &rls_policies,
                                 mv_cols_have_dups,
                             )
+                        } else {
+                            slice_row_satisfies_rls(&cols, &vals, &rls_policies)
                         };
                         if !visible {
                             if (i + 1).is_multiple_of(1024) {
@@ -47620,14 +47960,16 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
+                    let use_aliased_ut_rls =
+                        !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                            crate::cluster::apply_level::LEVEL_PRE_RENAME_RLS,
+                        ) && !stmt.from_column_aliases.is_empty();
                     let ut_cols_have_dups =
-                        !stmt.from_column_aliases.is_empty() && has_ci_duplicate_cols(&cols);
+                        use_aliased_ut_rls && has_ci_duplicate_cols(&cols);
                     let mut kept = Vec::new();
                     let mut pending_ut = 0usize;
                     for (i, r) in ut.rows.into_iter().enumerate() {
-                        let visible = if stmt.from_column_aliases.is_empty() {
-                            row_satisfies_rls(&r, &rls_policies)
-                        } else {
+                        let visible = if use_aliased_ut_rls {
                             row_satisfies_rls_aliased(
                                 &r,
                                 &cols,
@@ -47635,6 +47977,8 @@ fn execute_select_leaf_inner(
                                 &rls_policies,
                                 ut_cols_have_dups,
                             )
+                        } else {
+                            row_satisfies_rls(&r, &rls_policies)
                         };
                         if !visible {
                             if (i + 1).is_multiple_of(1024) {
@@ -48088,15 +48432,6 @@ fn execute_select_leaf_inner(
     } else {
         (default_cols, source_rows)
     };
-    if !stmt.from_column_aliases.is_empty() && !matches!(stmt.from, TableRef::Subquery(_)) {
-        rename_rowmaps_with_column_aliases(
-            &mut default_cols,
-            &mut source_rows,
-            &stmt.from_column_aliases,
-            "table alias",
-        )?;
-    }
-
     // Rebalance ownership filter (`TRA-18`): ONLY filter `scores` (which rebalance backfill
     // migrates alongside `spans`). Never filter unmigrated auxiliary tables (`checkpoints`,
     // `rl_signals`, `plans`, `media_assets`, `voice_*`, etc.) on source shards during `PRUNING`,
@@ -48116,6 +48451,22 @@ fn execute_select_leaf_inner(
     // `computer_actions`, `voice_sessions`, `voice_turns`, `media_tracks`, `dataset:<name>`,
     // `experiments`, `memories`) so a single `CREATE POLICY ... ON spans USING project_id = '...'`
     // guarantees zero cross-tenant leakage across every auxiliary table!
+    // Direct reads and level-3+ replicated apply ALWAYS evaluate linked RLS, Memories RLS, and
+    // table RLS on stored columns before applying `FROM t AS v(...)` column aliases. Below
+    // `LEVEL_PRE_RENAME_RLS`, replicated apply preserves the earlier post-rename order so
+    // rolling-upgrade replicas converge on committed DML.
+    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_PRE_RENAME_RLS,
+    ) && !stmt.from_column_aliases.is_empty()
+        && !matches!(stmt.from, TableRef::Subquery(_))
+    {
+        rename_rowmaps_with_column_aliases(
+            &mut default_cols,
+            &mut source_rows,
+            &stmt.from_column_aliases,
+            "table alias",
+        )?;
+    }
     let mut trace_linked_rls = false;
     if !span_rls_policies.is_empty() {
         match &stmt.from {
@@ -48168,6 +48519,11 @@ fn execute_select_leaf_inner(
             TableRef::MaterializedView(ref v)
                 if is_virtual_catalog_table_lower(&v.to_ascii_lowercase())
         );
+    let legacy_post_rename_replicated =
+        !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_PRE_RENAME_RLS,
+        ) && !stmt.from_column_aliases.is_empty()
+            && !matches!(stmt.from, TableRef::Subquery(_));
     if !rls_policies.is_empty() {
         let effective_rls: Vec<&RlsPolicy> = if attr_catalog_tenant_scoped
             || derived_span_rollup_rls
@@ -48190,6 +48546,35 @@ fn execute_select_leaf_inner(
                     .all(|pol| row_satisfies_rls(row, std::slice::from_ref(*pol)))
             });
         }
+    }
+
+    // Strip internal server-stamped RLS metadata from trace-linked auxiliary rows after policy
+    // evaluation so it is never exposed in projected `attributes`.
+    if matches!(
+        stmt.from,
+        TableRef::VoiceSessions
+            | TableRef::VoiceTurns
+            | TableRef::MediaTracks
+            | TableRef::MediaAssets
+            | TableRef::ComputerActions
+            | TableRef::SensorFrames
+            | TableRef::Plans
+    ) {
+        linked_rls::strip_internal_rls_stamp(&mut source_rows);
+    }
+
+    // Apply `FROM t AS v(c1, c2, ...)` column aliases AFTER rebalance and RLS filters
+    // so column renames operate only on stored columns already authorized for the caller.
+    if !legacy_post_rename_replicated
+        && !stmt.from_column_aliases.is_empty()
+        && !matches!(stmt.from, TableRef::Subquery(_))
+    {
+        rename_rowmaps_with_column_aliases(
+            &mut default_cols,
+            &mut source_rows,
+            &stmt.from_column_aliases,
+            "table alias",
+        )?;
     }
 
     // Apply `from_alias` qualification (e.g. `s.trace_id`) while preserving bare column names.
@@ -50464,9 +50849,16 @@ fn span_to_row(s: &Span) -> RowMap {
     r.insert("provider".into(), JsonValue::String(s.provider.clone()));
     r.insert("model".into(), JsonValue::String(s.model.clone()));
     r.insert("start_ns".into(), JsonValue::Int(s.start_ns as i64));
-    r.insert("end_ns".into(), JsonValue::Int(s.end_ns as i64));
-    r.insert("duration_ns".into(), JsonValue::Int(s.duration_ns() as i64));
-    r.insert("duration_ms".into(), JsonValue::Float(s.duration_ms()));
+    let null_unfinished = !crate::cluster::apply_level::legacy_unfinished_span_duration_active();
+    if null_unfinished && s.is_unfinished() {
+        r.insert("end_ns".into(), JsonValue::Null);
+        r.insert("duration_ns".into(), JsonValue::Null);
+        r.insert("duration_ms".into(), JsonValue::Null);
+    } else {
+        r.insert("end_ns".into(), JsonValue::Int(s.end_ns as i64));
+        r.insert("duration_ns".into(), JsonValue::Int(s.duration_ns() as i64));
+        r.insert("duration_ms".into(), JsonValue::Float(s.duration_ms()));
+    }
     r.insert("status".into(), JsonValue::String(s.status.as_str().into()));
     r.insert("status_message".into(), JsonValue::String(s.status_message.clone()));
     r.insert("finish_reason".into(), JsonValue::String(s.finish_reason.clone()));
@@ -52893,6 +53285,90 @@ fn resolve_subscript_expr_type(expr: &Expr, ctx: &EvalContext) -> Option<CustomC
                 _ => None,
             }
         }
+        Expr::Function { name, args }
+            if !crate::cluster::apply_level::legacy_strict_array_and_multi_token_active() =>
+        {
+            match name.to_ascii_uppercase().as_str() {
+                "ARRAYCONCAT" | "ARRAY_CONCAT" => {
+                    // Preserve the declared Array(...) type when every typed array input agrees
+                    // (or when at least one input has a declared Array type and others are untyped literals).
+                    let mut found: Option<CustomColType> = None;
+                    for arg in args {
+                        if let Some(ty) = resolve_subscript_expr_type(arg, ctx)
+                            && matches!(unwrap_custom_col_type(&ty), CustomColType::Array(_))
+                        {
+                            if let Some(ref prev) = found {
+                                if prev != &ty {
+                                    return None;
+                                }
+                            } else {
+                                found = Some(ty);
+                            }
+                        }
+                    }
+                    found
+                }
+                "ARRAYDISTINCT"
+                | "ARRAY_DISTINCT"
+                | "ARRAYSLICE"
+                | "ARRAY_SLICE"
+                | "ARRAYREVERSE"
+                | "ARRAY_REVERSE"
+                | "ARRAYSORT"
+                | "ARRAY_SORT"
+                | "ARRAYREVERSESORT"
+                | "ARRAY_REVERSE_SORT"
+                | "ARRAYCOMPACT"
+                | "ARRAY_COMPACT"
+                | "ARRAYFILTER"
+                | "ARRAY_FILTER"
+                | "ARRAYRESIZE"
+                | "ARRAY_RESIZE"
+                | "ARRAYPUSHBACK"
+                | "ARRAY_PUSH_BACK"
+                | "ARRAYPUSHFRONT"
+                | "ARRAY_PUSH_FRONT"
+                | "ARRAYPOPBACK"
+                | "ARRAY_POP_BACK"
+                | "ARRAYPOPFRONT"
+                | "ARRAY_POP_FRONT"
+                | "ARRAYSHUFFLE"
+                | "ARRAYINTERSECT"
+                | "ARRAY_INTERSECT" => args
+                    .first()
+                    .and_then(|a| resolve_subscript_expr_type(a, ctx))
+                    .filter(|ty| matches!(unwrap_custom_col_type(ty), CustomColType::Array(_))),
+                "COALESCE" | "IFNULL" => {
+                    let mut found: Option<CustomColType> = None;
+                    for arg in args {
+                        if let Some(ty) = resolve_subscript_expr_type(arg, ctx)
+                            && matches!(unwrap_custom_col_type(&ty), CustomColType::Array(_))
+                        {
+                            if let Some(ref prev) = found {
+                                if prev != &ty {
+                                    return None;
+                                }
+                            } else {
+                                found = Some(ty);
+                            }
+                        }
+                    }
+                    found
+                }
+                "IF" if args.len() == 3 => {
+                    let t1 = resolve_subscript_expr_type(&args[1], ctx)
+                        .filter(|ty| matches!(unwrap_custom_col_type(ty), CustomColType::Array(_)));
+                    let t2 = resolve_subscript_expr_type(&args[2], ctx)
+                        .filter(|ty| matches!(unwrap_custom_col_type(ty), CustomColType::Array(_)));
+                    match (t1, t2) {
+                        (Some(a), Some(b)) if a == b => Some(a),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -55237,13 +55713,21 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 }
                 let text = format_cell(&av);
-                let toks = extract_eval_token_list(&bv);
-                JsonValue::Bool(
-                    crate::storage::custom_tables::ascii_alnum_has_all_tokens_bytes(
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() {
+                    let toks = extract_eval_token_list_exact(&bv);
+                    JsonValue::Bool(crate::storage::custom_tables::has_all_tokens_exact_bytes(
                         text.as_bytes(),
                         &toks,
-                    ),
-                )
+                    ))
+                } else {
+                    let toks = extract_eval_token_list(&bv);
+                    JsonValue::Bool(
+                        crate::storage::custom_tables::ascii_alnum_has_all_tokens_bytes(
+                            text.as_bytes(),
+                            &toks,
+                        ),
+                    )
+                }
             }
             "HASANYTOKENS" => {
                 if args.len() < 2 {
@@ -55255,9 +55739,57 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 }
                 let text = format_cell(&av);
-                let toks = extract_eval_token_list(&bv);
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() {
+                    let toks = extract_eval_token_list_exact(&bv);
+                    JsonValue::Bool(crate::storage::custom_tables::has_any_tokens_exact_bytes(
+                        text.as_bytes(),
+                        &toks,
+                    ))
+                } else {
+                    let toks = extract_eval_token_list(&bv);
+                    JsonValue::Bool(
+                        crate::storage::custom_tables::ascii_alnum_has_any_tokens_bytes(
+                            text.as_bytes(),
+                            &toks,
+                        ),
+                    )
+                }
+            }
+            "HASALLTOKENSCASEINSENSITIVE"
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let av = eval_expr(&args[0], row, ctx);
+                let bv = eval_expr(&args[1], row, ctx);
+                if matches!(av, JsonValue::Null) || matches!(bv, JsonValue::Null) {
+                    return JsonValue::Null;
+                }
+                let text = format_cell(&av);
+                let toks = extract_eval_token_list_exact(&bv);
                 JsonValue::Bool(
-                    crate::storage::custom_tables::ascii_alnum_has_any_tokens_bytes(
+                    crate::storage::custom_tables::has_all_tokens_case_insensitive_bytes(
+                        text.as_bytes(),
+                        &toks,
+                    ),
+                )
+            }
+            "HASANYTOKENSCASEINSENSITIVE"
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let av = eval_expr(&args[0], row, ctx);
+                let bv = eval_expr(&args[1], row, ctx);
+                if matches!(av, JsonValue::Null) || matches!(bv, JsonValue::Null) {
+                    return JsonValue::Null;
+                }
+                let text = format_cell(&av);
+                let toks = extract_eval_token_list_exact(&bv);
+                JsonValue::Bool(
+                    crate::storage::custom_tables::has_any_tokens_case_insensitive_bytes(
                         text.as_bytes(),
                         &toks,
                     ),
@@ -55440,34 +55972,66 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
                 let elem_v = eval_expr(&args[1], row, ctx);
-                if array_temporal_normalization_enabled() {
-                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
-                    JsonValue::Bool(json_array_contains_value(&arr_v, &elem_v, kind))
-                } else {
+                if !array_temporal_normalization_enabled() {
                     let target_s = format_cell(&elem_v).to_lowercase();
                     JsonValue::Bool(json_array_contains(&arr_v, &target_s))
+                } else if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
+                    let elem_ty = resolve_array_elem_type(&args[0], ctx);
+                    JsonValue::Bool(json_array_contains_value_strict(
+                        &arr_v,
+                        &elem_v,
+                        kind,
+                        elem_ty.as_ref(),
+                    ))
+                } else {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
+                    JsonValue::Bool(json_array_contains_value(&arr_v, &elem_v, kind))
                 }
+            }
+            "HASCASEINSENSITIVE"
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let arr_v = eval_expr(&args[0], row, ctx);
+                let elem_v = eval_expr(&args[1], row, ctx);
+                let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
+                JsonValue::Bool(json_array_contains_value(&arr_v, &elem_v, kind))
             }
             "HAS_ANY" | "HASANY" => {
                 if args.len() < 2 {
                     return JsonValue::Bool(false);
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
+                let strict_eq =
+                    crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread();
                 if array_temporal_normalization_enabled() {
                     let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                    let elem_ty = if strict_eq {
+                        resolve_array_elem_type(&args[0], ctx)
+                    } else {
+                        None
+                    };
+                    let contains = |n: &JsonValue| {
+                        if strict_eq {
+                            json_array_contains_value_strict(&arr_v, n, kind, elem_ty.as_ref())
+                        } else {
+                            json_array_contains_value(&arr_v, n, kind)
+                        }
+                    };
                     let hit = if args.len() == 2 {
                         let second = eval_expr(&args[1], row, ctx);
                         if let JsonValue::Array(needles) = second {
-                            needles
-                                .iter()
-                                .any(|n| json_array_contains_value(&arr_v, n, kind))
+                            needles.iter().any(contains)
                         } else {
-                            json_array_contains_value(&arr_v, &second, kind)
+                            contains(&second)
                         }
                     } else {
                         args[1..].iter().any(|a| {
                             let tv = eval_expr(a, row, ctx);
-                            json_array_contains_value(&arr_v, &tv, kind)
+                            contains(&tv)
                         })
                     };
                     JsonValue::Bool(hit)
@@ -55479,26 +56043,63 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     JsonValue::Bool(hit)
                 }
             }
+            "HASANYCASEINSENSITIVE"
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let arr_v = eval_expr(&args[0], row, ctx);
+                let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                let hit = if args.len() == 2 {
+                    let second = eval_expr(&args[1], row, ctx);
+                    if let JsonValue::Array(needles) = second {
+                        needles
+                            .iter()
+                            .any(|n| json_array_contains_value(&arr_v, n, kind))
+                    } else {
+                        json_array_contains_value(&arr_v, &second, kind)
+                    }
+                } else {
+                    args[1..].iter().any(|a| {
+                        let tv = eval_expr(a, row, ctx);
+                        json_array_contains_value(&arr_v, &tv, kind)
+                    })
+                };
+                JsonValue::Bool(hit)
+            }
             "HAS_ALL" | "HASALL" => {
                 if args.len() < 2 {
                     return JsonValue::Bool(false);
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
+                let strict_eq =
+                    crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread();
                 if array_temporal_normalization_enabled() {
                     let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                    let elem_ty = if strict_eq {
+                        resolve_array_elem_type(&args[0], ctx)
+                    } else {
+                        None
+                    };
+                    let contains = |n: &JsonValue| {
+                        if strict_eq {
+                            json_array_contains_value_strict(&arr_v, n, kind, elem_ty.as_ref())
+                        } else {
+                            json_array_contains_value(&arr_v, n, kind)
+                        }
+                    };
                     let hit = if args.len() == 2 {
                         let second = eval_expr(&args[1], row, ctx);
                         if let JsonValue::Array(needles) = second {
-                            needles
-                                .iter()
-                                .all(|n| json_array_contains_value(&arr_v, n, kind))
+                            needles.iter().all(contains)
                         } else {
-                            json_array_contains_value(&arr_v, &second, kind)
+                            contains(&second)
                         }
                     } else {
                         args[1..].iter().all(|a| {
                             let tv = eval_expr(a, row, ctx);
-                            json_array_contains_value(&arr_v, &tv, kind)
+                            contains(&tv)
                         })
                     };
                     JsonValue::Bool(hit)
@@ -55509,6 +56110,31 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     });
                     JsonValue::Bool(hit)
                 }
+            }
+            "HASALLCASEINSENSITIVE"
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let arr_v = eval_expr(&args[0], row, ctx);
+                let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                let hit = if args.len() == 2 {
+                    let second = eval_expr(&args[1], row, ctx);
+                    if let JsonValue::Array(needles) = second {
+                        needles
+                            .iter()
+                            .all(|n| json_array_contains_value(&arr_v, n, kind))
+                    } else {
+                        json_array_contains_value(&arr_v, &second, kind)
+                    }
+                } else {
+                    args[1..].iter().all(|a| {
+                        let tv = eval_expr(a, row, ctx);
+                        json_array_contains_value(&arr_v, &tv, kind)
+                    })
+                };
+                JsonValue::Bool(hit)
             }
             "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" => {
                 let Some(arg) = args.first() else {
@@ -59949,6 +60575,17 @@ fn is_level2_pg_or_ch_scalar_function(name: &str) -> bool {
     )
 }
 
+fn is_level3_array_or_multi_token_ci_function(name: &str) -> bool {
+    matches!(
+        name,
+        "HASCASEINSENSITIVE"
+            | "HASANYCASEINSENSITIVE"
+            | "HASALLCASEINSENSITIVE"
+            | "HASALLTOKENSCASEINSENSITIVE"
+            | "HASANYTOKENSCASEINSENSITIVE"
+    )
+}
+
 fn is_known_scalar_function(name: &str) -> bool {
     if crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
         && is_level2_pg_or_ch_scalar_function(name)
@@ -59957,6 +60594,11 @@ fn is_known_scalar_function(name: &str) -> bool {
     }
     if name == "HASTOKENCASEINSENSITIVE"
         && crate::cluster::apply_level::hastoken_legacy_for_current_thread()
+    {
+        return false;
+    }
+    if is_level3_array_or_multi_token_ci_function(name)
+        && !crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread()
     {
         return false;
     }
@@ -60228,11 +60870,14 @@ fn is_known_scalar_function(name: &str) -> bool {
             | "REGEXP_LIKE"
             | "MATCH"
             | "HAS"
+            | "HASCASEINSENSITIVE"
             | "ARRAY_CONTAINS"
             | "HAS_ANY"
             | "HASANY"
+            | "HASANYCASEINSENSITIVE"
             | "HAS_ALL"
             | "HASALL"
+            | "HASALLCASEINSENSITIVE"
             | "ANY_ATTR_CONTAINS"
             | "SEARCH_ALL_ATTRS"
             | "SEARCH_TEXT"
@@ -60242,7 +60887,9 @@ fn is_known_scalar_function(name: &str) -> bool {
             | "HASTOKEN"
             | "HASTOKENCASEINSENSITIVE"
             | "HASALLTOKENS"
+            | "HASALLTOKENSCASEINSENSITIVE"
             | "HASANYTOKENS"
+            | "HASANYTOKENSCASEINSENSITIVE"
             | "MATCHPHRASE"
             | "MATCHPROXIMITY"
             | "TOKENS"
@@ -64166,6 +64813,270 @@ fn array_elem_equals_has(
     format_cell(item).to_lowercase() == target_low
 }
 
+fn resolve_array_elem_type(arr_expr: &Expr, ctx: &EvalContext) -> Option<CustomColType> {
+    let arr_ty = resolve_subscript_expr_type(arr_expr, ctx)?;
+    if let CustomColType::Array(elem_ty) = unwrap_custom_col_type(&arr_ty) {
+        return Some(unwrap_custom_col_type(elem_ty).clone());
+    }
+    None
+}
+
+fn json_to_exact_u128(v: &JsonValue) -> Option<u128> {
+    match v {
+        JsonValue::UInt(u) => Some(*u as u128),
+        JsonValue::Int(i) if *i >= 0 => Some(*i as u128),
+        JsonValue::String(s) => s.trim().parse::<u128>().ok(),
+        JsonValue::Float(f)
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= 0.0
+                && *f < 340_282_366_920_938_463_463_374_607_431_768_211_456.0 =>
+        {
+            Some(*f as u128)
+        }
+        _ => None,
+    }
+}
+
+fn json_to_exact_i128(v: &JsonValue) -> Option<i128> {
+    match v {
+        JsonValue::Int(i) => Some(*i as i128),
+        JsonValue::UInt(u) => Some(*u as i128),
+        JsonValue::String(s) => s.trim().parse::<i128>().ok(),
+        JsonValue::Float(f)
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= (i128::MIN as f64)
+                && *f < 170_141_183_460_469_231_731_687_303_715_884_105_728.0 =>
+        {
+            Some(*f as i128)
+        }
+        _ => None,
+    }
+}
+
+fn json_to_declared_bool(v: &JsonValue) -> Option<bool> {
+    match v {
+        JsonValue::Bool(b) => Some(*b),
+        JsonValue::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" => Some(true),
+            "false" | "f" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn array_elem_equals_by_declared_type(
+    item: &JsonValue,
+    target: &JsonValue,
+    elem_ty: &CustomColType,
+) -> Option<bool> {
+    if matches!(item, JsonValue::Null) || matches!(target, JsonValue::Null) {
+        return Some(matches!(item, JsonValue::Null) && matches!(target, JsonValue::Null));
+    }
+    match unwrap_custom_col_type(elem_ty) {
+        CustomColType::UInt8
+        | CustomColType::UInt16
+        | CustomColType::UInt32
+        | CustomColType::UInt64
+        | CustomColType::UInt128 => {
+            if let (Some(a), Some(b)) = (json_to_exact_u128(item), json_to_exact_u128(target)) {
+                return Some(a == b);
+            }
+            Some(false)
+        }
+        CustomColType::Int8
+        | CustomColType::Int16
+        | CustomColType::Int32
+        | CustomColType::Int64
+        | CustomColType::Int128 => {
+            if let (Some(a), Some(b)) = (json_to_exact_i128(item), json_to_exact_i128(target)) {
+                return Some(a == b);
+            }
+            Some(false)
+        }
+        CustomColType::Decimal { .. } => {
+            fn parse_exact_decimal_i128(v: &JsonValue) -> Option<(i128, u32)> {
+                let owned: String;
+                let raw = match v {
+                    JsonValue::Int(i) => return Some((i128::from(*i), 0)),
+                    JsonValue::UInt(u) => return Some((i128::from(*u), 0)),
+                    JsonValue::Float(f) if f.is_finite() => {
+                        owned = format!("{f}");
+                        owned.as_str()
+                    }
+                    JsonValue::String(s) => s.trim(),
+                    _ => return None,
+                };
+                if raw.is_empty() || raw.contains(['e', 'E']) {
+                    return None;
+                }
+                let (neg, rest) = if let Some(r) = raw.strip_prefix('-') {
+                    (true, r)
+                } else if let Some(r) = raw.strip_prefix('+') {
+                    (false, r)
+                } else {
+                    (false, raw)
+                };
+                let (int_part, frac_part_raw) = match rest.split_once('.') {
+                    Some((i, f)) => (i, f),
+                    None => (rest, ""),
+                };
+                if (int_part.is_empty() && frac_part_raw.is_empty())
+                    || !int_part.bytes().all(|b| b.is_ascii_digit())
+                    || !frac_part_raw.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let frac_part = frac_part_raw.trim_end_matches('0');
+                let int_trimmed = int_part.trim_start_matches('0');
+                if int_trimmed.is_empty() && frac_part.is_empty() {
+                    return Some((0, 0));
+                }
+                let scale = u32::try_from(frac_part.len()).ok()?;
+                let mut digits = String::with_capacity(int_trimmed.len() + frac_part.len());
+                digits.push_str(if int_trimmed.is_empty() { "0" } else { int_trimmed });
+                digits.push_str(frac_part);
+                let mut val = digits.parse::<i128>().ok()?;
+                if neg {
+                    val = val.checked_neg()?;
+                }
+                Some((val, scale))
+            }
+            if let (Some((ma, sa)), Some((mb, sb))) =
+                (parse_exact_decimal_i128(item), parse_exact_decimal_i128(target))
+            {
+                if sa == sb {
+                    return Some(ma == mb);
+                }
+                // Trailing fractional zeros were stripped, so distinct canonical scales imply
+                // distinct decimal values (e.g. 1.5 vs 1.51).
+                return Some(false);
+            }
+            Some(false)
+        }
+        CustomColType::Float32 | CustomColType::Float64 => {
+            if matches!(item, JsonValue::String(_)) || matches!(target, JsonValue::String(_)) {
+                let to_f64 = |v: &JsonValue| match v {
+                    JsonValue::Float(f) => Some(*f),
+                    JsonValue::Int(i) => Some(*i as f64),
+                    JsonValue::UInt(u) => Some(*u as f64),
+                    JsonValue::String(s) => s.trim().parse::<f64>().ok(),
+                    _ => None,
+                };
+                if let (Some(a), Some(b)) = (to_f64(item), to_f64(target)) {
+                    return Some(a == b || (a.is_nan() && b.is_nan()));
+                }
+                return Some(false);
+            }
+            None
+        }
+        CustomColType::Bool => {
+            if let (Some(a), Some(b)) =
+                (json_to_declared_bool(item), json_to_declared_bool(target))
+            {
+                return Some(a == b);
+            }
+            Some(false)
+        }
+        CustomColType::Array(inner) => match (item, target) {
+            (JsonValue::Array(a), JsonValue::Array(b)) => Some(
+                a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|(x, y)| {
+                        array_elem_equals_exact(x, y, ArrayTemporalKind::None, Some(inner.as_ref()))
+                    }),
+            ),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn array_elem_equals_exact(
+    item: &JsonValue,
+    target: &JsonValue,
+    kind: ArrayTemporalKind,
+    elem_ty: Option<&CustomColType>,
+) -> bool {
+    if let Some(eq) = temporal_values_equal(item, target, kind) {
+        return eq;
+    }
+    if let Some(ty) = elem_ty
+        && let Some(eq) = array_elem_equals_by_declared_type(item, target, ty)
+    {
+        return eq;
+    }
+    match (item, target) {
+        (JsonValue::Null, JsonValue::Null) => true,
+        (JsonValue::Bool(a), JsonValue::Bool(b)) => a == b,
+        (JsonValue::String(a), JsonValue::String(b)) => a == b,
+        (JsonValue::Int(a), JsonValue::Int(b)) => a == b,
+        (JsonValue::UInt(a), JsonValue::UInt(b)) => a == b,
+        (JsonValue::Int(a), JsonValue::UInt(b)) => *a >= 0 && (*a as u64) == *b,
+        (JsonValue::UInt(a), JsonValue::Int(b)) => *b >= 0 && *a == (*b as u64),
+        (JsonValue::Float(a), JsonValue::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+        (JsonValue::Int(a), JsonValue::Float(b)) | (JsonValue::Float(b), JsonValue::Int(a)) => {
+            b.is_finite()
+                && b.fract() == 0.0
+                && *b >= (i64::MIN as f64)
+                && *b < 9_223_372_036_854_775_808.0
+                && (*b as i64) == *a
+        }
+        (JsonValue::UInt(a), JsonValue::Float(b)) | (JsonValue::Float(b), JsonValue::UInt(a)) => {
+            b.is_finite()
+                && b.fract() == 0.0
+                && *b >= 0.0
+                && *b < 18_446_744_073_709_551_616.0
+                && (*b as u64) == *a
+        }
+        (JsonValue::Array(a), JsonValue::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| array_elem_equals_exact(x, y, ArrayTemporalKind::None, None))
+        }
+        (JsonValue::Object(a), JsonValue::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(k, v)| {
+                    b.get(k)
+                        .is_some_and(|bv| array_elem_equals_exact(v, bv, ArrayTemporalKind::None, None))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn json_array_contains_value_strict(
+    arr_v: &JsonValue,
+    target: &JsonValue,
+    kind: ArrayTemporalKind,
+    elem_ty: Option<&CustomColType>,
+) -> bool {
+    match arr_v {
+        JsonValue::Array(items) => items
+            .iter()
+            .any(|it| array_elem_equals_exact(it, target, kind, elem_ty)),
+        JsonValue::String(s) => {
+            if let Ok(JsonValue::Array(items)) = crate::codec::json::parse(s) {
+                return items
+                    .iter()
+                    .any(|it| array_elem_equals_exact(it, target, kind, elem_ty));
+            }
+            s.split(',').any(|p| {
+                let cleaned = p.trim().trim_matches('"');
+                array_elem_equals_exact(
+                    &JsonValue::String(cleaned.to_string()),
+                    target,
+                    kind,
+                    elem_ty,
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
 fn json_array_contains_value(
     arr_v: &JsonValue,
     target: &JsonValue,
@@ -66618,7 +67529,9 @@ fn infer_sort_expr_type_with_aliases(
                 | "SIMPLEJSONEXTRACTSTRING" | "JSONTYPE" | "TOTYPENAME" | "TODATE"
                 | "TODATE32" | "TODAY" | "YESTERDAY" | "ARRAY" | "TOKENS" | "MAP" | "TUPLE"
                 | "ISNULL" | "ISNOTNULL" | "NOTEMPTY" | "ISNOTEMPTY" | "MAPCONTAINS" | "HAS"
-                | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY" | "HAS_ALL" | "HASALL" | "CONTAINS"
+                | "HASCASEINSENSITIVE" | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY"
+                | "HASANYCASEINSENSITIVE" | "HAS_ALL" | "HASALL" | "HASALLCASEINSENSITIVE"
+                | "HASALLTOKENSCASEINSENSITIVE" | "HASANYTOKENSCASEINSENSITIVE" | "CONTAINS"
                 | "STARTS_WITH" | "STARTSWITH" | "ENDS_WITH" | "ENDSWITH" | "MATCH"
                 | "REGEXP_LIKE" | "LIKE" | "ILIKE" | "NOTLIKE" | "NOTILIKE" | "EQUALS"
                 | "NOTEQUALS" | "JSONHAS" | "SIMPLEJSONHAS" | "JSONEXTRACTBOOL"
@@ -74523,6 +75436,7 @@ fn try_eval_scores_fast_agg(
     ctx: &EvalContext,
     plan: &crate::query::planner::QueryPlan,
     start: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Option<QueryResult>> {
     use crate::storage::eval_lsm::{EvalScoreGroupAgg, EvalScoreGroupBy};
 
@@ -75028,7 +75942,8 @@ fn try_eval_scores_fast_agg(
         order_rewrites.push((ScoreOrdKey::Synth(rw), ob.desc, ob.nulls_first));
     }
 
-    let groups: Vec<EvalScoreGroupAgg> = eval_lsm.aggregate_scores_filtered(filter, group_by)?;
+    let groups: Vec<EvalScoreGroupAgg> =
+        eval_lsm.aggregate_scores_filtered_until(filter, group_by, deadline)?;
 
     let eval_leaf = |lf: ScoreLeaf, g: &EvalScoreGroupAgg| -> JsonValue {
         match lf {
@@ -77594,6 +78509,20 @@ fn extract_eval_token_list(v: &JsonValue) -> Vec<Vec<u8>> {
             .map(|it| format_cell(it).to_lowercase().into_bytes())
             .collect(),
         JsonValue::String(s) => crate::storage::custom_tables::ascii_alnum_tokenize_lower(s)
+            .into_iter()
+            .map(String::into_bytes)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_eval_token_list_exact(v: &JsonValue) -> Vec<Vec<u8>> {
+    match v {
+        JsonValue::Array(items) => items
+            .iter()
+            .map(|it| format_cell(it).into_bytes())
+            .collect(),
+        JsonValue::String(s) => crate::storage::custom_tables::byte_tokenize_exact(s)
             .into_iter()
             .map(String::into_bytes)
             .collect(),
@@ -97793,6 +98722,9 @@ enum VecPred {
         op: crate::query::simd::SimdCmpOp,
         val: u64,
     },
+    CoreEndDurationIsNull {
+        is_not_null: bool,
+    },
     AttrIsNull {
         key: String,
         is_not_null: bool,
@@ -97866,12 +98798,23 @@ impl AttrProbe {
 }
 /// Returns `true` if `p` can evaluate to SQL `UNKNOWN` (NULL) under 3-valued logic, so wrapping
 /// it in `NOT(...)` must NOT simply flip its bitmask!
+#[inline]
+fn is_vec_end_or_duration_col(c: &str) -> bool {
+    matches!(c, "end_ns" | "duration_ns" | "duration_ms")
+}
+
 fn vec_pred_nullable_attr(p: &VecPred) -> bool {
     match p {
         VecPred::And(l, r) | VecPred::Or(l, r) => {
             vec_pred_nullable_attr(l) || vec_pred_nullable_attr(r)
         }
         VecPred::Not(inner) => vec_pred_nullable_attr(inner),
+        VecPred::CoreNumCmp { col, .. } | VecPred::CoreU64Cmp { col, .. }
+            if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                && is_vec_end_or_duration_col(col) =>
+        {
+            true
+        }
         VecPred::AttrBoolCmp { .. }
         | VecPred::AttrStrCmp { .. }
         | VecPred::AttrStrIn { .. }
@@ -98436,6 +99379,11 @@ fn unwrap_vec_pred_lit(expr: &Expr) -> Option<Literal> {
 }
 
 fn is_vec_non_null_core_col(cl: &str) -> bool {
+    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+        && is_vec_end_or_duration_col(cl)
+    {
+        return false;
+    }
     cl == "trace_id" || cl == "span_id" || is_vec_core_str_col(cl) || is_vec_core_num_col(cl)
 }
 
@@ -98975,6 +99923,7 @@ fn vec_pred_references_col(pred: &VecPred, target: &str) -> bool {
         | VecPred::CoreStrRegex { col, .. }
         | VecPred::CoreNumCmp { col, .. }
         | VecPred::CoreU64Cmp { col, .. } => col == target,
+        VecPred::CoreEndDurationIsNull { .. } => is_vec_end_or_duration_col(target),
         _ => false,
     }
 }
@@ -99580,16 +100529,26 @@ fn compile_vec_pred(
             Box::new(compile_vec_pred(right, needed_attrs, ctx)?),
         )),
         Expr::Not(inner) => {
-            if let Expr::IsNull { expr: target, negated } = inner.as_ref()
-                && let Some(key) = extract_attr_key(target)
-            {
-                if !needed_attrs.contains(&key) {
-                    needed_attrs.push(key.clone());
+            if let Expr::IsNull { expr: target, negated } = inner.as_ref() {
+                if let Some(key) = extract_attr_key(target) {
+                    if !needed_attrs.contains(&key) {
+                        needed_attrs.push(key.clone());
+                    }
+                    return Some(VecPred::AttrIsNull {
+                        key,
+                        is_not_null: !*negated,
+                    });
                 }
-                return Some(VecPred::AttrIsNull {
-                    key,
-                    is_not_null: !*negated,
-                });
+                if let Expr::Column(c) = target.as_ref() {
+                    let cl = canonical_vec_span_col(c);
+                    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                        && is_vec_end_or_duration_col(&cl)
+                    {
+                        return Some(VecPred::CoreEndDurationIsNull {
+                            is_not_null: !*negated,
+                        });
+                    }
+                }
             }
             let p = compile_vec_pred(inner, needed_attrs, ctx)?;
             if vec_pred_nullable_attr(&p) {
@@ -99614,6 +100573,13 @@ fn compile_vec_pred(
                         VecPred::AlwaysTrue
                     } else {
                         VecPred::Not(Box::new(VecPred::AlwaysTrue))
+                    });
+                }
+                if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                    && is_vec_end_or_duration_col(&cl)
+                {
+                    return Some(VecPred::CoreEndDurationIsNull {
+                        is_not_null: *negated,
                     });
                 }
             }
@@ -99737,6 +100703,12 @@ fn compile_vec_pred(
                             VecPred::AlwaysTrue
                         } else {
                             VecPred::Not(Box::new(VecPred::AlwaysTrue))
+                        })
+                    } else if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                        && is_vec_end_or_duration_col(&cl)
+                    {
+                        Some(VecPred::CoreEndDurationIsNull {
+                            is_not_null: name == "ISNOTNULL",
                         })
                     } else {
                         None
@@ -100720,6 +101692,7 @@ fn collect_vec_pred_col_mask(pred: &VecPred, mask: &mut crate::storage::columnar
             }
         }
         VecPred::AlwaysTrue
+        | VecPred::CoreEndDurationIsNull { .. }
         | VecPred::AttrIsNull { .. }
         | VecPred::AttrBoolCmp { .. }
         | VecPred::AttrStrCmp { .. }
@@ -101472,6 +102445,15 @@ fn eval_vec_pred_bitmask(
             }
             mask
         }
+        VecPred::CoreEndDurationIsNull { is_not_null } => {
+            // `eval_vec_pred_bitmask` runs only on segments guaranteed free of unfinished spans,
+            // where every span has non-null `end_ns`/`duration_ns`/`duration_ms`.
+            if *is_not_null {
+                bitmask_all_ones(n)
+            } else {
+                vec![0u64; words]
+            }
+        }
         VecPred::AttrIsNull { key, is_not_null } => {
             if let Some(col) = shredded.get(key) {
                 let mut mask = vec![0u64; words];
@@ -101676,6 +102658,12 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
             negated,
         } => regex.is_match(span_str(col)) ^ *negated,
         VecPred::CoreNumCmp { col, op, val } => {
+            if is_vec_end_or_duration_col(col)
+                && sp.is_unfinished()
+                && !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+            {
+                return false;
+            }
             let num = match col.as_str() {
                 "cost_usd" => sp.cost_usd,
                 "duration_ms" => sp.duration_ms(),
@@ -101699,6 +102687,12 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
             }
         }
         VecPred::CoreU64Cmp { col, op, val } => {
+            if is_vec_end_or_duration_col(col)
+                && sp.is_unfinished()
+                && !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+            {
+                return false;
+            }
             let num = match col.as_str() {
                 "start_ns" => sp.start_ns,
                 "end_ns" => sp.end_ns,
@@ -101717,6 +102711,15 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
                 SimdCmpOp::Le => num <= *val,
                 SimdCmpOp::Gt => num > *val,
                 SimdCmpOp::Ge => num >= *val,
+            }
+        }
+        VecPred::CoreEndDurationIsNull { is_not_null } => {
+            let is_null = sp.is_unfinished()
+                && !crate::cluster::apply_level::legacy_unfinished_span_duration_active();
+            if *is_not_null {
+                !is_null
+            } else {
+                is_null
             }
         }
         VecPred::AttrIsNull { key, is_not_null } => {
@@ -102626,6 +103629,7 @@ fn try_vectorized_span_aggregation(
         return Ok(None);
     }
 
+
     let mut needed_attrs: Vec<String> = Vec::new();
     let mut col_mask = ColMask::default();
 
@@ -103031,11 +104035,19 @@ fn try_vectorized_span_aggregation(
                 Expr::Function { name, args }
                     if matches!(name.as_str(), "COALESCE" | "IFNULL") && !args.is_empty() =>
                 {
-                    // All core span numeric columns (`end_time`/`end_ns`, `start_time`/`start_ns`,
-                    // `cost`, `latency_ms`, tokens) are non-null, so `COALESCE(end_time, start_time)`
-                    // reduces directly to `end_ns` on the zero-allocation SIMD path!
+                    // Non-nullable core span numeric columns (`start_time`/`start_ns`, `cost`,
+                    // tokens) reduce directly to the first argument on the zero-allocation SIMD
+                    // path; nullable end/duration columns must retain their fallback arguments on
+                    // the general row evaluator whenever unfinished spans report NULL.
                     if let Some(NumSrc::Core(col)) = parse_inner(&args[0], needed_attrs, col_mask) {
-                        Some(NumSrc::Core(col))
+                        if args.len() > 1
+                            && !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                            && is_vec_end_or_duration_col(&col)
+                        {
+                            None
+                        } else {
+                            Some(NumSrc::Core(col))
+                        }
                     } else {
                         None
                     }
@@ -111731,14 +112743,72 @@ fn try_vectorized_span_aggregation(
             .sum()
     };
 
-    let column_segs = if stream_arrays { &[] } else { matching_segs };
-    let any_remote_seg = column_segs.iter().any(|s| s.is_remote());
+    let null_unfinished_spans =
+        !crate::cluster::apply_level::legacy_unfinished_span_duration_active();
+    let check_unfinished_per_seg =
+        null_unfinished_spans && stmt_touches_span_end_or_duration(stmt);
+    let mut column_segs: Vec<(usize, &Arc<ColumnarSegment>)> = Vec::new();
+    let mut stream_segs: Vec<(usize, &Arc<ColumnarSegment>)> = Vec::new();
+    if stream_arrays {
+        stream_segs.extend(matching_segs.iter().enumerate());
+    } else if check_unfinished_per_seg {
+        // Partition clean vs. unfinished segments using zero-I/O footer/cache markers first;
+        // if multiple unprobed legacy segments exist after an upgrade, probe them in parallel
+        // with deadline enforcement so cold probes never serialize across hundreds of segments.
+        let mut unprobed_indices: Vec<usize> = Vec::new();
+        let mut is_dirty: Vec<Option<bool>> = Vec::with_capacity(matching_segs.len());
+        for (orig_idx, seg) in matching_segs.iter().enumerate() {
+            let cached = seg.may_have_unfinished_spans_cached();
+            if cached.is_none() {
+                unprobed_indices.push(orig_idx);
+            }
+            is_dirty.push(cached);
+        }
+        if unprobed_indices.len() <= 1 {
+            for idx in unprobed_indices {
+                is_dirty[idx] = Some(matching_segs[idx].may_have_unfinished_spans_checked(qctx)?);
+            }
+        } else {
+            let probe_workers = unprobed_indices.len().min(MAX_QUERY_WORKERS);
+            let next_p = AtomicUsize::new(0);
+            let probe_results: Vec<Result<Vec<(usize, bool)>>> =
+                crate::query::morsel::run_scoped_map(probe_workers, probe_workers, |_| {
+                    let mut out = Vec::new();
+                    loop {
+                        qctx.check()?;
+                        let pos = next_p.fetch_add(1, AtomicOrdering::Relaxed);
+                        if pos >= unprobed_indices.len() {
+                            break;
+                        }
+                        let seg_idx = unprobed_indices[pos];
+                        let dirty = matching_segs[seg_idx].may_have_unfinished_spans_checked(qctx)?;
+                        out.push((seg_idx, dirty));
+                    }
+                    Ok(out)
+                });
+            for res in probe_results {
+                for (seg_idx, dirty) in res? {
+                    is_dirty[seg_idx] = Some(dirty);
+                }
+            }
+        }
+        for (orig_idx, seg) in matching_segs.iter().enumerate() {
+            if is_dirty[orig_idx].unwrap_or(true) {
+                stream_segs.push((orig_idx, seg));
+            } else {
+                column_segs.push((orig_idx, seg));
+            }
+        }
+    } else {
+        column_segs.extend(matching_segs.iter().enumerate());
+    }
+    let any_remote_seg = column_segs.iter().any(|(_, s)| s.is_remote());
     let worker_count = column_segs
         .len()
         .min(if any_remote_seg { 12 } else { MAX_QUERY_WORKERS });
     if worker_count <= 1 {
-        for (seg_idx, seg) in column_segs.iter().enumerate() {
-            accum_segment(seg_idx, seg, &mut groups, &mut ext_agg)?;
+        for &(orig_seg_idx, seg) in &column_segs {
+            accum_segment(orig_seg_idx, seg, &mut groups, &mut ext_agg)?;
             if let Some((spill_base, spill_thresh)) = spill_cfg {
                 let base_est = groups.len().saturating_mul(per_group_acc_bytes);
                 let est = base_est.saturating_add(extra_len_bytes_of(&groups));
@@ -111789,7 +112859,8 @@ fn try_vectorized_span_aggregation(
                     if idx >= column_segs.len() {
                         break;
                     }
-                    accum_ref(idx, &column_segs[idx], &mut local, &mut local_ext)?;
+                    let (orig_seg_idx, seg_ref) = column_segs[idx];
+                    accum_ref(orig_seg_idx, seg_ref, &mut local, &mut local_ext)?;
                     if let Some((spill_base, spill_thresh)) = spill_cfg {
                         let base_est = local.len().saturating_mul(per_group_acc_bytes);
                         let est = base_est.saturating_add(extra_len_ref(&local));
@@ -111974,14 +113045,17 @@ fn try_vectorized_span_aggregation(
         let root = attr_path_root(key);
         sp.attributes.get(root)?.json_path(&key[root.len()..]).cloned()
     };
+    let span_col_is_null = |sp: &Span, col: &str| -> bool {
+        null_unfinished_spans && sp.is_unfinished() && is_vec_end_or_duration_col(col)
+    };
     let get_span_num_src = |sp: &Span, ns: &NumSrc| -> Option<f64> {
         match ns {
-            NumSrc::Core(c) => Some(get_span_core_num(sp, c)),
+            NumSrc::Core(c) => (!span_col_is_null(sp, c)).then(|| get_span_core_num(sp, c)),
             NumSrc::Attr(k) => get_span_attr(sp, k).and_then(|v| v.as_f64()),
-            NumSrc::CoreSq(c) => {
+            NumSrc::CoreSq(c) => (!span_col_is_null(sp, c)).then(|| {
                 let v = get_span_core_num(sp, c);
-                Some(v * v)
-            }
+                v * v
+            }),
             NumSrc::AttrSq(k) => get_span_attr(sp, k)
                 .and_then(|v| v.as_f64())
                 .map(|v| v * v),
@@ -112008,19 +113082,25 @@ fn try_vectorized_span_aggregation(
                     sp.span_id.to_hex()
                 }),
                 ValSrc::CoreStr(c) => JsonValue::String(span_str(sp, c)),
-                ValSrc::CoreNum(c) => match c.as_str() {
-                    "cost_usd" => JsonValue::Float(sp.cost_usd),
-                    "duration_ms" => JsonValue::Float(sp.duration_ms()),
-                    "duration_ns" => JsonValue::Int(sp.duration_ns() as i64),
-                    "input_tokens" => JsonValue::Int(sp.input_tokens as i64),
-                    "output_tokens" => JsonValue::Int(sp.output_tokens as i64),
-                    "cache_read_tokens" => JsonValue::Int(sp.cache_read_tokens as i64),
-                    "total_tokens" => JsonValue::Int(sp.total_tokens() as i64),
-                    "start_ns" => JsonValue::Int(sp.start_ns as i64),
-                    "end_ns" => JsonValue::Int(sp.end_ns as i64),
-                    "step_index" => JsonValue::Int(sp.step_index as i64),
-                    _ => JsonValue::Float(span_num(sp, c)),
-                },
+                ValSrc::CoreNum(c) => {
+                    if span_col_is_null(sp, c) {
+                        JsonValue::Null
+                    } else {
+                        match c.as_str() {
+                            "cost_usd" => JsonValue::Float(sp.cost_usd),
+                            "duration_ms" => JsonValue::Float(sp.duration_ms()),
+                            "duration_ns" => JsonValue::Int(sp.duration_ns() as i64),
+                            "input_tokens" => JsonValue::Int(sp.input_tokens as i64),
+                            "output_tokens" => JsonValue::Int(sp.output_tokens as i64),
+                            "cache_read_tokens" => JsonValue::Int(sp.cache_read_tokens as i64),
+                            "total_tokens" => JsonValue::Int(sp.total_tokens() as i64),
+                            "start_ns" => JsonValue::Int(sp.start_ns as i64),
+                            "end_ns" => JsonValue::Int(sp.end_ns as i64),
+                            "step_index" => JsonValue::Int(sp.step_index as i64),
+                            _ => JsonValue::Float(span_num(sp, c)),
+                        }
+                    }
+                }
                 ValSrc::Attr(k) => span_attr(sp, k).unwrap_or(JsonValue::Null),
             }
         };
@@ -112045,7 +113125,10 @@ fn try_vectorized_span_aggregation(
             })
             .sum()
     };
-    let mut accumulate_span = |mem_idx: usize, sp: &Span| -> Result<()> {
+    let mut stream_row_seq: usize = 0;
+    let mut accumulate_span = |sample_loc: PayloadSampleLoc, sp: &Span| -> Result<()> {
+        let mem_idx = stream_row_seq;
+        stream_row_seq = stream_row_seq.wrapping_add(1);
         if let Some(ref pred) = compiled_pred
             && !eval_vec_pred_span(pred, sp)
         {
@@ -112065,41 +113148,61 @@ fn try_vectorized_span_aggregation(
                         .map(|v| to_group_key(&v))
                         .unwrap_or(TypedGroupKey::Null),
                     VecGroupKeySpec::TimeTrunc { col, unit } => {
-                        let ts = if col == "end_ns" {
-                            sp.end_ns as i64
+                        if span_col_is_null(sp, col) {
+                            TypedGroupKey::Null
                         } else {
-                            sp.start_ns as i64
-                        };
-                        TypedGroupKey::Int(trunc_ns_by_unit_checked(ts, unit)?)
+                            let ts = if col == "end_ns" {
+                                sp.end_ns as i64
+                            } else {
+                                sp.start_ns as i64
+                            };
+                            TypedGroupKey::Int(trunc_ns_by_unit_checked(ts, unit)?)
+                        }
                     }
                     VecGroupKeySpec::TimeTruncWeekSunday { col } => {
-                        let ts = if col == "end_ns" {
-                            sp.end_ns as i64
+                        if span_col_is_null(sp, col) {
+                            TypedGroupKey::Null
                         } else {
-                            sp.start_ns as i64
-                        };
-                        TypedGroupKey::Int(trunc_ns_week_sunday(ts))
+                            let ts = if col == "end_ns" {
+                                sp.end_ns as i64
+                            } else {
+                                sp.start_ns as i64
+                            };
+                            TypedGroupKey::Int(trunc_ns_week_sunday(ts))
+                        }
                     }
                     VecGroupKeySpec::TimeInterval { col, n, unit } => {
-                        let ts = if col == "end_ns" {
-                            sp.end_ns as i64
+                        if span_col_is_null(sp, col) {
+                            TypedGroupKey::Null
                         } else {
-                            sp.start_ns as i64
-                        };
-                        TypedGroupKey::Int(floor_ts_by_interval_checked(ts, *n, unit)?)
+                            let ts = if col == "end_ns" {
+                                sp.end_ns as i64
+                            } else {
+                                sp.start_ns as i64
+                            };
+                            TypedGroupKey::Int(floor_ts_by_interval_checked(ts, *n, unit)?)
+                        }
                     }
                     VecGroupKeySpec::TimeBucketMs { col, bucket_ms } => {
-                        let ts = if col == "end_ns" {
-                            sp.end_ns as i64
+                        if span_col_is_null(sp, col) {
+                            TypedGroupKey::Null
                         } else {
-                            sp.start_ns as i64
-                        };
-                        let bns = bucket_ms.saturating_mul(1_000_000).max(1);
-                        TypedGroupKey::Int((ts / bns) * bns)
+                            let ts = if col == "end_ns" {
+                                sp.end_ns as i64
+                            } else {
+                                sp.start_ns as i64
+                            };
+                            let bns = bucket_ms.saturating_mul(1_000_000).max(1);
+                            TypedGroupKey::Int((ts / bns) * bns)
+                        }
                     }
                     VecGroupKeySpec::WidthBucket { col, lo, hi, nb } => {
-                        let v = get_span_core_num(sp, col);
-                        TypedGroupKey::Int(compute_width_bucket(v, *lo, *hi, *nb))
+                        if span_col_is_null(sp, col) {
+                            TypedGroupKey::Null
+                        } else {
+                            let v = get_span_core_num(sp, col);
+                            TypedGroupKey::Int(compute_width_bucket(v, *lo, *hi, *nb))
+                        }
                     }
                     VecGroupKeySpec::WidthBucketAttr {
                         key,
@@ -112175,6 +113278,7 @@ fn try_vectorized_span_aggregation(
                     let ok = match vs {
                         ValSrc::Attr(k) => get_span_attr(sp, k)
                             .is_some_and(|v| !matches!(v, JsonValue::Null)),
+                        ValSrc::CoreNum(col) => !span_col_is_null(sp, col),
                         _ => true,
                     };
                     if ok {
@@ -112197,7 +113301,7 @@ fn try_vectorized_span_aggregation(
                             h.insert_bytes(&hex);
                         }
                         ValSrc::CoreStr(c) => h.insert_str(&get_span_str(sp, c)),
-                        ValSrc::CoreNum(c) => {
+                        ValSrc::CoreNum(c) if !span_col_is_null(sp, c) => {
                             let jv = match c.as_str() {
                                 "cost_usd" => JsonValue::Float(sp.cost_usd),
                                 "duration_ms" => JsonValue::Float(sp.duration_ms()),
@@ -112213,6 +113317,7 @@ fn try_vectorized_span_aggregation(
                             };
                             hll_insert_canonical_json(h, &jv);
                         }
+                        ValSrc::CoreNum(_) => {}
                         ValSrc::Attr(k) => {
                             if let Some(v) = get_span_attr(sp, k) {
                                 hll_insert_canonical_json(h, &v);
@@ -112225,7 +113330,7 @@ fn try_vectorized_span_aggregation(
                         ValSrc::CoreTraceId => Some(TypedGroupKey::Str(sp.trace_id.to_hex())),
                         ValSrc::CoreSpanId => Some(TypedGroupKey::Str(sp.span_id.to_hex())),
                         ValSrc::CoreStr(c) => Some(TypedGroupKey::Str(get_span_str(sp, c))),
-                        ValSrc::CoreNum(c) => {
+                        ValSrc::CoreNum(c) if !span_col_is_null(sp, c) => {
                             let jv = match c.as_str() {
                                 "cost_usd" => JsonValue::Float(sp.cost_usd),
                                 "duration_ms" => JsonValue::Float(sp.duration_ms()),
@@ -112241,6 +113346,7 @@ fn try_vectorized_span_aggregation(
                             };
                             Some(to_group_key(&jv))
                         }
+                        ValSrc::CoreNum(_) => None,
                         ValSrc::Attr(k) => get_span_attr(sp, k)
                             .filter(|v| !matches!(v, JsonValue::Null))
                             .map(|v| to_group_key(&v)),
@@ -112258,7 +113364,7 @@ fn try_vectorized_span_aggregation(
                             ValSrc::CoreTraceId => Some(TypedGroupKey::Str(sp.trace_id.to_hex())),
                             ValSrc::CoreSpanId => Some(TypedGroupKey::Str(sp.span_id.to_hex())),
                             ValSrc::CoreStr(c) => Some(TypedGroupKey::Str(get_span_str(sp, c))),
-                            ValSrc::CoreNum(c) => {
+                            ValSrc::CoreNum(c) if !span_col_is_null(sp, c) => {
                                 let jv = match c.as_str() {
                                     "cost_usd" => JsonValue::Float(sp.cost_usd),
                                     "duration_ms" => JsonValue::Float(sp.duration_ms()),
@@ -112276,6 +113382,7 @@ fn try_vectorized_span_aggregation(
                                 };
                                 Some(to_group_key(&jv))
                             }
+                            ValSrc::CoreNum(_) => None,
                             ValSrc::Attr(k) => get_span_attr(sp, k)
                                 .filter(|v| !matches!(v, JsonValue::Null))
                                 .map(|v| to_group_key(&v)),
@@ -112331,15 +113438,19 @@ fn try_vectorized_span_aggregation(
                     }
                 }
                 (Acc::MinInt(m), LeafAggSpec::Min(NumSrc::Core(c))) => {
-                    let v = get_span_core_int(sp, c);
-                    if m.is_none_or(|cur| v < cur) {
-                        *m = Some(v);
+                    if !span_col_is_null(sp, c) {
+                        let v = get_span_core_int(sp, c);
+                        if m.is_none_or(|cur| v < cur) {
+                            *m = Some(v);
+                        }
                     }
                 }
                 (Acc::MaxInt(m), LeafAggSpec::Max(NumSrc::Core(c))) => {
-                    let v = get_span_core_int(sp, c);
-                    if m.is_none_or(|cur| v > cur) {
-                        *m = Some(v);
+                    if !span_col_is_null(sp, c) {
+                        let v = get_span_core_int(sp, c);
+                        if m.is_none_or(|cur| v > cur) {
+                            *m = Some(v);
+                        }
                     }
                 }
                 (Acc::MinJson(slot), LeafAggSpec::Min(NumSrc::Attr(k))) => {
@@ -112356,8 +113467,10 @@ fn try_vectorized_span_aggregation(
                     Acc::Quantile(q),
                     LeafAggSpec::PercentileDisc(NumSrc::Core(c), _, _),
                 ) if matches!(q.as_ref(), HybridQuantile::ExactUnboundedInt(_)) => {
-                    let v = get_span_core_int(sp, c);
-                    q.add_i64_charged(v, qctx)?;
+                    if !span_col_is_null(sp, c) {
+                        let v = get_span_core_int(sp, c);
+                        q.add_i64_charged(v, qctx)?;
+                    }
                 }
                 (
                     Acc::Quantile(q),
@@ -112406,7 +113519,7 @@ fn try_vectorized_span_aggregation(
                 (Acc::AnyPayload(slot), LeafAggSpec::AnyPayload { is_last, .. })
                     if *is_last || slot.is_none() =>
                 {
-                    *slot = Some(PayloadSampleLoc::Mem(mem_idx));
+                    *slot = Some(sample_loc);
                 }
                 _ => {}
             }
@@ -112424,36 +113537,49 @@ fn try_vectorized_span_aggregation(
         Ok(())
     };
 
-    if stream_arrays {
-        // Read each requested root at most once per span. Include direct keys
-        // because an attribute can literally be named "items[0]".
-        let roots: BTreeSet<&str> = needed_attrs
-            .iter()
-            .flat_map(|k| [k.as_str(), attr_path_root(k)])
-            .collect();
-        for seg in matching_segs {
-            seg.for_each_row_group(None, None, |spans| {
-                qctx.check()?;
-                for (i, mut sp) in spans.into_iter().enumerate() {
-                    let mut hydrated = 0usize;
+    if !stream_segs.is_empty() {
+        // Read each requested root at most once per span when streaming array paths. Include
+        // direct keys because an attribute can literally be named "items[0]".
+        let roots: BTreeSet<&str> = if stream_arrays {
+            needed_attrs
+                .iter()
+                .flat_map(|k| [k.as_str(), attr_path_root(k)])
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        for &(orig_seg_idx, seg) in &stream_segs {
+            seg.visit_query_rows(qctx, (None, None), None, |phys_row, mut sp| {
+                let mut hydrated = 0usize;
+                if !roots.is_empty() {
                     for &root in &roots {
                         if let Some(value) = sp.attributes.get_mut(root) {
-                            let bytes = crate::engine::hydrate_attr_value(value, merkle_handle)?;
+                            let bytes =
+                                crate::engine::hydrate_attr_value(value, merkle_handle)?;
                             if bytes > 0 {
                                 qctx.reserve_memory(bytes)?;
                                 hydrated = hydrated.saturating_add(bytes);
                             }
                         }
                     }
-                    accumulate_span(i, &sp)?;
+                }
+                let acc_res = accumulate_span(
+                    PayloadSampleLoc::Seg {
+                        seg_idx: orig_seg_idx as u32,
+                        row_idx: phys_row as u32,
+                    },
+                    &sp,
+                );
+                if hydrated > 0 {
                     qctx.release_memory(hydrated);
                 }
+                acc_res?;
                 Ok(true)
             })?;
         }
     }
     for (mem_idx, sp) in memtable.iter().enumerate() {
-        accumulate_span(mem_idx, sp)?;
+        accumulate_span(PayloadSampleLoc::Mem(mem_idx), sp)?;
     }
 
     // Finalize groups -> post-aggregate expression evaluation, HAVING, ORDER BY, OFFSET/LIMIT!
@@ -113311,6 +114437,12 @@ fn try_vectorized_span_scan(
             _ => false,
         });
     if has_agg || !span_order_uses_raw_columns(stmt) {
+        return Ok(None);
+    }
+    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+        && stmt_touches_span_end_or_duration(stmt)
+        && spans_may_have_unfinished_checked(matching_segs, memtable, qctx)?
+    {
         return Ok(None);
     }
 
@@ -114695,7 +115827,9 @@ fn collect_entity_expr_info(
                     | "HASTOKEN"
                     | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
+                    | "HASALLTOKENSCASEINSENSITIVE"
                     | "HASANYTOKENS"
+                    | "HASANYTOKENSCASEINSENSITIVE"
                     | "MATCHPHRASE"
                     | "MATCHPROXIMITY"
                     | "TOKENS"
@@ -116937,7 +118071,9 @@ fn expr_needs_payload_hydration_inner(expr: &Expr, legacy: bool) -> bool {
                     | "HASTOKEN"
                     | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
+                    | "HASALLTOKENSCASEINSENSITIVE"
                     | "HASANYTOKENS"
+                    | "HASANYTOKENSCASEINSENSITIVE"
                     | "MATCHPHRASE"
                     | "MATCHPROXIMITY"
                     | "TOKENS"
@@ -117484,6 +118620,192 @@ fn extract_alias_only_where(where_clause: Option<&Expr>, alias: &str) -> Option<
     extract_alias_necessary_where_inner(w, alias)
 }
 
+fn is_span_end_or_duration_col(raw: &str) -> bool {
+    let bare = raw.rsplit('.').next().unwrap_or(raw).trim_matches('`');
+    matches!(
+        bare.to_ascii_lowercase().as_str(),
+        "end_ns" | "end_time" | "duration_ns" | "duration_ms" | "latency_ms"
+    )
+}
+
+fn expr_touches_span_end_or_duration(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(c) => c == "*" || c.ends_with(".*") || is_span_end_or_duration_col(c),
+        Expr::JsonExtract { column, .. } => is_span_end_or_duration_col(column),
+        Expr::Binary { left, right, .. } => {
+            expr_touches_span_end_or_duration(left) || expr_touches_span_end_or_duration(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. } => expr_touches_span_end_or_duration(e),
+        Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => true,
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_touches_span_end_or_duration(expr)
+                || expr_touches_span_end_or_duration(low)
+                || expr_touches_span_end_or_duration(high)
+        }
+        Expr::Function { name, args } => {
+            if name == "__WILDCARD_EXCEPT__" {
+                return true;
+            }
+            // `COUNT(*)` counts rows without reading any column values.
+            if name.eq_ignore_ascii_case("COUNT")
+                && args.len() == 1
+                && matches!(&args[0], Expr::Column(c) if c == "*")
+            {
+                return false;
+            }
+            args.iter().any(expr_touches_span_end_or_duration)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(expr_touches_span_end_or_duration)
+                || branches.iter().any(|(w, t)| {
+                    expr_touches_span_end_or_duration(w) || expr_touches_span_end_or_duration(t)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_touches_span_end_or_duration)
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_touches_span_end_or_duration)
+                || partition_by.iter().any(|c| is_span_end_or_duration_col(c))
+                || partition_by_exprs
+                    .iter()
+                    .any(expr_touches_span_end_or_duration)
+                || order_by.iter().any(|ob| {
+                    ob.expr
+                        .as_ref()
+                        .is_some_and(expr_touches_span_end_or_duration)
+                        || is_span_end_or_duration_col(&ob.column)
+                })
+        }
+        Expr::Lambda { body, .. } => expr_touches_span_end_or_duration(body),
+        _ => false,
+    }
+}
+
+fn stmt_touches_span_end_or_duration(stmt: &SelectStmt) -> bool {
+    for p in &stmt.projections {
+        match p {
+            SelectItem::Wildcard => return true,
+            SelectItem::Expr { expr, .. } => {
+                if expr_touches_span_end_or_duration(expr) {
+                    return true;
+                }
+            }
+        }
+    }
+    if stmt
+        .where_clause
+        .as_ref()
+        .is_some_and(expr_touches_span_end_or_duration)
+    {
+        return true;
+    }
+    for j in &stmt.joins {
+        if j.on.as_ref().is_some_and(expr_touches_span_end_or_duration) {
+            return true;
+        }
+    }
+    for aj in &stmt.array_joins {
+        if expr_touches_span_end_or_duration(&aj.expr) {
+            return true;
+        }
+    }
+    if !stmt.group_by_exprs.is_empty() {
+        if stmt
+            .group_by_exprs
+            .iter()
+            .any(expr_touches_span_end_or_duration)
+        {
+            return true;
+        }
+    } else if stmt
+        .group_by
+        .iter()
+        .any(|c| is_span_end_or_duration_col(c))
+    {
+        return true;
+    }
+    if stmt
+        .having
+        .as_ref()
+        .is_some_and(expr_touches_span_end_or_duration)
+    {
+        return true;
+    }
+    for ob in &stmt.order_by {
+        if ob
+            .expr
+            .as_ref()
+            .is_some_and(expr_touches_span_end_or_duration)
+            || (!ob.column.is_empty() && is_span_end_or_duration_col(&ob.column))
+        {
+            return true;
+        }
+    }
+    if let Some((_, ref by_exprs)) = stmt.limit_by
+        && by_exprs.iter().any(expr_touches_span_end_or_duration)
+    {
+        return true;
+    }
+    false
+}
+
+fn spans_may_have_unfinished_checked(
+    matching_segs: &[Arc<ColumnarSegment>],
+    memtable: &[Arc<Span>],
+    qctx: &QueryExecutionContext,
+) -> Result<bool> {
+    const MAX_LEGACY_UNFINISHED_PROBES_PER_QUERY: usize = 8;
+    if memtable.iter().any(|sp| sp.is_unfinished()) {
+        return Ok(true);
+    }
+    // Check zero-I/O footer markers and cached probes across all segments first.
+    let mut unprobed_legacy: Vec<&Arc<ColumnarSegment>> = Vec::new();
+    for seg in matching_segs {
+        match seg.may_have_unfinished_spans_cached() {
+            Some(true) => return Ok(true),
+            Some(false) => {}
+            None => unprobed_legacy.push(seg),
+        }
+    }
+    // On freshly upgraded stores with many legacy segments, bound eager probing so first-page
+    // queries never read every old segment sequentially: conservatively report `true` once the
+    // small per-query probe budget is exhausted, letting LIMIT streaming read only top segments.
+    if unprobed_legacy.len() > MAX_LEGACY_UNFINISHED_PROBES_PER_QUERY {
+        qctx.check()?;
+        return Ok(true);
+    }
+    for seg in unprobed_legacy {
+        if seg.may_have_unfinished_spans_checked(qctx)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn collect_alias_referenced_cols(stmt: &SelectStmt, alias: &str) -> Option<Vec<String>> {
     collect_alias_referenced_cols_with_on_override(stmt, alias, None)
 }
@@ -117645,9 +118967,30 @@ fn compact_span_row_for_join_cols(
             "tool_name" => JsonValue::String(sp.tool_name.clone()),
             "status" => JsonValue::String(sp.status.as_str().into()),
             "start_ns" | "start_time" => JsonValue::Int(sp.start_ns as i64),
-            "end_ns" | "end_time" => JsonValue::Int(sp.end_ns as i64),
-            "duration_ns" => JsonValue::Int(sp.duration_ns() as i64),
-            "duration_ms" | "latency_ms" => JsonValue::Float(sp.duration_ms()),
+            "end_ns" | "end_time" => {
+                if !crate::cluster::apply_level::legacy_unfinished_span_duration_active() && sp.is_unfinished()
+                {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Int(sp.end_ns as i64)
+                }
+            }
+            "duration_ns" => {
+                if !crate::cluster::apply_level::legacy_unfinished_span_duration_active() && sp.is_unfinished()
+                {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Int(sp.duration_ns() as i64)
+                }
+            }
+            "duration_ms" | "latency_ms" => {
+                if !crate::cluster::apply_level::legacy_unfinished_span_duration_active() && sp.is_unfinished()
+                {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(sp.duration_ms())
+                }
+            }
             "input_tokens" | "prompt_tokens" => JsonValue::Int(sp.input_tokens as i64),
             "output_tokens" | "completion_tokens" => JsonValue::Int(sp.output_tokens as i64),
             "cache_read_tokens" => JsonValue::Int(sp.cache_read_tokens as i64),
@@ -117721,6 +119064,12 @@ fn try_fast_span_self_join_agg(
     let Some(ref left_alias) = stmt.from_alias else {
         return Ok(None);
     };
+    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+        && stmt_touches_span_end_or_duration(stmt)
+        && spans_may_have_unfinished_checked(matching_segs, memtable_snap, qctx)?
+    {
+        return Ok(None);
+    }
     let jc = &stmt.joins[0];
     let Some(ref right_alias) = jc.alias else {
         return Ok(None);
@@ -119431,6 +120780,12 @@ fn try_scan_spans_left_for_join(
     let Some(left_cols) = collect_alias_referenced_cols(stmt, left_alias) else {
         return Ok(None);
     };
+    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+        && left_cols.iter().any(|c| is_span_end_or_duration_col(c))
+        && spans_may_have_unfinished_checked(matching_segs, memtable_snap, qctx)?
+    {
+        return Ok(None);
+    }
     if left_cols.is_empty() {
         return Ok(None);
     }
@@ -120413,30 +121768,167 @@ fn execute_join(
                     other => other,
                 }
             };
-            for conj in residuals {
-                if asof_pred.is_none()
-                    && let Expr::Binary {
-                        left: ref l_expr,
+            fn expr_has_asof_offset(e: &Expr) -> bool {
+                match e {
+                    Expr::Binary { op, left, right } => {
+                        matches!(op, BinOp::Add | BinOp::Sub)
+                            || expr_has_asof_offset(left)
+                            || expr_has_asof_offset(right)
+                    }
+                    Expr::Function { name, args } => {
+                        let up = name.to_ascii_uppercase();
+                        matches!(
+                            up.as_str(),
+                            "DATE_ADD"
+                                | "DATEADD"
+                                | "DATE_SUB"
+                                | "DATESUB"
+                                | "ADDSECONDS"
+                                | "ADDMILLISECONDS"
+                                | "ADDMICROSECONDS"
+                                | "ADDNANOSECONDS"
+                                | "ADDMINUTES"
+                                | "ADDHOURS"
+                                | "ADDDAYS"
+                                | "ADDWEEKS"
+                                | "ADDMONTHS"
+                                | "ADDYEARS"
+                                | "SUBTRACTSECONDS"
+                                | "SUBTRACTMILLISECONDS"
+                                | "SUBTRACTMICROSECONDS"
+                                | "SUBTRACTNANOSECONDS"
+                                | "SUBTRACTMINUTES"
+                                | "SUBTRACTHOURS"
+                                | "SUBTRACTDAYS"
+                                | "SUBTRACTWEEKS"
+                                | "SUBTRACTMONTHS"
+                                | "SUBTRACTYEARS"
+                                | "TIMESTAMPADD"
+                                | "PLUS"
+                                | "MINUS"
+                        ) || args.iter().any(expr_has_asof_offset)
+                    }
+                    Expr::Cast { expr, .. } | Expr::Not(expr) => expr_has_asof_offset(expr),
+                    _ => false,
+                }
+            }
+            let semantic_asof = !crate::cluster::apply_level::legacy_asof_semantic_key_selection_active();
+            if !semantic_asof {
+                for conj in residuals {
+                    if asof_pred.is_none()
+                        && let Expr::Binary {
+                            left: ref l_expr,
+                            op,
+                            right: ref r_expr,
+                        } = conj
+                        && matches!(op, BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt)
+                    {
+                        let (ll, lr) = expr_side(l_expr);
+                        let (rl, rr) = expr_side(r_expr);
+                        if ll && !lr && rr && !rl {
+                            asof_pred = Some((l_expr.as_ref().clone(), op, r_expr.as_ref().clone()));
+                            continue;
+                        } else if lr && !ll && rl && !rr {
+                            asof_pred = Some((
+                                r_expr.as_ref().clone(),
+                                flip_ineq(op),
+                                l_expr.as_ref().clone(),
+                            ));
+                            continue;
+                        }
+                    }
+                    other_residuals.push(conj);
+                }
+            } else {
+                let expr_col_set =
+                    |e: &Expr| -> std::collections::BTreeSet<(bool, bool, String)> {
+                        let mut cols = Vec::new();
+                        let mut wild = false;
+                        expr_collect_col_refs(e, &mut cols, &mut wild);
+                        cols.into_iter()
+                            .filter_map(|c| {
+                                let (il, ir) = classify_side(&c);
+                                if il || ir {
+                                    let bare = c
+                                        .rsplit('.')
+                                        .next()
+                                        .unwrap_or(&c)
+                                        .to_ascii_lowercase();
+                                    Some((il, ir, bare))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    };
+                // Identify cross-table inequality candidates by their index in `residuals` so
+                // every non-chosen residual keeps its exact written evaluation order.
+                let mut candidates: Vec<(usize, Expr, BinOp, Expr)> = Vec::new();
+                for (idx, conj) in residuals.iter().enumerate() {
+                    if let Expr::Binary {
+                        left: l_expr,
                         op,
-                        right: ref r_expr,
+                        right: r_expr,
                     } = conj
-                    && matches!(op, BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt)
-                {
-                    let (ll, lr) = expr_side(l_expr);
-                    let (rl, rr) = expr_side(r_expr);
-                    if ll && !lr && rr && !rl {
-                        asof_pred = Some((l_expr.as_ref().clone(), op, r_expr.as_ref().clone()));
-                        continue;
-                    } else if lr && !ll && rl && !rr {
-                        asof_pred = Some((
-                            r_expr.as_ref().clone(),
-                            flip_ineq(op),
-                            l_expr.as_ref().clone(),
-                        ));
-                        continue;
+                        && matches!(op, BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt)
+                    {
+                        let (ll, lr) = expr_side(l_expr);
+                        let (rl, rr) = expr_side(r_expr);
+                        if ll && !lr && rr && !rl {
+                            candidates.push((idx, l_expr.as_ref().clone(), *op, r_expr.as_ref().clone()));
+                        } else if lr && !ll && rl && !rr {
+                            candidates.push((
+                                idx,
+                                r_expr.as_ref().clone(),
+                                flip_ineq(*op),
+                                l_expr.as_ref().clone(),
+                            ));
+                        }
                     }
                 }
-                other_residuals.push(conj);
+                let chosen_res_idx = if candidates.is_empty() {
+                    None
+                } else if candidates.len() == 1 {
+                    let (res_idx, l, op, r) = candidates.into_iter().next().unwrap();
+                    asof_pred = Some((l, op, r));
+                    Some(res_idx)
+                } else {
+                    let offset_free: Vec<usize> = candidates
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, l, _, r))| {
+                            !expr_has_asof_offset(l) && !expr_has_asof_offset(r)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    if offset_free.len() != 1 {
+                        return Err(DbError::InvalidArgument(
+                            "ambiguous ASOF JOIN ON clause: multiple cross-table inequalities must contain exactly one offset-free anchor inequality (such as `r.ts <= l.ts`) with any remaining inequalities expressing offset bounds on the same columns".into(),
+                        ));
+                    }
+                    let anchor_i = offset_free[0];
+                    let anchor_l_cols = expr_col_set(&candidates[anchor_i].1);
+                    let anchor_r_cols = expr_col_set(&candidates[anchor_i].3);
+                    let all_bounds_match_anchor = candidates.iter().enumerate().all(|(i, (_, l, _, r))| {
+                        i == anchor_i
+                            || ((expr_has_asof_offset(l) || expr_has_asof_offset(r))
+                                && expr_col_set(l) == anchor_l_cols
+                                && expr_col_set(r) == anchor_r_cols)
+                    });
+                    if !all_bounds_match_anchor {
+                        return Err(DbError::InvalidArgument(
+                            "ambiguous ASOF JOIN ON clause: multiple cross-table inequalities must compare the same left and right match columns (one offset-free anchor inequality plus offset window bounds)".into(),
+                        ));
+                    }
+                    let (res_idx, l, op, r) = candidates.swap_remove(anchor_i);
+                    asof_pred = Some((l, op, r));
+                    Some(res_idx)
+                };
+                for (idx, conj) in residuals.into_iter().enumerate() {
+                    if Some(idx) != chosen_res_idx {
+                        other_residuals.push(conj);
+                    }
+                }
             }
             let Some((l_asof_expr, asof_op, r_asof_expr)) = asof_pred else {
                 return Err(DbError::QueryParse(
@@ -125599,11 +127091,39 @@ fn builtin_table_core_columns(table: &str) -> Option<Vec<(&'static str, &'static
             ("tool_name", "String"),
             ("status", "LowCardinality(String)"),
             ("start_time", "DateTime64(6, 'UTC')"),
-            ("end_time", "Nullable(DateTime64(6, 'UTC'))"),
+            (
+                "end_time",
+                if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                    "DateTime64(6, 'UTC')"
+                } else {
+                    "Nullable(DateTime64(6, 'UTC'))"
+                },
+            ),
             ("start_ns", "UInt64"),
-            ("end_ns", "UInt64"),
-            ("duration_ms", "Float64"),
-            ("latency_ms", "Float64"),
+            (
+                "end_ns",
+                if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                    "UInt64"
+                } else {
+                    "Nullable(Int64)"
+                },
+            ),
+            (
+                "duration_ms",
+                if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                    "Float64"
+                } else {
+                    "Nullable(Float64)"
+                },
+            ),
+            (
+                "latency_ms",
+                if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                    "Float64"
+                } else {
+                    "Nullable(Float64)"
+                },
+            ),
             ("input_tokens", "UInt64"),
             ("output_tokens", "UInt64"),
             ("cache_read_tokens", "UInt64"),
@@ -146169,6 +147689,8 @@ mod tests {
         let allowed: std::collections::HashSet<String> = [
             "ct_rls_alias".to_string(),
             "dst_rls_alias".to_string(),
+            "ut_rls_alias".to_string(),
+            "mv_rls_alias".to_string(),
         ]
         .into_iter()
         .collect();
@@ -146203,8 +147725,9 @@ mod tests {
         )
         .unwrap();
 
-        // Direct query: FROM column aliases rename (tenant, v) -> (z, tenant) before RLS
-        // evaluates `tenant = 'acme'`, so row 2 ('beta', 'acme') is kept and row 1 is filtered.
+        // Direct (level-3) query: RLS evaluates `tenant = 'acme'` on stored columns BEFORE
+        // FROM column aliases rename (tenant, v) -> (z, tenant), so only row 1 ('acme', 'x') is
+        // visible and row 2 ('beta', 'acme') is filtered out.
         let direct = db
             .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
             .unwrap();
@@ -146212,8 +147735,52 @@ mod tests {
         assert_eq!(
             direct.rows,
             vec![vec![
-                JsonValue::String("beta".into()),
                 JsonValue::String("acme".into()),
+                JsonValue::String("x".into()),
+            ]]
+        );
+
+        // Also verify pre-rename RLS on a relational user table and a snapshot materialized view:
+        // authorized owners keep their renamed rows, while cross-tenant rows with matching aliased
+        // values are denied.
+        db.query("CREATE TABLE ut_rls_alias (tenant TEXT, v TEXT)").unwrap();
+        db.query("INSERT INTO ut_rls_alias VALUES ('acme', 'u_ok'), ('beta', 'acme')").unwrap();
+        db.query("CREATE TABLE ct_mv_src (tenant String, v String) ENGINE = MergeTree ORDER BY tenant")
+            .unwrap();
+        db.query("INSERT INTO ct_mv_src VALUES ('acme', 'x'), ('beta', 'acme')").unwrap();
+        db.query("CREATE MATERIALIZED VIEW mv_rls_alias AS SELECT tenant, v FROM ct_mv_src")
+            .unwrap();
+        for tbl in ["ut_rls_alias", "mv_rls_alias"] {
+            db.create_policy(RlsPolicy {
+                policy_name: format!("p_{tbl}_tenant"),
+                table_name: tbl.into(),
+                role_name: "r_ct_alias".into(),
+                filter_column: "tenant".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+        }
+        let ut_direct = db
+            .query_as_role("SELECT * FROM ut_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+            .unwrap();
+        assert_eq!(ut_direct.columns, vec!["z", "tenant"]);
+        assert_eq!(
+            ut_direct.rows,
+            vec![vec![
+                JsonValue::String("acme".into()),
+                JsonValue::String("u_ok".into()),
+            ]]
+        );
+        let mv_direct = db
+            .query_as_role("SELECT * FROM mv_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+            .unwrap();
+        assert_eq!(mv_direct.columns, vec!["z", "tenant"]);
+        assert_eq!(
+            mv_direct.rows,
+            vec![vec![
+                JsonValue::String("acme".into()),
+                JsonValue::String("x".into()),
             ]]
         );
 
@@ -146227,15 +147794,30 @@ mod tests {
             "expected InvalidArgument for alias-count mismatch, got {mismatch:?}"
         );
 
-        // Level-1 replicated apply preserves exact post-rename RLS semantics for both SELECT
-        // and DML subqueries.
+        // Level-1 and level-2 replicated apply preserve legacy post-rename RLS semantics for
+        // SELECT and DML subqueries during rolling upgrades.
+        let expected_legacy = vec![vec![
+            JsonValue::String("beta".into()),
+            JsonValue::String("acme".into()),
+        ]];
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 781, || {
+            for lvl in [APPLY_LEVEL_MIN, 2] {
+                let _level = ApplyLevelScope::enter(lvl);
+                let sel = db
+                    .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+                    .unwrap();
+                assert_eq!(sel.columns, vec!["z", "tenant"]);
+                assert_eq!(sel.rows, expected_legacy, "level-{lvl} custom table parity");
+                let ut_sel = db
+                    .query_as_role("SELECT * FROM ut_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+                    .unwrap();
+                assert_eq!(ut_sel.rows, expected_legacy, "level-{lvl} user table parity");
+                let mv_sel = db
+                    .query_as_role("SELECT * FROM mv_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+                    .unwrap();
+                assert_eq!(mv_sel.rows, expected_legacy, "level-{lvl} snapshot MV parity");
+            }
             let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
-            let l1_sel = db
-                .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
-                .unwrap();
-            assert_eq!(l1_sel.columns, vec!["z", "tenant"]);
-            assert_eq!(l1_sel.rows, direct.rows);
 
             db.query_as_role(
                 "DELETE FROM dst_rls_alias WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_rls_alias AS x(z, tenant)) AS s)",
@@ -146251,6 +147833,36 @@ mod tests {
             "level-1 replicated DELETE using aliased custom-table RLS must match dev and delete 'acme'"
         );
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_level3_alter_table_delete_preserves_large_u64_array_rows() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let dir = test_temp_dir("rep_l3_alter_delete_u64_arr");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE docs_rep_u64 (id UInt64, ids Array(UInt64)) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO docs_rep_u64 VALUES (1, [14695981039346656037, 7]), (2, [42])",
+        )
+        .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 902, || {
+            let _lvl3 = ApplyLevelScope::enter(3);
+            db.query("ALTER TABLE docs_rep_u64 DELETE WHERE NOT has(ids, 14695981039346656037)")
+                .unwrap();
+            db.query("ALTER TABLE docs_rep_u64 DELETE WHERE NOT has(ids, '7')")
+                .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT id FROM docs_rep_u64 ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "replicated level-3 ALTER TABLE DELETE WHERE NOT has(...) must keep row 1"
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -146299,6 +147911,7 @@ mod tests {
 
             let allowed: std::collections::HashSet<String> = [
                 "ct_fixed_rls".to_string(),
+                "ct_fixed_rls_l3".to_string(),
                 "dst_fixed_rls".to_string(),
             ]
             .into_iter()
@@ -146349,26 +147962,61 @@ mod tests {
             "expected ResourceExhausted for admin scan, got {admin_err:?}"
         );
 
-        // Direct query: fixed-schema aliased RLS runs `row_satisfies_rls_aliased` in-scan before
-        // memory reservation, returning the 2 visible rows without tripping the 64 KiB budget.
+        // Direct (level-3) query on a second table where 1,000 big hidden rows have
+        // `tenant='beta', v='acme'` and 2 small visible rows have `tenant='acme', v='other'`:
+        // pre-rename RLS filters the 1,000 hidden rows in-scan BEFORE memory reservation and
+        // returns only the 2 authorized rows with renamed columns.
+        db.query(
+            "CREATE TABLE ct_fixed_rls_l3 (tenant String, v String, payload String)              ENGINE = MergeTree ORDER BY tenant SETTINGS allow_extra_columns = 0",
+        )
+        .unwrap();
+        {
+            let pad = "x".repeat(512);
+            let mut batch_l3 = Vec::with_capacity(1_002);
+            for i in 0..1_000i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("beta".into()));
+                row.insert("v".into(), JsonValue::String("acme".into()));
+                row.insert("payload".into(), JsonValue::String(format!("h-{i:04}:{pad}")));
+                batch_l3.push(row);
+            }
+            for i in 0..2i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("acme".into()));
+                row.insert("v".into(), JsonValue::String("other".into()));
+                row.insert("payload".into(), JsonValue::String(format!("ok-{i}")));
+                batch_l3.push(row);
+            }
+            db.custom_tables().insert_rows("ct_fixed_rls_l3", batch_l3).unwrap();
+            db.custom_tables().flush_table("ct_fixed_rls_l3").unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: "p_fixed_rls_l3_tenant".into(),
+                table_name: "ct_fixed_rls_l3".into(),
+                role_name: "r_fixed_rls".into(),
+                filter_column: "tenant".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+        }
         let direct = db
             .query_as_role(
-                "SELECT * FROM ct_fixed_rls AS x(z, tenant, payload) ORDER BY payload",
+                "SELECT * FROM ct_fixed_rls_l3 AS x(z, tenant, payload) ORDER BY payload",
                 Some("r_fixed_rls"),
             )
-            .expect("fixed-schema aliased RLS must filter hidden rows before charging budget");
+            .expect("fixed-schema pre-rename RLS must filter hidden rows before charging budget");
         assert_eq!(direct.columns, vec!["z", "tenant", "payload"]);
         assert_eq!(
             direct.rows,
             vec![
                 vec![
-                    JsonValue::String("beta".into()),
                     JsonValue::String("acme".into()),
+                    JsonValue::String("other".into()),
                     JsonValue::String("ok-0".into()),
                 ],
                 vec![
-                    JsonValue::String("beta".into()),
                     JsonValue::String("acme".into()),
+                    JsonValue::String("other".into()),
                     JsonValue::String("ok-1".into()),
                 ],
             ]
@@ -146385,7 +148033,20 @@ mod tests {
             "expected InvalidArgument for fixed-schema alias-count mismatch, got {mismatch:?}"
         );
 
-        // Level-1 replicated apply produces the exact same visible aliased rows and DML result.
+        // Level-1 replicated apply preserves legacy post-rename in-scan filtering on `ct_fixed_rls`
+        // before budget and exact DML semantics.
+        let expected_l1_rows = vec![
+            vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("ok-0".into()),
+            ],
+            vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("ok-1".into()),
+            ],
+        ];
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 782, || {
             let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
             let l1 = db
@@ -146394,8 +148055,8 @@ mod tests {
                     Some("r_fixed_rls"),
                 )
                 .unwrap();
-            assert_eq!(l1.columns, direct.columns);
-            assert_eq!(l1.rows, direct.rows);
+            assert_eq!(l1.columns, vec!["z", "tenant", "payload"]);
+            assert_eq!(l1.rows, expected_l1_rows);
 
             db.query_as_role(
                 "DELETE FROM dst_fixed_rls WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_fixed_rls AS x(z, tenant, payload)) AS s)",

@@ -2003,6 +2003,7 @@ impl DbInner {
     #[inline]
     pub(crate) fn use_durable_lww_tombstones(&self) -> bool {
         self.durable_lww_tombstones.load(Ordering::Acquire)
+            && !crate::cluster::apply_level::durable_lww_tombstones_suppressed()
             && crate::cluster::apply_level::apply_semantics_at_least(
                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES,
             )
@@ -2808,6 +2809,8 @@ pub(crate) struct RawImageOwner {
     pub timestamp_ns: Option<u64>,
     /// Tenant and policy attributes stamped onto the resulting `MediaAsset` row.
     pub attributes: BTreeMap<String, JsonValue>,
+    /// Server-stamped row-level security metadata carried outside `attributes`.
+    pub rls_stamp: Option<BTreeMap<String, JsonValue>>,
 }
 
 impl RawImageOwner {
@@ -2873,6 +2876,7 @@ impl RawImageOwner {
             caption: String::new(),
             storage_tier: "HOT".into(),
             attributes: self.attributes.clone(),
+            rls_stamp: self.rls_stamp.clone(),
         }
     }
 }
@@ -7072,8 +7076,8 @@ impl TrajectDb {
                     eval_lsm.put_memory(&m)?;
                 }
                 WalRecordType::SensorFrame => {
-                    let (f, nan_positional) = SensorFrame::decode_bin_with_marker(&entry.payload)?;
-                    eval_lsm.put_sensor_frame_with_marker(&f, nan_positional)?;
+                    let (f, mode) = SensorFrame::decode_bin_with_marker(&entry.payload)?;
+                    eval_lsm.put_sensor_frame_with_marker(&f, mode)?;
                 }
                 WalRecordType::PlanGraph => {
                     let p = PlanGraph::decode_bin(&entry.payload)?;
@@ -8241,11 +8245,12 @@ impl TrajectDb {
             || mv_replay_invalidated_spans
             || columnar.has_deferred_gdpr_purges()
             || mv_catalog.has_legacy_invalidated_spans()?;
-        // Open-time WAL replay must honour the database's recorded Multi-Raft apply level ONLY for
-        // equal-version live replacement and global MV retraction, without entering a broad
-        // `ApplyLevelScope` that would flip unrelated level-2 gates away from dev's replay rules.
+        // Open-time view catch-up must honour the shard's persisted Multi-Raft apply level so a
+        // level-2 shard does not replay WAL spans into MVs/rollups under level-3 rules on restart.
         let _legacy_eqver_view_replay_guard =
             crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(!allow_replay_eqver);
+        let _replay_view_apply_scope = replay_apply_level
+            .map(crate::cluster::apply_level::ApplyLevelScope::enter);
         let replay_ingest_flags = IngestPrepFlags {
             enable_pii_redaction: config.enable_pii_redaction,
             auto_cost_estimation: config.auto_cost_estimation,
@@ -8345,6 +8350,7 @@ impl TrajectDb {
                 }
             }
         }
+        drop(_replay_view_apply_scope);
         drop(_legacy_eqver_view_replay_guard);
 
         let cached_triggers = eval_lsm.all_triggers().unwrap_or_default();
@@ -9419,6 +9425,8 @@ impl TrajectDb {
             // recovery. This reader's snapshot may predate the manifest commit.
             opened.mv_catalog.set_span_rebuild_pending(true);
         } else if rebuild_views {
+            let _rebuild_apply_scope = replay_apply_level
+                .map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let (_gate, db) = opened.quiesce_bg_flush_and_lock_write()?;
             opened.mv_catalog.set_span_rebuild_pending(pending_rebuild);
             opened.begin_span_view_rebuild(&db)?;
@@ -9566,16 +9574,20 @@ impl TrajectDb {
         // Rollup views whose saved totals miss pruned write-ahead log, or whose earlier
         // rebuild failed, are rebuilt from stored spans now. A failure keeps their reads
         // refused, and the next open retries.
-        if !opened.read_only
-            && opened.rollup_engine.has_views_needing_rebuild()
-            && let Err(e) = opened.rebuild_rollup_views()
         {
-            eprintln!("[trajectdb] rollup view rebuild at open failed; its reads stay refused: {e}");
-        }
-        // Stateless S3 mode has no write-ahead log: rollups catch up from the committed
-        // segments their restored checkpoint does not hold.
-        if opened.is_stateless_s3() {
-            opened.recover_stateless_rollups_at_open();
+            let _open_rollup_apply_scope = replay_apply_level
+                .map(crate::cluster::apply_level::ApplyLevelScope::enter);
+            if !opened.read_only
+                && opened.rollup_engine.has_views_needing_rebuild()
+                && let Err(e) = opened.rebuild_rollup_views()
+            {
+                eprintln!("[trajectdb] rollup view rebuild at open failed; its reads stay refused: {e}");
+            }
+            // Stateless S3 mode has no write-ahead log: rollups catch up from the committed
+            // segments their restored checkpoint does not hold.
+            if opened.is_stateless_s3() {
+                opened.recover_stateless_rollups_at_open();
+            }
         }
         if rebuild_stale_sketches_after_open || rebuild_partitions_after_open {
             // Replace a vector index written under another sketch input rule or before
@@ -15738,10 +15750,12 @@ impl TrajectDb {
         // epochs during snapshot/rebalance `StoredRow` imports, and keeping level-1 replicated
         // apply free of `__trajectdb_write_epoch`) so `ALTER TABLE spans CLEAR COLUMN` masks
         // strictly by write order rather than span `start_ns`/`end_ns`.
-        if source != SpanWriteSource::StoredRow
-            && !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH,
-            )
+        if !matches!(
+            source,
+            SpanWriteSource::StoredRow | SpanWriteSource::SnapshotBulk
+        ) && !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH,
+        )
         {
             let clear_epoch = self.write_epoch_for_current_apply();
             for sp in &mut prepared_spans {
@@ -19441,16 +19455,27 @@ impl TrajectDb {
             let all_views = build_rl_views(&spans, &scores, &sigs, &db.merkle);
 
             let contam_ids: HashSet<TraceId> = if let Some(ds_name) = exclude_eval_dataset {
-                check_contamination_on_views_inner(
+                let report = check_contamination_on_views_inner(
                     &db,
+                    &spans,
                     &all_views,
                     ds_name,
                     contamination_threshold,
                     canaries,
-                )?
-                .into_iter()
-                .filter_map(|m| TraceId::parse_flexible(&m.candidate_id).ok())
-                .collect()
+                )?;
+                if let Some(first) = report.unchecked_items.first() {
+                    return Err(DbError::Corruption(format!(
+                        "contamination gate cannot verify RL export against dataset '{ds_name}': {} benchmark item(s) could not be checked (first item '{}' reason '{}')",
+                        report.unchecked_items.len(),
+                        first.item_id,
+                        first.reason
+                    )));
+                }
+                report
+                    .matches
+                    .into_iter()
+                    .filter_map(|m| TraceId::parse_flexible(&m.candidate_id).ok())
+                    .collect()
             } else if !canaries.is_empty() {
                 let mut idx = ContaminationIndex::new(5);
                 for c in canaries {
@@ -19689,6 +19714,19 @@ impl TrajectDb {
         threshold: f64,
         canaries: &[String],
     ) -> Result<Vec<ContaminationMatch>> {
+        Ok(self
+            .check_dataset_contamination_report(benchmark_dataset_name, threshold, canaries)?
+            .matches)
+    }
+
+    /// Scan all traces against a held-out evaluation benchmark dataset + optional canary strings,
+    /// returning both matches and any benchmark items whose text could not be resolved or indexed.
+    pub fn check_dataset_contamination_report(
+        &self,
+        benchmark_dataset_name: &str,
+        threshold: f64,
+        canaries: &[String],
+    ) -> Result<crate::eval::contamination::ContaminationReport> {
         let spans = self.scan_spans_bounded(&SpanScanFilter::default())?;
         let db = self
             .inner
@@ -19697,7 +19735,14 @@ impl TrajectDb {
         let scores = db.eval_lsm.all_scores()?;
         let sigs = db.eval_lsm.all_rl_signals()?;
         let views = build_rl_views(&spans, &scores, &sigs, &db.merkle);
-        check_contamination_on_views_inner(&db, &views, benchmark_dataset_name, threshold, canaries)
+        check_contamination_on_views_inner(
+            &db,
+            &spans,
+            &views,
+            benchmark_dataset_name,
+            threshold,
+            canaries,
+        )
     }
 
     // ---- Bi-Temporal Agent Cognitive Memory API ----
@@ -20354,7 +20399,8 @@ impl TrajectDb {
                     if matched {
                         db.event_bus.publish(
                             &trig.notify_channel,
-                            turn.to_json().to_canonical_string(),
+                            crate::model::ids::strip_internal_rls_stamp_from_json(turn.to_json())
+                                .to_canonical_string(),
                         );
                     }
                 }
@@ -30103,11 +30149,9 @@ impl TrajectDb {
                     }
                 }
                 WalRecordType::SensorFrame => {
-                    if let Ok((f, nan_positional)) =
-                        SensorFrame::decode_bin_with_marker(&entry.payload)
-                    {
+                    if let Ok((f, mode)) = SensorFrame::decode_bin_with_marker(&entry.payload) {
                         db.wal.append(WalRecordType::SensorFrame, &entry.payload)?;
-                        db.eval_lsm.put_sensor_frame_with_marker(&f, nan_positional)?;
+                        db.eval_lsm.put_sensor_frame_with_marker(&f, mode)?;
                         if db.merkle.needs_reference_tracking() {
                             for hash in f.modal_blob_refs.values() {
                                 db.merkle.reference_payload(hash);
@@ -34194,6 +34238,13 @@ impl TrajectDb {
             "SELECT score_id, trace_id FROM annotations WHERE {} ORDER BY created_ns DESC LIMIT {cap}",
             clauses.join(" AND ")
         );
+        let deadline = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .config
+            .max_query_ms
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
         let qr = self.query_as_role_with_rebalance_filter(&sql, role, exclude)?;
         let mut allowed_by_trace: HashMap<TraceId, HashSet<String>> = HashMap::new();
         for row in qr.rows {
@@ -34217,6 +34268,13 @@ impl TrajectDb {
         }
         let mut out: Vec<EvalScore> = Vec::new();
         for (tid, allowed_ids) in allowed_by_trace {
+            if let Some(dl) = deadline
+                && std::time::Instant::now() >= dl
+            {
+                return Err(DbError::Timeout(
+                    "annotation listing exceeded configured query deadline".into(),
+                ));
+            }
             let db = self
                 .inner
                 .read()
@@ -34227,7 +34285,7 @@ impl TrajectDb {
                 annotator: annotator.map(|s| s.to_string()),
                 ..Default::default()
             };
-            let trace_scores = db.eval_lsm.query_scores_filtered(&filter)?;
+            let trace_scores = db.eval_lsm.query_scores_filtered_until(&filter, deadline)?;
             drop(db);
             for s in trace_scores {
                 if allowed_ids.contains(&s.score_id) {
@@ -39344,10 +39402,12 @@ impl TrajectDb {
             // covered segments: it saves and publishes the snapshot after its guards drop.
             let mut late_publish = false;
             if !spans_to_commit.is_empty() {
-                let stamp_epoch = source != SpanWriteSource::StoredRow
-                    && !crate::cluster::apply_level::replicated_apply_below(
-                        crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH,
-                    );
+                let stamp_epoch = !matches!(
+                    source,
+                    SpanWriteSource::StoredRow | SpanWriteSource::SnapshotBulk
+                ) && !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH,
+                );
                 let clear_epoch = if stamp_epoch {
                     self.write_epoch_for_current_apply()
                 } else {
@@ -49689,13 +49749,103 @@ pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result
     Ok(out)
 }
 
+fn extract_promoted_benchmark_text(
+    source_spans: &[Span],
+    merkle: &MerkleDagStore,
+) -> (String, bool) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen_msgs: HashSet<String> = HashSet::new();
+    let mut unreadable = false;
+
+    // Task prompt text: collect user/human turns across prompt-bearing spans while excluding
+    // shared system/developer prompts so unrelated tasks sharing an agent system prompt are not
+    // falsely flagged. If no user/human message exists in a span's messages, fall back to the
+    // last non-system message.
+    for sp in source_spans {
+        let msgs_opt = if !sp.input_messages.is_empty() {
+            Some(sp.input_messages.clone())
+        } else if let Some(h) = sp.context_dag_head {
+            match merkle.reconstruct_messages(h) {
+                Ok(msgs) => Some(msgs),
+                Err(_) => {
+                    unreadable = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(msgs) = msgs_opt {
+            let mut found_user = false;
+            for m in &msgs {
+                let role = m.role.trim().to_ascii_lowercase();
+                if matches!(role.as_str(), "user" | "human") {
+                    let content = m.content.trim();
+                    if !content.is_empty() {
+                        found_user = true;
+                        if seen_msgs.insert(content.to_string()) {
+                            parts.push(content.to_string());
+                        }
+                    }
+                }
+            }
+            if !found_user
+                && let Some(last_non_sys) = msgs.iter().rev().find(|m| {
+                    let role = m.role.trim().to_ascii_lowercase();
+                    !matches!(role.as_str(), "system" | "developer") && !m.content.trim().is_empty()
+                })
+            {
+                let content = last_non_sys.content.trim();
+                if seen_msgs.insert(content.to_string()) {
+                    parts.push(content.to_string());
+                }
+            }
+        }
+
+        if !sp.tool_args.trim().is_empty() {
+            parts.push(sp.tool_args.clone());
+        } else if let Some(h) = sp.tool_args_ref {
+            match merkle.read_blob(h).ok().and_then(|b| String::from_utf8(b).ok()) {
+                Some(txt) if !txt.trim().is_empty() => parts.push(txt),
+                Some(_) => {}
+                None => unreadable = true,
+            }
+        }
+    }
+
+    // Final non-empty output across the trace.
+    for sp in source_spans.iter().rev() {
+        if !sp.output_text.trim().is_empty() {
+            parts.push(sp.output_text.clone());
+            break;
+        } else if let Some(h) = sp.output_blob_ref {
+            match merkle.read_blob(h).ok().and_then(|b| String::from_utf8(b).ok()) {
+                Some(txt) if !txt.trim().is_empty() => {
+                    parts.push(txt);
+                    break;
+                }
+                Some(_) => {}
+                None => {
+                    unreadable = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    (parts.join("\n"), unreadable)
+}
+
 pub(crate) fn check_contamination_on_views_inner(
     db: &DbInner,
+    all_spans: &[Span],
     views: &[TraceRlView],
     benchmark_dataset_name: &str,
     threshold: f64,
     canaries: &[String],
-) -> Result<Vec<ContaminationMatch>> {
+) -> Result<crate::eval::contamination::ContaminationReport> {
+    use crate::eval::contamination::{ContaminationReport, UncheckedBenchmarkItem};
+
     let ds = db
         .eval_lsm
         .get_dataset(benchmark_dataset_name, None)?
@@ -49708,22 +49858,90 @@ pub(crate) fn check_contamination_on_views_inner(
         idx.add_canary(c.clone());
     }
     let mut benchmark_traces: HashMap<TraceId, String> = HashMap::new();
+    let mut unchecked_items: Vec<UncheckedBenchmarkItem> = Vec::new();
     for item in &ds.items {
         if let Some(tid) = item.source_trace_id {
             benchmark_traces.insert(tid, item.item_id.clone());
         }
-        let mut text = item
-            .input
+        let inline_input = item.input.as_ref().filter(|j| !matches!(j, JsonValue::Null));
+        let inline_expected = item
+            .expected
             .as_ref()
-            .map(|j| j.to_canonical_string())
-            .unwrap_or_default();
-        if let Some(ref exp) = item.expected {
-            if !text.is_empty() {
-                text.push(' ');
+            .filter(|j| !matches!(j, JsonValue::Null));
+        let has_inline = inline_input.is_some() || inline_expected.is_some();
+        if has_inline {
+            let mut text = inline_input
+                .map(|j| j.to_canonical_string())
+                .unwrap_or_default();
+            if let Some(exp) = inline_expected {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&exp.to_canonical_string());
             }
-            text.push_str(&exp.to_canonical_string());
+            if !idx.add_benchmark_item_checked(&item.item_id, &text) {
+                unchecked_items.push(UncheckedBenchmarkItem {
+                    item_id: item.item_id.clone(),
+                    source_trace_id: item.source_trace_id.map(|t| t.to_hex()),
+                    reason: "no_indexable_text".into(),
+                });
+            }
+        } else if let Some(tid) = item.source_trace_id {
+            let loaded = match load_trace_spans_inner(db, &tid) {
+                Ok(mut sps) => {
+                    if sps.is_empty() {
+                        sps = all_spans
+                            .iter()
+                            .filter(|s| s.trace_id == tid)
+                            .cloned()
+                            .collect();
+                        sps.sort_by_key(|a| (a.start_ns, a.step_index));
+                    }
+                    Ok(sps)
+                }
+                Err(_) => Err(()),
+            };
+            match loaded {
+                Err(()) => {
+                    unchecked_items.push(UncheckedBenchmarkItem {
+                        item_id: item.item_id.clone(),
+                        source_trace_id: Some(tid.to_hex()),
+                        reason: "source_trace_unreadable".into(),
+                    });
+                }
+                Ok(source_spans) if source_spans.is_empty() => {
+                    unchecked_items.push(UncheckedBenchmarkItem {
+                        item_id: item.item_id.clone(),
+                        source_trace_id: Some(tid.to_hex()),
+                        reason: "source_trace_not_found".into(),
+                    });
+                }
+                Ok(source_spans) => {
+                    let (text, unreadable) =
+                        extract_promoted_benchmark_text(&source_spans, &db.merkle);
+                    let indexed = idx.add_benchmark_item_checked(&item.item_id, &text);
+                    if unreadable {
+                        unchecked_items.push(UncheckedBenchmarkItem {
+                            item_id: item.item_id.clone(),
+                            source_trace_id: Some(tid.to_hex()),
+                            reason: "source_trace_unreadable".into(),
+                        });
+                    } else if !indexed {
+                        unchecked_items.push(UncheckedBenchmarkItem {
+                            item_id: item.item_id.clone(),
+                            source_trace_id: Some(tid.to_hex()),
+                            reason: "no_indexable_text".into(),
+                        });
+                    }
+                }
+            }
+        } else {
+            unchecked_items.push(UncheckedBenchmarkItem {
+                item_id: item.item_id.clone(),
+                source_trace_id: None,
+                reason: "no_indexable_text".into(),
+            });
         }
-        idx.add_benchmark_item(&item.item_id, &text);
     }
 
     let mut hits = Vec::new();
@@ -49759,7 +49977,10 @@ pub(crate) fn check_contamination_on_views_inner(
             hits.push(m);
         }
     }
-    Ok(hits)
+    Ok(ContaminationReport {
+        matches: hits,
+        unchecked_items,
+    })
 }
 
 /// Pruned, streaming row-group span scan filter (replaces the old unbounded full-DB loader!).
@@ -52639,7 +52860,7 @@ fn spatial_entry_to_json(e: &Spatial4DEntry, distance_m: Option<f64>) -> JsonVal
 
 fn is_reserved_mcap_attr_key(k: &str) -> bool {
     let low = k.trim().to_ascii_lowercase();
-    low.is_empty()
+    if low.is_empty()
         || low.starts_with("__tdb_")
         || low.starts_with("_lww_")
         || low.starts_with("_peerdb_")
@@ -52655,6 +52876,16 @@ fn is_reserved_mcap_attr_key(k: &str) -> bool {
         )
         || crate::model::ids::is_internal_raw_id_attr(&low)
         || crate::model::ids::is_internal_raw_id_attr(k)
+    {
+        return true;
+    }
+    if !crate::cluster::apply_level::legacy_linked_rls_stamped_rows_active() {
+        return low.starts_with("__trajectdb_")
+            || matches!(low.as_str(), "user_id" | "end_user_id" | "agent_name")
+            || crate::model::ids::is_hidden_span_attr(&low)
+            || crate::model::ids::is_hidden_span_attr(k);
+    }
+    false
 }
 
 fn sanitize_mcap_json_value(v: JsonValue) -> Option<JsonValue> {
@@ -56165,6 +56396,25 @@ impl TrajectDb {
         max_skew_ns: u64,
         trace_id: Option<TraceId>,
     ) -> Result<JsonValue> {
+        self.ingest_mcap_bytes_with_trace_id_and_rls(
+            mcap_bytes,
+            tenant_id,
+            master_channel,
+            max_skew_ns,
+            trace_id,
+            &[],
+        )
+    }
+
+    pub(crate) fn ingest_mcap_bytes_with_trace_id_and_rls(
+        &self,
+        mcap_bytes: &[u8],
+        tenant_id: &str,
+        master_channel: Option<&str>,
+        max_skew_ns: u64,
+        trace_id: Option<TraceId>,
+        rls_preds: &[(String, String)],
+    ) -> Result<JsonValue> {
         self.ensure_writable()?;
         const MAX_INGEST_MCAP_FRAMES: usize = 100_000;
         let tenant = tenant_id.trim();
@@ -56234,11 +56484,33 @@ impl TrajectDb {
             for sample in synced_frame.sensors.values() {
                 extract_mcap_json_metrics(&sample.payload, &mut sf.attributes);
             }
-            // Stamp authoritative tenant_id / project_id strictly AFTER extracting untrusted MCAP JSON (RT3-01)!
+            // Stamp authoritative tenant/RLS metadata strictly AFTER extracting untrusted MCAP JSON.
+            let stamp_rls_level3 =
+                !crate::cluster::apply_level::legacy_linked_rls_stamped_rows_active();
             sf.attributes
                 .insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
             sf.attributes
                 .insert("project_id".into(), JsonValue::String(tenant.to_string()));
+            if stamp_rls_level3 {
+                let mut rls_stamp = BTreeMap::new();
+                if rls_preds.is_empty() {
+                    if !tenant.is_empty() {
+                        rls_stamp.insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
+                        rls_stamp.insert("project_id".into(), JsonValue::String(tenant.to_string()));
+                    }
+                } else {
+                    for (col, expected) in rls_preds {
+                        sf.attributes
+                            .retain(|k, _| !k.eq_ignore_ascii_case(col) || k == col);
+                        sf.attributes
+                            .insert(col.clone(), JsonValue::String(expected.clone()));
+                        rls_stamp.insert(col.clone(), JsonValue::String(expected.clone()));
+                    }
+                }
+                if !rls_stamp.is_empty() {
+                    sf.rls_stamp = Some(rls_stamp);
+                }
+            }
             if sf
                 .attributes
                 .get("human_disengagement")
@@ -56272,6 +56544,15 @@ impl TrajectDb {
             sp.start_ns = synced_frame.master_timestamp_ns;
             sp.end_ns = synced_frame.master_timestamp_ns;
             sp.attributes = sf.attributes.clone();
+            if stamp_rls_level3 {
+                for (col, expected) in rls_preds {
+                    if col.eq_ignore_ascii_case("user_id") && sp.user_id.is_empty() {
+                        sp.user_id = expected.clone();
+                    } else if col.eq_ignore_ascii_case("agent_name") && sp.agent_name.is_empty() {
+                        sp.agent_name = expected.clone();
+                    }
+                }
+            }
             sp.attributes
                 .insert("episode_id".into(), JsonValue::String(episode_id.clone()));
             if let Some(ttc) = sp
@@ -57905,6 +58186,41 @@ impl TrajectDb {
         skip_zero_variance: bool,
         cursor_token: Option<&str>,
     ) -> Result<(Vec<GrpoMicroBatch>, Option<String>)> {
+        let (batches, next_cursor, _has_more) = self.stream_grpo_batches_paged(
+            tenant_id,
+            rank,
+            world_size,
+            batch_size,
+            epoch,
+            seed,
+            min_group_size,
+            min_policy_version,
+            skip_zero_variance,
+            cursor_token,
+            None,
+            None,
+        )?;
+        Ok((batches, next_cursor))
+    }
+
+    /// Stream one bounded page of tenant-isolated GRPO micro-batches for `(rank, world_size, epoch, seed)`
+    /// capped by `max_batches` and/or `max_wire_bytes`, returning `(batches, next_cursor, has_more)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_grpo_batches_paged(
+        &self,
+        tenant_id: &str,
+        rank: usize,
+        world_size: usize,
+        batch_size: usize,
+        epoch: u64,
+        seed: u64,
+        min_group_size: usize,
+        min_policy_version: u64,
+        skip_zero_variance: bool,
+        cursor_token: Option<&str>,
+        max_batches: Option<usize>,
+        max_wire_bytes: Option<usize>,
+    ) -> Result<(Vec<GrpoMicroBatch>, Option<String>, bool)> {
         let tenant = validate_store_label("tenant_id", tenant_id)?;
         let rank_u32 = u32::try_from(rank)
             .map_err(|_| DbError::InvalidArgument(format!("rank {rank} exceeds u32::MAX")))?;
@@ -57922,7 +58238,7 @@ impl TrajectDb {
             .with_skip_zero_variance_groups(skip_zero_variance)
             .with_cursor_signing_key(cursor_key);
 
-        let (batches, _stats) = {
+        let (batches, _stats, has_more) = {
             let stores = self
                 .training_stores
                 .read()
@@ -57961,9 +58277,17 @@ impl TrajectDb {
                         seed
                     )));
                 }
-                sampler.resume_rank_batches(&cfg, &decoded)?
+                sampler.resume_rank_batches_paged(&cfg, &decoded, max_batches, max_wire_bytes)?
             } else {
-                sampler.sample_rank_batches(&cfg, rank_u32, world_u32, epoch, seed)?
+                sampler.sample_rank_batches_paged(
+                    &cfg,
+                    rank_u32,
+                    world_u32,
+                    epoch,
+                    seed,
+                    max_batches,
+                    max_wire_bytes,
+                )?
             }
         };
 
@@ -57976,7 +58300,7 @@ impl TrajectDb {
                 .total_grpo_batches_streamed
                 .saturating_add(batches.len() as u64);
         }
-        Ok((batches, next_cursor))
+        Ok((batches, next_cursor, has_more))
     }
 
     /// Return live PER SumTree and GRPO distributed stream sampler telemetry scoped to `tenant_id`.
@@ -58511,8 +58835,10 @@ fn spans_logically_equal(
     match cost_mode {
         CostCompareMode::Standalone => {
             let mut inc_c = incoming.cost_usd;
-            if source != SpanWriteSource::StoredRow
-                && flags.auto_cost_estimation
+            if !matches!(
+                source,
+                SpanWriteSource::StoredRow | SpanWriteSource::SnapshotBulk
+            ) && flags.auto_cost_estimation
                 && inc_c == 0.0
                 && !incoming.model.is_empty()
                 && !incoming.is_lww_deleted()
@@ -59633,6 +59959,22 @@ impl RollupBackfillRunner {
     }
 
     fn run_background(
+        self,
+        fill: RollupBackfill,
+        source: RollupFillSource,
+        misses_cold: bool,
+        coord: Arc<RollupBgFillCoordinator>,
+        apply_ctx: crate::cluster::apply_level::ApplyContextSnapshot,
+        worker_ctx: crate::cluster::apply_level::WorkerApplyContext,
+    ) {
+        crate::cluster::apply_level::with_worker_apply_context(worker_ctx, || {
+            crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                self.run_background_inner(fill, source, misses_cold, coord);
+            });
+        });
+    }
+
+    fn run_background_inner(
         self,
         fill: RollupBackfill,
         source: RollupFillSource,
@@ -60957,6 +61299,8 @@ impl TrajectDb {
             coord.begin(&key);
             let runner = self.rollup_backfill_runner();
             let coord_for_worker = Arc::clone(&coord);
+            let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+            let worker_ctx = crate::cluster::apply_level::capture_worker_apply_context();
             let thread_name = format!("tdb-rollup-fill-{}", fill.name());
             let slot = Arc::new(Mutex::new(Some((runner, fill, source, coord_for_worker))));
             let worker_slot = Arc::clone(&slot);
@@ -60967,7 +61311,14 @@ impl TrajectDb {
                         && let Some((runner, fill, source, coord_for_worker)) = guard.take()
                     {
                         drop(guard);
-                        runner.run_background(fill, source, misses_cold, coord_for_worker);
+                        runner.run_background(
+                            fill,
+                            source,
+                            misses_cold,
+                            coord_for_worker,
+                            apply_ctx,
+                            worker_ctx,
+                        );
                     }
                 })
             {
@@ -60985,7 +61336,14 @@ impl TrajectDb {
                         && let Some((runner, fill, source, coord_for_worker)) = guard.take()
                     {
                         drop(guard);
-                        runner.run_background(fill, source, misses_cold, coord_for_worker);
+                        runner.run_background(
+                            fill,
+                            source,
+                            misses_cold,
+                            coord_for_worker,
+                            apply_ctx,
+                            worker_ctx,
+                        );
                     } else {
                         coord.finish(&key);
                     }
@@ -65212,6 +65570,7 @@ mod tests {
                         prediction_error: 0.0,
                     }],
                     created_ns: now,
+                    rls_stamp: None,
                 })?;
                 db.put_dataset(DatasetSnapshot {
                     name: "ds".into(),
@@ -65658,6 +66017,7 @@ mod tests {
                 prediction_error: 0.0,
             }],
             created_ns: now,
+            rls_stamp: None,
         })?;
         db.put_dataset(DatasetSnapshot {
             name: "s3_atomic_ds".into(),
@@ -65883,6 +66243,7 @@ mod tests {
                     prediction_error: 0.0,
                 }],
                 created_ns: FUTURE_NS,
+                rls_stamp: None,
             })?;
             db.put_dataset(DatasetSnapshot {
                 name: "pc_ds".into(),
@@ -66174,6 +66535,7 @@ mod tests {
                     prediction_error: 0.0,
                 }],
                 created_ns: now,
+                rls_stamp: None,
             })?;
             db.put_rl_signal(RlSignal {
                 signal_id: format!("rl-{uid}"),
@@ -75019,6 +75381,7 @@ mod tests {
                 last_keyframe_hash: None,
                 last_keyframe_dhash: None,
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             };
             db.create_media_track(make_track("pre_track_open", pre_track_trace))
                 .unwrap();
@@ -75074,6 +75437,7 @@ mod tests {
             last_keyframe_hash: None,
             last_keyframe_dhash: None,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         };
 
         // Case 1: uncached fresh trace with empty user_id/attributes must return promptly
@@ -75432,6 +75796,7 @@ mod tests {
             reward: Some(1.0),
             is_terminal: false,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         })
         .unwrap();
         assert_eq!(
@@ -76104,6 +76469,7 @@ mod tests {
                         span_id: None,
                         timestamp_ns: Some(now),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_a".into()],
                 )
@@ -76134,6 +76500,7 @@ mod tests {
                         caption: String::new(),
                         storage_tier: "hot".into(),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_a".into()],
                 )
@@ -76164,6 +76531,7 @@ mod tests {
                 last_keyframe_hash: None,
                 last_keyframe_dhash: None,
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             };
             db.create_media_track(make_track("trk_alice_unattr", alice_tid))
                 .unwrap();
@@ -76191,6 +76559,7 @@ mod tests {
                         span_id: None,
                         timestamp_ns: Some(now),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_b".into()],
                 )
@@ -76220,6 +76589,7 @@ mod tests {
                         span_id: None,
                         timestamp_ns: Some(now),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_shared".into()],
                 )
@@ -76327,6 +76697,7 @@ mod tests {
                         span_id: None,
                         timestamp_ns: Some(now),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_f".into()],
                 )
@@ -76342,6 +76713,7 @@ mod tests {
                         span_id: None,
                         timestamp_ns: Some(now),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_f".into()],
                 )

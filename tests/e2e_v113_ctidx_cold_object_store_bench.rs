@@ -441,30 +441,30 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
         "expected non-empty Timestamp column with Body+Timestamp strictly smaller than full .ctseg corpus"
     );
 
-    // 3. Q01: `hasAllTokens(Body, ['error'])` => 0 `.ctseg` GETs AND 0 `.ctidx` posting GETs (Tier-0 df only!).
+    // 3. Q01: `matchPhrase(Body, 'error')` => 0 `.ctseg` GETs AND 0 `.ctidx` posting GETs (Tier-0 df only!).
     {
         let (db, _mount_io, _) = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
         let res = db
-            .query("SELECT count() FROM otel_logs WHERE hasAllTokens(Body, ['error'])")
+            .query("SELECT count() FROM otel_logs WHERE matchPhrase(Body, 'error')")
             .unwrap();
         let io = counting.snapshot();
         assert_eq!(res.rows.len(), 1);
         assert_eq!(res.rows[0][0].as_i64(), Some(expected_error_total));
         assert_eq!(
             io.ctseg_gets, 0,
-            "Q01 hasAllTokens must hit 0 .ctseg GETs on cold ObjectStore, got {io:?}"
+            "Q01 matchPhrase must hit 0 .ctseg GETs on cold ObjectStore, got {io:?}"
         );
         assert_eq!(
             io.ctseg_bytes, 0,
-            "Q01 hasAllTokens must read 0 .ctseg bytes on cold ObjectStore, got {io:?}"
+            "Q01 matchPhrase must read 0 .ctseg bytes on cold ObjectStore, got {io:?}"
         );
         assert_eq!(
             io.ctidx_gets, 0,
-            "Q01 hasAllTokens must hit 0 .ctidx posting GETs (Tier-0 exact df only!), got {io:?}"
+            "Q01 matchPhrase must hit 0 .ctidx posting GETs (Tier-0 exact df only!), got {io:?}"
         );
         assert_eq!(
             io.ctidx_bytes, 0,
-            "Q01 hasAllTokens must read 0 .ctidx posting bytes (Tier-0 exact df only!), got {io:?}"
+            "Q01 matchPhrase must read 0 .ctidx posting bytes (Tier-0 exact df only!), got {io:?}"
         );
     }
 
@@ -512,14 +512,14 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
         );
     }
 
-    // 4. Q61: `hasAllTokens` + `GROUP BY toStartOfMinute(Timestamp)` => 0 `.ctseg` GETs.
+    // 4. Q61: `matchPhrase` + `GROUP BY toStartOfMinute(Timestamp)` => 0 `.ctseg` GETs.
     {
         let (db, _mount_io, _) = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
         let res = db
             .query(
                 "SELECT toStartOfMinute(Timestamp) AS minute, count() AS cnt \
                  FROM otel_logs \
-                 WHERE hasAllTokens(Body, ['error']) \
+                 WHERE matchPhrase(Body, 'error') \
                  GROUP BY minute ORDER BY minute",
             )
             .unwrap();
@@ -532,11 +532,11 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
         assert_eq!(got_by_min, expected_error_by_minute);
         assert_eq!(
             io.ctseg_gets, 0,
-            "Q61 hasAllTokens must hit 0 .ctseg GETs (0 bytes of Timestamp & Body!), got {io:?}"
+            "Q61 matchPhrase must hit 0 .ctseg GETs (0 bytes of Timestamp & Body!), got {io:?}"
         );
         assert_eq!(
             io.ctseg_bytes, 0,
-            "Q61 hasAllTokens must read 0 .ctseg bytes (0 bytes of Timestamp & Body!), got {io:?}"
+            "Q61 matchPhrase must read 0 .ctseg bytes (0 bytes of Timestamp & Body!), got {io:?}"
         );
     }
 

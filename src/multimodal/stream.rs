@@ -705,6 +705,8 @@ pub struct MediaTrack {
     pub last_keyframe_hash: Option<Hash256>,
     pub last_keyframe_dhash: Option<u64>,
     pub attributes: BTreeMap<String, JsonValue>,
+    /// Server-stamped row-level security metadata persisted outside `attributes`.
+    pub rls_stamp: Option<BTreeMap<String, JsonValue>>,
 }
 
 impl MediaTrack {
@@ -927,16 +929,33 @@ impl MediaTrack {
             last_keyframe_hash,
             last_keyframe_dhash,
             attributes,
+            rls_stamp: None,
         })
     }
 
     pub fn encode_bin(&self) -> Vec<u8> {
-        self.to_json().to_canonical_string().into_bytes()
+        let mut v = self.to_json();
+        if let (Some(stamp), JsonValue::Object(m)) = (&self.rls_stamp, &mut v)
+            && !stamp.is_empty()
+        {
+            m.insert(
+                crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
+                JsonValue::Object(stamp.clone()),
+            );
+        }
+        v.to_canonical_string().into_bytes()
     }
 
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
-        Self::from_json(&json::parse(s)?)
+        let v = json::parse(s)?;
+        let mut rec = Self::from_json(&v)?;
+        rec.rls_stamp = v
+            .get(crate::model::ids::ATTR_LINKED_RLS_STAMP)
+            .and_then(|x| x.as_object())
+            .filter(|m| !m.is_empty())
+            .cloned();
+        Ok(rec)
     }
 }
 
@@ -1109,6 +1128,7 @@ mod tests {
             last_keyframe_hash: None,
             last_keyframe_dhash: None,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         };
 
         // Positive control: whole-ms 16 kHz mono PCM16 slices cleanly.
@@ -1265,6 +1285,7 @@ mod tests {
             last_keyframe_hash: None,
             last_keyframe_dhash: None,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         })
         .unwrap();
         let mut alaw_bytes = vec![0xD5u8; 4_000];

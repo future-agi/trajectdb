@@ -91,6 +91,8 @@ pub struct MediaAsset {
     pub caption: String,
     pub storage_tier: String,
     pub attributes: BTreeMap<String, JsonValue>,
+    /// Server-stamped row-level security metadata persisted outside `attributes`.
+    pub rls_stamp: Option<BTreeMap<String, JsonValue>>,
 }
 
 impl MediaAsset {
@@ -242,16 +244,33 @@ impl MediaAsset {
                 .unwrap_or("HOT")
                 .to_string(),
             attributes,
+            rls_stamp: None,
         })
     }
 
     pub fn encode_bin(&self) -> Vec<u8> {
-        self.to_json().to_canonical_string().into_bytes()
+        let mut v = self.to_json();
+        if let (Some(stamp), JsonValue::Object(m)) = (&self.rls_stamp, &mut v)
+            && !stamp.is_empty()
+        {
+            m.insert(
+                crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
+                JsonValue::Object(stamp.clone()),
+            );
+        }
+        v.to_canonical_string().into_bytes()
     }
 
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
-        Self::from_json(&json::parse(s)?)
+        let v = json::parse(s)?;
+        let mut rec = Self::from_json(&v)?;
+        rec.rls_stamp = v
+            .get(crate::model::ids::ATTR_LINKED_RLS_STAMP)
+            .and_then(|x| x.as_object())
+            .filter(|m| !m.is_empty())
+            .cloned();
+        Ok(rec)
     }
 }
 
@@ -352,6 +371,8 @@ pub struct ComputerAction {
     pub latency_ms: f64,
     pub succeeded: bool,
     pub attributes: BTreeMap<String, JsonValue>,
+    /// Server-stamped row-level security metadata persisted outside `attributes`.
+    pub rls_stamp: Option<BTreeMap<String, JsonValue>>,
 }
 
 impl ComputerAction {
@@ -551,16 +572,33 @@ impl ComputerAction {
             latency_ms: v.get("latency_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
             succeeded: v.get("succeeded").and_then(|x| x.as_bool()).unwrap_or(true),
             attributes,
+            rls_stamp: None,
         })
     }
 
     pub fn encode_bin(&self) -> Vec<u8> {
-        self.to_json().to_canonical_string().into_bytes()
+        let mut v = self.to_json();
+        if let (Some(stamp), JsonValue::Object(m)) = (&self.rls_stamp, &mut v)
+            && !stamp.is_empty()
+        {
+            m.insert(
+                crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
+                JsonValue::Object(stamp.clone()),
+            );
+        }
+        v.to_canonical_string().into_bytes()
     }
 
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
-        Self::from_json(&json::parse(s)?)
+        let v = json::parse(s)?;
+        let mut rec = Self::from_json(&v)?;
+        rec.rls_stamp = v
+            .get(crate::model::ids::ATTR_LINKED_RLS_STAMP)
+            .and_then(|x| x.as_object())
+            .filter(|m| !m.is_empty())
+            .cloned();
+        Ok(rec)
     }
 }
 
@@ -669,7 +707,7 @@ pub fn reconstruct_multimodal_timeline_with_ctx(
                 vt.spoken_text
             ),
             linked_media: linked,
-            detail: vt.to_json(),
+            detail: crate::model::ids::strip_internal_rls_stamp_from_json(vt.to_json()),
         });
     }
 
@@ -700,7 +738,7 @@ pub fn reconstruct_multimodal_timeline_with_ctx(
                     extra
                 ),
                 linked_media: vec![ch.blob_hash.to_hex()],
-                detail: ch.to_json(),
+                detail: crate::model::ids::strip_internal_rls_stamp_from_json(ch.to_json()),
             });
         }
     }
@@ -766,7 +804,7 @@ pub fn reconstruct_multimodal_timeline_with_ctx(
                 if act.succeeded { "OK" } else { "FAILED" }
             ),
             linked_media: linked,
-            detail: act.to_json(),
+            detail: crate::model::ids::strip_internal_rls_stamp_from_json(act.to_json()),
         });
     }
 
@@ -792,7 +830,7 @@ pub fn reconstruct_multimodal_timeline_with_ctx(
                 extra
             ),
             linked_media: vec![m.blob_hash.to_hex()],
-            detail: m.to_json(),
+            detail: crate::model::ids::strip_internal_rls_stamp_from_json(m.to_json()),
         });
     }
 
@@ -811,7 +849,7 @@ pub fn reconstruct_multimodal_timeline_with_ctx(
                 f.safety_interlock_triggered
             ),
             linked_media: f.modal_blob_refs.values().map(|h| h.to_hex()).collect(),
-            detail: f.to_json(),
+            detail: crate::model::ids::strip_internal_rls_stamp_from_json(f.to_json()),
         });
     }
 
@@ -872,6 +910,7 @@ mod tests {
             caption: "Checkout button visible".into(),
             storage_tier: "HOT".into(),
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         };
         let click = ComputerAction {
             action_id: "clk_1".into(),
@@ -902,6 +941,7 @@ mod tests {
             latency_ms: 18.0,
             succeeded: true,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         };
 
         let tl = reconstruct_multimodal_timeline(tid, &[sp], &[click], &[shot], &[], &[], &[], &[]);

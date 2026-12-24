@@ -520,7 +520,7 @@ fn test_fix3_low_cardinality_single_get_and_exact_groupby() {
         let res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_logs \
-                 WHERE hasAnyTokens(Body, ['error', 'failed']) \
+                 WHERE (matchPhrase(Body, 'error') OR matchPhrase(Body, 'failed')) \
                  GROUP BY SeverityText ORDER BY cnt DESC",
             )
             .unwrap();
@@ -552,7 +552,7 @@ fn test_fix3_low_cardinality_single_get_and_exact_groupby() {
         let res = db
             .query(
                 "SELECT SeverityText, ScopeName, count() AS cnt FROM otel_logs \
-                 WHERE hasAnyTokens(Body, ['error', 'failed']) \
+                 WHERE (matchPhrase(Body, 'error') OR matchPhrase(Body, 'failed')) \
                  GROUP BY SeverityText, ScopeName ORDER BY cnt DESC",
             )
             .unwrap();
@@ -576,7 +576,7 @@ fn test_fix3_low_cardinality_single_get_and_exact_groupby() {
         let res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_logs \
-                 WHERE hasAllTokens(Body, ['needle']) AND ServiceName = 'cart' \
+                 WHERE matchPhrase(Body, 'needle') AND ServiceName = 'cart' \
                  GROUP BY SeverityText ORDER BY cnt DESC",
             )
             .unwrap();
@@ -1579,7 +1579,7 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                     "SELECT count(DISTINCT a.TraceId) \
                      FROM otel_join_sparse a JOIN otel_join_sparse b ON a.TraceId = b.TraceId \
                      WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
-                     AND hasAllTokens(a.Body, ['failed']) AND b.ServiceName = 'payment'",
+                     AND matchPhrase(a.Body, 'failed') AND b.ServiceName = 'payment'",
                 )
                 .unwrap();
             let io = counting.snapshot();
@@ -1614,7 +1614,7 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                     "SELECT count(DISTINCT a.TraceId) \
                      FROM otel_join_full a JOIN otel_join_full b ON a.TraceId = b.TraceId \
                      WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
-                     AND hasAllTokens(a.Body, ['failed']) AND b.ServiceName = 'payment'",
+                     AND matchPhrase(a.Body, 'failed') AND b.ServiceName = 'payment'",
                 )
                 .unwrap();
             let io = counting.snapshot();
@@ -2065,7 +2065,7 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
         let res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_inv3 \
-                 WHERE hasAllTokens(Body, ['charge']) \
+                 WHERE matchPhrase(Body, 'charge') \
                  GROUP BY SeverityText ORDER BY cnt DESC",
             )
             .unwrap();
@@ -2093,7 +2093,7 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
         let res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_inv3_single \
-                 WHERE hasAllTokens(Body, ['charge']) \
+                 WHERE matchPhrase(Body, 'charge') \
                  GROUP BY SeverityText ORDER BY cnt DESC",
             )
             .unwrap();
@@ -2268,7 +2268,7 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
         let res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_inv3 \
-                 WHERE hasAnyTokens(Body, ['error', 'failed']) \
+                 WHERE (matchPhrase(Body, 'error') OR matchPhrase(Body, 'failed')) \
                  GROUP BY SeverityText ORDER BY cnt DESC",
             )
             .unwrap();
@@ -2557,7 +2557,7 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
         let res = db
             .query(
                 "SELECT count() FROM otel_v3 \
-                 WHERE ServiceName = 'frontend' AND hasAllTokens(Body, ['failed']) \
+                 WHERE ServiceName = 'frontend' AND matchPhrase(Body, 'failed') \
                  AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:59:59'",
             )
             .unwrap();
@@ -2582,7 +2582,7 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
         let res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_v3 \
-                 WHERE ServiceName = 'frontend' AND hasAllTokens(Body, ['failed']) \
+                 WHERE ServiceName = 'frontend' AND matchPhrase(Body, 'failed') \
                  GROUP BY SeverityText ORDER BY cnt DESC",
             )
             .unwrap();
@@ -2734,7 +2734,7 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
         let res = db
             .query(
                 "SELECT SeverityText, ScopeName, count() AS cnt FROM otel_v3 \
-                 WHERE hasAnyTokens(Body, ['error', 'timeout']) \
+                 WHERE (matchPhrase(Body, 'error') OR matchPhrase(Body, 'timeout')) \
                  GROUP BY SeverityText, ScopeName ORDER BY cnt DESC",
             )
             .unwrap();

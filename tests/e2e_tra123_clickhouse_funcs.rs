@@ -502,9 +502,12 @@ fn tra123_http_text_formats_print_declared_date_as_calendar_date() {
 }
 
 /// `toTypeName` on a span column names the type Native TCP and HTTP declare for that column:
-/// `UInt64` for `total_tokens` and `duration_ns`, `DateTime64(9)` for `start_time`/`end_time`.
+/// `UInt64` for `total_tokens`, `Nullable(UInt64)` for `duration_ns`, `DateTime64(9)` for
+/// `start_time`, and `Nullable(DateTime64(9))` for `end_time` (with level-2 non-Nullable parity).
 #[test]
 fn tra123_totypename_on_span_columns_matches_wire_types() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
     let g = DirGuard(temp_dir("span_types"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
     db.ingest_span(trajectdb::Span {
@@ -524,10 +527,38 @@ fn tra123_totypename_on_span_columns_matches_wire_types() {
     let got: Vec<&str> = names.rows[0].iter().map(|v| v.as_str().unwrap_or("?")).collect();
     assert_eq!(
         got,
-        ["UInt64", "UInt64", "DateTime64(9)", "DateTime64(9)", "Int64", "Float64"],
+        [
+            "UInt64",
+            "Nullable(UInt64)",
+            "DateTime64(9)",
+            "Nullable(DateTime64(9))",
+            "Int64",
+            "Float64",
+        ],
         "{names_sql}"
     );
     let wire_sql = format!("SELECT {} FROM spans", cols.join(", "));
     let wire = db.query(&wire_sql).unwrap();
     assert_eq!(wire.clickhouse_column_types(Some(wire_sql.as_str())), got, "{wire_sql}");
+
+    // Apply level 2 preserves legacy non-Nullable types across both toTypeName and wire metadata.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let l2_names = db.query(&names_sql).unwrap();
+        let l2_got: Vec<&str> = l2_names.rows[0]
+            .iter()
+            .map(|v| v.as_str().unwrap_or("?"))
+            .collect();
+        assert_eq!(
+            l2_got,
+            ["UInt64", "UInt64", "DateTime64(9)", "DateTime64(9)", "Int64", "Float64"],
+            "level-2 {names_sql}"
+        );
+        let l2_wire = db.query(&wire_sql).unwrap();
+        assert_eq!(
+            l2_wire.clickhouse_column_types(Some(wire_sql.as_str())),
+            l2_got,
+            "level-2 {wire_sql}"
+        );
+    }
 }

@@ -2026,6 +2026,7 @@ mod tests {
                 caption: String::new(),
                 storage_tier: "HOT".into(),
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             };
             db.inner.write().unwrap().eval_lsm.put_media_asset(&asset).unwrap();
         }
@@ -2321,6 +2322,7 @@ mod tests {
             reward: None,
             is_terminal: false,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         };
         let make_track = |id: &str, hash: Hash256| MediaTrack {
             track_id: id.into(),
@@ -2346,6 +2348,7 @@ mod tests {
             last_keyframe_hash: Some(hash),
             last_keyframe_dhash: None,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         };
 
         // Writer 1: direct `put_sensor_frame` reusing dropped `v1_outputs[0]`.
@@ -2666,6 +2669,7 @@ mod tests {
             caption: String::new(),
             storage_tier: "hot".into(),
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         };
         let carol_asset = db
             .put_media_blob_scoped(

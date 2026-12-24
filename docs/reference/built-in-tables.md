@@ -63,11 +63,11 @@ Some fields come from attributes and aliases. For example, `prompt_version` appe
 | `tool_name` | `String` | Invoked tool name (`bash`, `sql_query`, `stripe_invoices`, ...) |
 | `status` | `LowCardinality(String)` | `UNSET`, `OK`, or `ERROR` |
 | `start_time` | `DateTime64(9)` | Span start timestamp (nanosecond precision) |
-| `end_time` | `DateTime64(9)` | Span end timestamp (nanosecond precision) |
+| `end_time` | `Nullable(DateTime64(9))` | Span end timestamp (nanosecond precision); `NULL` for start-only/unfinished spans written without an end timestamp or duration (filter with `WHERE end_ns IS NULL`) |
 | `start_ns` | `Int64` | Unix epoch start timestamp in nanoseconds |
-| `end_ns` | `Int64` | Unix epoch end timestamp in nanoseconds |
-| `duration_ns` | `UInt64` | Computed span duration (`end_ns - start_ns`) |
-| `duration_ms` | `Float64` | Computed span duration in milliseconds |
+| `end_ns` | `Nullable(Int64)` | Unix epoch end timestamp in nanoseconds; `NULL` while unfinished |
+| `duration_ns` | `Nullable(UInt64)` | Computed span duration (`end_ns - start_ns`); `NULL` while unfinished (skipped by SQL `AVG`/`MIN`/`MAX`, rollups, materialized views, and latency alerts) |
+| `duration_ms` | `Nullable(Float64)` | Computed span duration in milliseconds; `NULL` while unfinished |
 | `ttft_ms` | `Float64` | Time-to-first-token latency in milliseconds |
 | `input_tokens` | `UInt64` | Input/prompt token count (total prompt tokens, including cache reads and writes) |
 | `output_tokens` | `UInt64` | Output/completion token count |

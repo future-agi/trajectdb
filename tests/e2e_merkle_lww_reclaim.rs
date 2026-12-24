@@ -2721,6 +2721,7 @@ fn dangling_sensor_frame_ref_cannot_prune_gdpr_erased_hash_from_base_restore() -
             reward: None,
             is_terminal: false,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         })?;
         db.flush()?;
         let lsn_post_frame = db.wal_last_lsn();

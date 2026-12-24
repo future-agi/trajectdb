@@ -1794,9 +1794,16 @@ impl StreamingEvent {
         } else {
             now_unix_nanos()
         };
-        let duration_ms = span.duration_ms();
+        let null_unfinished = !crate::cluster::apply_level::legacy_unfinished_span_duration_active();
+        let duration_ms_opt = if null_unfinished {
+            span.finished_duration_ms()
+        } else {
+            Some(span.duration_ms())
+        };
         let mut extra_metrics = Vec::with_capacity(4);
-        extra_metrics.push(("latency_ms".to_string(), duration_ms));
+        if let Some(duration_ms) = duration_ms_opt {
+            extra_metrics.push(("latency_ms".to_string(), duration_ms));
+        }
         if span.cost_usd > 0.0 {
             extra_metrics.push(("cost_usd".to_string(), span.cost_usd));
         }
@@ -1852,7 +1859,7 @@ impl StreamingEvent {
             span_id: span.span_id.to_hex(),
             session_id: span.session_id.clone(),
             metric_name: "duration_ms".to_string(),
-            metric_value: Some(duration_ms),
+            metric_value: duration_ms_opt,
             extra_metrics,
             text_payload: if text_parts.is_empty() {
                 None

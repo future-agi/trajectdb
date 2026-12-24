@@ -24,6 +24,10 @@ TrajectDB validates every SQL function name at query planning time: calling an u
 | **`contains`** | — | `contains(haystack, needle)` | `Nullable(Bool)` | Case-insensitive substring check. Pushes down into trigram Blooms and `.tidx` FST when `needle` is a literal $\ge 3$ bytes. |
 | **`hasToken`** | — | `hasToken(haystack, token)` | `UInt8` | Case-sensitive exact-byte token check matching ClickHouse (`ASCII` alphanumeric and non-ASCII UTF-8 bytes are token bytes; ASCII non-alphanumeric bytes are separators). Uses `.ctidx` as a candidate pre-filter and rechecks exact case on candidate tiles; inside replicated entries below apply level 2 it keeps legacy case-folded `Bool` semantics. |
 | **`hasTokenCaseInsensitive`** | — | `hasTokenCaseInsensitive(haystack, token)` | `UInt8` | ASCII case-insensitive byte-tokenized check matching ClickHouse (ASCII letters fold case; non-ASCII bytes are compared verbatim; ASCII non-alphanumeric bytes are separators). Uses `.ctidx` as a candidate pre-filter with residual recheck. |
+| **`hasAllTokens`** | — | `hasAllTokens(haystack, tokens)` | `Bool` | Case-sensitive exact-byte multi-token check returning `true` when every token in `tokens` (array or token string) appears in `haystack`. Uses `.ctidx` as a candidate pre-filter with residual recheck; below apply level 3 it keeps legacy case-folded semantics. |
+| **`hasAllTokensCaseInsensitive`** | — | `hasAllTokensCaseInsensitive(haystack, tokens)` | `Bool` | ASCII case-insensitive multi-token check matching `hasTokenCaseInsensitive` for every token in `tokens`. Uses `.ctidx` as a candidate pre-filter with residual recheck. |
+| **`hasAnyTokens`** | — | `hasAnyTokens(haystack, tokens)` | `Bool` | Case-sensitive exact-byte multi-token check returning `true` when any token in `tokens` appears in `haystack`. Uses `.ctidx` as a candidate pre-filter with residual recheck; below apply level 3 it keeps legacy case-folded semantics. |
+| **`hasAnyTokensCaseInsensitive`** | — | `hasAnyTokensCaseInsensitive(haystack, tokens)` | `Bool` | ASCII case-insensitive multi-token check matching `hasTokenCaseInsensitive` for any token in `tokens`. Uses `.ctidx` as a candidate pre-filter with residual recheck. |
 | **`position`** | `positionUTF8` | `position(haystack, needle)` | `Int64` | Case-sensitive **1-based** offset of `needle` in `haystack`, or `0` if not found. |
 | **`positionCaseInsensitive`** | `positionCaseInsensitiveUTF8` | `positionCaseInsensitive(haystack, needle)` | `Nullable(Int64)` | Case-insensitive **1-based** offset of `needle` in `haystack`, or `0` if not found. |
 | **`multiSearchAny`** | — | `multiSearchAny(haystack, [n1, n2, ...])` | `Int64` | Returns `1` if any needle in the array occurs (case-sensitive) in `haystack`, else `0`. |
@@ -439,7 +443,7 @@ ORDER BY shard_bucket;
 
 ## Array, Tuple & Higher-Order Lambda Functions
 
-`has`, `hasAny` and `hasAll` compare lowercased string representations. Pass separate candidates to `hasAny` and `hasAll`. For example, `hasAll(['A','b'], 'a', 'B')` is true. These functions can equate values that differ by case or type.
+`has`, `hasAny`, and `hasAll` compare elements with exact case and type (matching `indexOf` and `countEqual`, while preserving temporal normalization). Pass an array or separate candidates to `hasAny` and `hasAll`. For explicit case-insensitive stringified matching, use `hasCaseInsensitive`, `hasAnyCaseInsensitive`, or `hasAllCaseInsensitive`.
 
 Higher-order array functions accept ClickHouse lambda expressions with either a single parameter (`x -> expr`) or multiple parameters (`(x, y) -> expr`) zipped across multiple arrays. Arbitrary expressions also support postfix **1-based tuple access** (`expr.1`, `expr.2`) and **expression subscripting** (`arr[idx]`, `arrayMap(...)[1]`).
 
@@ -482,14 +486,17 @@ Higher-order array functions accept ClickHouse lambda expressions with either a 
 | **`arrayLastIndex`** | — | `arrayLastIndex(x -> cond, arr)` | `Int64` | Returns **1-based** index of the last element satisfying `cond`, or `0` if none match. |
 | **`arrayCount`** | — | `arrayCount(x -> cond, arr)` | `Int64` | Counts elements satisfying `cond`. |
 | **`length`** / **`lengthUTF8`** | `len` | `length(arr)` | `Int64` | Returns the number of elements in `arr`. |
-| **`has`** | `array_contains` | `has(arr, elem)` | `Bool` | Case-insensitive membership test for `elem` inside `arr`. |
-| **`hasAny`** | `has_any` | `hasAny(arr, e1 [, e2 ...])` | `Bool` | Returns `true` if `arr` contains any of the specified elements. |
-| **`hasAll`** | `has_all` | `hasAll(arr, e1 [, e2 ...])` | `Bool` | Returns `true` if `arr` contains all specified elements. |
+| **`has`** | `array_contains` | `has(arr, elem)` | `Bool` | Exact case- and type-sensitive membership test for `elem` inside `arr` (matching `indexOf` and `countEqual`). |
+| **`hasCaseInsensitive`** | — | `hasCaseInsensitive(arr, elem)` | `Bool` | Case-insensitive stringified membership test for `elem` inside `arr`. |
+| **`hasAny`** | `has_any` | `hasAny(arr, needles_or_e1 [, e2 ...])` | `Bool` | Returns `true` if `arr` contains any of the specified elements (exact case and type). |
+| **`hasAnyCaseInsensitive`** | — | `hasAnyCaseInsensitive(arr, needles_or_e1 [, e2 ...])` | `Bool` | Case-insensitive variant of `hasAny`. |
+| **`hasAll`** | `has_all` | `hasAll(arr, needles_or_e1 [, e2 ...])` | `Bool` | Returns `true` if `arr` contains all of the specified elements (exact case and type). |
+| **`hasAllCaseInsensitive`** | — | `hasAllCaseInsensitive(arr, needles_or_e1 [, e2 ...])` | `Bool` | Case-insensitive variant of `hasAll`. |
 
 <!-- test -->
 ```sql
--- expect [{"same":true,"either":true,"both":true}]
-SELECT has(['A'],'a') AS same, hasAny(['A'],'a','b') AS either, hasAll(['A','b'],'a','B') AS both;
+-- expect [{"exact_diff":false,"exact_same":true,"ci_same":true,"ci_either":true,"ci_both":true}]
+SELECT has(['A'],'a') AS exact_diff, has(['A'],'A') AS exact_same, hasCaseInsensitive(['A'],'a') AS ci_same, hasAnyCaseInsensitive(['A'],'a','b') AS ci_either, hasAllCaseInsensitive(['A','b'],'a','B') AS ci_both;
 SELECT
     trace_id,
     arrayMap(t -> lower(trim(t)), splitByChar(',', attributes->'tags_csv')) AS clean_tags,

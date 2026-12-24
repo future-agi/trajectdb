@@ -474,10 +474,15 @@ fn match_where_for_mv(
 }
 
 fn is_non_null_core_numeric(canon: &str) -> bool {
-    matches!(
-        canon,
-        "cost_usd" | "duration_ms" | "duration_ns" | "input_tokens" | "output_tokens" | "total_tokens"
-    )
+    match canon {
+        "cost_usd" | "input_tokens" | "output_tokens" | "total_tokens" => true,
+        // Unfinished spans expose NULL duration at apply level 3+, so AVG(duration_*)
+        // must not be rewritten as SUM(duration_*) / COUNT(*).
+        "duration_ms" | "duration_ns" => {
+            crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+        }
+        _ => false,
+    }
 }
 
 fn match_agg_for_mv(

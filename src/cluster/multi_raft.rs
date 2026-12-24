@@ -9073,7 +9073,7 @@ impl ShardRaftGroup {
         if self.preserve_downgrade || self.shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let target = self.apply_level_max();
+        let max_target = self.apply_level_max();
         let is_single_node = {
             let mut rt = self
                 .runtime
@@ -9083,12 +9083,15 @@ impl ShardRaftGroup {
                 return Ok(false);
             }
             let current = rt.effective_apply_level();
-            if target <= current {
+            if max_target <= current {
                 return Ok(false);
             }
-            if Self::check_voters_support_apply_level_locked(&rt, target).is_err() {
+            let Some(target) = ((current + 1)..=max_target)
+                .rev()
+                .find(|&lvl| Self::check_voters_support_apply_level_locked(&rt, lvl).is_ok())
+            else {
                 return Ok(false);
-            }
+            };
             let cur_term = rt.node.current_term;
             if self
                 .validate_fencing_term(cur_term, Some(self.node_id))
@@ -10689,12 +10692,13 @@ impl ShardRaftGroup {
                     let (part, _) =
                         self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
                     if !part.spans.is_empty() {
-                        // Snapshot span import runs below `LEVEL_DURABLE_LWW_TOMBSTONES` so
-                        // pre-adoption level-1 tombstone rows in `part.spans` never seed the
-                        // durable store (durable tombstones arrive via dedicated tombstone chunks).
-                        let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
-                            crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
-                        );
+                        // Run snapshot span import at the snapshot's recorded apply level so MV
+                        // and rollup ingestion match the leader, while suppressing durable LWW
+                        // tombstone seeding from span chunks (reconciled from tombstone chunks).
+                        let _snap_level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(session.apply_level);
+                        let _suppress_tomb =
+                            crate::cluster::apply_level::SuppressDurableLwwTombstonesGuard::enter();
                         self.db
                             .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
                     }
@@ -10739,9 +10743,10 @@ impl ShardRaftGroup {
                         seen_traces.insert(sc.trace_id);
                     }
                     if !part.spans.is_empty() {
-                        let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
-                            crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
-                        );
+                        let _snap_level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(session.apply_level);
+                        let _suppress_tomb =
+                            crate::cluster::apply_level::SuppressDurableLwwTombstonesGuard::enter();
                         self.db
                             .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
                     }
@@ -11309,12 +11314,13 @@ impl ShardRaftGroup {
             .cloned()
             .collect();
         if !to_insert.is_empty() {
-            // Snapshot span import runs below `LEVEL_DURABLE_LWW_TOMBSTONES` so pre-adoption
-            // level-1 tombstone rows in `snap.spans` never seed the durable store (durable
-            // tombstones are reconciled via `snap.lww_tombstones` immediately below).
-            let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
-                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
-            );
+            // Run snapshot span import at the snapshot's recorded apply level so MV and rollup
+            // ingestion match the leader, while suppressing durable LWW tombstone seeding from
+            // `snap.spans` (reconciled via `snap.lww_tombstones` immediately below).
+            let _snap_level =
+                crate::cluster::apply_level::ApplyLevelScope::enter(snap_apply_level);
+            let _suppress_tomb =
+                crate::cluster::apply_level::SuppressDurableLwwTombstonesGuard::enter();
             self.db.import_stored_spans(to_insert)?;
         }
 
@@ -15012,11 +15018,14 @@ impl ShardRaftGroup {
                 // back while a replica that answered runs a build that would pin the image
                 // standalone instead.
                 if method.eq_ignore_ascii_case("POST") && path == "/api/v1/media/image" {
-                    let (stamped, owned) = crate::server::routes::stamp_replicated_image_owner(
-                        &self.db,
-                        &auth_req.body,
-                        &verified,
-                    )
+                    let img_level = self.effective_apply_level_snapshot();
+                    let (stamped, owned) =
+                        crate::server::routes::stamp_replicated_image_owner_for_level(
+                            &self.db,
+                            &auth_req.body,
+                            &verified,
+                            img_level,
+                        )
                     .map_err(|(code, msg)| match code {
                         403 => DbError::PermissionDenied(msg),
                         _ => DbError::InvalidArgument(msg),
@@ -32277,6 +32286,7 @@ mod tests {
                         prediction_error: 0.0,
                     }],
                     created_ns: now,
+                    rls_stamp: None,
                 })?;
                 let frame = SensorFrame::from_json(&crate::codec::json::parse(&format!(
                     r#"{{"frame_id":"snap-frame","embodiment_id":"arm-1","episode_id":"ep-snap",
@@ -32541,6 +32551,7 @@ mod tests {
                     prediction_error: 0.0,
                 }],
                 created_ns: now,
+                rls_stamp: None,
             };
             let kept_plan_on_erased_trace = PlanGraph {
                 plan_id: "plan-kept-in-snapshot".into(),
@@ -32558,6 +32569,7 @@ mod tests {
                     prediction_error: 0.0,
                 }],
                 created_ns: now + 1,
+                rls_stamp: None,
             };
             group.db.put_plan(erased_plan)?;
             group.db.put_plan(kept_plan_on_erased_trace.clone())?;
@@ -77199,5 +77211,225 @@ mod routed_replication_tests {
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_level_3_snapshot_install_uses_snapshot_level_for_views_and_spans() -> Result<()> {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, LEVEL_UNFINISHED_SPAN_NULL_DURATION};
+
+        let tid = TraceId::new_random();
+        let mut fin_m = BTreeMap::new();
+        fin_m.insert("trace_id".into(), JsonValue::String(tid.to_hex()));
+        fin_m.insert("span_id".into(), JsonValue::String(SpanId::new_random().to_hex()));
+        fin_m.insert("name".into(), JsonValue::String("snap_fin".into()));
+        fin_m.insert("model".into(), JsonValue::String("m_snap_l3".into()));
+        fin_m.insert("start_ns".into(), JsonValue::Int(1_000_000_000));
+        fin_m.insert("end_ns".into(), JsonValue::Int(11_000_000_000));
+        let fin_span = Span::from_json(&JsonValue::Object(fin_m))?;
+
+        let mut unfin_m = BTreeMap::new();
+        unfin_m.insert("trace_id".into(), JsonValue::String(tid.to_hex()));
+        unfin_m.insert("span_id".into(), JsonValue::String(SpanId::new_random().to_hex()));
+        unfin_m.insert("name".into(), JsonValue::String("snap_unfin".into()));
+        unfin_m.insert("model".into(), JsonValue::String("m_snap_l3".into()));
+        unfin_m.insert("start_ns".into(), JsonValue::Int(2_000_000_000));
+        let unfin_span = Span::from_json(&JsonValue::Object(unfin_m))?;
+        assert!(unfin_span.is_unfinished());
+
+        let spans_json = JsonValue::Array(vec![
+            fin_span.to_internal_json(),
+            unfin_span.to_internal_json(),
+        ])
+        .to_canonical_string();
+
+        for streamed in [false, true] {
+            let dir = temp_dir(if streamed {
+                "apply_level_3_snap_stream_views"
+            } else {
+                "apply_level_3_snap_single_views"
+            });
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+            db.query("CREATE ROLLUP VIEW snap_dur_rv BUCKET 60s GROUP BY model METRICS COUNT, AVG(duration_ms), DDSKETCH(duration_ms)")?;
+            let cfg = ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                Arc::clone(&db),
+            );
+            let follower = ShardRaftGroup::open(cfg)?;
+
+            let tag = if streamed {
+                SNAPSHOT_STREAM_CHUNK_TAG
+            } else {
+                SNAPSHOT_FORMAT_TAG
+            };
+            let data = format!(
+                r#"{{"format":"{tag}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":9,"fencing_term":2,"fencing_leader_id":1,"spans":{spans_json},"apply_level":{APPLY_LEVEL_MAX}}}"#
+            )
+            .into_bytes();
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term: 2,
+                leader_id: 1,
+                last_included_index: 9,
+                last_included_term: 2,
+                data,
+            };
+            let resp = follower.handle_install_snapshot_chunk(&req, 0, total_len, true)?;
+            assert!(resp.success, "streamed={streamed}: level-3 snapshot install must succeed");
+            assert!(follower.apply_level() >= LEVEL_UNFINISHED_SPAN_NULL_DURATION);
+
+            let rv = db.query("SELECT count, avg_duration_ms FROM rollup('snap_dur_rv') WHERE model = 'm_snap_l3'")?;
+            assert_eq!(rv.rows.len(), 1, "streamed={streamed}: rollup row missing: {:?}", rv.rows);
+            assert_eq!(rv.rows[0][0], JsonValue::Int(2));
+            let rv_avg = rv.rows[0][1].as_f64().expect("rollup avg float");
+            assert!(
+                (rv_avg - 10_000.0).abs() < 1e-3,
+                "streamed={streamed}: level-3 snapshot install must skip unfinished span duration in rollup (expected 10000, got {rv_avg})"
+            );
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+
+    #[test]
+    fn bulk_snapshot_over_4096_spans_preserves_cleared_span_columns() -> Result<()> {
+        use crate::cluster::apply_level::APPLY_LEVEL_MAX;
+
+        let src_dir = temp_dir("bulk_snap_clear_col_src");
+        let src_db = TrajectDb::open(DbConfig::new(src_dir.join("db")))?;
+
+        // 1. Add an extension column `note`, ingest 4,200 spans (> 4,096 SnapshotBulk threshold),
+        // run `ALTER TABLE spans CLEAR COLUMN note`, then ingest 5 post-clear spans.
+        src_db.query("ALTER TABLE spans ADD COLUMN note String")?;
+        let mut pre_spans = Vec::with_capacity(4_200);
+        for i in 0..4_200u64 {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("pre_{i}"),
+                model: "m_bulk".into(),
+                start_ns: 1_000_000_000 + i * 1_000,
+                end_ns: 1_001_000_000 + i * 1_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("note".into(), JsonValue::String("pre_clear_val".into()));
+            sp.attributes.insert("seq".into(), JsonValue::Int(i as i64));
+            pre_spans.push(sp);
+        }
+        src_db.ingest_spans(pre_spans)?;
+        src_db.query("ALTER TABLE spans CLEAR COLUMN note")?;
+
+        let mut post_spans = Vec::with_capacity(5);
+        for i in 0..5u64 {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("post_{i}"),
+                model: "m_bulk".into(),
+                start_ns: 2_000_000_000 + i * 1_000,
+                end_ns: 2_001_000_000 + i * 1_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("note".into(), JsonValue::String("post_clear_val".into()));
+            post_spans.push(sp);
+        }
+        src_db.ingest_spans(post_spans)?;
+
+        // Verify source DB before exporting snapshot
+        let src_pre_nonempty = src_db
+            .query("SELECT COUNT(*) FROM spans WHERE note = 'pre_clear_val'")?
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        let src_post_nonempty = src_db
+            .query("SELECT COUNT(*) FROM spans WHERE note = 'post_clear_val'")?
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(src_pre_nonempty, 0, "source pre-clear spans must be cleared");
+        assert_eq!(src_post_nonempty, 5, "source post-clear spans must retain value");
+
+        let ext_json = src_db.export_builtin_schema_extensions_json()?;
+        src_db.flush()?;
+        let all_stored = {
+            let g = src_db.inner.read().unwrap();
+            let mut v = Vec::new();
+            for seg in &g.columnar.segments {
+                v.extend(seg.read_all_spans()?);
+            }
+            v
+        };
+        assert_eq!(all_stored.len(), 4_205);
+
+        // 2. Install as a streamed level-3 snapshot (> 4,096 spans -> SnapshotBulk) onto follower.
+        let dst_dir = temp_dir("bulk_snap_clear_col_dst");
+        let dst_db = Arc::new(TrajectDb::open(DbConfig::new(dst_dir.join("db")))?);
+        let cfg = ShardRaftConfig::new(
+            8,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dst_dir.join("raft"),
+            Arc::clone(&dst_db),
+        );
+        let follower = ShardRaftGroup::open(cfg)?;
+
+        let spans_json = JsonValue::Array(
+            all_stored.iter().map(|s| s.to_internal_json()).collect(),
+        )
+        .to_canonical_string();
+        let ext_json_escaped = JsonValue::String(ext_json).to_canonical_string();
+        let data = format!(
+            r#"{{"format":"{SNAPSHOT_STREAM_CHUNK_TAG}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":8,"chunk_seq":0,"total_chunks":1,"applied_index":12,"fencing_term":2,"fencing_leader_id":1,"spans":{spans_json},"builtin_schema_extensions_state":{ext_json_escaped},"apply_level":{APPLY_LEVEL_MAX}}}"#
+        )
+        .into_bytes();
+        let req = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 12,
+            last_included_term: 2,
+            data,
+        };
+        let resp = follower.handle_install_snapshot_chunk(&req, 0, 1, true)?;
+        assert!(resp.success, "bulk level-3 snapshot install must succeed");
+
+        let dst_total = dst_db.query("SELECT COUNT(*) FROM spans")?.rows[0][0]
+            .as_i64()
+            .unwrap();
+        let dst_pre_nonempty = dst_db
+            .query("SELECT COUNT(*) FROM spans WHERE note = 'pre_clear_val'")?
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        let dst_post_nonempty = dst_db
+            .query("SELECT COUNT(*) FROM spans WHERE note = 'post_clear_val'")?
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(dst_total, 4_205);
+        assert_eq!(
+            dst_pre_nonempty, 0,
+            "bulk snapshot (>4096 spans) must preserve cleared columns on pre-clear spans"
+        );
+        assert_eq!(
+            dst_post_nonempty, 5,
+            "bulk snapshot must retain post-clear span values"
+        );
+
+        drop(follower);
+        drop(dst_db);
+        drop(src_db);
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
+        Ok(())
     }
 }

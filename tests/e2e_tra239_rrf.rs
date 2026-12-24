@@ -460,6 +460,7 @@ fn input_attribute_messages_and_linked_text_rank_alike_on_both_paths() {
             caption: "screenshot caption".into(),
             storage_tier: "HOT".into(),
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         },
     )
     .unwrap();
@@ -492,6 +493,7 @@ fn input_attribute_messages_and_linked_text_rank_alike_on_both_paths() {
         latency_ms: 0.0,
         succeeded: true,
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     })
     .unwrap();
     db.put_voice_turn(VoiceTurn {

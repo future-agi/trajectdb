@@ -45,6 +45,8 @@ The [PGwire handler](https://github.com/future-agi/trajectdb/blob/main/src/serve
 | --- | --- | --- |
 | `08P01`, `0A000` | Protocol violation or unsupported feature | Fix the driver request or use a supported operation. |
 | `22P02`, `42000` | Invalid text representation or general SQL failure | Correct the input or statement. |
+| `23502` | `NOT NULL` or non-Nullable column constraint violation | Supply a non-null value for the named column before retrying. |
+| `23505` | `UNIQUE` or `PRIMARY KEY` constraint violation (including at transaction `COMMIT`) | Handle the conflict or choose a distinct key before retrying. |
 | `25006` | Read-only replica or transaction | Choose a writable target or transaction for an authorized write. |
 | `25P02` | Transaction is in a failed state | Roll back before retrying a corrected transaction. |
 | `28P01`, `42501` | Bad password or insufficient privilege | Check [login mode](../interfaces/pgwire-and-flight-sql.md#credentials-by-subcommand) and grants. |

@@ -987,7 +987,7 @@ fn test_ctidx_unicode_and_regex_parity_with_custom_tables() {
     for (term, expected) in [("100k", 1u64), ("300k", 1), ("i", 2), ("stanbul", 2)] {
         let sql_cnt = db
             .query(&format!(
-                "SELECT count() FROM parity_logs WHERE hasAllTokens(Body, ['{term}'])"
+                "SELECT count() FROM parity_logs WHERE matchPhrase(Body, '{term}')"
             ))
             .unwrap()
             .rows[0][0]
@@ -1045,6 +1045,32 @@ fn test_ctidx_unicode_and_regex_parity_with_custom_tables() {
             plain_sql_cnt, expected,
             "plain hasToken mismatch for term '{term}'"
         );
+        for fn_name in ["hasAllTokens", "hasAnyTokens"] {
+            let idx_multi = db
+                .query(&format!(
+                    "SELECT count() FROM parity_logs WHERE {fn_name}(Body, ['{term}'])"
+                ))
+                .unwrap()
+                .rows[0][0]
+                .as_u64()
+                .unwrap();
+            let plain_multi = db
+                .query(&format!(
+                    "SELECT count() FROM parity_logs_plain WHERE {fn_name}(Body, ['{term}'])"
+                ))
+                .unwrap()
+                .rows[0][0]
+                .as_u64()
+                .unwrap();
+            assert_eq!(
+                idx_multi, expected,
+                "indexed {fn_name} mismatch for term '{term}'"
+            );
+            assert_eq!(
+                plain_multi, expected,
+                "plain {fn_name} mismatch for term '{term}'"
+            );
+        }
     }
 
     // 2. Regex `\d+`, `{2,3}`, alternation, character classes — exact parity with custom_tables!

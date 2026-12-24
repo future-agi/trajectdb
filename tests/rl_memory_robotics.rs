@@ -325,6 +325,7 @@ fn test_rl_bitemporal_memory_robotics_and_bitrot_scrubber() {
             reward: Some(if step == 4 { 1.0 } else { 0.1 }),
             is_terminal: step == 4,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         };
         db.put_sensor_frame(frame).unwrap();
     }
@@ -356,6 +357,7 @@ fn test_rl_bitemporal_memory_robotics_and_bitrot_scrubber() {
             },
         ],
         created_ns: now,
+        rls_stamp: None,
     })
     .unwrap();
 

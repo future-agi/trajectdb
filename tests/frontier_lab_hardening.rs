@@ -923,6 +923,7 @@ fn test_frontier_coordinator_two_phase_scatter_gather_and_cold_s3_queryable() {
             last_keyframe_hash: None,
             last_keyframe_dhash: None,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         })
         .unwrap();
         let silence_20ms = vec![0u8; 640];

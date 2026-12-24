@@ -10144,9 +10144,30 @@ impl RowAccessor for SpanAccessor<'_> {
             "status_message" => Some(JsonValue::String(s.status_message.clone())),
             "finish_reason" => Some(JsonValue::String(s.finish_reason.clone())),
             "start_time" | "start_ns" => Some(JsonValue::Int(s.start_ns as i64)),
-            "end_time" | "end_ns" => Some(JsonValue::Int(s.end_ns as i64)),
-            "duration_ns" => Some(JsonValue::Int(s.duration_ns() as i64)),
-            "duration_ms" | "latency_ms" => Some(JsonValue::Float(s.duration_ms())),
+            "end_time" | "end_ns" => {
+                if !crate::cluster::apply_level::legacy_unfinished_span_duration_active() && s.is_unfinished()
+                {
+                    Some(JsonValue::Null)
+                } else {
+                    Some(JsonValue::Int(s.end_ns as i64))
+                }
+            }
+            "duration_ns" => {
+                if !crate::cluster::apply_level::legacy_unfinished_span_duration_active() && s.is_unfinished()
+                {
+                    Some(JsonValue::Null)
+                } else {
+                    Some(JsonValue::Int(s.duration_ns() as i64))
+                }
+            }
+            "duration_ms" | "latency_ms" => {
+                if !crate::cluster::apply_level::legacy_unfinished_span_duration_active() && s.is_unfinished()
+                {
+                    Some(JsonValue::Null)
+                } else {
+                    Some(JsonValue::Float(s.duration_ms()))
+                }
+            }
             "input_tokens" | "prompt_tokens" => Some(JsonValue::Int(s.input_tokens as i64)),
             "output_tokens" | "completion_tokens" => Some(JsonValue::Int(s.output_tokens as i64)),
             "total_tokens" => Some(JsonValue::Int(s.total_tokens() as i64)),

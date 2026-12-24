@@ -739,6 +739,7 @@ fn test_bug08_replication_persists_lsn_all_wal_types_and_merkle_hydration() {
             reward: Some(1.0),
             is_terminal: false,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         })
         .unwrap();
     leader
@@ -758,6 +759,7 @@ fn test_bug08_replication_persists_lsn_all_wal_types_and_merkle_hydration() {
                 prediction_error: 0.0,
             }],
             created_ns: now_unix_nanos(),
+            rls_stamp: None,
         })
         .unwrap();
     leader

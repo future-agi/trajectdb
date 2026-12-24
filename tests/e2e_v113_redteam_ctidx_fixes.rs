@@ -519,13 +519,28 @@ fn test_p0_5_unicode_cafe_and_kelvin_parity() {
         }
     }
 
-    // Verify Unicode-folded `hasAllTokens` matches all 3 rows (ids 1, 2, 5: flushed `Kelvin`,
-    // flushed `kelvin`, memtable `Kelvin`), while ClickHouse `hasToken` / `hasTokenCaseInsensitive`
-    // treat non-ASCII bytes as token bytes and fold ASCII only!
+    // Verify Unicode-folded `matchPhrase` matches all 3 rows (ids 1, 2, 5: flushed `Kelvin`,
+    // flushed `kelvin`, memtable `Kelvin`), while ClickHouse `hasToken` / `hasAllTokens` /
+    // `hasTokenCaseInsensitive` / `hasAllTokensCaseInsensitive` treat non-ASCII bytes as token
+    // bytes and fold ASCII only!
     let k_cnt = db
-        .query("SELECT count() FROM uni_idx WHERE hasAllTokens(Body, ['\u{212A}elvin'])")
+        .query("SELECT count() FROM uni_idx WHERE matchPhrase(Body, '\u{212A}elvin')")
         .unwrap();
     assert_eq!(k_cnt.rows[0][0].as_i64(), Some(3));
+    assert_eq!(
+        db.query("SELECT count() FROM uni_idx WHERE hasAllTokens(Body, ['\u{212A}elvin'])")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(2)
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM uni_idx WHERE hasAllTokensCaseInsensitive(Body, ['\u{212A}elvin'])")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(2)
+    );
     assert_eq!(
         db.query("SELECT count() FROM uni_idx WHERE hasToken(Body, '\u{212A}elvin')")
             .unwrap()
