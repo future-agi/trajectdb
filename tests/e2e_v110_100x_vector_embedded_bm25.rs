@@ -2280,3 +2280,431 @@ fn build_ivf_from_stored_spans_http_c_abi_4bit_and_cluster() {
     let _ = fs::remove_dir_all(&cdir);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn filtered_ivf_multi_attr_tenant_mixed_case_rls_and_zero_surviving_telemetry() {
+    use trajectdb::query::executor::{execute_statement_with_ctx, QueryExecutionContext};
+    use trajectdb::query::parser::parse_query;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_ivf_multi_attr_rls_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Seed 700 flushed spans where every span has BOTH `project_id = 'proj_shared'` AND
+    // `org_id` in {'org_target', 'org_other'}, plus mixed-case `TenantCode` and numeric
+    // `tier_num`. Because `.tivf` built from spans stores `project_id` as its single inline
+    // tenant hash, SQL filtering on `org_id = 'org_target'` MUST NOT drop rows via an
+    // unverified inline tenant hash!
+    let mut spans = Vec::with_capacity(700);
+    let mut best_target_sid = String::new();
+    for i in 0..700u64 {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let is_target = i < 400;
+        let v = if i == 0 {
+            best_target_sid = sid.to_hex();
+            vec![1.0, 0.0, 0.0, 0.0]
+        } else if is_target {
+            let a = (i as f32) * 0.005 + 0.05;
+            vec![a.cos(), a.sin(), 0.0, 0.0]
+        } else {
+            let a = ((i - 400) as f32) * 0.005 + 0.01;
+            vec![a.cos(), 0.0, a.sin(), 0.0]
+        };
+        let mut attrs = BTreeMap::new();
+        attrs.insert("project_id".into(), JsonValue::String("proj_shared".into()));
+        attrs.insert(
+            "org_id".into(),
+            JsonValue::String(if is_target { "org_target" } else { "org_other" }.into()),
+        );
+        attrs.insert(
+            "TenantCode".into(),
+            JsonValue::String(if is_target { "alpha_code" } else { "beta_code" }.into()),
+        );
+        attrs.insert("attributes.tier_num".into(), JsonValue::Int(if is_target { 7 } else { 9 }));
+        attrs.insert("prompt_version".into(), JsonValue::Int(if is_target { 7 } else { 9 }));
+        spans.push(Span {
+            trace_id: tid,
+            span_id: sid,
+            name: format!("multi_attr_{i}"),
+            embedding: Some(v),
+            attributes: attrs,
+            start_ns: 1_700_000_000_000_000_000 + i * 1_000,
+            end_ns: 1_700_000_000_000_000_500 + i * 1_000,
+            ..Span::default()
+        });
+    }
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+    db.build_ivf_vector_index_from_spans(&IvfBuildConfig {
+        dim: 4,
+        nlist: 8,
+        ..IvfBuildConfig::default()
+    })
+    .unwrap();
+
+    // Add uncovered memtable rows for `org_target` farther from `[1, 0, 0, 0]` so any drop of
+    // covered rows would silently return only the farther memtable rows!
+    for j in 0..6u64 {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("project_id".into(), JsonValue::String("proj_shared".into()));
+        attrs.insert("org_id".into(), JsonValue::String("org_target".into()));
+        attrs.insert("TenantCode".into(), JsonValue::String("alpha_code".into()));
+        attrs.insert("attributes.tier_num".into(), JsonValue::Int(7));
+        attrs.insert("prompt_version".into(), JsonValue::Int(7));
+        db.ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("mem_far_{j}"),
+            embedding: Some(vec![0.0, 0.0, 0.0, 1.0]),
+            attributes: attrs,
+            start_ns: 1_700_000_001_000_000_000 + j * 1_000,
+            end_ns: 1_700_000_001_000_000_500 + j * 1_000,
+            ..Span::default()
+        })
+        .unwrap();
+    }
+
+    // 1. Multi-attribute `WHERE org_id = 'org_target'` with uncovered memtable rows MUST find
+    //    the exact covered nearest neighbor `best_target_sid` AND use IVF via `allowed_ids`.
+    let q_org = parse_query(
+        "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+         FROM spans WHERE org_id = 'org_target' ORDER BY d ASC LIMIT 5",
+    )
+    .unwrap();
+    let ctx_org = QueryExecutionContext::default();
+    let res_org = execute_statement_with_ctx(&db, q_org, None, "", &ctx_org).unwrap();
+    assert_eq!(res_org.rows.len(), 5);
+    assert_eq!(
+        res_org.rows[0][0].as_str(),
+        Some(best_target_sid.as_str()),
+        "covered multi-attribute span must not be dropped when project_id differs from org_id"
+    );
+    assert!(
+        res_org.rows[0][1].as_f64().unwrap() < 1e-5,
+        "nearest covered org_target span must beat farther memtable rows"
+    );
+    assert!(
+        ctx_org.exec_stats.vector_topk_ivf_uses() >= 1,
+        "broad org_id filter must still use IVF via sound allowed_ids"
+    );
+
+    // 2. Zero surviving rows in covered segments (`org_id = 'org_missing'`) must return 0 rows
+    //    and MUST NOT increment `vector_topk_ivf_uses()`.
+    let q_empty = parse_query(
+        "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+         FROM spans WHERE org_id = 'org_missing' ORDER BY d ASC LIMIT 5",
+    )
+    .unwrap();
+    let ctx_empty = QueryExecutionContext::default();
+    let res_empty = execute_statement_with_ctx(&db, q_empty, None, "", &ctx_empty).unwrap();
+    assert!(res_empty.rows.is_empty());
+    assert_eq!(
+        ctx_empty.exec_stats.vector_topk_ivf_uses(),
+        0,
+        "zero surviving prefilter rows must not count as an IVF search"
+    );
+
+    // 3. Mixed-case RLS policy (`TenantCode`) and dotted numeric RLS (`attributes.tier_num`)
+    //    must both return exact nearest matching rows without prefilter mismatches.
+    db.query("CREATE ROLE role_mixed_case").unwrap();
+    db.query("GRANT SELECT ON spans TO role_mixed_case").unwrap();
+    db.query("CREATE POLICY p_mixed ON spans FOR role_mixed_case USING (TenantCode = 'alpha_code')")
+        .unwrap();
+    let res_mixed = db
+        .query_as_role(
+            "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+             FROM spans ORDER BY d ASC LIMIT 5",
+            Some("role_mixed_case"),
+        )
+        .unwrap();
+    assert_eq!(res_mixed.rows.len(), 5);
+    assert_eq!(res_mixed.rows[0][0].as_str(), Some(best_target_sid.as_str()));
+
+    db.query("CREATE ROLE role_dotted_num").unwrap();
+    db.query("GRANT SELECT ON spans TO role_dotted_num").unwrap();
+    db.query(
+        "CREATE POLICY p_num ON spans FOR role_dotted_num USING ('attributes.tier_num' = '7')",
+    )
+    .unwrap();
+    let res_num = db
+        .query_as_role(
+            "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+             FROM spans ORDER BY d ASC LIMIT 5",
+            Some("role_dotted_num"),
+        )
+        .unwrap();
+    assert_eq!(res_num.rows.len(), 5);
+    assert_eq!(res_num.rows[0][0].as_str(), Some(best_target_sid.as_str()));
+
+    db.query("CREATE ROLE role_promoted_num").unwrap();
+    db.query("GRANT SELECT ON spans TO role_promoted_num").unwrap();
+    db.query("CREATE POLICY p_pnum ON spans FOR role_promoted_num USING (prompt_version = '7')")
+        .unwrap();
+    let res_pnum = db
+        .query_as_role(
+            "SELECT span_id, COSINE_DISTANCE(embedding, [1, 0, 0, 0]) AS d \
+             FROM spans ORDER BY d ASC LIMIT 5",
+            Some("role_promoted_num"),
+        )
+        .unwrap();
+    assert_eq!(res_pnum.rows.len(), 5);
+    assert_eq!(res_pnum.rows[0][0].as_str(), Some(best_target_sid.as_str()));
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_ivf_from_spans_enrolls_concurrent_inserts_into_delta_and_excludes_raced_deletes() {
+    use trajectdb::engine::{set_ivf_build_before_install_hook, VectorSearchIndex};
+
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            set_ivf_build_before_install_hook(None);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_ivf_build_race_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Seed initial flushed spans so stored-span build has a base `.tivf`.
+    for i in 0..8u64 {
+        db.ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("base_{i}"),
+            embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            start_ns: 1_000 + i * 100,
+            end_ns: 1_050 + i * 100,
+            ..Span::default()
+        })
+        .unwrap();
+    }
+    db.flush().unwrap();
+
+    let mem_race_sid = SpanId::new_random();
+    let flushed_race_sid = SpanId::new_random();
+    let deleted_race_sid = SpanId::new_random();
+
+    let _reset = HookReset;
+    let db_for_hook = db.clone();
+    let target_dir = dir.clone();
+    set_ivf_build_before_install_hook(Some(Arc::new(move |hook_dir: &std::path::Path| {
+        if hook_dir != target_dir {
+            return;
+        }
+        // 1. Concurrent brand-new span flushed into a segment absent from `seg_snapshot`.
+        db_for_hook
+            .ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: flushed_race_sid,
+                name: "flushed_during_build".into(),
+                embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+                start_ns: 5_000,
+                end_ns: 5_100,
+                ..Span::default()
+            })
+            .unwrap();
+        // 2. Concurrent span ingested + flushed + deleted before install commits.
+        db_for_hook
+            .ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: deleted_race_sid,
+                name: "deleted_during_build".into(),
+                embedding: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                start_ns: 5_200,
+                end_ns: 5_300,
+                ..Span::default()
+            })
+            .unwrap();
+        db_for_hook.flush().unwrap();
+        db_for_hook
+            .query(&format!(
+                "DELETE FROM spans WHERE span_id = '{}'",
+                deleted_race_sid.to_hex()
+            ))
+            .unwrap();
+        // 3. Concurrent brand-new span remaining in `span_memtable`.
+        db_for_hook
+            .ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: mem_race_sid,
+                name: "mem_during_build".into(),
+                embedding: Some(vec![0.0, 0.0, 1.0, 0.0]),
+                start_ns: 6_000,
+                end_ns: 6_100,
+                ..Span::default()
+            })
+            .unwrap();
+    })));
+
+    let sum = db
+        .build_ivf_vector_index_from_spans(&IvfBuildConfig {
+            dim: 4,
+            nlist: 2,
+            ..IvfBuildConfig::default()
+        })
+        .unwrap();
+    assert_eq!(sum.total_vectors, 8);
+    drop(_reset);
+
+    // Both concurrent live spans (flushed + memtable) MUST be immediately searchable via IVF,
+    // while the raced deletion MUST NOT appear.
+    let out_flushed = db
+        .search_vector_index(&[0.0, 1.0, 0.0, 0.0], 3, 2, None, true)
+        .unwrap()
+        .expect("IVF must serve flushed concurrent span");
+    assert_eq!(out_flushed.index, VectorSearchIndex::Ivf);
+    assert_eq!(out_flushed.hits.first().map(|h| h.span_id), Some(flushed_race_sid));
+    assert!(out_flushed.hits[0].distance < 1e-4);
+
+    let out_mem = db
+        .search_vector_index(&[0.0, 0.0, 1.0, 0.0], 3, 2, None, true)
+        .unwrap()
+        .expect("IVF must serve memtable concurrent span");
+    assert_eq!(out_mem.index, VectorSearchIndex::Ivf);
+    assert_eq!(out_mem.hits.first().map(|h| h.span_id), Some(mem_race_sid));
+    assert!(out_mem.hits[0].distance < 1e-4);
+
+    let out_del = db
+        .search_vector_index(&[0.0, 0.0, 0.0, 1.0], 5, 2, None, true)
+        .unwrap()
+        .expect("IVF must answer search");
+    assert!(
+        !out_del.hits.iter().any(|h| h.span_id == deleted_race_sid),
+        "raced deleted span must never be enrolled into ivf_delta: {:?}",
+        out_del.hits
+    );
+
+    // Reopen and confirm enrolled concurrent spans survive restart via persisted `ivf_delta.bin`.
+    drop(db);
+    let mut cfg_reopen = DbConfig::new(&dir);
+    cfg_reopen.auto_sketch_embeddings = false;
+    let db2 = TrajectDb::open(cfg_reopen).unwrap();
+    let out_f2 = db2
+        .search_vector_index(&[0.0, 1.0, 0.0, 0.0], 3, 2, None, true)
+        .unwrap()
+        .expect("IVF must serve flushed concurrent span after reopen");
+    assert_eq!(out_f2.index, VectorSearchIndex::Ivf);
+    assert_eq!(out_f2.hits.first().map(|h| h.span_id), Some(flushed_race_sid));
+    let out_m2 = db2
+        .search_vector_index(&[0.0, 0.0, 1.0, 0.0], 3, 2, None, true)
+        .unwrap()
+        .expect("IVF must serve memtable concurrent span after reopen");
+    assert_eq!(out_m2.index, VectorSearchIndex::Ivf);
+    assert_eq!(out_m2.hits.first().map(|h| h.span_id), Some(mem_race_sid));
+
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coordinator_vectors_build_single_shard_items_allow_empty_clear_and_dim_mismatch() {
+    let cdir = std::env::temp_dir().join(format!(
+        "tdb_cluster_ivf_edge_{}",
+        SpanId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&cdir).unwrap();
+    let mut cfg0 = DbConfig::new(cdir.join("s0"));
+    cfg0.auto_sketch_embeddings = false;
+    let mut cfg1 = DbConfig::new(cdir.join("s1"));
+    cfg1.auto_sketch_embeddings = false;
+    let db0 = TrajectDb::open(cfg0).unwrap();
+    let db1 = TrajectDb::open(cfg1).unwrap();
+
+    let srv0 = spawn_server(db0.clone(), "127.0.0.1:0", 4).unwrap();
+    let srv1 = spawn_server(db1.clone(), "127.0.0.1:0", 4).unwrap();
+    let ring = parse_shard_spec(&format!("0=http://{},1=http://{}", srv0.addr, srv1.addr)).unwrap();
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let coord_addr = coord.addr.to_string();
+
+    // 1. Explicit `{"items": [...]}` build via coordinator MUST route to a single shard (NOT
+    //    duplicate across both shards!).
+    let explicit_req = r#"{"dim":4,"metric":"cosine","nlist":1,"items":[
+        {"trace_id":"00000000000000000000000000000001","span_id":"0000000000000001","tenant_id":"t1","vector":[1,0,0,0]},
+        {"trace_id":"00000000000000000000000000000002","span_id":"0000000000000002","tenant_id":"t1","vector":[0,1,0,0]}
+    ]}"#;
+    let (st_exp, body_exp) =
+        http_request_raw(&coord_addr, "POST", "/api/v1/vectors/build", explicit_req);
+    assert_eq!(st_exp, 200, "explicit items build failed: {st_exp} {body_exp}");
+    assert_eq!(db0.ivf_vector_summary().unwrap().map(|s| s.total_vectors), Some(2));
+    assert!(
+        db1.ivf_vector_summary().unwrap().is_none(),
+        "explicit items build must NOT duplicate onto shard 1"
+    );
+
+    // 2. Stored-span rebuild with `allow_empty: true` on a shard that now has zero matching spans
+    //    MUST clear/detach any previously attached stale `.tivf` on that shard!
+    db1.ingest_span(Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "s1_only".into(),
+        embedding: Some(vec![0.0, 0.0, 1.0, 0.0]),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        ..Span::default()
+    })
+    .unwrap();
+    db1.flush().unwrap();
+    // Shard 0 currently has a stale `.tivf` from step 1 and 0 stored spans; shard 1 has 1 span.
+    let (st_rb, body_rb) = http_request_raw(
+        &coord_addr,
+        "POST",
+        "/api/v1/vectors/build",
+        r#"{"source":"spans","metric":"cosine","nlist":1}"#,
+    );
+    assert_eq!(st_rb, 200, "cluster rebuild with empty shard 0 failed: {st_rb} {body_rb}");
+    let rb_json = json::parse(&body_rb).unwrap();
+    assert_eq!(rb_json.get("total_vectors").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(rb_json.get("shards_built").and_then(|v| v.as_i64()), Some(1));
+    assert!(
+        db0.ivf_vector_summary().unwrap().is_none(),
+        "empty shard 0 must detach/clear its previously attached stale .tivf on allow_empty rebuild"
+    );
+    assert_eq!(db1.ivf_vector_summary().unwrap().map(|s| s.total_vectors), Some(1));
+
+    // 3. Cross-shard embedding dimension mismatch when `dim` is omitted MUST be rejected (400)!
+    db0.ingest_span(Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "s0_dim8".into(),
+        embedding: Some(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        start_ns: 3_000,
+        end_ns: 4_000,
+        ..Span::default()
+    })
+    .unwrap();
+    db0.flush().unwrap();
+    let (st_mis, body_mis) = http_request_raw(
+        &coord_addr,
+        "POST",
+        "/api/v1/vectors/build",
+        r#"{"source":"spans","metric":"cosine","nlist":1}"#,
+    );
+    assert_eq!(
+        st_mis, 400,
+        "cross-shard dim mismatch when dim is omitted must return 400, got {st_mis} {body_mis}"
+    );
+    assert!(
+        body_mis.contains("dimension mismatch"),
+        "expected dimension mismatch error message, got: {body_mis}"
+    );
+
+    drop(coord);
+    srv0.stop();
+    srv1.stop();
+    drop(db0);
+    drop(db1);
+    let _ = fs::remove_dir_all(&cdir);
+}

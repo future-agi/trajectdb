@@ -3066,9 +3066,14 @@ impl EvalLsmStore {
             if matches!(
                 ns,
                 LsmNamespace::Memory | LsmNamespace::SensorFrame | LsmNamespace::MediaTrack
-            ) && let Ok(Some(idx)) = self.trace_aux_index.get_mut().map(Option::as_mut)
-            {
-                idx.update_put(ns, key, &payload);
+            ) {
+                if self.key_may_exist_in_ssts(&ck) {
+                    // An SSTable may hold a newer revision than this write; drop the cached
+                    // index so the next lookup resolves the effective LWW winner across SSTs.
+                    self.invalidate_trace_aux_index();
+                } else if let Ok(Some(idx)) = self.trace_aux_index.get_mut().map(Option::as_mut) {
+                    idx.update_put(ns, key, &payload);
+                }
             }
             self.update_inventory_on_write(ns, &ck, false);
             self.memtable_bytes += ck.len() + payload.len() + 16;
@@ -3125,9 +3130,16 @@ impl EvalLsmStore {
                 } else if matches!(
                     ns,
                     LsmNamespace::Memory | LsmNamespace::SensorFrame | LsmNamespace::MediaTrack
-                ) && let Ok(Some(idx)) = self.trace_aux_index.get_mut().map(Option::as_mut)
-                {
-                    idx.update_delete(ns, raw_key);
+                ) {
+                    if self.key_may_exist_in_ssts(&ck) {
+                        // An SSTable may hold a newer revision than this tombstone; drop the
+                        // cached index so the next lookup resolves the effective LWW winner.
+                        self.invalidate_trace_aux_index();
+                    } else if let Ok(Some(idx)) =
+                        self.trace_aux_index.get_mut().map(Option::as_mut)
+                    {
+                        idx.update_delete(ns, raw_key);
+                    }
                 }
                 self.update_inventory_on_write(ns, &ck, true);
             } else {

@@ -1072,10 +1072,10 @@ impl SecondaryIndexes {
                 // absent from the sealed `.tivf` file; both must be tracked in `ivf_delta`.
                 Some(_) => true,
                 None => {
-                    // Remote IVF descriptor persisted while detached: track both updates and
-                    // brand-new spans of matching dimension so re-attaching sees them.
-                    !append_mode
-                        || had_prev_vector
+                    // Remote IVF descriptor persisted while detached: track only updates to
+                    // already-known or excluded spans so brand-new inserts do not populate
+                    // `ivf_delta` while no IVF index is attached.
+                    had_prev_vector
                         || was_in_delta
                         || self.remote_excluded_ids.contains(&packed)
                         || self.remote_excluded_traces.contains(&trace_id)
@@ -8365,7 +8365,7 @@ impl TrajectDb {
                     // may be absent from the sealed `.tivf`; deduplicated on merge if already in it.
                     true
                 } else {
-                    already_in_delta || is_remote_excluded || remote_ivf_dim.is_some()
+                    already_in_delta || is_remote_excluded
                 };
                 let _ = (masked_in_ivf, was_reconciled_at_open);
                 if should_note_at_open {
@@ -22002,6 +22002,20 @@ impl TrajectDb {
             return Err(e);
         }
 
+        // Persist pending Merkle reclaim hashes BEFORE unlinking or soft-deleting expiring
+        // segments so a crash mid-transition still allows VACUUM to reclaim orphaned payloads
+        // (VACUUM re-verifies liveness against surviving segments before freeing any blob).
+        if !expired_merkle_refs.is_empty() {
+            if let Err(e) = db
+                .merkle
+                .queue_reclaim_hashes(expired_merkle_refs.iter().copied())
+            {
+                eprintln!("[trajectdb] non-fatal retention reclaim queue error: {e}");
+            } else if let Err(e) = db.merkle.flush_pins() {
+                eprintln!("[trajectdb] non-fatal retention reclaim pin flush error: {e}");
+            }
+        }
+
         // Now safely transition columnar manifest & unlink local hot copies!
         for (sid, cold_key, use_attached) in live_cold_uploaded {
             if use_attached {
@@ -22074,17 +22088,6 @@ impl TrajectDb {
                     .file_size_bytes
                     .max(fs::metadata(&seg.path).map(|m| m.len()).unwrap_or(0));
                 pinned_expired_bytes = pinned_expired_bytes.saturating_add(seg_bytes);
-            }
-        }
-
-        if expired > 0 && !expired_merkle_refs.is_empty() {
-            if let Err(e) = db
-                .merkle
-                .queue_reclaim_hashes(expired_merkle_refs.iter().copied())
-            {
-                eprintln!("[trajectdb] non-fatal retention reclaim queue error: {e}");
-            } else if let Err(e) = db.merkle.flush_pins() {
-                eprintln!("[trajectdb] non-fatal retention reclaim pin flush error: {e}");
             }
         }
 
@@ -23407,15 +23410,22 @@ impl TrajectDb {
             digest: [u8; 32],
             wan_target: Option<WanSpanDeleteTarget>,
         }
-        let mut prematched_seg_ids: HashSet<u64> = HashSet::new();
-        let mut prematched_rows: HashMap<u64, Vec<PrematchedDeleteRow>> = HashMap::new();
+        let mut wan_feed_on_snap = false;
+        let mut wan_oidc_col_snap: Option<String> = None;
+        let mut prematched_segs: HashMap<
+            u64,
+            (
+                Arc<crate::storage::columnar_seg::ColumnarSegment>,
+                Vec<PrematchedDeleteRow>,
+            ),
+        > = HashMap::new();
 
         // Phase 1 & 2: For local non-volatile predicate/RLS deletes, snapshot immutable local
         // segments under a brief read lock and evaluate row matching + Merkle hydration completely
         // off the write lock so other tenants' ingest and queries continue without pausing.
         if can_prematch_off_lock {
-            let wan_feed_on_snap = self.wan_feed_enabled();
-            let wan_oidc_col_snap = wan_feed_on_snap
+            wan_feed_on_snap = self.wan_feed_enabled();
+            wan_oidc_col_snap = wan_feed_on_snap
                 .then(|| self.configured_oidc_tenant_col())
                 .flatten();
             let (snap_segments, snap_merkle) = {
@@ -23485,10 +23495,7 @@ impl TrajectDb {
                     });
                     Ok(())
                 })?;
-                prematched_seg_ids.insert(sid);
-                if !matched.is_empty() {
-                    prematched_rows.insert(sid, matched);
-                }
+                prematched_segs.insert(sid, (Arc::clone(seg), matched));
             }
         }
 
@@ -23566,14 +23573,18 @@ impl TrajectDb {
         }
         // TRA-80: a live erasure must not skip a legacy segment on an unverified zonemap or
         // Bloom. Check before anything is logged (skipping segments already verified off-lock).
-        if prematched_seg_ids.is_empty() {
+        if prematched_segs.is_empty() {
             verify_legacy_segment_crcs(&db.columnar.segments)?;
         } else {
             let unverified: Vec<_> = db
                 .columnar
                 .segments
                 .iter()
-                .filter(|s| !prematched_seg_ids.contains(&s.zonemap.segment_id))
+                .filter(|s| {
+                    !prematched_segs
+                        .get(&s.zonemap.segment_id)
+                        .is_some_and(|(snap_seg, _)| Arc::ptr_eq(s, snap_seg))
+                })
                 .cloned()
                 .collect();
             if !unverified.is_empty() {
@@ -23718,10 +23729,16 @@ impl TrajectDb {
                         }
                         let sid = seg.zonemap.segment_id;
                         let cold = seg.is_cold_remote();
-                        if !cold && prematched_seg_ids.contains(&sid) {
-                            // Immutable local segment already scanned off the write lock: apply
-                            // prematched rows still live in O(matched) with zero decode or I/O!
-                            if let Some(matched) = prematched_rows.remove(&sid) {
+                        let prematch_valid = !cold
+                            && wan_feed_on == wan_feed_on_snap
+                            && wan_oidc_col == wan_oidc_col_snap
+                            && prematched_segs
+                                .get(&sid)
+                                .is_some_and(|(snap_seg, _)| Arc::ptr_eq(seg, snap_seg));
+                        if prematch_valid {
+                            // Immutable local segment matches the off-lock snapshot and WAN config:
+                            // apply prematched rows still live in O(matched) with zero decode or I/O!
+                            if let Some((_, matched)) = prematched_segs.remove(&sid) {
                                 let mut rows = Vec::with_capacity(matched.len());
                                 for pm in matched {
                                     if seg.is_row_deleted(pm.row_idx as usize) {
@@ -31160,6 +31177,7 @@ impl TrajectDb {
             eff_cfg.key_ring,
             candidate_covered,
             capture,
+            None,
         )
     }
 
@@ -31369,6 +31387,10 @@ impl TrajectDb {
         };
         drop(built_tmp);
 
+        let snap_seg_ids: HashSet<u64> = seg_snapshot
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
         self.install_built_ivf_temp_file(
             &idx_dir,
             &data_dir,
@@ -31377,6 +31399,7 @@ impl TrajectDb {
             eff_cfg.key_ring,
             candidate_covered,
             capture,
+            Some((&seen_ids, &snap_seg_ids)),
         )
     }
 
@@ -31390,6 +31413,7 @@ impl TrajectDb {
         key_ring: Option<KeyRing>,
         candidate_covered: HashSet<u64>,
         capture: IvfBuildCapture,
+        enroll_from_spans: Option<(&HashSet<[u8; 24]>, &HashSet<u64>)>,
     ) -> Result<IvfIndexSummary> {
         run_ivf_build_before_install_hook(data_dir);
 
@@ -31401,9 +31425,12 @@ impl TrajectDb {
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             self.ensure_writable()?;
+            // Drain any completed concurrent ingests into secondary vector indexes before
+            // reconciling `idx.ivf_delta` against the newly built `.tivf`.
+            db.indexer.sync_barrier();
             // Deletes, purges and LWW updates journaled while the file was built outside the
             // lock. The new file came from `items` read before them, so it can still hold
-            // their vectors, and the old journal clear below would drop them (`TRA-22`).
+            // their vectors, and the old journal clear below would drop them.
             let raced = capture.take();
             let journal_kr = db.config.resolved_key_ring();
             if !raced.is_empty() {
@@ -31441,7 +31468,9 @@ impl TrajectDb {
                     db.wal.last_lsn(),
                 );
             }
-            if raced.is_empty() {
+            let raced_ids = raced.ids;
+            let raced_traces = raced.traces;
+            if raced_ids.is_empty() && raced_traces.is_empty() {
                 let _ = clear_ivf_exclusions(data_dir);
             } else {
                 // Only the raced exclusions apply to the new file. Leave them pending
@@ -31449,8 +31478,8 @@ impl TrajectDb {
                 // this write fails, the superset saved above stays and only over-excludes.
                 let raced_journal = IvfExclusionJournal {
                     applied_fp: None,
-                    excluded_ids: raced.ids,
-                    excluded_traces: raced.traces,
+                    excluded_ids: raced_ids.clone(),
+                    excluded_traces: raced_traces.clone(),
                 };
                 let _ = save_ivf_exclusions_atomic(data_dir, &raced_journal, journal_kr.as_ref());
             }
@@ -31475,6 +31504,93 @@ impl TrajectDb {
             idx.ivf_delta = kept_delta;
             idx.ivf_delta_tenants = carried_tenants;
             idx.ivf_delta_overflowed = false;
+            // Enroll any live matching-dimension spans written while the stored-span build ran
+            // outside `inner.write()` (both unflushed memtable spans and spans flushed into new
+            // segments absent from `seg_snapshot`), excluding raced deletions and tombstones.
+            if let Some((built_ids, snap_seg_ids)) = enroll_from_spans {
+                let target_dim = built.dim();
+                let lww_active = db.lww_read_dedup_needed.load(Ordering::Acquire);
+                let lww_tombs = if lww_active
+                    && db.use_durable_lww_tombstones()
+                    && !db.lww_tombstones.is_empty()
+                {
+                    Some(db.lww_tombstones.snapshot())
+                } else {
+                    None
+                };
+                let enroll_span = |sp: &Span, idx: &mut SecondaryIndexes| {
+                    if span_is_deleted(sp) {
+                        return;
+                    }
+                    let Some(emb) = sp.embedding.as_deref() else {
+                        return;
+                    };
+                    if emb.len() != target_dim || !emb.iter().all(|v| v.is_finite()) {
+                        return;
+                    }
+                    let packed = pack_ivf_id(sp.trace_id, sp.span_id);
+                    if built_ids.contains(&packed)
+                        || raced_ids.contains(&packed)
+                        || raced_traces.contains(&sp.trace_id)
+                    {
+                        return;
+                    }
+                    if let Some(ref tombs) = lww_tombs
+                        && let Ok(map) =
+                            tombs.lookup_many(std::iter::once(&sp.lww_key()), journal_kr.as_ref())
+                        && map
+                            .get(&sp.lww_key())
+                            .is_some_and(|&tv| tv >= span_lww_version(sp))
+                    {
+                        return;
+                    }
+                    let has_hnsw_vec = if target_dim == idx.vector.dim() {
+                        idx.vector
+                            .get_exact_vector_for_span(sp.trace_id, sp.span_id)
+                            .is_some()
+                    } else {
+                        idx.vector_partitions.get(&target_dim).is_some_and(|p| {
+                            p.get_exact_vector_for_span(sp.trace_id, sp.span_id)
+                                .is_some()
+                        })
+                    };
+                    if !has_hnsw_vec {
+                        return;
+                    }
+                    let tags = extract_ivf_tenant_tags(sp);
+                    let overflowed = ivf_delta::note_indexed_for_dim(
+                        &mut idx.ivf_delta,
+                        &mut idx.ivf_delta_tenants,
+                        target_dim,
+                        sp.trace_id,
+                        sp.span_id,
+                        emb.len(),
+                        tags,
+                    );
+                    if overflowed {
+                        if !idx.ivf_delta_overflowed {
+                            eprintln!(
+                                "[trajectdb] warning: IVF delta exceeded {} live updates while installing built IVF index; falling back to HNSW until the IVF index is rebuilt",
+                                ivf_delta::MAX_IVF_DELTA_IDS
+                            );
+                        }
+                        idx.ivf_delta_overflowed = true;
+                    }
+                };
+                for sp in db.snapshot_all_memtable() {
+                    enroll_span(&sp, &mut idx);
+                }
+                for seg in &db.columnar.segments {
+                    if snap_seg_ids.contains(&seg.zonemap.segment_id) {
+                        continue;
+                    }
+                    if let Ok(spans) = seg.read_all_spans() {
+                        for sp in &spans {
+                            enroll_span(sp, &mut idx);
+                        }
+                    }
+                }
+            }
             idx.remote_ivf_dim = None;
             idx.remote_excluded_ids.clear();
             idx.remote_excluded_traces.clear();
@@ -31498,6 +31614,70 @@ impl TrajectDb {
             let _ = fs::remove_file(tmp_tivf_path);
         }
         install_res
+    }
+
+    /// Detach and remove any local or remote `.tivf` index along with its companion delta,
+    /// coverage, and journal files so a shard with zero matching spans during an `allow_empty`
+    /// stored-span rebuild does not keep serving a stale index.
+    pub fn clear_ivf_vector_index(&self) -> Result<bool> {
+        self.ensure_writable()?;
+        let db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.ensure_writable()?;
+        let mut dirs = vec![self.storage_root.clone()];
+        if db.config.data_dir != self.storage_root {
+            dirs.push(db.config.data_dir.clone());
+        }
+        let mut cleared = false;
+        {
+            let mut idx = db
+                .indexes
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if idx.ivf_vector.take().is_some() {
+                cleared = true;
+            }
+            if !idx.ivf_covered_segments.is_empty() {
+                idx.ivf_covered_segments.clear();
+                cleared = true;
+            }
+            if !idx.ivf_delta.is_empty() || idx.ivf_delta_overflowed {
+                cleared = true;
+            }
+            idx.ivf_delta.clear();
+            idx.ivf_delta_tenants.clear();
+            idx.ivf_delta_overflowed = false;
+            idx.ivf_delta_dirty = false;
+            if idx.remote_ivf_dim.take().is_some() {
+                cleared = true;
+            }
+            idx.remote_excluded_ids.clear();
+            idx.remote_excluded_traces.clear();
+        }
+        for dir in &dirs {
+            let idx_dir = dir.join("indexes");
+            let tivf_path = idx_dir.join("vectors.tivf");
+            match fs::remove_file(&tivf_path) {
+                Ok(()) => {
+                    cleared = true;
+                    let _ = crate::storage::kernel_io::sync_dir(&idx_dir);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(DbError::Io(e)),
+            }
+            clear_ivf_exclusions(dir)?;
+            clear_ivf_coverage(dir)?;
+            clear_ivf_centroids_stale(dir)?;
+            clear_ivf_delta(dir)?;
+            clear_remote_ivf_descriptor(dir)?;
+            clear_ivf_dropped(dir);
+        }
+        if cleared {
+            db.data_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(cleared)
     }
 
     /// Compact a local `.tivf` index outside `inner.write()` and `memtable_flush_gate` so

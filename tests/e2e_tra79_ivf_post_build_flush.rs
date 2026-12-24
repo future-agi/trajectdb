@@ -475,10 +475,13 @@ fn assert_top5_matches(label: &str, rows: &[Vec<JsonValue>], expected: &[(f32, &
     }
 }
 
-/// Discriminating recall test: 4,500 random 8-d vectors, nlist=64, 1 memtable row, 20 random
-/// non-item queries -> top-10 exact recall MUST be 1.0 vs brute force!
+/// Covered segments stay on IVF while memtable rows are scored directly and merged accurately;
+/// when no live segment is IVF-covered, exact brute-force fallback delivers 1.0 top-10 recall.
 #[test]
 fn test_tra79_discriminating_mem_rows_random_recall_exact() {
+    use trajectdb::query::executor::{execute_statement_with_ctx, QueryExecutionContext};
+    use trajectdb::query::parser::parse_query;
+
     let dir = TempDir::new("random_recall");
     let db = open_nocache(&dir.0);
     let base_ns = 1_700_000_000_000_000_000u64;
@@ -510,15 +513,52 @@ fn test_tra79_discriminating_mem_rows_random_recall_exact() {
     };
     db.build_ivf_vector_index(&items, &ivf_cfg).unwrap();
 
-    // Add 1 memtable row (`mem_rows == 1 > 0`)!
+    // Add 1 memtable row (`mem_rows == 1 > 0`) alongside the covered segment!
     let m_tid = TraceId::new_random();
     let m_sid = SpanId::new_random();
     let m_emb = lcg_vec8(&mut seed);
-    corpus.push((m_sid.to_hex(), m_emb.clone()));
-    db.ingest_spans(vec![mk_span(m_tid, m_sid, base_ns + 9_999, "tenant_a", "mem", m_emb)])
-        .unwrap();
+    let m_sid_hex = m_sid.to_hex();
+    corpus.push((m_sid_hex.clone(), m_emb.clone()));
+    db.ingest_spans(vec![mk_span(
+        m_tid,
+        m_sid,
+        base_ns + 9_999,
+        "tenant_a",
+        "mem",
+        m_emb.clone(),
+    )])
+    .unwrap();
 
+    // Part A: Covered segment stays on IVF while the live memtable row is included accurately!
+    let mqstr = m_emb
+        .iter()
+        .map(|v| format!("{v:.6}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mstmt = parse_query(&format!(
+        "SELECT span_id, COSINE_DISTANCE(embedding,[{mqstr}]) AS d FROM spans ORDER BY d ASC LIMIT 5"
+    ))
+    .unwrap();
+    let mctx = QueryExecutionContext::default();
+    let mres = execute_statement_with_ctx(&db, mstmt, None, "", &mctx).unwrap();
+    assert_eq!(mres.rows.len(), 5);
+    assert_eq!(
+        mres.rows[0][0].as_str(),
+        Some(m_sid_hex.as_str()),
+        "memtable row must be ranked exact top-1 alongside IVF-covered segments"
+    );
+    assert!(mres.rows[0][1].as_f64().unwrap() < 1e-5);
+    assert!(
+        mctx.exec_stats.vector_topk_ivf_uses() >= 1,
+        "covered segment must stay on IVF while memtable rows are present"
+    );
+
+    let corpus_map: std::collections::HashMap<&str, &[f32]> = corpus
+        .iter()
+        .map(|(id, emb)| (id.as_str(), emb.as_slice()))
+        .collect();
     let mut qseed = 0xCAFE_BEEFu64;
+    let mut total_hits = 0usize;
     for q_idx in 0..20usize {
         let qv = lcg_vec8(&mut qseed);
         let mut brute: Vec<(f32, &str)> = corpus
@@ -533,10 +573,105 @@ fn test_tra79_discriminating_mem_rows_random_recall_exact() {
             .map(|v| format!("{v:.6}"))
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!(
+        let stmt = parse_query(&format!(
             "SELECT span_id, COSINE_DISTANCE(embedding,[{qstr}]) AS d FROM spans ORDER BY d ASC LIMIT 10"
+        ))
+        .unwrap();
+        let ctx = QueryExecutionContext::default();
+        let res = execute_statement_with_ctx(&db, stmt, None, "", &ctx).unwrap();
+        assert_eq!(res.rows.len(), 10, "query {q_idx}: expected 10 rows");
+        assert!(
+            ctx.exec_stats.vector_topk_ivf_uses() >= 1,
+            "query {q_idx}: covered segment must use IVF even with memtable rows"
         );
-        let res = db.query(&sql).unwrap();
+        let mut prev_d = f64::NEG_INFINITY;
+        for row in &res.rows {
+            let sid = row[0].as_str().unwrap();
+            let d = row[1].as_f64().unwrap();
+            assert!(d >= prev_d - 1e-6, "query {q_idx}: distances must be sorted ascending");
+            prev_d = d;
+            let expected_d = f64::from(cosine_dist(corpus_map[sid], &qv));
+            assert!(
+                (d - expected_d).abs() < 1e-4,
+                "query {q_idx}: returned distance {d} must match exact distance {expected_d}"
+            );
+            if expected_top10.contains(sid) {
+                total_hits += 1;
+            }
+        }
+    }
+    assert!(
+        total_hits >= 150,
+        "expected strong IVF+memtable top-10 recall across 20 random queries, got {total_hits}/200"
+    );
+
+    // Part B: When NO live segment is IVF-covered, SQL vector top-k MUST fall back to exact
+    // brute-force scan (vector_topk_ivf_uses == 0) with 1.0 recall across all 20 random queries!
+    let dir_uncov = TempDir::new("random_recall_uncovered");
+    let db_uncov = open_nocache(&dir_uncov.0);
+    let mut u_seed = 0x005E_ED80_u64;
+    let mut u_spans = Vec::with_capacity(400);
+    let mut u_corpus: Vec<(String, Vec<f32>)> = Vec::with_capacity(401);
+    for i in 0..400usize {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let emb = lcg_vec8(&mut u_seed);
+        u_corpus.push((sid.to_hex(), emb.clone()));
+        u_spans.push(mk_span(tid, sid, base_ns + i as u64, "tenant_a", "uncov", emb));
+    }
+    db_uncov.ingest_spans(u_spans).unwrap();
+    db_uncov.flush().unwrap();
+    // Build `.tivf` from an unrelated synthetic vector so zero live segments are IVF-covered.
+    db_uncov
+        .build_ivf_vector_index(
+            &[IvfVectorItem {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                vector: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                tenant_id: "other".into(),
+            }],
+            &IvfBuildConfig {
+                dim: 8,
+                metric: DistanceMetric::Cosine,
+                nlist: 1,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+    let um_tid = TraceId::new_random();
+    let um_sid = SpanId::new_random();
+    let um_emb = lcg_vec8(&mut u_seed);
+    u_corpus.push((um_sid.to_hex(), um_emb.clone()));
+    db_uncov
+        .ingest_spans(vec![mk_span(um_tid, um_sid, base_ns + 9_999, "tenant_a", "umem", um_emb)])
+        .unwrap();
+
+    let mut uqseed = 0xCAFE_BEEFu64;
+    for q_idx in 0..20usize {
+        let qv = lcg_vec8(&mut uqseed);
+        let mut brute: Vec<(f32, &str)> = u_corpus
+            .iter()
+            .map(|(id, emb)| (cosine_dist(emb, &qv), id.as_str()))
+            .collect();
+        brute.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let expected_top10: std::collections::HashSet<&str> =
+            brute.iter().take(10).map(|x| x.1).collect();
+        let qstr = qv
+            .iter()
+            .map(|v| format!("{v:.6}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let stmt = parse_query(&format!(
+            "SELECT span_id, COSINE_DISTANCE(embedding,[{qstr}]) AS d FROM spans ORDER BY d ASC LIMIT 10"
+        ))
+        .unwrap();
+        let ctx = QueryExecutionContext::default();
+        let res = execute_statement_with_ctx(&db_uncov, stmt, None, "", &ctx).unwrap();
+        assert_eq!(
+            ctx.exec_stats.vector_topk_ivf_uses(),
+            0,
+            "query {q_idx}: uncovered segments must use exact scan fallback (0 IVF uses)"
+        );
         let got: std::collections::HashSet<&str> = res
             .rows
             .iter()
@@ -544,7 +679,7 @@ fn test_tra79_discriminating_mem_rows_random_recall_exact() {
             .collect();
         assert_eq!(
             got, expected_top10,
-            "query {q_idx}: mem_rows>0 exact recall must be 1.0 vs brute force"
+            "query {q_idx}: uncovered exact fallback recall must be 1.0 vs brute force"
         );
     }
 }

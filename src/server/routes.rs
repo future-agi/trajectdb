@@ -15988,6 +15988,9 @@ fn handle_vectors_build(
             Err(crate::DbError::InvalidArgument(msg))
                 if allow_empty && msg.contains("no stored spans with matching embeddings") =>
             {
+                if let Err(e) = db.clear_ivf_vector_index() {
+                    return HttpResponse::error_json(e.http_status(), &e.to_string());
+                }
                 let mut m = BTreeMap::new();
                 m.insert("dim".into(), JsonValue::Int(dim as i64));
                 m.insert("total_vectors".into(), JsonValue::Int(0));

@@ -2032,3 +2032,121 @@ fn purge_trace_indexed_aux_removes_victim_and_preserves_survivor() -> Result<()>
     assert!(sig_ids.contains(&"sig-survivor"));
     Ok(())
 }
+
+#[test]
+fn purge_trace_erases_sst_resident_aux_records_after_out_of_order_lww_write_and_delete() -> Result<()> {
+    use trajectdb::storage::eval_lsm::EvalLsmStore;
+
+    let dir = TestDir::new("purge_trace_sst_out_of_order_lww");
+    let victim_tid = TraceId::new_random();
+    let decoy_tid = TraceId::new_random();
+    let dummy_tid = TraceId::new_random();
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+
+    // 1. Direct EvalLsmStore test: SST-resident Memory/SensorFrame/MediaTrack at version T=10_000,
+    //    hydrate TraceAuxIndex, then apply BOTH an older out-of-order delete (T=4_000) AND an
+    //    older out-of-order put redirecting source trace (T=5_000). The SST revision MUST still
+    //    be reported by TraceAuxIndex!
+    {
+        let lsm_dir = dir.root.join("lsm_unit");
+        let mut lsm = EvalLsmStore::open(&lsm_dir, 64 * 1024)?;
+        let mut mem_hi = MemoryRecord::from_json(&json::parse(
+            r#"{"memory_id":"mem-sst-1","user_id":"alice","content":"SECRET_MEM"}"#,
+        )?)?;
+        mem_hi.source_trace_id = Some(victim_tid);
+        mem_hi.recorded_ns = base_ns + 10_000;
+        let frame_hi =
+            make_sensor_frame("frame-sst-1", "ep-sst", victim_tid, "SECRET_FRAME", base_ns + 10_000)?;
+        // `put_media_track` stamps `now_unix_nanos().max(start_ns)`, so place the SST winner at
+        // `FUTURE + 10_000` to ensure subsequent older writes (`now_unix_nanos()`) lose LWW.
+        let track_hi = make_media_track("track-sst-1", "alice", victim_tid, FUTURE + 10_000)?;
+
+        lsm.put_memory(&mem_hi)?;
+        lsm.put_sensor_frame(&frame_hi)?;
+        lsm.put_media_track(&track_hi)?;
+        lsm.flush()?;
+
+        // Hydrate TraceAuxIndex while records reside in SST.
+        assert_eq!(lsm.memory_ids_for_trace(&victim_tid)?, vec!["mem-sst-1"]);
+        assert_eq!(lsm.sensor_frame_keys_for_trace(&victim_tid)?.len(), 1);
+        assert_eq!(lsm.media_track_ids_for_trace(&victim_tid)?, vec!["track-sst-1"]);
+
+        // Out-of-order older delete (T=4_000 < SST T=10_000) MUST NOT hide SST-resident records!
+        lsm.delete_memory("mem-sst-1", base_ns + 4_000)?;
+        lsm.delete_sensor_frame(&frame_hi.lsm_key(), base_ns + 4_000)?;
+        lsm.delete_media_track("track-sst-1", base_ns + 4_000)?;
+        assert_eq!(
+            lsm.memory_ids_for_trace(&victim_tid)?,
+            vec!["mem-sst-1"],
+            "older delete must not drop SST-resident memory from TraceAuxIndex"
+        );
+        assert_eq!(
+            lsm.sensor_frame_keys_for_trace(&victim_tid)?.len(),
+            1,
+            "older delete must not drop SST-resident sensor frame from TraceAuxIndex"
+        );
+        assert_eq!(
+            lsm.media_track_ids_for_trace(&victim_tid)?,
+            vec!["track-sst-1"],
+            "older delete must not drop SST-resident media track from TraceAuxIndex"
+        );
+
+        // Out-of-order older put redirecting to `decoy_tid` (T=5_000 < SST T=10_000) MUST NOT
+        // drop the SST-resident `victim_tid` mapping!
+        let mut mem_lo = mem_hi.clone();
+        mem_lo.source_trace_id = Some(decoy_tid);
+        mem_lo.recorded_ns = base_ns + 5_000;
+        let frame_lo =
+            make_sensor_frame("frame-sst-1", "ep-sst", decoy_tid, "OLD_FRAME", base_ns + 5_000)?;
+        let track_lo = make_media_track("track-sst-1", "alice", decoy_tid, base_ns + 5_000)?;
+        lsm.put_memory(&mem_lo)?;
+        lsm.put_sensor_frame(&frame_lo)?;
+        lsm.put_media_track(&track_lo)?;
+        assert_eq!(lsm.memory_ids_for_trace(&victim_tid)?, vec!["mem-sst-1"]);
+        assert_eq!(lsm.sensor_frame_keys_for_trace(&victim_tid)?.len(), 1);
+        assert_eq!(lsm.media_track_ids_for_trace(&victim_tid)?, vec!["track-sst-1"]);
+    }
+
+    // 2. End-to-end TrajectDb test: SST-resident Memory/MediaTrack + hydrated TraceAuxIndex +
+    //    out-of-order older put redirecting source_trace_id + PURGE TRACE MUST erase the SST record!
+    let db = dir.open()?;
+    db.ingest_span(make_span(victim_tid, SpanId::new_random(), "alice", "victim-op"))?;
+    let mut mem_hi = MemoryRecord::from_json(&json::parse(
+        r#"{"memory_id":"mem-e2e-sst","user_id":"alice","content":"E2E_VICTIM_MEM"}"#,
+    )?)?;
+    mem_hi.source_trace_id = Some(victim_tid);
+    mem_hi.recorded_ns = base_ns + 20_000;
+    db.put_memory(mem_hi.clone())?;
+    db.create_media_track(make_media_track("track-e2e-sst", "alice", victim_tid, FUTURE + 20_000)?)?;
+    db.flush()?;
+    db.compact_eval_lsm()?;
+
+    // Warm TraceAuxIndex via an unrelated purge.
+    db.query(&format!("PURGE TRACE '{}'", dummy_tid.to_hex()))?;
+
+    // Out-of-order older writes redirecting to `decoy_tid` at T=5_000 (< SST T=20_000).
+    let mut mem_lo = mem_hi;
+    mem_lo.source_trace_id = Some(decoy_tid);
+    mem_lo.recorded_ns = base_ns + 5_000;
+    db.put_memory(mem_lo)?;
+    db.create_media_track(make_media_track("track-e2e-sst", "alice", decoy_tid, base_ns + 5_000)?)?;
+
+    // PURGE TRACE on `victim_tid` MUST erase both SST-resident records!
+    db.query(&format!("PURGE TRACE '{}'", victim_tid.to_hex()))?;
+    drop(db);
+
+    let reopened = dir.open()?;
+    let mems = reopened.query("SELECT memory_id FROM memories")?;
+    let mem_ids: Vec<&str> = mems.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(
+        !mem_ids.contains(&"mem-e2e-sst"),
+        "SST-resident memory record must be erased by PURGE TRACE after out-of-order older write"
+    );
+    let tracks = reopened.query("SELECT track_id FROM media_tracks")?;
+    let track_ids: Vec<&str> = tracks.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(
+        !track_ids.contains(&"track-e2e-sst"),
+        "SST-resident media track must be erased by PURGE TRACE after out-of-order older write"
+    );
+    Ok(())
+}

@@ -10949,13 +10949,13 @@ impl ColumnarStore {
     pub(crate) fn purge_mounted_segments_with<S>(
         &mut self,
         state: &mut S,
-        prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
+        mut prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
         before_commit: impl FnOnce(&mut S) -> Result<()>,
     ) -> Result<(usize, usize)> {
         let mut remote_committed = false;
         self.purge_mounted_segments_with_progress(
             state,
-            prepare,
+            |s, seg| prepare(s, seg),
             before_commit,
             &mut remote_committed,
         )
@@ -10968,7 +10968,7 @@ impl ColumnarStore {
     pub(crate) fn purge_mounted_segments_with_progress<S>(
         &mut self,
         state: &mut S,
-        mut prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
+        mut prepare: impl FnMut(&mut S, &Arc<ColumnarSegment>) -> Result<(Vec<Span>, usize)>,
         before_commit: impl FnOnce(&mut S) -> Result<()>,
         remote_committed: &mut bool,
     ) -> Result<(usize, usize)> {

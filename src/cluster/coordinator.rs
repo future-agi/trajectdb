@@ -12489,6 +12489,29 @@ fn broadcast_vectors_build(
     req: &HttpRequest,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
+    let parsed_req = std::str::from_utf8(&req.body)
+        .ok()
+        .and_then(|s| {
+            if s.trim().is_empty() {
+                Some(JsonValue::Object(BTreeMap::new()))
+            } else {
+                json::parse(s).ok()
+            }
+        });
+    let is_stored_spans = parsed_req.as_ref().is_some_and(|v| {
+        v.get("source")
+            .and_then(|x| x.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("spans"))
+            || v.get("from_spans").and_then(|x| x.as_bool()).unwrap_or(false)
+            || v.get("items").is_none()
+            || matches!(v.get("items"), Some(JsonValue::Null))
+    });
+    // Explicit `{"items": [...]}` payloads (and unparseable bodies) route to a single shard
+    // rather than duplicating the supplied items across every shard.
+    if !is_stored_spans {
+        return forward_write_to_first_shard(state, req, fwd_hdrs);
+    }
+
     let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
         Ok(s) => s,
         Err(e) => return HttpResponse::error_json(500, &e),
@@ -12508,31 +12531,17 @@ fn broadcast_vectors_build(
         return HttpResponse::error_json(503, "coordinator has no shards configured");
     }
 
-    let parsed_req = std::str::from_utf8(&req.body)
-        .ok()
-        .and_then(|s| {
-            if s.trim().is_empty() {
-                Some(JsonValue::Object(BTreeMap::new()))
-            } else {
-                json::parse(s).ok()
-            }
-        });
-    let is_stored_spans = parsed_req.as_ref().is_some_and(|v| {
-        v.get("source")
-            .and_then(|x| x.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("spans"))
-            || v.get("from_spans").and_then(|x| x.as_bool()).unwrap_or(false)
-            || v.get("items").is_none()
-            || matches!(v.get("items"), Some(JsonValue::Null))
-    });
     let caller_allow_empty = parsed_req
         .as_ref()
         .and_then(|v| v.get("allow_empty"))
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
-    let forward_body: Vec<u8> = if is_stored_spans
-        && let Some(JsonValue::Object(mut obj)) = parsed_req
-    {
+    let caller_dim = parsed_req
+        .as_ref()
+        .and_then(|v| v.get("dim"))
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    let forward_body: Vec<u8> = if let Some(JsonValue::Object(mut obj)) = parsed_req {
         obj.insert("allow_empty".into(), JsonValue::Bool(true));
         JsonValue::Object(obj).to_canonical_string().into_bytes()
     } else {
@@ -12546,11 +12555,10 @@ fn broadcast_vectors_build(
     let mut total_raw = 0i64;
     let mut total_rabitq = 0i64;
     let mut total_file = 0i64;
-    let mut dim = 0i64;
+    let mut dim = caller_dim.max(0);
     let mut rabitq_bits = 0i64;
     let mut has_exact_tv01 = false;
     let mut shards_built = 0i64;
-    let mut first_ok: Option<(u16, Vec<u8>)> = None;
 
     for (sid, eps) in shards {
         let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
@@ -12560,12 +12568,22 @@ fn broadcast_vectors_build(
                     && let Ok(v) = json::parse(s)
                 {
                     let sv = v.get("total_vectors").and_then(JsonValue::as_i64).unwrap_or(0);
+                    let shard_dim = v.get("dim").and_then(JsonValue::as_i64).unwrap_or(0);
+                    if sv > 0 && shard_dim > 0 {
+                        if dim == 0 {
+                            dim = shard_dim;
+                        } else if shard_dim != dim {
+                            return HttpResponse::error_json(
+                                400,
+                                &format!(
+                                    "cross-shard embedding dimension mismatch across stored spans (expected {dim}, shard {sid} has {shard_dim}); specify an explicit 'dim'"
+                                ),
+                            );
+                        }
+                    }
                     total_vectors += sv;
                     if sv > 0 {
                         shards_built += 1;
-                    }
-                    if dim == 0 {
-                        dim = v.get("dim").and_then(JsonValue::as_i64).unwrap_or(0);
                     }
                     if rabitq_bits == 0 {
                         rabitq_bits = v.get("rabitq_bits").and_then(JsonValue::as_i64).unwrap_or(0);
@@ -12586,9 +12604,6 @@ fn broadcast_vectors_build(
                         .and_then(JsonValue::as_bool)
                         .unwrap_or(false);
                 }
-                if first_ok.is_none() {
-                    first_ok = Some((status, resp_body));
-                }
             }
             Ok((status, resp_body)) => {
                 return HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body);
@@ -12601,31 +12616,24 @@ fn broadcast_vectors_build(
         }
     }
     state.routed_writes.fetch_add(1, Ordering::Relaxed);
-    if is_stored_spans {
-        if total_vectors == 0 && !caller_allow_empty {
-            return HttpResponse::error_json(
-                400,
-                "no stored spans with matching embeddings found to build .tivf index",
-            );
-        }
-        let mut m = BTreeMap::new();
-        m.insert("dim".into(), JsonValue::Int(dim));
-        m.insert("total_vectors".into(), JsonValue::Int(total_vectors));
-        m.insert("nlist".into(), JsonValue::Int(total_nlist));
-        m.insert("rabitq_bits".into(), JsonValue::Int(rabitq_bits));
-        m.insert("ram_bytes".into(), JsonValue::Int(total_ram));
-        m.insert("raw_f32_bytes".into(), JsonValue::Int(total_raw));
-        m.insert("rabitq_bytes".into(), JsonValue::Int(total_rabitq));
-        m.insert("file_bytes".into(), JsonValue::Int(total_file));
-        m.insert("has_exact_tv01".into(), JsonValue::Bool(has_exact_tv01));
-        m.insert("shards_built".into(), JsonValue::Int(shards_built));
-        return HttpResponse::json(200, JsonValue::Object(m).to_canonical_string());
+    if total_vectors == 0 && !caller_allow_empty {
+        return HttpResponse::error_json(
+            400,
+            "no stored spans with matching embeddings found to build .tivf index",
+        );
     }
-    if let Some((status, resp_body)) = first_ok {
-        HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body)
-    } else {
-        HttpResponse::json(200, r#"{"status":"OK"}"#.into())
-    }
+    let mut m = BTreeMap::new();
+    m.insert("dim".into(), JsonValue::Int(dim));
+    m.insert("total_vectors".into(), JsonValue::Int(total_vectors));
+    m.insert("nlist".into(), JsonValue::Int(total_nlist));
+    m.insert("rabitq_bits".into(), JsonValue::Int(rabitq_bits));
+    m.insert("ram_bytes".into(), JsonValue::Int(total_ram));
+    m.insert("raw_f32_bytes".into(), JsonValue::Int(total_raw));
+    m.insert("rabitq_bytes".into(), JsonValue::Int(total_rabitq));
+    m.insert("file_bytes".into(), JsonValue::Int(total_file));
+    m.insert("has_exact_tv01".into(), JsonValue::Bool(has_exact_tv01));
+    m.insert("shards_built".into(), JsonValue::Int(shards_built));
+    HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
 }
 
 fn broadcast_write_all_shards(
