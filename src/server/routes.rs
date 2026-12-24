@@ -419,32 +419,52 @@ pub(crate) fn authenticate_http_request_with_policy(
     let is_protected = !is_public_probe_or_ui;
 
     // Cross-origin browser request protection (`Origin`, `Sec-Fetch-Site`, `Sec-Fetch-Mode`,
-    // non-simple browser write proof, and loopback `Host` DNS-rebinding guard) BEFORE executing
-    // any route or SQL query!
-    if let Err(msg) = crate::server::http::check_cross_site_request_with_policy(
+    // non-simple browser write proof headers, and loopback `Host` DNS-rebinding guard) BEFORE
+    // executing any route or SQL query. When only the same-origin read-only `POST /` browser SQL
+    // exception could admit the request, defer body parsing until after authentication succeeds.
+    let needs_read_only_browser_sql_check = match crate::server::http::check_cross_site_request_with_policy(
         req,
         db.requires_auth(),
         is_health_or_metrics_probe,
         is_public_ui,
         policy,
     ) {
-        if is_clickhouse_sql {
-            let qid = resolve_clickhouse_query_id(req);
-            let fmt = resolve_clickhouse_default_format(req);
-            return Err(clickhouse_http_error(
-                403,
-                crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED,
-                &msg,
-                &qid,
-                canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
-            ));
+        Ok(flag) => flag,
+        Err(msg) => {
+            if is_clickhouse_sql {
+                let qid = resolve_clickhouse_query_id(req);
+                let fmt = resolve_clickhouse_default_format(req);
+                return Err(clickhouse_http_error(
+                    403,
+                    crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED,
+                    &msg,
+                    &qid,
+                    canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
+                ));
+            }
+            return Err(HttpResponse::error_json(403, &msg));
         }
-        return Err(HttpResponse::error_json(403, &msg));
-    }
+    };
 
     if is_protected {
         match db.authenticate_http_bearer(supplied_key.as_deref()) {
             Ok(p) => {
+                if needs_read_only_browser_sql_check
+                    && let Err(msg) = crate::server::http::check_read_only_browser_sql(req)
+                {
+                    if is_clickhouse_sql {
+                        let qid = resolve_clickhouse_query_id(req);
+                        let fmt = resolve_clickhouse_default_format(req);
+                        return Err(clickhouse_http_error(
+                            403,
+                            crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED,
+                            &msg,
+                            &qid,
+                            canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
+                        ));
+                    }
+                    return Err(HttpResponse::error_json(403, &msg));
+                }
                 // Record each API-key or OIDC JWT request in the SIEM ledger before it runs (skip
                 // audit-read endpoints so `/audit/verify` stays read-only). This runs on the node
                 // that receives the request, before any Raft proposal; replicated apply never

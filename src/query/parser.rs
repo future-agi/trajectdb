@@ -1,6 +1,8 @@
 //! Recursive-descent parser for ANSI SQL + ATQL Agent, RL, Memory, Robotics & Admin Commands
 //! with strict recursion-depth protection.
 
+use std::collections::HashSet;
+
 use crate::error::{DbError, Result};
 use crate::query::ast::*;
 use crate::query::lexer::{tokenize_query, tokenize_query_with_dialect, SqlDialect, Token};
@@ -111,6 +113,8 @@ fn parse_query_inner(
         depth: 0,
         expr_nodes: 0,
         in_where_or_on: false,
+        position_not_in: HashSet::new(),
+        in_needle: false,
     };
     let stmt = p.parse_statement()?;
     if matches!(p.peek(), Token::Semicolon) {
@@ -352,6 +356,8 @@ struct Parser<'a> {
     depth: usize,
     expr_nodes: usize,
     in_where_or_on: bool,
+    position_not_in: HashSet<(usize, bool)>,
+    in_needle: bool,
 }
 
 impl Parser<'_> {
@@ -7699,10 +7705,36 @@ impl Parser<'_> {
                     }
                     // SQL-standard `POSITION(<needle> IN <haystack>)` -> swapped to ClickHouse
                     // `POSITION(<haystack>, <needle>)` while preserving ClickHouse 2-arg `position(haystack, needle)`.
-                    if name.eq_ignore_ascii_case("POSITION") {
+                    if name.eq_ignore_ascii_case("POSITION")
+                        && !matches!(self.peek(), Token::RParen | Token::Star)
+                        && !self.position_not_in.contains(&(self.pos, self.in_where_or_on))
+                    {
                         let saved_pos = self.pos;
                         let saved_nodes = self.expr_nodes;
-                        if let Ok(needle) = self.parse_additive()
+                        let saved_depth = self.depth;
+                        let prev_in_needle = self.in_needle;
+                        self.in_needle = true;
+                        let count_needle_depth = prev_in_needle
+                            && crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                                crate::cluster::apply_level::LEVEL_POSITION_NEEDLE_DEPTH,
+                            );
+                        let needle_res = if count_needle_depth {
+                            match self.enter_depth() {
+                                Ok(()) => {
+                                    let r = self.parse_additive();
+                                    self.leave_depth();
+                                    r
+                                }
+                                Err(e) => {
+                                    self.leave_depth();
+                                    Err(e)
+                                }
+                            }
+                        } else {
+                            self.parse_additive()
+                        };
+                        self.in_needle = prev_in_needle;
+                        if let Ok(needle) = needle_res
                             && self.eat_kw("IN")
                         {
                             let haystack = self.parse_expr()?;
@@ -7716,19 +7748,20 @@ impl Parser<'_> {
                                 args: vec![haystack, needle],
                             });
                         }
+                        self.position_not_in.insert((saved_pos, self.in_where_or_on));
                         self.pos = saved_pos;
                         self.expr_nodes = saved_nodes;
+                        self.depth = saved_depth;
                     }
                     // ANSI SQL `SUBSTRING(<expr> FROM <start> [FOR <len>])` / `SUBSTR(...)`
                     // while preserving comma-separated `SUBSTRING(expr, start [, len])` calls.
-                    if name.eq_ignore_ascii_case("SUBSTRING")
-                        || name.eq_ignore_ascii_case("SUBSTR")
+                    let mut pre_parsed_first_arg: Option<Expr> = None;
+                    if (name.eq_ignore_ascii_case("SUBSTRING")
+                        || name.eq_ignore_ascii_case("SUBSTR"))
+                        && !matches!(self.peek(), Token::RParen | Token::Star)
                     {
-                        let saved_pos = self.pos;
-                        let saved_nodes = self.expr_nodes;
-                        if let Ok(target) = self.parse_expr()
-                            && self.eat_kw("FROM")
-                        {
+                        let target = self.parse_expr()?;
+                        if self.eat_kw("FROM") {
                             let start_expr = self.parse_expr()?;
                             let mut args = vec![target, start_expr];
                             if self.eat_kw("FOR") {
@@ -7744,8 +7777,7 @@ impl Parser<'_> {
                                 args,
                             });
                         }
-                        self.pos = saved_pos;
-                        self.expr_nodes = saved_nodes;
+                        pre_parsed_first_arg = Some(target);
                     }
                     let func_upper_init = name.to_ascii_uppercase();
                     if matches!(
@@ -7942,23 +7974,32 @@ impl Parser<'_> {
                             | "MAPFILTER"
                     );
                     let mut args = Vec::new();
-                    if !matches!(self.peek(), Token::RParen) {
-                        loop {
-                            if matches!(self.peek(), Token::Star) {
-                                self.advance();
-                                args.push(Expr::Column("*".into()));
-                            } else if is_higher_order
-                                && let Some(lam) = self.try_parse_lambda()?
-                            {
-                                args.push(lam);
-                            } else {
-                                args.push(self.parse_expr()?);
-                            }
-                            if matches!(self.peek(), Token::Comma) {
-                                self.advance();
-                            } else {
-                                break;
-                            }
+                    let mut parse_more_args = if let Some(first) = pre_parsed_first_arg {
+                        args.push(first);
+                        if matches!(self.peek(), Token::Comma) {
+                            self.advance();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        !matches!(self.peek(), Token::RParen)
+                    };
+                    while parse_more_args {
+                        if matches!(self.peek(), Token::Star) {
+                            self.advance();
+                            args.push(Expr::Column("*".into()));
+                        } else if is_higher_order
+                            && let Some(lam) = self.try_parse_lambda()?
+                        {
+                            args.push(lam);
+                        } else {
+                            args.push(self.parse_expr()?);
+                        }
+                        if matches!(self.peek(), Token::Comma) {
+                            self.advance();
+                        } else {
+                            parse_more_args = false;
                         }
                     }
                     if !matches!(self.advance(), Token::RParen) {
@@ -8889,6 +8930,8 @@ pub(crate) fn parse_table_ref_str(raw: &str) -> Result<(TableRef, Option<String>
         depth: 0,
         expr_nodes: 0,
         in_where_or_on: false,
+        position_not_in: HashSet::new(),
+        in_needle: false,
     };
     let res = p.parse_table_ref_with_raw()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -8916,6 +8959,8 @@ pub(crate) fn parse_expr_str(raw: &str) -> Result<Expr> {
         depth: 0,
         expr_nodes: 0,
         in_where_or_on: false,
+        position_not_in: HashSet::new(),
+        in_needle: false,
     };
     let expr = p.parse_expr()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -8943,6 +8988,8 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
         depth: 0,
         expr_nodes: 0,
         in_where_or_on: false,
+        position_not_in: HashSet::new(),
+        in_needle: false,
     };
     let item = p.parse_single_order_by_item()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -8952,6 +8999,335 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
         )));
     }
     Ok(item)
+}
+
+/// Single-pass token-level estimator of nested `POSITION` / `SUBSTRING` / `SUBSTR` first-argument
+/// parsing cost.
+///
+/// Returns `(max_open_position_first_args, extra_reread_tokens)`:
+/// - `max_open_position_first_args`: maximum number of `POSITION(...)` first arguments open
+///   simultaneously across the token stream.
+/// - `extra_reread_tokens`: saturating count of extra tokens that a backtracking `v1.13.2` parser
+///   would re-read across first arguments ending at `,`, `)`, or end-of-text (counted `2x`), while
+///   first arguments ending at `IN` (`POSITION`) or `FROM` (`SUBSTRING`/`SUBSTR`) count once (`1x`).
+pub(crate) fn first_arg_cost(sql: &str, dialect: SqlDialect) -> (usize, u64) {
+    let Ok(tokens) = tokenize_query_with_dialect(sql, dialect) else {
+        return (0, 0);
+    };
+
+    enum Frame {
+        Other {
+            is_bracket: bool,
+            raw: u64,
+            work: u64,
+        },
+        Position {
+            in_first_arg: bool,
+            raw: u64,
+            work: u64,
+            after_raw: u64,
+            after_work: u64,
+        },
+        Substring {
+            in_first_arg: bool,
+            raw: u64,
+            work: u64,
+            after_raw: u64,
+            after_work: u64,
+        },
+    }
+
+    #[derive(Clone, Copy)]
+    enum PendingCall {
+        None,
+        Position,
+        Substring,
+    }
+
+    let add_to_top = |stack: &mut [Frame],
+                      root_raw: &mut u64,
+                      root_work: &mut u64,
+                      add_raw: u64,
+                      add_work: u64| {
+        match stack.last_mut() {
+            Some(Frame::Other { raw, work, .. }) => {
+                *raw = raw.saturating_add(add_raw);
+                *work = work.saturating_add(add_work);
+            }
+            Some(Frame::Position {
+                in_first_arg,
+                raw,
+                work,
+                after_raw,
+                after_work,
+            })
+            | Some(Frame::Substring {
+                in_first_arg,
+                raw,
+                work,
+                after_raw,
+                after_work,
+            }) => {
+                if *in_first_arg {
+                    *raw = raw.saturating_add(add_raw);
+                    *work = work.saturating_add(add_work);
+                } else {
+                    *after_raw = after_raw.saturating_add(add_raw);
+                    *after_work = after_work.saturating_add(add_work);
+                }
+            }
+            None => {
+                *root_raw = root_raw.saturating_add(add_raw);
+                *root_work = root_work.saturating_add(add_work);
+            }
+        }
+    };
+
+    let close_frame = |frame: Frame,
+                       cur_open_pos: &mut usize,
+                       close_token: u64|
+     -> (u64, u64) {
+        match frame {
+            Frame::Other { raw, work, .. } => (
+                raw.saturating_add(close_token),
+                work.saturating_add(close_token),
+            ),
+            Frame::Position {
+                in_first_arg,
+                raw,
+                mut work,
+                after_raw,
+                after_work,
+            } => {
+                if in_first_arg {
+                    *cur_open_pos = cur_open_pos.saturating_sub(1);
+                    work = work.saturating_mul(2);
+                }
+                (
+                    raw.saturating_add(after_raw)
+                        .saturating_add(1)
+                        .saturating_add(close_token),
+                    work.saturating_add(after_work)
+                        .saturating_add(1)
+                        .saturating_add(close_token),
+                )
+            }
+            Frame::Substring {
+                in_first_arg,
+                raw,
+                mut work,
+                after_raw,
+                after_work,
+            } => {
+                if in_first_arg {
+                    work = work.saturating_mul(2);
+                }
+                (
+                    raw.saturating_add(after_raw)
+                        .saturating_add(1)
+                        .saturating_add(close_token),
+                    work.saturating_add(after_work)
+                        .saturating_add(1)
+                        .saturating_add(close_token),
+                )
+            }
+        }
+    };
+
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut root_raw: u64 = 0;
+    let mut root_work: u64 = 0;
+    let mut cur_open_pos: usize = 0;
+    let mut max_open_pos: usize = 0;
+    let mut pending_call = PendingCall::None;
+    let mut prev_was_dot = false;
+
+    for tok in &tokens {
+        match tok {
+            Token::Eof => break,
+            Token::LParen => {
+                match pending_call {
+                    PendingCall::Position => {
+                        stack.push(Frame::Position {
+                            in_first_arg: true,
+                            raw: 0,
+                            work: 0,
+                            after_raw: 0,
+                            after_work: 0,
+                        });
+                        cur_open_pos += 1;
+                        if cur_open_pos > max_open_pos {
+                            max_open_pos = cur_open_pos;
+                        }
+                    }
+                    PendingCall::Substring => {
+                        stack.push(Frame::Substring {
+                            in_first_arg: true,
+                            raw: 0,
+                            work: 0,
+                            after_raw: 0,
+                            after_work: 0,
+                        });
+                    }
+                    PendingCall::None => {
+                        stack.push(Frame::Other {
+                            is_bracket: false,
+                            raw: 1,
+                            work: 1,
+                        });
+                    }
+                }
+                pending_call = PendingCall::None;
+                prev_was_dot = false;
+            }
+            Token::LBracket => {
+                stack.push(Frame::Other {
+                    is_bracket: true,
+                    raw: 1,
+                    work: 1,
+                });
+                pending_call = PendingCall::None;
+                prev_was_dot = false;
+            }
+            Token::RBracket => {
+                if matches!(stack.last(), Some(Frame::Other { is_bracket: true, .. })) {
+                    let frame = stack.pop().unwrap();
+                    let (r, w) = close_frame(frame, &mut cur_open_pos, 1);
+                    add_to_top(&mut stack, &mut root_raw, &mut root_work, r, w);
+                } else {
+                    add_to_top(&mut stack, &mut root_raw, &mut root_work, 1, 1);
+                }
+                pending_call = PendingCall::None;
+                prev_was_dot = false;
+            }
+            Token::RParen => {
+                while matches!(stack.last(), Some(Frame::Other { is_bracket: true, .. })) {
+                    let frame = stack.pop().unwrap();
+                    let (r, w) = close_frame(frame, &mut cur_open_pos, 0);
+                    add_to_top(&mut stack, &mut root_raw, &mut root_work, r, w);
+                }
+                if let Some(frame) = stack.pop() {
+                    let (r, w) = close_frame(frame, &mut cur_open_pos, 1);
+                    add_to_top(&mut stack, &mut root_raw, &mut root_work, r, w);
+                } else {
+                    add_to_top(&mut stack, &mut root_raw, &mut root_work, 1, 1);
+                }
+                pending_call = PendingCall::None;
+                prev_was_dot = false;
+            }
+            Token::Comma => {
+                match stack.last_mut() {
+                    Some(Frame::Position {
+                        in_first_arg,
+                        work,
+                        after_raw,
+                        after_work,
+                        ..
+                    }) if *in_first_arg => {
+                        *in_first_arg = false;
+                        cur_open_pos = cur_open_pos.saturating_sub(1);
+                        *work = work.saturating_mul(2);
+                        *after_raw = after_raw.saturating_add(1);
+                        *after_work = after_work.saturating_add(1);
+                    }
+                    Some(Frame::Substring {
+                        in_first_arg,
+                        work,
+                        after_raw,
+                        after_work,
+                        ..
+                    }) if *in_first_arg => {
+                        *in_first_arg = false;
+                        *work = work.saturating_mul(2);
+                        *after_raw = after_raw.saturating_add(1);
+                        *after_work = after_work.saturating_add(1);
+                    }
+                    _ => add_to_top(&mut stack, &mut root_raw, &mut root_work, 1, 1),
+                }
+                pending_call = PendingCall::None;
+                prev_was_dot = false;
+            }
+            Token::Ident(name) => {
+                let ended_first_arg = match stack.last_mut() {
+                    Some(Frame::Position {
+                        in_first_arg,
+                        after_raw,
+                        after_work,
+                        ..
+                    }) if *in_first_arg && name.eq_ignore_ascii_case("IN") => {
+                        *in_first_arg = false;
+                        cur_open_pos = cur_open_pos.saturating_sub(1);
+                        *after_raw = after_raw.saturating_add(1);
+                        *after_work = after_work.saturating_add(1);
+                        true
+                    }
+                    Some(Frame::Substring {
+                        in_first_arg,
+                        after_raw,
+                        after_work,
+                        ..
+                    }) if *in_first_arg && name.eq_ignore_ascii_case("FROM") => {
+                        *in_first_arg = false;
+                        *after_raw = after_raw.saturating_add(1);
+                        *after_work = after_work.saturating_add(1);
+                        true
+                    }
+                    _ => false,
+                };
+                if !ended_first_arg {
+                    add_to_top(&mut stack, &mut root_raw, &mut root_work, 1, 1);
+                }
+                pending_call = if !prev_was_dot && !ended_first_arg {
+                    if name.eq_ignore_ascii_case("POSITION") {
+                        PendingCall::Position
+                    } else if name.eq_ignore_ascii_case("SUBSTRING")
+                        || name.eq_ignore_ascii_case("SUBSTR")
+                    {
+                        PendingCall::Substring
+                    } else {
+                        PendingCall::None
+                    }
+                } else {
+                    PendingCall::None
+                };
+                prev_was_dot = false;
+            }
+            Token::QuotedIdent(name) => {
+                add_to_top(&mut stack, &mut root_raw, &mut root_work, 1, 1);
+                pending_call = if !prev_was_dot {
+                    if name.eq_ignore_ascii_case("POSITION") {
+                        PendingCall::Position
+                    } else if name.eq_ignore_ascii_case("SUBSTRING")
+                        || name.eq_ignore_ascii_case("SUBSTR")
+                    {
+                        PendingCall::Substring
+                    } else {
+                        PendingCall::None
+                    }
+                } else {
+                    PendingCall::None
+                };
+                prev_was_dot = false;
+            }
+            Token::Dot => {
+                add_to_top(&mut stack, &mut root_raw, &mut root_work, 1, 1);
+                pending_call = PendingCall::None;
+                prev_was_dot = true;
+            }
+            _ => {
+                add_to_top(&mut stack, &mut root_raw, &mut root_work, 1, 1);
+                pending_call = PendingCall::None;
+                prev_was_dot = false;
+            }
+        }
+    }
+
+    while let Some(frame) = stack.pop() {
+        let (r, w) = close_frame(frame, &mut cur_open_pos, 0);
+        add_to_top(&mut stack, &mut root_raw, &mut root_work, r, w);
+    }
+
+    (max_open_pos, root_work.saturating_sub(root_raw))
 }
 
 #[cfg(test)]
@@ -10006,5 +10382,193 @@ mod branch_clause_quoted_name_tests {
         assert_eq!(branch_of("SELECT * FROM spans BRANCH 'feature'").as_deref(), Some("feature"));
         assert_eq!(branch_of("SELECT * FROM spans BRANCH feature").as_deref(), Some("feature"));
         assert_eq!(branch_of("SELECT * FROM spans").as_deref(), None);
+    }
+}
+
+#[cfg(test)]
+mod first_arg_linear_and_needle_depth_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn nested_first_arguments_finish() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("nested-first-arg-deadline".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let sub40 = format!("SELECT {}'a'{}", "substring(".repeat(40), ",1)".repeat(40));
+                let pos40 = format!("SELECT {}'a'{}", "position(".repeat(40), ",'x')".repeat(40));
+                let unclosed_sub60 = format!("SELECT {}", "substring(".repeat(60));
+                let r_sub40 = parse_query(&sub40).is_ok();
+                let r_pos40 = parse_query(&pos40).is_ok();
+                let r_unclosed = matches!(parse_query(&unclosed_sub60), Err(DbError::QueryParse(_)));
+                let _ = tx.send((r_sub40, r_pos40, r_unclosed));
+            })
+            .expect("spawn parser deadline thread");
+
+        let (r_sub40, r_pos40, r_unclosed) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("nested SUBSTRING/POSITION first arguments must finish well within 5s");
+        assert!(r_sub40, "40-deep comma SUBSTRING must parse Ok");
+        assert!(r_pos40, "40-deep comma POSITION must parse Ok");
+        assert!(r_unclosed, "60-deep unclosed SUBSTRING must return QueryParse Err");
+    }
+
+    #[test]
+    fn first_argument_trees_unchanged() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let sum100 = vec!["1"; 100].join("+");
+        let twenty_pos = format!(
+            "SELECT {}",
+            vec![format!("position({sum100}, 'x')"); 20].join(", ")
+        );
+        let stmt_cases = [
+            "SELECT position('a' IN 'b')",
+            "SELECT position(NOT(a), 'x')",
+            "SELECT substring(s FROM 2 FOR 3)",
+            "SELECT substring(*)",
+            twenty_pos.as_str(),
+        ];
+
+        for sql in stmt_cases {
+            let direct = format!("{:?}", parse_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}")));
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                for level in [1u32, 2, 3] {
+                    let _scope = ApplyLevelScope::enter(level);
+                    let at_level = format!(
+                        "{:?}",
+                        parse_query(sql)
+                            .unwrap_or_else(|e| panic!("level {level} {sql}: {e:?}"))
+                    );
+                    assert_eq!(
+                        at_level, direct,
+                        "AST differed at apply level {level} for `{sql}`"
+                    );
+                }
+            });
+        }
+
+        // Verify key structural invariants of the parsed trees.
+        assert_eq!(
+            parse_expr_str("position('a' IN 'b')").unwrap(),
+            Expr::Function {
+                name: "POSITION".into(),
+                args: vec![
+                    Expr::Literal(Literal::Str("b".into())),
+                    Expr::Literal(Literal::Str("a".into())),
+                ],
+            }
+        );
+        assert_eq!(
+            parse_expr_str("position(NOT(a), 'x')").unwrap(),
+            Expr::Function {
+                name: "POSITION".into(),
+                args: vec![
+                    Expr::Not(Box::new(Expr::Column("a".into()))),
+                    Expr::Literal(Literal::Str("x".into())),
+                ],
+            }
+        );
+        assert_eq!(
+            parse_expr_str("substring(s FROM 2 FOR 3)").unwrap(),
+            Expr::Function {
+                name: "SUBSTRING".into(),
+                args: vec![
+                    Expr::Column("s".into()),
+                    Expr::Literal(Literal::Int(2)),
+                    Expr::Literal(Literal::Int(3)),
+                ],
+            }
+        );
+        assert_eq!(
+            parse_expr_str("substring(*)").unwrap(),
+            Expr::Function {
+                name: "SUBSTRING".into(),
+                args: vec![Expr::Column("*".into())],
+            }
+        );
+
+        let plus127 = format!("position({} IN 'b')", vec!["1"; 128].join("+"));
+        let nest63 = format!("position({}'a'{} IN 'b')", "(".repeat(63), ")".repeat(63));
+        for expr_sql in [plus127.as_str(), nest63.as_str()] {
+            let direct = parse_expr_str(expr_sql)
+                .unwrap_or_else(|e| panic!("direct parse_expr_str `{expr_sql}`: {e:?}"));
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                for level in [1u32, 2, 3] {
+                    let _scope = ApplyLevelScope::enter(level);
+                    let at_level = parse_expr_str(expr_sql).unwrap_or_else(|e| {
+                        panic!("level {level} parse_expr_str `{expr_sql}`: {e:?}")
+                    });
+                    assert_eq!(
+                        at_level, direct,
+                        "parse_expr_str AST differed at apply level {level}"
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn needle_depth_by_level() {
+        use crate::cluster::apply_level::{with_forwarded_apply_level, ApplyLevelScope};
+
+        let h = std::thread::Builder::new()
+            .name("needle-depth-by-level".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let sql = format!(
+                    "SELECT {}'a'{}",
+                    "position(".repeat(70),
+                    " IN 'b')".repeat(70)
+                );
+
+                // Direct parse uses level-3 needle depth -> Err.
+                assert!(
+                    matches!(parse_query(&sql), Err(DbError::QueryParse(_))),
+                    "direct parse of 70-deep POSITION needle must fail"
+                );
+
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                    {
+                        let _l1 = ApplyLevelScope::enter(1);
+                        assert!(
+                            parse_query(&sql).is_ok(),
+                            "level-1 apply must preserve uncounted POSITION needle depth"
+                        );
+                    }
+                    {
+                        let _l2 = ApplyLevelScope::enter(2);
+                        assert!(
+                            parse_query(&sql).is_ok(),
+                            "level-2 apply must preserve uncounted POSITION needle depth"
+                        );
+                    }
+                    {
+                        let _l3 = ApplyLevelScope::enter(3);
+                        assert!(
+                            matches!(parse_query(&sql), Err(DbError::QueryParse(_))),
+                            "level-3 apply must enforce POSITION needle depth"
+                        );
+                    }
+                });
+
+                // Forwarded apply level 2 preserves legacy depth; forwarded level 3 enforces it.
+                assert!(
+                    with_forwarded_apply_level(Some(2), || parse_query(&sql)).is_ok(),
+                    "with_forwarded_apply_level(Some(2)) must allow 70-deep POSITION needle"
+                );
+                assert!(
+                    matches!(
+                        with_forwarded_apply_level(Some(3), || parse_query(&sql)),
+                        Err(DbError::QueryParse(_))
+                    ),
+                    "with_forwarded_apply_level(Some(3)) must reject 70-deep POSITION needle"
+                );
+            })
+            .expect("spawn 8 MiB stack thread for needle_depth_by_level");
+        h.join().expect("needle_depth_by_level thread panicked");
     }
 }

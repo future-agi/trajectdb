@@ -14590,6 +14590,18 @@ impl ShardRaftGroup {
                     }
                 );
                 let kms_level = self.effective_apply_level_snapshot();
+                if pre_check_sql_first_arg_cost(
+                    &self.db,
+                    sql,
+                    crate::query::lexer::SqlDialect::Standard,
+                    caller_role.as_deref(),
+                    caller_role.is_none(),
+                    kms_level,
+                    Some(&stmt),
+                    None,
+                )? {
+                    pre_check_apply_level = Some(kms_level);
+                }
                 if pre_check_replicated_kms_stmt(&stmt, kms_level)? {
                     pre_check_apply_level = Some(kms_level);
                 }
@@ -15000,6 +15012,15 @@ impl ShardRaftGroup {
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?
                     .effective_apply_level();
+                if pre_check_http_write_first_arg_cost(
+                    &self.db,
+                    &auth_req,
+                    verified.resolved_role.as_deref(),
+                    verified.is_superuser,
+                    effective_level,
+                )? {
+                    pre_check_apply_level = Some(effective_level);
+                }
                 if enable_http_idemp {
                     http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
                         &self.db,
@@ -25912,6 +25933,190 @@ pub(crate) fn statement_keeps_schema(stmt: &crate::query::ast::Statement) -> boo
         }),
         _ => false,
     }
+}
+
+const MAX_REPLICATED_OPEN_POS_FIRST_ARGS: usize = 32;
+const MAX_LEGACY_FIRST_ARG_EXTRA_TOKENS: u64 = 1u64 << 24;
+
+/// Strip leading SQL whitespace and `--` / `/* ... */` comments, returning the remaining slice.
+fn skip_leading_sql_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(idx) => s = &rest[idx + 1..],
+                None => return "",
+            }
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(idx) => s = &rest[idx + 2..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+fn sql_starts_with_kw(sql: &str, kw: &str) -> bool {
+    let s = skip_leading_sql_ws_and_comments(sql);
+    let len = kw.len();
+    let Some(prefix) = s.get(..len) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(kw) {
+        return false;
+    }
+    match s.as_bytes().get(len) {
+        None => true,
+        Some(b) => !(b.is_ascii_alphanumeric() || *b == b'_'),
+    }
+}
+
+/// Leader pre-check for a single SQL statement's nested `POSITION`/`SUBSTRING` first-argument cost:
+/// - Above `MAX_REPLICATED_OPEN_POS_FIRST_ARGS` (`32`), parses the SQL immediately and returns
+///   any parse error at every apply level so unclosed/deep `POSITION` chains never enter the log.
+/// - Above `MAX_LEGACY_FIRST_ARG_EXTRA_TOKENS` (`1 << 24`), refuses with `mixed_version_gate_error`
+///   below `LEVEL_POSITION_NEEDLE_DEPTH` (`3`), and returns `Ok(true)` at level 3+ so the leader
+///   pins `pre_check_apply_level` to `effective_level`.
+/// - For `EXECUTE <prepared>`, also resolves and checks the bound stored template.
+#[allow(clippy::too_many_arguments)]
+fn pre_check_sql_first_arg_cost(
+    db: &TrajectDb,
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+    resolved_role: Option<&str>,
+    is_superuser: bool,
+    effective_level: u32,
+    parsed_stmt: Option<&crate::query::ast::Statement>,
+    pending_prepared: Option<&HashMap<String, Option<(String, crate::query::lexer::SqlDialect)>>>,
+) -> Result<bool> {
+    let check_raw = |text: &str, d: crate::query::lexer::SqlDialect| -> Result<bool> {
+        let (max_open_pos, extra_tokens) = crate::query::parser::first_arg_cost(text, d);
+        if max_open_pos > MAX_REPLICATED_OPEN_POS_FIRST_ARGS {
+            crate::query::parser::parse_query_with_dialect(text, d)?;
+        }
+        if extra_tokens > MAX_LEGACY_FIRST_ARG_EXTRA_TOKENS {
+            if effective_level < crate::cluster::apply_level::LEVEL_POSITION_NEEDLE_DEPTH {
+                return Err(mixed_version_gate_error(format!(
+                    "deeply nested SUBSTRING/POSITION first arguments require apply level {} \
+                     (shard is at apply level {})",
+                    crate::cluster::apply_level::LEVEL_POSITION_NEEDLE_DEPTH,
+                    effective_level
+                )));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    };
+
+    let mut needs_level3 = check_raw(sql, dialect)?;
+
+    let owned_exec_stmt = if parsed_stmt.is_none() && sql_starts_with_kw(sql, "EXECUTE") {
+        crate::query::parser::parse_query_with_dialect(sql, dialect).ok()
+    } else {
+        None
+    };
+    let exec_ref = parsed_stmt.or(owned_exec_stmt.as_ref());
+    if let Some(crate::query::ast::Statement::ExecutePrepared { name, params }) = exec_ref {
+        let key = name.to_ascii_lowercase();
+        let entry = match pending_prepared.and_then(|m| m.get(&key)) {
+            Some(Some(pair)) => Some(pair.clone()),
+            Some(None) => None,
+            None => db
+                .get_prepared_statement_with_dialect(resolved_role, name)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    if is_superuser && resolved_role.is_some() {
+                        db.get_prepared_statement_with_dialect(None, name)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    }
+                }),
+        };
+        if let Some((template, tpl_dialect)) = entry {
+            let bound_sql =
+                crate::security::bind_prepared_params(&template, params).unwrap_or(template);
+            if check_raw(bound_sql.trim(), tpl_dialect)? {
+                needs_level3 = true;
+            }
+        }
+    }
+
+    Ok(needs_level3)
+}
+
+/// Leader pre-check for `ApplyLocalHttpWrite` SQL texts (covering `replicated_http_write_sql_texts`,
+/// `/mcp` `trajectdb_query_sql` in `Standard` dialect, and bound stored templates for `EXECUTE`).
+fn pre_check_http_write_first_arg_cost(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    resolved_role: Option<&str>,
+    is_superuser: bool,
+    effective_level: u32,
+) -> Result<bool> {
+    use crate::query::lexer::SqlDialect;
+
+    let mut texts_with_dialect: Vec<(String, SqlDialect)> = Vec::new();
+    let (http_texts, http_dialect) =
+        replicated_http_write_sql_texts(db, req, effective_level)?;
+    for t in http_texts {
+        texts_with_dialect.push((t, http_dialect));
+    }
+    if req.method.eq_ignore_ascii_case("POST")
+        && req.path.trim_end_matches('/') == "/mcp"
+        && let Ok(body_text) = std::str::from_utf8(&req.body)
+        && let Ok(body_json) = json::parse(body_text)
+        && body_json.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+        && let Some(params) = body_json.get("params")
+        && params.get("name").and_then(|v| v.as_str()) == Some("trajectdb_query_sql")
+        && let Some(sql) = params
+            .get("arguments")
+            .and_then(|a| a.get("query").or_else(|| a.get("sql")))
+            .and_then(|v| v.as_str())
+    {
+        texts_with_dialect.push((sql.to_string(), SqlDialect::Standard));
+    }
+
+    let mut needs_level3 = false;
+    let mut pending_prepared: HashMap<String, Option<(String, SqlDialect)>> = HashMap::new();
+    for (text, dialect) in &texts_with_dialect {
+        if pre_check_sql_first_arg_cost(
+            db,
+            text,
+            *dialect,
+            resolved_role,
+            is_superuser,
+            effective_level,
+            None,
+            Some(&pending_prepared),
+        )? {
+            needs_level3 = true;
+        }
+        if texts_with_dialect.len() > 1
+            && (sql_starts_with_kw(text, "PREPARE") || sql_starts_with_kw(text, "DEALLOCATE"))
+            && let Ok(stmt) = crate::query::parser::parse_query_with_dialect(text, *dialect)
+        {
+            match stmt {
+                crate::query::ast::Statement::PrepareStmt { name, sql_template } => {
+                    pending_prepared
+                        .insert(name.to_ascii_lowercase(), Some((sql_template, *dialect)));
+                }
+                crate::query::ast::Statement::DeallocatePrepared { name } => {
+                    if name.eq_ignore_ascii_case("ALL") {
+                        pending_prepared.clear();
+                    } else {
+                        pending_prepared.insert(name.to_ascii_lowercase(), None);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(needs_level3)
 }
 
 /// TRA-181: the SQL texts and dialect of a replicated HTTP write, read the way its apply-time
@@ -72111,6 +72316,260 @@ mod routed_replication_tests {
 
         drop(group2);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deep_first_arguments_gated_before_log() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_POSITION_NEEDLE_DEPTH,
+        };
+
+        let dir = temp_dir("deep_first_args_gate");
+        let open_single_leader = |tag: &str, level: u32, max_override: Option<u32>| {
+            let mut db_cfg = DbConfig::new(dir.join(format!("db_{tag}")));
+            db_cfg.api_keys = vec!["sk_first_arg_adm".into()];
+            let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+            db.query("CREATE TABLE t_gate (id UInt64, s String, n Int64) ENGINE = MergeTree() ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO t_gate VALUES (1, 'init', 0)").unwrap();
+
+            let raft_dir = dir.join(format!("raft_{tag}"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )
+            .unwrap();
+            let mut rcfg =
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), raft_dir, db.clone());
+            rcfg.apply_level_max_override = max_override;
+            let group = ShardRaftGroup::open(rcfg).unwrap();
+            assert_eq!(group.apply_level(), level);
+            let _ = group.trigger_election().unwrap();
+            (db, group)
+        };
+
+        let comma_30_expr = format!("{}'deep_ok'{}", "substring(".repeat(30), ",1)".repeat(30));
+        let comma_30_upd = format!("UPDATE t_gate SET s = {comma_30_expr} WHERE id = 1");
+        let in_40_expr = format!("{}'a'{}", "position(".repeat(40), " IN 'b')".repeat(40));
+        let in_40_upd = format!("UPDATE t_gate SET n = {in_40_expr} WHERE id = 1");
+        let unclosed_200k = format!("UPDATE t_gate SET n = {}", "position(".repeat(200_000));
+
+        let mk_query_cmd = |sql: &str| {
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("authorization".into(), "Bearer sk_first_arg_adm".into());
+            let body = JsonValue::Object(BTreeMap::from([(
+                "query".into(),
+                JsonValue::String(sql.into()),
+            )]))
+            .to_canonical_string();
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers: hdrs,
+                auth_token: Some("sk_first_arg_adm".into()),
+                principal: None,
+            }
+        };
+        let mk_mcp_cmd = |sql: &str| {
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("authorization".into(), "Bearer sk_first_arg_adm".into());
+            let body = JsonValue::Object(BTreeMap::from([
+                ("jsonrpc".into(), JsonValue::String("2.0".into())),
+                ("id".into(), JsonValue::Int(1)),
+                ("method".into(), JsonValue::String("tools/call".into())),
+                (
+                    "params".into(),
+                    JsonValue::Object(BTreeMap::from([
+                        ("name".into(), JsonValue::String("trajectdb_query_sql".into())),
+                        (
+                            "arguments".into(),
+                            JsonValue::Object(BTreeMap::from([(
+                                "query".into(),
+                                JsonValue::String(sql.into()),
+                            )])),
+                        ),
+                    ])),
+                ),
+            ]))
+            .to_canonical_string();
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers: hdrs,
+                auth_token: Some("sk_first_arg_adm".into()),
+                principal: None,
+            }
+        };
+
+        // --- Level 2 (`apply_level_max_override = Some(2)`) ---
+        let (db2, g2) = open_single_leader("l2", 2, Some(2));
+        db2.prepare_statement_as_role("p_deep_upd", &comma_30_upd, None)
+            .unwrap();
+        let l2_log_before = g2.status().unwrap().log_len;
+
+        // 30-deep comma UPDATE refused across ExecuteDdl, /api/v1/query, /mcp, and EXECUTE of stored template.
+        for (label, cmd) in [
+            (
+                "l2 ExecuteDdl 30-deep comma",
+                MultiRaftCmd::execute_ddl(0, comma_30_upd.clone(), None),
+            ),
+            ("l2 /api/v1/query 30-deep comma", mk_query_cmd(&comma_30_upd)),
+            ("l2 /mcp 30-deep comma", mk_mcp_cmd(&comma_30_upd)),
+            (
+                "l2 ExecuteDdl EXECUTE stored template",
+                MultiRaftCmd::execute_ddl(0, "EXECUTE p_deep_upd".into(), None),
+            ),
+            (
+                "l2 /api/v1/query EXECUTE stored template",
+                mk_query_cmd("EXECUTE p_deep_upd"),
+            ),
+            (
+                "l2 /mcp EXECUTE stored template",
+                mk_mcp_cmd("EXECUTE p_deep_upd"),
+            ),
+        ] {
+            let err = g2
+                .propose_cmd_local(cmd, None)
+                .expect_err(&format!("{label} must be refused at level 2"));
+            assert!(
+                matches!(
+                    err,
+                    DbError::Unavailable {
+                        reason: "mixed_version_gate",
+                        ..
+                    }
+                ),
+                "{label}: expected mixed_version_gate Unavailable, got {err:?}"
+            );
+            assert_eq!(
+                g2.status().unwrap().log_len,
+                l2_log_before,
+                "{label}: refused write must not append to Raft log"
+            );
+        }
+
+        // Unclosed 200k position( chain refused at level 2 across ExecuteDdl, /api/v1/query, /mcp.
+        for (label, cmd) in [
+            (
+                "l2 ExecuteDdl unclosed 200k",
+                MultiRaftCmd::execute_ddl(0, unclosed_200k.clone(), None),
+            ),
+            ("l2 /api/v1/query unclosed 200k", mk_query_cmd(&unclosed_200k)),
+            ("l2 /mcp unclosed 200k", mk_mcp_cmd(&unclosed_200k)),
+        ] {
+            let err = g2
+                .propose_cmd_local(cmd, None)
+                .expect_err(&format!("{label} must be refused at level 2"));
+            assert!(
+                matches!(err, DbError::QueryParse(_)),
+                "{label}: expected QueryParse, got {err:?}"
+            );
+            assert_eq!(
+                g2.status().unwrap().log_len,
+                l2_log_before,
+                "{label}: unclosed chain must not append to Raft log"
+            );
+        }
+
+        // 40-deep IN-form UPDATE is logged and applied cleanly at level 2.
+        let (idx_l2_in, term_l2_in, _) = g2
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, in_40_upd.clone(), None), None)
+            .expect("l2 40-deep IN-form ExecuteDdl must be accepted")
+            .expect("leader accepted");
+        assert!(g2.status().unwrap().log_len > l2_log_before);
+        g2.wait_for_commit(idx_l2_in, term_l2_in, 1, Duration::from_secs(5))
+            .expect("l2 40-deep IN-form must commit and apply");
+
+        let log_before_l2_http_in = g2.status().unwrap().log_len;
+        let (idx_l2_http_in, term_l2_http_in, _) = g2
+            .propose_cmd_local(mk_query_cmd(&in_40_upd), None)
+            .expect("l2 40-deep IN-form /api/v1/query must be accepted")
+            .expect("leader accepted");
+        assert!(g2.status().unwrap().log_len > log_before_l2_http_in);
+        g2.wait_for_commit(idx_l2_http_in, term_l2_http_in, 1, Duration::from_secs(5))
+            .expect("l2 40-deep IN-form /api/v1/query must commit and apply");
+        drop(g2);
+        drop(db2);
+
+        // --- Level 3 ---
+        let (db3, g3) = open_single_leader("l3", LEVEL_POSITION_NEEDLE_DEPTH, None);
+        db3.prepare_statement_as_role("p_deep_upd", &comma_30_upd, None)
+            .unwrap();
+
+        // 30-deep comma UPDATE succeeds across ExecuteDdl, /api/v1/query, /mcp, and EXECUTE of stored template.
+        for (label, cmd) in [
+            (
+                "l3 ExecuteDdl 30-deep comma",
+                MultiRaftCmd::execute_ddl(0, comma_30_upd.clone(), None),
+            ),
+            ("l3 /api/v1/query 30-deep comma", mk_query_cmd(&comma_30_upd)),
+            ("l3 /mcp 30-deep comma", mk_mcp_cmd(&comma_30_upd)),
+            (
+                "l3 ExecuteDdl EXECUTE stored template",
+                MultiRaftCmd::execute_ddl(0, "EXECUTE p_deep_upd".into(), None),
+            ),
+            (
+                "l3 /api/v1/query EXECUTE stored template",
+                mk_query_cmd("EXECUTE p_deep_upd"),
+            ),
+            (
+                "l3 /mcp EXECUTE stored template",
+                mk_mcp_cmd("EXECUTE p_deep_upd"),
+            ),
+        ] {
+            let (idx, term, _) = g3
+                .propose_cmd_local(cmd, None)
+                .unwrap_or_else(|e| panic!("{label} must succeed at level 3: {e:?}"))
+                .expect("leader accepted");
+            g3.wait_for_commit(idx, term, 1, Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{label} commit failed: {e:?}"));
+        }
+        let rows = db3.query("SELECT s FROM t_gate WHERE id = 1").unwrap().rows;
+        assert_eq!(rows[0][0], JsonValue::String("deep_ok".into()));
+
+        // 40-deep IN-form UPDATE also logged and applied at level 3.
+        let (idx_l3_in, term_l3_in, _) = g3
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, in_40_upd.clone(), None), None)
+            .expect("l3 40-deep IN-form must be accepted")
+            .expect("leader accepted");
+        g3.wait_for_commit(idx_l3_in, term_l3_in, 1, Duration::from_secs(5))
+            .expect("l3 40-deep IN-form must commit and apply");
+
+        // Unclosed 200k position( chain is still refused before the log at level 3.
+        let l3_log_before_bad = g3.status().unwrap().log_len;
+        for (label, cmd) in [
+            (
+                "l3 ExecuteDdl unclosed 200k",
+                MultiRaftCmd::execute_ddl(0, unclosed_200k.clone(), None),
+            ),
+            ("l3 /api/v1/query unclosed 200k", mk_query_cmd(&unclosed_200k)),
+            ("l3 /mcp unclosed 200k", mk_mcp_cmd(&unclosed_200k)),
+        ] {
+            let err = g3
+                .propose_cmd_local(cmd, None)
+                .expect_err(&format!("{label} must be refused at level 3"));
+            assert!(
+                matches!(err, DbError::QueryParse(_)),
+                "{label}: expected QueryParse, got {err:?}"
+            );
+            assert_eq!(
+                g3.status().unwrap().log_len,
+                l3_log_before_bad,
+                "{label}: unclosed chain must not append to Raft log"
+            );
+        }
+
+        drop(g3);
+        drop(db3);
         let _ = fs::remove_dir_all(&dir);
     }
 
