@@ -28766,6 +28766,7 @@ fn exec_training_grpo_stream_response(
     min_policy_version: u64,
     skip_zero_variance: bool,
     cursor_token: Option<&str>,
+    max_batches: Option<usize>,
     format: &str,
 ) -> HttpResponse {
     if world_size == 0 || rank >= world_size {
@@ -28796,7 +28797,7 @@ fn exec_training_grpo_stream_response(
         return query_governor_busy_json();
     };
 
-    let (batches, next_cursor) = match db.stream_grpo_batches(
+    let (batches, next_cursor, has_more) = match db.stream_grpo_batches_paged(
         &eff_tenant,
         rank,
         world_size,
@@ -28807,31 +28808,49 @@ fn exec_training_grpo_stream_response(
         min_policy_version,
         skip_zero_variance,
         cursor_token,
+        max_batches,
+        Some(MAX_HTTP_GRPO_STREAM_BYTES),
     ) {
         Ok(res) => res,
         Err(e) => return db_err_to_http_resp(e),
     };
 
     let mut wire_bytes = Vec::new();
+    let mut emitted_count = 0usize;
+    let mut final_has_more = has_more;
     for (idx, batch) in batches.iter().enumerate() {
-        let is_final = idx + 1 == batches.len();
+        let is_final = !final_has_more && idx + 1 == batches.len();
         let frame = match batch.to_dlpack_stream_frame(is_final) {
             Ok(f) => f,
             Err(e) => return db_err_to_http_resp(e),
         };
         if wire_bytes.len().saturating_add(frame.len()) > MAX_HTTP_GRPO_STREAM_BYTES {
-            return HttpResponse::error_json(
-                413,
-                "GRPO TDBDL1 binary stream exceeds 64 MiB safety limit",
-            );
+            if emitted_count == 0 {
+                return HttpResponse::error_json(
+                    413,
+                    "single GRPO TDBDL1 binary frame exceeds 64 MiB safety limit; reduce batch_size",
+                );
+            }
+            final_has_more = true;
+            break;
         }
         wire_bytes.extend_from_slice(&frame);
+        emitted_count += 1;
     }
+    let emitted_batches = &batches[..emitted_count];
+    let eff_cursor = emitted_batches
+        .last()
+        .map(|b| b.cursor_token.clone())
+        .or(next_cursor);
 
     if is_tdbdl1 {
         let mut resp = HttpResponse::bytes(200, "application/octet-stream", wire_bytes)
-            .with_header("X-TrajectDB-Batch-Count", batches.len().to_string());
-        if let Some(cur) = next_cursor {
+            .with_header("X-TrajectDB-Batch-Count", emitted_batches.len().to_string())
+            .with_header(
+                "X-TrajectDB-Has-More",
+                if final_has_more { "true" } else { "false" },
+            );
+        if let Some(cur) = eff_cursor {
             resp = resp.with_header("X-TrajectDB-Cursor", cur);
         }
         return resp;
@@ -28842,24 +28861,38 @@ fn exec_training_grpo_stream_response(
     out.insert("rank".into(), JsonValue::Int(rank as i64));
     out.insert("world_size".into(), JsonValue::Int(world_size as i64));
     out.insert("epoch".into(), JsonValue::Int(epoch as i64));
-    out.insert("batch_count".into(), JsonValue::Int(batches.len() as i64));
+    out.insert(
+        "batch_count".into(),
+        JsonValue::Int(emitted_batches.len() as i64),
+    );
+    out.insert("has_more".into(), JsonValue::Bool(final_has_more));
     out.insert(
         "cursor_token".into(),
-        next_cursor
+        eff_cursor
             .as_ref()
             .map(|c| JsonValue::String(c.clone()))
             .unwrap_or(JsonValue::Null),
     );
     out.insert(
         "batches".into(),
-        JsonValue::Array(batches.iter().map(grpo_micro_batch_to_json).collect()),
+        JsonValue::Array(
+            emitted_batches
+                .iter()
+                .map(grpo_micro_batch_to_json)
+                .collect(),
+        ),
     );
     out.insert(
         "tdbdl1_b64".into(),
         JsonValue::String(base64::base64_encode(&wire_bytes)),
     );
-    let mut resp = HttpResponse::json(200, JsonValue::Object(out).to_canonical_string());
-    if let Some(cur) = next_cursor {
+    let mut resp = HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
+        .with_header("X-TrajectDB-Batch-Count", emitted_batches.len().to_string())
+        .with_header(
+            "X-TrajectDB-Has-More",
+            if final_has_more { "true" } else { "false" },
+        );
+    if let Some(cur) = eff_cursor {
         resp = resp.with_header("X-TrajectDB-Cursor", cur);
     }
     resp
@@ -28929,6 +28962,13 @@ fn handle_training_grpo_stream_post(
         Some(JsonValue::String(_)) => None,
         Some(_) => return HttpResponse::error_json(400, "'cursor_token' must be a string"),
     };
+    let max_batches = match val.get("max_batches") {
+        None | Some(JsonValue::Null) => None,
+        Some(_) => match json_opt_bounded_usize(&val, &["max_batches"], 1, 1, 65_536) {
+            Ok(v) => Some(v),
+            Err(e) => return db_err_to_http_resp(e),
+        },
+    };
     let format = match val.get("format") {
         None | Some(JsonValue::Null) => parse_query_param(&req.query, "format")
             .unwrap_or_else(|| "json".to_string()),
@@ -28948,6 +28988,7 @@ fn handle_training_grpo_stream_post(
         min_policy_version,
         skip_zero_variance,
         cursor_token.as_deref(),
+        max_batches,
         &format,
     )
 }
@@ -29037,6 +29078,18 @@ fn handle_training_grpo_stream_get(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         });
+    let max_batches = match parse_query_param(&req.query, "max_batches") {
+        None => None,
+        Some(s) => match s.parse::<usize>() {
+            Ok(v) if (1..=65_536).contains(&v) => Some(v),
+            _ => {
+                return HttpResponse::error_json(
+                    400,
+                    "query parameter 'max_batches' must be an integer in 1..=65536",
+                );
+            }
+        },
+    };
     let format = parse_query_param(&req.query, "format").unwrap_or_else(|| {
         let accept = req
             .headers
@@ -29062,6 +29115,7 @@ fn handle_training_grpo_stream_get(
         min_policy_version,
         skip_zero_variance,
         cursor_token.as_deref(),
+        max_batches,
         &format,
     )
 }
