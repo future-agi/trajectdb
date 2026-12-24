@@ -1643,6 +1643,44 @@ where
 }
 
 impl Span {
+    /// Returns `true` when this span carries an explicit partial mask whose end-time bit
+    /// (`BIT_END_NS`) is unset (i.e. a start-only / in-flight span whose completion has not arrived).
+    #[inline]
+    pub fn is_unfinished(&self) -> bool {
+        self.partial_mask()
+            .is_some_and(|m| !m.has(PartialSpanMask::BIT_END_NS))
+    }
+
+    /// Returns `Some(end_ns)` for finished spans and `None` for unfinished spans.
+    #[inline]
+    pub fn finished_end_ns(&self) -> Option<u64> {
+        if self.is_unfinished() {
+            None
+        } else {
+            Some(self.end_ns)
+        }
+    }
+
+    /// Returns `Some(duration_ns)` for finished spans and `None` for unfinished spans.
+    #[inline]
+    pub fn finished_duration_ns(&self) -> Option<u64> {
+        if self.is_unfinished() {
+            None
+        } else {
+            Some(self.duration_ns())
+        }
+    }
+
+    /// Returns `Some(duration_ms)` for finished spans and `None` for unfinished spans.
+    #[inline]
+    pub fn finished_duration_ms(&self) -> Option<f64> {
+        if self.is_unfinished() {
+            None
+        } else {
+            Some(self.duration_ms())
+        }
+    }
+
     pub fn duration_ns(&self) -> u64 {
         self.end_ns.saturating_sub(self.start_ns)
     }

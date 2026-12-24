@@ -928,3 +928,149 @@ fn lww_tombstone_watermark_blocks_pre_delete_field_resurrection_on_partial_updat
     assert_eq!(root_sp.status, SpanStatus::Ok);
     assert_eq!(root_sp.output_text, "post_resurrect");
 }
+
+#[test]
+fn unfinished_span_duration_and_end_are_null_in_sql_and_rollups() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::query::streaming_alerts::StreamingEvent;
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+
+    let dir = TempDirGuard::new("unfinished_span_null_duration");
+    let db = TrajectDb::open(test_db_cfg(dir.path())).expect("open db");
+
+    db.query(
+        "CREATE ROLLUP VIEW model_dur_rv BUCKET 60s GROUP BY model METRICS COUNT, AVG(duration_ms), DDSKETCH(duration_ms)",
+    )
+    .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW model_dur_mv ENGINE = AggregatingMergeTree() ORDER BY model AS \
+         SELECT model, countState() AS cnt, avgState(duration_ms) AS avg_ms, minState(duration_ms) AS min_ms FROM spans GROUP BY model",
+    )
+    .unwrap();
+
+    let t0: u64 = 1_770_000_000_000_000_000;
+    let tid = TraceId::new_random().to_hex();
+    let sid_unfin = SpanId::new_random().to_hex();
+    let sid_fin = SpanId::new_random().to_hex();
+    let sid_zero = SpanId::new_random().to_hex();
+
+    // Span A: started, no end_ns/end_time/latency_ms/duration_ms (still in flight).
+    // Span B: completed, took 10,000 ms (10s).
+    // Span C (positive control on model 'm_zero'): explicitly completed at 0 ms (start_ns == end_ns).
+    let body = format!(
+        r#"{{"spans":[
+            {{"trace_id":"{tid}","span_id":"{sid_unfin}","kind":"LLM","model":"m_unfin","start_ns":{t0}}},
+            {{"trace_id":"{tid}","span_id":"{sid_fin}","kind":"LLM","model":"m_unfin","start_ns":{t0},"end_ns":{}}},
+            {{"trace_id":"{tid}","span_id":"{sid_zero}","kind":"LLM","model":"m_zero","start_ns":{t0},"end_ns":{t0}}}
+        ]}}"#,
+        t0 + 10_000_000_000
+    );
+    let resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: body.into_bytes(),
+        },
+    );
+    assert_eq!(resp.status, 201, "span ingest failed: {}", String::from_utf8_lossy(&resp.body));
+
+    // Streaming alerts: unfinished span omits duration_ms/latency_ms metric instead of reporting 0.
+    let unfin_span = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid_unfin}","kind":"LLM","model":"m_unfin","start_ns":{t0}}}"#
+    ));
+    let ev_unfin = StreamingEvent::from_span("default", &unfin_span);
+    assert_eq!(ev_unfin.metric_value, None);
+    assert!(
+        !ev_unfin.extra_metrics.iter().any(|(k, _)| k == "latency_ms"),
+        "unfinished span must not emit 0ms latency_ms alert metric"
+    );
+    let zero_span = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid_zero}","kind":"LLM","model":"m_zero","start_ns":{t0},"end_ns":{t0}}}"#
+    ));
+    let ev_zero = StreamingEvent::from_span("default", &zero_span);
+    assert_eq!(ev_zero.metric_value, Some(0.0));
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.flush().unwrap();
+        }
+
+        // Unfinished span A must expose NULL for end_ns, end_time, duration_ns, duration_ms.
+        let row_a = db
+            .query(&format!(
+                "SELECT end_ns, end_time, duration_ns, duration_ms FROM spans WHERE span_id = '{sid_unfin}'"
+            ))
+            .unwrap();
+        assert_eq!(row_a.rows.len(), 1, "{phase}: span A missing");
+        assert_eq!(
+            row_a.rows[0],
+            vec![JsonValue::Null, JsonValue::Null, JsonValue::Null, JsonValue::Null],
+            "{phase}: unfinished span must return NULL for end_ns/end_time/duration_ns/duration_ms"
+        );
+
+        // Positive control: explicit 0 ms span C must return concrete 0.0 (not NULL).
+        let row_c = db
+            .query(&format!(
+                "SELECT end_ns, duration_ns, duration_ms FROM spans WHERE span_id = '{sid_zero}'"
+            ))
+            .unwrap();
+        assert_eq!(row_c.rows.len(), 1);
+        assert_eq!(row_c.rows[0][0], JsonValue::Int(t0 as i64));
+        assert_eq!(row_c.rows[0][1], JsonValue::Int(0));
+        assert_eq!(row_c.rows[0][2], JsonValue::Float(0.0));
+
+        // Aggregate on model 'm_unfin': COUNT(*)=2, COUNT(duration_ms)=1, AVG=10000, MIN=10000.
+        let agg = db
+            .query("SELECT COUNT(*), COUNT(duration_ms), AVG(duration_ms), MIN(duration_ms) FROM spans WHERE model = 'm_unfin'")
+            .unwrap();
+        assert_eq!(agg.rows.len(), 1);
+        assert_eq!(agg.rows[0][0], JsonValue::Int(2), "{phase}: COUNT(*)");
+        assert_eq!(agg.rows[0][1], JsonValue::Int(1), "{phase}: COUNT(duration_ms)");
+        let avg = agg.rows[0][2].as_f64().expect("AVG float");
+        let min = agg.rows[0][3].as_f64().expect("MIN float");
+        assert!((avg - 10_000.0).abs() < 1e-6, "{phase}: expected AVG 10000, got {avg}");
+        assert!((min - 10_000.0).abs() < 1e-6, "{phase}: expected MIN 10000, got {min}");
+
+        // Filtering unfinished calls via WHERE end_ns IS NULL works before and after flush.
+        let unfin = db
+            .query("SELECT span_id FROM spans WHERE model = 'm_unfin' AND end_ns IS NULL")
+            .unwrap();
+        assert_eq!(unfin.rows, vec![vec![JsonValue::String(sid_unfin.clone())]], "{phase}: IS NULL filter");
+
+        // Rolling-upgrade parity: under apply level 2, unfinished span retains legacy 0ms duration.
+        {
+            let _lvl2 = ApplyLevelScope::enter(2);
+            let l2_row = db
+                .query(&format!(
+                    "SELECT duration_ms FROM spans WHERE span_id = '{sid_unfin}'"
+                ))
+                .unwrap();
+            assert_eq!(l2_row.rows[0][0], JsonValue::Float(0.0));
+        }
+    }
+
+    // Rollup view must skip unfinished span A in AVG(duration_ms) while counting both in COUNT.
+    let rv = db
+        .query("SELECT count, avg_duration_ms FROM rollup('model_dur_rv') WHERE model = 'm_unfin'")
+        .unwrap();
+    assert_eq!(rv.rows.len(), 1, "rollup row missing: {:?}", rv.rows);
+    assert_eq!(rv.rows[0][0], JsonValue::Int(2));
+    let rv_avg = rv.rows[0][1].as_f64().expect("rollup avg float");
+    assert!(
+        (rv_avg - 10_000.0).abs() < 1e-3,
+        "rollup AVG(duration_ms) must ignore unfinished span and equal 10000, got {rv_avg}"
+    );
+
+    // Incremental Materialized View must also skip unfinished span A in AVG/MIN while counting both.
+    let mv = db
+        .query("SELECT countMerge(cnt), avgMerge(avg_ms), minMerge(min_ms) FROM model_dur_mv WHERE model = 'm_unfin' GROUP BY model")
+        .unwrap();
+    assert_eq!(mv.rows.len(), 1, "MV row missing: {:?}", mv.rows);
+    assert_eq!(mv.rows[0][0], JsonValue::Int(2));
+    assert!((mv.rows[0][1].as_f64().unwrap() - 10_000.0).abs() < 1e-6);
+    assert!((mv.rows[0][2].as_f64().unwrap() - 10_000.0).abs() < 1e-6);
+}

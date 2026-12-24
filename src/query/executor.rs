@@ -41423,7 +41423,12 @@ fn execute_select_leaf_inner(
             }
             return Ok(scan_res);
         }
+        let unfinished_span_fallback =
+            !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                && stmt_touches_span_end_or_duration(&stmt)
+                && spans_may_have_unfinished(&matching_segs, &memtable_snap);
         let needs_payload_fallback = stream_array_agg
+            || unfinished_span_fallback
             || stmt
                 .where_clause
                 .as_ref()
@@ -41450,6 +41455,7 @@ fn execute_select_leaf_inner(
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
         if is_lww_now
             && lww_fast_agg_allowed
+            && !unfinished_span_fallback
             && ranking.is_none()
             && !stmt_uses_bm25
             && all_hints.trajectory_patterns.is_empty()
@@ -43826,12 +43832,26 @@ fn execute_select_leaf_inner(
                 } else {
                     None
                 };
+            let mut fb_excl_cols = no_prefilter_ext_cols.clone();
+            if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                && spans_may_have_unfinished(&matching_segs, &memtable_snap)
+            {
+                for c in [
+                    "end_ns",
+                    "end_time",
+                    "duration_ns",
+                    "duration_ms",
+                    "latency_ms",
+                ] {
+                    fb_excl_cols.insert(c.to_string());
+                }
+            }
             let fb_vec_pred = if fb_where_owned.is_some() {
                 extract_pushable_vec_pred_excluding(
                     fb_where_owned.as_ref(),
                     &mut fb_filter_attrs,
                     Some(&ctx),
-                    &no_prefilter_ext_cols,
+                    &fb_excl_cols,
                 )
             } else if is_span_table
                 && !lww_active
@@ -43846,7 +43866,13 @@ fn execute_select_leaf_inner(
                     &mut fb_filter_attrs,
                     &ctx,
                 )
-                .filter(|p| !vec_pred_references_col(p, "conversation_id"))
+                .filter(|p| {
+                    !vec_pred_references_col(p, "conversation_id")
+                        && (!fb_excl_cols.contains("end_ns")
+                            || (!vec_pred_references_col(p, "end_ns")
+                                && !vec_pred_references_col(p, "duration_ns")
+                                && !vec_pred_references_col(p, "duration_ms")))
+                })
             } else {
                 None
             };
@@ -50469,9 +50495,16 @@ fn span_to_row(s: &Span) -> RowMap {
     r.insert("provider".into(), JsonValue::String(s.provider.clone()));
     r.insert("model".into(), JsonValue::String(s.model.clone()));
     r.insert("start_ns".into(), JsonValue::Int(s.start_ns as i64));
-    r.insert("end_ns".into(), JsonValue::Int(s.end_ns as i64));
-    r.insert("duration_ns".into(), JsonValue::Int(s.duration_ns() as i64));
-    r.insert("duration_ms".into(), JsonValue::Float(s.duration_ms()));
+    let null_unfinished = !crate::cluster::apply_level::legacy_unfinished_span_duration_active();
+    if null_unfinished && s.is_unfinished() {
+        r.insert("end_ns".into(), JsonValue::Null);
+        r.insert("duration_ns".into(), JsonValue::Null);
+        r.insert("duration_ms".into(), JsonValue::Null);
+    } else {
+        r.insert("end_ns".into(), JsonValue::Int(s.end_ns as i64));
+        r.insert("duration_ns".into(), JsonValue::Int(s.duration_ns() as i64));
+        r.insert("duration_ms".into(), JsonValue::Float(s.duration_ms()));
+    }
     r.insert("status".into(), JsonValue::String(s.status.as_str().into()));
     r.insert("status_message".into(), JsonValue::String(s.status_message.clone()));
     r.insert("finish_reason".into(), JsonValue::String(s.finish_reason.clone()));
@@ -102632,6 +102665,12 @@ fn try_vectorized_span_aggregation(
     if !has_agg {
         return Ok(None);
     }
+    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+        && stmt_touches_span_end_or_duration(stmt)
+        && spans_may_have_unfinished(matching_segs, memtable)
+    {
+        return Ok(None);
+    }
 
     let mut needed_attrs: Vec<String> = Vec::new();
     let mut col_mask = ColMask::default();
@@ -113320,6 +113359,12 @@ fn try_vectorized_span_scan(
     if has_agg || !span_order_uses_raw_columns(stmt) {
         return Ok(None);
     }
+    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+        && stmt_touches_span_end_or_duration(stmt)
+        && spans_may_have_unfinished(matching_segs, memtable)
+    {
+        return Ok(None);
+    }
 
     // Single-column numeric ORDER BY (+ optional canonical SpanId/TraceId tiebreaker) with LIMIT,
     // or unordered scan!
@@ -117491,6 +117536,74 @@ fn extract_alias_only_where(where_clause: Option<&Expr>, alias: &str) -> Option<
     extract_alias_necessary_where_inner(w, alias)
 }
 
+fn is_span_end_or_duration_col(raw: &str) -> bool {
+    let bare = raw.rsplit('.').next().unwrap_or(raw).trim_matches('`');
+    matches!(
+        bare.to_ascii_lowercase().as_str(),
+        "end_ns" | "end_time" | "duration_ns" | "duration_ms" | "latency_ms"
+    )
+}
+
+fn stmt_touches_span_end_or_duration(stmt: &SelectStmt) -> bool {
+    let mut cols = Vec::new();
+    let mut has_wildcard = false;
+    for p in &stmt.projections {
+        match p {
+            SelectItem::Wildcard => return true,
+            SelectItem::Expr { expr, .. } => {
+                expr_collect_col_refs(expr, &mut cols, &mut has_wildcard);
+            }
+        }
+    }
+    if let Some(ref w) = stmt.where_clause {
+        expr_collect_col_refs(w, &mut cols, &mut has_wildcard);
+    }
+    for j in &stmt.joins {
+        if let Some(ref on_e) = j.on {
+            expr_collect_col_refs(on_e, &mut cols, &mut has_wildcard);
+        }
+    }
+    for aj in &stmt.array_joins {
+        expr_collect_col_refs(&aj.expr, &mut cols, &mut has_wildcard);
+    }
+    if !stmt.group_by_exprs.is_empty() {
+        for ge in &stmt.group_by_exprs {
+            expr_collect_col_refs(ge, &mut cols, &mut has_wildcard);
+        }
+    } else {
+        cols.extend(stmt.group_by.iter().cloned());
+    }
+    if let Some(ref h) = stmt.having {
+        expr_collect_col_refs(h, &mut cols, &mut has_wildcard);
+    }
+    for ob in &stmt.order_by {
+        if let Some(ref e) = ob.expr {
+            expr_collect_col_refs(e, &mut cols, &mut has_wildcard);
+        } else if !ob.column.is_empty() {
+            cols.push(ob.column.clone());
+        }
+    }
+    if let Some((_, ref by_exprs)) = stmt.limit_by {
+        for e in by_exprs {
+            expr_collect_col_refs(e, &mut cols, &mut has_wildcard);
+        }
+    }
+    has_wildcard || cols.iter().any(|c| is_span_end_or_duration_col(c))
+}
+
+fn spans_may_have_unfinished(
+    matching_segs: &[Arc<ColumnarSegment>],
+    memtable: &[Arc<Span>],
+) -> bool {
+    memtable.iter().any(|sp| sp.is_unfinished())
+        || matching_segs.iter().any(|seg| {
+            !matches!(
+                seg.has_any_shredded_attr_key(&[crate::model::ids::ATTR_PARTIAL_MASK]),
+                Ok(Some(false))
+            )
+        })
+}
+
 fn collect_alias_referenced_cols(stmt: &SelectStmt, alias: &str) -> Option<Vec<String>> {
     collect_alias_referenced_cols_with_on_override(stmt, alias, None)
 }
@@ -117652,9 +117765,30 @@ fn compact_span_row_for_join_cols(
             "tool_name" => JsonValue::String(sp.tool_name.clone()),
             "status" => JsonValue::String(sp.status.as_str().into()),
             "start_ns" | "start_time" => JsonValue::Int(sp.start_ns as i64),
-            "end_ns" | "end_time" => JsonValue::Int(sp.end_ns as i64),
-            "duration_ns" => JsonValue::Int(sp.duration_ns() as i64),
-            "duration_ms" | "latency_ms" => JsonValue::Float(sp.duration_ms()),
+            "end_ns" | "end_time" => {
+                if !crate::cluster::apply_level::legacy_unfinished_span_duration_active() && sp.is_unfinished()
+                {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Int(sp.end_ns as i64)
+                }
+            }
+            "duration_ns" => {
+                if !crate::cluster::apply_level::legacy_unfinished_span_duration_active() && sp.is_unfinished()
+                {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Int(sp.duration_ns() as i64)
+                }
+            }
+            "duration_ms" | "latency_ms" => {
+                if !crate::cluster::apply_level::legacy_unfinished_span_duration_active() && sp.is_unfinished()
+                {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Float(sp.duration_ms())
+                }
+            }
             "input_tokens" | "prompt_tokens" => JsonValue::Int(sp.input_tokens as i64),
             "output_tokens" | "completion_tokens" => JsonValue::Int(sp.output_tokens as i64),
             "cache_read_tokens" => JsonValue::Int(sp.cache_read_tokens as i64),
@@ -117728,6 +117862,12 @@ fn try_fast_span_self_join_agg(
     let Some(ref left_alias) = stmt.from_alias else {
         return Ok(None);
     };
+    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+        && stmt_touches_span_end_or_duration(stmt)
+        && spans_may_have_unfinished(matching_segs, memtable_snap)
+    {
+        return Ok(None);
+    }
     let jc = &stmt.joins[0];
     let Some(ref right_alias) = jc.alias else {
         return Ok(None);
@@ -119438,6 +119578,12 @@ fn try_scan_spans_left_for_join(
     let Some(left_cols) = collect_alias_referenced_cols(stmt, left_alias) else {
         return Ok(None);
     };
+    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+        && left_cols.iter().any(|c| is_span_end_or_duration_col(c))
+        && spans_may_have_unfinished(matching_segs, memtable_snap)
+    {
+        return Ok(None);
+    }
     if left_cols.is_empty() {
         return Ok(None);
     }
