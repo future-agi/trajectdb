@@ -2179,11 +2179,12 @@ fn kafka_multi_broker_leader_routing_read_committed_parallel_and_lag() {
     let p1_failover_batch =
         encode_record_batch_v2_with_codec(1, &[mk_rec(None, Some(failover_p1_json))], 0).unwrap();
 
+    type PartitionLogState = (Vec<(i64, Vec<u8>)>, Vec<(i64, i64)>, i64, i64);
     struct ClusterShared {
         topic: String,
         p1_leader_node: Mutex<i32>,
         /// (partition) -> (batches, aborted_txs, hwm, lso)
-        part_data: Mutex<HashMap<i32, (Vec<(i64, Vec<u8>)>, Vec<(i64, i64)>, i64, i64)>>,
+        part_data: Mutex<HashMap<i32, PartitionLogState>>,
         committed: Mutex<HashMap<i32, i64>>,
         broker_ports: [i32; 2],
         conn_counts: [AtomicUsize; 2],

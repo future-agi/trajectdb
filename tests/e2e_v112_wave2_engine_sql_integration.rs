@@ -2332,7 +2332,11 @@ fn repro_sql_hybrid_and_filtered_vector_uses_index_and_matches_explain() {
         assert!(!res_r.rows.is_empty());
         assert_eq!(json_str(&res_r.rows[0][0]), shared_sid_best.to_hex());
         for row in &res_r.rows {
-            assert_eq!(json_str(&row[1]), "acme", "RLS cross-tenant row leaked!");
+            assert_eq!(
+                json_str(&row[1]),
+                "acme",
+                "expected only acme tenant rows under RLS"
+            );
         }
     }
 

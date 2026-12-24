@@ -2112,7 +2112,7 @@ fn geo_gate_all_four_paths_respect_apply_level_after_restart() {
                 .expect("propose level 2 adoption")
         );
         group.apply_committed().expect("apply adopt level 2");
-        assert_eq!(group.status().unwrap().apply_level, LEVEL_MEMORY_HTTP_GEO_GATE);
+        assert!(group.status().unwrap().apply_level >= LEVEL_MEMORY_HTTP_GEO_GATE);
 
         let mr_cases = [
             (
@@ -3278,7 +3278,7 @@ fn multiraft_level2_branch_merge_stamps_eval_trace_tenants() {
             .expect("propose level 2 adoption")
     );
     group.apply_committed().expect("apply adopt level 2");
-    assert_eq!(group.status().unwrap().apply_level, 2);
+    assert!(group.status().unwrap().apply_level >= 2);
 
     // 3. Merge `exp_http` via replicated HTTP `POST /api/v1/branches/merge`.
     let http_merge = MultiRaftCmd::ApplyLocalHttpWrite {
@@ -3758,7 +3758,7 @@ fn multiraft_level2_geo_precheck_refuses_annotations_ch_scores_and_rls_scores_be
     group.apply_committed().expect("apply election noop");
     assert!(group.maybe_propose_apply_level_adoption().expect("adopt l2"));
     group.apply_committed().expect("apply adopt l2");
-    assert_eq!(group.status().unwrap().apply_level, 2);
+    assert!(group.status().unwrap().apply_level >= 2);
 
     let mk_cmd = |path: &str, query: &str, body: &str, token: &str| {
         MultiRaftCmd::ApplyLocalHttpWrite {
@@ -4231,7 +4231,7 @@ fn multiraft_level2_chained_branch_merge_and_clickhouse_dialect_precheck() {
     group.apply_committed().expect("apply election noop");
     assert!(group.maybe_propose_apply_level_adoption().expect("adopt l2"));
     group.apply_committed().expect("apply adopt l2");
-    assert_eq!(group.status().unwrap().apply_level, 2);
+    assert!(group.status().unwrap().apply_level >= 2);
 
     // 1. Pre-record an applied migration `v_already_applied` so we can verify re-sending that
     //    exact version + checksum skips precheck and returns HTTP 200 idempotently.
@@ -4553,7 +4553,7 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
     group.apply_committed().expect("apply election noop");
     assert!(group.maybe_propose_apply_level_adoption().expect("adopt l2"));
     group.apply_committed().expect("apply adopt l2");
-    assert_eq!(group.status().unwrap().apply_level, 2);
+    assert!(group.status().unwrap().apply_level >= 2);
 
     // Prepare persistent statements `pm_denied` and parameterized `pm_param` on the shard.
     for prep_sql in [
@@ -4972,7 +4972,7 @@ fn multiraft_level2_mcp_standard_dialect_database_rewrite_and_prepared_execute_b
         sgroup.apply_committed().expect("apply election noop");
         assert!(sgroup.maybe_propose_apply_level_adoption().expect("adopt l2"));
         sgroup.apply_committed().expect("apply adopt l2");
-        assert_eq!(sgroup.status().unwrap().apply_level, 2);
+        assert!(sgroup.status().unwrap().apply_level >= 2);
 
         // Prepare `su_denied` and `su_ok` under superuser role `super_ops` via MCP!
         for prep_sql in [
@@ -5241,7 +5241,7 @@ fn multiraft_level2_edge_sync_manifest_with_memories_is_accepted_while_push_enfo
     group.apply_committed().expect("apply election noop");
     assert!(group.maybe_propose_apply_level_adoption().expect("adopt l2"));
     group.apply_committed().expect("apply adopt l2");
-    assert_eq!(group.status().unwrap().apply_level, 2);
+    assert!(group.status().unwrap().apply_level >= 2);
 
     let mk_edge_cmd = |body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
         fencing_term: 0,

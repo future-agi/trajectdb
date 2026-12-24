@@ -62407,8 +62407,9 @@ impl TrajectDb {
                         vec![0]
                     };
 
+                    type KafkaPartitionPollOutcome = (i32, Result<(usize, usize, i64)>);
                     let max_wait_ms = if parts.len() > 1 { 50 } else { 150 };
-                    let mut outcomes: Vec<(i32, Result<(usize, usize, i64)>)> =
+                    let mut outcomes: Vec<KafkaPartitionPollOutcome> =
                         Vec::with_capacity(parts.len());
 
                     if parts.len() <= 1 || !supports_parallel {
@@ -62445,7 +62446,7 @@ impl TrajectDb {
                         // head-of-line block active partitions across brokers.
                         const MAX_CONCURRENT_PARTITIONS: usize = 16;
                         for chunk in parts.chunks(MAX_CONCURRENT_PARTITIONS) {
-                            let chunk_outcomes: Vec<(i32, Result<(usize, usize, i64)>)> =
+                            let chunk_outcomes: Vec<KafkaPartitionPollOutcome> =
                                 std::thread::scope(|scope| {
                                     let handles: Vec<_> = chunk
                                         .iter()

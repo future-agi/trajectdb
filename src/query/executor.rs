@@ -17072,7 +17072,7 @@ fn execute_statement_inner_body(
                     .collect()
             } else {
                 // Tenant-scoped HYBRID SEARCH: enforce spans RLS strictly before computing BM25
-                // statistics and vector distances so other tenants' rows and vocabulary never leak.
+                // statistics and vector distances so other tenants' rows and vocabulary remain isolated.
                 validate_fulltext_query_operands("search_hybrid", &query)?;
                 let lim = limit.clamp(1, 1000);
                 let parsed = crate::storage::fulltext::ParsedBm25Query::parse(&query);
@@ -132666,14 +132666,11 @@ fn try_execute_cbo_hybrid_search(
         && !lww_dedup
         && !(rls_active && spec.bm25_query.is_some())
         && match spec.kind {
-            HybridQueryKind::HybridRrf => {
-                let vec_ok = spec
-                    .query_vector
-                    .as_deref()
-                    .zip(spec.vector_metric)
-                    .is_some_and(|(qv, m)| ivf_usable(qv, m).is_some());
-                vec_ok
-            }
+            HybridQueryKind::HybridRrf => spec
+                .query_vector
+                .as_deref()
+                .zip(spec.vector_metric)
+                .is_some_and(|(qv, m)| ivf_usable(qv, m).is_some()),
             HybridQueryKind::Bm25Only => has_ft && ft_is_complete && spec.bm25_column.is_none(),
             HybridQueryKind::VectorOnly => spec
                 .query_vector
@@ -137642,7 +137639,14 @@ mod tests {
         {
             let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
             assert_worker_flags(true, true);
-            let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+                assert_worker_flags(
+                    false,
+                    LEVEL_TUPLE_IN_3VL < crate::cluster::apply_level::APPLY_LEVEL_MAX,
+                );
+            }
+            let _lvl_max = ApplyLevelScope::enter(crate::cluster::apply_level::APPLY_LEVEL_MAX);
             assert_worker_flags(false, false);
         }
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {

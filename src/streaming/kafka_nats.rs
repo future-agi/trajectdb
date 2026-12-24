@@ -3629,11 +3629,13 @@ pub(crate) struct TopicRouteSnapshot {
     pub(crate) leaders: HashMap<i32, String>,
 }
 
+type KafkaCoordCache = HashMap<(Vec<String>, String), (Instant, KafkaCoordinator)>;
+
 /// Reusable thread-safe Kafka broker connection pool and topic metadata/coordinator cache.
 pub(crate) struct KafkaSessionPool {
     conns: Mutex<HashMap<BrokerPoolKey, Vec<KafkaWireClient>>>,
     meta_cache: RwLock<HashMap<(Vec<String>, String), TopicRouteSnapshot>>,
-    coord_cache: RwLock<HashMap<(Vec<String>, String), (Instant, KafkaCoordinator)>>,
+    coord_cache: RwLock<KafkaCoordCache>,
 }
 
 impl Default for KafkaSessionPool {
