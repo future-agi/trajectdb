@@ -188,7 +188,7 @@ fn vacuum_index_retries() {
 
 // VACUUM's Merkle reclaim scans every payload root. Hold it after its rows
 // are captured: ingest and reads must not wait, and the shared payload of a
-// surviving eval row must outlive the repack (`TRA-285`).
+// surviving eval row must outlive the repack.
 #[test]
 fn vacuum_reclaim_scan_allows_concurrent_changes() {
     let dir = std::env::temp_dir().join(format!("tra285-reclaim-{}", TraceId::new_random().to_hex()));
@@ -721,7 +721,7 @@ fn online_backup_during_merge_captures_only_catalog_live_segments() {
 
 // The read-only latch can be set while VACUUM builds its Merkle repack off-lock (a failed tape
 // restore or TDE transition). The publish re-checks it under the write lock and never swaps
-// `chunks/` for a latched store (`TRA-19`).
+// `chunks/` for a latched store.
 #[test]
 fn vacuum_reclaim_refuses_publish_after_read_only_latch() {
     let dir = std::env::temp_dir().join(format!(
@@ -797,7 +797,7 @@ fn vacuum_reclaim_refuses_publish_after_read_only_latch() {
 // scans until its encrypted index checks finish. A VACUUM reclaim during that
 // window must neither wait for the scrub nor swap the packs under it: it
 // defers with `deferred_busy` and keeps the purge journal. A retry after the
-// scrub reclaims (`TRA-204`).
+// scrub reclaims.
 #[test]
 fn local_scrub_keeps_one_merkle_generation_until_rechecks_finish() {
     let wait = Duration::from_secs(20);

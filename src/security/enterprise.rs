@@ -1403,7 +1403,7 @@ impl OidcVerifier {
     }
 
     /// Non-blocking JWT verification using ONLY the currently cached/local OIDC config (never
-    /// performs remote `jwks_uri` HTTP fetches). Used by pre-auth accept gates (`TRA-50`) so
+    /// performs remote `jwks_uri` HTTP fetches). Used by pre-auth accept gates so
     /// cached-JWKS and static-key OIDC clients bypass the unauthenticated worker cap without
     /// risking network stalls on the accept thread.
     pub fn verify_jwt_cached_only(&self, token: &str) -> Result<VerifiedJwtClaims> {
@@ -11741,7 +11741,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-72: a compliance-bundle tip only matches at its recorded count.
+    /// a compliance-bundle tip only matches at its recorded count.
     #[test]
     fn test_audit_contains_verified_tip_at_requires_matching_count() {
         let dir = std::env::temp_dir().join(format!("trajectdb_audit_tip_at_{}", SpanId::new_random().to_hex()));

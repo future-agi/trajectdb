@@ -184,7 +184,7 @@ pub(in crate::storage::custom_tables) fn dict_fdbp_match_bitset(
             return (None, None, None, true);
         }
         let mut bits = vec![0u64; n_words];
-        // Ultra-fast flat-buffer AVX2 SIMD `ContainsCs` scan (`Q21`/`Q22`/`Q23`!):
+        // Fast flat-buffer AVX2 SIMD `ContainsCs` scan:
         // scans contiguous `d.raw_body` ONCE across coalesced candidate chunks instead of
         // per-entry function calls over 18M dictionary strings!
         let simd_cs_opt = ops.iter().enumerate().find_map(|(oi, op)| match op {
@@ -430,7 +430,7 @@ pub(in crate::storage::custom_tables) fn plan_col_is_only_not_empty_str(
 }
 
 /// Zero-dictionary-allocation `code != 0` evaluation for `WHERE col <> ''` on a raw
-/// `COL_ENC_DICT_STR_FDBP` block (e.g., `SearchPhrase <> ''` in `Q30`, `Q31`, `Q24`).
+/// `COL_ENC_DICT_STR_FDBP` block (e.g., `query_text <> ''` in).
 /// Skips parsing `Vec<&[u8]>` dictionary entries completely, skips all-empty tiles via
 /// `tile_minmax` and all-empty 128-row BP128 blocks via `ids.blocks()[b].max_val == 0`!
 pub(in crate::storage::custom_tables) fn eval_dict_fdbp_ids_only_not_empty_stage(
@@ -664,7 +664,7 @@ pub(in crate::storage::custom_tables) fn eval_dict_fdbp_ids_only_not_empty_stage
 }
 
 /// Sparse late-stage evaluation of ANY predicate group on a `ParsedDictStrFdbp` column when
-/// earlier stages already narrowed `active_masks` to a small set of surviving rows (`Q21`/`Q22`!).
+/// earlier stages already narrowed `active_masks` to a small set of surviving rows.
 /// Evaluates `ops` lazily ONLY on the distinct dictionary codes actually touched by surviving rows
 /// (memoized in a tiny local cache), completely skipping full dictionary scans (`200k` entries)
 /// AND full BP128 unpacking!

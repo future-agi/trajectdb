@@ -4,12 +4,12 @@ use super::cmp_final_agg_rows;
 use super::super::*;
 
 // =============================================================================
-// 4. `code != 0` Late-Materialized Filtered `(Int, DictStr) + COUNT(*)` Top-K (`Q14`, `Q16`)
+// 1. Late-Materialized Filtered `(Int, DictStr) + COUNT(*)` Top-K
 // =============================================================================
 
-/// Exact `code != 0` block-skipping + late `int_col` materialization + per-segment pre-aggregation
-/// + exact upper-bound threshold merge for `GROUP BY (int_col, str_col) WHERE str_col <> ''
-/// ORDER BY COUNT(*) DESC LIMIT K` (`Q14` `SearchEngineID, SearchPhrase` & `Q16` `UserID, SearchPhrase`!).
+/// Exact `code != 0` block-skipping, late `int_col` materialization, per-segment pre-aggregation,
+/// and exact upper-bound threshold merge for `GROUP BY (int_col, str_col) WHERE str_col <> ''
+/// ORDER BY COUNT(*) DESC LIMIT K`.
 #[cfg(test)]
 pub(in crate::storage::custom_tables) static INT_STR_HEADER_PIGEONHOLE_HITS: AtomicU64 =
     AtomicU64::new(0);
@@ -97,7 +97,7 @@ fn try_execute_multi_seg_1int_1str_not_empty_topk_inner(
     let str_cid = schema.columns[str_col_idx].col_id;
     let int_cid = schema.columns[int_col_idx].col_id;
 
-    // 100% mathematically exact Header-Pigeonhole fast path (`Q14`!):
+    // exact Header-Pigeonhole fast path:
     // For any `(int_val, str_val)` group, `COUNT(int_val, str_val) <= global_count(str_val)`.
     // 1. Seed top `<= 32` heavy non-empty strings from 3 spread FDBP headers (~1 ms).
     // 2. Evaluate exact `(Option<i64>, seed_str)` counts across all S segments using O(1)
@@ -1139,13 +1139,13 @@ fn try_execute_multi_seg_1int_1str_not_empty_topk_inner(
 }
 
 // =============================================================================
-// 5. Parallel Tiled Zero-Alloc Dict-Code Pre-Aggregation for Multi-Key `GROUP BY` (`Q39`!)
+// 5. Parallel Tiled Zero-Alloc Dict-Code Pre-Aggregation for Multi-Key `GROUP BY`
 // =============================================================================
 
-/// Borrowed view of an already-prepared & parsed segment for
+/// Borrowed view of an already-prepared and parsed segment for
 /// [`try_execute_dict_code_group_by_on_parsed_segs`], allowing `execute_multi_seg_multi_int_str`
-/// to fall back cleanly to `FlatMultiIntStrCountMap` on non-dict (`STR_TILED_ZSTD`) segments with
-/// ZERO duplicate I/O, ZERO duplicate Phase-1 predicate evaluation, and ZERO duplicate dict parsing!
+/// to fall back cleanly to `FlatMultiIntStrCountMap` on non-dictionary (`STR_TILED_ZSTD`) segments
+/// without duplicate I/O, Phase-1 predicate evaluation, or dictionary parsing.
 pub(in crate::storage::custom_tables) struct DictCodeGroupSegRef<'a, 'b> {
     pub(in crate::storage::custom_tables) row_count: usize,
     pub(in crate::storage::custom_tables) views: &'b [CtBlockView<'a>],
@@ -1292,17 +1292,15 @@ fn materialize_dict_code_row(
     (gkey, vec![JsonValue::Int(cnt as i64)])
 }
 
-/// 16-Core Parallel Tiled Zero-Allocation Dict-Code Engine on already-prepared & parsed segments
-/// (`Q39`: `TraficSourceID, SearchEngineID, AdvEngineID, CASE WHEN ... THEN Referer ELSE '' END,
-/// URL` + `COUNT(*)`):
-/// - Parallelizes tile scanning across ALL CPU cores (`flat_tiles`) even on 1–2 active segments!
-/// - Maps `CaseWhenIntEqAnd` `else_bytes` to its exact dictionary code when present in `dict`.
-/// - When only 1 segment matches (`segs.len() == 1`): merges 32 lock-free shards in parallel and
-///   extracts Top-K (`LIMIT K`) directly over `u32` dict codes — ZERO `Box<[u8]>`, ZERO string
-///   hashing, resolving `dict[code]` ONLY for the final `<= K` winning rows!
-/// - When `>= 2` segments match: merges per-segment `DictTupleKey` maps in parallel, then merges
-///   across segments using zero-copy borrowed `&[u8]` slices into 32 parallel shards and extracts
-///   Top-K BEFORE allocating any `String` / `JsonValue`!
+/// Parallel tiled dictionary-code aggregation over prepared segments for multi-key
+/// `(1..=3 int columns, 1..=2 dictionary string or CASE WHEN string columns)` with `COUNT(*)`:
+/// - Parallelizes tile scanning across worker threads (`flat_tiles`), including 1–2 active segments.
+/// - Maps `CaseWhenIntEqAnd` `else_bytes` to its dictionary code when present in `dict`.
+/// - For a single active segment: merges 32 lock-free shards in parallel and extracts Top-K
+///   directly over `u32` dictionary codes, resolving `dict[code]` only for the final `<= K` rows.
+/// - For multiple segments: merges per-segment `DictCodeTupleKey` maps in parallel, merges across
+///   segments using borrowed `&[u8]` slices across 32 shards, and extracts Top-K before allocating
+///   output `String` / `JsonValue` cells.
 pub(in crate::storage::custom_tables) fn try_execute_dict_code_group_by_on_parsed_segs<'a, 'b>(
     segs: &[DictCodeGroupSegRef<'a, 'b>],
     plan: &super::DictCodeGroupPlan<'_>,

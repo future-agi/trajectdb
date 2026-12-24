@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TRA-143: the brand generator's tests.svg must be the canonical badge render.
+"""The brand generator's tests.svg must be the canonical badge render.
 
 scripts/check_docs_site.py requires docs/assets/metrics/tests.svg to equal
 metric_badges.render_test_badge(). scripts/generate_brand_assets.py writes

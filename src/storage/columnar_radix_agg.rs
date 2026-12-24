@@ -1,11 +1,11 @@
 //! Wave 2 Lock-Free Multi-Way L2/L3-Resident Radix Hash Aggregation Primitives.
 //!
-//! Pure data structures and two-pass lock-free chunk-scatter helpers used by the
-//! multi-segment ClickBench / OLAP execution engines in `custom_tables.rs`:
-//! - **Radix Engine 1**: 512/1024-way compact 24B-row / 40B-slot pair inline map (`Q30`–`Q32`, `Q40`, `Q41`)
-//! - **Radix Engine 2**: Disjoint empty-string fast lane + 512-way radix (`Q16`, `Q18`, `Q14`)
-//! - **Radix Engine 3**: Zero-copy 20B-row / 24B-slot pointer radix for strings (`Q33`, `Q34`, `Q12`) + `1-Int` (`Q15`, `Q35`)
-//! - **Radix Engine 4**: 256-way lock-free L2-resident `COUNT(DISTINCT)` (`Q04`, `Q05`, `Q08`, `Q09`, `Q10`, `Q13`) + 64-way `(Int, Str)` (`Q11`)
+//! Data structures and two-pass lock-free chunk-scatter helpers used by the
+//! multi-segment analytical execution engines in `custom_tables.rs`:
+//! - **Radix Engine 1**: 512/1024-way compact 24B-row / 40B-slot pair inline map (2-int group keys)
+//! - **Radix Engine 2**: Disjoint empty-string fast lane + 512-way radix (multi-int + string keys)
+//! - **Radix Engine 3**: Zero-copy 20B-row / 24B-slot pointer radix for single-string and single-int keys
+//! - **Radix Engine 4**: 256-way lock-free L2-resident `COUNT(DISTINCT)` and 64-way `(Int, Str)` dedup
 
 use super::*;
 use crate::codec::bp128::Bp128BlockMeta;
@@ -39,8 +39,8 @@ pub(super) fn adaptive_radix_parts(
 }
 
 /// Adaptive per-partition distinct-group estimate from observed Pass-2 `(seen_rows, seen_groups)`
-/// ratio, eliminating mid-loop rehashes on high-cardinality queries (`Q32`, `Q33`, `Q18`) while
-/// shrinking back to L1/L2 size on low-cardinality skewed queries (`Q30`, `Q31`).
+/// ratio, eliminating mid-loop rehashes on high-cardinality queries while
+/// shrinking back to L1/L2 size on low-cardinality skewed queries.
 #[inline]
 pub(super) fn adaptive_part_est(part_items: usize, seen_rows: u64, seen_groups: u64) -> usize {
     let cap_hi = part_items.clamp(16, 262_144);
@@ -180,10 +180,10 @@ impl<T> RadixScatterBufs<T> {
 }
 
 // =============================================================================
-// L1-Resident Write-Combining & Pre-Aggregated Radix Primitives (`Q15`, `Q35`, `Q30`)
+// L1-Resident Write-Combining & Pre-Aggregated Radix Primitives
 // =============================================================================
 
-/// 12-byte-per-run split-array chunk for `1-Int + COUNT(*)` radix partitions (`Q15`, `Q35`):
+/// 12-byte-per-run split-array chunk for `1-Int + COUNT(*)` radix partitions:
 /// stores `(key: i64, cnt: u32)` with zero struct padding!
 pub(super) struct IntRunChunk {
     pub(super) keys: Vec<i64>,
@@ -247,7 +247,7 @@ const INT_RUN_WC_LINE: usize = 4;
 
 /// Combined 6 KiB L1-resident direct-mapped pre-aggregation cache (`512` slots) + contiguous
 /// L1-resident write-combining scatter buffer (`num_parts * 48B`, e.g., `24 KiB` at `P = 512`)
-/// for `1-Int + COUNT(*)` (`Q15`, `Q35`). Collapses nearby repeats in L1d and flushes 4-item
+/// for `1-Int + COUNT(*)`. Collapses nearby repeats in L1d and flushes 4-item
 /// bursts sequentially to per-partition `IntRunChunk`s with ZERO L1 dTLB thrashing!
 pub(super) struct IntRunL1WcScatter {
     l1_keys: Box<[i64; INT_RUN_L1_SLOTS]>,
@@ -383,7 +383,7 @@ impl IntRunL1WcScatter {
 
 const COMPACT_PAIR_WC_LINE: usize = 4; // 4 * 24B = 96B per bucket (24 KiB at P = 256)
 
-/// Contiguous L1-resident write-combining scatterer for 24-byte [`CompactPairRow`]s (`Q30`!),
+/// Contiguous L1-resident write-combining scatterer for 24-byte [`CompactPairRow`]s,
 /// eliminating dTLB thrashing across radix partitions during Pass 1.
 pub(super) struct CompactPairWcScatter {
     wc: Vec<[CompactPairRow; COMPACT_PAIR_WC_LINE]>,
@@ -634,7 +634,7 @@ impl<H> RadixStrScatterBufs<H> {
 }
 
 // =============================================================================
-// L1 Exact Pre-Dedup Filters for COUNT(DISTINCT) (Q04, Q08, Q09, Q13)
+// L1 Exact Pre-Dedup Filters for COUNT(DISTINCT)
 // =============================================================================
 
 /// Zero-false-positive 1-slot RLE + 4,096-entry L1 direct-mapped exact pre-dedup filter for
@@ -812,7 +812,7 @@ impl L1CodeUidPreDedup {
 }
 
 // =============================================================================
-// Radix Engine 1: Compact 24B-Row / 40B-Slot Pair Inline Map (Q30, Q31, Q32, Q41)
+// Radix Engine 1: Compact 24B-Row / 40B-Slot Pair Inline Map
 // =============================================================================
 
 /// Exact 24-byte scatter tuple for `(k0: i64, k1: i32)` + up to 2 `i32` agg payloads + null mask.
@@ -1255,10 +1255,10 @@ impl CompactPairMap {
 }
 
 // =============================================================================
-// Radix Engine 2: Disjoint Empty-String Fast Lane Pair Count Maps (Q16, Q18, Q14)
+// Radix Engine 2: Disjoint Empty-String Fast Lane Pair Count Maps
 // =============================================================================
 
-/// Exact 16-byte run-length-coalesced scatter row for Lane 0 (`s == ""`) when `n_ints == 1` (`Q16`).
+/// Exact 16-byte run-length-coalesced scatter row for Lane 0 (`s == ""`) when `n_ints == 1`.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EmptyStrSingleRow {
     pub(super) k0: i64,
@@ -1267,7 +1267,7 @@ pub(super) struct EmptyStrSingleRow {
 const _: () = assert!(std::mem::size_of::<EmptyStrSingleRow>() == 16);
 
 /// Exact 16-byte run-length-coalesced scatter row for Lane 0 (`s == ""`) when `n_ints == 2` and
-/// `k1` fits in `i32` (e.g. `Q18`: `(UserID: i64, EXTRACT(MINUTE FROM EventTime): 0..=59, "")`).
+/// `k1` fits in `i32` ( `(UserID: i64, EXTRACT(MINUTE FROM EventTime): 0..=59, "")`).
 /// - Bits `30..32` of `meta`: key null mask (bit 30 = `k0` NULL, bit 31 = `k1` NULL).
 /// - Bits `0..30` of `meta`: coalesced run count (`1..=0x3FFF_FFFF`).
 #[derive(Clone, Copy, Debug)]
@@ -1595,9 +1595,9 @@ const _: () = assert!(std::mem::size_of::<Lane1StrItem>() == 48);
 /// `((v0 as u32 as u64) << 32) | code` can NEVER equal `u64::MAX` (empty-slot sentinel).
 pub(super) const LOCAL_PACKED_NULL_STR_CODE: u32 = u32::MAX - 1;
 
-/// Ultra-fast L2/L3-resident open-addressed `(u64 -> u64)` counter for per-segment local
+/// Fast L2/L3-resident open-addressed `(u64 -> u64)` counter for per-segment local
 /// pre-aggregation of `(int32_val, dict_code: u32)` before resolving `dict_code` -> UTF-8 bytes
-/// (`ClickBench Q14`: cuts string-byte hashing & radix copying 6–10×!).
+/// (`columnar cuts string-byte hashing & radix copying 6–10×!).
 pub(super) struct LocalPackedU64CountMap {
     slots: Vec<(u64, u64)>,
     mask: usize,
@@ -1692,7 +1692,7 @@ const LANE1_DICT_PREAGG_MASK: usize = LANE1_DICT_PREAGG_CAP - 1;
 const LANE1_DICT_PREAGG_MAX_OCCUPIED: usize = 2_048;
 
 /// Exact 32-byte L2-resident pre-aggregation slot for `(k0, k1, dict_code, nulls) -> count`
-/// on `DictStr` / `DictStrFdbp` segments in Radix Engine 2 (`Q16`, `Q18`).
+/// on `DictStr` / `DictStrFdbp` segments in Radix Engine 2.
 #[derive(Clone, Copy)]
 pub(super) struct Lane1DictPreAggSlot {
     pub(super) k0: i64,
@@ -1852,7 +1852,7 @@ impl Lane1DictPreAggMap {
 }
 
 // =============================================================================
-// Radix Engine 3: Zipfian L2 Hot-Table + Stream-Drop Owned Radix (Q33, Q34, Q12)
+// Radix Engine 3: Zipfian L2 Hot-Table + Stream-Drop Owned Radix
 // =============================================================================
 
 pub(super) const HOT_STR_CAP: usize = 8_192;
@@ -2061,8 +2061,8 @@ impl HotStrCountMap {
     }
 }
 
-/// Chunk header for weighted `(bytes, hash, count)` string entries (`DictStr` `Q12`, expr keys,
-/// and `Q13`/`Q10` Pass-3 count merging).
+/// Chunk header for weighted `(bytes, hash, count)` string entries (`DictStr`, expr keys,
+/// and Pass-3 count merging).
 #[derive(Clone, Copy)]
 pub(super) struct WeightedStrItem {
     pub(super) hash: u64,
@@ -2072,10 +2072,10 @@ pub(super) struct WeightedStrItem {
 }
 
 // =============================================================================
-// Radix Engine 4: Lock-Free COUNT(DISTINCT) Helpers (Q13, Q10, Q11)
+// Radix Engine 4: Lock-Free COUNT(DISTINCT) Helpers
 // =============================================================================
 
-/// Chunk header for `(str, uid)` pairs in `Q13` / `Q10`.
+/// Chunk header for `(str, uid)` pairs.
 #[derive(Clone, Copy)]
 pub(super) struct StrDistItem {
     pub(super) str_hash: u64,
@@ -2084,7 +2084,7 @@ pub(super) struct StrDistItem {
     pub(super) len: u32,
 }
 
-/// Chunk header for `(k_int, str, gk_nulls, uid)` in `Q11`.
+/// Chunk header for `(k_int, str, gk_nulls, uid)`.
 /// `gk_nulls`: bit 0 = `k_int` is NULL (`k_int == 0`), bit 1 = `str` is NULL (`len == 0`).
 #[derive(Clone, Copy)]
 pub(super) struct IntStrDistItem {
@@ -2096,7 +2096,7 @@ pub(super) struct IntStrDistItem {
     pub(super) gk_nulls: u8,
 }
 
-/// Chunk header for Pass-3 merged `(k_int, str, gk_nulls, count)` counts in `Q11`.
+/// Chunk header for Pass-3 merged `(k_int, str, gk_nulls, count)` counts.
 #[derive(Clone, Copy)]
 pub(super) struct IntStrCountItem {
     pub(super) gk_hash: u64,
@@ -2107,7 +2107,7 @@ pub(super) struct IntStrCountItem {
     pub(super) gk_nulls: u8,
 }
 
-/// Exact 32-byte open-addressed slot mapping `(k_int, &[u8], gk_nulls) -> id: u32` for `Q11` Pass 2.
+/// Exact 32-byte open-addressed slot mapping `(k_int, &[u8], gk_nulls) -> id: u32` for Pass 2.
 #[derive(Clone, Copy)]
 struct FlatIntStrIdSlot {
     hash: u64, // 0 == empty; occupied stores (gk_hash | 1)
@@ -2130,7 +2130,7 @@ impl FlatIntStrIdSlot {
     };
 }
 
-/// Worker-reusable L2-resident `(k_int, str, gk_nulls)` + `uid` deduplicator for `Q11` Pass 2!
+/// Worker-reusable L2-resident `(k_int, str, gk_nulls)` + `uid` deduplicator for Pass 2!
 pub(super) struct FlatIntStrPairDistinctShard {
     arena: Vec<u8>,
     slots: Vec<FlatIntStrIdSlot>,
@@ -2289,7 +2289,7 @@ impl FlatIntStrPairDistinctShard {
 }
 
 // =============================================================================
-// Radix Engine 5 (V4): Zero-Copy L2 Zipfian Hot-Domain + 256-Way Radix for Q28
+// Radix Engine 5: Zero-Copy L2 Zipfian Hot-Domain + 256-Way Radix for
 // =============================================================================
 
 /// Exact order-preserving 8-byte big-endian prefix of a byte slice (zero-padded on the right).
@@ -2679,10 +2679,10 @@ impl PartStrAggMap {
 }
 
 // =============================================================================
-// Radix Engine 5: Lock-Free 1-Int Sum/Avg Radix (`TPC-H Q18` HAVING Pushdown)
+// Radix Engine 5: Lock-Free 1-Int Sum/Avg Radix (`relational HAVING Pushdown)
 // =============================================================================
 
-/// Exact 24-byte pre-aggregated scatter tuple for `1-Int + SUM/AVG(Float64)` radix (`TPC-H Q18`).
+/// Exact 24-byte pre-aggregated scatter tuple for `1-Int + SUM/AVG(Float64)` radix.
 /// `cnt == 0` encodes a group with seen rows whose values were all NULL.
 #[derive(Clone, Copy)]
 pub(super) struct RadixIntF64Row {
@@ -2791,7 +2791,7 @@ impl FlatIntF64Map {
     }
 }
 
-/// Exact 32-byte pre-aggregated scatter tuple for `1-Int + SUM/AVG(Int64)` radix (`TPC-H Q18`).
+/// Exact 32-byte pre-aggregated scatter tuple for `1-Int + SUM/AVG(Int64)` radix.
 #[derive(Clone, Copy)]
 pub(super) struct RadixIntI128Row {
     pub(super) key: i64,
@@ -2899,7 +2899,7 @@ impl FlatIntI128Map {
 }
 
 // =============================================================================
-// Radix Engine 6 (JSONBench Q2): 1-Str Low-Card GROUP BY + COUNT(*) + uniqExact(Str)
+// Radix Engine 6 (JSON analytical): 1-Str Low-Card GROUP BY + COUNT(*) + uniqExact(Str)
 // =============================================================================
 
 /// Exact 24-byte radix scatter header carrying a string key (`did`) and a 64-bit group bitmask
@@ -2913,7 +2913,7 @@ pub(super) struct BitmaskStrDistItem {
 }
 const _: () = assert!(std::mem::size_of::<BitmaskStrDistItem>() == 24);
 
-/// Worker-reusable L1/L2-resident `bytes -> u64 group bitmask` hash table for Q2 Pass 2!
+/// Worker-reusable L1/L2-resident `bytes -> u64 group bitmask` hash table for Pass 2!
 pub(super) struct FlatStrBitmaskMap {
     arena: Vec<u8>,
     slots: Vec<BitmaskStrDistItem>, // hash == 0 -> empty; occupied stores (h | 1)
@@ -3127,7 +3127,7 @@ impl FlatSlotStrDistSet {
 }
 
 /// Multi-segment (and 1-segment!) low-cardinality `1-Str GROUP BY` + `[CountStar?, CountDistinctCol(Str)]`
-/// engine (`JSONBench Q2`).
+/// engine (`JSON analytical).
 ///
 /// - When distinct groups `G <= 63` (e.g. Bluesky `commit.collection`: `G = 14`), uses a 64-bit
 ///   group-membership bitmask per distinct `did`!
@@ -3932,7 +3932,7 @@ pub(super) fn execute_multi_seg_1str_count_distinct_str(
 }
 
 // =============================================================================
-// L1 Flat Array Engine (JSONBench Q3): `(DictStrFdbp, ExtractHour[Micro]) + COUNT(*)`
+// L1 Flat Array Engine (JSON analytical): `(DictStrFdbp, ExtractHour[Micro]) + COUNT(*)`
 // =============================================================================
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -4338,10 +4338,10 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
 }
 
 // =============================================================================
-// Radix Engine 7 (JSONBench Q4 & Q5): 256-Way Lock-Free `1-Str GROUP BY + MIN/MAX(Int64)`
+// Radix Engine 7 (JSON analytical): 256-Way Lock-Free `1-Str GROUP BY + MIN/MAX(Int64)`
 // =============================================================================
 
-/// Exact 32-byte scatter & Pass-2 open-addressed slot for `1-Str + MIN(i64) / MAX(i64)` (`Q4`/`Q5`).
+/// Exact 32-byte scatter & Pass-2 open-addressed slot for `1-Str + MIN(i64) / MAX(i64)`.
 /// - `hash == 0` is the empty sentinel; occupied slots store `h | 1`.
 /// - Bit 31 of `len_flags` = `has_val` (`1` if at least one non-null `i64` was observed for this key).
 #[derive(Clone, Copy)]
@@ -4376,7 +4376,7 @@ impl StrMinMaxSlot {
     }
 }
 
-/// Worker-reusable L2-resident `bytes -> (min_i64, max_i64, has_val)` open-addressed table for Q4/Q5 Pass 2!
+/// Worker-reusable L2-resident `bytes -> (min_i64, max_i64, has_val)` open-addressed table for Pass 2!
 pub(super) struct FlatStrMinMaxMap {
     arena: Vec<u8>,
     slots: Vec<StrMinMaxSlot>,
@@ -4500,7 +4500,7 @@ impl FlatStrMinMaxMap {
 }
 
 /// 256-way lock-free radix fast lane for `1-Str GROUP BY` + `MIN(Int64) / MAX(Int64)` on the
-/// same integer column (`JSONBench Q4` & `Q5`!), eliminating 32-mutex contention on ~2M unique
+/// same integer column (`JSON analytical !), eliminating 32-mutex contention on ~2M unique
 /// `did`s AND extracting parallel per-partition Top-K (`MIN ASC` or `MAX - MIN DESC`) BEFORE
 /// `JsonValue::String` materialization!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -4557,7 +4557,7 @@ pub(super) fn try_execute_multi_seg_1str_minmax_int_radix(
 
     // Pass 1: Lock-free parallel scan into `radix_parts`!
     // Uses flat `(seg, tile)` scheduling for local `active_segs.len() < ct_worker_count()`, and
-    // segment-parallel workers for `>= ct_worker_count()` (e.g. 100M 100-segment JSONBench!).
+    // segment-parallel workers for `>= ct_worker_count` (e.g. 100M 100-segment JSON analytical!).
     #[derive(Clone, Copy)]
     struct NullGroupMinMax {
         seen: bool,
@@ -4996,7 +4996,7 @@ pub(super) fn try_execute_multi_seg_1str_minmax_int_radix(
             null_agg.merge(wn);
         }
     } else {
-        // Segment-parallel Pass 1 (`active_segs.len() >= ct_worker_count()`, e.g. 100M JSONBench!)
+        // Segment-parallel Pass 1 (`active_segs.len >= ct_worker_count`, e.g. 100M JSON analytical!)
         let (seg_workers, per_seg_workers) = multi_seg_worker_plan(active_segs);
         let next_seg = AtomicUsize::new(0);
         let next_seg_ref = &next_seg;
@@ -5255,7 +5255,7 @@ pub(super) fn try_execute_multi_seg_1str_minmax_int_radix(
         }
     }
 
-    // Determine fast numeric per-partition Top-K mode (Q4: `MIN/MAX ASC/DESC LIMIT k`, Q5: `span DESC LIMIT k`)!
+    // Determine fast numeric per-partition Top-K mode (`MIN/MAX ASC/DESC LIMIT k`,: `span DESC LIMIT k`)!
     #[derive(Clone, Copy)]
     enum PartTopKMode {
         None,
@@ -5476,7 +5476,7 @@ pub(super) fn try_execute_multi_seg_1str_minmax_int_radix(
 /// Fixed slot count for L2-resident [`HotStrCountMap`] (`8_192 * 24B = 192 KiB`, fits cleanly in L2).
 /// Compact 16-byte chunk header for owned tail-string radix scatter (`RadixStrChunks<OwnedTailStrRow>`).
 ///
-/// Enables Pass-1 workers in `Q33`/`Q34` to scatter only long-tail misses (after [`HotStrCountMap`])
+/// Enables Pass-1 workers in to scatter only long-tail misses (after [`HotStrCountMap`])
 /// into per-partition byte chunks and drop decoded segment tile buffers immediately, avoiding
 /// pinning 10+ GiB of decoded string tiles across 100 segments.
 #[derive(Clone, Copy)]
@@ -5488,7 +5488,7 @@ pub(super) struct OwnedTailStrRow {
 }
 const _: () = assert!(std::mem::size_of::<OwnedTailStrRow>() == 16);
 
-/// Compact 32-byte owned chunk header for `Q28` tail spills in `RadixStrChunks<OwnedTailStrAggRow>`.
+/// Compact 32-byte owned chunk header for tail spills in `RadixStrChunks<OwnedTailStrAggRow>`.
 ///
 /// Stores `ref_bytes` once in `StrPayloadChunk.bytes[ref_off..ref_off + ref_len]` with the extracted
 /// domain slice at `ref_off + dom_delta .. ref_off + dom_delta + dom_len`, so decoded segment tiles
@@ -5733,7 +5733,7 @@ const L1_DEDUP_MASK: usize = L1_DEDUP_SLOTS - 1;
 const L1_DEDUP_WORDS: usize = L1_DEDUP_SLOTS / 64;
 
 /// L1-resident exact direct-mapped `i64` pre-dedup filter (`32.5 KiB`: `Box<[i64; 4096]>` +
-/// `[u64; 64]` occupancy bitmask + 1-slot `last` run-length fast path) for `COUNT(DISTINCT)` (`Q04`).
+/// `[u64; 64]` occupancy bitmask + 1-slot `last` run-length fast path) for `COUNT(DISTINCT)`.
 ///
 /// Exactness guarantee: [`Self::seen_or_insert`] returns `true` ONLY when `v` was provably already
 /// observed in this exact filter since creation or [`Self::clear`] (ZERO false positives!). Cache
@@ -5800,7 +5800,7 @@ impl L1DedupI64Filter {
 }
 
 /// L1-resident exact direct-mapped `(i64, i64)` pre-dedup filter (`64.5 KiB`: `Box<[(i64, i64); 4096]>`
-/// with `[u64; 64]` occupancy bitmask and 1-slot `last` fast path) for grouped `COUNT(DISTINCT)` (`Q08`, `Q09`).
+/// with `[u64; 64]` occupancy bitmask and 1-slot `last` fast path) for grouped `COUNT(DISTINCT)`.
 ///
 /// Exactness guarantee: [`Self::seen_or_insert`] returns `true` ONLY when exact `(k, u)` was
 /// provably already observed in this filter since creation or [`Self::clear`] (ZERO false positives!).
@@ -5867,7 +5867,7 @@ impl L1DedupPairFilter {
 }
 
 /// L1-resident exact direct-mapped `(dict_code: u32, uid: i64)` pre-dedup filter (`64.5 KiB`) for
-/// per-segment `DictStrFdbp` `COUNT(DISTINCT)` (`Q13`).
+/// per-segment `DictStrFdbp` `COUNT(DISTINCT)`.
 ///
 /// Exactness guarantee: [`Self::seen_or_insert`] returns `true` ONLY when exact `(dict_code, uid)`
 /// was provably already observed in this filter since creation or [`Self::clear`] (ZERO false positives!).
@@ -5934,10 +5934,10 @@ impl L1DedupU32I64Filter {
 }
 
 // =============================================================================
-// Disjoint-Lane Radix Engine (`Q16` + `Q18` / General `(1..=2 Ints, 1 Str) + COUNT(*)`)
+// Disjoint-Lane Radix Engine (`(1..=2 Ints, 1 Str) + COUNT(*)`)
 // =============================================================================
 //
-// Core architectural breakthroughs (100% general-purpose, zero hardcoded query/table/column names):
+// Core design properties (general-purpose, schema-driven):
 // 1. Contiguous L2-resident `FlatSlabScatterBufs` (`P = 512`, `32` items/bucket = `256 KiB` =
 //    64 4KiB pages = 100% L1 DTLB hit rate!) draining into `64 KiB` (`4096`-item) contiguous
 //    `FlatSlabPartChunks` slabs (32× fewer heap allocations + peak hardware-prefetcher Pass 2).
@@ -6853,7 +6853,7 @@ impl MultiIntStrV2Scatter {
 
 /// L1D-resident per-segment Lane-1 string-code filter built from an exact Lane-0 Pigeonhole
 /// lower bound (`B_K_lb` -> `tau_str = ceil(B_K_lb / S)` -> exact global `COUNT(s) >= B_K_lb`).
-/// 100% mathematically exact even with arbitrary secondary tie-breakers because every pruned string
+/// exact even with arbitrary secondary tie-breakers because every pruned string
 /// has `total_global_count(s) < B_K_lb` (strictly less than at least `K` distinct Lane-0 groups!).
 enum SegLane1Filter {
     /// Zero non-empty strings in this segment can ever reach `B_K_lb`.
@@ -6974,7 +6974,7 @@ fn detect_dict_empty_info(view: &CtBlockView<'_>) -> (bool, Option<u32>) {
     (empty_cnt > 0, if empty_cnt == 1 { first_empty } else { None })
 }
 
-/// Header-only pre-check context for Two-Phase Lane-0-Exact-First execution (`Q16`/`Q18`!):
+/// Header-only pre-check context for Two-Phase Lane-0-Exact-First execution:
 /// Phase 1 scans Lane 0 (`s == ""`) ONLY (zero Lane-1 work, O(1) non-empty tile/block skips!) and
 /// computes exact global `B_K_exact` in Pass 2A. Phase 2 then computes `tau_str = ceil(B_K_exact / S)`
 /// across all `S` cached `DictStrFdbpHeader`s (~1.5 ms) and either skips Lane 1 completely (0 heavy
@@ -7601,7 +7601,7 @@ fn scan_multi_int_str_lane1_phase2(
     Ok(ok_flag.load(AtomicOrdering::Relaxed))
 }
 
-/// Direct 128-row BP128 + `DictStrFdbp` null-free tile scanner for dense unfiltered `Q16`/`Q18`!
+/// Direct 128-row BP128 + `DictStrFdbp` null-free tile scanner for dense unfiltered
 /// - Skips unpacking `d.ids` entirely on all-empty tiles (`d.tile_minmax[t] == (ec, ec)`) AND on
 ///   every all-empty 128-row BP128 block (`min_val == ec && max_val == ec`).
 /// - Skips unpacking `EventTime` (`k1`) entirely on every 128-row block lying within a single
@@ -7781,7 +7781,7 @@ fn scan_multi_int_str_bp128_fdbp_nullfree_tile(
                 continue;
             }
 
-            // Mixed empty + non-empty `SearchPhrase` block for `n_ints == 2`:
+            // Mixed empty + non-empty `query_text` block for `n_ints == 2`:
             d.ids.unpack_block(b, &mut c_buf);
             if !k0_const {
                 k0_bp.bp.unpack_block(b, &mut u0_buf);
@@ -7879,7 +7879,7 @@ fn scan_multi_int_str_bp128_fdbp_nullfree_tile(
                 }
             }
         } else {
-            // `n_ints == 1` (`Q16` hot path):
+            // `n_ints == 1`:
             if blk_all_empty {
                 if k0_const {
                     let v0 = (k0_meta.base_val as i64).wrapping_mul(k0_scale);
@@ -7947,7 +7947,7 @@ fn scan_multi_int_str_bp128_fdbp_nullfree_tile(
     true
 }
 
-/// Disjoint-Lane Radix Engine for `(1..=2 Ints, 1 Column Str) + COUNT(*)` (`Q16`, `Q18`, `Q14`).
+/// Disjoint-Lane Radix Engine for `(1..=2 Ints, 1 Column Str) + COUNT(*)`.
 ///
 /// Exact drop-in replacement for `execute_multi_seg_multi_int_empty_str_radix` combining:
 /// - Direct fused BP128 + `DictStrFdbp` null-free block scanner with O(1) all-empty & same-minute skips
@@ -7977,8 +7977,8 @@ fn k0_cms_h1(v: i64) -> usize {
     x as usize
 }
 
-/// 100% mathematically exact Leading-Key (`k0`) Count-Min Upper-Bound Pre-Filter for multi-column
-/// `GROUP BY (k0, [k1], str_col) ORDER BY COUNT(*) DESC LIMIT K` (`Q18`, `Q16`!).
+/// exact Leading-Key (`k0`) Count-Min Upper-Bound Pre-Filter for multi-column
+/// `GROUP BY (k0, [k1], str_col) ORDER BY COUNT(*) DESC LIMIT K`.
 ///
 /// Exactness proof:
 /// - For ANY tuple `(k0, [k1], s)` with global `COUNT(k0, [k1], s) >= B_K_lb`, we MUST have
@@ -8040,7 +8040,7 @@ where
             HashMap::with_capacity_and_hasher(512, CtBuildHasher::default());
         let mut seg_map: CtFastHashMap<(Option<i64>, Option<i64>, u32), u64> =
             HashMap::with_capacity_and_hasher(512, CtBuildHasher::default());
-        // Compact 16-byte non-null segment map `(k0, ((min_or_0 as u64) << 32) | code)` for Q18/Q16!
+        // Compact 16-byte non-null segment map `(k0, ((min_or_0 as u64) << 32) | code)` for
         let mut seg_map_nn: CtFastHashMap<(i64, u64), u64> =
             HashMap::with_capacity_and_hasher(2048, CtBuildHasher::default());
         let mut k0_buf = [0i64; 128];
@@ -8999,7 +8999,7 @@ fn try_execute_multi_int_str_cms_prefilter(
     seed_seg_idxs.sort_unstable();
     seed_seg_idxs.dedup();
 
-    // Step 2: Fast subset seed pass (`<= 27` segments, ~4ms!) for a 100% mathematically sound
+    // Step 2: Fast subset seed pass (`<= 27` segments, ~4ms!) for a exact
     // lower bound `b_k_lb`. If the subset yields `< k_lim` groups or `b_k_lb < 64` (e.g. uniform
     // data spread across all segments), fall back cleanly to scanning all segments!
     let seed_set_ref = &seed_set;
@@ -9266,7 +9266,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
 
     type FastIntSpecV2 = (usize, bool, MinuteBand); // (view_idx, is_extract_minute, band)
 
-    // Two-Phase Lane-0-Exact-First pre-check (`Q16`/`Q18`!): ~3 us on cached headers!
+    // Two-Phase Lane-0-Exact-First pre-check: ~3 us on cached headers!
     // When eligible, Pass 1 skips ALL Lane-1 rows (`SkipAll { skip_null_str: true }`), Pass 2A
     // computes exact global `B_K_exact`, and Phase 2 checks `dict_counts >= ceil(B_K_exact / S)`!
     let two_phase_ctx: Option<MultiIntStrTwoPhaseCtx> = try_prepare_multi_int_str_two_phase_ctx(
@@ -10169,7 +10169,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                             } else {
                                 (start, start + len)
                             };
-                            // Direct fused 128-row BP128 + DictStrFdbp null-free scanner (`Q16`/`Q18`)!
+                            // Direct fused 128-row BP128 + DictStrFdbp null-free scanner!
                             if !ext0
                                 && let Some(ec) = unique_empty_code
                                 && let CtBlockView::Int64Bp128(k0_bp) = &views_ref[iv0]
@@ -11229,7 +11229,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                                 } else {
                                     (start, start + len)
                                 };
-                                // Direct fused 128-row BP128 + DictStrFdbp null-free scanner (`Q16`/`Q18`)!
+                                // Direct fused 128-row BP128 + DictStrFdbp null-free scanner!
                                 if !ext0
                                     && let Some(ec) = unique_empty_code
                                     && let CtBlockView::Int64Bp128(k0_bp) = &views_ref[iv0]
@@ -12267,7 +12267,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
             global_kth_lb.fetch_max(l0_merged[k_lim - 1].4, AtomicOrdering::Relaxed);
         }
 
-        // Phase 2 of Two-Phase Lane-0-Exact-First (`Q16`/`Q18`!):
+        // Phase 2 of Two-Phase Lane-0-Exact-First:
         // Using exact global `B_K_exact` from Pass 2A, check `dict_counts >= ceil(B_K_exact / S)`
         // across all `S` headers (~1.5 ms) and either skip Lane 1 completely or scan ONLY heavy codes!
         let mut skip_pass2b = false;
@@ -13239,7 +13239,7 @@ mod tests {
         }
         assert_eq!(downstream_p, oracle_p, "ZERO false positives for L1DedupPairFilter");
 
-        // 2. L1DedupU32I64Filter (Q13 per-segment DictStrFdbp)
+        // 2. L1DedupU32I64Filter ( per-segment DictStrFdbp)
         let mut uf = L1DedupU32I64Filter::new();
         for &(c, u) in &[(0u32, 0i64), (u32::MAX, i64::MIN), (7, -42)] {
             assert!(!uf.seen_or_insert(c, u));

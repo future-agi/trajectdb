@@ -1,4 +1,4 @@
-//! TRA-242 acceptance checks 1-4 and 6. While an online `BACKUP TO` is copying (its first file
+//! acceptance checks 1-4 and 6. While an online `BACKUP TO` is copying (its first file
 //! is published under the destination and `BACKUP_MANIFEST.json` does not exist yet),
 //! span ingest, a score write, a custom-table `INSERT` and a custom-table `SELECT` all
 //! return. The copy holds no engine, custom-table or materialized-view lock. Ordering is

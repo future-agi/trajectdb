@@ -352,10 +352,10 @@ pub struct DbConfig {
     /// all 11 cryptographic engines during `TrajectDb::open` and fails closed on any KAT failure.
     pub run_crypto_post_on_open: bool,
     /// Truthful runtime transport posture reported by [`TrajectDb::verify_compliance`]: `true`
-    /// only when TLS / PQ-TLS is actually configured on the server listener (`[RT5-P0-5]`).
+    /// only when TLS / PQ-TLS is actually configured on the server listener.
     pub pq_tls_enabled: bool,
     /// When `true` alongside `region_id`, enforces fail-closed geo-residency denial for
-    /// unregistered or untagged tenants on every write path (`[RT5-P0-4]`).
+    /// unregistered or untagged tenants on every write path.
     pub geo_default_deny_unregistered: bool,
     /// Open as a stateless read-only replica: skips exclusive `.trajectdb.lock` acquisition and
     /// WAL creation/replay, disables background write threads, mounts remote `.tseg`, `CatalogV3`,
@@ -814,7 +814,7 @@ impl HybridSearchHit {
 pub const DEFAULT_TX_SESSION: &str = "__default__";
 /// Dedicated transaction session used exclusively while holding `TrajectDb::migration_exec_lock`
 /// inside [`TrajectDb::apply_migrations_dir`] so migrations never share [`DEFAULT_TX_SESSION`]
-/// and any rollback is deterministically observable (`TRA-23`).
+/// and any rollback is deterministically observable.
 pub const MIGRATION_TX_SESSION: &str = "__migration__";
 /// Prefix for ephemeral per-request stateless sessions (HTTP `/api/v1/query`, ClickHouse HTTP `/`,
 /// transaction-less Arrow Flight RPCs) that never share [`DEFAULT_TX_SESSION`] and refuse
@@ -1326,7 +1326,7 @@ const MAX_SECONDARY_TEXT_BYTES_PER_SPAN: usize = 4 * 1024;
 /// Max leaf value length indexed into `FullTextIndex` JSON-path postings.
 const MAX_SECONDARY_JSON_LEAF_BYTES: usize = 256;
 
-/// Caller-scoped facts about one [`TrajectDb::append_media_chunk_scoped`] call (TRA-120).
+/// Caller-scoped facts about one [`TrajectDb::append_media_chunk_scoped`] call.
 ///
 /// `MediaChunkRef::deduplicated` and `MediaChunkRef::stored_bytes` describe the global
 /// content-addressed blob store, so they reveal whether any other track or tenant already
@@ -2606,7 +2606,7 @@ fn purge_floor_ns() -> u64 {
     REPLICATED_PURGE_FLOOR.get().unwrap_or_else(now_unix_nanos)
 }
 
-/// `start_ns` for the WAL copy of a compact LWW tombstone whose row carries none (`TRA-426`).
+/// `start_ns` for the WAL copy of a compact LWW tombstone whose row carries none.
 /// A replicated SQL/HTTP apply or a Multi-Raft apply never reads this replica's clock, so every
 /// replica logs the same bytes: it takes the leader's timestamp for the entry, or 0 when the
 /// entry carries none (the copy then keeps `start_ns == 0`). Elsewhere it is the wall clock.
@@ -2988,7 +2988,7 @@ impl AuthLookupCache {
             roles_by_name.insert(name, info);
         }
 
-        // Defense-in-depth (`TRA-58`): never classify a key bound to a non-admin RBAC role as a
+        // Defense-in-depth: never classify a key bound to a non-admin RBAC role as a
         // static admin key, even if an embedder passed it in `DbConfig::api_keys`.
         let mut static_admin_keys = HashMap::with_capacity(static_api_keys.len());
         for k in static_api_keys {
@@ -3167,7 +3167,7 @@ pub struct BuiltinColumnExtension {
     /// before this epoch (`write_epoch < cleared_at_epoch`) return the default value / `NULL`,
     /// regardless of their own `start_ns`/`end_ns` timestamps. `0` means never cleared by epoch.
     pub cleared_at_epoch: u64,
-    /// Highest `(raft_index, step_ordinal)` per shard that applied `CLEAR COLUMN` (`TRA-396`).
+    /// Highest `(raft_index, step_ordinal)` per shard that applied `CLEAR COLUMN`.
     #[doc(hidden)]
     pub cleared_raft_steps: BTreeMap<u32, (u64, u32)>,
     /// Whether this extension column accepts `NULL` values.
@@ -4163,15 +4163,15 @@ pub struct TrajectDb {
     /// Tenant-isolated live PER SumTree + GRPO distributed stream sampler (`<data_dir>/training_per/`).
     training_stores: Arc<RwLock<BTreeMap<String, TenantTrainingState>>>,
     /// Bounded O(1) trace_id -> Option<tenant_id> lookup cache (`Some(t)` = unambiguous,
-    /// `None` = contested across >=2 tenants) feeding live `put_rl_signal` GRPO indexing (`[RT5-#1]`).
+    /// `None` = contested across >=2 tenants) feeding live `put_rl_signal` GRPO indexing.
     trace_tenant_cache: Arc<RwLock<TraceTenantCache>>,
-    /// Durable explicit `signal_id -> tenant_id` ownership map for `put_rl_signal_for_tenant` (`[RT5-#1]`).
+    /// Durable explicit `signal_id -> tenant_id` ownership map for `put_rl_signal_for_tenant`.
     rl_signal_tenants: Arc<RwLock<HashMap<String, String>>>,
     /// Latch set whenever whole-DB TDE is enabled or encrypted artifacts exist on disk so a locked
-    /// or missing master `KeyRing` NEVER downgrades to plaintext writes or serves RAM-cached keys (`[RT1-P0-2]`).
+    /// or missing master `KeyRing` NEVER downgrades to plaintext writes or serves RAM-cached keys.
     tde_required: Arc<AtomicBool>,
     /// Coordinates concurrent cryptographic/persistence writes (read lock) against live TDE enable
-    /// and master key rotation transitions (write lock) to eliminate plaintext TOCTOU races (`[RT5-#5]`).
+    /// and master key rotation transitions (write lock) to eliminate plaintext TOCTOU races.
     tde_transition_lock: Arc<RwLock<()>>,
     /// A writer opened with a vault-only database key ring keeps a clone of it here, so health
     /// probes can report that main WAL writes are refused without taking `self.inner`. Clones
@@ -4190,7 +4190,7 @@ pub struct TrajectDb {
     geo_residency: Arc<RwLock<GeoResidencyRegistry>>,
     /// True once `<storage_root>/cluster/geo_residency.tgeo` is opened/created on disk.
     geo_residency_disk_backed: Arc<AtomicBool>,
-    /// Optional attached active-active Cross-Region WAN Replication mesh (`TRA-85`).
+    /// Optional attached active-active Cross-Region WAN Replication mesh.
     wan_mesh: Arc<RwLock<Option<Arc<WanReplicationMesh>>>>,
     /// Lock-free O(1) fast-path flag: true iff at least one `GeoResidencyPolicy` is registered.
     has_geo_policies: Arc<AtomicBool>,
@@ -4206,7 +4206,7 @@ pub struct TrajectDb {
     has_global_rollup_views: Arc<AtomicBool>,
     /// Main WAL LSN at or below which every span is in the saved `incremental_mvs.timv`. Open-time
     /// replay feeds WAL spans above it to rollups. Only flushes, which read it under the
-    /// memtable flush gate, and open-time replay move it (`TRA-279`).
+    /// memtable flush gate, and open-time replay move it.
     rollup_watermark_path: PathBuf,
     /// Path to `raft_apply_level.state` recording the lowest Multi-Raft apply level written to
     /// this database, so open-time WAL replay matches the shard's apply semantics.
@@ -4221,7 +4221,7 @@ pub struct TrajectDb {
     /// Number of matching ingest batches applied to rollup views since last `.timv` checkpoint.
     rollup_batches_since_checkpoint: Arc<AtomicUsize>,
     /// Serializes `.timv` saves so each one subtracts only the batches it counted before
-    /// taking its snapshot (`TRA-279`).
+    /// taking its snapshot.
     rollup_save_lock: Arc<Mutex<()>>,
     /// Tracks background `CREATE ROLLUP VIEW` backfills launched from replicated apply so
     /// replicated reads of a view wait for its fill and shutdown joins every worker cleanly.
@@ -4318,10 +4318,10 @@ pub struct TrajectDb {
     /// True when opened with `DbConfig::read_only == true` (stateless read-only replica).
     read_only: bool,
     /// Latched to `true` if a fatal post-write index reopen fails (e.g. ENOSPC after tape restore
-    /// replaced `chunks/` files) so stale append handles can never silently lose later writes (`TRA-19`).
+    /// replaced `chunks/` files) so stale append handles can never silently lose later writes.
     forced_read_only: Arc<AtomicBool>,
     /// Set together with `forced_read_only` when `rotate_encryption_key` fails after stores began
-    /// switching keys, so the refusal names that cause instead of a tape restore (`TRA-415`).
+    /// switching keys, so the refusal names that cause instead of a tape restore.
     tde_rotation_failed: Arc<AtomicBool>,
     /// Latched when a local WAL fsync failed. The WAL itself then refuses every write until a
     /// restart runs WAL recovery; this flag lets `/readyz` and the write path see that without
@@ -4329,10 +4329,10 @@ pub struct TrajectDb {
     wal_sync_faulted: Arc<AtomicBool>,
     /// True when this node hosts a Multi-Raft shard consensus group (`--multi-raft-bind`) so
     /// direct external listener writes (HTTP/OTLP/PG/gRPC/CH-TCP) fail closed and MUST enter
-    /// through the Raft leader (`TRA-15`). Internal Raft state-machine apply bypasses this guard.
+    /// through the Raft leader. Internal Raft state-machine apply bypasses this guard.
     multi_raft_replica_guard: Arc<AtomicBool>,
     /// True when Multi-Raft state-machine apply has halted (e.g., unknown or malformed committed
-    /// log entry) so `/readyz` reports `503` until upgraded/recovered (`TRA-325`).
+    /// log entry) so `/readyz` reports `503` until upgraded/recovered.
     multi_raft_apply_halted: Arc<AtomicBool>,
     /// Minimum active Multi-Raft apply level across shard groups hosted on this database (`0` when
     /// no Multi-Raft shard group is attached, i.e., standalone single-node mode).
@@ -5825,7 +5825,7 @@ impl TrajectDb {
             )?;
             ct.set_block_cache_capacity_bytes(config.block_cache_bytes);
             // A local table or segment written before a restart may never have reached the
-            // object store, so the timed publisher must publish once more (`TRA-392`).
+            // object store, so the timed publisher must publish once more.
             if !read_only && config.object_store_primary && effective_cold_store.is_some() {
                 ct.mark_unpublished();
             }
@@ -5842,7 +5842,7 @@ impl TrajectDb {
             custom_tables.record_unrecorded_flushes();
         }
         // Enforce master-key sealing for `ENCRYPTED WITH KEY` columns on both SQL DDL and the
-        // Rust `db.custom_tables().create_table/add_column` API (`TRA-16`).
+        // Rust `db.custom_tables.create_table/add_column` API.
         custom_tables.set_require_master_for_named_keys(true);
         let mut tier_manager = TierManager::open(&storage_root)?;
         let mut repaired_tiers = false;
@@ -5914,7 +5914,7 @@ impl TrajectDb {
         let mut need_full_rebuild = false;
         // Media-track chunk transcripts and embeddings are only kept in `fulltext.tidx` and
         // `vectors.thnsw`. With no span segments a missing file does not trigger the full
-        // rebuild, so stored chunks must still be re-indexed into it (TRA-315).
+        // rebuild, so stored chunks must still be re-indexed into it.
         let mut need_chunk_reindex = false;
         let mut fulltext_complete =
             !config.disable_inmem_secondary_indexes && !config.object_store_primary;
@@ -5928,7 +5928,7 @@ impl TrajectDb {
                     } else {
                         // Persisted `.tidx` does not record whether historical spans exceeded
                         // `MAX_SECONDARY_FIELD_BYTES` or carried multiple `input_messages`; require
-                        // exact fallback unless empty or freshly rebuilt losslessly (`TRA-11`).
+                        // exact fallback unless empty or freshly rebuilt losslessly.
                         if ft.doc_count() > 0 {
                             fulltext_complete = false;
                         }
@@ -6162,7 +6162,7 @@ impl TrajectDb {
                     )?;
                 }
             }
-            // TRA-315: no span segments, so a missing index file did not start the full rebuild.
+            // no span segments, so a missing index file did not start the full rebuild.
             // Re-index the stored chunks (chunk rows no longer in the WAL would stay unsearchable
             // otherwise). Indexing is idempotent, so the file that did load is unchanged and its
             // media asset, action and voice-turn documents are kept. Marking the indexes dirty
@@ -6242,7 +6242,7 @@ impl TrajectDb {
                 // pre-loss segments can occupy the same LSN interval after a wipe, while
                 // a compacted covering segment can have min_lsn <= cutoff after merge.
                 //
-                // TRA-17: a span that a later record in this WAL erases (rebalance prune,
+                // a span that a later record in this WAL erases (rebalance prune,
                 // GDPR trace or user purge, span DELETE) is absent from the published
                 // segment on purpose, and replay erases it again, so skipping it loses
                 // nothing. Match each erasure exactly as replay does; an erase record that
@@ -6303,7 +6303,7 @@ impl TrajectDb {
                                 }
                         })
                 };
-                // TRA-426: an LWW tombstone frame (`is_deleted`) is logged before its storage
+                // an LWW tombstone frame (`is_deleted`) is logged before its storage
                 // deletes, all under the engine write lock, and gets a memtable copy at its logged
                 // LSN only when detached cold segments are pending, a delete or purge fails, or a
                 // reopen replays it above flushed_lsn. Otherwise it never reaches a segment. No
@@ -6361,7 +6361,7 @@ impl TrajectDb {
                     )));
                 }
             }
-            // TRA-426: a publish records the WAL tip as its `flushed_lsn`, while a local flush
+            // a publish records the WAL tip as its `flushed_lsn`, while a local flush
             // stops at the last memtable row, so an LWW tombstone frame logged after that row
             // (not in a segment unless it has a memtable copy, see above) can sit in this range.
             // Exempt it, as above; a Span frame that does not decode stays gated.
@@ -6381,7 +6381,7 @@ impl TrajectDb {
                 )));
             }
         }
-        // TRA-17: Fast-forward WAL `next_lsn` strictly past local `flushed_lsn`, any mounted
+        // Fast-forward WAL `next_lsn` strictly past local `flushed_lsn`, any mounted
         // remote manifest `flushed_lsn` / segment `max_lsn` (regardless of writer_id), and every
         // mounted segment's `max_lsn` so subsequent appends can never reuse LSNs below the floor.
         if !read_only {
@@ -6738,7 +6738,7 @@ impl TrajectDb {
                                     &lww_reconciled_path,
                                 );
                             }
-                            // Replay tombstones too (TRA-275): a WAL tombstone above the MV
+                            // Replay tombstones too: a WAL tombstone above the MV
                             // watermark may never have reached the MV (crash, or an error return
                             // after the WAL write). The MV keys retraction on its seen-span record
                             // and skips an identical (version, deleted) retry, so a tombstone it
@@ -6839,7 +6839,7 @@ impl TrajectDb {
                             // Already in a segment, but maybe not in the rollup snapshot: the
                             // inline auto-flush commits its segment before it saves rollups, and
                             // a failed save keeps the WAL instead of pruning it. Rollups skip a
-                            // span they already hold at the same version (`TRA-279`).
+                            // span they already hold at the same version.
                             if has_rollups_at_open && entry.lsn > rollup_replay_floor {
                                 rollup_replay_spans.push(sp);
                             }
@@ -6920,7 +6920,7 @@ impl TrajectDb {
                         continue;
                     };
                     let uid = purge.target;
-                    // TRA-80: check every legacy segment before this purge trusts a zonemap or
+                    // check every legacy segment before this purge trusts a zonemap or
                     // Bloom, captures Merkle state or purges a segment.
                     if entry.lsn > flushed_lsn {
                         columnar.verify_pending_legacy_segments_before_replay()?;
@@ -7064,7 +7064,7 @@ impl TrajectDb {
                                 }
                             }
                         }
-                        // TRA-80: check every legacy segment before this purge trusts a zonemap
+                        // check every legacy segment before this purge trusts a zonemap
                         // or Bloom, captures Merkle state or purges a segment.
                         if entry.lsn > flushed_lsn {
                             columnar.verify_pending_legacy_segments_before_replay()?;
@@ -7132,7 +7132,7 @@ impl TrajectDb {
                             eval_lsm.flush()?;
                         }
                         // Close the crash window between the purge WAL record and the live
-                        // score-MV retraction, gated like `EvalDelete` replay (`TRA-310`).
+                        // score-MV retraction, gated like `EvalDelete` replay.
                         if has_mvs_at_open && entry.lsn > mv_watermark_lsn {
                             mv_replay_score_deletes.extend(purged_scores);
                         }
@@ -7172,7 +7172,7 @@ impl TrajectDb {
                 }
                 WalRecordType::RebalancePruneSpans => {
                     if entry.lsn > flushed_lsn && entry.payload.len() == 16 {
-                        // TRA-80: check every legacy segment before this prune trusts a zonemap
+                        // check every legacy segment before this prune trusts a zonemap
                         // or Bloom.
                         columnar.verify_pending_legacy_segments_before_replay()?;
                         let mut b = [0u8; 16];
@@ -7234,7 +7234,7 @@ impl TrajectDb {
                                 entry.lsn
                             )));
                         }
-                        // TRA-80: check every legacy segment before this delete (including a
+                        // check every legacy segment before this delete (including a
                         // retention expiry) trusts a zonemap or Bloom.
                         columnar.verify_pending_legacy_segments_before_replay()?;
                         let mut batch_deleted_ids: HashSet<[u8; 24]> = HashSet::new();
@@ -7448,7 +7448,7 @@ impl TrajectDb {
             write_watermark_atomic(&tape_backfill_marker, "1")?;
         }
         // Preserve the LWW watermark of every replayed tombstone. Retain its compact copy in the
-        // replayed memtable only while the copy still hides a row (TRA-426):
+        // replayed memtable only while the copy still hides a row:
         // - while a detached pending cold segment exists: an older live version may live ONLY
         //   there, out of this probe's reach, and would resurrect on attach;
         // - while a mounted segment may still hold a live (not `.tdv`-deleted) row with the same
@@ -7460,7 +7460,7 @@ impl TrajectDb {
         // row and only the watermark is kept: keeping the copy would hide nothing, any later
         // flush would write it into a segment as a physical row that segment stats count as a
         // span until a full reconcile, and an identical retry would be re-applied here while a
-        // node that never reopened skips it (`[T0-3]`). A crash between the log and the deletes
+        // node that never reopened skips it. A crash between the log and the deletes
         // leaves live rows, so the copy is kept and hides them. A key with no segment row keeps
         // only its watermark, as before when no segment exists.
         let keep_all_tombstones = columnar.has_pending_cold();
@@ -8033,7 +8033,7 @@ impl TrajectDb {
         // inserts can precede a later erasure, so never feed or checkpoint them first.
         // When the save after replay fails, the replayed batches exist only in memory: the
         // rollups start dirty so no flush prunes the WAL they need before a save succeeds
-        // (`TRA-279`).
+        // .
         let mut rollup_replay_unsaved = false;
         if has_rollups_at_open && !rebuild_views && !rollup_replay_spans.is_empty() {
             if allow_replay_eqver {
@@ -8111,7 +8111,7 @@ impl TrajectDb {
             }
             let (_, ivf_built_lsn) = load_ivf_coverage_with_lsn(&storage_root, cur_fp);
 
-            // Version- and LSN-aware re-mark for WAL-replayed LWW updates (`TRA-78`):
+            // Version- and LSN-aware re-mark for WAL-replayed LWW updates:
             // Only exclude `(trace_id, span_id)` when (a) the replayed update arrived strictly
             // AFTER `vectors.tivf` was built (`wal_lsn > ivf_built_lsn`), so rebuilding `.tivf`
             // with the newer v2 vector before flush never drops v2 on reopen, AND (b) an actual
@@ -8162,7 +8162,7 @@ impl TrajectDb {
                     Some(Arc::new(idx))
                 } else {
                     // Unified writable reopen path for BOTH `object_store_primary=false` and
-                    // `object_store_primary=true` writers (`TRA-22`): persist any newly replayed
+                    // `object_store_primary=true` writers: persist any newly replayed
                     // exclusions first, then compact `.tivf` in place via the shared helper.
                     if has_replayed || has_lww {
                         record_ivf_exclusions_durable(
@@ -8504,7 +8504,7 @@ impl TrajectDb {
             // Collect trace_ids needing span-based attribution (i.e. lacking explicit `signal_id -> tenant`
             // ownership) and resolve them across BOTH `span_memtable` AND all flushed `columnar.segments`
             // so flushed Tenant B signals NEVER fall back to `"default"` and cross-tenant collisions
-            // are detected as contested (`None`) and skipped (`[RT5-#1]`).
+            // are detected as contested (`None`) and skipped.
             let needed_tids: HashSet<TraceId> = recovered_signals
                 .iter()
                 .filter(|sig| !initial_rl_signal_tenants.contains_key(&sig.signal_id))
@@ -8589,7 +8589,7 @@ impl TrajectDb {
         let bg_flush_drain = Arc::new(BgFlushDrainGuard(bg_flush_state.clone()));
         let auto_comp_cfg = config.auto_tenant_compaction.clone();
         let cdc_hwm_path = config.data_dir.join(".cdc_seq_hwm");
-        // TRA-365: a missing mark is a fresh data directory. A mark that exists but cannot be
+        // a missing mark is a fresh data directory. A mark that exists but cannot be
         // read or parsed (or is implausibly large) proves nothing about the ids already issued,
         // so start at the current Unix time in microseconds, far above any earlier id, and
         // earlier cursors get a gap signal instead of silently matching reused ids.
@@ -8740,7 +8740,7 @@ impl TrajectDb {
                         )
                     };
                     // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
-                    // MUST ALWAYS retain winning LWW tombstones (`[T0-2]`).
+                    // MUST ALWAYS retain winning LWW tombstones.
                     let _ = has_pending_cold;
                     let barriers = weak_iceberg
                         .upgrade()
@@ -8849,7 +8849,7 @@ impl TrajectDb {
                                 .into_iter()
                                 .filter(|meta| live_ids.contains(&meta.0))
                                 .collect();
-                            // Carry `.tivf` coverage over to the repacked outputs (`TRA-79`). Lock
+                            // Carry `.tivf` coverage over to the repacked outputs. Lock
                             // order matches the other callers: `inner.write()` -> `indexes.write()`.
                             let new_ids: Vec<u64> =
                                 published_metas.iter().map(|meta| meta.0).collect();
@@ -9536,7 +9536,7 @@ impl TrajectDb {
                 continue;
             }
             // The statements run as replicated apply, which skips the per-statement intent, so
-            // each migration takes one intent before its first statement (`TRA-88`).
+            // each migration takes one intent before its first statement.
             self.require_audit_intent(role, &format!("migration.apply:{}", mig.version))?;
             let t0 = Instant::now();
             let stmts = if legacy_migration_split {
@@ -9581,10 +9581,10 @@ impl TrajectDb {
                     continue;
                 }
                 // Migrations run on every node in an isolated session (never sharing `__default__`),
-                // serialized by `self.migration_exec_lock`, and roll back cleanly on error (`TRA-23`).
+                // serialized by `self.migration_exec_lock`, and roll back cleanly on error.
                 // They run in replicated-apply mode, where the newer DML correlation checks are
                 // off, so the full check runs first, against the schema left by the statements
-                // before this one (`TRA-181`). It checks the caller's subquery table grants
+                // before this one. It checks the caller's subquery table grants
                 // first, with the role normalized as the statement's execution normalizes it.
                 let run = crate::query::parser::parse_query(stmt)
                     .map_or(Ok(()), |parsed| {
@@ -11786,7 +11786,7 @@ impl TrajectDb {
         for row in &mut rows {
             row.retain(|k, _| !crate::model::ids::is_internal_raw_id_attr(k));
         }
-        // Fail-closed cross-region geo-residency enforcement BEFORE custom table mutation (`[RT5-P0-4]`)!
+        // Fail-closed cross-region geo-residency enforcement BEFORE custom table mutation!
         self.enforce_geo_residency_for_maps(&rows)?;
         let actual = self
             .mv_catalog
@@ -12414,7 +12414,7 @@ impl TrajectDb {
     ///   changes, so if that write fails the call returns with the previous key still active and
     ///   the database writable. The copy replaces the ledger when the columnar store switches
     ///   keys, after the Merkle-DAG store; a failure there, or at any later step, switches the
-    ///   database to read-only (`TRA-415`). While the ledger may end in a partial frame because
+    ///   database to read-only. While the ledger may end in a partial frame because
     ///   an append and its rollback both failed, the call is refused until a writable reopen.
     /// - On a plaintext or per-column-only database this upgrades to whole-DB TDE and, before
     ///   returning, re-encrypts existing custom tables, columnar `.tseg` segments (local and
@@ -12422,7 +12422,7 @@ impl TrajectDb {
     ///   size. Plan a maintenance window when enabling TDE on large existing datasets.
     ///   The upgrade is refused before anything changes while cold segments or remote eval
     ///   `.tsst` files are detached, because they cannot be re-encrypted until attached
-    ///   (`TRA-414`). A mounted cold-remote segment is sealed under a new segment id and
+    ///   . A mounted cold-remote segment is sealed under a new segment id and
     ///   uploaded under a new object key; its plaintext object is deleted only after every step
     ///   of the upgrade succeeded, and is kept if any step fails. A local segment that also has a
     ///   remote copy is handled the same way: the sealed copy gets a new segment id and a new
@@ -12448,7 +12448,7 @@ impl TrajectDb {
     ///   macOS and Windows; elsewhere, or when it cannot be read, the check is skipped.
     ///   If the upgrade fails once it has started rewriting the custom tables, the database
     ///   switches to read-only instead of accepting writes into a mixed plaintext/TDE state
-    ///   (`TRA-415`). Nothing finishes or undoes the partial upgrade. A marker file
+    ///   . Nothing finishes or undoes the partial upgrade. A marker file
     ///   (`kms/.tde_upgrade_incomplete`), written before the first store changes and removed
     ///   when the upgrade finishes, makes every later writable open of the directory fail with
     ///   an error that names the unfinished upgrade; a read-only open only warns. Once custom
@@ -12481,7 +12481,7 @@ impl TrajectDb {
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
-        // TRA-19: re-check under the write lock before any key or store changes. A tape restore
+        // re-check under the write lock before any key or store changes. A tape restore
         // that failed while this call waited latches `forced_read_only` under this lock; going on
         // would rewrite `chunks/compaction_edges.log` from the stale in-memory index and drop the
         // edges the restore had just written.
@@ -12490,7 +12490,7 @@ impl TrajectDb {
             .config
             .resolved_key_ring()
             .is_some_and(|k| k.has_master_key());
-        // TRA-414: mounted cold-remote segments and remote eval SSTs are re-encrypted below.
+        // mounted cold-remote segments and remote eval SSTs are re-encrypted below.
         // Detached cold segments and unmounted remote SSTs cannot be read here, would stay
         // plaintext and be rejected under the master key once attached. Refuse the upgrade
         // before the WAL checkpoint or any store changes.
@@ -12761,7 +12761,7 @@ impl TrajectDb {
         })();
         if let Err(e) = transition_res {
             // Keep the plaintext cold-segment objects a re-encrypt replaced: a backup taken
-            // before this upgrade still names them (`TRA-414`).
+            // before this upgrade still names them.
             db.columnar.keep_tde_retired_cold_objects();
             // Likewise the plaintext remote eval `.tsst` objects replaced by sealed copies.
             db.eval_lsm.keep_tde_retired_remote_ssts();
@@ -12769,7 +12769,7 @@ impl TrajectDb {
             self.forced_read_only.store(true, Ordering::Release);
             return Err(e);
         }
-        // Every store switched; only now drop the plaintext cold-segment objects (`TRA-414`).
+        // Every store switched; only now drop the plaintext cold-segment objects.
         db.columnar.delete_tde_retired_cold_objects();
         db.eval_lsm.delete_tde_retired_remote_ssts();
         if !had_master_tde {
@@ -12786,7 +12786,7 @@ impl TrajectDb {
 
     /// Atomically re-encrypt all persistent KMS metadata files (`named_keys.tae2`,
     /// `shredded_keys.tae2`, `attestation.tae2`, `attestation_pq.key`) strictly under
-    /// `self.storage_root` using `ring`'s active master key (`[RT1-P1-1]`).
+    /// `self.storage_root` using `ring`'s active master key.
     fn reencrypt_kms_metadata_files(
         &self,
         kms_guard: &std::sync::MutexGuard<'_, ()>,
@@ -12883,7 +12883,7 @@ impl TrajectDb {
 
     /// Return the active master `KeyRing` required for durable named KMS encryption keys.
     /// Fails closed if no master `KeyRing` is configured, preventing ephemeral in-RAM named keys
-    /// that would silently lose encrypted column data on restart (`TRA-16`).
+    /// that would silently lose encrypted column data on restart.
     fn ensure_named_key_ring(&self) -> Result<(KeyRing, PathBuf)> {
         let db = self
             .inner
@@ -12988,7 +12988,7 @@ impl TrajectDb {
     }
 
     /// Create a named key and, for a key derived `FROM SECRET`, seal its password-KDF record
-    /// (KDF id, iterations, salt) in the same vault commit (TRA-153).
+    /// (KDF id, iterations, salt) in the same vault commit.
     pub(crate) fn create_named_encryption_key_with_kdf(
         &self,
         name: &str,
@@ -13018,7 +13018,7 @@ impl TrajectDb {
     }
 
     /// Rotate a named key and, for a version derived `FROM SECRET`, seal its password-KDF
-    /// record in the same vault commit (TRA-153).
+    /// record in the same vault commit.
     pub(crate) fn rotate_named_encryption_key_with_kdf(
         &self,
         name: &str,
@@ -13240,7 +13240,7 @@ impl TrajectDb {
         Ok(())
     }
 
-    /// Enable or disable the Multi-Raft replica external-write guard (`TRA-15`).
+    /// Enable or disable the Multi-Raft replica external-write guard.
     /// When enabled, external HTTP/OTLP/PG/gRPC/CH-TCP listeners reject direct writes while
     /// internal Multi-Raft log application continues to mutate `self` deterministically.
     /// Custom-table compactions run outside a Raft log entry also become layout-only while it
@@ -13254,7 +13254,7 @@ impl TrajectDb {
     }
 
     /// Return `true` when direct external writes to this replica's listeners are forbidden
-    /// because mutations must replicate through its Multi-Raft consensus group (`TRA-15`).
+    /// because mutations must replicate through its Multi-Raft consensus group.
     #[inline]
     pub fn is_multi_raft_replica_guard(&self) -> bool {
         self.multi_raft_replica_guard.load(Ordering::Acquire)
@@ -13468,14 +13468,14 @@ impl TrajectDb {
         &self.ch_http_sessions
     }
 
-    /// Record whether Multi-Raft state-machine apply is halted on this node (`TRA-325`).
+    /// Record whether Multi-Raft state-machine apply is halted on this node.
     #[inline]
     pub fn set_multi_raft_apply_halted(&self, halted: bool) {
         self.multi_raft_apply_halted
             .store(halted, Ordering::Release);
     }
 
-    /// Return `true` when Multi-Raft state-machine apply has halted (`TRA-325`).
+    /// Return `true` when Multi-Raft state-machine apply has halted.
     #[inline]
     pub fn is_multi_raft_apply_halted(&self) -> bool {
         self.multi_raft_apply_halted.load(Ordering::Acquire)
@@ -13520,7 +13520,7 @@ impl TrajectDb {
     }
 
     /// Invalidate all cached rebalance export snapshots so concurrent deletes/purges can NEVER
-    /// be resurrected by a subsequent rebalance export page (`TRA-18`).
+    /// be resurrected by a subsequent rebalance export page.
     pub fn clear_rebalance_export_snapshots(&self) {
         if let Ok(mut snaps) = self.rebalance_export_snaps.lock() {
             snaps.entries.clear();
@@ -13615,7 +13615,7 @@ impl TrajectDb {
     }
 
     /// Take the engine write lock for a Merkle/chunk-file writer and re-check writability while
-    /// holding it (`TRA-19`). Every `forced_read_only` setter (failed tape-restore index move or
+    /// holding it. Every `forced_read_only` setter (failed tape-restore index move or
     /// reopen, failed repack publish, failed TDE checkpoint) runs under this same lock, so a writer
     /// that passed the unlocked check and then waited behind a failing restore is refused here
     /// instead of appending through a stale pack or DAG-log descriptor. Chunk writers that take
@@ -13794,7 +13794,7 @@ impl TrajectDb {
     }
 
     /// Zero-stall lock-free two-phase manifest refresh for stateless read-only & compute replicas:
-    /// - **Phase 1 (ZERO DB write lock!):** polls `ManifestCatalog::load_latest()`; returns
+    /// - **Phase 1 (zero DB write lock!):** polls `ManifestCatalog::load_latest`; returns
     ///   `Ok(false)` immediately if `epoch <= current_epoch`. Otherwise fetches `CatalogV3` root,
     ///   opens ONLY newly added remote `.tseg` footers / `.tidx` handles in parallel via
     ///   `ScopedWorkerPool`, refreshes remote `CustomTableStore` off-lock, prewarms
@@ -14105,7 +14105,7 @@ impl TrajectDb {
                         .inspect_err(|_| state.rejected.store(true, Ordering::Release))?;
                 }
 
-                // Phase 1 (ZERO DB write lock held!):
+                // Phase 1 (zero DB write lock held!):
                 // 1a. Prewarm MerkleDagStore pack directory via single-flight `RemotePackRefreshGate`.
                 if has_remote_merkle {
                     merkle_handle.spawn_remote_pack_dir_prewarm();
@@ -14405,7 +14405,7 @@ impl TrajectDb {
 
     /// Whether a flush has new data to write: spans in the active memtable or records in the
     /// Eval LSM memtable, or, for an object-store primary, a custom-table change that no
-    /// committed publish carries yet (`TRA-392`; custom tables log to their own WALs, never to
+    /// committed publish carries yet (custom tables log to their own WALs, never to
     /// the span WAL). A successful flush covers all of these, so this stays `false` until new
     /// data arrives. Always `false` for read-only engines, which cannot flush, and for
     /// stateless S3 engines, which publish spans on write or from their own async flush timer.
@@ -14866,7 +14866,7 @@ impl TrajectDb {
     }
 
     /// [`Self::analyze_kv_cache_with_role`] whose span scan runs under the calling statement's
-    /// context (deadline, `KILL QUERY` and memory budget) when one is given (`TRA-218`).
+    /// context (deadline, `KILL QUERY` and memory budget) when one is given.
     pub(crate) fn analyze_kv_cache_with_ctx(
         &self,
         project_id: Option<&str>,
@@ -14904,7 +14904,7 @@ impl TrajectDb {
     }
 
     /// [`Self::detect_agent_loops_with_role`] whose span scan runs under the calling statement's
-    /// context (deadline, `KILL QUERY` and memory budget) when one is given (`TRA-218`).
+    /// context (deadline, `KILL QUERY` and memory budget) when one is given.
     pub(crate) fn detect_agent_loops_with_ctx(
         &self,
         project_id: Option<&str>,
@@ -16148,7 +16148,7 @@ impl TrajectDb {
             }
         }
 
-        // WAL commit + memtable insert have now durably succeeded (`accepted = true`, `TRA-55`).
+        // WAL commit + memtable insert have now durably succeeded (`accepted = true`).
         // Post-commit side-effects (MV/rollup updates, auto-flush) MUST log errors and still
         // return `Ok(out)` so OTLP/HTTP exporters NEVER receive a retryable 5xx and duplicate
         // already-stored spans!
@@ -16163,7 +16163,7 @@ impl TrajectDb {
                 .on_spans_ingested_with_sync(&mv_feed, false)
         {
             // Main WAL + memtable commit already succeeded; invalidate MV coverage and log
-            // rather than returning Err on committed spans (`TRA-53`, `TRA-55`).
+            // rather than returning Err on committed spans.
             eprintln!(
                 "[trajectdb] post-commit MV update error (local spans already accepted={accepted}; invalidating span MV state): {e}"
             );
@@ -16903,7 +16903,7 @@ impl TrajectDb {
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 // Sample under the gate: every span ingest feeds rollups before it releases
                 // its shared hold, so no batch at or below the flush target can still turn
-                // rollups dirty after this read (`TRA-279`).
+                // rollups dirty after this read.
                 has_dirty_rollups = self.has_rollup_views.load(Ordering::Acquire)
                     && self.rollup_batches_since_checkpoint.load(Ordering::Acquire) > 0;
                 let mut db = self
@@ -16924,7 +16924,7 @@ impl TrajectDb {
                     let (bg_m, _) = &*self.bg_flush_state;
                     // Never run either a new background flush OR a synchronous auto-flush while
                     // an earlier background flush is in flight or drained `flushing` spans have
-                    // not yet committed to MANIFEST (`TRA-75`). Otherwise `flushed_lsn` and WAL
+                    // not yet committed to MANIFEST. Otherwise `flushed_lsn` and WAL
                     // pruning would advance past the uncommitted drained batch!
                     // If a previous background worker panicked after draining, `in_flight` was
                     // cleared by `BgResetGuard` while `flushing` stayed non-empty; recover those
@@ -17066,7 +17066,7 @@ impl TrajectDb {
                 // `prune_lsn` was read under the flush gate write, when every span WAL record
                 // at or below it had been fed, so it is an exact replay watermark for a
                 // snapshot taken now. Keep the WAL if the save fails: open-time replay feeds
-                // the retained spans back into the rollups (`TRA-279`).
+                // the retained spans back into the rollups.
                 // Past the WAL bound, the view index durably marks every view for rebuild
                 // instead, so the WAL may go.
                 let rollups_saved = !has_dirty_rollups
@@ -17180,7 +17180,7 @@ impl TrajectDb {
                             {
                                 // Subtract only the batches counted before the snapshot, as
                                 // `save_rollup_checkpoint_locked` does: a batch fed during
-                                // this save must keep rollups dirty (`TRA-279`).
+                                // this save must keep rollups dirty.
                                 let pending = rollup_batches_arc.load(Ordering::Acquire);
                                 match rollup_eng_arc
                                     .save_snapshot(&rollup_snap_path, job.key_ring.as_ref())
@@ -17569,7 +17569,7 @@ impl TrajectDb {
         }
 
         // Compute canonical server-side RLS tenant scope (`col=val[;col2=val2]` sorted by column name)
-        // so `SpanLwwKey.tenant_scope` is bound strictly to the writer's enforced RLS policy (`TRA-13`).
+        // so `SpanLwwKey.tenant_scope` is bound strictly to the writer's enforced RLS policy.
         let canonical_rls_scope = canonical_rls_scope_key(&span_policies);
 
         // Empty-column span policies (`'' = '<val>'`) are intentionally omitted from
@@ -17807,7 +17807,7 @@ impl TrajectDb {
                 false
             };
             let span_visibility_uncertain = has_pending_cold || remote_span_read_uncertain;
-            // TRA-80: a legacy trace Bloom miss must not hide a foreign tenant's span.
+            // a legacy trace Bloom miss must not hide a foreign tenant's span.
             verify_legacy_segment_crcs(&segments_snap)?;
             for seg in &segments_snap {
                 if seg.zonemap.row_count == 0 || seg.live_row_count() == 0 {
@@ -18152,7 +18152,7 @@ impl TrajectDb {
         if items.is_empty() {
             return Ok(0);
         }
-        // Fail-closed cross-region geo-residency enforcement BEFORE WAL / LSM mutation (`[RT5-P0-4]`)!
+        // Fail-closed cross-region geo-residency enforcement BEFORE WAL / LSM mutation!
         if self.geo_residency_enforcement_active() {
             let oidc_col = self.configured_oidc_tenant_col();
             let mut tenants: Vec<String> = Vec::with_capacity(items.len());
@@ -18833,11 +18833,11 @@ impl TrajectDb {
     }
 
     /// Persist an [`RlSignal`] with explicit authenticated tenant attribution so GRPO/PER training
-    /// streams NEVER fall back to `"default"` or leak across tenants on restart (`[RT5-#1]`).
+    /// streams NEVER fall back to `"default"` or leak across tenants on restart.
     pub fn put_rl_signal_for_tenant(&self, tenant_id: &str, sig: RlSignal) -> Result<()> {
         self.ensure_writable()?;
         let tenant = validate_store_label("tenant_id", tenant_id)?;
-        // Fail-closed cross-region geo-residency enforcement BEFORE WAL/LSM/training store write (`[RT5-P0-4]`)!
+        // Fail-closed cross-region geo-residency enforcement BEFORE WAL/LSM/training store write!
         self.enforce_geo_residency_for_tenants(std::slice::from_ref(&tenant))?;
         let _tde_guard = self
             .tde_transition_lock
@@ -18894,7 +18894,7 @@ impl TrajectDb {
     }
 
     /// [`Self::mine_dpo_pairs_with_filter`] whose span scan runs under the calling statement's
-    /// context (deadline, `KILL QUERY` and memory budget) when one is given (`TRA-218`).
+    /// context (deadline, `KILL QUERY` and memory budget) when one is given.
     pub(crate) fn mine_dpo_pairs_with_ctx(
         &self,
         min_margin: f64,
@@ -18935,7 +18935,7 @@ impl TrajectDb {
     }
 
     /// [`Self::mine_grpo_groups_with_filter`] whose span scan runs under the calling statement's
-    /// context (deadline, `KILL QUERY` and memory budget) when one is given (`TRA-218`).
+    /// context (deadline, `KILL QUERY` and memory budget) when one is given.
     pub(crate) fn mine_grpo_groups_with_ctx(
         &self,
         min_std: f64,
@@ -20092,7 +20092,7 @@ impl TrajectDb {
     /// POST passes `Some((fields, expected))`: it only updates the writable fields named in
     /// `fields`, taking their values from the validated `track`, and keeps the chunk list,
     /// keyframe state and counters of the stored header. `expected` is the header the caller
-    /// authorized, or `None` when the track did not exist yet (TRA-120).
+    /// authorized, or `None` when the track did not exist yet.
     pub(crate) fn save_media_track(
         &self,
         mut track: MediaTrack,
@@ -20159,7 +20159,7 @@ impl TrajectDb {
     ///   0 newly stored bytes via BLAKE3; small UI/camera changes compress losslessly with `FRAME_XOR_DELTA`!
     ///
     /// The returned `deduplicated` / `stored_bytes` reflect the global blob store. Replies to
-    /// non-admin callers must use [`TrajectDb::append_media_chunk_scoped`] instead (TRA-120).
+    /// non-admin callers must use [`TrajectDb::append_media_chunk_scoped`] instead.
     #[allow(clippy::too_many_arguments)]
     pub fn append_media_chunk(
         &self,
@@ -20224,7 +20224,7 @@ impl TrajectDb {
         let mut dhash64 = None;
         let mut deduplicated = false;
         let mut inferred_end_ms = end_ms;
-        // TRA-120: caller-scoped view that never depends on blobs stored by other tracks.
+        // caller-scoped view that never depends on blobs stored by other tracks.
         let mut track_local_dedup = false;
         let mut encoded_bytes = 0u64;
 
@@ -21088,7 +21088,7 @@ impl TrajectDb {
     }
 
     /// Return the current highest local WAL LSN (`wal.last_lsn()`), useful for open-time LSN
-    /// monotonicity checks (`TRA-17`).
+    /// monotonicity checks.
     pub fn wal_last_lsn(&self) -> u64 {
         self.inner
             .read()
@@ -21096,7 +21096,7 @@ impl TrajectDb {
             .unwrap_or(0)
     }
 
-    /// Return the current columnar `flushed_lsn` watermark (`TRA-17`).
+    /// Return the current columnar `flushed_lsn` watermark.
     pub fn flushed_lsn(&self) -> u64 {
         self.inner
             .read()
@@ -21129,7 +21129,7 @@ impl TrajectDb {
             self.mv_catalog.sync_all_wals()?;
             db = self.inner.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         }
-        // TRA-19: re-check under the write lock actually held from here on. A concurrent failed
+        // re-check under the write lock actually held from here on. A concurrent failed
         // restore latches `forced_read_only` under this lock, after the unlocked check above.
         self.ensure_writable()?;
         // The in-memory ledger can lack the purge whose append left a partial frame; restored
@@ -21143,7 +21143,7 @@ impl TrajectDb {
         let chunks_dir = data_dir.join("chunks");
         let kr = db.config.resolved_key_ring();
 
-        // TRA-19: Flush active Merkle packs & DAG/compaction logs BEFORE inspecting `chunks/` so
+        // Flush active Merkle packs & DAG/compaction logs BEFORE inspecting `chunks/` so
         // Pass 1 sees all durable live bytes. Keep the live `db.merkle` intact unless chunk files
         // are actually written AND reopen succeeds (never leave `db.merkle` on a scratch dir!).
         db.merkle.flush_solid_staging()?;
@@ -21205,7 +21205,7 @@ impl TrajectDb {
         // Preserve the existing `merkle_idx/` in a backup dir until reopen succeeds; if moving the
         // index or reopening fails, drop stale checkpoint state AND latch `forced_read_only` so
         // stale append handles pointing at replaced pack files cannot accept later writes and the
-        // next restart rescans all packs cleanly (`TRA-19`).
+        // next restart rescans all packs cleanly.
         if any_chunk_written {
             let merkle_idx_dir = chunks_dir.join("merkle_idx");
             let merkle_idx_bak = chunks_dir.join(format!("merkle_idx.restore_bak.{}", std::process::id()));
@@ -21283,7 +21283,7 @@ impl TrajectDb {
             }
         }
 
-        // TRA-17: Before registering any restored `.tseg` segment (which may raise
+        // Before registering any restored `.tseg` segment (which may raise
         // `db.columnar.flushed_lsn`), reserve `next_segment_id` past every restored segment ID
         // and flush any pending unflushed span memtable / WAL records so raising `flushed_lsn`
         // can NEVER strand unflushed local WAL entries below the restored segment's `max_lsn`!
@@ -21313,7 +21313,7 @@ impl TrajectDb {
                         write_watermark_atomic(&self.mv_watermark_path, &prune_lsn.to_string())?;
                     }
                     // Copy what local `segments/` and `eval_lsm/` hold after the flush above
-                    // (`TRA-60`). Restored tape files are not yet in `segments/MANIFEST`, so this
+                    // . Restored tape files are not yet in `segments/MANIFEST`, so this
                     // base lists none of their rows. Object-store primary keeps uploaded segments
                     // only remotely, so it takes no base, as in its flush.
                     let remote_primary = db.config.object_store_primary && db.cold_store.is_some();
@@ -21400,7 +21400,7 @@ impl TrajectDb {
                 write_watermark_atomic(&self.mv_watermark_path, &final_flushed.to_string())?;
             }
             // The restored segments are now in `segments/MANIFEST` and the WAL resumes after
-            // `lsn_floor`, so this base copies them with the local files (`TRA-60`). Object-store
+            // `lsn_floor`, so this base copies them with the local files. Object-store
             // primary keeps uploaded segments only remotely and takes no base, as in its flush.
             let remote_primary = db.config.object_store_primary && db.cold_store.is_some();
             if !remote_primary && db.wal.archive_would_prune() {
@@ -22703,7 +22703,7 @@ impl TrajectDb {
     /// trace-level scores and other users' scores. Inside a Multi-Raft apply, a blocker
     /// that depends only on this node (detached cold segments or remote Eval SSTs, score
     /// links in stateless S3 mode) halts apply until it clears; it is never recorded as a
-    /// deterministic error that would let this replica skip the erasure (`TRA-207`).
+    /// deterministic error that would let this replica skip the erasure.
     pub fn delete_user_data(&self, user_id: &str) -> Result<JsonValue> {
         self.delete_user_data_with_ctx(user_id, None)
     }
@@ -22818,7 +22818,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _mv_erasure = self.lock_mv_erasure_write()?;
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
-        // TRA-19: the erasure queues Merkle purge state; re-check the latch under the lock.
+        // the erasure queues Merkle purge state; re-check the latch under the lock.
         self.ensure_writable()?;
         if let Some(qc) = qctx {
             qc.check()?;
@@ -22866,7 +22866,7 @@ impl TrajectDb {
                 DbError::InvalidArgument(msg)
             });
         }
-        // TRA-80: a live erasure must not skip a legacy segment on an unverified zonemap or
+        // a live erasure must not skip a legacy segment on an unverified zonemap or
         // Bloom. Check before anything is logged.
         verify_legacy_segment_crcs(&db.columnar.segments)?;
         let retry = self.mv_catalog.span_rebuild_pending();
@@ -22877,7 +22877,7 @@ impl TrajectDb {
         let mut ivf_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
         let mut lsm_deleted = 0usize;
         // Raw score keys erased below, retracted from score MVs after the inner lock is
-        // released (`TRA-310`).
+        // released.
         let mut mv_score_deletes: Vec<(String, u64)> = Vec::new();
         let needs_trace_links =
             include_trace_linked && db.eval_lsm.has_trace_linked_purge_candidates()?;
@@ -23251,7 +23251,7 @@ impl TrajectDb {
             JsonValue::Int(lsm_deleted as i64),
         );
         drop(db);
-        // Retract the erased scores from score MVs (`TRA-310`), as `purge_trace_scores_batch`
+        // Retract the erased scores from score MVs, as `purge_trace_scores_batch`
         // does. Always attempt it; a failure is recorded in the audit event and returned with
         // the index errors below. After a crash, open-time replay of the score keys in the
         // `GdprPurgeUser` record logged above retracts the same keys (idempotent per key and
@@ -23340,7 +23340,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _mv_erasure = self.lock_mv_erasure_write()?;
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
-        // TRA-19: re-check the read-only latch under the lock this delete writes through.
+        // re-check the read-only latch under the lock this delete writes through.
         self.ensure_writable()?;
         if let Some(qc) = qctx {
             qc.check()?;
@@ -23410,7 +23410,7 @@ impl TrajectDb {
             erase_res?;
             return Ok(removed);
         }
-        // TRA-80: a live erasure must not skip a legacy segment on an unverified zonemap or
+        // a live erasure must not skip a legacy segment on an unverified zonemap or
         // Bloom. Check before anything is logged.
         verify_legacy_segment_crcs(&db.columnar.segments)?;
         // Check if any unflushed memtable span matches; if so, flush memtable FIRST so `flushed_lsn`
@@ -23532,7 +23532,7 @@ impl TrajectDb {
             // Resolve predicates (including RLS, subqueries and volatile functions) once.
             // Segment IDs and row offsets aren't portable across flush/replica boundaries,
             // so persist bounded `(id, blake3(unhydrated_row))` frames strictly BEFORE mutating
-            // any local or cold segments (`TRA-60`, `TRA-22`).
+            // any local or cold segments.
             self.begin_span_view_rebuild(&db)?;
             let delete_all = where_clause.is_none() && rls_policies.is_empty();
             let mut plan = SpanDeletePlan {
@@ -23676,7 +23676,7 @@ impl TrajectDb {
                 Err(e) => {
                     // Roll the journal back only while nothing was removed. Once a remote
                     // manifest CAS retired purged cold rows, their exclusions must stay
-                    // journaled even though the statement failed (`TRA-22`).
+                    // journaled even though the statement failed.
                     if !remote_committed
                         && let Some(snap) = plan.prev_journal_snap.take()
                     {
@@ -23784,7 +23784,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _mv_erasure = self.lock_mv_erasure_write()?;
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
-        // TRA-19: re-check the read-only latch under the lock this purge writes through.
+        // re-check the read-only latch under the lock this purge writes through.
         self.ensure_writable()?;
         if db.columnar.has_pending_cold() {
             return Err(DbError::InvalidArgument(
@@ -23852,7 +23852,7 @@ impl TrajectDb {
         // Take `s3_publish_lock` first, as erasures do. Holding the source gate while waiting
         // for it would close a cycle: a scores POPULATE holds the erasure gate (read) and waits
         // for its cut or publish behind this gate, while an erasure holds `s3_publish_lock`
-        // and waits for the erasure gate (TRA-281).
+        // and waits for the erasure gate.
         let _s3_pub = self
             .s3_publish_lock
             .lock()
@@ -23860,7 +23860,7 @@ impl TrajectDb {
         // Like every other score writer, hold the source gate across the store delete and
         // the MV retraction, before any flush or inner lock. A POPULATE cut or publish then
         // sees this purge either entirely before its snapshot or in its catch-up queue
-        // (TRA-281).
+        // .
         let _cut = self.mv_catalog.source_write(&MvSourceTable::Scores)?;
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
         let version = PurgeVersion::Erase(purge_floor_ns());
@@ -23904,7 +23904,7 @@ impl TrajectDb {
 
     /// Rebalance-safe prune for trace-keyed auxiliary records in `eval_lsm` (`memories`,
     /// `rl_signals`, `sensor_frames`, `checkpoints`, `plans`, `media_assets`,
-    /// `computer_actions`, `voice_sessions`, `voice_turns`, `media_tracks`) (`TRA-18`).
+    /// `computer_actions`, `voice_sessions`, `voice_turns`, `media_tracks`).
     /// Writes durable `WalRecordType::RebalancePruneAux` tombstones before applying in-memory deletes.
     pub fn purge_trace_aux_batch(&self, trace_ids: &[TraceId]) -> Result<usize> {
         self.ensure_writable()?;
@@ -23934,7 +23934,7 @@ impl TrajectDb {
         Ok(deleted)
     }
 
-    /// Collect all `TraceId`s present in `eval_lsm` scores that match `filter` (`TRA-18`).
+    /// Collect all `TraceId`s present in `eval_lsm` scores that match `filter`.
     /// Used when source shards prune dual-written scores whose spans may already have been pruned
     /// or were never stored on this shard (unmigrated auxiliary tables are untouched).
     pub fn collect_excluded_eval_trace_ids(
@@ -24039,7 +24039,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _mv_erasure = self.lock_mv_erasure_write()?;
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
-        // TRA-19: the purge queues Merkle purge state; re-check the latch under the lock.
+        // the purge queues Merkle purge state; re-check the latch under the lock.
         self.ensure_writable()?;
         if let Some(qc) = qctx {
             qc.check()?;
@@ -24070,7 +24070,7 @@ impl TrajectDb {
             db.columnar.ensure_tape_purges_ready()?;
         }
         self.redrive_pending_stateless_purges(&mut db)?;
-        // TRA-80: a live erasure must not skip a legacy segment on an unverified zonemap or
+        // a live erasure must not skip a legacy segment on an unverified zonemap or
         // Bloom. Check before anything is logged.
         if snapshot_keys.is_none() {
             verify_legacy_segment_crcs(&db.columnar.segments)?;
@@ -24149,7 +24149,7 @@ impl TrajectDb {
         }
         wal_records.push((WalRecordType::GdprPurgeTrace, wal_payload.as_slice()));
         // Single atomic write+sync BEFORE destructive remote S3 segment rewrites so `GdprPurgeTrace`
-        // (V3) is the final commit frame and a torn ledger append can be cut on reopen against retained WAL.
+        // is the final commit frame and a torn ledger append can be cut on reopen against retained WAL.
         let (_, purge_lsn) = db.wal.append_records_atomic(&wal_records, true)?;
         if self.is_stateless_s3() && include_trace_linked {
             db.pending_stateless_purges.push(PendingStatelessPurge {
@@ -24266,7 +24266,7 @@ impl TrajectDb {
         let erase_res = self.complete_span_erasure(&db, mem_removed + seg_removed, retry);
         drop(db);
         // Retract the purged scores from score MVs even when the span-view rebuild failed, and
-        // never discard a retraction error (`TRA-310`). It is returned after the existing
+        // never discard a retraction error. It is returned after the existing
         // errors, like `put_scores_lww` and `purge_trace_scores_batch`. Open-time replay of the
         // `GdprPurgeTrace` record retracts the same keys after a crash.
         let mv_res = if purged_score_deletes.is_empty() {
@@ -24650,7 +24650,7 @@ impl TrajectDb {
     /// Resolve persisted SCRAM-SHA-256 verifier for a named RBAC role plus in-memory admin API keys
     /// (enables RFC 7677 SCRAM-SHA-256 authentication on PGwire without storing role passwords in plaintext!).
     /// Only keys that resolve to an admin/superuser identity (never non-admin roles such as
-    /// `user_1..user_N`) are returned in the admin fallback list (`TRA-58`).
+    /// `user_1..user_N`) are returned in the admin fallback list.
     pub fn pg_scram_credentials(
         &self,
         username: Option<&str>,
@@ -24969,7 +24969,7 @@ impl TrajectDb {
         self.tde_required.store(true, Ordering::Release);
         self.sync_stateless_kms_state()?;
         // Atomically re-encrypt ALL persistent KMS metadata files (`attestation_pq.key`,
-        // `attestation.tae2`, `named_keys.tae2`, `shredded_keys.tae2`) under `new_kid` (`[RT1-P1-1]`).
+        // `attestation.tae2`, `named_keys.tae2`, `shredded_keys.tae2`) under `new_kid`.
         if let Some(kr) = self.require_unlocked_tde_keyring()? {
             self.reencrypt_kms_metadata_files(&kms_guard, &kr, false)?;
         }
@@ -25191,7 +25191,7 @@ impl TrajectDb {
     }
 
     /// Lightweight, strictly read-only bearer check for non-blocking pre-auth accept gates
-    /// (`TRA-50`). Performs ZERO audit writes/fsyncs, ZERO WAL mutations, and ZERO remote JWKS
+    /// . Performs ZERO audit writes/fsyncs, zero WAL mutations, and ZERO remote JWKS
     /// network I/O so unauthenticated floods cannot stall accept threads. Workers still run full
     /// `authenticate_http_bearer` (including dynamic tenant provisioning, remote JWKS refresh,
     /// and durable audit logging) once handed off.
@@ -25383,7 +25383,7 @@ impl TrajectDb {
         // Non-admin JWT without tenant_id -> NEVER inherit a local RBAC role by name!
         // Local roles (such as CLI-bootstrapped `admin` or `ingestor`) carry their own
         // `is_superuser`/`can_write` flags that bypass OIDC `admin_roles`/`write_roles`
-        // allowlists (`TRA-54`). Fail closed with 403 Forbidden unless the token is either
+        // allowlists. Fail closed with 403 Forbidden unless the token is either
         // explicitly allowlisted in `admin_roles` (handled above) or carries a tenant claim.
         let _ = self.audit_logger.log_event(
             &claims.sub,
@@ -26721,7 +26721,7 @@ impl TrajectDb {
     ) -> Result<usize> {
         self.ensure_writable()?;
         check_cancel()?;
-        // Fail-closed cross-region geo-residency enforcement BEFORE user table mutation (`[RT5-P0-4]`)!
+        // Fail-closed cross-region geo-residency enforcement BEFORE user table mutation!
         if !rows.is_empty() {
             self.enforce_geo_residency_for_maps(&rows)?;
         }
@@ -29128,7 +29128,7 @@ impl TrajectDb {
                         // apply before any mutation if one cannot be read. Skipping it would
                         // journal an incomplete exclusion set, so its vectors could stay in the
                         // `.tivf` once a later read succeeds and the purge deletes the rows
-                        // (`TRA-22`). The purge fails on the same unreadable segment anyway.
+                        // . The purge fails on the same unreadable segment anyway.
                         for seg in &db.columnar.segments {
                             if !span_target.may_match(seg) {
                                 continue;
@@ -29907,7 +29907,7 @@ impl TrajectDb {
     }
 
     /// `set_test_fault_mode` value that parks the next Merkle writer after its unlocked
-    /// writability check and before it takes the engine write lock (`TRA-19` regression hook).
+    /// writability check and before it takes the engine write lock ( regression hook).
     #[doc(hidden)]
     pub const TEST_FAULT_PARK_MERKLE_WRITER: u8 = 5;
     /// Mode published by a writer parked by [`Self::TEST_FAULT_PARK_MERKLE_WRITER`]. Setting any
@@ -29920,7 +29920,7 @@ impl TrajectDb {
         self.test_fault_mode.load(Ordering::Acquire)
     }
 
-    /// Test hook (`TRA-219`): take the engine write lock, call `on_locked` once it is held,
+    /// Test hook: take the engine write lock, call `on_locked` once it is held,
     /// keep holding it for `hold`, then release it. A statement submitted from another thread
     /// after `on_locked` runs starts its `max_query_ms` deadline and then waits for this lock.
     #[doc(hidden)]
@@ -30636,7 +30636,7 @@ impl TrajectDb {
     }
 
     pub fn search_fulltext(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        // Reject operands the shared parser cannot apply instead of dropping them (`TRA-368`).
+        // Reject operands the shared parser cannot apply instead of dropping them.
         crate::query::executor::validate_fulltext_query_operands("search_fulltext", query)?;
         self.sync_secondary_indexes();
         let eff_limit = limit.min(10_000);
@@ -30752,7 +30752,7 @@ impl TrajectDb {
                 db.config.resolved_key_ring(),
                 db.columnar.segments.clone(),
                 // Registered under the read lock, so every exclusion journaled after the
-                // snapshot (journal appends hold the write lock) reaches the install (`TRA-22`).
+                // snapshot (journal appends hold the write lock) reaches the install.
                 IvfBuildCapture::begin(&db.config.data_dir),
             )
         };
@@ -30768,7 +30768,7 @@ impl TrajectDb {
             eff_cfg.key_ring = db_key_ring.filter(|kr| kr.has_master_key());
         }
         // Build into a unique temp file and compute segment coverage OUTSIDE any DB lock so
-        // concurrent `delete_user_data` / compaction cannot race on `vectors.tivf` (`TRA-22`, `TRA-79`).
+        // concurrent `delete_user_data` / compaction cannot race on `vectors.tivf`.
         let built_tmp = match IvfVectorIndex::build_and_save_with_raw_ids(
             items,
             raw_ids,
@@ -30814,7 +30814,7 @@ impl TrajectDb {
             self.ensure_writable()?;
             // Deletes, purges and LWW updates journaled while the file was built outside the
             // lock. The new file came from `items` read before them, so it can still hold
-            // their vectors, and the old journal clear below would drop them (`TRA-22`).
+            // their vectors, and the old journal clear below would drop them.
             let raced = capture.take();
             let journal_kr = db.config.resolved_key_ring();
             if !raced.is_empty() {
@@ -31218,7 +31218,7 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         // Mask, fail-closed: both exclusion journals, everything recorded while the file was
-        // opened, and the current LWW tombstones (`TRA-78`).
+        // opened, and the current LWW tombstones.
         let journal = load_ivf_exclusions(&storage_root, db_key_ring.as_ref())?;
         let remote_journal = load_ivf_remote_exclusions(&storage_root, db_key_ring.as_ref())?;
         let raced = capture.take();
@@ -31912,7 +31912,7 @@ impl TrajectDb {
         limit: usize,
         exclude: Option<&crate::query::executor::RebalanceExcludeFilter>,
     ) -> Result<Vec<HybridSearchHit>> {
-        // Reject operands the shared parser cannot apply instead of dropping them (`TRA-368`).
+        // Reject operands the shared parser cannot apply instead of dropping them.
         crate::query::executor::validate_fulltext_query_operands("search_hybrid", query)?;
         self.sync_secondary_indexes();
         let limit = limit.clamp(1, 1000);
@@ -32675,7 +32675,7 @@ impl TrajectDb {
             if out.len() >= cap {
                 break;
             }
-            // TRA-80: a legacy segment's zonemap and tenant Blooms are trusted only after its
+            // a legacy segment's zonemap and tenant Blooms are trusted only after its
             // whole-file CRC.
             seg.verify_legacy_crc_before_prune()?;
             let n = seg.zonemap.row_count as usize;
@@ -33040,7 +33040,7 @@ impl TrajectDb {
             let segs: Vec<Arc<crate::storage::columnar_seg::ColumnarSegment>> = if !s_rls.is_empty()
                 || !t_rls.is_empty()
             {
-                // TRA-80: a legacy trace Bloom miss must not hide a foreign tenant's span.
+                // a legacy trace Bloom miss must not hide a foreign tenant's span.
                 verify_legacy_segment_crcs(&db.columnar.segments)?;
                 db.columnar
                     .segments
@@ -33209,7 +33209,7 @@ impl TrajectDb {
     }
 
     /// Deterministic variant of [`Self::add_annotation`] allowing Multi-Raft replication to stamp
-    /// identical `score_id` and `timestamp_ns` across all shard replicas (`TRA-15`).
+    /// identical `score_id` and `timestamp_ns` across all shard replicas.
     #[allow(clippy::too_many_arguments)]
     pub fn add_annotation_with_id(
         &self,
@@ -33488,7 +33488,7 @@ impl TrajectDb {
     }
 
     /// Execute a ClickHouse HTTP SQL query with [`crate::query::lexer::SqlDialect::ClickHouse`]
-    /// string-literal and `LIKE`/`ILIKE` backslash-escape semantics (`TRA-21`).
+    /// string-literal and `LIKE`/`ILIKE` backslash-escape semantics.
     pub fn execute_sql_with_database_and_role_clickhouse(
         &self,
         sql: &str,
@@ -33504,7 +33504,7 @@ impl TrajectDb {
     }
 
     /// Execute a SQL/ATQL query with explicit session/request database context, verified
-    /// [`AuthenticatedPrincipal`], and optional rebalance ownership exclusion filter (`TRA-18`).
+    /// [`AuthenticatedPrincipal`], and optional rebalance ownership exclusion filter.
     pub fn execute_sql_with_database_role_and_rebalance_filter(
         &self,
         sql: &str,
@@ -33521,7 +33521,7 @@ impl TrajectDb {
         )
     }
 
-    /// Execute a ClickHouse HTTP SQL query with optional rebalance ownership exclusion filter (`TRA-18`).
+    /// Execute a ClickHouse HTTP SQL query with optional rebalance ownership exclusion filter.
     pub fn execute_sql_with_database_role_clickhouse_and_rebalance_filter(
         &self,
         sql: &str,
@@ -33555,7 +33555,7 @@ impl TrajectDb {
     }
 
     /// Execute a SQL query with optional database scope, ClickHouse dialect, rebalance ownership
-    /// exclusion filter, and per-request read-only enforcement (`TRA-74`).
+    /// exclusion filter, and per-request read-only enforcement.
     pub fn execute_sql_with_database_role_dialect_filter_and_read_only(
         &self,
         sql: &str,
@@ -33659,7 +33659,7 @@ impl TrajectDb {
     }
 
     /// Execute a ClickHouse Native TCP (`:9000`) SQL query with explicit role and
-    /// [`crate::query::lexer::SqlDialect::ClickHouse`] escape semantics (`TRA-21`).
+    /// [`crate::query::lexer::SqlDialect::ClickHouse`] escape semantics.
     pub fn query_as_role_clickhouse_dialect(
         &self,
         sql: &str,
@@ -33669,7 +33669,7 @@ impl TrajectDb {
     }
 
     /// Execute a ClickHouse Native TCP (`:9000`) SQL query scoped to an explicit per-connection
-    /// `session_id` with [`crate::query::lexer::SqlDialect::ClickHouse`] escape semantics (`TRA-23`).
+    /// `session_id` with [`crate::query::lexer::SqlDialect::ClickHouse`] escape semantics.
     pub fn query_in_session_clickhouse_dialect(
         &self,
         sql: &str,
@@ -34550,7 +34550,7 @@ impl TrajectDb {
 
     /// Crash-safe 3-phase flush:
     /// - Phase 1 (brief lock): flush memtable/LSM/indexes to immutable local files, stage off-lock S3 upload plan, release DB lock IMMEDIATELY!
-    /// - Phase 2 (ZERO DB lock held!): upload Merkle `.tpak`/`.tidx`, Eval `.tsst`, and Columnar `.tseg`/`.tidx` in parallel + commit S3 CAS manifest!
+    /// - Phase 2 (zero DB lock held!): upload Merkle `.tpak`/`.tidx`, Eval `.tsst`, and Columnar `.tseg`/`.tidx` in parallel + commit S3 CAS manifest!
     /// - Phase 3 (brief lock): atomically record remote state, unlink retired local files, and checkpoint/prune WAL!
     pub fn flush(&self) -> Result<()> {
         self.flush_with_mode(true)?;
@@ -34617,7 +34617,7 @@ impl TrajectDb {
                 };
                 match saved {
                     Ok(()) => {}
-                    // Rollups stay dirty, as in the local branch, so a later save retries (`TRA-279`).
+                    // Rollups stay dirty, as in the local branch, so a later save retries.
                     Err(DbError::PayloadTooLarge(msg)) => {
                         eprintln!("[trajectdb] rollup checkpoint skipped during FLUSH (payload limit): {msg}");
                     }
@@ -34680,7 +34680,7 @@ impl TrajectDb {
                 Ok(()) => {}
                 // Rollups stay dirty, so the WAL checkpoint below, local or object-store
                 // primary, keeps the WAL that open-time replay needs to rebuild them
-                // (`TRA-279`, `TRA-282`).
+                // .
                 Err(DbError::PayloadTooLarge(msg)) => {
                     eprintln!("[trajectdb] rollup checkpoint skipped during FLUSH (payload limit): {msg}");
                 }
@@ -34722,8 +34722,8 @@ impl TrajectDb {
             // Under the flush gate every committed span has been fed to rollups. A zero
             // dirty count means the saved snapshot holds them all, so the WAL up to
             // `target_lsn` may go and replay may start there. Otherwise a batch fed
-            // after the save above, or a failed save, still needs the WAL (`TRA-279`).
-            // Object-store primary mode prunes in phase 3 on the same condition (`TRA-282`).
+            // after the save above, or a failed save, still needs the WAL.
+            // Object-store primary mode prunes in phase 3 on the same condition.
             // Past the WAL bound, the view index durably marks every view for rebuild, so the
             // WAL may go too: a crash before the next save rebuilds them from stored spans.
             let rollups_clean = !rollups_present
@@ -34873,7 +34873,7 @@ impl TrajectDb {
 
         // 2c. Upload local `.tseg` + `.tidx` in parallel & commit S3 CAS manifest off-lock!
         // Read before listing the tables: every custom-table change this counts is visible in
-        // the list below (`TRA-392`).
+        // the list below.
         let ct_writes_before_list = self.custom_tables.write_generation();
         let has_custom_tables = self
             .custom_tables
@@ -34959,7 +34959,7 @@ impl TrajectDb {
                 };
                 if manifest_catalog.try_commit(&next)? {
                     // The committed manifest carries these custom-table changes, so the
-                    // timed publisher has nothing more to publish for them (`TRA-392`).
+                    // timed publisher has nothing more to publish for them.
                     if let Some(covered) = ct_covered_writes {
                         self.custom_tables.mark_published_generation(covered);
                     }
@@ -34991,7 +34991,7 @@ impl TrajectDb {
             }
         } else {
             // No custom table exists here or in the remote manifest, so every change counted
-            // before the listing is published (`TRA-392`).
+            // before the listing is published.
             self.custom_tables
                 .mark_published_generation(ct_writes_before_list);
         }
@@ -35187,12 +35187,12 @@ impl TrajectDb {
             }
         }
         // Keep the WAL while rollups hold batches the saved snapshot lacks, as local mode does:
-        // open-time replay feeds them back into the rollups (`TRA-282`).
+        // open-time replay feeds them back into the rollups.
         if ctx.target_lsn > 0
             && (db.columnar.flushed_lsn > 0 || ctx.lsm_flushed)
             && ctx.rollups_clean
         {
-            // No `pitr_base` here (`TRA-60`): `commit_offlock_publish` has just unlinked the
+            // No `pitr_base` here: `commit_offlock_publish` has just unlinked the
             // uploaded local segment files, so a copy of `segments/` would not hold their rows.
             // After this prune, RESTORE PITR fails closed unless an older base and the WAL
             // after it are still retained.
@@ -35415,7 +35415,7 @@ impl TrajectDb {
             eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
         }
         if report.compacted > 0 {
-            // Carry `.tivf` coverage over to the rewritten segments (`TRA-79`), under the same
+            // Carry `.tivf` coverage over to the rewritten segments, under the same
             // flush gate + `inner.write()` -> `indexes.write()` order as `compact_tenant_partitioned`.
             let post_seg_ids: HashSet<u64> = db
                 .columnar
@@ -35505,7 +35505,7 @@ impl TrajectDb {
             });
         }
 
-        // Phase 2 (ZERO DB lock held): bound concurrent segments in flight to <=4 (preserving low RAM)
+        // Phase 2 (zero DB lock held): bound concurrent segments in flight to <=4 (preserving low RAM)
         // while saturating CPU cores via intra-segment pack-locality-sorted parallel `TidxBuilder`!
         let total_cpus = max_workers
             .filter(|&w| w > 0)
@@ -35717,7 +35717,7 @@ impl TrajectDb {
             }
         }
 
-        // Phase 2 (ZERO DB lock held!): upload to ObjectStore!
+        // Phase 2 (zero DB lock held!): upload to ObjectStore!
         let mut uploaded = 0usize;
         for (key, p, is_mutable_active) in data_files {
             if is_mutable_active || !store.exists(&key)? {
@@ -35747,7 +35747,7 @@ impl TrajectDb {
         self.stats_with_rebalance_filter(None)
     }
 
-    /// Compute storage stats with an optional post-cutover rebalance ownership filter (`TRA-18`)
+    /// Compute storage stats with an optional post-cutover rebalance ownership filter
     /// so `/api/v1/stats` excludes unpruned migrated traces & scores on source shards.
     pub fn stats_with_rebalance_filter(
         &self,
@@ -35940,7 +35940,7 @@ impl TrajectDb {
             });
         }
 
-        // Default path (`/metrics`, `/api/v1/stats`, SQL `STATS` — `TRA-377`):
+        // Default path (`/metrics`, `/api/v1/stats`, SQL `STATS`):
         // Never skip segments above 16, cold remote segments, or Eval stores above 8 SSTs,
         // and NEVER hold `DbInner::read()` while populating any cold segment/SST cache!
         let cached_eval = db.eval_lsm.cached_inventory_counts();
@@ -35960,9 +35960,9 @@ impl TrajectDb {
             // Skip LWW tombstone rows: each only records a delete. A delete keeps a compact copy
             // in the memtable while cold segments are pending, and open-time WAL replay keeps one
             // only while a pending cold segment or a live segment row of its key still needs it
-            // (TRA-426); every other replayed tombstone keeps only its watermark, so no later
+            // ; every other replayed tombstone keeps only its watermark, so no later
             // flush writes it into a segment. Segment rows below are counted physically
-            // (`live_row_count`, no column decode, TRA-377). So a tombstone row that a flush
+            // (`live_row_count`, no column decode). So a tombstone row that a flush
             // writes into a segment (e.g. on a WAL-shipping follower, whose memtable keeps
             // every applied tombstone) counts as a span until a compaction that drops
             // tombstones (a full reconcile).
@@ -36380,7 +36380,7 @@ impl TrajectDb {
     }
 
     /// Return all eval scores belonging to a single `trace_id` via the indexed `eval_lsm` store
-    /// so Multi-Raft Streaming Snapshots v2 never loads the entire `scores` table into RAM (`TRA-64`).
+    /// so Multi-Raft Streaming Snapshots v2 never loads the entire `scores` table into RAM.
     pub fn export_scores_for_trace(&self, trace_id: &TraceId) -> Result<Vec<EvalScore>> {
         let db = self
             .inner
@@ -36416,7 +36416,7 @@ impl TrajectDb {
 
     /// Export all `eval_lsm` keyed tables (scores/annotations, memories, media, actions, voice,
     /// sensor frames, RL signals, plans, checkpoints, datasets, experiments) for Multi-Raft
-    /// snapshots (`TRA-15`).
+    /// snapshots.
     pub fn export_keyed_tables_json(&self) -> Result<Option<String>> {
         let db = self
             .inner
@@ -36426,7 +36426,7 @@ impl TrajectDb {
     }
 
     /// Stream `eval_lsm` keyed tables in bounded JSON chunks (`target_chunk_bytes`) for
-    /// incremental Multi-Raft snapshot replication (`TRA-64`).
+    /// incremental Multi-Raft snapshot replication.
     ///
     /// Each namespace is read in pages of bounded size, and the engine read lock is held only
     /// while one page is read. It is released before the page is encoded and before `emit`
@@ -36618,7 +36618,7 @@ impl TrajectDb {
         )
     }
 
-    /// Idempotently import `eval_lsm` keyed tables from a Multi-Raft snapshot (`TRA-15`).
+    /// Idempotently import `eval_lsm` keyed tables from a Multi-Raft snapshot.
     pub fn import_keyed_tables_json(&self, raw: &str) -> Result<()> {
         self.import_snapshot_keys_inner(None, raw, None)?;
         Ok(())
@@ -36940,7 +36940,7 @@ impl TrajectDb {
     ///   `.tdv` deletion vectors for partial local matches. Fully deleted unpinned segments
     ///   can be retired directly.
     /// - Writes every applied tombstone to the WAL as a compact is_deleted span, so WAL-shipping
-    ///   and HTTP followers, PITR and open-time replay apply it (TRA-426).
+    ///   and HTTP followers, PITR and open-time replay apply it.
     /// - Avoids O(N²) segment rescans by checking Split-Block Bloom filters per segment and
     ///   reading projected `(trace_id, span_id)` + `read_spans_at_rows` AT MOST ONCE per
     ///   matching segment completely outside `self.inner` locks!
@@ -37026,7 +37026,7 @@ impl TrajectDb {
         self.flush_wan_feed();
     }
 
-    /// Role-scoped LWW span ingest (`TRA-13`): resolves the writer's span RLS policies,
+    /// Role-scoped LWW span ingest: resolves the writer's span RLS policies,
     /// validates/stamps server-side `__trajectdb_rls_scope`, and verifies existing-row RLS
     /// ownership before any tombstone or LWW update can touch an existing row (including legacy rows).
     pub fn ingest_spans_lww_as_role(
@@ -37242,7 +37242,7 @@ impl TrajectDb {
         }
         Ok(traces)
     }
-    /// Role-scoped version-aware idempotent span import (`TRA-13`) enforcing server-stamped
+    /// Role-scoped version-aware idempotent span import enforcing server-stamped
     /// `__trajectdb_rls_scope` and existing-row RLS ownership verification.
     pub fn ingest_spans_dedup_as_role(
         &self,
@@ -38316,7 +38316,7 @@ impl TrajectDb {
             }
         }
         // Single-point span PII redaction BEFORE LWW dedup, WAL, stateless S3, memtable,
-        // tombstones, MVs, rollups, alerts, or secondary/FST indexing (`TRA-59`).
+        // tombstones, MVs, rollups, alerts, or secondary/FST indexing.
         if self.ingest_flags.enable_pii_redaction {
             let mut lww_pii = 0u64;
             for sp in &mut spans {
@@ -38949,7 +38949,7 @@ impl TrajectDb {
             break (segs, ids, has_pending, merkle);
         };
 
-        // Phase 3: Off-lock single-pass segment probe (ZERO DB lock held, ZERO O(N²) rescans!).
+        // Phase 3: Off-lock single-pass segment probe (zero DB lock held, ZERO O(N²) rescans!).
         // For each segment: Bloom pre-filter across batch IDs -> read projected `(trace_id, span_id)`
         // ONCE -> `read_spans_at_rows` ONCE -> match strictly on tenant-isolated `sp.lww_key()`!
         let mut id_mask = ColMask::default();
@@ -39143,7 +39143,7 @@ impl TrajectDb {
                     applied_versions.push((key.clone(), in_ver));
                     if in_del {
                         // Out-of-order or pending-cold-only tombstone: record watermark AND keep a
-                        // compact tombstone copy. Phase 5b writes it to the WAL (TRA-426) and, when
+                        // compact tombstone copy. Phase 5b writes it to the WAL and, when
                         // detached cold segments exist, to the memtable too, so the key never
                         // resurrects on cold attach.
                         tombstone_spans_by_key.insert(key.clone(), sp.compact_tombstone_copy());
@@ -39221,7 +39221,7 @@ impl TrajectDb {
                             && !has_pending_cold_snap
                         {
                             // Idempotent duplicate tombstone with zero remaining physical copies
-                            // and no detached pending cold segments -> safe to skip (`[T0-3]`).
+                            // and no detached pending cold segments -> safe to skip.
                             continue;
                         }
                         applied_versions.push((key.clone(), in_ver));
@@ -39386,7 +39386,7 @@ impl TrajectDb {
             // to views. Take it before the flush gate and `inner`: a POPULATE cut takes
             // `inner.read` while it holds the gate. A POPULATE cut or publish then sees these
             // tombstones either before its snapshot or in its catch-up queue, never in
-            // between (TRA-281).
+            // between.
             let _cut = self.mv_catalog.source_write(&MvSourceTable::Spans)?;
             let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
 
@@ -39560,7 +39560,7 @@ impl TrajectDb {
             }
 
             // Persist LWW tombstone AND superseded-update exclusions for `.tivf` durably BEFORE
-            // `.tdv` segment deletes so a clean reopen re-applies them (`TRA-22`, `TRA-78`). This
+            // `.tdv` segment deletes so a clean reopen re-applies them. This
             // runs after Phase 5a committed the newer versions: if a flush (post-commit auto-flush
             // or the tombstone-hit flush above) moves v2 into a segment and the process crashes
             // before this write, or this write fails, the exclusion is not recorded. The reopen
@@ -39591,7 +39591,7 @@ impl TrajectDb {
                     has_remote_ivf,
                 ) {
                     // Phase 5a already committed newer live versions; turn read-time LWW dedup
-                    // on durably before returning Err so SQL cannot return both v1 and v2 (`TRA-78`).
+                    // on durably before returning Err so SQL cannot return both v1 and v2.
                     if !live_updates_to_prune.is_empty() || !tombstone_spans_by_key.is_empty() {
                         set_lww_dedup_needed_durable(&db);
                     }
@@ -39599,7 +39599,7 @@ impl TrajectDb {
                 }
             }
 
-            // TRA-275 / TRA-426: every winning tombstone, sorted by key so each replica logs the
+            // every winning tombstone, sorted by key so each replica logs the
             // same records in the same order. All of them are logged below: WAL-shipping and HTTP
             // followers and PITR rebuild state only from WAL records, and open-time replay
             // restores the watermark from them. Span MVs and rollups retract the same list
@@ -39632,7 +39632,7 @@ impl TrajectDb {
             // segment exists or a mounted segment still holds a live row of the key (see the
             // open-time probe). That copy sets `in_memtable`, so an identical retry after the
             // reopen is applied again (a tombstone-hit flush and a new frame) instead of being
-            // skipped by `[T0-3]`.
+            // skipped by.
             let has_tombstones = !winning_tombstones.is_empty();
             let has_pending_cold = db.columnar.has_pending_cold();
             // While detached cold segments are pending, an older live version of a tombstoned
@@ -39643,7 +39643,7 @@ impl TrajectDb {
             // memtable copy yet.
             let mut logged_tombstones: Vec<(Span, u64, usize)> = Vec::new();
             if has_tombstones {
-                // TRA-426: a replicated apply never reads this replica's clock, so every replica
+                // a replicated apply never reads this replica's clock, so every replica
                 // logs the same bytes in the same order.
                 let stamp_ns = lww_tombstone_stamp_ns();
                 let mut tomb_spans: Vec<Span> = winning_tombstones.clone();
@@ -39696,7 +39696,7 @@ impl TrajectDb {
                     Ok(lsn) => lsn,
                     Err(e) => {
                         // No storage delete has run, so no tombstone is honoured and none is fed
-                        // to the views. `db.lww_tombstones` is not updated (`[T0-3]`), so a client
+                        // to the views. `db.lww_tombstones` is not updated, so a client
                         // retry or a Multi-Raft re-apply after this error re-selects these
                         // tombstones in Phase 4 and logs them. The memtable prune above may have
                         // removed superseded rows: never let the query cache keep serving them.
@@ -39793,7 +39793,7 @@ impl TrajectDb {
                         // every winning tombstone now, and retract them from the views. The
                         // error is still returned, before `db.lww_tombstones` records them, so a
                         // retry of the same tombstones runs the physical deletes again instead
-                        // of being skipped (`[T0-3]`).
+                        // of being skipped.
                         for (tomb_sp, lsn, len) in logged_tombstones.drain(..) {
                             db.span_memtable.insert_one(tomb_sp, lsn, len);
                         }
@@ -39848,7 +39848,7 @@ impl TrajectDb {
                     }
                     Err(e) => {
                         // Cold rewrite failed after Phase 5a (or for tombstoned cold keys). The
-                        // tombstones are already logged (TRA-426: every winning tombstone, once,
+                        // tombstones are already logged ( every winning tombstone, once,
                         // before any delete): shadow the unpurged cold rows with memtable copies
                         // at the logged LSNs (no second WAL record) and switch read-time dedup on
                         // durably so stale cold rows NEVER surface alongside newer versions.
@@ -39867,11 +39867,11 @@ impl TrajectDb {
                         set_lww_dedup_needed_durable(&db);
                         db.data_generation.fetch_add(1, Ordering::Relaxed);
                         drop(db);
-                        // TRA-275: storage honours every logged tombstone through those copies,
+                        // storage honours every logged tombstone through those copies,
                         // so the views retract them (open-time replay re-feeds the WAL copies
                         // after a crash). The error is still returned, before
                         // `db.lww_tombstones` records them, so a retry once the cold store
-                        // recovers runs the purge again instead of being skipped (`[T0-3]`).
+                        // recovers runs the purge again instead of being skipped.
                         if has_tombstones {
                             self.feed_lww_tombstones_to_views(&winning_tombstones);
                         }
@@ -39888,7 +39888,7 @@ impl TrajectDb {
 
             // Update durable, unbounded LWW tombstone watermark store strictly AFTER memtable
             // flush, `.tdv` deletes, cold segment purges, and WAL tombstone persistence ALL
-            // succeeded so transient Phase 5b errors NEVER poison `db.lww_tombstones` (`[T0-3]`)!
+            // succeeded so transient Phase 5b errors NEVER poison `db.lww_tombstones`!
             // A delete or purge that failed after the tombstones were logged returned above.
             if db.use_durable_lww_tombstones() {
                 let tomb_lsn = db.wal.last_lsn();
@@ -39985,7 +39985,7 @@ impl TrajectDb {
     }
 
     /// Feed winning LWW tombstones that storage now honours to incremental span MVs and
-    /// rollups for exact retraction (TRA-275 / TRA-282). Called with the spans source gate
+    /// rollups for exact retraction. Called with the spans source gate
     /// and the flush write gate held and the `inner` lock released. Only marks span MV
     /// state corrupt on a retraction error.
     fn feed_lww_tombstones_to_views(&self, tombstones: &[Span]) {
@@ -40855,7 +40855,7 @@ fn collect_local_eval_sst_uploads(data_dir: &Path) -> Vec<(u64, u8, String, Path
     out
 }
 
-/// Phase 2 off-lock upload of local `.tsst` files to `ObjectStore` (ZERO DB lock held!).
+/// Phase 2 off-lock upload of local `.tsst` files to `ObjectStore` (zero DB lock held!).
 fn upload_eval_ssts_offlock(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
@@ -41313,7 +41313,7 @@ fn flush_local_data(
 }
 
 /// Replace `<data_dir>/pitr_base` with a copy of the files directly under the local `segments/`
-/// and `eval_lsm/` directories, and record `base_lsn` in `pitr_base/base.lsn` (`TRA-60`).
+/// and `eval_lsm/` directories, and record `base_lsn` in `pitr_base/base.lsn`.
 /// Callers hold the engine write lock, have just flushed through `base_lsn`, and call this
 /// before a checkpoint whose archive pruning could discard WAL history. The copy holds only
 /// what those local directories hold at that moment. `.tseg`, `.tidx` and `.tsst` files are
@@ -42346,7 +42346,7 @@ impl WriteScopeType<'_> {
     }
 }
 
-/// Canonical deterministic RLS scope key (`col=val[;col2=val2]` sorted by column name, `TRA-13`).
+/// Canonical deterministic RLS scope key (`col=val[;col2=val2]` sorted by column name).
 fn canonical_rls_scope_key(policies: &[&RlsPolicy]) -> String {
     let mut pairs: Vec<(String, String)> = policies
         .iter()
@@ -42498,7 +42498,7 @@ pub(crate) fn stamp_span_lww_scope(spans: &mut [Span], policies: &[RlsPolicy]) -
     Ok(())
 }
 
-/// Returns `true` iff `sp` satisfies every enforced write RLS policy (`TRA-13`).
+/// Returns `true` iff `sp` satisfies every enforced write RLS policy.
 fn span_satisfies_write_rls(sp: &Span, policies: &[RlsPolicy]) -> bool {
     for pol in policies {
         let col_low = pol.filter_column.trim().to_ascii_lowercase();
@@ -42510,7 +42510,7 @@ fn span_satisfies_write_rls(sp: &Span, policies: &[RlsPolicy]) -> bool {
     true
 }
 
-/// Resolve the LWW key of an existing stored span for a writer with `write_rls_policies` (`TRA-13`):
+/// Resolve the LWW key of an existing stored span for a writer with `write_rls_policies`:
 /// - For unscoped/superuser writers (`write_rls_policies.is_empty()`), returns `Some(sp.lww_key())`.
 /// - For RLS-scoped writers, first verifies `span_satisfies_write_rls(sp, write_rls_policies)`:
 ///   returns `None` for any row outside the writer's RLS scope so tombstones/updates can NEVER
@@ -45266,7 +45266,7 @@ fn save_ivf_exclusions_file(
     // locked (or the ring's lock is poisoned). A vault-only ring (`KeyRing::new_named_vault_only()`)
     // has no whole-DB master key: `build_ivf_vector_index` writes a plaintext `.tivf` for it and
     // `load_ivf_exclusions` reads a plaintext journal, so the journal is written plaintext too
-    // instead of failing LWW, delete and purge writes after they commit (`TRA-78`).
+    // instead of failing LWW, delete and purge writes after they commit.
     let disk_bytes = match key_ring {
         Some(kr) if kr.has_master_key() => kr.encrypt(aad, &out)?,
         Some(kr) if kr.is_master_locked() => {
@@ -45527,7 +45527,7 @@ fn record_ivf_exclusions_durable_ex(
         && !remote_ivf_descriptor_path(data_dir).exists()
     {
         // No `.tivf` exists yet, but an admin build running outside the DB lock may install
-        // one built from items that still contain these vectors (`TRA-22`).
+        // one built from items that still contain these vectors.
         note_ivf_build_exclusions(data_dir, add_ids, add_traces);
         return Ok(());
     }
@@ -45638,7 +45638,7 @@ fn append_ivf_remote_exclusions(
 
 /// Exclusions journaled while `build_ivf_vector_index` builds a `.tivf` outside the DB lock.
 /// The install masks them on the new index and keeps them pending in the journal, instead of
-/// clearing a journal that already holds them (`TRA-22`).
+/// clearing a journal that already holds them.
 #[derive(Default)]
 struct IvfRacedExclusions {
     ids: HashSet<[u8; 24]>,
@@ -45733,7 +45733,7 @@ fn ivf_build_capture_new_ids(
 }
 
 /// Remove ids a failed delete batch noted in in-flight build captures, as returned by
-/// [`ivf_build_capture_new_ids`] before the batch was journaled (`TRA-22`).
+/// [`ivf_build_capture_new_ids`] before the batch was journaled.
 fn forget_ivf_build_exclusions(capture_adds: Vec<(u64, HashSet<[u8; 24]>)>) {
     if capture_adds.is_empty() {
         return;
@@ -45869,7 +45869,7 @@ fn clear_ivf_coverage(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Propagate `.tivf` segment coverage across local compaction / TDV repack (`TRA-79`):
+/// Propagate `.tivf` segment coverage across local compaction / TDV repack:
 /// if EVERY replaced input segment was covered by the local `.tivf`, every replacement output
 /// segment is also 100% covered (preserving IndexFirst zero-rescan latency after compaction).
 fn propagate_ivf_coverage_across_compaction(
@@ -45988,7 +45988,7 @@ pub(super) fn clear_ivf_centroids_stale(data_dir: &Path) -> Result<()> {
 }
 
 /// Shared `.tivf` reconciliation helper used by BOTH `rebuild_secondary_indexes_inner` and the
-/// `TrajectDb::open` crash/reopen path (`TRA-22`).
+/// `TrajectDb::open` crash/reopen path.
 ///
 /// Always masks `excluded_ids`/`excluded_traces` in memory on `prev_ivf` first. A remote index
 /// cannot be compacted locally: with any exclusion, on a writable store the IDs are journaled
@@ -46688,7 +46688,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
     )?;
 
     // Reconcile `.tivf` IVF-RaBitQ vector index in place by excluding ONLY deleted/purged span
-    // IDs and traces (preserving admin-built vectors without the old 50k cutoff, `TRA-22`).
+    // IDs and traces (preserving admin-built vectors without the old 50k cutoff).
     // Merge any pending exclusions from `ivf_exclusions.bin` as well.
     let mut merged_excluded_traces = excluded_traces.clone();
     let active_kr = db.config.resolved_key_ring();
@@ -46716,7 +46716,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
     // ALWAYS install the fresh BM25/HNSW indexes even if `.tivf` compaction failed (e.g. read-only
     // `indexes/` dir). Keep the already-masked in-memory IVF handle on non-Corruption I/O errors
     // so live admin vectors remain searchable without silent HNSW fallback while deleted IDs stay
-    // masked; drop the handle only on `DbError::Corruption` (`TRA-22`).
+    // masked; drop the handle only on `DbError::Corruption`.
     if let Ok(mut idx) = db.indexes.write() {
         db.indexer.fulltext_full.store(
             new_ft.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
@@ -46987,7 +46987,7 @@ fn collect_stateless_bundle_files(
                 seen.names.push(fname.to_string());
                 // Read and hash a run only when its identity is new, so a sync costs a
                 // stat and a footer read per uploaded run, not the whole seen-span
-                // history (TRA-278).
+                // history.
                 let mut file = fs::File::open(&path)?;
                 let identity = seen_sst_identity(fname, &mut file)?;
                 if uploaded.contains(&identity) {
@@ -48536,7 +48536,7 @@ fn restore_stateless_rbac_and_scores(
     Ok(StatelessStateHashes { rbac, scores })
 }
 
-/// TRA-80: a legacy `.tseg` (written before per-section CRCs) is covered only by its whole-file
+/// a legacy `.tseg` (written before per-section CRCs) is covered only by its whole-file
 /// CRC32C, which the first section read verifies. Its zone map and Bloom filters are used before
 /// that, so a read that can skip a segment on a zone-map or Bloom miss verifies the CRC first and
 /// fails with `Corruption` instead of dropping rows. The check is skipped while a replicated log
@@ -48826,7 +48826,7 @@ pub(crate) struct SpanScanFilter<'a> {
     pub limit: Option<usize>,
     /// The calling statement's context. With it, the statement's deadline, cancel flag
     /// (`KILL QUERY`) and memory budget govern the scan instead of a fresh default context
-    /// (`TRA-218`).
+    /// .
     pub qctx: Option<&'a QueryExecutionContext>,
 }
 
@@ -48840,7 +48840,7 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            // TRA-80: the zone-map prunes below trust a legacy segment only after its file CRC.
+            // the zone-map prunes below trust a legacy segment only after its file CRC.
             verify_legacy_segment_crcs(&db.columnar.segments)?;
             let segs: Vec<Arc<crate::storage::columnar_seg::ColumnarSegment>> = db
                 .columnar
@@ -49183,7 +49183,7 @@ struct StoredVideoTrack {
 
 /// Bounded O(1) `trace_id -> Option<tenant_id>` cache (`Some(t)` = unambiguous single tenant;
 /// `None` = contested across >=2 distinct tenants). Uses FIFO oldest-entry eviction instead of
-/// `clear()` and NEVER overwrites an existing different tenant (`[RT5-#1]`).
+/// `clear` and NEVER overwrites an existing different tenant.
 #[derive(Debug, Default)]
 struct TraceTenantCache {
     map: HashMap<TraceId, Option<String>>,
@@ -49249,7 +49249,7 @@ fn record_trace_tenant_entry(
     }
 }
 
-/// Open-time WAL replay (TRA-426): the ids in `ids` that some mounted segment may still hold as
+/// Open-time WAL replay: the ids in `ids` that some mounted segment may still hold as
 /// a live (not `.tdv`-deleted) row. Errs toward reporting an id. A cold remote segment is never
 /// downloaded here: it reports every id its Bloom filters match, or every remaining id while its
 /// legacy CRC is unverified. Any other segment reports every remaining id when its legacy CRC
@@ -49477,7 +49477,7 @@ fn detect_existing_tde_files(storage_root: &Path) -> bool {
 }
 
 /// Lightweight snapshot of PER SumTree + sample-ID metadata for disk persistence (NEVER clones
-/// `GrpoStreamSampler`, eliminating `O(65,536 rollouts)` amplification on priority updates `[RT5-#6]`).
+/// `GrpoStreamSampler`, eliminating `O(65,536 rollouts)` amplification on priority updates).
 struct TrainingPerPersistSnapshot {
     per_checkpoint_bytes: Vec<u8>,
     next_sample_num: u64,
@@ -51119,7 +51119,7 @@ fn load_video_gop_stores(
         }
     }
     // Replay tracks in deterministic `(tenant_id, updated_ns, track_id)` order so multi-cam rig
-    // reloads ALWAYS produce identical camera assignments regardless of hash filename sort order (`[RT5-#14]`).
+    // reloads ALWAYS produce identical camera assignments regardless of hash filename sort order.
     loaded_tracks.sort_by(|(ta, a), (tb, b)| {
         ta.cmp(tb)
             .then_with(|| a.updated_ns.cmp(&b.updated_ns))
@@ -51163,7 +51163,7 @@ fn reencrypt_video_gop_stores(
         }
     }
     // Re-encrypt or prune any remaining `.vgop`/`.mcrg` files on disk so orphan plaintext
-    // `.mcrg` files NEVER brick TDE restarts (`[RT5-#14]`).
+    // `.mcrg` files NEVER brick TDE restarts.
     let dir = storage_root.join("video_gop");
     if dir.exists() {
         for entry in fs::read_dir(&dir)?.flatten() {
@@ -51704,7 +51704,7 @@ fn hash_str_u64(s: &str) -> u64 {
 }
 
 std::thread_local! {
-    /// `true` while a read-only request runs on this thread (`TRA-74`). The attestation key
+    /// `true` while a read-only request runs on this thread. The attestation key
     /// helpers then only use key material that is already loaded and never generate or persist
     /// a new key.
     static ATTESTATION_KEYGEN_FORBIDDEN: std::cell::Cell<bool> =
@@ -51716,7 +51716,7 @@ std::thread_local! {
 /// (`DbConfig::read_only`). Inside it, `SHOW ATTESTATION PUBLIC KEY`, `PROVE TRACE`,
 /// `PROVE ERASURE`, `VERIFY PROOF`, `VERIFY COMPLIANCE` and the attestation-key HTTP read fail
 /// with `PermissionDenied` instead of creating key material when no attestation key is loaded
-/// yet (`TRA-74`). Nested scopes restore the previous state on drop.
+/// yet. Nested scopes restore the previous state on drop.
 pub(crate) struct ReadOnlyKeyMaterialScope {
     prev: bool,
 }
@@ -51735,7 +51735,7 @@ impl Drop for ReadOnlyKeyMaterialScope {
     }
 }
 
-/// Refuse to create attestation key material inside a [`ReadOnlyKeyMaterialScope`] (`TRA-74`).
+/// Refuse to create attestation key material inside a [`ReadOnlyKeyMaterialScope`].
 fn ensure_attestation_keygen_allowed() -> Result<()> {
     if ATTESTATION_KEYGEN_FORBIDDEN.with(|c| c.get()) {
         return Err(DbError::PermissionDenied(
@@ -51751,7 +51751,7 @@ impl TrajectDb {
     /// Return the active unlocked master `KeyRing` (or `None` when the DB is genuinely unencrypted).
     /// NEVER uses `.read().ok()` (propagates `DbError::LockPoisoned`), and FAILS CLOSED with
     /// `DbError::PermissionDenied` whenever `tde_required` is true and the master `KeyRing` is
-    /// locked or missing (`[RT1-P0-2]` / `[RT5-#5]`).
+    /// locked or missing.
     pub(crate) fn require_unlocked_tde_keyring(&self) -> Result<Option<KeyRing>> {
         let db = self
             .inner
@@ -52394,7 +52394,7 @@ impl TrajectDb {
             return;
         }
         // 2. Check bounded O(1) `trace_tenant_cache`; on miss, resolve from memtable + segments.
-        //    NEVER fall back to `"default"` when unknown or contested across tenants (`[RT5-#1]`)!
+        //    NEVER fall back to `"default"` when unknown or contested across tenants!
         let cached = self
             .trace_tenant_cache
             .read()
@@ -52463,7 +52463,7 @@ impl TrajectDb {
     }
 
     /// With `caller_qctx`, the statement's deadline, cancel flag (`KILL QUERY`) and memory
-    /// budget govern the scan instead of a fresh default context (`TRA-218`).
+    /// budget govern the scan instead of a fresh default context.
     fn collect_live_spans_for_tenant_with_ctx(
         &self,
         tenant_filter: Option<&str>,
@@ -53584,7 +53584,7 @@ impl TrajectDb {
     }
 
     /// [`Self::prove_trace`] under the calling statement's context (deadline, `KILL QUERY`,
-    /// memory budget) instead of a fresh default context (`TRA-218`).
+    /// memory budget) instead of a fresh default context.
     pub(crate) fn prove_trace_with_ctx(
         &self,
         trace_id: &str,
@@ -53707,7 +53707,7 @@ impl TrajectDb {
                 Err(e) => return Err(e),
             };
             // Attach Hybrid PQ signature FIRST so `signer_public_key_id` is populated BEFORE the
-            // symmetric attestation MAC is computed/bound (`[RT1-P0-1]`).
+            // symmetric attestation MAC is computed/bound.
             proof.attach_hybrid_signature(&pq_sk)?;
             proof.attestation_mac = compute_inclusion_attestation_mac(&proof, att_key.as_bytes());
             return Ok(proof);
@@ -53772,7 +53772,7 @@ impl TrajectDb {
         let pq_sk = self.ensure_attestation_pq_key()?;
         let mut proof = tree.prove_by_trace_id(&target_key, tenant_trimmed, att_key.as_bytes())?;
         // Attach Hybrid PQ signature FIRST so `signer_public_key_id` is populated BEFORE the
-        // symmetric attestation MAC is computed/bound (`[RT1-P0-1]`).
+        // symmetric attestation MAC is computed/bound.
         proof.attach_hybrid_signature(&pq_sk)?;
         proof.attestation_mac = compute_inclusion_attestation_mac(&proof, att_key.as_bytes());
         Ok(proof)
@@ -53850,7 +53850,7 @@ impl TrajectDb {
             att_key.as_bytes(),
         )?;
         // Attach Hybrid PQ signature FIRST so `signer_public_key_id` is populated BEFORE the
-        // receipt MAC tag is computed/bound (`[RT1-P0-1]`).
+        // receipt MAC tag is computed/bound.
         proof.attach_hybrid_signature(&pq_sk)?;
         proof.pq_or_hmac_receipt_tag = compute_erasure_receipt_tag(&proof, att_key.as_bytes());
         Ok(proof)
@@ -53891,7 +53891,7 @@ impl TrajectDb {
                     false
                 };
                 // Fail closed whenever the cluster has an active PQ attestation key (prevents
-                // PQ-signature stripping / downgrade attacks `[RT1-P0-1]`) or when PQ fields exist.
+                // PQ-signature stripping / downgrade attacks) or when PQ fields exist.
                 let full_valid = if require_pq {
                     mac_valid && pq_valid
                 } else {
@@ -54023,7 +54023,7 @@ impl TrajectDb {
     }
 
     /// Re-check a stored [`ComplianceEvidenceBundle`] against this node's SIEM audit ledger
-    /// (`TRA-72`). Accepts the bundle JSON itself or a saved
+    /// . Accepts the bundle JSON itself or a saved
     /// `GET /api/v1/security/compliance-report` envelope that holds it under `"bundle"`.
     ///
     /// The signature is checked first against this node's attestation key. Only when it is
@@ -55131,7 +55131,7 @@ impl TrajectDb {
                 "tenant_id must be 1..=256 bytes for MCAP ingest".into(),
             ));
         }
-        // Fail-closed cross-region geo-residency enforcement BEFORE MCAP sensor/span persistence (`[RT5-P0-4]`)!
+        // Fail-closed cross-region geo-residency enforcement BEFORE MCAP sensor/span persistence!
         self.enforce_geo_residency_for_tenants(&[tenant.to_string()])?;
         let episode = crate::ingest::mcap::read_mcap(mcap_bytes)?;
         // O(M) single pass to collect active channel IDs and per-channel frame counts (RT3-12).
@@ -55321,7 +55321,7 @@ impl TrajectDb {
     }
 
     /// [`Self::mine_scenarios`] under the calling statement's context, so SQL `MINE SCENARIOS`
-    /// keeps its deadline, `KILL QUERY` and memory budget during the span scan (`TRA-218`).
+    /// keeps its deadline, `KILL QUERY` and memory budget during the span scan.
     pub(crate) fn mine_scenarios_with_ctx(
         &self,
         query: &ScenarioQuery,
@@ -55575,7 +55575,7 @@ impl TrajectDb {
         let mut pq_signature_verified = false;
         if pq_signature_present {
             // Fail closed on ANY Hybrid PQ verification failure regardless of `signer_key_id`
-            // (defeats `signer_key_id=null` / foreign-key tampering bypass `[RT1-P0-3]`).
+            // (defeats `signer_key_id=null` / foreign-key tampering bypass).
             let vk = self.attestation_verifying_key()?;
             policy.verify_hybrid_pq_signature(&vk)?;
             pq_signature_verified = true;
@@ -56111,7 +56111,7 @@ impl TrajectDb {
     ) -> Result<JsonValue> {
         self.ensure_writable()?;
         let tenant = validate_store_label("tenant_id", tenant_id)?;
-        // Fail-closed cross-region geo-residency enforcement BEFORE video GOP persistence (`[RT5-P0-4]`)!
+        // Fail-closed cross-region geo-residency enforcement BEFORE video GOP persistence!
         self.enforce_geo_residency_for_tenants(std::slice::from_ref(&tenant))?;
         let tid = validate_store_label("track_id", track_id)?;
         let cam = validate_store_label("camera_name", camera_name)?;
@@ -56398,7 +56398,7 @@ impl TrajectDb {
                     clip.bytes.len()
                 )));
             }
-            // Do NOT duplicate `clip_b64` inside `clips[0]`: expose it ONCE at top-level (`[RT5-#6]`).
+            // Do NOT duplicate `clip_b64` inside `clips[0]`: expose it ONCE at top-level.
             let clip_obj = video_clip_to_json(&clip, format_label, false);
             let mut out = BTreeMap::new();
             out.insert("mode".into(), JsonValue::String("single_track".into()));
@@ -56456,7 +56456,7 @@ impl TrajectDb {
         if entries.is_empty() {
             return Ok(0);
         }
-        // Fail-closed cross-region geo-residency enforcement BEFORE 4D spatial index mutation (`[RT5-P0-4]`)!
+        // Fail-closed cross-region geo-residency enforcement BEFORE 4D spatial index mutation!
         self.enforce_geo_residency_for_tenants(std::slice::from_ref(&tenant))?;
         for e in &entries {
             if !e.x.is_finite() || !e.y.is_finite() || !e.z.is_finite() {
@@ -56492,7 +56492,7 @@ impl TrajectDb {
                 )));
             }
             // Build candidate index and persist atomically BEFORE committing RAM mutation so a
-            // failed disk/TDE persist NEVER leaves unpersisted ghost state in RAM (`[RT5-#12]`)!
+            // failed disk/TDE persist NEVER leaves unpersisted ghost state in RAM!
             let batch_all_wgs84 = entries
                 .iter()
                 .all(|e| (-180.0..=180.0).contains(&e.x) && (-90.0..=90.0).contains(&e.y));
@@ -59140,7 +59140,7 @@ impl TrajectDb {
     /// spans to rollups. Only a caller that read it under the memtable flush gate write,
     /// when every span WAL record at or below it had already been fed, may pass it. Every
     /// span ingest writes the WAL and feeds rollups under that gate, so a value read
-    /// without it can cover a committed batch that is not fed yet (`TRA-279`).
+    /// without it can cover a committed batch that is not fed yet.
     fn save_rollup_checkpoint_locked(
         &self,
         _guard: &std::sync::RwLockReadGuard<'_, ()>,
@@ -59228,7 +59228,7 @@ impl TrajectDb {
     }
 
     /// Stateless S3 mode has no WAL to replay rollup batches from, and the catalog bundle
-    /// carries the on-disk `incremental_mvs.timv` (`TRA-282`). Call this before a bundle upload
+    /// carries the on-disk `incremental_mvs.timv`. Call this before a bundle upload
     /// so the upload includes every rollup batch fed since the last save.
     fn save_stateless_rollup_snapshot(&self, guard: &std::sync::RwLockReadGuard<'_, ()>) {
         if self.rollup_batches_since_checkpoint.load(Ordering::Acquire) > 0 {
@@ -59806,7 +59806,7 @@ impl TrajectDb {
     }
 
     /// Route tenant-tagged spans into global (`tenant_id == ""`) rollup views WITHOUT mutating
-    /// or stripping `org_id`/`project_id`/`tenant_id`/`workspace_id` attributes (`[RT5-P1-5]`).
+    /// or stripping `org_id`/`project_id`/`tenant_id`/`workspace_id` attributes.
     /// Untagged spans (`routing_tenant().is_empty()`) were already routed into `""` views by
     /// `self.rollup_engine.ingest_batch_counted(spans)`.
     fn feed_global_rollup_views(&self, spans: &[Span]) -> Result<usize> {
@@ -60456,7 +60456,7 @@ impl TrajectDb {
 
     /// Drop a registered stream source with strict fail-closed tenant ownership enforcement
     /// (empty `tenant_id` NEVER grants admin/wildcard deletion; use [`Self::drop_stream_source_with_role`]
-    /// with explicit `is_superuser: true` for cluster-wide superuser drops — `[RT5-P0-2]`).
+    /// with explicit `is_superuser: true` for cluster-wide superuser drops).
     pub fn drop_stream_source(&self, id: &str, tenant_id: &str) -> Result<bool> {
         self.drop_stream_source_with_role(id, tenant_id, false)
     }
@@ -60741,7 +60741,7 @@ impl TrajectDb {
 
     /// Drop a registered outbound CDC sink with strict fail-closed tenant ownership enforcement
     /// (empty `tenant_id` NEVER grants admin/wildcard deletion; use [`Self::drop_cdc_sink_with_role`]
-    /// with explicit `is_superuser: true` for cluster-wide superuser drops — `[RT5-P0-2]`).
+    /// with explicit `is_superuser: true` for cluster-wide superuser drops).
     pub fn drop_cdc_sink(&self, id: &str, tenant_id: &str) -> Result<bool> {
         self.drop_cdc_sink_with_role(id, tenant_id, false)
     }
@@ -61946,7 +61946,7 @@ impl TrajectDb {
 
     /// Shared fail-closed geo-residency write gate invoked BEFORE mutating WAL, memtable, LSM,
     /// custom tables, user tables, scores, RL signals, memories, media blobs, MCAP, video, or
-    /// 4D spatial indexes (`[RT5-P0-4]`).
+    /// 4D spatial indexes.
     ///
     /// Canonicalizes tenant identifiers to lowercase and delegates unconditionally to
     /// `GeoResidencyRegistry::authorize_write` so both registered residency policies AND
@@ -62075,7 +62075,7 @@ impl TrajectDb {
     /// inspects every span's attributes case-insensitively across `org_id | tenant_id |
     /// project_id | workspace_id` (plus configured OIDC `tenant_rls_column`), extracting
     /// both `JsonValue::String` and `JsonValue::Int`, canonicalized to lowercase, and
-    /// invoking `enforce_geo_residency_for_tenants` unconditionally (`[RT5-P0-4]`).
+    /// invoking `enforce_geo_residency_for_tenants` unconditionally.
     pub(crate) fn enforce_geo_residency_for_spans(&self, spans: &[Span]) -> Result<()> {
         self.enforce_geo_residency_for_spans_with_wan_tenants(spans, None)
     }
@@ -62179,7 +62179,7 @@ impl TrajectDb {
 
     /// Upsert a tenant [`GeoResidencyPolicy`] and persist atomically to `<data>/cluster/geo_residency.tgeo`
     /// (KMS-encrypted when TDE is active). Tenant IDs are canonicalized to lowercase so mixed-case
-    /// attributes cannot evade residency policies (`[RT5-P0-4]`).
+    /// attributes cannot evade residency policies.
     pub fn set_geo_residency_policy(&self, mut policy: GeoResidencyPolicy) -> Result<()> {
         self.ensure_writable()?;
         self.require_audit_intent(None, "geo.residency.set")?;
@@ -62282,7 +62282,7 @@ impl TrajectDb {
 
     /// Return live cross-region geo-residency & replication status telemetry.
     /// Attach a live [`WanReplicationMesh`] to this database so local writes feed the outbound
-    /// WAN stream and `geo_replication_status()` reports per-peer RPO lag (`TRA-85`).
+    /// WAN stream and `geo_replication_status` reports per-peer RPO lag.
     pub fn attach_wan_mesh(&self, mesh: Arc<WanReplicationMesh>) -> Result<()> {
         // Seed the mesh's residency registry with all currently loaded policies + default-deny mode.
         {
@@ -62504,7 +62504,7 @@ impl TrajectDb {
     }
 
     /// List external tables visible to `(tenant_id, is_superuser)` with fail-closed isolation:
-    /// `tenant_id.is_none()` NEVER grants admin listing unless `is_superuser == true` (`[RT5-P0-3]`).
+    /// `tenant_id.is_none` NEVER grants admin listing unless `is_superuser == true`.
     pub fn list_external_tables_for_role(
         &self,
         tenant_id: Option<&str>,
@@ -62737,7 +62737,7 @@ impl TrajectDb {
         }
         // 4. Geo-Residency registry (`TGEO01`) — lossless in-place re-encryption preserving the FULL
         //    tamper-evident violation audit chain, counters, default_deny_unregistered, and policies
-        //    without ever wiping history (`[RT5-P1-2]`).
+        //    without ever wiping history.
         let geo_path = self.geo_residency_path();
         if geo_path.exists()
             || self.has_geo_policies.load(Ordering::Acquire)
@@ -62767,7 +62767,7 @@ impl TrajectDb {
             }
         }
         // 5. External Lakehouse catalog (`TEXT01`) — lossless in-place re-encryption preserving
-        //    EVERY registered external table entry & timestamp with ZERO swallowed errors (`[RT5-P1-2]`).
+        //    EVERY registered external table entry & timestamp with ZERO swallowed errors.
         let ext_path = self.external_lake_catalog_path();
         if ext_path.exists() {
             let guard = self
@@ -63086,7 +63086,7 @@ fn stmt_uses_branch(stmt: &crate::query::ast::Statement) -> bool {
 
 /// AST-based check returning `true` whenever `stmt` (recursively across `Select`, CTEs,
 /// subqueries, JOINs, `SetOp`s, and expression subqueries) uses `AS OF` time-travel OR references
-/// any registered external Parquet/Iceberg table (`[T2I-4]` / `[RT5-#13]`).
+/// any registered external Parquet/Iceberg table (`[T2I-4]` /).
 pub(crate) fn stmt_uses_time_travel_or_external_table(
     stmt: &crate::query::ast::Statement,
     external_tables: &ExternalTableRegistry,
@@ -63930,7 +63930,7 @@ mod tests {
     use crate::ScoreSource;
     use crate::memory::MemoryTier;
 
-    /// TRA-426: under a replicated apply, a winning tombstone whose row has no `start_ns` is
+    /// under a replicated apply, a winning tombstone whose row has no `start_ns` is
     /// logged with the leader's timestamp, never this replica's clock, so two replicas write
     /// identical bytes.
     #[test]
@@ -63974,7 +63974,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-426: a Multi-Raft apply whose entry carries no leader timestamp (no
+    /// a Multi-Raft apply whose entry carries no leader timestamp (no
     /// `ReplicatedApplyGuard`) never reads this replica's clock either: the WAL copy of a
     /// tombstone with no `start_ns` keeps 0, so two replicas still write identical bytes.
     #[test]
@@ -65248,7 +65248,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-401: under the default `EveryN` WAL sync mode, a purge syncs its WAL record before the
+    /// under the default `EveryN` WAL sync mode, a purge syncs its WAL record before the
     /// tape ledger append. A reopen cuts a torn final ledger frame only when retained WAL still
     /// holds its record, so the record must be durable before any ledger byte is written.
     #[test]
@@ -65287,7 +65287,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-278: a stateless catalog sync must not re-read and hash every seen run it has
+    /// a stateless catalog sync must not re-read and hash every seen run it has
     /// already uploaded, or its cost grows with the whole seen-span history.
     #[test]
     fn tra278_stateless_bundle_rereads_only_new_seen_runs() -> Result<()> {
@@ -66606,7 +66606,7 @@ mod tests {
         Ok(())
     }
 
-    /// `TRA-78`: `ivf_exclusions.bin` is sealed under an unlocked master key, refused while a
+    /// `ivf_exclusions.bin` is sealed under an unlocked master key, refused while a
     /// configured master key is locked, and written plaintext for a vault-only ring (which has
     /// no whole-DB master key) instead of failing the write.
     #[test]
@@ -66651,7 +66651,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-275: Kafka and NATS consumers hand each polled batch to `ingest_stream_batch`, which
+    /// Kafka and NATS consumers hand each polled batch to `ingest_stream_batch`, which
     /// runs the LWW engine as `SpanWriteSource::Stream`. A winning tombstone on that path must
     /// retract its span from an incremental span MV, exactly as `?dedup_span_id=1` does.
     #[test]
@@ -66865,7 +66865,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-53: stateless mode uploads each `.seen.<seq>.sst` once, keyed by its file name plus
+    /// stateless mode uploads each `.seen.<seq>.sst` once, keyed by its file name plus
     /// a BLAKE3 hash of its bytes. A span MV dropped and re-created under the same name, then
     /// fed different spans, spills a new SST under a file name the dropped MV already uploaded.
     /// The catalog sync must upload it again, or the bucket keeps the dropped MV's bytes under
@@ -66974,20 +66974,20 @@ mod tests {
         );
         assert!(
             sync(&root, &mut uploaded, &mut bucket)? >= 1,
-            "TRA-53: a same-name seen SST with new bytes must be uploaded again"
+            "a same-name seen SST with new bytes must be uploaded again"
         );
         for (name, bytes) in &second {
             assert_eq!(
                 bucket.get(name),
                 Some(bytes),
-                "TRA-53: the bucket must hold the live {name}, not the dropped MV's bytes"
+                "the bucket must hold the live {name}, not the dropped MV's bytes"
             );
         }
         fs::remove_dir_all(&root)?;
         Ok(())
     }
 
-    /// TRA-192: filtered `SIMILAR_TO` ranks a flushed span by its explicit vector even while
+    /// filtered `SIMILAR_TO` ranks a flushed span by its explicit vector even while
     /// the async indexer has not yet applied that vector to the in-memory index.
     #[test]
     fn ranking_waits_for_explicit_vectors_after_an_ingest_flush() {
@@ -67139,7 +67139,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// TRA-192: an on-demand sketch skips an offloaded field over the per-field cap by its
+    /// an on-demand sketch skips an offloaded field over the per-field cap by its
     /// stored size, reserves each payload it does read against the query budget before the
     /// read, and releases the reservation afterwards.
     #[test]
@@ -67506,7 +67506,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// TRA-192: a materialized span scan ranks unhydrated rows and then hydrates the output
+    /// a materialized span scan ranks unhydrated rows and then hydrates the output
     /// payload of the selected row only: with a table alias, with a filter beside the ranking,
     /// and under read-time last-write-wins. Hydrating every candidate would also exceed the
     /// query memory budget.
@@ -67565,7 +67565,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// TRA-192: the columnar ranking path sketches only rows that pass the filter, and a later
+    /// the columnar ranking path sketches only rows that pass the filter, and a later
     /// query with another filter or query text reuses those sketches by physical row, both in
     /// the memtable and after a flush.
     #[test]

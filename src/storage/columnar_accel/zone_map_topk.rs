@@ -3,25 +3,25 @@
 use super::super::*;
 
 // =============================================================================
-// 2. Zone-Map-Sorted Bounded-Wave Top-K with Dict-Trigram `LIKE` (`Q23`, `Q24`, `Q25`, `Q26`)
+// Zone-Map-Sorted Bounded-Wave Top-K with Dict-Trigram `LIKE`
 // =============================================================================
 
 /// Zone-map-sorted bounded-wave Top-K engine for multi-segment filtered
 /// `ORDER BY <int|temporal> [ASC|DESC] LIMIT K`:
-/// - `candidate_segs` is ALREADY sorted by `order_col` zone map (`min` ASC / `max` DESC).
-/// - Processes segments in bounded parallel waves (wave 0 = 4, wave 1+ = 8), NEVER reading all 139
-///   segments upfront!
-/// - Between waves AND before opening each segment inside a wave, checks `seg.zone_map` against the
-///   global Top-K cutoff and prunes all remaining segments immediately with ZERO disk reads!
+/// - `candidate_segs` is pre-sorted by `order_col` zone map (`min` ASC / `max` DESC).
+/// - Processes segments in bounded parallel waves (wave 0 = 4, wave 1+ = 8) rather than reading
+///   all segments upfront.
+/// - Between waves and before opening each segment inside a wave, checks `seg.zone_map` against
+///   the global Top-K cutoff and prunes remaining segments without disk reads.
 /// - Inside each active segment:
-///   - When a tight cutoff is already established: loads ONLY `order_col` first, prunes 128-row
-///     BP128 blocks against `cutoff` (if 0 blocks survive -> skips segment WITHOUT loading filter
-///     columns!), and evaluates sparse surviving rows directly with a persistent per-segment cache.
-///   - When a positive `LIKE` targets a `DictStrFdbp` column: uses `trigram_candidate_chunk_mask` +
-///     L1 bitset to skip 0-match segments completely (ZERO BP128 unpack, ZERO `order_col` read!),
-///     or collects tiny `matching_row_ids` and reads `order_col` ONLY for matching tiles/rows!
-///   - Otherwise: sorts the segment's 128-row `order_col` blocks best-first and evaluates in batches
-///     with a PERSISTENT per-segment `raw_cache` (eliminating the `Q23`/`Q24` cache-drop regression!).
+///   - When a tight cutoff is already established: loads only `order_col` first, prunes 128-row
+///     BP128 blocks against `cutoff` (skipping the segment without loading filter columns if no
+///     blocks survive), and evaluates sparse surviving rows using a persistent per-segment cache.
+///   - When a positive `LIKE` targets a `DictStrFdbp` column: uses `trigram_candidate_chunk_mask`
+///     and an L1 bitset to skip 0-match segments without unpacking BP128 codes or reading
+///     `order_col`, or collects sparse matching row IDs and reads `order_col` only for matching rows.
+///   - Otherwise: sorts the segment's 128-row `order_col` blocks best-first and evaluates in
+///     batches with a persistent per-segment `raw_cache`.
 pub(in crate::storage::custom_tables) fn try_zone_map_wave_topk(
     req: &super::ZoneMapWaveTopKPlan<'_>,
     heap: &mut BinaryHeap<TopKHeapItem>,
@@ -417,7 +417,7 @@ pub(in crate::storage::custom_tables) fn try_zone_map_wave_topk(
             // Fast Mode B (Dict-Trigram `LIKE` first when no tight cutoff yet!):
             // If `primary_like_col_idx` is `COL_ENC_DICT_STR_FDBP` and cutoff isn't tight yet,
             // load ONLY the LIKE column first, prune via `trigram_candidate_chunk_mask`, skip
-            // 0-match segments with ZERO BP128 unpack and ZERO `order_col` read!
+            // 0-match segments with zero BP128 unpack and ZERO `order_col` read!
             let try_like_first = !all_tautology
                 && !co_valid_ref.load(AtomicOrdering::Acquire)
                 && primary_like_col_idx.is_some();
@@ -432,7 +432,7 @@ pub(in crate::storage::custom_tables) fn try_zone_map_wave_topk(
                     .find(|g| g.target == PredColTarget::Declared(like_ci))
                     .map_or(&[], |g| g.ops.as_slice());
 
-                // Cold `V2_SUPERBLOCKS` partial-superblock LIKE path (`Q23`!): skips reading &
+                // Cold `V2_SUPERBLOCKS` partial-superblock LIKE path: skips reading &
                 // decompressing non-matching superblocks (and skips BP128 completely on 0 matches!).
                 let sb_rows_opt: Option<Vec<u32>> = if like_ops.len() == 1
                     && !raw_cache.contains_key(&like_cid)
@@ -971,7 +971,7 @@ pub(in crate::storage::custom_tables) fn try_zone_map_wave_topk(
             }
 
             // Evaluate blocks in growing batches while RETAINING `raw_cache` across batches
-            // (eliminating the `Q23`/`Q24` repeated-decode regression!).
+            // (eliminating the repeated-decode regression!).
             let ord_nbm = ord_view.null_bitmap();
             let mut blk_i64 = [0i64; 128];
             let mut i64_reader = CachedI64BlockReader::new();

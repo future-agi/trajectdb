@@ -1,4 +1,4 @@
-//! `TRA-370` check 4: with no shutdown signal, a background scrub pass completes and checks as
+//! check 4: with no shutdown signal, a background scrub pass completes and checks as
 //! many segments as `trajectdb scrub` on the same directory. The background thread runs
 //! `verify_integrity_cancellable(Some(&shutdown))`. `trajectdb scrub` opens the directory with
 //! `DbConfig::new(dir)`, plus the object store for `--object-store-primary`, and runs

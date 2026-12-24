@@ -135,9 +135,9 @@ fn test_dict_fdbp_trigram_bitset_and_cost_counts() {
     assert_eq!(dict_fdbp_exact_matched_rows(&accel_parsed, &miss), Some(0));
 }
 
-/// Multi-segment exactness test for Upper-Bound `COUNT(DISTINCT)` Top-K pruning (`Q08`,
-/// `Q09`, `Q13`), explicitly exercising:
-/// - High-frequency key with LOW distinct count (1 unique UserID repeated 100x)
+/// Multi-segment exactness test for Upper-Bound `COUNT(DISTINCT)` Top-K pruning (
+/// ), explicitly exercising:
+/// - High-frequency key with LOW distinct count (1 unique account_id repeated 100 times)
 /// - Lower-frequency key with HIGH distinct count (must trigger multi-round expansion!)
 /// - Exact ties at rank `K` with deterministic tie-breaker!
 #[test]
@@ -232,7 +232,7 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
             ]));
         }
     }
-    // Add empty SearchPhrase rows to verify `WHERE SearchPhrase <> ''` exclusion in Q13.
+    // Add empty query_text rows to verify `WHERE query_text <> ''` exclusion.
     for j in 0..30 {
         all_rows.push(row_map(&[
             ("zone_id", JsonValue::Int(99)),
@@ -258,7 +258,7 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
         store.flush_table("events_cd").unwrap();
     }
 
-    // Q08 shape: RegionID, COUNT(DISTINCT UserID) ORDER BY u DESC, RegionID ASC LIMIT 4
+    // shape: RegionID, COUNT(DISTINCT UserID) ORDER BY u DESC, RegionID ASC LIMIT 4
     let tk_q08 = CtAggTopK {
         limit: 4,
         order_by: vec![
@@ -296,7 +296,7 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
         ]
     );
 
-    // Q09 shape: RegionID, SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth), COUNT(DISTINCT UserID)
+    // shape: RegionID, SUM, COUNT(*), AVG, COUNT(DISTINCT UserID)
     let tk_q09 = CtAggTopK {
         limit: 3,
         order_by: vec![
@@ -337,7 +337,7 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
     assert_eq!(q09[1].1[1], JsonValue::Int(14));
     assert_eq!(q09[1].1[3], JsonValue::Int(14));
 
-    // Q13 shape: SearchPhrase, COUNT(DISTINCT UserID) WHERE SearchPhrase <> '' ORDER BY u DESC, SearchPhrase ASC LIMIT 4
+    // shape: query_text, COUNT(DISTINCT UserID) WHERE query_text <> '' ORDER BY u DESC, query_text ASC LIMIT 4
     let tk_q13 = CtAggTopK {
         limit: 4,
         order_by: vec![
@@ -376,7 +376,7 @@ fn test_upper_bound_count_distinct_exact_multi_round_and_ties() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Multi-segment exactness test for Zone-Map-Sorted Bounded-Wave Top-K (`Q23`, `Q24`),
+/// Multi-segment exactness test for Zone-Map-Sorted Bounded-Wave Top-K,
 /// testing ASC & DESC, early segment pruning, LIKE on DictStrFdbp, and exact parity.
 #[test]
 fn test_zone_map_wave_topk_exact_asc_desc_and_pruning() {
@@ -426,7 +426,7 @@ fn test_zone_map_wave_topk_exact_asc_desc_and_pruning() {
         store.flush_table("events_wave").unwrap();
     }
 
-    // ASC Top-5 WHERE URL LIKE '%google%' (Q23 shape)
+    // ASC Top-5 WHERE URL LIKE '%google%'
     let asc_rows = store
         .read_rows_filtered_topk(
             "events_wave",
@@ -474,7 +474,7 @@ fn test_zone_map_wave_topk_exact_asc_desc_and_pruning() {
         assert_eq!(r["url"], JsonValue::String(expected_like[i].1.clone()));
     }
 
-    // Q24 shape: SearchPhrase WHERE SearchPhrase <> '' ORDER BY EventTime ASC LIMIT 5
+    // shape: query_text WHERE query_text <> '' ORDER BY EventTime ASC LIMIT 5
     let q24 = store
         .read_rows_filtered_topk(
             "events_wave",
@@ -494,9 +494,9 @@ fn test_zone_map_wave_topk_exact_asc_desc_and_pruning() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Multi-segment exactness test for Sorted-Run 1-Int Threshold Merge (`Q15`/`Q35`),
-/// `code != 0` Filtered `(Int, DictStr)` Top-K (`Q14`/`Q16`), `Q21`/`Q22` dict-code
-/// `LIKE`/`NOT LIKE`, and `Q39` dict-code multi-key `GROUP BY`.
+/// Multi-segment exactness test for Sorted-Run 1-Int Threshold Merge,
+/// `code != 0` Filtered `(Int, DictStr)` Top-K dict-code
+/// `LIKE`/`NOT LIKE`, and dict-code multi-key `GROUP BY`.
 #[test]
 fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
     let dir = accel_temp_dir("events_sr");
@@ -542,7 +542,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
                 ("is_refresh", JsonValue::Int(0)),
             ]));
         }
-        // Many singleton UserIDs + empty SearchPhrases
+        // Many singleton UserIDs + empty query_texts
         for j in 0..180i64 {
             rows.push(row_map(&[
                 ("zone_id", JsonValue::Int(2)),
@@ -567,7 +567,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
         store.flush_table("events_sr").unwrap();
     }
 
-    // Q15 shape: UserID, COUNT(*) ORDER BY c DESC, UserID ASC LIMIT 3
+    // shape: UserID, COUNT(*) ORDER BY c DESC, UserID ASC LIMIT 3
     let tk_desc = CtAggTopK {
         limit: 3,
         order_by: vec![
@@ -597,7 +597,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
     assert_eq!(q15[0], (vec![JsonValue::Int(777)], vec![JsonValue::Int(160)]));
     assert_eq!(q15[1], (vec![JsonValue::Int(888)], vec![JsonValue::Int(100)]));
 
-    // Q16 shape: UserID, SearchPhrase, COUNT(*) WHERE SearchPhrase <> '' ORDER BY c DESC LIMIT 3
+    // shape: UserID, query_text, COUNT(*) WHERE query_text <> '' ORDER BY c DESC LIMIT 3
     let q16 = store
         .aggregate_columnar_fast_multi_topk(
             "events_sr",
@@ -623,7 +623,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
         ]
     );
 
-    // Q22 shape: Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase <> ''
+    // shape: Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND query_text <> ''
     let q22 = store
         .aggregate_columnar_fast_multi_topk(
             "events_sr",
@@ -659,7 +659,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
     assert_eq!(q22[0].1[2], JsonValue::Int(160));
     assert_eq!(q22[0].1[3], JsonValue::Int(1));
 
-    // Q39 shape: 3 ints + CaseWhenIntEqAnd + URL + COUNT(*) WHERE CounterID = 62
+    // shape: 3 ints + CaseWhenIntEqAnd + URL + COUNT(*) WHERE tenant_id = 62
     let q39 = store
         .aggregate_columnar_fast_keys_topk(
             "events_sr",
@@ -720,7 +720,7 @@ fn test_sorted_run_threshold_merge_and_filtered_dict_group_by_exact() {
 /// Randomized multi-segment brute-force parity test covering ALL 4 accelerators
 /// (Upper-Bound COUNT(DISTINCT), Zone-Map Wave Top-K with overlapping ranges,
 /// Sorted-Run Threshold Merge with missing-segment finalist refinement, `code != 0`
-/// `Q30`/`Q31` late materialization, `Q21`/`Q22` dict LIKE/NOT LIKE, and `Q39` dict-code).
+/// late materialization dict LIKE/NOT LIKE, and dict-code).
 #[test]
 fn test_randomized_multi_seg_brute_force_exact_parity() {
     let dir = accel_temp_dir("hits_rand_parity");
@@ -863,7 +863,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         store.flush_table("events_rand").unwrap();
     }
 
-    // 1. Q08 brute-force parity: RegionID, COUNT(DISTINCT UserID) ORDER BY u DESC, RegionID ASC LIMIT 7
+    // 1. brute-force parity: RegionID, COUNT(DISTINCT UserID) ORDER BY u DESC, RegionID ASC LIMIT 7
     let mut bf_q08: HashMap<i64, HashSet<i64>> = HashMap::new();
     for rec in &all_recs {
         bf_q08.entry(rec.region).or_default().insert(rec.uid);
@@ -908,7 +908,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
             .collect::<Vec<_>>()
     );
 
-    // 2. Q13 brute-force parity: SearchPhrase, COUNT(DISTINCT UserID) WHERE SearchPhrase <> ''
+    // 2. brute-force parity: query_text, COUNT(DISTINCT UserID) WHERE query_text <> ''
     let mut bf_q13: HashMap<String, HashSet<i64>> = HashMap::new();
     for rec in &all_recs {
         if !rec.phrase.is_empty() {
@@ -958,7 +958,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
             .collect::<Vec<_>>()
     );
 
-    // 3. Q15 brute-force parity: UserID, COUNT(*) ORDER BY c DESC, UserID ASC LIMIT 7
+    // 3. brute-force parity: UserID, COUNT(*) ORDER BY c DESC, UserID ASC LIMIT 7
     let mut bf_q15: HashMap<i64, i64> = HashMap::new();
     for rec in &all_recs {
         *bf_q15.entry(rec.uid).or_insert(0) += 1;
@@ -985,7 +985,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
             .collect::<Vec<_>>()
     );
 
-    // 4. Q23 brute-force parity: SELECT * WHERE URL LIKE '%google%' ORDER BY EventTime ASC LIMIT 8
+    // 4. brute-force parity: SELECT * WHERE URL LIKE '%google%' ORDER BY EventTime ASC LIMIT 8
     let mut exp_q23: Vec<i64> = all_recs
         .iter()
         .filter(|r| r.url.contains("google"))
@@ -1017,8 +1017,8 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         exp_q23
     );
 
-    // 5. Q30 brute-force parity: SearchEngineID, ClientIP, COUNT(*), SUM(IsRefresh), AVG(ResolutionWidth)
-    //    WHERE SearchPhrase <> '' ORDER BY c DESC, SearchEngineID ASC, ClientIP ASC LIMIT 6
+    // 5. brute-force parity: engine_id, ClientIP, COUNT(*), SUM(IsRefresh), AVG
+    //    WHERE query_text <> '' ORDER BY c DESC, engine_id ASC, ClientIP ASC LIMIT 6
     let mut bf_q30: HashMap<(i64, i64), (i64, i64, i64)> = HashMap::new();
     for rec in &all_recs {
         if !rec.phrase.is_empty() {
@@ -1081,7 +1081,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         assert!((got_avg - exp_avg).abs() < 1e-9);
     }
 
-    // 6. Q22 brute-force parity: Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase <> ''
+    // 6. brute-force parity: Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND query_text <> ''
     let mut bf_q22: HashMap<String, (String, String, i64, HashSet<i64>)> = HashMap::new();
     for rec in &all_recs {
         if rec.title.contains("Google")
@@ -1148,7 +1148,7 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
         );
     }
 
-    // 7. Q39 brute-force parity: 3 ints + CaseWhenIntEqAnd + URL WHERE CounterID = 62 AND IsRefresh = 0
+    // 7. brute-force parity: 3 ints + CaseWhenIntEqAnd + URL WHERE tenant_id = 62 AND IsRefresh = 0
     let mut bf_q39: HashMap<(i64, i64, i64, String, String), i64> = HashMap::new();
     for rec in &all_recs {
         if rec.counter == 62 && rec.is_ref == 0 {
@@ -1207,8 +1207,8 @@ fn test_randomized_multi_seg_brute_force_exact_parity() {
 #[test]
 fn test_scaled_bp128_event_time_zone_map_wave_topk_and_cold_header_only() {
     // Explicit correctness test for `INT64_BP128` GCD `scale = 1_000_000_000`
-    // (nanosecond timestamps) inside `try_zone_map_wave_topk` (`Q23`/`Q24` ASC & DESC)
-    // AND cold `read_dict_str_fdbp_header_only` Step 1 in `Q13`!
+    // (nanosecond timestamps) inside `try_zone_map_wave_topk`
+    // AND cold `read_dict_str_fdbp_header_only` Step 1 in
     let dir = accel_temp_dir("scaled_event_time_wave_topk");
     let store = CustomTableStore::open(&dir).unwrap();
     let schema = CustomTableSchema::new(
@@ -1343,7 +1343,7 @@ fn test_scaled_bp128_event_time_zone_map_wave_topk_and_cold_header_only() {
         "scaled event_time DESC wave Top-K mismatch"
     );
 
-    // 2. Test Q13 (`GROUP BY phrase COUNT(DISTINCT uid) ORDER BY COUNT(DISTINCT uid) DESC LIMIT 5`)
+    // 2. Test (`GROUP BY phrase COUNT(DISTINCT uid) ORDER BY COUNT(DISTINCT uid) DESC LIMIT 5`)
     //    with BOTH scaled `uid` (`1e9`) and Compact V2 `phrase` header-only Step 1!
     let mut bf_q13: HashMap<String, HashSet<i64>> = HashMap::new();
     for (_, _, p, u) in &expected_all {
@@ -1398,13 +1398,13 @@ fn test_scaled_bp128_event_time_zone_map_wave_topk_and_cold_header_only() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Parity test for (`Q39` parallel tiled zero-alloc dict-code `GROUP BY`):
+/// Parity test for ( parallel tiled zero-alloc dict-code `GROUP BY`):
 /// Exercises:
-/// 1. Single matching segment (`CounterID = 62`) -> Fast Path A zero-string-hashing Top-K over
+/// 1. Single matching segment (`tenant_id = 62`) -> Fast Path A zero-string-hashing Top-K over
 ///    `u32` dict codes, including `CaseWhenIntEqAnd` `else_bytes == ""` colliding with `dict[0] == ""`.
-/// 2. Two matching segments (`CounterID = 63`) -> Fast Path B zero-`Box<[u8]>` borrowed `&[u8]`
+/// 2. Two matching segments (`tenant_id = 63`) -> Fast Path B zero-`Box<[u8]>` borrowed `&[u8]`
 ///    32-shard parallel merge + pre-`JsonValue` Top-K.
-/// 3. Mixed encoding (`CounterID = 64`: 1 `DICT_STR_FDBP` + 1 non-dict `STR_TILED_ZSTD`) ->
+/// 3. Mixed encoding (`tenant_id = 64`: 1 `DICT_STR_FDBP` + 1 non-dict `STR_TILED_ZSTD`) ->
 ///    zero-duplicate-I/O fallback to `FlatMultiIntStrCountMap` with exact parity!
 #[test]
 fn test_parallel_tiled_dict_codes_single_multi_and_mixed_parity() {
@@ -1417,7 +1417,7 @@ fn test_parallel_tiled_dict_codes_single_multi_and_mixed_parity() {
     type GroupRec = (i64, i64, i64, i64, i64, String, String);
     let mut all_recs: Vec<GroupRec> = Vec::new();
 
-    // Seg 0: CounterID = 62 (ONLY seg 0 has CounterID = 62 -> single matching segment!)
+    // Seg 0: tenant_id = 62 (ONLY seg 0 has tenant_id = 62 -> single matching segment!)
     let mut seg0 = Vec::new();
     for i in 0..320i64 {
         let tsrc = (i % 3) - 1;
@@ -1452,7 +1452,7 @@ fn test_parallel_tiled_dict_codes_single_multi_and_mixed_parity() {
     store.insert_rows("events_dict_gb", seg0).unwrap();
     store.flush_table("events_dict_gb").unwrap();
 
-    // Seg 1 & Seg 2: BOTH have CounterID = 63 (dict-encoded -> multi-seg Fast Path B!)
+    // Seg 1 & Seg 2: BOTH have tenant_id = 63 (dict-encoded -> multi-seg Fast Path B!)
     for seg_k in 0..2i64 {
         let mut seg = Vec::new();
         for i in 0..240i64 {
@@ -1488,7 +1488,7 @@ fn test_parallel_tiled_dict_codes_single_multi_and_mixed_parity() {
         store.flush_table("events_dict_gb").unwrap();
     }
 
-    // Seg 3 (dict) & Seg 4 (>80% unique URLs -> non-dict fallback): BOTH have CounterID = 64!
+    // Seg 3 (dict) & Seg 4 (>80% unique URLs -> non-dict fallback): BOTH have tenant_id = 64!
     for seg_k in 0..2i64 {
         let mut seg = Vec::new();
         for i in 0..220i64 {

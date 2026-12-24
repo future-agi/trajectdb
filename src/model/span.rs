@@ -1772,7 +1772,7 @@ impl Span {
     }
 
     /// Stamp the server-enforced RLS tenant scope (`col=val[;col2=val2]`) into the reserved
-    /// non-client-settable [`ATTR_RLS_TENANT_SCOPE`] attribute (`TRA-13`).
+    /// non-client-settable [`ATTR_RLS_TENANT_SCOPE`] attribute.
     #[inline]
     pub fn stamp_rls_tenant_scope(&mut self, scope: &str) {
         let trimmed = scope.trim();
@@ -1786,7 +1786,7 @@ impl Span {
         }
     }
 
-    /// Return the server-stamped RLS tenant scope if present on this span (`TRA-13`).
+    /// Return the server-stamped RLS tenant scope if present on this span.
     #[inline]
     pub fn rls_tenant_scope(&self) -> Option<&str> {
         self.attributes
@@ -1851,7 +1851,7 @@ impl Span {
 
     /// Extract canonical tenant/project isolation scope for [`SpanLwwKey`]:
     /// 1. Server-stamped reserved [`ATTR_RLS_TENANT_SCOPE`] (`col=val` from enforced write RLS,
-    ///    strictly overriding all client-supplied attributes — `TRA-13`).
+    ///    strictly overriding all client-supplied attributes).
     /// 2. Fallback for unscoped superuser / legacy rows: [`Self::tenant_scope`].
     pub fn lww_tenant_scope(&self) -> String {
         if let Some(rls_scope) = self.rls_tenant_scope() {

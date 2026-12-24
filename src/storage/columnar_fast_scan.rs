@@ -1,4 +1,4 @@
-//! ClickBench SOTA Iteration 2 — 4 General-Purpose Columnar Micro-Optimizations:
+//! General-purpose columnar scan and deduplication accelerators:
 //!
 //! 1. **Zero-Copy Parallel 256-Way Radix Dictionary Dedup** (`COUNT(DISTINCT str_col)` on
 //!    `COL_ENC_DICT_STR_FDBP` / `COL_ENC_DICT_STR`): reads ONLY dictionary headers (zero row-code
@@ -50,7 +50,7 @@ fn ct_hash_bytes_strong(bytes: &[u8]) -> u64 {
 /// - `LenPrefixed`: zero-copy slice of `[len: u32][bytes]` from a cached canonical block or legacy
 ///   v1 `flags & 0x08` header-only pread.
 /// - `FlatHeader`: `DictStrFdbpHeader` loaded via partial `pread` on Compact V2 blocks
-///   with ZERO BP128 row-code I/O and ZERO re-packing!
+///   with zero BP128 row-code I/O and no re-packing.
 enum DictSegBacking {
     LenPrefixed {
         buf: Arc<Vec<u8>>,
@@ -76,7 +76,7 @@ impl DictSegBacking {
     }
 }
 
-/// Compact 16-byte handle scattered across 256 radix partitions with ZERO string byte copies.
+/// Compact 16-byte handle scattered across 256 radix partitions without string byte copies.
 /// `entry_off == u32::MAX` is reserved as the empty-slot sentinel in [`FlatDictRefSet`].
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -335,7 +335,7 @@ fn load_seg_dict_backing_header_only(
                 let flags = probe[2];
                 if (flags & DICT_FDBP_FLAG_COMPACT_V2) != 0 {
                     // Compact V2 front-coded Zstd dictionary: delegate to the real
-                    // partial-pread header reader (ZERO BP128 row-code I/O, ZERO block_cache
+                    // partial-pread header reader (no BP128 row-code I/O or block_cache
                     // pollution!).
                     if let Some(hdr) = read_dict_str_fdbp_header_only(
                         seg,
@@ -754,7 +754,7 @@ fn try_execute_multi_seg_ungrouped_count_distinct_dict_fast_inner(
 
 /// Conservative `.ctb` Split-Block Bloom test for a small set of candidate `i64` keys.
 /// Returns `false` ONLY when the segment's CRC-verified `.ctb` filter mathematically proves
-/// NONE of `candidates` exist in the segment (ZERO false negatives).
+/// none of `candidates` exist in the segment (zero false negatives).
 #[inline]
 pub(super) fn seg_int_bloom_may_contain_any(
     seg: &CtsegMeta,
@@ -942,7 +942,7 @@ pub(super) fn build_2phase_p2_work_with_ctb_bloom(
 }
 
 /// Output of smart `.ctb` selectivity-ranked candidate selection for unordered
-/// `GROUP BY ... LIMIT K` (`Q17`): the `<= k_lim` chosen indices into `discovered_keys`
+/// `GROUP BY... LIMIT K`: the `<= k_lim` chosen indices into `discovered_keys`
 /// (minimizing the union of remaining segments that may contain ANY chosen key) and the exact
 /// Phase-2 `(seg_idx, start_row)` work list.
 pub(super) struct Selected2PhasePlan {
@@ -956,7 +956,7 @@ pub(super) struct Selected2PhasePlan {
 ///   segment(s)), probes each remaining segment's zone map + lazy `.ctb` Split-Block Bloom
 ///   filter in parallel for every candidate's integer group key(s).
 /// - Greedily selects the `k_lim` candidates minimizing the total union of remaining segments
-///   (naturally avoiding ubiquitous values present in every segment, with ZERO special-casing!).
+///   (naturally avoiding ubiquitous values present in every segment, without special-casing).
 /// - Returns the exact remaining segment union (`p2_work`) with zero false negatives.
 pub(super) fn select_2phase_candidates_and_p2_work_with_ctb_bloom(
     active_segs: &[&CtsegMeta],
@@ -1245,7 +1245,7 @@ pub(super) fn select_2phase_candidates_and_p2_work_with_ctb_bloom(
 }
 
 // =============================================================================
-// 3. Q27: Native DICT_STR_FDBP / DICT_STR Direct Length Pass + HAVING Heavy-Hitter Filter
+// 3. Native DICT_STR_FDBP / DICT_STR Direct Length Pass + HAVING Heavy-Hitter Filter
 // =============================================================================
 
 /// Exact precomputed per-segment dictionary length lookup table for fused `AVG(length(col))` /
@@ -1698,10 +1698,10 @@ pub(super) enum DictLenAggShape {
     SingleLen,
 }
 
-/// High-speed direct 128-row BP128 block scanner for `Q27` on `DictStrFdbp` (when both `gv` and
+/// High-speed direct 128-row BP128 block scanner for on `DictStrFdbp` (when both `gv` and
 /// `sv` are null-free, `gv` is `Int64Bp128`, and aggs are `LenAndCount` or `SingleLen`):
-/// - Constant `gv` BP128 block (`CounterID` sorted!): checks `heavy_keys` & `run_k` ONCE per 128 rows!
-/// - Constant `d.ids` BP128 block: O(1) `slen * take` with ZERO loop!
+/// - Constant `gv` BP128 block (`tenant_id` sorted!): checks `heavy_keys` & `run_k` ONCE per 128 rows!
+/// - Constant `d.ids` BP128 block: O(1) `slen * take` without an inner loop.
 /// - Branchless empty-string skipping (`dict_lens[ec] == 0` -> `blk_sum += dict_lens[c]; blk_cnt += u64::from(c != ec)`)!
 /// - Direct `unpack_block()` into L1 `[u64; 128]` with zero `unpack_range_i64` scratch copy!
 #[allow(clippy::too_many_arguments)]
@@ -1940,10 +1940,10 @@ pub(super) fn scan_dict_len_fdbp_bp128_nullfree_tile<F>(
 }
 
 // =============================================================================
-// 4. Q04: Register-Level Consecutive-Row Duplicate Skip + Direct BP128 Unpack
+// 4. Register-Level Consecutive-Row Duplicate Skip + Direct BP128 Unpack
 // =============================================================================
 
-/// Dense unfiltered tile scanner for ungrouped `COUNT(DISTINCT int_col)` (`Q04`):
+/// Dense unfiltered tile scanner for ungrouped `COUNT(DISTINCT int_col)`:
 /// - Unpacks `Int64Bp128` blocks directly into an L1 `[u64; 128]` buffer (zero `unpack_range_i64`
 ///   scratch copy!).
 /// - Emits constant 128-row BP128 blocks in O(1) (1 value instead of 128).
@@ -2158,21 +2158,21 @@ pub(super) fn scan_dense_int_distinct_unfiltered_tile(
 }
 
 // =============================================================================
-// 5. Q08/Q09: Direct BP128 Unpack + Register-Level Consecutive `(g, u)` Skip +
+// 5. Direct BP128 Unpack + Register-Level Consecutive `(g, u)` Skip +
 //    Inline Agg Run-Collapse for `GROUP BY int_col` + `COUNT(DISTINCT int_col)`
 // =============================================================================
 
 /// Dense, unfiltered, non-null tile scanner for `GROUP BY int_col` + `COUNT(DISTINCT int_col)`
 /// (+ optional `<= 4` inline numeric aggregates `COUNT(*)/COUNT(col)/SUM(int)/AVG(int)`,
-/// ClickBench `Q08` and `Q09`!):
+/// columnar):
 /// - Unpacks `Int64Bp128` blocks directly into L1 `[u64; 128]` buffers (respecting `p.scale`!),
 ///   eliminating `unpack_i64_range` double-copies and intermediate allocations.
 /// - Handles constant 128-row BP128 blocks in O(1) (including skipping unpack of constant-0
-///   inline columns such as `AdvEngineID`!).
+///   inline columns such as `category_id`!).
 /// - Keeps `(has_prev, prev_g, prev_u)` in CPU registers to skip consecutive duplicate `(g, u)`
 ///   pairs in 1 cycle before calling `L1PairPreDedup::check_insert_no_rle`.
 /// - Collapses consecutive identical `g` runs into CPU registers `(run_k, run_cnt, run_sums)`
-///   before touching `FlatIntInlineMap`, slashing `Q09` hash-table probes by 3-5x!
+///   before touching `FlatIntInlineMap`, slashing hash-table probes by 3-5x!
 pub(super) type DenseInlineAccs<'a> = (i64, &'a mut [[InlineNumAcc; 4]], &'a mut [u64]);
 
 #[allow(clippy::too_many_arguments)]
@@ -2277,7 +2277,7 @@ pub(super) fn scan_1int_count_distinct_dense_tile(
             let u_const = u_meta.bit_width == 0 && (!u_is_delta || u_meta.delta_base == 0);
 
             if other_n == 0 {
-                // Q08 fast lane: zero inline agg overhead!
+                // fast lane: zero inline agg overhead!
                 if g_const && u_const {
                     let k = (g_meta.base_val as i64).wrapping_mul(g_scale);
                     let u = (u_meta.base_val as i64).wrapping_mul(u_scale);
@@ -2363,7 +2363,7 @@ pub(super) fn scan_1int_count_distinct_dense_tile(
                 continue;
             }
 
-            // Q09 fast lane (`other_n in 1..=4`): inspect/unpack inline agg columns for block `b`.
+            // fast lane (`other_n in 1..=4`): inspect/unpack inline agg columns for block `b`.
             let mut o_const_val: [Option<i64>; 4] = [None; 4];
             let take = local_end - local_start;
             for oi in 0..other_n {
@@ -2561,7 +2561,7 @@ pub(super) fn scan_1int_count_distinct_dense_tile(
 }
 
 // =============================================================================
-// Unit Tests for All 4 ClickBench SOTA Iteration-2 Micro-Optimizations
+// Unit Tests for All 4 columnar Micro-Optimizations
 // =============================================================================
 
 #[cfg(test)]
@@ -2731,7 +2731,7 @@ mod columnar_fast_scan_tests {
             store.flush_table("t_ctb_bloom").unwrap();
         }
 
-        // Reopen cold so `int_bloom_cache` starts `Unloaded` (testing lazy `.ctb` load on cold Q17!).
+        // Reopen cold so `int_bloom_cache` starts `Unloaded` (testing lazy `.ctb` load on cold).
         drop(store);
         let store = CustomTableStore::open(&dir).unwrap();
         {
@@ -2787,7 +2787,7 @@ mod columnar_fast_scan_tests {
         }
 
         // Corrupt `.ctb` sidecar on seg 5 (which holds cross-segment matches) -> MUST fall back
-        // conservatively with ZERO false negatives!
+        // conservatively with zero false negatives.
         let seg5_path = {
             let g = store.tables.get("t_ctb_bloom").unwrap();
             g.segments[5].path.clone()
@@ -3078,13 +3078,13 @@ mod columnar_fast_scan_tests {
     #[test]
     fn test_fast_scan_scaled_int_distinct_mixed_scales_and_dict_dedup_compact_v2_cold() {
         // Explicit correctness tests for Compact V2 & micro-kernels:
-        // 1. Q04 `scan_dense_int_distinct_unfiltered_tile` across 3 segments with DIFFERENT GCD scales
+        // 1. `scan_dense_int_distinct_unfiltered_tile` across 3 segments with DIFFERENT GCD scales
         //    (`1_000_000_000`, `1_000`, and `1`) sharing overlapping values -> proves cross-segment
         //    dedup NEVER double-counts due to missing `p.scale`!
-        // 2. Q05 `try_execute_multi_seg_ungrouped_count_distinct_dict_fast` on Compact V2 `.ctseg`
-        //    segments executes COLD with `block_cache.raw_entries == 0` (ZERO BP128 reads!) AND
+        // 2. `try_execute_multi_seg_ungrouped_count_distinct_dict_fast` on Compact V2 `.ctseg`
+        //    segments executes COLD with `block_cache.raw_entries == 0` (zero BP128 reads!) AND
         //    matches HOT cache-warmed execution identically!
-        // 3. Q27 `scan_dict_len_fdbp_bp128_nullfree_tile` on a `scale = 1_000_000` group key!
+        // 3. `scan_dict_len_fdbp_bp128_nullfree_tile` on a `scale = 1_000_000` group key!
         let dir = micro_tmp_dir("scaled_ungrouped_and_len_aggs");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
@@ -3152,7 +3152,7 @@ mod columnar_fast_scan_tests {
             store.flush_table("scaled_micro").unwrap();
         }
 
-        // 1. Cold Q05: Compact V2 front-coded dict partial pread -> `raw_entries == 0`!
+        // 1. Cold Compact V2 front-coded dict partial pread -> `raw_entries == 0`!
         let dict_dedup_cold = store
             .aggregate_columnar_fast_multi(
                 "scaled_micro",
@@ -3170,7 +3170,7 @@ mod columnar_fast_scan_tests {
             "cold dict-dedup on Compact V2 segments must NOT read/cache full BP128 blocks!"
         );
 
-        // 2. Q04 across mixed scales (1e9, 1e3, 1): exact cross-segment dedup!
+        // 2. across mixed scales (1e9, 1e3, 1): exact cross-segment dedup!
         let int_dist = store
             .aggregate_columnar_fast_multi(
                 "scaled_micro",
@@ -3187,7 +3187,7 @@ mod columnar_fast_scan_tests {
             "mixed-scale COUNT(DISTINCT) must not double-count scaled values"
         );
 
-        // 3. Q27 on `scale = 1_000_000` group key + Compact V2 `phrase` (also warms `phrase` cache!)
+        // 3. on `scale = 1_000_000` group key + Compact V2 `phrase` (also warms `phrase` cache!)
         let len_agg = store
             .aggregate_columnar_fast_multi(
                 "scaled_micro",
@@ -3214,7 +3214,7 @@ mod columnar_fast_scan_tests {
             );
         }
 
-        // 4. Hot Q05 (now that `phrase` canonical blocks with `0x6B` flags are in `block_cache`!)
+        // 4. Hot (now that `phrase` canonical blocks with `0x6B` flags are in `block_cache`!)
         assert!(store.block_cache_stats_detailed().raw_entries > 0);
         let dict_dedup_hot = store
             .aggregate_columnar_fast_multi(
@@ -3231,8 +3231,8 @@ mod columnar_fast_scan_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Parity test for (`Q17` smart `.ctb` selectivity-ranked candidate
-    /// picking): puts a ubiquitous key (`UserID = 0`) at row 0 of EVERY ONE of 12 segments
+    /// Parity test for ( smart `.ctb` selectivity-ranked candidate
+    /// picking): puts a ubiquitous key (`account_id = 0`) at row 0 of every one of 12 segments
     /// and verifies `.ctb`-independent deterministic candidate selection + exact global
     /// `COUNT(*)` across all 12 segments.
     #[test]
@@ -3331,7 +3331,7 @@ mod columnar_fast_scan_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Parity test for (`Q08`/`Q09` direct BP128 + consecutive `(g, u)`
+    /// Parity test for ( direct BP128 + consecutive `(g, u)`
     /// register skip + inline agg run-collapse + constant-0 inline block skip + mixed GCD scales).
     #[test]
     fn grouped_distinct_register_skip_direct_bp128_and_mixed_scales_exact_parity() {

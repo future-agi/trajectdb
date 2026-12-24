@@ -18,7 +18,7 @@
 //!   without decompressing them.
 //! - **Coalesced Range Reads (`coalesce_byte_ranges`)**: merges scattered dictionary/posting byte
 //!   ranges within `max_gap_bytes` (default `64 KiB`) into minimal contiguous HTTP Range GETs.
-//! - **100% Mathematical Soundness**: spans exceeding per-span text/trigram budgets (or with
+//! - **soundlyematical Soundness**: spans exceeding per-span text/trigram budgets (or with
 //!   unresolved Merkle-DAG blob refs during compaction) are recorded in `RoaringBitmap32` overflow
 //!   sets and ALWAYS unioned into candidate results (zero false negatives!).
 
@@ -116,7 +116,7 @@ pub const DEFAULT_COALESCE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Default per-span unique trigram cap per namespace before recording row in `overflow_rows`.
 /// Sized at `8,192` so real `174–207 KiB` multi-turn LLM spans stay completely indexed in `.tidx`
-/// (`~0%` overflow!) while preserving 100% mathematical soundness via `overflow_rows` bitmaps for
+/// (`~0%` overflow!) while preserving soundlyematical soundness via `overflow_rows` bitmaps for
 /// ultra-high-entropy payloads!
 pub const DEFAULT_MAX_TRIGRAMS_PER_SPAN: usize = 8_192;
 /// Default per-span unique word token cap per namespace before recording row in `overflow_rows`.
@@ -1442,7 +1442,7 @@ impl SegmentFstIndex {
     /// (inline AND Merkle-offloaded) holds an uppercase-expanding character, or whether an
     /// offloaded payload was skipped. Segment writers OR this into
     /// `SegmentZoneMap.has_upper_case_expansion`, because ingest clears offloaded payloads from
-    /// the spans a segment is built from (TRA-81).
+    /// the spans a segment is built from.
     pub fn build_bytes_with_handle_workers_flagged(
         seg_id: u64,
         spans: &[&Span],
@@ -3221,7 +3221,7 @@ impl SegmentFstIndex {
         }
     }
 
-    /// 100% mathematically sound substring candidate lookup (`SEARCH_TEXT` / `CONTAINS` / `ILIKE`).
+    /// exact substring candidate lookup (`SEARCH_TEXT` / `CONTAINS` / `ILIKE`).
     ///
     /// - Returns `Ok(None)` when `needle` is empty, `< 3` bytes, or non-ASCII (caller falls back to
     ///   full segment scan — guarantees 0 false negatives for Unicode case-folding & 1–2B needles).
@@ -3238,7 +3238,7 @@ impl SegmentFstIndex {
     }
 
     /// Zero-false-positive exact whole-word lookup (`NS_CORE_WORD` / `NS_ATTR_WORD`) for a single
-    /// pure ASCII `[a-z0-9_]` word (`2..=MAX_WORD_LEN`). Every returned `row_idx` is 100% mathematically
+    /// pure ASCII `[a-z0-9_]` word (`2..=MAX_WORD_LEN`). Every returned `row_idx` is soundly
     /// verified to contain `word` (allowing `SEARCH_TEXT('<word>')` to skip Merkle decompression!).
     /// Returns `Ok((None, stats))` if `word` is not a single eligible ASCII word.
     pub fn search_exact_word_rows(
@@ -3326,7 +3326,7 @@ impl SegmentFstIndex {
         Ok((Some(acc), stats))
     }
 
-    /// 100% mathematically sound substring candidate lookup returning `(exact_trigram_rows, overflow_rows)`
+    /// exact substring candidate lookup returning `(exact_trigram_rows, overflow_rows)`
     /// separately so unordered `LIMIT K` queries can scan exact trigram hits FIRST before ever hydrating
     /// multi-MB overflow spans!
     #[allow(clippy::type_complexity)]
@@ -3785,7 +3785,7 @@ struct TidxBuilder {
     folded_scratch: Vec<u8>,
     /// `true` once any text fed into this index holds a character whose uppercase mapping
     /// expands or crosses the ASCII boundary, or once an offloaded payload was skipped (a later
-    /// `rebuild-fst` may index it). Feeds `SegmentZoneMap.has_upper_case_expansion` (TRA-81).
+    /// `rebuild-fst` may index it). Feeds `SegmentZoneMap.has_upper_case_expansion`.
     upper_case_expansion: bool,
 }
 
@@ -4584,7 +4584,7 @@ fn feed_text_into_maps(
         }
         // Index the leading UTF-8-aligned, word-boundary-trimmed prefix so Pass-0 exact word
         // lookups still hit early tokens in oversized fields while `overflowed = true` guarantees
-        // 100% mathematical soundness (0 false negatives for tail tokens!).
+        // soundlyematical soundness (0 false negatives for tail tokens!).
         let mut end = rem.min(text.len());
         while end > 0 && !text.is_char_boundary(end) {
             end -= 1;

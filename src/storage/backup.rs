@@ -1248,7 +1248,7 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
 #[cfg(test)]
 thread_local! {
     /// Runs once on the copying thread after the first file is published under the
-    /// destination and before `BACKUP_MANIFEST.json` exists (`TRA-242` checks 1-4 and 6).
+    /// destination and before `BACKUP_MANIFEST.json` exists ( checks 1-4 and 6).
     static COPY_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }

@@ -563,7 +563,7 @@ pub struct ShuffleExchange {
     pub read_timeout: Duration,
     pub fwd_headers: Vec<(String, String)>,
     /// Optional per-shard `X-TrajectDB-Exclude-Migrated-To` header keyed by shard ordinal
-    /// in `shard_endpoints` (`TRA-18`). It is sent with that shard's shuffle requests so an
+    /// in `shard_endpoints`. It is sent with that shard's shuffle requests so an
     /// unpruned source shard (during `PRUNING`, or after commit with `prune_source: false`)
     /// filters migrated traces out of its rows for cross-shard shuffle JOINs and
     /// `users`/`conversations` rollups, on the shard query paths that apply the filter.
@@ -596,7 +596,7 @@ impl ShuffleExchange {
         }
     }
 
-    /// Configure per-shard rebalance exclusion headers keyed by `shard_endpoints` index (`TRA-18`).
+    /// Configure per-shard rebalance exclusion headers keyed by `shard_endpoints` index.
     pub fn with_per_shard_exclude_headers(mut self, headers: HashMap<usize, String>) -> Self {
         self.per_shard_exclude_headers = headers;
         self

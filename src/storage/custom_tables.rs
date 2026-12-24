@@ -436,7 +436,7 @@ static V2_CHAR_LENS_COLD_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static DICT_SIMD_CONTAINS_CS_HITS: AtomicU64 = AtomicU64::new(0);
 
-/// High-throughput flat-buffer case-sensitive substring scanner (`Q20`–`Q23`!):
+/// High-throughput flat-buffer case-sensitive substring scanner:
 /// Scans a contiguous `haystack` ONCE using AVX2 32-byte dual-rare-anchor vector comparisons on
 /// x86_64 (or 8-byte SWAR on non-AVX2 platforms), invoking `on_pos(offset)` for every exact match.
 #[inline]
@@ -5652,7 +5652,7 @@ impl FlatIntCountMap {
 }
 
 /// Compact 16-byte-per-slot open-addressed `(i64, u32) -> u32` frequency table for high-cardinality
-/// 2-column `(Int64, DictStr/Bool)` `GROUP BY` + `COUNT(*)` (e.g. ClickBench `Q15`).
+/// 2-column `(Int64, DictStr/Bool)` `GROUP BY` + `COUNT(*)`.
 /// `count == 0` = empty; `code == u32::MAX` represents SQL `NULL` on the second key.
 #[derive(Clone, Copy)]
 struct FlatIntDictCountSlot {
@@ -5771,7 +5771,7 @@ fn ct_hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 /// Compact 16-byte-per-slot open-addressed hash set of `(i64, i64)` pairs for zero-skew
-/// disjoint `(group_key, uid)` `COUNT(DISTINCT i64)` (`Q8`, `Q9`, `Q10`, `Q13`!).
+/// disjoint `(group_key, uid)` `COUNT(DISTINCT i64)`.
 /// Uses `k1 == i64::MIN` as the empty-slot sentinel and stores pairs with `k1 == i64::MIN`
 /// losslessly in an auxiliary `Option<FlatI64Set>`.
 #[derive(Clone, Copy)]
@@ -5922,7 +5922,7 @@ impl FlatPairSet {
 }
 
 /// Arena-backed open-addressed hash map keyed by `&[u8]` with ZERO per-string heap allocations
-/// (ClickBench `Q33`, `Q34`, `Q36`, `Q37`, `Q38`, `Q28`!).
+/// .
 /// `off == u32::MAX` denotes an empty slot; `hash` filters 99.9999% of probes without touching `arena`.
 struct ArenaStrSlot<V> {
     hash: u64,
@@ -6101,7 +6101,7 @@ impl<V: Default> FlatArenaStrMap<V> {
 }
 
 /// Compact 32-shard partition for multi-segment `GROUP BY str_col` + `COUNT(DISTINCT Int64)`
-/// (`ClickBench Q10`, `Q13`!): stores each distinct string ONCE in `str_ids` (`FlatArenaStrMap<u32>`),
+/// : stores each distinct string ONCE in `str_ids` (`FlatArenaStrMap<u32>`),
 /// deduplicates `(str_id, uid)` in a 16-byte-per-slot integer `FlatPairSet` (ZERO duplicated string
 /// bytes per pair!), and maintains per-shard exact counts in `str_counts: Vec<u64>`.
 struct FlatArenaStrPairShard {
@@ -6153,7 +6153,7 @@ impl FlatArenaStrPairShard {
 }
 
 /// Unboxed 32-byte `Copy` numeric accumulator stored in a contiguous flat arena for high-cardinality
-/// 2-column integer/packed `GROUP BY` (`Q30`, `Q31`, `Q32`, `Q40`, `Q41`) — ZERO per-group `Vec` allocs!
+/// 2-column integer/packed `GROUP BY` — ZERO per-group `Vec` allocs!
 /// Bit 63 of `count_flags` stores `has_float`; bits `0..63` store `count` (fits 2 per 64-byte cache line!).
 #[derive(Clone, Copy)]
 struct InlineNumAcc {
@@ -6601,7 +6601,7 @@ impl FlatPairArenaMap {
     }
 }
 
-/// Unboxed 16-byte-per-slot `i64` -> contiguous `InlineNumAcc` arena map (`Q27`, `Q09`!) —
+/// Unboxed 16-byte-per-slot `i64` -> contiguous `InlineNumAcc` arena map
 /// ZERO per-group `Vec` allocations and `usize::MAX` empty sentinel (never overflows!).
 #[derive(Clone, Copy)]
 struct FlatIntInlineSlot {
@@ -6734,7 +6734,7 @@ impl FlatIntInlineMap {
     }
 }
 
-/// Compact unboxed accumulator kind for multi-segment Shape E (`Q28`, `Q21`!): supports all
+/// Compact unboxed accumulator kind for multi-segment Shape E: supports all
 /// `InlineAggKind` numeric/byte-len ops PLUS `MinStr` / `MaxStr` without `CtGlobalAcc` boxing!
 #[derive(Clone, Copy)]
 enum InlineMixedKind {
@@ -6910,7 +6910,7 @@ impl CachedDictCodeBlockReader {
 }
 
 /// Compact 64-byte (1-cache-line) open-addressed slot for `(0..=3 i64, 1..=2 &[u8]) -> u64`
-/// `COUNT(*)` aggregation (`ClickBench Q39`, non-dict `Q18`, `Q16`, `Q14`!) with ZERO per-group
+/// `COUNT(*)` aggregation with ZERO per-group
 /// heap allocations (all string keys live inside one contiguous `arena: Vec<u8>`!).
 /// - `hash == 0` is the empty sentinel; occupied slots store `h | 1`.
 /// - `nulls` bitmask: bits `0..3` for `ints[0..3]`, bits `3..5` for `s0`/`s1`.
@@ -7227,8 +7227,8 @@ impl FlatMultiIntStrCountMap {
     }
 }
 
-/// Unboxed 3-key tuple `(i64, i64, u32, nulls)` for ClickBench `Q18`
-/// (`GROUP BY UserID, EXTRACT(MINUTE FROM EventTime), SearchPhrase` -> ZERO heap key allocs!).
+/// Unboxed 3-key tuple `(i64, i64, u32, nulls)` for columnar
+/// (`GROUP BY UserID, EXTRACT(MINUTE FROM EventTime), query_text` -> ZERO heap key allocs!).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PackedTripleKey {
     k0: i64,
@@ -7285,7 +7285,7 @@ impl CompiledRegexpReplace {
         })
     }
 
-    /// Lazy per-dictionary-code memo for a dictionary-encoded block (`TRA-67`), or `None` when
+    /// Lazy per-dictionary-code memo for a dictionary-encoded block, or `None` when
     /// the view has no dictionary, the zero-copy URL-domain shortcut applies, or the dictionary
     /// exceeds 65,536 entries or a 16 MiB worst-case bound on retained results.
     fn dict_memo(&self, view: &CtBlockView<'_>) -> Option<RegexpDictMemo> {
@@ -7307,7 +7307,7 @@ impl CompiledRegexpReplace {
     }
 
     /// Apply replacement to `b`, returning either a zero-copy slice of `b` or a slice of `scratch`.
-    /// Uses the shared PikeVM `LinearRegex::replace_into` evaluator (`TRA-67`) with
+    /// Uses the shared PikeVM `LinearRegex::replace_into` evaluator with
     /// `replace_all = false`, so each value costs one `find_captures_from` pass (see its cost
     /// note), giving exact leftmost-greedy/lazy capture groups and full `\0`-`\9`, `$0`-`$9`,
     /// `${N}` expansion identical to the row evaluator.
@@ -7415,7 +7415,7 @@ fn epoch_i64_to_i64_ns(v: i64) -> i64 {
 }
 
 /// Extract minute-of-hour (`0..=59`) from a signed untyped integer Unix timestamp (sec/ms/ns),
-/// aligned with `DATE_TRUNC` and `EXTRACT` (`TRA-10`).
+/// aligned with `DATE_TRUNC` and `EXTRACT`.
 #[inline(always)]
 fn epoch_i64_to_minute_of_hour(v: i64) -> i64 {
     let abs = v.unsigned_abs();
@@ -8744,7 +8744,7 @@ impl CustomColType {
         self.coerce_value(val)
     }
 
-    /// TRA-308: an `Array`, `Tuple` or `Map` value (also nested, or wrapped in `Nullable` /
+    /// an `Array`, `Tuple` or `Map` value (also nested, or wrapped in `Nullable` /
     /// `LowCardinality`) that arrives as a string is stored as an array/object only when the
     /// string is JSON text of that shape (`coerce_value` decodes it). Any other string would be
     /// kept as a plain string, so this returns a description of the expected shape for the
@@ -10941,7 +10941,7 @@ impl ZoneMapRange {
 }
 
 /// Compact semi-join integer key set with O(1) `[min, max]` range check and an
-/// L1-friendly dense bitset for bounded integer key ranges (e.g. TPC-H keys).
+/// L1-friendly dense bitset for bounded integer key ranges (e.g. relational keys).
 #[derive(Debug, Clone)]
 pub struct CtIntSet {
     set: Arc<CtFastHashSet<i64>>,
@@ -11092,7 +11092,7 @@ impl CtStrSet {
     }
 }
 
-/// Strictly-exact compact distinct string key set for `.ctidx`-driven semi-joins (`Q84–Q92`).
+/// Strictly-exact compact distinct string key set for `.ctidx`-driven semi-joins.
 ///
 /// Stores 32-byte strictly lowercase `[0-9a-f]` keys (e.g., W3C/OTel `TraceId`) directly as
 /// zero-allocation `u128` values, and all other byte strings (including uppercase `[A-F]` hex!)
@@ -11356,23 +11356,23 @@ pub enum CustomGroupKey {
     /// where integer values are always Unix nanoseconds (never rescaled for `|v| < 1e13`)
     /// while preserving `.ctidx` minute-histogram pushdown.
     TimeBucketMinuteRawNs(String),
-    /// Minute-of-hour (`0..=59`) from timestamp column (`Q18`: `EXTRACT(MINUTE FROM EventTime)`
+    /// Minute-of-hour (`0..=59`) from timestamp column ( `EXTRACT(MINUTE FROM EventTime)`
     /// / `toMinute(EventTime)` -> `JsonValue::Int(0..=59)`).
     ExtractMinute(String),
     /// Hour-of-day (`0..=23`) from auto-scaled timestamp column (`toHour(col)` /
     /// `EXTRACT(HOUR FROM col)` -> `JsonValue::Int(0..=23)`).
     ExtractHour(String),
-    /// Hour-of-day (`0..=23`) from Unix microsecond integer column (`JSONBench Q3`:
+    /// Hour-of-day (`0..=23`) from Unix microsecond integer column (`JSON analytical:
     /// `toHour(fromUnixTimestamp64Micro(data.time_us))` -> `us.div_euclid(1_000_000).rem_euclid(86_400) / 3_600`).
     ExtractHourMicro(String),
-    /// Constant integer group key (`Q34`: `SELECT 1, URL, COUNT(*) ... GROUP BY 1, URL`).
+    /// Constant integer group key ( `SELECT 1, URL, COUNT(*)... GROUP BY 1, URL`).
     ConstInt(i64),
     /// Constant string group key.
     ConstStr(String),
-    /// Integer column plus signed constant offset (`Q35`: `ClientIP - 1` -> `IntAddConst("ClientIP", -1)`).
+    /// Integer column plus signed constant offset ( `ClientIP - 1` -> `IntAddConst("ClientIP", -1)`).
     IntAddConst(String, i64),
     /// Conditional string key when ALL `(col == val)` integer equality conditions hold, else `else_val`
-    /// (`Q39`: `CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END`).
+    /// ( `CASE WHEN (engine_id = 0 AND category_id = 0) THEN Referer ELSE '' END`).
     CaseWhenIntEqAnd {
         conds: Vec<(String, i64)>,
         then_col: String,
@@ -11393,7 +11393,7 @@ pub enum CustomGroupKey {
         then_col: String,
         else_val: String,
     },
-    /// Regex replacement on a string column (`Q28`: `REGEXP_REPLACE(Referer, pat, repl)`),
+    /// Regex replacement on a string column ( `REGEXP_REPLACE(Referer, pat, repl)`),
     /// compiled ONCE per query/segment with an O(N) zero-alloc URL-domain fast path; other
     /// literal patterns get the row evaluator's results, computed once per dictionary entry
     /// on dictionary-encoded blocks.
@@ -11462,7 +11462,7 @@ impl CustomGroupKey {
 }
 
 /// Exact ASCII `[a-z0-9]+` text-search predicate pushed down into `.ctseg` columnar scans
-/// (SearchBench M1/M2: `hasToken`, `hasAllTokens`, `hasAnyTokens`, `matchPhrase`,
+/// (full-text M1/M2: `hasToken`, `hasAllTokens`, `hasAnyTokens`, `matchPhrase`,
 /// `matchProximity`, token prefix/suffix/infix/regex/fuzzy, and case-insensitive substring).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CtTextPred {
@@ -12297,7 +12297,7 @@ fn validate_datetime64_iso_range(col_name: &str, prec: u8, t: &str) -> Result<()
 
 impl CustomColDef {
 
-    /// TRA-308: refuse a caller-supplied string that an `Array`, `Tuple` or `Map` column would
+    /// refuse a caller-supplied string that an `Array`, `Tuple` or `Map` column would
     /// otherwise store as a plain string (anything that is not JSON text of the column's shape).
     /// Only values written by the caller are checked; schema defaults keep the read-time coercion.
     pub fn reject_undecodable_container_text(&self, value: &JsonValue) -> Result<()> {
@@ -14144,7 +14144,7 @@ impl StagedCustomTableRefresh {
     }
 }
 
-/// Map a Raft step ordinal loaded from `manifest.json` or a table WAL frame (`TRA-405`).
+/// Map a Raft step ordinal loaded from `manifest.json` or a table WAL frame.
 ///
 /// Current builds number steps `statement * 1024 + action`, so every step they persist is at
 /// least 1025. A persisted step in `1..1024` was written by an older build that numbered each
@@ -14238,9 +14238,9 @@ struct TableManifest {
     /// (or on an empty table). Omitted from JSON when `false` so level-1 / earlier-release
     /// manifests stay byte-identical and load conservatively as `false`.
     clean_deduped_level2: bool,
-    /// Highest Multi-Raft log index durably applied per `shard_id` to this table (`TRA-63`).
+    /// Highest Multi-Raft log index durably applied per `shard_id` to this table.
     applied_raft_indices: BTreeMap<u32, u64>,
-    /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this table (`TRA-396`).
+    /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this table.
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
     /// Recently applied idempotent operation IDs `(op_id, row_count)` durably recorded with rows.
     applied_op_ids: Vec<(String, usize)>,
@@ -15153,9 +15153,9 @@ pub struct CustomTableStore {
     /// level-2 coercion of evolved columns ahead of its peers.
     shard_apply_levels: RwLock<BTreeMap<u32, u32>>,
     tables: ct_registry::Registry,
-    /// `tables.write_count()` covered by the last object-store publish (`TRA-392`).
+    /// `tables.write_count` covered by the last object-store publish.
     published_writes: AtomicU64,
-    /// Tables whose `catalog.json` entry failed schema parsing on open (`TRA-40`): kept
+    /// Tables whose `catalog.json` entry failed schema parsing on open: kept
     /// unavailable (preserving healthy tables) while blocking `CREATE TABLE [IF NOT EXISTS]`
     /// from overwriting their on-disk directory / `.wal` and preserving their raw catalog JSON.
     corrupt_unavailable_tables: RwLock<HashMap<String, (String, JsonValue)>>,
@@ -15166,7 +15166,7 @@ pub struct CustomTableStore {
     held_rename_sources: RwLock<HashMap<String, String>>,
 }
 
-/// Calendar-aware custom-table TTL interval (`TRA-9`): fixed-duration units (`SECOND`..`WEEK`)
+/// Calendar-aware custom-table TTL interval: fixed-duration units (`SECOND`..`WEEK`)
 /// use exact nanosecond offsets; `MONTH` and `YEAR` use exact UTC calendar month arithmetic with
 /// end-of-month day clamping (matching ClickHouse `addMonths` / `INTERVAL N MONTH|YEAR`).
 #[derive(Clone, Copy, Debug)]
@@ -15261,7 +15261,7 @@ struct CustomTableTtlDeleteRule {
     where_cols: Vec<String>,
 }
 
-/// Validated custom-table TTL policy parsed as a comma-separated list of rules (`TRA-9`).
+/// Validated custom-table TTL policy parsed as a comma-separated list of rules.
 /// Only `DELETE [WHERE <expr>]` rules are accepted and enforced on explicit compaction;
 /// unsupported storage-movement / recompression / `GROUP BY` actions are rejected at DDL time.
 pub(crate) struct CustomTableTtlPlan {
@@ -15469,7 +15469,7 @@ fn validate_ttl_where_expr_ast(
                 return Ok(());
             }
             // Match exact bare column or JSON/Dynamic/Variant/Map dot-path `<json_col>.<field...>`.
-            // Explicitly reject table-qualified `<table>.<col>` names (`TRA-9`), because standalone
+            // Explicitly reject table-qualified `<table>.<col>` names, because standalone
             // TTL evaluation binds bare column names in RowMap and qualified names would evaluate as NULL.
             let matched = schema
                 .columns
@@ -15623,7 +15623,7 @@ fn parse_ttl_where_expr(
 
 /// Strictly parse and validate a ClickHouse-style custom-table `TTL` clause into a
 /// [`CustomTableTtlPlan`]. Fails closed at DDL time on unknown columns, malformed intervals,
-/// `GROUP BY` aggregation TTLs, or invalid `DELETE WHERE` expressions (`TRA-9`).
+/// `GROUP BY` aggregation TTLs, or invalid `DELETE WHERE` expressions.
 pub(crate) fn parse_and_validate_custom_table_ttl(
     ttl_expr: &str,
     schema: &CustomTableSchema,
@@ -15940,7 +15940,7 @@ impl CustomTableStore {
         let has_master = key_ring.as_ref().is_some_and(|k| k.has_master_key());
         let catalog_path = root_dir.join("catalog.json");
         let catalog_log = super::catalog_log::CatalogLog::new(&root_dir, "tables");
-        // Fail closed on any catalog.json corruption or I/O error (`TRA-40`): never silently
+        // Fail closed on any catalog.json corruption or I/O error: never silently
         // quarantine the catalog and open with 0 tables. Use `symlink_metadata` so `EACCES`
         // propagates instead of being masked by `Path::exists()`.
         let (mut entries, mut unavailable_entries) = if path_exists_checked(&catalog_path)? {
@@ -15979,7 +15979,7 @@ impl CustomTableStore {
 
             // Replay per-table WAL first so any WAL-committed bulk `.ctseg` segments
             // whose manifest write did not complete before a crash are recovered
-            // BEFORE `load_table_segments` sweeps unreferenced orphan files (`TRA-40`).
+            // BEFORE `load_table_segments` sweeps unreferenced orphan files.
             // Fail closed on ANY WAL replay error (mid-file corruption, bad opcode, decode error,
             // crypto error, or I/O error): never quarantine `.wal` or drop acknowledged rows.
             let (
@@ -16037,7 +16037,7 @@ impl CustomTableStore {
                 flushed_through_seq = flushed_through_seq.max(seg.next_write_seq);
             }
 
-            // Backward compatibility with legacy v0.9 `.snap` files (fail closed on error, `TRA-40`).
+            // Backward compatibility with legacy v0.9 `.snap` files (fail closed on error).
             let (legacy_snap_rows, snap_next_seq, had_snap) = if path_exists_checked(&snap_path)? {
                 let (rows, nseq) = read_snapshot_file(&snap_path)?;
                 (rows, nseq, true)
@@ -16201,7 +16201,7 @@ impl CustomTableStore {
 
     /// Require an active master `KeyRing` for `ColumnEncryption::NamedKey` columns on `create_table`
     /// and `add_column` so `TrajectDb` callers cannot create tables referencing unpersisted
-    /// vault-only named keys (`TRA-16`).
+    /// vault-only named keys.
     pub(crate) fn set_require_master_for_named_keys(&self, require: bool) {
         self.require_master_for_named_keys
             .store(require, AtomicOrdering::Release);
@@ -16256,7 +16256,7 @@ impl CustomTableStore {
         self.mounted_epoch.load(AtomicOrdering::Acquire)
     }
 
-    /// Count of table state changes since open (`TRA-392`): inserts, mutations, DDL, flushes
+    /// Count of table state changes since open: inserts, mutations, DDL, flushes
     /// and compactions. A change is counted only once it is visible to readers of the store.
     pub fn write_generation(&self) -> u64 {
         self.tables.write_count()
@@ -16264,7 +16264,7 @@ impl CustomTableStore {
 
     /// Whether a table changed after the last object-store publish recorded with
     /// [`Self::mark_published_generation`]. Custom-table writes go to per-table WALs, not the
-    /// span WAL, so an object-store primary uses this to know a publish is due (`TRA-392`).
+    /// span WAL, so an object-store primary uses this to know a publish is due.
     pub fn has_unpublished_writes(&self) -> bool {
         self.write_generation() > self.published_writes.load(AtomicOrdering::Acquire)
     }
@@ -16276,7 +16276,7 @@ impl CustomTableStore {
             .fetch_max(generation, AtomicOrdering::AcqRel);
     }
 
-    /// At open, count one unpublished change when any local table exists (`TRA-392`). A table
+    /// At open, count one unpublished change when any local table exists. A table
     /// created, or a segment written, before a restart may never have been published, and only
     /// rows replayed into a memtable are counted otherwise. The next object-store publish
     /// covers it, so this costs at most one publish per restart.
@@ -16519,7 +16519,7 @@ impl CustomTableStore {
     }
 
     /// [`Self::publish_to_object_store_without_latest`] that also returns the
-    /// [`Self::write_generation`] the manifest covers (`TRA-392`): `Some(g)` when every table
+    /// [`Self::write_generation`] the manifest covers: `Some(g)` when every table
     /// change counted up to `g` is in the manifest, `None` when a write that arrived after the
     /// memtable flush is still only in a memtable. Pass `g` to
     /// [`Self::mark_published_generation`] once the manifest is committed.
@@ -17878,7 +17878,7 @@ impl CustomTableStore {
             )));
         }
         // Refuse `CREATE TABLE [IF NOT EXISTS]` for any table marked unavailable due to a
-        // corrupt `catalog.json` entry so existing on-disk segments/WAL can NEVER be wiped (`TRA-40`)!
+        // corrupt `catalog.json` entry so existing on-disk segments/WAL can NEVER be wiped!
         if let Ok(unavail) = self.corrupt_unavailable_tables.read()
             && let Some((reason, _)) = unavail.get(&schema.name.to_ascii_lowercase())
         {
@@ -17904,7 +17904,7 @@ impl CustomTableStore {
         //   embedder using `KeyRing::new_named_vault_only()` (checked below by
         //   `validate_schema_write_keys`). SQL DDL (`CREATE TABLE` / `ALTER TABLE ADD COLUMN`)
         //   additionally enforces `db.has_key_ring()` (master key) so SQL-created tables never
-        //   depend on ephemeral keys (`TRA-16`).
+        //   depend on ephemeral keys.
         if schema.columns.iter().any(|c| c.encryption.is_some()) {
             let kr_opt = self.key_ring_clone();
             let Some(ref kr) = kr_opt else {
@@ -18208,7 +18208,7 @@ impl CustomTableStore {
         Some((state.schema.database_name().to_string(), cols))
     }
 
-    /// TRA-308: reject caller rows whose `Array`/`Tuple`/`Map` strings are not JSON text of the
+    /// reject caller rows whose `Array`/`Tuple`/`Map` strings are not JSON text of the
     /// column's shape, before the rows are proposed to Raft (the apply path keeps the legacy
     /// coercion). The name resolves like an insert (exact, then ASCII case-insensitive); an
     /// unknown table is left to the insert itself to report.
@@ -18231,7 +18231,7 @@ impl CustomTableStore {
         Ok(())
     }
 
-    /// TRA-238: reject caller rows whose value for a `Vector(N)` column is not exactly `N` finite
+    /// reject caller rows whose value for a `Vector(N)` column is not exactly `N` finite
     /// numbers (the insert check), before an `UPDATE` is proposed to Raft. A committed entry keeps
     /// the permissive coercion when it is applied (`normalize_mutated_row`), so this leader-side
     /// check is where such an update is refused on Multi-Raft shards. Values for columns of other
@@ -18918,7 +18918,7 @@ impl CustomTableStore {
     ///
     /// - Phase 1 acquires the table write lock to validate inputs, flush any non-empty memtable
     ///   (ensuring `flushed_through_seq` never advances past unflushed WAL rows on crash recovery,
-    ///   `TRA-37`), and reserve `(seg_id, start_seq, end_seq)`.
+    ///   ), and reserve `(seg_id, start_seq, end_seq)`.
     /// - Phase 2 runs lock-free: sorts by `schema.order_by`, permutes & encodes all columns using
     ///   exact native `.ctseg` V2 typed codecs (BP128/ALP/Dict-FDBP/Tiled-Zstd), computes exact
     ///   zone maps & PGM index on `order_by[0]`, and atomically writes `<seg_id>.ctseg` (+ sidecars).
@@ -19328,7 +19328,7 @@ impl CustomTableStore {
         let kr = self.key_ring_clone();
 
         // Phase 1: Acquire the named table writer to validate, flush any buffered memtable rows
-        // (`TRA-37`), and reserve `(seg_id, write_seq)`.
+        // , and reserve `(seg_id, write_seq)`.
         let (actual_table, schema, seg_id, start_seq, end_seq, table_dir, profile, col_map_indices) = {
             let lease = self.tables.lease(table, true)?;
             let _publish_guard = self
@@ -19394,7 +19394,7 @@ impl CustomTableStore {
                 mapped.push(ci);
             }
 
-            // TRA-37: Flush any buffered memtable rows BEFORE reserving `(seg_id, start_seq, end_seq)`
+            // Flush any buffered memtable rows BEFORE reserving `(seg_id, start_seq, end_seq)`
             // so no `.ctseg` is ever registered with `next_write_seq` above an unflushed WAL/memtable
             // row (which crash recovery would otherwise skip on reopen).
             if !state.memtable.is_empty() {
@@ -19518,8 +19518,8 @@ impl CustomTableStore {
                 .collect();
 
             // Fast contiguous order-preserving `u64` tuple sort when `1..=5` `order_by` columns
-            // are non-null `Int64` or cleanly parsed temporal strings (e.g. `(CounterID, EventDate,
-            // UserID, EventTime, WatchID)`): avoids O(N log N) random column-array indirection,
+            // are non-null `Int64` or cleanly parsed temporal strings (e.g. `(tenant_id, EventDate,
+            // UserID, EventTime, item_id)`): avoids O(N log N) random column-array indirection,
             // enum dispatch, and repeated `epoch_i64_to_ns` calls while preserving exact row-index
             // tie-breaking! Gated off when temporal legacy mode is active on a temporal sort key.
             let allow_fast_packed = !legacy_ct_temporal_apply()
@@ -20899,7 +20899,7 @@ impl CustomTableStore {
     /// file moves did not finish holds a table (see `maybe_checkpoint_catalog`). As in
     /// `checkpoint_catalog_after_delta`, an error is only logged during replicated or Multi-Raft
     /// log apply: the record is already durable and later checkpoints fold it. The records are
-    /// folded under the DDL gate ([`Self::fold_catalog`], `TRA-283`), so this does not wait for
+    /// folded under the DDL gate ([`Self::fold_catalog`]), so this does not wait for
     /// a long OPTIMIZE or scan of another table.
     fn checkpoint_catalog_after_flush_record(&self) -> Result<()> {
         let checkpoint = || -> Result<()> {
@@ -21296,7 +21296,7 @@ impl CustomTableStore {
     }
 
     /// Estimate post-zone-map `(active_segs, active_rows)` under a brief read lock so lightweight
-    /// point/zone-map-pruned queries (`< 8` active segments, e.g. `Q19`, `Q36–Q42`) completely
+    /// point/zone-map-pruned queries (`< 8` active segments) completely
     /// bypass [`CtHeavyScanGate`] and finish in milliseconds without queuing behind full scans.
     fn heavy_active_seg_rows(&self, table: &str, preds: &[CtColPred]) -> Option<(usize, u64)> {
         if in_heavy_scan_gate() {
@@ -21334,7 +21334,7 @@ impl CustomTableStore {
     }
 
     /// Return `true` when an unfiltered, ungrouped aggregate can be answered in O(1) strictly from
-    /// segment footers / `CTS1` integer stats (`Q00/Q02/Q03/Q06/Q29`) without scanning blocks.
+    /// segment footers / `CTS1` integer stats without scanning blocks.
     fn can_bypass_gate_metadata_only(
         &self,
         table: &str,
@@ -22424,7 +22424,7 @@ impl CustomTableStore {
             }
         });
 
-        // Upgrade 2 (Invention 4): O(1) Lex-Sorted `DictStrFdbp` Multi-Segment Top-K (`Q25`!):
+        // Upgrade 2: O(1) Lex-Sorted `DictStrFdbp` Multi-Segment Top-K:
         // When ONLY `order_col` is projected, `preds` only reference `order_col` (or are empty),
         // `memtable` is empty, and all candidate segments encode `order_col` as lex-sorted
         // `DictStrFdbp`, K-way merge per-segment dictionaries in RAM and SIMD-count ONLY the
@@ -22551,11 +22551,11 @@ impl CustomTableStore {
         // ascending by `order_col` on all surviving rows:
         // - Case 1: `order_col == schema.order_by[0]` (case-insensitive)
         // - Case 2: `order_col == schema.order_by[1]` AND `preds` pins `schema.order_by[0]`
-        //   with an exact `EqStr` / non-NaN `EqNum` (e.g., `ServiceName = 'cart'` in Q73/Q68/Q72).
+        //   with an exact `EqStr` / non-NaN `EqNum` (e.g., `ServiceName = 'cart'` in).
         // At apply level 2 (`order_temporal_v2`), per-segment eligibility is further gated by
         // `seg_ord_col_is_level2_monotonic` (requiring `CanonicalNs` or single-tier non-negative
         // `RawTicks`) plus an adjacent-row boundary tie check on `CanonicalNs` so raw tie-break
-        // ordering is never truncated while keeping Q73 sorted-tail tile pruning intact.
+        // ordering is never truncated while keeping sorted-tail tile pruning intact.
         let sorted_tail_pin_col_idx: Option<Option<usize>> = if state.clean_deduped_for_current_level()
             && !state.schema.order_by.is_empty()
         {
@@ -22664,7 +22664,7 @@ impl CustomTableStore {
                 shared_thresh,
                 (target_heap.len() >= limit).then(|| &target_heap.peek().unwrap().key),
             );
-            // V4 Fused Single-Pass Contiguous `decoded_tile_bytes()` Top-K Fast Path (`Q25` fallback):
+            // V4 Fused Single-Pass Contiguous `decoded_tile_bytes` Top-K Fast Path:
             // When `order_col` is a non-temporal `TiledZstdStr`/`ChunkedStr`/`PlainStr` and all
             // predicates target ONLY `order_col`, scan each tile ONCE with zero Phase-1 `Vec<usize>`
             // (saves 96 MB!) and compare 8-byte BE prefix + raw `&[u8]` BEFORE `std::str::from_utf8`!
@@ -24163,7 +24163,7 @@ impl CustomTableStore {
             Ok(())
         };
 
-        // Zone-map-sorted bounded-wave Top-K with dict-trigram `LIKE` (`Q23`, `Q24`, `Q25`, `Q26`):
+        // Zone-map-sorted bounded-wave Top-K with dict-trigram `LIKE`:
         // visits `candidate_segs` (already sorted by `order_col` zone map) in bounded parallel waves,
         // prunes remaining segments with ZERO disk I/O once `seg.zone_map` exceeds the shared cutoff,
         // uses `trigram_candidate_chunk_mask` + L1 bitset for `DictStrFdbp` `LIKE`, retains per-segment
@@ -24194,10 +24194,10 @@ impl CustomTableStore {
                 &mut pruned_segs,
             )?;
 
-        // Parallel multi-segment scan when `order_col` is unsorted across segments (`Q23`, `Q24`, `Q25`):
+        // Parallel multi-segment scan when `order_col` is unsorted across segments:
         // Probe `candidate_segs[0]` (best zone-map bound!) first so:
         // 1. Disjoint time-partitioned tables immediately early-stop & prune all older segments with 0 I/O!
-        // 2. Overlapping ClickBench tables immediately seed `shared_i64`/`shared_ns` BEFORE fanning out
+        // 2. Overlapping columnar tables immediately seed `shared_i64`/`shared_ns` BEFORE fanning out
         //    the remaining `candidate_segs[1..]` across all CPU cores!
         if global_bp128_done {
             // Handled end-to-end by global cross-segment block-bound Top-K above.
@@ -24547,7 +24547,7 @@ impl CustomTableStore {
     }
 
     /// Generalized multi-column zero-`RowMap` Top-K pushdown scan (`ORDER BY c1 [ASC|DESC] [NULLS FIRST|LAST], ... LIMIT k`,
-    /// e.g. ClickBench `Q26`: `ORDER BY EventTime, SearchPhrase LIMIT 10`).
+    /// e.g. columnar `ORDER BY EventTime, query_text LIMIT 10`).
     ///
     /// - Supports 1..=N ORDER BY columns with per-column `desc` and `nulls_first` (`None` = SQL default:
     ///   `NULLS FIRST` for `ASC`, `NULLS LAST` for `DESC`, matching [`Self::read_rows_filtered_topk`]).
@@ -24867,7 +24867,7 @@ impl CustomTableStore {
         });
 
         // O(1) Lex-Sorted `DictStrFdbp` Multi-Segment Top-K for single-column `ORDER BY` with
-        // explicit `NULLS FIRST`/`NULLS LAST` (`Q25` + `NULLS FIRST/LAST` variants!).
+        // explicit `NULLS FIRST`/`NULLS LAST` ( + `NULLS FIRST/LAST` variants!).
         if order_by.len() == 1
             && state.memtable.is_empty()
             && !candidate_segs.is_empty()
@@ -25879,9 +25879,9 @@ impl CustomTableStore {
             Ok(())
         };
 
-        // Parallel multi-segment Top-K scan when `order_by[0]` is unsorted across segments (`Q26`):
+        // Parallel multi-segment Top-K scan when `order_by[0]` is unsorted across segments:
         // Probe `candidate_segs[0]` first so disjoint time-partitioned segments prune with 0 I/O
-        // and overlapping ClickBench segments start parallel workers with a pre-tightened bound!
+        // and overlapping columnar segments start parallel workers with a pre-tightened bound!
         if total_cand_segs >= 2 && !ord0_is_primary_sorted {
             let mut rest_start = 0usize;
             let mut probed_seg0_idx: Option<usize> = None;
@@ -26557,7 +26557,7 @@ impl CustomTableStore {
 
     /// Same as [`Self::aggregate_columnar_fast_multi`] with optional pushed-down `ORDER BY + LIMIT`
     /// Top-K pruning (`CtAggTopK`) so high-cardinality `GROUP BY ... LIMIT 10` queries (e.g.
-    /// ClickBench `Q14`/`Q15`) extract top-K per radix partition BEFORE materializing `JsonValue`!
+    /// columnar) extract top-K per radix partition BEFORE materializing `JsonValue`!
     #[allow(clippy::type_complexity)]
     pub fn aggregate_columnar_fast_multi_topk(
         &self,
@@ -26581,7 +26581,7 @@ impl CustomTableStore {
 
     /// Same as [`Self::aggregate_columnar_fast_multi_topk`] with optional pushed-down numeric
     /// `HAVING` predicate (`CtAggHaving`) evaluated inside each parallel radix partition / shard
-    /// BEFORE `JsonValue` materialization (e.g. TPC-H Q18 `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`).
+    /// BEFORE `JsonValue` materialization (e.g. relational `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`).
     ///
     /// Returns `Ok(None)` safely whenever `having.is_some()` and the query shape does not
     /// natively push `having`, so callers never silently skip `HAVING` filtering.
@@ -26609,7 +26609,7 @@ impl CustomTableStore {
     }
 
     /// Same as [`Self::aggregate_columnar_fast_multi_topk_with_having`], plus an optional derived
-    /// `MAX - MIN` Top-K ordering hint (`CtAggSpanTopK`, e.g. `JSONBench Q5`:
+    /// `MAX - MIN` Top-K ordering hint (`CtAggSpanTopK`, e.g. `JSON analytical:
     /// `ORDER BY date_diff('milliseconds', min(fromUnixTimestamp64Micro(time_us)), max(...)) DESC LIMIT 3`)
     /// so each parallel 256-way radix partition extracts only its Top-K rows before `JsonValue` allocation!
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -26785,7 +26785,7 @@ impl CustomTableStore {
             }));
         };
 
-        // Ultra-fast O(1) metadata path for unfiltered ungrouped COUNT(*).
+        // Fast O(1) metadata path for unfiltered ungrouped COUNT(*).
         if having.is_none() && pred_plan.is_empty() && count_star_only {
             let total_rows = state.total_row_count() as u64;
             state
@@ -26800,7 +26800,7 @@ impl CustomTableStore {
             )]));
         }
 
-        // Ultra-fast O(num_segments + memtable) zone-map + `CTS1` metadata path for unfiltered
+        // Fast O(num_segments + memtable) zone-map + `CTS1` metadata path for unfiltered
         // ungrouped `COUNT(*)`, `COUNT(col)`, `MIN(col)`, `MAX(col)`, `SUM(col)`, `AVG(col)`,
         // `SUM(col +/- const)`, and `AVG(col +/- const)` (skips encrypted columns automatically
         // and ALWAYS executes AFTER `validate_table_read_access` + `verify_tde_access_on_segments`!).
@@ -26965,7 +26965,7 @@ impl CustomTableStore {
                 });
             if can_use_zonemap_o1 {
                 // Memoize per-column `(sum_i128, non_null_count)` across segments so 90x
-                // `SUM(ResolutionWidth + 0..89)` (`Q29`) sums segments ONCE per column!
+                // `SUM(width + 0..89)` sums segments ONCE per column!
                 let mut cts1_col_totals: HashMap<u32, (i128, u64)> = HashMap::new();
                 let mut get_cts1_col_total = |cid: u32| -> Option<(i128, u64)> {
                     if let Some(&cached) = cts1_col_totals.get(&cid) {
@@ -27398,7 +27398,7 @@ impl CustomTableStore {
             .map(|gc| col_idx_by_low[&gc.to_ascii_lowercase()])
             .collect();
 
-        // Zero-scan `.ctidx` pushdown for ungrouped `COUNT(*)` (`Q01–Q32`):
+        // Zero-scan `.ctidx` pushdown for ungrouped `COUNT(*)`:
         // - Tier-0 single-term / pure-text queries hit `count_matches` with 0 `.ctseg` reads!
         // - Hybrid queries (`ServiceName = ... AND hasToken(Body, ...) AND Timestamp BETWEEN ...`)
         //   intersect `.ctidx` `doc_ids` against ONLY residual columns on ONLY touched tiles
@@ -27431,7 +27431,7 @@ impl CustomTableStore {
                         let cnt = cplan.reader.count_matches(&cplan.query, None)?;
                         return Ok(Some((cnt, 0)));
                     }
-                    // V3 Breakthrough (Q31): 0-GET Tier-0 per-term facet histogram exact `COUNT(*)`
+                    // V3 Breakthrough: 0-GET Tier-0 per-term facet histogram exact `COUNT(*)`
                     // for `WHERE facet_col = 'literal' AND <single-term/hot-phrase text query>`!
                     if cplan.residual_preds.len() == 1
                         && let Some((fcol_id, val_opt)) = try_resolve_facet_eq_pred(
@@ -27631,7 +27631,7 @@ impl CustomTableStore {
 
         // Zero-Row-Scan Pre-Prefetch Fast Paths (run BEFORE `maybe_prefetch_segment_columns_for_scan`
         // so cold queries with `dict_entry_counts()` skip prefetching/reading BP128 row codes!):
-        // 1. Engine 2 (`Q20`): Single-column `LIKE` / `NOT LIKE` / `<> ''` ungrouped `COUNT(*)`.
+        // 1. Engine 2: Single-column `LIKE` / `NOT LIKE` / `<> ''` ungrouped `COUNT(*)`.
         if having.is_none()
             && count_star_only
             && !active_segs.is_empty()
@@ -27665,7 +27665,7 @@ impl CustomTableStore {
                 vec![JsonValue::Int(total_count as i64); aggs.len()],
             )]));
         }
-        // 2. Engine 1 (`Q33`, `Q34`, `Q12`): Exact Top-K Threshold Merge using `dict_entry_counts()`.
+        // 2. Engine 1: Exact Top-K Threshold Merge using `dict_entry_counts`.
         if having.is_none()
             && state.memtable.is_empty()
             && !active_segs.is_empty()
@@ -27703,7 +27703,7 @@ impl CustomTableStore {
             note_columnar_accel_hit();
             return Ok(Some(rows));
         }
-        // 3. Pre-Prefetch Zero-Row-Scan `Q05`: Unfiltered `COUNT(DISTINCT str_col)` via
+        // 3. Pre-Prefetch Zero-Row-Scan Unfiltered `COUNT(DISTINCT str_col)` via
         //    header-only Compact V2 front-coded dictionary partial pread + 256-way parallel radix!
         if having.is_none()
             && state.memtable.is_empty()
@@ -27741,7 +27741,7 @@ impl CustomTableStore {
             note_columnar_accel_hit();
             return Ok(Some(rows));
         }
-        // 4. Pre-Prefetch Zero-BP128 Step-1 `Q13`: `1-Str GROUP BY + COUNT(DISTINCT int)
+        // 4. Pre-Prefetch Zero-BP128 Step-1 `1-Str GROUP BY + COUNT(DISTINCT int)
         //    ORDER BY COUNT(DISTINCT) DESC LIMIT K` using header-only `dict_counts` in Step 1!
         if having.is_none()
             && state.memtable.is_empty()
@@ -27788,7 +27788,7 @@ impl CustomTableStore {
 
         if !has_ctidx_pred && !active_segs.is_empty() && !load_col_indices.is_empty() {
             // Do not eagerly pre-read + inflate full `dict_sec` of a `V2_CHAR_LENS` string column
-            // when a 1-Int `AVG/SUM(length(str))` query (`Q27`) can answer cold from `lens_sec` + tail!
+            // when a 1-Int `AVG/SUM(length(str))` query can answer cold from `lens_sec` + tail!
             let skip_v2_len_str_ci: Option<usize> = if group_col_indices.len() == 1
                 && is_declared_int_non_temporal(&eff_schema.columns[group_col_indices[0]].col_type)
                 && !pred_plan.has_extra()
@@ -27838,11 +27838,11 @@ impl CustomTableStore {
             }
         }
 
-        // Dedicated JSONBench 1-Str Fast Lanes (work cleanly for BOTH 1-seg and N-seg with zero
+        // Dedicated JSON analytical 1-Str Fast Lanes (work cleanly for BOTH 1-seg and N-seg with zero
         // mutex contention!):
-        // - Q2: Low-card `1-Str GROUP BY` + `[CountStar?, CountDistinctCol(Str)]` (64-bit group
+        // -: Low-card `1-Str GROUP BY` + `[CountStar?, CountDistinctCol(Str)]` (64-bit group
         //   bitmask per distinct `did`, zero-hash atomic dedup for `DictStrFdbp` + 256-way radix!)
-        // - Q4/Q5: `1-Str GROUP BY` + `MIN/MAX(Int64)` on one column (256-way lock-free radix +
+        // -: `1-Str GROUP BY` + `MIN/MAX(Int64)` on one column (256-way lock-free radix +
         //   parallel per-partition Top-K extraction for BOTH `MIN ASC` and `MAX - MIN DESC`!)
         if having.is_none()
             && !active_segs.is_empty()
@@ -27996,12 +27996,12 @@ impl CustomTableStore {
         // Wave-2 100M Scaling Engine (`active_segs.len() >= 2`, OR large single-segment `>= 1M` rows,
         // with empty memtable and no `.ctidx` text-index predicate):
         // Strictly skipped whenever any active segment carries a `.ctidx` text index with predicates
-        // so SearchBench `.ctidx` 0-GET Bitplane/Facet Sketches (`execute_segment_ctidx_agg`) ALWAYS win!
-        // 1. Q17 2-Phase Unordered Early Probe (`LIMIT <= 65_536`, 2 group cols with int col0, COUNT(*))
+        // so full-text `.ctidx` 0-GET Bitplane/Facet Sketches (`execute_segment_ctidx_agg`) ALWAYS win!
+        // 1. 2-Phase Unordered Early Probe (`LIMIT <= 65_536`, 2 group cols with int col0, COUNT(*))
         // 2. Unboxed Radix / Streaming Engine (Shapes A: 1-Int, B: 1-Str, C: 2-Int Inline, D: MultiIntStr)
         //    — ZERO boxed `Vec<CtCanonicalKey>` across segments, 1x RAM peak, parallel Top-K!
 
-        // Pushed-down numeric `HAVING` path (`TPC-H Q18`: `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`):
+        // Pushed-down numeric `HAVING` path (`relational `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`):
         // Evaluates `having` natively inside each parallel 1-Int radix partition / shard BEFORE
         // materializing `JsonValue`. Any unsupported shape returns `Ok(None)` cleanly!
         if let Some(hv) = having {
@@ -28105,7 +28105,7 @@ impl CustomTableStore {
                 }
             };
 
-            // 0. Multi-Segment Ungrouped `COUNT(DISTINCT col)` (`Q04` Int64 & `Q05` DictStr/Str)!
+            // 0. Multi-Segment Ungrouped `COUNT(DISTINCT col)` ( Int64 & DictStr/Str)!
             if group_col_indices.is_empty()
                 && aggs.len() == 1
                 && let CustomFastAgg::CountDistinctCol(ref dist_col) = aggs[0]
@@ -28142,7 +28142,7 @@ impl CustomTableStore {
                 }
             }
 
-            // 0b. Multi-Segment 32-Shard `COUNT(DISTINCT Int64)` GROUP BY (`Q08`, `Q09`, `Q10`, `Q13`)!
+            // 0b. Multi-Segment 32-Shard `COUNT(DISTINCT Int64)` GROUP BY!
             if group_col_indices.len() == 1 && !aggs.is_empty() {
                 let mut dist_pos: Option<(usize, usize)> = None;
                 let mut dist_count = 0usize;
@@ -28253,7 +28253,7 @@ impl CustomTableStore {
                 }
             }
 
-            // 0c. Multi-Segment 64-Way Lock-Free Radix `(Int, Str)` / `(Str, Int)` + `COUNT(DISTINCT Int64)` (`Q11`!)
+            // 0c. Multi-Segment 64-Way Lock-Free Radix `(Int, Str)` / `(Str, Int)` + `COUNT(DISTINCT Int64)`
             if group_col_indices.len() == 2
                 && aggs.len() == 1
                 && let CustomFastAgg::CountDistinctCol(ref dist_col) = aggs[0]
@@ -28368,7 +28368,7 @@ impl CustomTableStore {
                 return Ok(Some(rows));
             }
 
-            // Flat 18-core `(seg, tile)` 2-col low-card `FlatGroupedArithKernel` wave (e.g. TPC-H Q01!):
+            // Flat 18-core `(seg, tile)` 2-col low-card `FlatGroupedArithKernel` wave:
             // eliminates Phase-1 over-materialization AND Apple Silicon E-core stragglers on 2..17 segments!
             if !has_ctidx_pred
                 && should_use_flat_tile_multi_seg(&active_segs)
@@ -28413,7 +28413,7 @@ impl CustomTableStore {
                 return Ok(Some(rows));
             }
 
-            // Shape A2: 1-Int + `InlineNumAcc` (`Q27`: `CounterID, AVG(length(URL)), COUNT(*)`)!
+            // Shape A2: 1-Int + `InlineNumAcc` ( `tenant_id, AVG(length(URL)), COUNT(*)`)!
             if !has_ctidx_pred
                 && group_col_indices.len() == 1
                 && !aggs.is_empty()
@@ -28459,7 +28459,7 @@ impl CustomTableStore {
                 return Ok(Some(rows));
             }
 
-            // Shape E (bare 1-Str + `InlineMixedAcc` including `MinStr`/`MaxStr`/`AvgByteLen`, e.g. `Q21`)!
+            // Shape E (bare 1-Str + `InlineMixedAcc` including `MinStr`/`MaxStr`/`AvgByteLen`)!
             if !has_ctidx_pred
                 && group_col_indices.len() == 1
                 && !aggs.is_empty()
@@ -29084,7 +29084,7 @@ impl CustomTableStore {
     }
 
     /// Same as [`Self::aggregate_columnar_fast_keys_topk`] with an optional simple numeric
-    /// `HAVING` pruning hint (`CtAggHaving`) applied BEFORE `JsonValue` materialization (`Q28`!).
+    /// `HAVING` pruning hint (`CtAggHaving`) applied BEFORE `JsonValue` materialization.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn aggregate_columnar_fast_keys_topk_with_having(
         &self,
@@ -29126,7 +29126,7 @@ impl CustomTableStore {
             return Ok(None);
         }
 
-        // Rewrite Pass 1 (`Q34`: `GROUP BY 1, URL`): strip constant group keys when >= 1
+        // Rewrite Pass 1 ( `GROUP BY 1, URL`): strip constant group keys when >= 1
         // non-constant key remains, execute the smaller group key set through our fastest path,
         // and splice the constants back into each output key tuple!
         if group_keys
@@ -29254,7 +29254,7 @@ impl CustomTableStore {
             return Ok(None);
         }
 
-        // Rewrite Pass 2 (`Q35`: `GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3`):
+        // Rewrite Pass 2 ( `GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3`):
         // When all group keys are `Column(c)` or `IntAddConst(c, delta)` on the SAME declared
         // integer column `c`, reduce to a 1-column `Mode 1IntHash` aggregation and expand keys!
         if group_keys.len() >= 2 {
@@ -29647,8 +29647,8 @@ impl CustomTableStore {
         let has_ctidx_pred =
             !preds.is_empty() && active_segs.iter().any(|s| !s.text_indexes.is_empty());
 
-        // Pre-Prefetch Zero-Row-Scan Fast Path (`Q28` & general `REGEXP_REPLACE`):
-        // Evaluates regex ONCE per unique dictionary entry using `dict_entry_counts()` (ZERO BP128
+        // Pre-Prefetch Zero-Row-Scan Fast Path ( & general `REGEXP_REPLACE`):
+        // Evaluates regex ONCE per unique dictionary entry using `dict_entry_counts` (zero BP128
         // prefetch/I/O) and merges with exact Pigeonhole / Fagin's TA threshold pruning!
         if !has_ctidx_pred
             && !active_segs.is_empty()
@@ -29699,7 +29699,7 @@ impl CustomTableStore {
             )?;
         }
 
-        // Dedicated L1 Flat Array Engine (JSONBench Q3):
+        // Dedicated L1 Flat Array Engine (JSON analytical):
         // `(DictStrFdbp, ExtractHour[Micro]) + COUNT(*)` -> flat `(dict_len + 1) * 25` L1 array
         // across all CPU cores (works for BOTH 1-seg and N-seg with zero hash overhead!).
         if having_hint.is_none()
@@ -29800,7 +29800,7 @@ impl CustomTableStore {
             return Ok(Some(rows));
         }
 
-        // Wave-2 unboxed radix / streaming engine for `keys_topk` (`Q18`, `Q28`, `Q39`,
+        // Wave-2 unboxed radix / streaming engine for `keys_topk` (
         // `REGEXP_REPLACE` / `CASE WHEN` across 2..N segments OR large single-segment `>= 1M` rows!).
         if (active_segs.len() >= 2
             || (active_segs.len() == 1 && total_active_rows_u64 >= 1_000_000))
@@ -29898,7 +29898,7 @@ impl CustomTableStore {
                 }
             }
 
-            // Shape E: 1-Str expression (`Q28`: `REGEXP_REPLACE(Referer, ...)` + `AVG(length(Referer)),
+            // Shape E: 1-Str expression ( `REGEXP_REPLACE(Referer,...)` + `AVG(length(Referer)),
             // COUNT(*), MIN(Referer)`) across 32 unboxed `FlatArenaStrMap<usize>` + `InlineMixedAcc` shards!
             if single_str_expr_key
                 && !aggs.is_empty()
@@ -29954,7 +29954,7 @@ impl CustomTableStore {
             return Ok(Some(rows));
         }
 
-        // Parallel 32-shard general merge for multi-segment `keys_topk` (`Q28`, `Q42`, etc.)!
+        // Parallel 32-shard general merge for multi-segment `keys_topk`!
         if active_segs.len() >= 2 && state.memtable.is_empty() {
             type ShardMap = CtFastHashMap<Vec<CtCanonicalKey>, Vec<CtGlobalAcc>>;
             let shards: Vec<Mutex<ShardMap>> = (0..MULTI_SEG_SHARDS)
@@ -30629,7 +30629,7 @@ impl CustomTableStore {
     }
 
     /// Parallel zero-`RowMap` exact corpus-wide Okapi BM25 Top-K search (`ORDER BY BM25_SCORE(col, q)
-    /// DESC LIMIT k`) over a custom table (SearchBench Q33–Q53):
+    /// DESC LIMIT k`) over a custom table:
     /// - Computes exact full-table `N`, `avgdl`, and `df(t)` (including expanded `prefix*` & `term~d`)
     /// - Evaluates pushed `preds` (`ServiceName`, `Timestamp BETWEEN`, `hasToken`, `matchPhrase`, etc.)
     /// - Sparse-materializes ONLY `needed_cols` ONLY for the final `<= limit` winning rows!
@@ -31211,7 +31211,7 @@ impl CustomTableStore {
     }
 
     /// Single-Pass 16-Way Radix-Partitioned Parallel Self-Join (`COUNT(DISTINCT a.<key_col>)`
-    /// where `FROM t a JOIN t b ON a.<key_col> = b.<key_col>`, SearchBench Q84–Q92):
+    /// where `FROM t a JOIN t b ON a.<key_col> = b.<key_col>`, full-text):
     /// - Reads `key_col` (`TraceId`) **AT MOST ONCE per segment** over ONLY `union_active_tiles`
     ///   (skipping all dead tiles across GCS with `< 75%` sparse Range-GETs!).
     /// - Overlaps remote Side A (`.ctidx`) and Side B (`ServiceName`) filtering in parallel.
@@ -31709,7 +31709,7 @@ impl CustomTableStore {
                 }
                 CtBlockView::Hex32Tiled(p) => {
                     // Native zero-allocation `u128` 2-pointer merge directly from `Hex32TileDecoded`
-                    // (ZERO ASCII formatting, ZERO `parse_hex32_lower_u128`, ZERO heap alloc!).
+                    // (zero ASCII formatting, ZERO `parse_hex32_lower_u128`, ZERO heap alloc!).
                     let v_tile_rows = p.tile_rows;
                     let mut cur_tile = usize::MAX;
                     let mut tile_dec = Hex32TileDecoded::new();
@@ -32598,7 +32598,7 @@ impl CustomTableStore {
     /// v1.12.0 Streaming Fact-Table Join Probe API: streams filtered `.ctseg` tiles directly to
     /// `probe_fn` in parallel inside [`ScopedWorkerPool`] with 2-phase late materialization,
     /// per-tile PGM/FDBP/trigram pruning, and bounded L2-resident per-worker scratch buffers —
-    /// NEVER materializing a full copy of a multi-million-row fact table (e.g. TPC-H `lineitem`)!
+    /// NEVER materializing a full copy of a multi-million-row fact table (e.g. relational `lineitem`)!
     ///
     /// Returns `Ok(true)` if the table was streamed completely, or `Ok(false)` if the caller
     /// should fall back to the general scan path (e.g. `ReplacingMergeTree` pending `FINAL`
@@ -35209,7 +35209,7 @@ impl CustomTableStore {
     }
 
     /// Evaluate a fallible predicate and mutator across every row BEFORE committing any manifest
-    /// or segment swap so runtime evaluation errors fail closed with zero rows modified (`TRA-181`).
+    /// or segment swap so runtime evaluation errors fail closed with zero rows modified.
     pub fn update_where_fallible<F, P>(
         &self,
         table: &str,
@@ -35513,7 +35513,7 @@ impl CustomTableStore {
 
     /// Evaluate a fallible predicate over every row BEFORE replacing/deleting any data so
     /// runtime evaluation errors (e.g. invalid regex patterns from column values) fail closed
-    /// with zero rows modified (`TRA-12`).
+    /// with zero rows modified.
     pub fn delete_where_fallible(
         &self,
         table: &str,
@@ -35641,7 +35641,7 @@ impl CustomTableStore {
     }
 
     /// Refuse `op` on `table` while it is held unavailable because its catalog entry failed to
-    /// load (`TRA-40`), so the operation cannot touch the table's preserved on-disk files.
+    /// load, so the operation cannot touch the table's preserved on-disk files.
     pub(crate) fn ensure_not_unavailable(&self, table: &str, op: &str) -> Result<()> {
         if let Ok(unavail) = self.corrupt_unavailable_tables.read()
             && let Some((reason, _)) = unavail.get(&table.to_ascii_lowercase())
@@ -35672,7 +35672,7 @@ impl CustomTableStore {
     }
 
     /// Refuse a whole-store operation (`op`) while any custom table is held unavailable
-    /// because its catalog entry failed to load (`TRA-40`).
+    /// because its catalog entry failed to load.
     ///
     /// An unavailable table is not in `self.tables`, so a Multi-Raft snapshot built now would
     /// silently leave it out of the authoritative reset header (followers then delete it), and
@@ -36846,7 +36846,7 @@ impl CustomTableStore {
         // the concatenated rows are not already monotonically sorted by `order_by`, compute a
         // parallel sort permutation `perm: Vec<u32>` so the compacted `.ctseg` achieves optimal
         // `PgmIndex` indexing on integer keys AND tight per-32k-tile `FDBP` `(min_rank, max_rank)`
-        // zone-map pruning on string/date keys (e.g. `l_shipdate` in TPC-H Q06/Q14/Q03/Q12)!
+        // zone-map pruning on string/date keys (e.g. `l_shipdate` in relational)!
         enum CompactSortKeyCol {
             Int {
                 vals: Vec<i64>,
@@ -39590,7 +39590,7 @@ impl CustomTableStore {
             type ImportedSchemaState = (CustomTableSchema, u64, Vec<(String, usize)>);
             let mut new_schemas: Vec<ImportedSchemaState> = Vec::new();
             // Every exporter writes the `schemas` array, empty when no table is left. A reset
-            // without it is malformed and must not wipe the local catalog (`TRA-199`).
+            // without it is malformed and must not wipe the local catalog.
             let arr = parsed
                 .get("schemas")
                 .and_then(|x| x.as_array())
@@ -40528,7 +40528,7 @@ impl CustomTableStore {
     /// or re-check the moves.
     ///
     /// The deltas are folded by [`Self::fold_catalog`] under the DDL gate, not under the
-    /// whole-store `Registry::write` (`TRA-283`), so a long OPTIMIZE or scan of one table does
+    /// whole-store `Registry::write`, so a long OPTIMIZE or scan of one table does
     /// not hold this checkpoint, and every lookup queued behind it, until it ends.
     fn maybe_checkpoint_catalog(&self) -> Result<()> {
         let threshold = (self.tables.approx_len().max(64)) as u64;
@@ -40538,7 +40538,7 @@ impl CustomTableStore {
         self.fold_catalog(true)
     }
 
-    /// Fold the pending `.ddl` catalog records into `catalog.json` (`TRA-283`) with
+    /// Fold the pending `.ddl` catalog records into `catalog.json` with
     /// [`super::catalog_log::CatalogLog::fold`], which rebuilds the root from the current
     /// `catalog.json` and the records with the rules open uses, publishes `catalog_seq`, then
     /// removes only the records it folded. Reopening after a fold gives the same tables as
@@ -40584,7 +40584,7 @@ impl CustomTableStore {
     }
 
     /// [`Self::maybe_checkpoint_catalog`] after a statement whose catalog delta is already
-    /// durable (`TRA-286`). Outside replicated apply a checkpoint error is returned. During
+    /// durable. Outside replicated apply a checkpoint error is returned. During
     /// replicated or Multi-Raft log apply it is only logged: the committed entry's result must
     /// not depend on this local compaction step, and the pending deltas are checkpointed later.
     fn checkpoint_catalog_after_delta(&self) -> Result<()> {
@@ -40826,7 +40826,7 @@ fn normalize_mutated_row(
     if !schema.allow_extra_columns {
         row.retain(|k, _| declared_names.contains(k));
     }
-    // TRA-308 / TRA-238: a value this UPDATE writes gets the same checks as an insert
+    // a value this UPDATE writes gets the same checks as an insert
     // (undecodable `Array`/`Tuple`/`Map` text, vector dimensions). Values the mutation left
     // unchanged keep the read-time coercion, so rows stored by older builds can still be
     // updated, and a committed Raft entry keeps the legacy coercion when applied so every
@@ -42610,7 +42610,7 @@ fn load_table_segments_with_wal(
         ));
     }
     // Verify directory readability up front so `chmod 000` / `EACCES` on `custom_tables/<table>/`
-    // fails closed immediately instead of being swallowed (`TRA-40`)!
+    // fails closed immediately instead of being swallowed!
     let dir_entries: Vec<fs::DirEntry> = fs::read_dir(table_dir)?
         .collect::<std::io::Result<Vec<_>>>()?;
     // Sweep orphan `*.ctidx.tmp.*` / `*.ctb.tmp.*` files and any leftover rename staging token after a crash.
@@ -42626,7 +42626,7 @@ fn load_table_segments_with_wal(
     }
     let mut corrupt_segments = Vec::new();
     let mpath = manifest_path_in(table_dir);
-    // Fail closed on manifest corruption or I/O errors (`TRA-40`): never silently quarantine.
+    // Fail closed on manifest corruption or I/O errors: never silently quarantine.
     let manifest = if path_exists_checked(&mpath)? {
         Some(read_table_manifest(&mpath, table_name, key_ring)?)
     } else {
@@ -44102,7 +44102,7 @@ mod local_segment_open_tests {
 /// Decode the bytes of `catalog.json` as open reads them: an AEAD envelope needs the master
 /// key and decrypts under `ct:catalog:v1`, a plaintext catalog is refused while a master key
 /// is configured (no downgrade), and the result must be UTF-8 JSON. Used by open and by the
-/// catalog fold (`TRA-283`), so both read the root under the same rules.
+/// catalog fold, so both read the root under the same rules.
 fn decode_catalog_root(
     catalog_path: &Path,
     raw_bytes: &[u8],
@@ -48823,8 +48823,8 @@ impl<'a> ParsedDictStrFdbp<'a> {
     }
 
     /// Flat contiguous SIMD substring scan over `raw_body` for `ContainsCs { needle, r1, r2 }`
-    /// across coalesced candidate trigram chunks (`Q21`/`Q22`/`Q23`!).
-    /// Rejects cross-entry & 4-byte length-prefix matches with 100% mathematical exactness and
+    /// across coalesced candidate trigram chunks.
+    /// Rejects cross-entry & 4-byte length-prefix matches with soundlyematical exactness and
     /// deduplicates multiple hits within the same dictionary entry.
     pub(super) fn for_each_contains_cs_in_chunk_mask<F>(
         &self,
@@ -49223,7 +49223,7 @@ impl<'a> ParsedFdbpIdsOnly<'a> {
     }
 
     /// Sparse zero-dict-alloc evaluation of `col <> ''` on candidate per-tile offsets
-    /// (`Q24`/`Q26`!). Uses O(1) `code0_is_empty` + `tile_minmax` pruning BEFORE even
+    /// . Uses O(1) `code0_is_empty` + `tile_minmax` pruning BEFORE even
     /// parsing `Bp128View`, and unpacks only the touched 128-row blocks!
     fn eval_sparse_not_empty_tiles(
         &self,
@@ -49339,8 +49339,8 @@ impl<'a> ParsedFdbpIdsOnly<'a> {
         Ok(Some(out_sels))
     }
 
-    /// Zero-`Vec<&[u8]>`-alloc sparse lookup of `<= 32` rows' byte slices (`Q26` tie-breaking
-    /// & `Q24`/`Q26` Phase-3 row materialization!).
+    /// Zero-`Vec<&[u8]>`-alloc sparse lookup of `<= 32` rows' byte slices ( tie-breaking
+    /// & Phase-3 row materialization!).
     fn lookup_rows(&self, rows: &[usize]) -> Result<Vec<Option<&'a [u8]>>> {
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -53045,7 +53045,7 @@ fn try_build_int_bloom_from_i64_slice(
         return None;
     }
     let rows = vals.len();
-    // Stage 1: ultra-fast 512-element strided sample check (~5 µs) to bail out early on
+    // Stage 1: fast 512-element strided sample check (~5 µs) to bail out early on
     // low-cardinality columns with wide min..max span (e.g. two sentinel values far apart).
     let step = (rows / 512).max(1);
     let mut sample_set: CtFastHashSet<i64> = HashSet::with_hasher(CtBuildHasher::default());
@@ -58339,7 +58339,7 @@ fn segment_may_match_ct_preds(
     true
 }
 
-/// Returns `true` ONLY when EVERY SINGLE ROW in `seg` is 100% mathematically guaranteed to
+/// Returns `true` ONLY when EVERY SINGLE ROW in `seg` is soundly guaranteed to
 /// satisfy `pred` via `seg`'s column zone map + non-null count.
 ///
 /// Used to drop interior-window predicates (e.g., `Timestamp BETWEEN ...` on interior segments)
@@ -58460,7 +58460,7 @@ fn lower_single_text_pred_to_ctidx(
     }
 }
 
-/// Exact combinatorial check: detects symmetric `k`-of-`n` combinations (e.g., SearchBench Q09/Q42:
+/// Exact combinatorial check: detects symmetric `k`-of-`n` combinations (e.g., full-text
 /// all `C(4, 2) = 6` pairs of `hasAllTokens(Body, [t_i, t_j])`) and folds them into
 /// `CtTextQuery::MinShouldMatch { terms, min_match: k }`.
 fn try_fold_min_should_match_ctidx(
@@ -58736,8 +58736,8 @@ fn extract_substr_ci_guard_lits(
 /// returns `Ok(true)` ONLY when EVERY document in `reader` matching `query` is 100% guaranteed
 /// to contain at least one lowercased substring `lit` in `lits` inside `lower(col)`.
 ///
-/// Eliminates redundant ClickHouse `position(lower(Body), '...') > 0` pigeonhole guards (SearchBench
-/// Q16–Q27, Q58–Q59, Q74, Q82, Q87, Q92) while preserving 100% exactness on adversarial
+/// Eliminates redundant ClickHouse `position(lower(Body), '...') > 0` pigeonhole guards (full-text
+/// ) while preserving 100% exactness on adversarial
 /// Damerau-Levenshtein boundary transpositions (e.g., `"conncetion"` keeps the guard!).
 fn ctidx_query_implies_substr_disjunction(
     reader: &crate::storage::ct_text_index::CtTextIndexReader,
@@ -59117,7 +59117,7 @@ fn filter_doc_ids_to_tile_sels_with_residual(
 
 /// Lazy-reader + parallel-control variant of [`filter_doc_ids_to_tile_sels_with_residual`]:
 /// avoids `seg.open_reader()` on hot cache hits and lets outer parallel segment workers pass
-/// `allow_parallel = false` to eliminate nested `run_scoped_map` overhead (`Q24`/`Q26`!).
+/// `allow_parallel = false` to eliminate nested `run_scoped_map` overhead.
 #[allow(clippy::too_many_arguments)]
 fn filter_doc_ids_to_tile_sels_with_residual_ex(
     file_opt: &mut Option<CtsegReader>,
@@ -59266,7 +59266,7 @@ fn filter_doc_ids_to_tile_sels_with_residual_impl(
 
     // V4.1 Micro-Fix 4: Zero-alloc sparse `NotEqStr("")` on lex-sorted `COL_ENC_DICT_STR_FDBP`
     // with `flags & 0x08` (`dict_bytes_len` header) — skips 100K-entry dict alloc, 1M-row BP128
-    // validation, and 100K `dict_ok` loop on `Q24`/`Q26`!
+    // validation, and 100K `dict_ok` loop on
     if res_plan.col_cmps.is_empty()
         && res_plan.or_groups.is_empty()
         && res_plan.groups.len() == 1
@@ -59450,7 +59450,7 @@ enum CtStrKeyVisit<'a> {
 
 /// Sparse-decode ONLY tiles of `key_cid` touched by strictly-ascending `surviving` rows and
 /// invoke `on_key` with `Bytes` for general strings or `Hex32(u128)` directly for native
-/// `COL_ENC_HEX32_TILED` 128-bit lowercase hex keys (ZERO ASCII formatting, ZERO hex parsing!).
+/// `COL_ENC_HEX32_TILED` 128-bit lowercase hex keys (zero ASCII formatting, ZERO hex parsing!).
 /// Returns `Ok(false)` if the column block cannot be viewed as a typed string block.
 #[allow(clippy::too_many_arguments)]
 fn visit_segment_surviving_str_col_keys<F: FnMut(CtStrKeyVisit<'_>)>(
@@ -62734,7 +62734,7 @@ impl<'a> CompiledLike<'a> {
 }
 
 // =============================================================================
-// SearchBench ASCII Alphanumeric Tokenizer, Proximity, Damerau-Levenshtein & BM25
+// full-text ASCII Alphanumeric Tokenizer, Proximity, Damerau-Levenshtein & BM25
 // =============================================================================
 
 /// Extract maximal ASCII alphanumeric `[A-Za-z0-9]+` token slices from `bytes`.
@@ -66639,7 +66639,7 @@ fn execute_prefetch_block_jobs(
         }
     }
 
-    // LPT scheduling: start largest blocks first so 16-core cold I/O has no tail stragglers.
+    // LPT scheduling: start largest blocks first so Parallel cold I/O has no tail stragglers.
     jobs.sort_unstable_by_key(|j| {
         std::cmp::Reverse(j.entry.uncompressed_len.max(j.entry.compressed_len))
     });
@@ -67051,7 +67051,7 @@ fn pred_plan_has_selective_text_filter(pred_plan: &CompiledCtPlan<'_>) -> bool {
 
 /// Top-level pre-scan cold I/O accelerator invoked before segment worker loops:
 /// - Eliminates `IN_SCOPED_POOL_WORKER` serialization when `active_segs.len() < ct_worker_count()`
-///   (e.g. PGM/zone-map pruned `Q36–Q42`) by issuing `POSIX_FADV_WILLNEED` + parallel
+///   (e.g. PGM/zone-map pruned) by issuing `POSIX_FADV_WILLNEED` + parallel
 ///   `(seg_idx, col_id)` `pread`/CRC32C/decode/cache-population across all CPU cores, followed by
 ///   parallel multi-tile Zstd decompression for cold `TiledZstdStr` / `ZDF3` columns.
 /// - For full-width cold multi-column scans (`active_segs.len() >= ct_worker_count()` and
@@ -70853,7 +70853,7 @@ impl<'a> BoundTilePlan<'a> {
     /// Segment-aware binding: skips predicate groups universally satisfied by `seg`'s zone map
     /// (e.g. `EventDate >= '2013-07-01' AND EventDate <= '2013-07-31'`!) AND sorts point-equality
     /// predicates by descending zone-map span so ultra-selective 64-bit `URLHash`/`RefererHash`
-    /// runs BEFORE low-cardinality `CounterID`/`IsRefresh`/`DontCountHits`!
+    /// runs BEFORE low-cardinality `tenant_id`/`IsRefresh`/`skip_flag`!
     fn bind_for_seg(
         plan: &'a CompiledCtPlan<'a>,
         col_idx_to_view: &CtFastHashMap<usize, usize>,
@@ -73253,7 +73253,7 @@ fn eval_bound_plan_on_tile<'a>(
                         let ls = &lc_buf[off_base..off_base + wlen];
                         let rs = &rc_buf[off_base..off_base + wlen];
                         if m.count_ones() >= 12 && wlen == 64 {
-                            // Branchless 64-lane superscalar evaluation (ZERO mispredicts on Q04/Q12/Q21!)
+                            // Branchless 64-lane superscalar evaluation (ZERO mispredicts on)
                             match drm.op {
                                 DictRankOp::GeThresh => {
                                     for bit in 0..64 {
@@ -73687,7 +73687,7 @@ fn filter_segment_surviving_rows_plan(
 
     // Fix 2A: Universal Zone-Map Tautology Pruning for ALL queries (not only `.ctidx`!).
     // Drop any predicate `p` guaranteed true for EVERY row in `seg` via zone maps + non-null count
-    // (e.g., `Timestamp BETWEEN ...` on interior segments in Q81/Q73/Q68–Q75 -> 0 bytes of
+    // (e.g., `Timestamp BETWEEN...` on interior segments in -> 0 bytes of
     // `Timestamp` read during filtering!).
     let pruned_preds_owned: Option<Vec<CtColPred>>;
     let pruned_plan_owned: Option<CompiledCtPlan<'_>>;
@@ -73828,8 +73828,8 @@ fn filter_segment_surviving_rows_plan(
     }
 
     // Zero-`.ctseg`-GET `.ctidx` Run Table fast path for non-text equality predicates
-    // (e.g., `ServiceName = 'payment'` on self-join Side B `Q84–Q92`, or `ServiceName = 'cart'`
-    // on Recent `Q73`/`Q81`!). When all predicates resolve in RAM, returns surviving rows with
+    // (e.g., `ServiceName = 'payment'` on self-join Side B, or `ServiceName = 'cart'`
+    // on Recent). When all predicates resolve in RAM, returns surviving rows with
     // 0 `.ctseg` GETs; when a single contiguous run narrows remaining predicates (e.g., boundary
     // `Timestamp`), tightens the tile window without reading `ServiceName` from `.ctseg`!
     let mut run_rem_preds_owned: Option<Vec<CtColPred>> = None;
@@ -74815,7 +74815,7 @@ fn read_segment_rows_selected_ctx(
             None
         };
 
-        // Parallel wide-row column extraction (`Q23`: `SELECT *` across 105 ClickBench columns!):
+        // Parallel wide-row column extraction ( `SELECT *` across 105 columnar columns!):
         // when >= 8 columns are materialized, decode and extract across `ct_worker_count()` cores!
         let mut json_cols: HashMap<u32, (Vec<JsonValue>, bool)> =
             HashMap::with_capacity(cols_to_decode.len());
@@ -76115,14 +76115,14 @@ thread_local! {
     static COLUMNAR_ACCEL_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Record that a columnar SOTA fast path engaged on the current thread (used by parity tests to
+/// Record that a columnar accelerated fast path engaged on the current thread (used by parity tests to
 /// verify non-vacuous fast-path execution and replicated-apply stand-down).
 #[inline]
 pub(crate) fn note_columnar_accel_hit() {
     COLUMNAR_ACCEL_HITS.with(|c| c.set(c.get().saturating_add(1)));
 }
 
-/// Return the cumulative count of columnar SOTA fast-path engagements on the current thread.
+/// Return the cumulative count of columnar accelerated fast-path engagements on the current thread.
 #[inline]
 pub fn columnar_accel_hits() -> u64 {
     COLUMNAR_ACCEL_HITS.with(|c| c.get())
@@ -76912,7 +76912,7 @@ pub struct CtAggOrderKey {
 }
 
 /// Pushed-down Top-K descriptor (`ORDER BY ... LIMIT k`) avoiding full group materialization
-/// on high-cardinality aggregations (`Q14`, `Q15`).
+/// on high-cardinality aggregations.
 #[derive(Debug, Clone)]
 pub struct CtAggTopK {
     pub limit: usize,
@@ -76921,7 +76921,7 @@ pub struct CtAggTopK {
 
 /// Pushed-down derived span Top-K hint for `MAX(col) - MIN(col)` /
 /// `date_diff('milliseconds', min(fromUnixTimestamp64Micro(col)), max(fromUnixTimestamp64Micro(col)))`
-/// (`JSONBench Q5`), enabling per-radix-partition Top-K extraction before `JsonValue` allocation!
+/// (`JSON analytical), enabling per-radix-partition Top-K extraction before `JsonValue` allocation!
 #[derive(Debug, Clone, Copy)]
 pub struct CtAggSpanTopK {
     pub limit: usize,
@@ -76961,7 +76961,7 @@ impl CtHavingCmpOp {
 }
 
 /// Pushed-down numeric `HAVING <agg_idx> <op> <rhs>` filter / pruning hint evaluated inside each
-/// parallel radix partition / shard BEFORE `JsonValue` materialization (`TPC-H Q18`, `ClickBench Q28`).
+/// parallel radix partition / shard BEFORE `JsonValue` materialization.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CtAggHaving {
     pub agg_idx: usize,
@@ -78939,7 +78939,7 @@ fn can_skip_count_topk(
 
 /// O(N + k log k) bounded Top-K accumulator that uses L1-hot `insert_topk_sorted` for small
 /// `limit <= 128` and amortized `select_nth_unstable_by` at `2 * limit` for large limits
-/// (e.g. ClickBench `Q38`/`Q41` `OFFSET 10000 LIMIT 10`).
+/// (e.g. columnar `OFFSET 10000 LIMIT 10`).
 #[inline]
 fn push_topk_auto<T, F>(top: &mut Vec<T>, limit: usize, item: T, cmp: &F)
 where
@@ -79621,8 +79621,8 @@ where
     Ok(())
 }
 
-/// Shared flat-array grouped aggregation engine used by BOTH Mode 1Flat (`Q07..Q12, Q17, Q18`)
-/// and Mode 2Flat (`Q13, Q19, TPC-H Q01`).
+/// Shared flat-array grouped aggregation engine used by BOTH Mode 1Flat (..)
+/// and Mode 2Flat.
 ///
 /// Includes **Disjoint-Key Partitioned `COUNT(DISTINCT Int64)`**: when `finalize_direct` and a
 /// single `COUNT(DISTINCT int_col)` aggregate is present alongside `nslots <= 2048`, Phase 1
@@ -79907,7 +79907,7 @@ fn alp_max_abs_i128(a: &AlpF64View<'_>) -> i128 {
 }
 
 /// Validates whether two `Float64Alp` columns support exact overflow-free `i128` product summation
-/// (`SUM(a * b)` in TPC-H Q06!). Returns `Some((net_div_exp, fits_i64_block_128))`.
+/// (`SUM(a * b)` in relational). Returns `Some((net_div_exp, fits_i64_block_128))`.
 #[inline]
 fn alp_mul_int_params(pa: &ParsedFloat64Alp<'_>, pb: &ParsedFloat64Alp<'_>) -> Option<(i32, bool)> {
     if pa.null_bm.is_some()
@@ -79946,8 +79946,8 @@ struct FlatArithFusedSpec {
     a_chg: usize,
 }
 
-/// Prevalidated compressed-domain ALP integer specification for TPC-H Q01 (`qty`, `ep`, `disc`,
-/// `tax`): executes all 5 Q01 sums (`qty`, `ep`, `disc`, `ep*(1-disc)`, `ep*(1-disc)*(1+tax)`) in
+/// Prevalidated compressed-domain ALP integer specification for relational (`qty`, `ep`, `disc`,
+/// `tax`): executes all 5 sums (`qty`, `ep`, `disc`, `ep*(1-disc)`, `ep*(1-disc)*(1+tax)`) in
 /// pure `i64`/`i128` integer arithmetic inside 128-row blocks and scales ONCE per tile!
 #[derive(Clone, Copy)]
 struct FlatArithAlpIntSpec {
@@ -80079,7 +80079,7 @@ impl FlatArithAlpIntSpec {
 }
 
 /// Fused Structure-of-Arrays (SoA) L1-resident grouped arithmetic kernel for low-cardinality
-/// (`nslots <= 64`) grouped aggregations (e.g., TPC-H Q01).
+/// (`nslots <= 64`) grouped aggregations.
 ///
 /// Deduplicates shared columns (`l_quantity`, `l_extendedprice`, `l_discount`, `l_tax`), shares
 /// `(sum, count)` accumulators across `SUM(x)`/`AVG(x)`/`COUNT(x)`, CSE-fuses
@@ -80362,7 +80362,7 @@ impl FlatGroupedArithKernel {
             }
         }
 
-        // Detect exact TPC-H Q01 4-column, 5-sum fused shape for the single-pass branchless loop!
+        // Detect exact relational 4-column, 5-sum fused shape for the single-pass branchless loop!
         let q01_fast = if i128_acc_cols.is_empty()
             && f64_col_views.len() == 4
             && f64_accs.len() == 5
@@ -80560,7 +80560,7 @@ impl FlatGroupedArithKernel {
                     }
 
                     let is_dense_128 = m0 == u64::MAX && m1 == u64::MAX && chunk_len == 128;
-                    // Breakthrough 4: ALP Integerized Q01 kernel (ZERO scvtf, ZERO per-row fdiv!).
+                    // Breakthrough 4: ALP Integerized kernel (ZERO scvtf, ZERO per-row fdiv!).
                     if let (Some(q01), Some(aspec)) = (self.q01_fast, q01_alp_spec)
                         && chunk_start.is_multiple_of(128)
                         && aspec.block_exception_free(views, chunk_start >> 7)
@@ -80689,7 +80689,7 @@ impl FlatGroupedArithKernel {
                     }
 
                     if all_non_null && let Some(q01) = self.q01_fast {
-                        // Ultra-tight single-pass branchless Q01 kernel!
+                        // Ultra-tight single-pass branchless kernel!
                         let v_qty = &f64_vals[q01.c_qty];
                         let v_ep = &f64_vals[q01.c_ep];
                         let v_disc = &f64_vals[q01.c_disc];
@@ -81063,7 +81063,7 @@ impl FlatGroupedArithKernel {
                     w = w_end;
                 }
 
-                // Scale any ALP-integerized Q01 tile totals ONCE per tile into `tile_f64_sums`.
+                // Scale any ALP-integerized tile totals ONCE per tile into `tile_f64_sums`.
                 if tile_used_q01_i128
                     && let (Some(q01), Some(aspec)) = (self.q01_fast, q01_alp_spec)
                 {
@@ -81265,7 +81265,7 @@ where
         let make_ref = &make_non_dist_accs;
         let slot_ref = &slot_fn;
 
-        // Specialization 1: Bounded Zone-Map L1/L2 Bitset (Q08/Q09/Q10/Q12/Q19)!
+        // Specialization 1: Bounded Zone-Map L1/L2 Bitset!
         let dist_zm = seg
             .cols_by_id
             .get(&schema.columns[active_col_indices[dv]].col_id)
@@ -81535,7 +81535,7 @@ where
         return Ok((merged_slots, Some((di, distinct_totals))));
     }
 
-    // Fused SoA `FlatGroupedArithKernel` (`nslots <= 64`, e.g., TPC-H Q01!):
+    // Fused SoA `FlatGroupedArithKernel` (`nslots <= 64`, e.g., relational):
     // Zero per-row AST traversal, zero `TileAcc` enum dispatch, deduplicated column unpacks,
     // shared `SUM`/`AVG`/`COUNT` accumulators, CSE `ep * (1 - disc)` reuse, and 3-level tree summation!
     if let Some(kernel) =
@@ -81555,7 +81555,7 @@ where
     }
 
     // L1-chunked 128-row vectorized fast path for numeric/arithmetic flat-array GROUP BY over
-    // compressed `Float64Alp` / `Int64Bp128` / `DictStrFdbp` columns (e.g. TPC-H Q01!):
+    // compressed `Float64Alp` / `Int64Bp128` / `DictStrFdbp` columns:
     // bulk-unpacks each group key & numeric operand ONCE per 128-row L1 chunk instead of calling
     // per-row `AlpF64Col::get(row)` / `Bp128View::get(row)` millions of times!
     let mut chunk_ref_views: Vec<usize> = Vec::new();
@@ -82261,7 +82261,7 @@ where
     Ok((merged_slots, None))
 }
 
-/// Zero-`Body`-I/O `.ctidx`-driven per-segment aggregation (`Q54–Q60, Q66–Q67`, plus general
+/// Zero-`Body`-I/O `.ctidx`-driven per-segment aggregation (plus general
 /// filtered grouped/ungrouped aggs over `.ctidx` selection vectors).
 #[allow(clippy::too_many_arguments)]
 fn execute_segment_ctidx_agg(
@@ -82380,7 +82380,7 @@ fn execute_segment_ctidx_agg(
         return Ok(Some(format_count_star(cnt)));
     }
 
-    // V3 Breakthrough (Q31): 0-GET Tier-0 per-term facet histogram exact `COUNT(*)` for
+    // V3 Breakthrough: 0-GET Tier-0 per-term facet histogram exact `COUNT(*)` for
     // `WHERE facet_col = 'literal' AND <single-term/hot-phrase text query>`: 0 `.ctseg` GETs
     // AND 0 `.ctidx` GETs!
     if count_star_only
@@ -82427,7 +82427,7 @@ fn execute_segment_ctidx_agg(
     }
 
     // Invention #3: Serve exact 0-GET Tier-0 per-term facet histograms for single-column
-    // low-cardinality `GROUP BY col` + `COUNT(*)` with no residual predicates (e.g., Q55,
+    // low-cardinality `GROUP BY col` + `COUNT(*)` with no residual predicates (
     // mined 2-term hot bigrams, single-term wildcards): 0 `.ctseg` GETs AND 0 `.ctidx` GETs!
     if cplan.residual_preds.is_empty() && group_col_indices.len() == 1 && all_count_star {
         let gcol = &schema.columns[group_col_indices[0]];
@@ -82441,9 +82441,9 @@ fn execute_segment_ctidx_agg(
         }
     }
 
-    // Invention #5 (V3): Zero-`.ctseg`-GET 1D & 2D Bitplane Facet Sketch `GROUP BY` + `COUNT(*)`
-    // over `.ctidx` postings (with optional in-RAM Run Table `row_ranges` for `Q66`!):
-    // crushes `Q54, Q56, Q57, Q58, Q59, Q60, Q66, Q67` with 0 `.ctseg` GETs!
+    // Invention #5: Zero-`.ctseg`-GET 1D & 2D Bitplane Facet Sketch `GROUP BY` + `COUNT(*)`
+    // over `.ctidx` postings (with optional in-RAM Run Table `row_ranges` for):
+    // crushes with 0 `.ctseg` GETs!
     if eff_residual_preds.is_empty()
         && all_count_star
         && matches!(group_col_indices.len(), 1 | 2)
@@ -82673,7 +82673,7 @@ fn execute_segment_ctidx_agg(
     let worker_budget = max_workers.unwrap_or_else(ct_worker_count).max(1);
 
     // Fix 3C: Zero-allocation direct `doc_ids` counting for 1- or 2-column `DictStr`/`DictStrFdbp`
-    // GROUP BY + COUNT(*) when there are no residual predicates (`Q54–Q60, Q67`): skips allocating
+    // GROUP BY + COUNT(*) when there are no residual predicates: skips allocating
     // and scattering `488 × Vec<u16>` tile selection vectors completely!
     let mut file_opt: Option<CtsegReader> = None;
     if res_plan_opt.is_none()
@@ -83100,7 +83100,7 @@ fn execute_segment_ctidx_agg(
         1
     };
 
-    // Ultra-fast flat dict-code counting for 1-column DictStr GROUP BY + COUNT(*) (Q54–Q60, Q66)!
+    // Fast flat dict-code counting for 1-column DictStr GROUP BY + COUNT(*)!
     if all_count_star
         && group_view_indices.len() == 1
         && let Some(dict) = views[group_view_indices[0]].dict_entries()
@@ -83184,7 +83184,7 @@ fn execute_segment_ctidx_agg(
         }
     }
 
-    // Ultra-fast flat 2D dict-code counting for 2-column DictStr GROUP BY + COUNT(*) (Q67)!
+    // Fast flat 2D dict-code counting for 2-column DictStr GROUP BY + COUNT(*)!
     if all_count_star
         && group_view_indices.len() == 2
         && let (Some(d0), Some(d1)) = (
@@ -84593,7 +84593,7 @@ fn execute_segment_vectorized_agg(
     }
 
     // O(1) Fast path: Unfiltered ungrouped `COUNT(*)` / `COUNT(col)` / `COUNT(DISTINCT DictStr)`
-    // AND O(1) `MIN`/`MAX` on `DictStrFdbp` (lex-sorted `d.dict[0]` / `d.dict[last]`, ClickBench Q6!),
+    // AND O(1) `MIN`/`MAX` on `DictStrFdbp` (lex-sorted `d.dict[0]` / `d.dict[last]`, columnar !),
     // `DictStr`, or zone-map-backed `Int64`/`Float64`/`String` blocks (including temporal columns!).
     if bound_pred.is_empty()
         && pgm_row_window.is_none()
@@ -85007,13 +85007,13 @@ fn execute_segment_vectorized_agg(
             .collect()
     };
 
-    // Mode 0: Ungrouped parallel aggregation (Q02, Q03, Q05, Q06, TPC-H Q06, etc.)
+    // Mode 0: Ungrouped parallel aggregation
     if group_view_indices.is_empty() {
         // v1.12.0+ Vectorized 128-Row L1 Arithmetic Agg Fast Path:
         // Unpacks 128-row stack buffers directly from BP128/ALP/raw numeric views and runs 4-way
         // unrolled SIMD-friendly accumulators for `CountStar`, `CountCol`, exact `i128` `SumCol`,
-        // `AvgCol`, deduplicated linear-affine `SumAddConst`/`AvgAddConst` (ClickBench `Q29`:
-        // 90x `SUM(ResolutionWidth + 0..89)` evaluated in ONE single column pass via exact
+        // `AvgCol`, deduplicated linear-affine `SumAddConst`/`AvgAddConst` (columnar
+        // 90x `SUM(width + 0..89)` evaluated in ONE single column pass via exact
         // `SUM(col) + c * COUNT(col)`!), `SumExpr(Mul(a, b))`, `SumExpr(Mul(a, Sub(1, b)))`,
         // and `SumExpr(Mul(Mul(a, Sub(1, b)), Add(1, c)))`.
         #[derive(Clone, Copy)]
@@ -85206,8 +85206,8 @@ fn execute_segment_vectorized_agg(
             .collect();
 
         if let Some(vops) = vec_ops {
-            // Deduplicate underlying column passes so 90x `SUM(ResolutionWidth + 0..89)` (Q29)
-            // scans `ResolutionWidth` ONCE instead of 90 times!
+            // Deduplicate underlying column passes so 90x `SUM(width + 0..89)`
+            // scans `width` ONCE instead of 90 times!
             let mut base_ops: Vec<BaseVecOp> = Vec::with_capacity(vops.len());
             let mut op_to_base: Vec<usize> = Vec::with_capacity(vops.len());
             for &op in &vops {
@@ -85359,12 +85359,12 @@ fn execute_segment_vectorized_agg(
                                             accs[ai].int_sum += s;
                                             accs[ai].count += c;
                                         } else {
-                                            // V4 Fix 7 (`Q02` & `Q03`):
-                                            // 1. O(1) constant BP128 block sum (0 unpack on `AdvEngineID`!).
+                                            // V4 Fix 7:
+                                            // 1. O(1) constant BP128 block sum (0 unpack on `category_id`!).
                                             // 2. Bounded-magnitude `i64` NEON `add.2d` block sum (`|v| <= i64::MAX / 128`),
                                             //    widening to `i128` ONCE per 128-row block.
                                             // 3. Exact full-64-bit split `(hi: i64, lo: u64)` NEON `add.2d` block sum
-                                            //    for arbitrary 64-bit `UserID` (`Q03`), widening to `i128` ONCE!
+                                            //    for arbitrary 64-bit `UserID`, widening to `i128` ONCE!
                                             const SAFE_I64_BLOCK_BOUND: i64 = i64::MAX / 128;
                                             let mut done_bp = false;
                                             if let CtBlockView::Int64Bp128(p) = &views_ref[v]
@@ -85744,7 +85744,7 @@ fn execute_segment_vectorized_agg(
                                 }
                                 BaseVecOp::SumMul(va, vb) => {
                                     accs[ai].has_float = true;
-                                    // Breakthrough 4: ALP Integerized sparse `SUM(a * b)` (TPC-H Q06!):
+                                    // Breakthrough 4: ALP Integerized sparse `SUM(a * b)`:
                                     // Avoids `scvtf`/`fdiv` completely and uses O(1) `get_int` when
                                     // `<= 4` surviving rows hit a 128-row block!
                                     if blk_row_start.is_multiple_of(128)
@@ -86403,7 +86403,7 @@ fn execute_segment_vectorized_agg(
     }
 
     // Mode 1Flat, Mode 1DictHash, Mode 1IntHash & Mode 1StrArenaHash: Single GROUP BY column.
-    // Hash/Arena paths work WITH OR WITHOUT `pgm_row_window` (`Q36`, `Q37`, `Q38`, etc.)!
+    // Hash/Arena paths work WITH OR WITHOUT `pgm_row_window`!
     if group_view_indices.len() == 1 {
         let gv = group_view_indices[0];
         let gci = group_col_indices[0];
@@ -86430,7 +86430,7 @@ fn execute_segment_vectorized_agg(
             let views_ref = &views;
             let pred_ref = &bound_pred;
 
-            // Sub-path 1Dict-A: Pure `CountStar` (`Q13` `SearchPhrase, COUNT(*)`) — zero `Vec<TileAcc>` allocs + Top-K!
+            // Sub-path 1Dict-A: Pure `CountStar` ( `query_text, COUNT(*)`) — zero `Vec<TileAcc>` allocs + Top-K!
             if bound_aggs.len() == 1 && matches!(bound_aggs[0], BoundAggOp::CountStar) {
                 type DictCountPartial = (Vec<CtFastHashMap<u32, u64>>, u64);
                 let partials: Vec<DictCountPartial> = if workers >= 2 {
@@ -86676,7 +86676,7 @@ fn execute_segment_vectorized_agg(
             }
 
             // Sub-path 1Dict-B: Disjoint `(code, uid)` `FlatPairSet` `COUNT(DISTINCT Int64)`
-            // (`Q11`, `Q14`: ZERO per-group `HashSet`s, ZERO merges, zero skew!).
+            // ( ZERO per-group `HashSet`s, ZERO merges, zero skew!).
             if finalize_direct
                 && workers >= 2
                 && bound_aggs.len() == 1
@@ -87161,7 +87161,7 @@ fn execute_segment_vectorized_agg(
             }
         }
 
-        // Mode 1IntHash: Single unbounded `Int64`/`Int64Bp128` GROUP BY (`UserID`/`RegionID` in ClickBench Q9/Q10/Q14/Q35)
+        // Mode 1IntHash: Single unbounded `Int64`/`Int64Bp128` GROUP BY (`UserID`/`RegionID` in columnar /)
         // with radix-partitioned linear scatter -> parallel FlatIntCountMap / FlatPairSet + pushed-down Top-K!
         if views[gv].is_int_col() {
             let gv_null_bm = views[gv].null_bitmap();
@@ -87433,7 +87433,7 @@ fn execute_segment_vectorized_agg(
             }
 
             // Sub-path 1Int-B: Disjoint `(gkey, uid)` `FlatPairSet` `COUNT(DISTINCT Int64)`
-            // (`Q9` single-agg & `Q10` multi-agg: ZERO per-group `HashSet`s, ZERO skew, ZERO merges!).
+            // ( single-agg & multi-agg: ZERO per-group `HashSet`s, ZERO skew, ZERO merges!).
             let mut single_int_dist: Option<(usize, usize)> = None;
             let mut dist_cnt = 0usize;
             for (ai, op) in bound_aggs.iter().enumerate() {
@@ -87458,7 +87458,7 @@ fn execute_segment_vectorized_agg(
                 let dv_has_nulls = views[dv].null_bitmap().is_some();
                 let est_per_bucket = (row_count / (workers * p_parts * 2)).saturating_add(64);
                 if bound_aggs.len() == 1 {
-                    // Pure `GROUP BY int_col` + `COUNT(DISTINCT int_col)` (`Q9`)!
+                    // Pure `GROUP BY int_col` + `COUNT(DISTINCT int_col)` !
                     type IntPairScatter = (
                         Vec<Vec<(i64, i64)>>,
                         Vec<i64>,
@@ -87638,7 +87638,7 @@ fn execute_segment_vectorized_agg(
                     }
                     return Ok(Some(SegmentAggOut::FinalRows(rows)));
                 } else {
-                    // Multi-agg `GROUP BY int_col` with 1 `COUNT(DISTINCT int_col)` (`Q10`)!
+                    // Multi-agg `GROUP BY int_col` with 1 `COUNT(DISTINCT int_col)`!
                     let baggs_ref = &bound_aggs;
                     let make_other_accs = || -> Vec<TileAcc> {
                         baggs_ref
@@ -88018,8 +88018,8 @@ fn execute_segment_vectorized_agg(
             }
         }
 
-        // Mode 1StrArenaHash: Single non-dict String (`URL`/`Title`/`Referer` in ClickBench
-        // `Q33`, `Q34`, `Q36`, `Q37`, `Q38`, `Q21`, `Q22`!) using a contiguous per-partition byte
+        // Mode 1StrArenaHash: Single non-dict String (`URL`/`Title`/`Referer` in columnar
+        // ) using a contiguous per-partition byte
         // arena (`FlatArenaStrMap`) — ZERO per-group heap `Vec<u8>` allocations + parallel 16-way
         // merge + zero-`String`-alloc Top-K (`limit <= 65_536`)! Works WITH OR WITHOUT PGM window!
         if matches!(
@@ -88040,7 +88040,7 @@ fn execute_segment_vectorized_agg(
             let views_ref = &views;
             let pred_ref = &bound_pred;
 
-            // Sub-path 1Str-A: Pure `CountStar` (`Q33`, `Q34`, `Q36`, `Q37`, `Q38`)!
+            // Sub-path 1Str-A: Pure `CountStar`!
             if bound_aggs.len() == 1 && matches!(bound_aggs[0], BoundAggOp::CountStar) {
                 type StrCountPartial = (Vec<FlatArenaStrMap<u64>>, u64);
                 let ov_ref = &arena_overflow;
@@ -88621,8 +88621,8 @@ fn execute_segment_vectorized_agg(
     }
 
     // Mode 2Flat, Mode 2PackedHash & Mode 2PairInline: Two GROUP BY columns!
-    // Covers TPC-H Q01 `(l_returnflag, l_linestatus)`, ClickBench Q13 `(SearchEngineID, SearchPhrase)`,
-    // ClickBench Q15/Q17 `(UserID, SearchPhrase)`, Q19 `(OS, UserAgent)`, Q30/Q31/Q32, Q40/Q41!
+    // Covers relational `(l_returnflag, l_linestatus)`, columnar ``,
+    // columnar `(UserID, query_text)` `(OS, UserAgent)`
     // PackedHash & PairInline work WITH OR WITHOUT `pgm_row_window`!
     if group_view_indices.len() == 2 {
         let (gv0, gv1) = (group_view_indices[0], group_view_indices[1]);
@@ -88725,8 +88725,8 @@ fn execute_segment_vectorized_agg(
             let views_ref = &views;
             let pred_ref = &bound_pred;
 
-            // Ultra-fast Phase-1 linear scatter + Phase-2 exclusive FlatIntDictCountMap + Top-K
-            // (+ Q17 2-phase unordered LIMIT <= 64 exact probe!).
+            // Fast Phase-1 linear scatter + Phase-2 exclusive FlatIntDictCountMap + Top-K
+            // (+ 2-phase unordered LIMIT <= 64 exact probe!).
             let int_code_pair = match (k0_kind, k1_kind) {
                 (PackedColKind::Int(_), PackedColKind::Dict(_) | PackedColKind::Bool(_)) => {
                     Some((k0_kind, k1_kind, false))
@@ -88741,10 +88741,10 @@ fn execute_segment_vectorized_agg(
                 && row_count < u32::MAX as usize
                 && let Some((int_kind, code_kind, swapped)) = int_code_pair
             {
-                // Q17 Unordered `LIMIT <= 64` 2-Phase Exact Probe:
-                // Phase 1 grabs the first `limit` distinct `(UserID, SearchPhrase)` keys sequentially;
+                // Unordered `LIMIT <= 64` 2-Phase Exact Probe:
+                // Phase 1 grabs the first `limit` distinct `(UserID, query_text)` keys sequentially;
                 // Phase 2 scans all tiles in parallel checking ONLY the `<= 64` target `i64`s first
-                // before touching `SearchPhrase` -> 100% exact totals with ZERO 2M-entry hash table!
+                // before touching `query_text` -> 100% exact totals with ZERO 2M-entry hash table!
                 if finalize_direct
                     && let Some(tk) = top_k
                     && tk.order_by.is_empty()
@@ -89275,7 +89275,7 @@ fn execute_segment_vectorized_agg(
                 }
             }
 
-            // Mode 2PairInline (`Q30`, `Q31`, `Q32`, `Q40`, `Q41`!):
+            // Mode 2PairInline:
             // Unboxed `FlatPairArenaMap` (contiguous `InlineNumAcc` arena -> ZERO per-group `Vec`
             // mallocs!) + parallel 16/32-partition merge + pushed-down Top-K (`limit <= 65_536`)!
             let inline_kinds_opt: Option<Vec<InlineAggKind>> = if !bound_aggs.is_empty() {
@@ -92399,7 +92399,7 @@ fn eval_multi_int_str_row_into_map<'a>(
         let p = ((h >> 56) as usize) & p_mask;
         return Ok(maps[p].try_add_key(ints, s0, &[], nulls, h, 1));
     }
-    // 2 string keys (e.g. Q39 `Src` and `Dst`): copy non-empty `s0` into reusable L1 scratch so `s1`
+    // 2 string keys ( `Src` and `Dst`): copy non-empty `s0` into reusable L1 scratch so `s1`
     // can borrow directly from `curs` with ZERO per-row heap allocations!
     let s0_is_non_empty = match eval_bound_str_key_at_cached(
         &bound_keys[str_idxs[0]],
@@ -93001,8 +93001,8 @@ fn execute_segment_time_bucket_agg(
     };
     let p_mask = p_parts - 1;
 
-    // Sub-Path K1: Single string-expression group key (`Q28` `REGEXP_REPLACE(Referer, ...)` AND
-    // `Q39` `CASE WHEN (SearchEngineID=0 AND AdvEngineID=0) THEN Referer ELSE '' END`!)
+    // Sub-Path K1: Single string-expression group key ( `REGEXP_REPLACE(Referer,...)` AND
+    // `CASE WHEN (engine_id=0 AND category_id=0) THEN Referer ELSE '' END`!)
     // Uses partitioned `FlatArenaStrMap` — ZERO per-row/per-group `String`/`Vec<u8>` allocs!
     if bound_keys.len() == 1
         && matches!(
@@ -93331,7 +93331,7 @@ fn execute_segment_time_bucket_agg(
                 }
             }
         } else {
-            // General aggs on single string-expression key (`Q28`: `COUNT(*), AVG(length(Referer))`!).
+            // General aggs on single string-expression key ( `COUNT(*), AVG(length(Referer))`!).
             type K1GenBucket = (FlatArenaStrMap<usize>, Vec<Vec<TileAcc>>);
             type K1GenPartial = (Vec<K1GenBucket>, Option<Vec<TileAcc>>);
             let partials: Vec<K1GenPartial> = if workers >= 2 {
@@ -93602,7 +93602,7 @@ fn execute_segment_time_bucket_agg(
         }
     }
 
-    // Sub-Path K2: Single `i64`-producing group key (`Q42` `DATE_TRUNC('minute', EventTime)` /
+    // Sub-Path K2: Single `i64`-producing group key ( `DATE_TRUNC('minute', EventTime)` /
     // `toStartOfMinute`, `ExtractMinute`, `IntAddConst`) -> partitioned `CtFastHashMap<i64, ...>`!
     if bound_keys.len() == 1
         && matches!(
@@ -93862,7 +93862,7 @@ fn execute_segment_time_bucket_agg(
     }
 
     // Sub-Path K3: Unboxed 3-Key `(Int64, ExtractMinute/TimeBucketMinute/Int64, DictStr)` + `CountStar`
-    // (`Q18`: `GROUP BY UserID, EXTRACT(MINUTE FROM EventTime), SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10`!)
+    // ( `GROUP BY UserID, EXTRACT(MINUTE FROM EventTime), query_text ORDER BY COUNT(*) DESC LIMIT 10`!)
     // ZERO heap allocations per group + parallel 32-partition merge + pushed-down Top-K (`limit <= 65_536`)!
     if bound_keys.len() == 3
         && bound_aggs.len() == 1
@@ -94229,7 +94229,7 @@ fn execute_segment_time_bucket_agg(
     }
 
     // Sub-Path K5: Unboxed contiguous-arena `FlatMultiIntStrCountMap` (`0..=3` int keys + `1..=2`
-    // string/expression keys + `COUNT(*)`, e.g. ClickBench `Q39`, non-dict `Q18`, `Q16`!).
+    // string/expression keys + `COUNT(*)`, e.g. columnar, non-dict).
     // ZERO per-row & ZERO per-group heap allocations + parallel 32-partition merge + pushed-down Top-K!
     if bound_aggs.len() == 1
         && matches!(bound_aggs[0], BoundAggOp::CountStar)
@@ -94779,7 +94779,7 @@ fn execute_segment_time_bucket_agg(
 }
 
 // =============================================================================
-// Multi-Segment 100M Scaling Engine (32-Shard Streaming + Q17 Early Probe)
+// Multi-Segment 100M Scaling Engine (32-Shard Streaming + Early Probe)
 // =============================================================================
 
 const MULTI_SEG_SHARDS: usize = 32;
@@ -94868,8 +94868,8 @@ struct FlatPreparedSeg {
     phase1_sels: Option<Vec<Vec<u16>>>,
 }
 
-/// Step 1 of the flat `(seg_pos, tile_idx)` 16-core scheduler:
-/// - For `active_segs.len() <= 4` (e.g. ClickBench `Q36–Q42` with 2 active segments on 100M!):
+/// Step 1 of the flat `(seg_pos, tile_idx)` Parallel scheduler:
+/// - For `active_segs.len <= 4` (e.g. columnar with 2 active segments on 100M!):
 ///   prepare segments sequentially so `read_ctseg_raw_blocks_selective` AND Phase-1 predicate
 ///   evaluation inside EACH segment use ALL `ct_worker_count()` CPU cores without reentrancy!
 /// - For `5 <= active_segs.len() < ct_worker_count()`:
@@ -95370,7 +95370,7 @@ fn eval_staged_phase1_sels(
         } else {
             None
         };
-        // Cold `COMPACT_V2` trigram-only 0-match prune (`Q21`/`Q22`!): if Stage 0 has a positive
+        // Cold `COMPACT_V2` trigram-only 0-match prune: if Stage 0 has a positive
         // `LIKE` on an uncached `COMPACT_V2` column and `trigram_idx` proves 0 candidate chunks,
         // skip the entire segment with ZERO `dict_sec` or BP128 reads!
         if active_masks.is_none()
@@ -95410,7 +95410,7 @@ fn eval_staged_phase1_sels(
         };
 
         // Zero-dict-alloc `ParsedFdbpIdsOnly` `code != 0` shortcut for filter-only `col <> ''`
-        // (e.g., `SearchPhrase <> ''` in `Q30`/`Q31`!): skips parsing 100k+ dict entries completely!
+        // (e.g., `query_text <> ''` in): skips parsing 100k+ dict entries completely!
         if raw.first().copied() == Some(COL_ENC_DICT_STR_FDBP)
             && !save_decoded_cids.is_some_and(|s| s.contains(&cid))
             && plan_col_is_only_not_empty_str(pred_plan, ci)
@@ -95448,7 +95448,7 @@ fn eval_staged_phase1_sels(
             ));
         }
 
-        // Ultra-sparse late-stage `DictStrFdbp` shortcut (`Q21`/`Q22`!): when earlier stages
+        // Ultra-sparse late-stage `DictStrFdbp` shortcut: when earlier stages
         // narrowed surviving rows to a tiny set (`<= 8192` or `16x < dict.len()`), evaluate
         // `ops` lazily ONLY on the touched dict codes instead of scanning all 200k dict entries!
         if let Some(cur_act) = active_masks.as_ref()
@@ -95880,8 +95880,8 @@ fn prepare_segment_raw_for_multi_agg_ex(
         });
     let mut use_two_phase = !pred_col_indices.is_empty()
         && (pred_col_indices.len() < active_col_indices.len() || has_staged_str_benefit);
-    // Avoid 2x decompression of large local `TiledZstdStr` predicate columns (e.g. Q27 `WHERE URL <> ''`
-    // + `GROUP BY CounterID`): when a single predicate column is a large string and every non-predicate
+    // Avoid 2x decompression of large local `TiledZstdStr` predicate columns ( `WHERE URL <> ''`
+    // + `GROUP BY tenant_id`): when a single predicate column is a large string and every non-predicate
     // column is a smaller non-string column, single-phase shares ONE Zstd tile decompression across filter + agg!
     if use_two_phase && !has_staged_str_benefit && !seg.is_remote() {
         let pred_has_str = pred_col_indices
@@ -96176,7 +96176,7 @@ fn parse_prepared_views<'a>(
 }
 
 /// Parallel variant of [`parse_prepared_views`] for few-segment (`1..=4` seg) multi-column queries
-/// (such as `Q39` decoding both `Referer` and `URL` Compact V2 Zstd dictionaries simultaneously!).
+/// (such as decoding both `Referer` and `URL` Compact V2 Zstd dictionaries simultaneously!).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn parse_prepared_views_parallel<'a>(
     raw_blocks: &'a HashMap<u32, Arc<Vec<u8>>>,
@@ -96625,7 +96625,7 @@ fn scan_int_view_small_bloom_rows(
 }
 
 /// 2-Phase Exact Key-Selection Pushdown for Multi-Segment `GROUP BY ... LIMIT K`
-/// (`order_by.is_empty()`, `having.is_none()`, `K <= 128`, e.g. ClickBench `Q17`!):
+/// (`order_by.is_empty`, `having.is_none`, `K <= 128`, e.g. columnar):
 /// - **Phase 1 (Key Discovery):** Scans segments from seg 0 ONLY until `K` distinct group keys
 ///   have been collected (typically inside the first ~100 rows of seg 0, `< 0.2 ms`!), keeping
 ///   exact partial aggregates (`COUNT(*)`, `COUNT(col)`, `SUM`, `AVG`, `MIN`, `MAX`) for the
@@ -97292,7 +97292,7 @@ fn try_multi_seg_unordered_limit_2phase_probe(
     Ok(Some((finalize_out(discovered_keys, prefix_accs), p1_pgm_skipped)))
 }
 
-/// Multi-Segment 2-Phase Unordered Early Probe (`Q17`):
+/// Multi-Segment 2-Phase Unordered Early Probe:
 /// Phase 1 probes tiles across segments until `limit` distinct `(k0, k1)` pairs are found.
 /// Phase 2 injects `InIntSet(col0, probed_k0s)` so zone maps + SIMD prune 99.99% of rows
 /// across all segments and retains ONLY the exact `limit` probed pairs with 100% exact totals!
@@ -97597,7 +97597,7 @@ fn try_multi_seg_unordered_limit_early_probe(
     Ok(Some((rows, pgm_skipped_atomic.load(AtomicOrdering::Relaxed))))
 }
 
-/// Radix Engine 4.1 — Multi-Segment Ungrouped `COUNT(DISTINCT Int64)` (`Q04`) via 64/256-way
+/// Radix Engine 4.1 — Multi-Segment Ungrouped `COUNT(DISTINCT Int64)` via 64/256-way
 /// lock-free two-pass radix (`RadixPartChunks<i64>` -> worker-reused L2-resident `FlatI64Set`)!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_multi_seg_ungrouped_count_distinct_int(
@@ -97956,7 +97956,7 @@ where
     }
 }
 
-/// Header-only dictionary scan for unfiltered `COUNT(DISTINCT col)` (`Q05`):
+/// Header-only dictionary scan for unfiltered `COUNT(DISTINCT col)`:
 /// 1. On `block_cache` hit, scans ONLY the dictionary header without parsing `tile_minmax` /
 ///    `null_bm` / `Bp128View`.
 /// 2. On cold non-TDE `.ctseg` v2+ segments encoded as `CTSEG_CODEC_RAW + COL_ENC_DICT_STR_FDBP`
@@ -98302,7 +98302,7 @@ impl DictStrFdbpHeader {
     }
 
     /// Flat contiguous SIMD substring scan over `dict_data` for `ContainsCs { needle, r1, r2 }`
-    /// across coalesced candidate trigram chunks (`Q20`!).
+    /// across coalesced candidate trigram chunks.
     pub(super) fn for_each_contains_cs_in_chunk_mask<F>(
         &self,
         chunk_mask: u64,
@@ -98979,7 +98979,7 @@ where
     Ok(Some((v2, counts_opt, comp_len)))
 }
 
-/// Cold selective partial-superblock `COUNT(*)` for `WHERE col LIKE/NOT LIKE pat` (`Q20`).
+/// Cold selective partial-superblock `COUNT(*)` for `WHERE col LIKE/NOT LIKE pat`.
 fn try_count_star_fdbp_v2_like_superblocks_only(
     seg: &CtsegMeta,
     schema: &CustomTableSchema,
@@ -99036,7 +99036,7 @@ fn try_count_star_fdbp_v2_like_superblocks_only(
     }))
 }
 
-/// Fast 64 KiB trigram-only 0-match segment check for cold positive `LIKE` filters (`Q21`/`Q22`).
+/// Fast 64 KiB trigram-only 0-match segment check for cold positive `LIKE` filters.
 /// Returns `Ok(true)` ONLY when `trigram_idx` mathematically proves 0 matching dict entries.
 fn try_check_fdbp_v2_like_trigram_empty(
     seg: &CtsegMeta,
@@ -99221,7 +99221,7 @@ impl FdbpV2TailOwned {
     }
 }
 
-/// Cold selective partial-superblock positive `LIKE` row-ID evaluator (`Q23` wave Top-K Mode B!):
+/// Cold selective partial-superblock positive `LIKE` row-ID evaluator ( wave Top-K Mode B!):
 /// reads ONLY `tri_sec` + matching superblocks + (if >= 1 dict code matches) `tail` BP128 codes!
 #[allow(clippy::too_many_arguments)]
 fn try_eval_fdbp_v2_like_superblocks_matching_rows(
@@ -99318,7 +99318,7 @@ fn try_eval_fdbp_v2_like_superblocks_matching_rows(
     Ok(Some(matching_rows))
 }
 
-/// Owned cold `V2_CHAR_LENS` length lookup table + BP128 tail (`Q27`!): loaded with ZERO
+/// Owned cold `V2_CHAR_LENS` length lookup table + BP128 tail: loaded with ZERO
 /// `dict_sec` disk I/O and ZERO front-code string decompression!
 struct FdbpV2LensAndTailOwned {
     meta: FusedDictLenMeta,
@@ -99453,7 +99453,7 @@ fn read_dict_str_fdbp_v2_lens_and_tail_only(
     Ok(Some(arc))
 }
 
-/// Radix Engine 4.2 — Multi-Segment Ungrouped `COUNT(DISTINCT Str)` (`Q05`) via 64/128-way
+/// Radix Engine 4.2 — Multi-Segment Ungrouped `COUNT(DISTINCT Str)` via 64/128-way
 /// lock-free two-pass radix over segment dict slices (keeping the O(dict_size) zero-row-scan
 /// fast path!) -> worker-reused L2-resident `FlatArenaStrMap<()>`!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -99512,7 +99512,7 @@ fn execute_multi_seg_ungrouped_count_distinct_str(
             if non_null == 0 {
                 continue;
             }
-            // Header-Only Dictionary Fast Path (`Q05`): on unfiltered `DictStrFdbp` / `DictStr`
+            // Header-Only Dictionary Fast Path: on unfiltered `DictStrFdbp` / `DictStr`
             // segments with `non_null > 0`, inspect ONLY the dictionary header without reading or
             // decoding the 100M-row BP128 code stream!
             if pred_plan.is_empty() {
@@ -99985,16 +99985,16 @@ fn execute_multi_seg_ungrouped_count_distinct_str(
 }
 
 /// Radix Engine 4.3 — Multi-Segment 64/256-Way Lock-Free Radix `GROUP BY int_col` +
-/// `COUNT(DISTINCT Int64)` (+ optional inline numeric aggs, ClickBench `Q08` and `Q09`!) using
+/// `COUNT(DISTINCT Int64)` (+ optional inline numeric aggs, columnar) using
 /// `RadixPartChunks<(i64, i64)>` -> worker-reused L2-resident `FlatPairSet` + worker-local
 /// `FlatIntCountMap` + lock-free per-worker `FlatIntInlineMap`!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[cfg(test)]
 static INT_NON_DIST_TOPK_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// 100% mathematically exact Two-Phase Non-Distinct-Order-Key Top-K for
+/// exact Two-Phase Non-Distinct-Order-Key Top-K for
 /// `GROUP BY 1int, <non-distinct inline aggs>, COUNT(DISTINCT int) ORDER BY <non-distinct> LIMIT K`
-/// (`Q09`!).
+/// .
 ///
 /// Phase 1: Scan ONLY the non-distinct columns (skipping `dist_col_idx` completely!) into
 /// per-worker `FlatIntInlineMap`s, merge, sort by `top_k.order_by`, and extract the exact top-`K`
@@ -101347,7 +101347,7 @@ fn execute_multi_seg_1int_count_distinct_int(
     let other_n = final_other_kinds.len();
     let total_rows = total_active_rows(active_segs);
     // Compute global integer zone-map span of `group_col_idx` for zero-hash dense array
-    // inline accumulators (`Q09`) and Pass-2 distinct counts (`Q08`, `Q09`)!
+    // inline accumulators and Pass-2 distinct counts!
     let group_cid = schema.columns[group_col_idx].col_id;
     let dense_domain: Option<(i64, usize)> = if other_n <= 4 && !active_segs.is_empty() {
         let mut gmin = i64::MAX;
@@ -101388,7 +101388,7 @@ fn execute_multi_seg_1int_count_distinct_int(
 
     // Use Two-Phase top-K distinct pruning when the group domain is wide/high-cardinality
     // (where Top-K covers a small fraction of rows) or on small tables; for dense low-cardinality
-    // domains at multi-million-row scale (`Q09`), Single-Pass with zero-hash dense accumulators
+    // domains at multi-million-row scale, Single-Pass with zero-hash dense accumulators
     // avoids scanning `group_col` + `prepare_segment_raw` twice!
     if let Some(res) = try_execute_multi_seg_1int_count_distinct_int_non_dist_topk(
             active_segs,
@@ -102112,7 +102112,7 @@ fn execute_multi_seg_1int_count_distinct_int(
         return Ok(Some((rows, total_sk)));
     }
 
-    // Multi-agg (`Q09`): combine `merged_other` inline aggs with `total_dist_cnts`!
+    // Multi-agg: combine `merged_other` inline aggs with `total_dist_cnts`!
     let mut rows = Vec::with_capacity(merged_other.len + usize::from(has_null_g));
     for (k, accs) in merged_other.iter() {
         let mut vals = Vec::with_capacity(aggs.len());
@@ -102352,7 +102352,7 @@ fn flush_local_int32_dict_counts(
 }
 
 /// Radix Engine 4.4 — Multi-Segment 64/256-Way Lock-Free Radix `GROUP BY str_col` +
-/// `COUNT(DISTINCT Int64)` (`Q10`, `Q13`)!
+/// `COUNT(DISTINCT Int64)`!
 /// - Pass 1: 16 workers scatter `(str_bytes, str_hash, uid)` by `hash_pair(str_hash, uid)` into
 ///   `P = 64/256` lock-free chunk lists (zero skew even when 88% of rows share `""`!).
 /// - Pass 2: 16 workers steal `p = 0..P`, reuse ONE L2-resident `FlatArenaStrPairShard`, drop each
@@ -103246,7 +103246,7 @@ fn execute_multi_seg_1str_count_distinct_int(
 }
 
 /// Low-overhead distinct `i64` set for selective grouped `COUNT(DISTINCT int_col)` queries
-/// (`Q22` and any `GROUP BY str` + `COUNT(DISTINCT int)` + mixed aggregates): zero heap
+/// ( and any `GROUP BY str` + `COUNT(DISTINCT int)` + mixed aggregates): zero heap
 /// allocation for 0- or 1-element groups, inline small vec up to 8 values, promoting seamlessly
 /// to `FlatI64Set` for larger groups.
 enum CompactI64Set {
@@ -103527,11 +103527,11 @@ fn classify_multi_seg_mixed_aggs_ext(
 
 /// Multi-Segment 1-String GROUP BY + `COUNT(DISTINCT Int64)` + arbitrary mixed aggregates
 /// (`COUNT(*)`, `COUNT(col)`, `SUM`/`AVG`, `MIN`/`MAX(str|int)`, `SUM/AVG(length(str))` —
-/// e.g. `Q22`!):
+/// ):
 /// - Uses staged column-by-column Phase-1 lazy filtering (`eval_staged_phase1_sels`) so
 ///   negated/late-stage predicates skip dead tiles completely!
 /// - Reuses Phase-1 decoded `TiledZstdStr` tile buffers via `predecoded_tiles` with ZERO
-///   double decompression for shared predicate/aggregate columns (`Title`, `URL`, `SearchPhrase`)!
+///   double decompression for shared predicate/aggregate columns (`Title`, `URL`, `query_text`)!
 /// - Aggregates lock-free per worker with `FlatArenaStrMap<usize>` + `CompactI64Set` (zero heap
 ///   alloc for 1-row groups, DictStr dict-code batching when dense) and merges cleanly across
 ///   32 shards with parallel finalization + Top-K!
@@ -104127,7 +104127,7 @@ fn execute_multi_seg_1str_mixed_with_distinct(
 }
 
 /// Radix Engine 4.5 — Multi-Segment 64-Way Lock-Free Radix `GROUP BY (Int, Str)` / `(Str, Int)` +
-/// `COUNT(DISTINCT Int64)` (`Q11`: `MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID)`)!
+/// `COUNT(DISTINCT Int64)` ( `MobilePhone, device_model, COUNT(DISTINCT UserID)`)!
 /// Preserves 100% SQL NULL semantics across `(k_int, k_str, uid)` including all-NULL-`uid` zero-count groups!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_multi_seg_1int_1str_count_distinct_int(
@@ -104981,7 +104981,7 @@ fn execute_multi_seg_1int_1str_count_distinct_int(
     Ok(Some((rows, total_sk)))
 }
 
-/// Radix Engine 3B — Multi-Segment Shape A: 1-Int + `COUNT(*)` (`Q15`, `Q35`, `Q07`) via
+/// Radix Engine 3B — Multi-Segment Shape A: 1-Int + `COUNT(*)` via
 /// Single-Pass Hybrid L2-Direct (`<= 16K` distinct keys -> ZERO radix!) + Register-Run-Collapsed
 /// + 6 KiB L1 Pre-Agg + 24 KiB L1 Write-Combining `IntRunChunk` (`12B/run`) Radix (`P = 512`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -105101,7 +105101,7 @@ fn execute_multi_seg_int1_group(
                 continue;
             }
 
-            // Ultra-fast unfiltered multi-seg path (`Q15`, `Q35`!): skip `BoundTilePlan` &
+            // Fast unfiltered multi-seg path: skip `BoundTilePlan` &
             // `prepare_segment_raw_for_multi_agg` overhead when `seg_workers >= 2` (or single
             // tile worker) and column is present & uncleared!
             if is_unfiltered
@@ -105831,8 +105831,8 @@ fn scatter_raw_str_tile_hot_and_radix(
     true
 }
 
-/// Multi-Segment `DATE_TRUNC('minute', col)` + `COUNT(*)` fast path (`ClickBench Q42`!)
-/// Uses flat `(seg_pos, tile_idx)` 16-core work-stealing when `2 <= active_segs.len() < workers`,
+/// Multi-Segment `DATE_TRUNC('minute', col)` + `COUNT(*)` fast path
+/// Uses flat `(seg_pos, tile_idx)` Parallel work-stealing when `2 <= active_segs.len < workers`,
 /// 128-row BP128 bulk unpack + 1-entry run-length cache into lock-free per-worker `FlatIntCountMap`s!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_multi_seg_time_bucket_minute_count(
@@ -106283,12 +106283,12 @@ fn execute_multi_seg_time_bucket_minute_count(
 }
 
 /// Radix Engine 3A — Multi-Segment Shape B: 1-Str (bare column or single string expression) +
-/// `COUNT(*)` (`Q12`, `Q33`, `Q34`, `Q36`, `Q37`, `Q38`)!
+/// `COUNT(*)`!
 /// - **Zipfian L2 Hot-Table + Stream-Drop Owned Radix (`TiledZstdStr` / `ChunkedStr` / `PlainStr`,
-///   `Q33`, `Q34`, `Q36`–`Q38`)**: per-worker 8K-slot L2-resident `HotStrCountMap` absorbs hot
+///   )**: per-worker 8K-slot L2-resident `HotStrCountMap` absorbs hot
 ///   strings directly in L2 cache while tail misses scatter owned bytes into `P = 64/256/2048`
 ///   sequential `RadixStrChunks<WeightedStrItem>` slabs so decoded tiles drop IMMEDIATELY!
-/// - **DictStr Fast Path (`Q12` `SearchPhrase`)**: zero-hash per-segment flat `Vec<u64>` code
+/// - **DictStr Fast Path**: zero-hash per-segment flat `Vec<u64>` code
 ///   counting -> lock-free radix scatter -> worker-reused L2-resident `FlatArenaStrMap<u64>`!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_multi_seg_str1_group(
@@ -106352,7 +106352,7 @@ fn execute_multi_seg_str1_group(
     // Pass 1: 100% lock-free parallel scan with per-worker L2 `HotStrCountMap` + stream-drop
     // decoded tiles into `weighted_parts`.
     // When `2 <= active_segs.len() < ct_worker_count()` (local), use ONE flat `(seg_pos, tile_idx)`
-    // 16-core work-stealing wave so ALL cores run without nested `run_scoped_map` reentrancy (`Q36–Q38`!).
+    // Parallel work-stealing wave so ALL cores run without nested `run_scoped_map` reentrancy.
     if should_use_flat_tile_multi_seg(active_segs) {
         let Some((ready_segs, sk)) = prepare_flat_segments_for_multi_agg(
             active_segs,
@@ -106980,7 +106980,7 @@ fn execute_multi_seg_str1_group(
             let bk_ref = &bound_key;
             let sels_ref = phase1_sels.as_deref();
 
-            // Path A: Zero-hash flat code-array fast path for `DictStr` / `DictStrFdbp` (`Q12`!)
+            // Path A: Zero-hash flat code-array fast path for `DictStr` / `DictStrFdbp`
             // followed by 100% lock-free radix scatter of non-zero `(dict_bytes, cnt)` pairs!
             if let BoundGroupKey::Column(gv) = bound_key
                 && let Some(dict) = views[gv].dict_entries()
@@ -107126,7 +107126,7 @@ fn execute_multi_seg_str1_group(
                 continue;
             }
 
-            // Path B: Zipfian L2 Hot-Table + Stream-Drop Owned Radix (`TiledZstdStr` / `ChunkedStr` / `PlainStr`, `Q33`, `Q34`, `Q36`–`Q38`)!
+            // Path B: Zipfian L2 Hot-Table + Stream-Drop Owned Radix (`TiledZstdStr` / `ChunkedStr` / `PlainStr`)!
             if can_use_raw_str_tile
                 && let &BoundGroupKey::Column(gv) = bk_ref
                 && matches!(
@@ -107764,7 +107764,7 @@ fn classify_multi_seg_mixed_aggs(
     Some(out)
 }
 
-/// Radix Engine 5 (1-Int Single-Sum/Avg Radix — `TPC-H Q18` Slayer!):
+/// Radix Engine 5 (1-Int Single-Sum/Avg Radix — `relational Slayer!):
 /// Lock-free 2-pass radix hash aggregation for `GROUP BY int_col` with a single
 /// `SUM(Float64|Int64)` or `AVG(Float64|Int64)` and optional pushed-down `CtAggHaving` + `CtAggTopK`.
 /// - Pass 1: 128-row bulk unpack of key & value blocks + 1-entry run-length pre-aggregation
@@ -107803,7 +107803,7 @@ fn execute_multi_seg_int1_radix_single(
     let next_ref = &next_seg;
 
     if is_float {
-        // Zero-RAM Streaming Sorted-Run Fast Path with Pushed `HAVING` (`TPC-H Q18`!):
+        // Zero-RAM Streaming Sorted-Run Fast Path with Pushed `HAVING`:
         // When `pred_plan.is_empty()` and segments are zone-map disjoint on `group_col_idx`,
         // scan all `(seg, tile)` flat across ALL cores verifying non-decreasing key order on the
         // fly (bailing cleanly to radix if ANY single row is out of order!). Interior complete runs
@@ -108152,7 +108152,7 @@ fn execute_multi_seg_int1_radix_single(
                             }
                         }
 
-                        // Co-Partitioned Disjoint-Segment L2-Local GROUP BY + HAVING (`TPC-H Q18`!):
+                        // Co-Partitioned Disjoint-Segment L2-Local GROUP BY + HAVING:
                         // Every segment owns a strictly disjoint `[seg_min, seg_max]` key interval!
                         // Accumulate each segment independently in parallel into a compact L2 flat
                         // array (`Vec<u32>` via integerized ALP when exact non-negative, else
@@ -108420,7 +108420,7 @@ fn execute_multi_seg_int1_radix_single(
             }
 
             // Single-Pass Exact Fixed-Point ALP `AtomicU32` Fast Path with Pushed `HAVING`
-            // (handles overlapping multi-worker segments like TPC-H Q18 `--workers 8`!).
+            // (handles overlapping multi-worker segments like relational `--workers 8`!).
             // When `group_col` has bounded domain (`span <= 8_000_000`) and `val_col` is non-null,
             // non-negative exact fixed-point ALP (`exp <= 2, fac == 0, exceptions.is_empty()`),
             // run-length coalesce consecutive keys in registers and `fetch_add` into ONE flat
@@ -109861,9 +109861,9 @@ fn execute_multi_seg_int1_radix_single(
     Ok(Some((rows, total_sk)))
 }
 
-/// Multi-Segment Shape A2: 1-Int + `InlineNumAcc` (`Q27`: `GROUP BY CounterID, AVG(length(URL)), COUNT(*)`)!
+/// Multi-Segment Shape A2: 1-Int + `InlineNumAcc` ( `GROUP BY tenant_id, AVG(length(URL)), COUNT(*)`)!
 /// Uses lock-free per-worker `FlatIntInlineMap` with a 1-entry run-length cache (zero hash probes
-/// on sorted `ORDER BY[0]` keys like `CounterID`!) + automatic 32-shard overflow spill for
+/// on sorted `ORDER BY[0]` keys like `tenant_id`!) + automatic 32-shard overflow spill for
 /// high-cardinality keys!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_multi_seg_int1_inline(
@@ -109888,7 +109888,7 @@ fn execute_multi_seg_int1_inline(
     if n_aggs == 0 {
         return Ok(None);
     }
-    // 1-Int Single-Sum/Avg Lock-Free Radix Engine (`TPC-H Q18`: `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`)!
+    // 1-Int Single-Sum/Avg Lock-Free Radix Engine (`relational `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`)!
     if n_aggs == 1
         && matches!(
             final_inline_kinds[0],
@@ -109986,7 +109986,7 @@ fn execute_multi_seg_int1_inline(
     };
     let spill_fn_ref = &spill_map_into_shards;
 
-    // Pre-classify cold `V2_CHAR_LENS` fast path (`Q27`: `GROUP BY int_col, AVG(length(str_col)),
+    // Pre-classify cold `V2_CHAR_LENS` fast path ( `GROUP BY int_col, AVG(length(str_col)),
     // COUNT(*) [WHERE str_col <> '']`): reads ONLY `lens_sec` (~90 KiB) + BP128 `tail`, completely
     // skipping `dict_sec` (9+ MiB/seg) disk I/O & front-code string decompression!
     #[derive(Clone, Copy)]
@@ -110119,7 +110119,7 @@ fn execute_multi_seg_int1_inline(
                 }
                 let seg = active_segs[idx];
 
-                // Ultra-Fast Cold `V2_CHAR_LENS` Path (`Q27`): bypasses `dict_sec` I/O & decode!
+                // Fast Cold `V2_CHAR_LENS` Path: bypasses `dict_sec` I/O & decode!
                 if let Some(cfg) = cold_v2_len_cfg
                     && matches!(
                         resolve_pgm_row_window(seg, schema, pred_plan),
@@ -110479,7 +110479,7 @@ fn execute_multi_seg_int1_inline(
                 let dense_unfiltered = sels_ref.is_none() && pred_ref.is_empty();
                 #[derive(Clone, Copy)]
                 enum FusedLenShape {
-                    /// Specialized 2-agg `Q27` shape: one `(Sum|Avg)(Byte|Char)Len` + one `CountStar|CountCol`.
+                    /// Specialized 2-agg shape: one `(Sum|Avg)(Byte|Char)Len` + one `CountStar|CountCol`.
                     LenAndCount { len_idx: usize, cnt_idx: usize },
                     /// Specialized single `(Sum|Avg)(Byte|Char)Len` agg at slot 0.
                     SingleLen,
@@ -110674,7 +110674,7 @@ fn execute_multi_seg_int1_inline(
                             let skip_empty = *skip_empty;
                             let has_char_len = *has_char_len;
                             let shape = *shape;
-                            // Fused `Q27` direct length pass (`WHERE str_col <> ''` +
+                            // Fused direct length pass (`WHERE str_col <> ''` +
                             // `AvgByteLen`/`SumByteLen`/`AvgCharLen`/`SumCharLen`/`CountStar`):
                             // 1) For `TiledZstdStr` with `TILED_STR_FLAG_BYTE_LEN_STREAM` where
                             //    `!has_char_len || p.tile_is_ascii(pt)`, decodes ONLY the compact
@@ -111325,7 +111325,7 @@ fn execute_multi_seg_int1_inline(
                             shape,
                         }) = fused_pass_ref
                         {
-                            // Fused `Q27` `DictStrFdbp` direct length pass: uses O(1) constant-key
+                            // Fused `DictStrFdbp` direct length pass: uses O(1) constant-key
                             // & constant-code BP128 fast paths + branchless empty-string skipping!
                             let CtBlockView::DictStrFdbp(d) = &views_ref[*sv] else {
                                 unreachable!();
@@ -111826,7 +111826,7 @@ fn execute_multi_seg_int1_inline(
         return Ok(Some((out, total_sk)));
     }
 
-    // Zero-lock fast path (`Q27`!): merge per-worker `FlatIntInlineMap`s directly!
+    // Zero-lock fast path: merge per-worker `FlatIntInlineMap`s directly!
     let mut it = worker_outs.into_iter();
     let Some((mut merged, first_null)) = it.next() else {
         return Ok(Some((Vec::new(), total_sk)));
@@ -111890,7 +111890,7 @@ pub fn derived_str_radix_execution_count() -> u64 {
     DERIVED_STR_RADIX_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// V4 Dedicated Zero-Copy `Q28` Engine (`REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')`
+/// V4 Dedicated Zero-Copy Engine (`REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')`
 /// + `{CountStar, CountCol, SumByteLen, AvgByteLen, MinCol}` on the SAME string column):
 /// - Pass 1 (16 cores, 100% lock-free): L2-resident `16_384`-slot (`768 KiB`) Zipfian hot-domain
 ///   pre-aggregator absorbs ~85–90% of rows in L2; once frozen at `8_192` occupied domains, tail
@@ -111901,7 +111901,7 @@ pub fn derived_str_radix_execution_count() -> u64 {
 ///   hot slots and tail rows into ONE worker-reused L2 `PartStrAggMap`, and applies `having_hint`
 ///   (`HAVING COUNT(*) > 100000`) BEFORE allocating any `String` or `JsonValue`!
 ///
-/// Increments `DERIVED_STR_RADIX_EXECUTIONS` only on the final `Ok(Some(..))` return (TRA-98).
+/// Increments `DERIVED_STR_RADIX_EXECUTIONS` only on the final `Ok(Some(..))` return.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn try_execute_multi_seg_derived_str_radix(
     active_segs: &[&CtsegMeta],
@@ -111994,7 +111994,7 @@ fn try_execute_multi_seg_derived_str_radix(
         )
     }
 
-    // Pass 1 (100% LOCK-FREE, ZERO TILE PINNING!):
+    // Pass 1 (100% LOCK-FREE, zero TILE PINNING!):
     // - Permanent 8K L2 `hot_map` absorbs ~85-90% Zipfian hot domains across all segments.
     // - Rolling 2K / 1 MiB `tail_pre` collapses clustered tail domains before copying owned
     //   `ref_bytes` into `owned_parts`.
@@ -112220,7 +112220,7 @@ fn try_execute_multi_seg_derived_str_radix(
                 }
                 CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => {
                     // Per-dictionary memoization for `UrlDomainExtract`: use precomputed
-                    // `dict_entry_counts()` with ZERO BP128 row scan when available on a full
+                    // `dict_entry_counts` with zero BP128 row scan when available on a full
                     // segment, otherwise count dictionary code frequencies in a tight array loop!
                     let dict = views[sv].dict_entries().unwrap();
                     let precomputed_counts: Option<&[u32]> =
@@ -112447,7 +112447,7 @@ fn try_execute_multi_seg_derived_str_radix(
         }
     }
     apply_final_rows_topk(&mut out, top_k);
-    // TRA-98: count only completed radix runs; every `Ok(None)` fallback and `Err` above returns
+    // count only completed radix runs; every `Ok(None)` fallback and `Err` above returns
     // before this point, so the counter proves the radix engine produced these rows.
     DERIVED_STR_RADIX_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
     Ok(Some((out, pgm_skipped.load(AtomicOrdering::Relaxed))))
@@ -112455,7 +112455,7 @@ fn try_execute_multi_seg_derived_str_radix(
 
 /// Multi-Segment Shape E: 1-Str (bare column or single string expression like `REGEXP_REPLACE`) +
 /// unboxed `InlineMixedAcc` (`CountStar`, `CountCol`, `Sum`/`Avg`, `SumByteLen`/`AvgByteLen`,
-/// `MinStr`, `MaxStr` — covering ClickBench `Q28` & `Q21`!) across 32 `FlatArenaStrMap<usize>`
+/// `MinStr`, `MaxStr` — covering columnar) across 32 `FlatArenaStrMap<usize>`
 /// shards with ZERO per-segment `CtCanonicalKey`/`CtGlobalAcc` boxing!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_multi_seg_str1_mixed_group(
@@ -112499,7 +112499,7 @@ fn execute_multi_seg_str1_mixed_group(
             return Ok(Some(res));
     }
 
-    // V4 Dedicated Zero-Copy `Q28` Engine dispatch:
+    // V4 Dedicated Zero-Copy Engine dispatch:
     // Triggers for `UrlDomainExtract` on a single string column with `{CountStar, CountCol,
     // SumByteLen, AvgByteLen, MinCol}` on that same column, and either no predicates or `col <> ''`.
     if bare_col_idx.is_none()
@@ -112649,7 +112649,7 @@ fn execute_multi_seg_str1_mixed_group(
 
     let worker_nulls: Vec<Option<Vec<InlineMixedAcc>>> = run_ct_workers(seg_workers, |wid| {
         // Lock-free single per-worker `(FlatArenaStrMap<usize>, Vec<InlineMixedAcc>)`: avoids
-        // 32-way L2/L3 cache thrashing and repeated mutex drains on `Q28` (~100k–200k domains),
+        // 32-way L2/L3 cache thrashing and repeated mutex drains on (~100k–200k domains),
         // spilling only if a worker exceeds 262,144 distinct groups or once at worker exit!
         let mut local_shard: Str1MixedShard = (FlatArenaStrMap::with_capacity(1024, 32768), Vec::new());
         let mut w_null: Option<Vec<InlineMixedAcc>> = None;
@@ -112862,7 +112862,7 @@ fn execute_multi_seg_str1_mixed_group(
             let mk_ref = seg_mixed_kinds.as_slice();
 
             // Direct single-pass contiguous tile-buffer fast path for single-string-column
-            // queries (`Q28`: `REGEXP_REPLACE(Referer, ...)` + `AVG(length(Referer))`, `COUNT(*)`,
+            // queries ( `REGEXP_REPLACE(Referer,...)` + `AVG(length(Referer))`, `COUNT(*)`,
             // `MIN(Referer)` `WHERE Referer <> ''`): avoids 2x cursor scan + mask/sel compaction
             // AND reuses the exact `&[u8]` slice directly for key extraction AND all aggregates!
             let direct_single_str_opt: Option<(usize, bool)> = if sels_ref.is_none()
@@ -113315,7 +113315,7 @@ fn classify_multi_seg_inline_aggs(
 }
 
 /// Flat 18-core `(seg, tile)` wave for 2-column low-cardinality `FlatGroupedArithKernel`
-/// (`nslots <= 64`, e.g. TPC-H Q01!). Skips redundant two-phase `phase1_sels` materialization
+/// (`nslots <= 64`, e.g. relational). Skips redundant two-phase `phase1_sels` materialization
 /// and eliminates E-core stragglers on 2..17 segment tables by stealing tiles dynamically across
 /// ALL CPU cores!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -113611,7 +113611,7 @@ fn execute_multi_seg_flat_2col_low_card_arith(
                 for li in 0..chunk_len {
                     slot_buf[li] = slot_buf[li] * s1_cnt + slot_buf1[li];
                 }
-                // Breakthrough 4: ALP Integerized Multi-Seg Q01 kernel (ZERO scvtf, ZERO fdiv!).
+                // Breakthrough 4: ALP Integerized Multi-Seg kernel (ZERO scvtf, ZERO fdiv!).
                 if let Some(aspec) = sg.q01_alp
                     && chunk_start.is_multiple_of(128)
                     && aspec.block_exception_free(views, chunk_start >> 7)
@@ -113988,7 +113988,7 @@ fn dense_sum_run_path_enabled() -> bool {
     }
 }
 
-/// Flat 18-core dense-slot 1-Int `SUM(expr)` multi-segment fast path (`TPC-H Q15` `revenue0`
+/// Flat 18-core dense-slot 1-Int `SUM(expr)` multi-segment fast path (`relational `supplier_revenue`
 /// and any bounded-domain integer `GROUP BY` with `SUM(arithmetic_expr)`!).
 /// Eliminates all per-group `HashMap` / `Vec<CtCanonicalKey>` allocations & 32-shard merges!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -114424,7 +114424,7 @@ fn execute_multi_seg_1int_dense_sum_expr(
 }
 
 /// Radix Engine 1 (Tier 1): 64/256/1024-Way Lock-Free Two-Pass Compact Inline-Slot Pair Radix
-/// (`Q30`, `Q31`, `Q32`, `Q41`!).
+/// .
 /// - Pass 1: 16 workers unpack 128-row BP128 chunks and scatter 24-byte `CompactPairRow`s into
 ///   per-partition chunk lists (ZERO hash-table locking!).
 /// - Pass 2: 16 workers steal partitions `0..P`, probe ONE reused L2/L3-resident 40-byte-slot
@@ -114445,7 +114445,7 @@ fn execute_multi_seg_int2_compact_radix(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
-    // Filtered queries (e.g. `Q30` 13.5M surviving rows) cap at `256` partitions so Pass 1
+    // Filtered queries ( 13.5M surviving rows) cap at `256` partitions so Pass 1
     // stays L1d/dTLB-resident via `CompactPairWcScatter` (`24 KiB`) and Pass 2 `CompactPairMap`
     // stays L2-resident (~160 KiB) instead of allocating 4,096 partitions!
     let num_parts = if !pred_plan.is_empty() {
@@ -114479,7 +114479,7 @@ fn execute_multi_seg_int2_compact_radix(
     let next_ref = &next_seg;
 
     // Pass 1: Lock-free parallel scan & 24-byte row scatter into `num_parts` radix chunk lists.
-    // Flat `(seg_pos, tile_idx)` 16-core work-stealing when `2 <= active_segs.len() < workers` (`Q41`!).
+    // Flat `(seg_pos, tile_idx)` Parallel work-stealing when `2 <= active_segs.len < workers`.
     if should_use_flat_tile_multi_seg(active_segs) {
         let Some((ready_segs, sk)) = prepare_flat_segments_for_multi_agg(
             active_segs,
@@ -114596,7 +114596,7 @@ fn execute_multi_seg_int2_compact_radix(
             });
         }
 
-        // V4 Fix 5: Small-work radix bypass (`Q41` ~15K surviving rows!): aggregate directly into
+        // V4 Fix 5: Small-work radix bypass ( ~15K surviving rows!): aggregate directly into
         // small L2-resident per-worker `CompactPairMap`s (zero 41 MiB radix memset / 1024 empty parts!).
         if flat_work_rows <= 250_000 {
             let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
@@ -115167,7 +115167,7 @@ fn execute_multi_seg_int2_compact_radix(
                 continue;
             }
 
-            // Fused Single-Pass `ParsedFdbpIdsOnly` `code != 0` Block-Skipping Path (`Q30`!):
+            // Fused Single-Pass `ParsedFdbpIdsOnly` `code != 0` Block-Skipping Path:
             // Zero `phase1_sels` materialization, zero dictionary allocation, skips all-empty
             // tiles + all-empty 128-row BP128 blocks (`max_val == 0`) WITHOUT unpacking
             // `(k0, k1, a0, a1)`, and scatters via L1-resident `CompactPairWcScatter`!
@@ -116024,9 +116024,9 @@ fn execute_multi_seg_int2_compact_radix(
     Ok(Some((rows, total_sk)))
 }
 
-/// Multi-Segment Shape C: 2-Int + `InlineNumAcc` (`Q30`, `Q31`, `Q32`, `Q40`, `Q41`)!
+/// Multi-Segment Shape C: 2-Int + `InlineNumAcc`!
 /// - Tier 1 (Radix Engine 1): 64/256/1024-way Lock-Free Compact 24B-row / 40B-slot Pair Radix
-///   whenever `k1` and all int agg columns fit in `i32` (`Q30`, `Q31`, `Q32`, `Q41`!).
+///   whenever `k1` and all int agg columns fit in `i32`.
 /// - Tier 2: 64/256/512-way Lock-Free Wide `(i64, i64)` Radix when all aggs are int-only (`n <= 4`).
 /// - Tier 3: General `FlatPairArenaMap` fallback for Float64 / ByteLen / `n > 4` aggs.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -116045,7 +116045,7 @@ fn execute_multi_seg_int2_group(
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
     let total_rows = total_active_rows(active_segs);
     // Duplicate-filter engine: General-purpose 2-Pass Exact Duplicate-Bloom Filter for ultra-high-card
-    // 2-int `GROUP BY (k1, k2) [COUNT(*), SUM, AVG] ORDER BY COUNT(*) DESC LIMIT K` (`Q32`/`Q31`).
+    // 2-int `GROUP BY (k1, k2) [COUNT(*), SUM, AVG] ORDER BY COUNT(*) DESC LIMIT K`.
     if let Some(res) = columnar_topk::execute_high_card_u128_topk_2pass_bloom(
         active_segs,
         schema,
@@ -117678,8 +117678,8 @@ fn classify_multi_seg_int_str_keys(
 }
 
 /// Radix Engine 2: Disjoint Empty-String Fast Lane + 256/512/1024-Way Lock-Free Two-Pass Radix
-/// for `(1..=2 Ints, 1 Column Str) + COUNT(*)` (`Q16`, `Q18`, `Q14`!).
-/// - **Disjoint Lane 0 (`s == Some(b"")`)**: 88% of rows on `Q16`/`Q18` scatter compact 8B (`i64`)
+/// for `(1..=2 Ints, 1 Column Str) + COUNT(*)`.
+/// - **Disjoint Lane 0 (`s == Some(b"")`)**: 88% of rows on scatter compact 8B (`i64`)
 ///   or 16B (`EmptyStrPairRow`) keys into `P = 64/256/1024` lock-free radix partitions and count in
 ///   ONE worker-reused L2-resident `FlatIntCountMap` / `FlatCompactPairCountMap`!
 /// - **Disjoint Lane 1 (`s != Some(b"")`, i.e., non-empty or NULL string)**: scatters into
@@ -117700,7 +117700,7 @@ fn execute_multi_seg_multi_int_empty_str_radix(
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
     let total_rows = total_active_rows(active_segs);
-    // V4 L2 Cache Fit: `Q16`/`Q18` empty-str Lane 0 uses 2048 partitions & Lane 1 uses 512
+    // V4 L2 Cache Fit: empty-str Lane 0 uses 2048 partitions & Lane 1 uses 512
     // partitions at >= 20M rows so Pass-2 `FlatIntCountMap` / `FlatCompactPairCountMap` stay L2-resident!
     let lane0_parts = adaptive_radix_parts(total_rows, 64, 256, 2048);
     let lane1_parts = if n_ints == 2 {
@@ -117982,7 +117982,7 @@ fn execute_multi_seg_multi_int_empty_str_radix(
     type FastIntSpec = (usize, bool, FastMinuteMode); // (view_idx, is_extract_minute, minute_mode)
 
     // Pass 1: Lock-free parallel scan routing empty strings -> Lane 0, non-empty/NULL -> Lane 1!
-    // Flat `(seg_pos, tile_idx)` 16-core work-stealing when `2 <= active_segs.len() < workers` (`Q40`!).
+    // Flat `(seg_pos, tile_idx)` Parallel work-stealing when `2 <= active_segs.len < workers`.
     if should_use_flat_tile_multi_seg(active_segs) {
         let Some((ready_segs, sk)) = prepare_flat_segments_for_multi_agg(
             active_segs,
@@ -118167,7 +118167,7 @@ fn execute_multi_seg_multi_int_empty_str_radix(
             return Ok(Some((Vec::new(), pgm_skipped.load(AtomicOrdering::Relaxed))));
         }
 
-        // V4 Fix 5: Small-work bypass (`Q40`!): when post-filter `flat_work_rows <= 250_000`,
+        // V4 Fix 5: Small-work bypass: when post-filter `flat_work_rows <= 250_000`,
         // aggregate directly into tiny L2-resident per-worker `FlatMultiIntStrCountMap`s and merge,
         // avoiding ALL radix partition allocations & scatter buffer memsets!
         if flat_work_rows <= 250_000 {
@@ -118580,7 +118580,7 @@ fn execute_multi_seg_multi_int_empty_str_radix(
                     let has_any_empty = ps.has_any_empty;
                     let unique_empty_code = ps.unique_empty_code;
 
-                    // Per-Segment `(int32_val, dict_code)` Local Pre-Aggregation (`Q14`!):
+                    // Per-Segment `(int32_val, dict_code)` Local Pre-Aggregation:
                     // Aggregates packed `u64` keys BEFORE resolving `dict_code` -> UTF-8 bytes!
                     if ps.v0_fits_i32
                         && let Some(((iv0, ext0, pos_ns0), None, sv)) = ps.fast_int_dict_spec
@@ -119067,7 +119067,7 @@ fn execute_multi_seg_multi_int_empty_str_radix(
                     }
 
                     // V4 Fused 128-row bulk unpack + contiguous `decoded_tile_bytes()` loop for
-                    // unfiltered `TiledZstdStr`/`ChunkedStr`/`PlainStr` (`Q16`/`Q18` fallback!).
+                    // unfiltered `TiledZstdStr`/`ChunkedStr`/`PlainStr`.
                     if let Some(((iv0, ext0, pos_ns0), i1_spec, sv)) = ps.fast_int_tiled_spec
                         && views_ref[sv].tile_rows() <= CT_TILE_ROWS
                     {
@@ -119544,7 +119544,7 @@ fn execute_multi_seg_multi_int_empty_str_radix(
             let sels_ref = phase1_sels.as_deref();
             let dense_unfiltered = sels_ref.is_none() && pred_ref.is_empty();
 
-            // 128-row bulk unpack fast path for `(1..=2 Ints [Column|ExtractMinute], 1 DictStr or TiledZstdStr)` (`Q16`, `Q18`, `Q14`)!
+            // 128-row bulk unpack fast path for `(1..=2 Ints [Column|ExtractMinute], 1 DictStr or TiledZstdStr)`!
             let parse_int_bk = |gi: usize| -> Option<FastIntSpec> {
                 match bound_keys[gi] {
                     BoundGroupKey::Column(v) if views[v].is_int_col() => {
@@ -119653,7 +119653,7 @@ fn execute_multi_seg_multi_int_empty_str_radix(
                     if t >= tile_end {
                         break;
                     }
-                    // Per-Segment `(int32_val, dict_code)` Local Pre-Aggregation (`Q14`!):
+                    // Per-Segment `(int32_val, dict_code)` Local Pre-Aggregation:
                     if v0_fits_i32
                         && let Some(((iv0, ext0, pos_ns0), None, sv)) = fast_int_dict_spec
                     {
@@ -120138,7 +120138,7 @@ fn execute_multi_seg_multi_int_empty_str_radix(
                     }
 
                     // V4 Fused 128-row bulk unpack + contiguous `decoded_tile_bytes()` loop for
-                    // unfiltered `TiledZstdStr`/`ChunkedStr`/`PlainStr` (`Q16`/`Q18` fallback!).
+                    // unfiltered `TiledZstdStr`/`ChunkedStr`/`PlainStr`.
                     if let Some(((iv0, ext0, pos_ns0), i1_spec, sv)) = fast_int_tiled_spec
                         && views_ref[sv].tile_rows() <= CT_TILE_ROWS
                     {
@@ -121146,9 +121146,9 @@ fn execute_multi_seg_multi_int_empty_str_radix(
     Ok(Some((rows, total_sk)))
 }
 
-/// Multi-Segment Shape D: `(0..=3 Ints + 1..=2 Strs) + COUNT(*)` (`Q14`, `Q16`, `Q18`, `Q39`)!
-/// Routes `(1..=2 Ints, 1 Column Str)` (`Q16`, `Q18`, `Q14`) into Radix Engine 2 (Disjoint
-/// Empty-String Fast Lane + 256/512/1024-Way Lock-Free Radix), keeping `Q39` (`3 Ints + 2 Strs`)
+/// Multi-Segment Shape D: `(0..=3 Ints + 1..=2 Strs) + COUNT(*)`!
+/// Routes `(1..=2 Ints, 1 Column Str)` into Radix Engine 2 (Disjoint
+/// Empty-String Fast Lane + 256/512/1024-Way Lock-Free Radix), keeping (`3 Ints + 2 Strs`)
 /// cleanly on `FlatMultiIntStrCountMap`!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_multi_seg_multi_int_str(
@@ -121381,8 +121381,8 @@ fn execute_multi_seg_multi_int_str(
             });
         }
 
-        // Try 16-core parallel tiled zero-alloc dict-code pre-aggregation directly on the
-        // ALREADY-prepared & parsed segments (`Q39`!) — ZERO duplicate I/O, ZERO duplicate
+        // Try Parallel tiled zero-alloc dict-code pre-aggregation directly on the
+        // ALREADY-prepared & parsed segments — ZERO duplicate I/O, ZERO duplicate
         // Phase-1 predicate evaluation, ZERO duplicate dict decompression if any segment is
         // `STR_TILED_ZSTD`!
         let seg_refs: Vec<DictCodeGroupSegRef<'_, '_>> = parsed
@@ -121814,7 +121814,7 @@ fn execute_multi_seg_multi_int_str(
             let sels_ref = phase1_sels.as_deref();
 
             // Check 128-row bulk unpack eligibility for `(1..=2 Ints [Column|ExtractMinute], 1 DictStr)`
-            // covering ClickBench `Q16`, `Q18`, and `Q14`!
+            // covering columnar, and
             let fast_int_dict_spec: Option<(
                 (usize, Option<FastTsScale>),
                 Option<(usize, Option<FastTsScale>)>,
@@ -122231,7 +122231,7 @@ fn bm25_clauses_to_ctidx_query(
         }
     }
 
-    // Pure single Prefix or pure single Fuzzy query (Q46–Q50).
+    // Pure single Prefix or pure single Fuzzy query.
     if !prefixes.is_empty() || !fuzzies.is_empty() {
         if terms.is_empty() && phrases.is_empty() {
             if prefixes.len() == 1 && fuzzies.is_empty() {
@@ -122260,7 +122260,7 @@ fn bm25_clauses_to_ctidx_query(
         return Some((CtTextQuery::Phrase(phrases.pop().unwrap()), false));
     }
 
-    // Mixed Term(s) + Phrase(s) (e.g., Q51: `"failed to place order" charge`).
+    // Mixed Term(s) + Phrase(s) ( `"failed to place order" charge`).
     let mut sub: Vec<CtTextQuery> = Vec::with_capacity(phrases.len() + usize::from(!terms.is_empty()));
     for p in phrases {
         sub.push(CtTextQuery::Phrase(p));
@@ -122447,10 +122447,10 @@ fn compute_bm25_corpus_stats_ctidx(
 
 /// Combine BM25 `scoring_query` with a segment's lowered `pred_query` on the same column.
 /// Returns `(effective_bmw_query, pred_query_fully_enforced_by_bmw)`:
-/// - Exact match (`Q33–Q35, Q39–Q41, Q43–Q51`) -> `(scoring_query, true)`
-/// - Multi-term BM25 + `AllTerms` on exact same terms (`Q36–Q38`) -> `(AllTerms, true)`
-/// - Multi-term BM25 + `MinShouldMatch` on exact same terms (`Q42`) -> `(MinShouldMatch, true)`
-/// - `AndNot(pos, neg)` where `pos` matches (`Q52`) -> `(AndNot(eff_pos, neg), true)`
+/// - Exact match -> `(scoring_query, true)`
+/// - Multi-term BM25 + `AllTerms` on exact same terms -> `(AllTerms, true)`
+/// - Multi-term BM25 + `MinShouldMatch` on exact same terms -> `(MinShouldMatch, true)`
+/// - `AndNot(pos, neg)` where `pos` matches -> `(AndNot(eff_pos, neg), true)`
 /// - Otherwise -> `(scoring_query, false)` (caller passes exact `row_filter`).
 fn bm25_combine_seg_query(
     scoring_query: &crate::storage::ct_text_index::CtTextQuery,
@@ -122660,10 +122660,10 @@ fn bm25_probe_query_zero_io(
     (eff_q, all_no_filter)
 }
 
-/// Globally-exact 3-Wave Block-Max WAND Okapi BM25 Top-K engine over `.ctidx` (`Q33–Q53`):
+/// Globally-exact 3-Wave Block-Max WAND Okapi BM25 Top-K engine over `.ctidx`:
 /// - Wave 0: Exact corpus stats (`N`, `avgdl`, global `df(t)`) + 0-GET global fast-lane `θ_seed`.
 /// - Wave 1: 2-segment highest-UB scout -> remaining parallel BMW wave with shared `θ_tight`
-///   and zero-`.ctseg`-GET in-RAM Run Table filtering (`Q53`).
+///   and zero-`.ctseg`-GET in-RAM Run Table filtering.
 /// - Wave 2: Exact global Top-K merge + sparse late materialization of ONLY `<= limit` winners.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn try_search_bm25_topk_ctidx(
@@ -122778,7 +122778,7 @@ fn try_search_bm25_topk_ctidx(
             if exact_text && cplan.residual_preds.is_empty() {
                 (eff_q, BmwRowFilter::None, true)
             } else if exact_text {
-                // V3 Breakthrough #3a: Zero-`.ctseg`-GET in-RAM Run Table filter (`Q53`!).
+                // V3 Breakthrough #3a: Zero-`.ctseg`-GET in-RAM Run Table filter.
                 if let Some((run_ranges, remaining)) = try_extract_ctidx_run_ranges(
                     seg,
                     schema_ref,
@@ -123019,7 +123019,7 @@ fn try_search_bm25_topk_ctidx(
     let bmw_workers = ct_seg_io_workers(&active_seg_refs);
 
     // V3 Breakthrough #3c: 2-segment highest-UB Scout Wave -> Remaining Pruned Parallel Wave!
-    // Skipped for 0-GET single-term/template fast-lane queries (`Q33–Q35, Q43–Q44, Q47, Q53`)
+    // Skipped for 0-GET single-term/template fast-lane queries
     // so they execute in 1 single parallel wave.
     let use_scout_wave = active_segs.len() >= 4
         && bmw_workers >= 2
@@ -127067,7 +127067,7 @@ fn scan_fdbp_desc_window(
     })
 }
 
-/// Exact Multi-Segment Lex-Sorted `DictStrFdbp` + Mixed `TiledZstdStr` Top-K (`ClickBench Q25`!).
+/// Exact Multi-Segment Lex-Sorted `DictStrFdbp` + Mixed `TiledZstdStr` Top-K.
 /// - Probes cache hits + up to 3 miss samples first (fast bail with zero wasted I/O on all-`TiledZstdStr`
 ///   columns like `URL`!).
 /// - Partitions `candidate_segs` into `fdbp_segs` and contiguous `non_fdbp_segs` (`TiledZstdStr` /
@@ -127951,11 +127951,11 @@ fn temporal_ns_thresh_to_seg_i64_target(
 }
 
 /// Upgrade 3 (Invention 4 + V4 Fix 6): Threshold-First Direct `Bp128BlockMeta` Pre-Filter +
-/// `seg0` Ord-First Seeding (`ClickBench Q24` & `Q26`!).
+/// `seg0` Ord-First Seeding.
 ///
 /// - When `tight_thresh.is_none()` on `seg0` (and `!plan.is_empty()`), probes the best 32 (then
 ///   256) `Int64Bp128` blocks of `ord_col` first, filters ONLY those blocks against `preds`, and
-///   derives an exact upper/lower threshold `seed_key` — avoiding full 1M-row `SearchPhrase` decode!
+///   derives an exact upper/lower threshold `seed_key` — avoiding full 1M-row `query_text` decode!
 /// - Once a tight `Int64`/`TsNs` threshold exists, scans `p.bp.blocks()` directly (re-reading
 ///   `shared_thresh` live every 64 blocks!), skipping non-matching blocks with ZERO `tmp_mask`
 ///   memset/bit-scan, ZERO `open(2)` on hot cache, and `allow_parallel_residual = false` inside
@@ -128105,9 +128105,9 @@ fn try_threshold_first_int_prefilter(
     }
 
     // V4 Fix 6c (`seg0` ord-first seed): when `tight_thresh.is_none()` and `ord_col` is
-    // `Int64Bp128` with non-empty residual predicates (`SearchPhrase <> ''`), scan `ord_col`'s
+    // `Int64Bp128` with non-empty residual predicates (`query_text <> ''`), scan `ord_col`'s
     // best 32 (then 256) BP128 blocks first to derive a 100%-exact Top-`limit` threshold without
-    // decoding all 1M rows of `SearchPhrase` serially!
+    // decoding all 1M rows of `query_text` serially!
     let seeded_thresh_owned: Option<TopKKey> = if tight_thresh.is_none() {
         if eff_plan_is_empty {
             return Ok(None);
@@ -128247,7 +128247,7 @@ fn try_threshold_first_int_prefilter(
                     if nbm.is_none() || !null_beats {
                         // V4.1 Micro-Fix 4: Reuse already-filtered `probed_surviving` on `seg0`
                         // and scan ONLY unprobed blocks that overlap `seed_v` (eliminates double
-                        // `EventTime` parse + double `SearchPhrase` filter on `seg0`!).
+                        // `EventTime` parse + double `query_text` filter on `seg0`!).
                         let mut exact_surviving: Vec<usize> = probed_surviving
                             .iter()
                             .filter_map(|&(r, v)| {
@@ -128600,7 +128600,7 @@ fn try_threshold_first_int_prefilter(
     Ok(Some(surviving))
 }
 
-/// Global Cross-Segment BP128 Block-Bound Top-K (`Q23` and any filtered `ORDER BY <int|temporal>
+/// Global Cross-Segment BP128 Block-Bound Top-K ( and any filtered `ORDER BY <int|temporal>
 /// ASC/DESC LIMIT K` across multiple unsorted segments):
 /// 1. Loads ONLY `ord_def.col_id` across all candidate segments in parallel and extracts 128-row
 ///    BP128 block bounds normalized into an order-preserving `u64` key (`(v as u64) ^ (1<<63)` for
@@ -132401,7 +132401,7 @@ fn coerce_custom_rows_for_schema(
     rows: Vec<CustomRow>,
 ) -> Result<Vec<CustomRow>> {
     let declared_names: HashSet<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
-    // TRA-308: caller-supplied strings for `Array`/`Tuple`/`Map` columns must be JSON text of
+    // caller-supplied strings for `Array`/`Tuple`/`Map` columns must be JSON text of
     // that shape. A committed Raft entry keeps the legacy coercion when it is applied, so every
     // replica and build applies the same entry the same way; Multi-Raft `InsertCustomRows` is
     // checked on the leader before it is proposed instead. An entry stamped at the apply level
@@ -132995,7 +132995,7 @@ fn decode_wal_frame_rows(
         let sid = first.get("raft_shard").and_then(|v| v.as_u64())? as u32;
         let ridx = first.get("raft_index").and_then(|v| v.as_u64())?;
         // Map an older build's step like the manifest loader does, so rows still in the WAL
-        // after an upgrade are not re-applied by a later step number (`TRA-405`).
+        // after an upgrade are not re-applied by a later step number.
         let step = first
             .get("raft_step")
             .and_then(|v| v.as_u64())
@@ -133386,7 +133386,7 @@ thread_local! {
     static REWRITE_STARTED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static WAL_APPENDED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Runs on this thread after `fold_catalog` folded the pending catalog records into
-    /// `catalog.json` (`TRA-283`).
+    /// `catalog.json`.
     static CATALOG_FOLDED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Off-lock I/O pause hooks used to verify that whole-store maintenance operations do not
     /// block unrelated custom table reads or writes during file or object-store I/O.
@@ -134958,7 +134958,7 @@ mod tests {
 
     #[test]
     fn clickbench_ddl_types_verbatim_parsing() {
-        // ClickBench verbatim DDL types
+        // columnar verbatim DDL types
         assert_eq!(
             CustomColType::parse_ch_type("TIMESTAMP").unwrap(),
             CustomColType::DateTime64(6)
@@ -135105,7 +135105,7 @@ mod tests {
         assert_eq!(res_sum.len(), 1);
         assert_eq!(res_sum[0].1[0], JsonValue::Int(big_a + big_b));
 
-        // 2. Q29: 90x SUM(ResolutionWidth + 0..89) in single columnar pass with exact integer results
+        // 2. 90x SUM(width + 0..89) in single columnar pass with exact integer results
         let base_rw_sum: i64 = (0..10i64).map(|i| 1000 + i * 10).sum();
         let q29_aggs: Vec<CustomFastAgg> = (0..90i64)
             .map(|c| {
@@ -135129,7 +135129,7 @@ mod tests {
             );
         }
 
-        // 3. Q6: O(1) MIN/MAX on EventDate (Date ISO strings), EventTime (Int64), Label (String)
+        // 3.: O(1) MIN/MAX on EventDate (Date ISO strings), EventTime (Int64), Label (String)
         let q6_aggs = vec![
             CustomFastAgg::MinCol("EventDate".into()),
             CustomFastAgg::MaxCol("EventDate".into()),
@@ -135149,7 +135149,7 @@ mod tests {
         assert_eq!(res_q6[0].1[4], JsonValue::String("lbl_00".into()));
         assert_eq!(res_q6[0].1[5], JsonValue::String("lbl_09".into()));
 
-        // 4. Fold non-empty memtable cleanly for Q6 & exact i128 SUM
+        // 4. Fold non-empty memtable cleanly for & exact i128 SUM
         let mut extra = CustomRow::new();
         extra.insert("BigVal".into(), JsonValue::Int(4));
         extra.insert("ResolutionWidth".into(), JsonValue::Int(2000));
@@ -135252,7 +135252,7 @@ mod tests {
             )
             .unwrap();
 
-        // Q23: wide-row (`SELECT *`, 10 cols) with LIKE predicate + ORDER BY EventTime LIMIT 4
+        // wide-row (`SELECT *`, 10 cols) with LIKE predicate + ORDER BY EventTime LIMIT 4
         let q23_preds = vec![CtColPred::Like {
             col: "URL".into(),
             pattern: "%google%".into(),
@@ -135266,7 +135266,7 @@ mod tests {
         assert_eq!(q23[0].get("EventTime"), Some(&JsonValue::Int(50)));
         assert_eq!(q23[0].get("C9"), Some(&JsonValue::String("c9_7".into())));
 
-        // Q26: multi-column Top-K `ORDER BY EventTime ASC, SearchPhrase ASC NULLS LAST LIMIT 5`
+        // multi-column Top-K `ORDER BY EventTime ASC, query_text ASC NULLS LAST LIMIT 5`
         let q26_asc = store
             .read_rows_filtered_topk_multi(
                 "wide_hits",
@@ -135302,7 +135302,7 @@ mod tests {
             ]
         );
 
-        // Q26 with NULLS FIRST on tie-breaker: NULL comes right after (50, "first")!
+        // with NULLS FIRST on tie-breaker: NULL comes right after (50, "first")!
         let q26_nf = store
             .read_rows_filtered_topk_multi(
                 "wide_hits",
@@ -135461,7 +135461,7 @@ mod tests {
         }
         store.flush_table("hits_keys").unwrap();
 
-        // Q18: (UserID, EXTRACT(MINUTE FROM EventTime), SearchPhrase), COUNT(*) + Top-K
+        // (UserID, EXTRACT(MINUTE FROM EventTime), query_text), COUNT(*) + Top-K
         let q18_tk = CtAggTopK {
             limit: 2,
             order_by: vec![CtAggOrderKey {
@@ -135492,7 +135492,7 @@ mod tests {
         let mins: Vec<i64> = q18.iter().map(|(k, _)| k[1].as_i64().unwrap()).collect();
         assert!(mins.contains(&38) && mins.contains(&39));
 
-        // Q27: AvgByteLen, SumByteLen, AvgCharLen, SumCharLen on UTF-8 "https://café.io/a" (18 bytes, 17 chars)
+        // AvgByteLen, SumByteLen, AvgCharLen, SumCharLen on UTF-8 "https://café.io/a" (18 bytes, 17 chars)
         let q27 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_keys",
@@ -135515,7 +135515,7 @@ mod tests {
         assert_eq!(q27[0].1[2], JsonValue::Int(34)); // 2 * 17 chars
         assert_eq!(q27[0].1[3], JsonValue::Float(17.0));
 
-        // Q28: REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') + AVG(byte_len(Referer))
+        // REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') + AVG(byte_len(Referer))
         let q28 = store
             .aggregate_columnar_fast_keys_topk(
                 "hits_keys",
@@ -135545,7 +135545,7 @@ mod tests {
         assert_eq!(q28_map.get(&Some("not_a_url".into())).unwrap().0, 1);
         assert_eq!(q28_map.get(&None).unwrap(), &(1, None));
 
-        // Q34: ConstInt(1), Column("URL") + COUNT(*)
+        // ConstInt(1), Column("URL") + COUNT(*)
         let q34 = store
             .aggregate_columnar_fast_keys_topk(
                 "hits_keys",
@@ -135565,7 +135565,7 @@ mod tests {
             assert_eq!(k[0], JsonValue::Int(1));
         }
 
-        // Q35: Same-column integer bijection (ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3)
+        // Same-column integer bijection (ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3)
         let q35_tk = CtAggTopK {
             limit: 1,
             order_by: vec![CtAggOrderKey {
@@ -135602,7 +135602,7 @@ mod tests {
         );
         assert_eq!(q35[0].1[0], JsonValue::Int(3));
 
-        // Q39: CaseWhenIntEqAnd + CaseWhenLike (NOT LIKE with SQL NULL 3-valued logic!)
+        // CaseWhenIntEqAnd + CaseWhenLike (NOT LIKE with SQL NULL 3-valued logic!)
         let q39 = store
             .aggregate_columnar_fast_keys_topk(
                 "hits_keys",
@@ -135652,7 +135652,7 @@ mod tests {
         assert_eq!(like_map.get("fallback"), Some(&3));
         assert_eq!(like_map.get("db"), Some(&2));
 
-        // Q42: TimeBucketMinute on Unix seconds AND ISO string (with malformed -> NULL!)
+        // TimeBucketMinute on Unix seconds AND ISO string (with malformed -> NULL!)
         let q42_sec = store
             .aggregate_columnar_fast_keys_topk(
                 "hits_keys",
@@ -135847,7 +135847,7 @@ mod tests {
         assert_eq!(items[0].1[0].count(), 7);
         assert_eq!(items[0].1[1].int_sum, 9_007_199_254_740_995i128);
 
-        // 4. End-to-end Q17 unordered LIMIT probe, aggs.is_empty() early-stop, and Q32 PairInline Top-K
+        // 4. End-to-end unordered LIMIT probe, aggs.is_empty early-stop, and PairInline Top-K
         let dir = temp_test_dir("cb_unboxed_e2e");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
@@ -135899,7 +135899,7 @@ mod tests {
             .unwrap();
         assert_eq!(early.len(), 5);
 
-        // Q17 unordered LIMIT 5 with COUNT(*): every returned key MUST have its exact full count (10)!
+        // unordered LIMIT 5 with COUNT(*): every returned key MUST have its exact full count (10)!
         let q17 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_unboxed",
@@ -135920,7 +135920,7 @@ mod tests {
             );
         }
 
-        // Q32 Mode 2PairInline: 2 Int64 group keys + COUNT(*), SUM(ResolutionWidth), AVG(ResolutionWidth) + Top-K!
+        // Mode 2PairInline: 2 Int64 group keys + COUNT(*), SUM, AVG + Top-K!
         let q32_tk = CtAggTopK {
             limit: 3,
             order_by: vec![CtAggOrderKey {
@@ -136209,7 +136209,7 @@ mod tests {
         let sum_cnt: u64 = m1.iter_slots().map(|s| s.count).sum();
         assert_eq!(sum_cnt, 900);
 
-        // 2. End-to-end Q39 shape through `aggregate_columnar_fast_keys_topk` with NULLs, empty
+        // 2. End-to-end shape through `aggregate_columnar_fast_keys_topk` with NULLs, empty
         //    strings, `CaseWhenIntEqAnd`, and Top-K (`OFFSET + LIMIT` = 12).
         let dir = temp_test_dir("subpath_k5_q39");
         let store = CustomTableStore::open(&dir).unwrap();
@@ -136496,7 +136496,7 @@ mod tests {
             });
         };
 
-        // Shape A: Q15 (1-Int + CountStar) & Q35 (ClientIP, ClientIP - 1 via Rewrite Pass 2)
+        // Shape A: (1-Int + CountStar) & (ClientIP, ClientIP - 1 via Rewrite Pass 2)
         let tk_cnt_k0 = CtAggTopK {
             limit: 10,
             order_by: vec![
@@ -136536,7 +136536,7 @@ mod tests {
             .unwrap();
         assert_eq!(q35_4, q35_1, "Shape A (Q35) 4-seg vs 1-seg parity");
 
-        // Shape B: Q33 (1-Str + CountStar)
+        // Shape B: (1-Str + CountStar)
         let q33_4 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_4seg", false, &[], &["URL".into()], &[CustomFastAgg::CountStar], Some(&tk_cnt_k0),
@@ -136551,7 +136551,7 @@ mod tests {
             .unwrap();
         assert_eq!(q33_4, q33_1, "Shape B (Q33) 4-seg vs 1-seg parity");
 
-        // Shape C: Q32 / Q40 (2-Int + InlineNumAcc COUNT/SUM/AVG + Top-K)
+        // Shape C: (2-Int + InlineNumAcc COUNT/SUM/AVG + Top-K)
         let tk_pair = CtAggTopK {
             limit: 10,
             order_by: vec![
@@ -136579,7 +136579,7 @@ mod tests {
             .unwrap();
         assert_eq!(q32_4, q32_1, "Shape C (Q32) 4-seg vs 1-seg parity");
 
-        // Shape D: Q16 (1-Int + 1-Str), Q18 (2-Int + 1-Str), Q39 (3-Int + 2-Str)
+        // Shape D: (1-Int + 1-Str) (2-Int + 1-Str) (3-Int + 2-Str)
         let q16_4 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_4seg", false, &[], &["UserID".into(), "SearchPhrase".into()], &[CustomFastAgg::CountStar], Some(&tk_pair),
@@ -136658,8 +136658,8 @@ mod tests {
             .unwrap();
         assert_eq!(q39_4, q39_1, "Shape D (Q39) 4-seg vs 1-seg parity");
 
-        // Q17 Multi-Segment 2-Phase Unordered Early Probe:
-        // (a) Normal limit=5 -> every returned (UserID, SearchPhrase) MUST match full 1-seg exact count!
+        // Multi-Segment 2-Phase Unordered Early Probe:
+        // (a) Normal limit=5 -> every returned (UserID, query_text) MUST match full 1-seg exact count!
         let full_q16_map: HashMap<(String, String), JsonValue> = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_1seg", false, &[], &["UserID".into(), "SearchPhrase".into()], &[CustomFastAgg::CountStar], None,
@@ -136685,7 +136685,7 @@ mod tests {
             );
         }
 
-        // (b) Q17 < K on seg 0 + NULL guard test on separate 4-seg table:
+        // (b) < K on seg 0 + NULL guard test on separate 4-seg table:
         store.create_table(make_schema("hits_q17_edge"), false).unwrap();
         for s in 0..4usize {
             let mut cols = build_cols(0..40);
@@ -136738,7 +136738,7 @@ mod tests {
             }
         }
 
-        // Parallel 32-Shard General Merge Fallback: Q8/Q9 (`COUNT(DISTINCT UserID)`, `SUM`, `AVG`, `MIN`, `MAX`)
+        // Parallel 32-Shard General Merge Fallback: (`COUNT(DISTINCT UserID)`, `SUM`, `AVG`, `MIN`, `MAX`)
         let q8_aggs = vec![
             CustomFastAgg::CountStar,
             CustomFastAgg::CountDistinctCol("UserID".into()),
@@ -136786,7 +136786,7 @@ mod tests {
         );
         store.create_table(schema, false).unwrap();
 
-        // Ingest >= CTSEG_PGM_MIN_ROWS (4096) unsorted rows so PGM index is built on CounterID!
+        // Ingest >= CTSEG_PGM_MIN_ROWS (4096) unsorted rows so PGM index is built on tenant_id!
         let n = CTSEG_PGM_MIN_ROWS + 64;
         let mut cids = Vec::with_capacity(n);
         let mut dates = Vec::with_capacity(n);
@@ -136800,7 +136800,7 @@ mod tests {
         let mut expected_non_null_scores = 0i64;
 
         for i in 0..n {
-            // Deliberately unsorted CounterID & EventDate & WatchID!
+            // Deliberately unsorted tenant_id & EventDate & item_id!
             let cid = ((n - 1 - i) % 100) as i64;
             let day = 1 + ((i * 7) % 28);
             let date = format!("2013-07-{day:02}");
@@ -136850,7 +136850,7 @@ mod tests {
         let reopened = CustomTableStore::open(&dir).unwrap();
         assert_eq!(reopened.table_pgm_indexed_segments("bulk_events").unwrap(), 1);
 
-        // Verify CounterID = 42 filtered sum & count + OptTag default + NULL counts.
+        // Verify tenant_id = 42 filtered sum & count + OptTag default + NULL counts.
         let agg = reopened
             .aggregate_columnar_fast_multi_topk(
                 "bulk_events",
@@ -136899,7 +136899,7 @@ mod tests {
             )]
         );
 
-        // Verify stored physical order is strictly sorted by (CounterID, EventDate, WatchID)!
+        // Verify stored physical order is strictly sorted by (tenant_id, EventDate, item_id)!
         let guard = reopened.tables.read().unwrap();
         let st = guard.get("bulk_events").unwrap();
         assert!(st.clean_deduped);
@@ -136970,11 +136970,11 @@ mod tests {
         store.create_table(make_schema("hits_1seg"), false).unwrap();
 
         // 4 segments x 1024 rows = 4096 rows total:
-        // - `SearchPhrase` is low-cardinality -> `COL_ENC_DICT_STR_FDBP`
+        // - `query_text` is low-cardinality -> `COL_ENC_DICT_STR_FDBP`
         // - `URL` is high-cardinality (> 60% unique per segment!) -> non-dict `TiledZstdStr` / `PlainStr`
-        // - `Referer` has clickbench URLs + UTF-8 + empty strings + NULLs
+        // - `Referer` has columnar URLs + UTF-8 + empty strings + NULLs
         // - `UserID` includes `i64::MIN` sentinel + NULLs + region 9999 where ALL `UserID`s are NULL!
-        // - `SearchPhrase` includes "only_null_uid_phrase" where ALL `UserID`s are NULL!
+        // - `query_text` includes "only_null_uid_phrase" where ALL `UserID`s are NULL!
         // - `AllNullStr` is 100% NULL on segment 0 & 2, non-null on segment 1 & 3!
         let seg_n = 1024usize;
         let total_n = seg_n * 4;
@@ -137011,7 +137011,7 @@ mod tests {
                     cid.push(((i * 3) % 19) as i64);
                 }
 
-                // Region 9999 and SearchPhrase "only_null_uid_phrase" have ONLY NULL UserIDs!
+                // Region 9999 and query_text "only_null_uid_phrase" have ONLY NULL UserIDs!
                 let is_all_null_uid_row = i == 77 || i == 1100 || i == 2200;
                 if is_all_null_uid_row || i % 29 == 0 {
                     uid_null[local_i >> 3] |= 1u8 << (local_i & 7);
@@ -137149,7 +137149,7 @@ mod tests {
             });
         };
 
-        // Upgrade B: Q04 (ungrouped COUNT(DISTINCT Int64), unfiltered & filtered) + Q05 (DictStr, HighCard TiledStr, AllNullStr)
+        // Upgrade B: (ungrouped COUNT(DISTINCT Int64), unfiltered & filtered) + (DictStr, HighCard TiledStr, AllNullStr)
         let q04_4 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_4seg", false, &[], &[], &[CustomFastAgg::CountDistinctCol("UserID".into())], None,
@@ -137209,8 +137209,8 @@ mod tests {
             assert_eq!(q05f_4, q05f_1, "Upgrade B Q05 filtered parity on {col}");
         }
 
-        // Upgrade C: Q08 (1-Int + COUNT(DISTINCT Int64)), Q09 (1-Int + multi inline + COUNT(DISTINCT Int64)),
-        // Q10/Q13 (1-Str DictStr & Non-Dict TiledStr + COUNT(DISTINCT Int64))!
+        // Upgrade C: (1-Int + COUNT(DISTINCT Int64)) (1-Int + multi inline + COUNT(DISTINCT Int64)),
+        // (1-Str DictStr & Non-Dict TiledStr + COUNT(DISTINCT Int64))!
         let mut q08_4 = store
             .aggregate_columnar_fast_multi_topk(
                 "hits_4seg", false, &[], &["RegionID".into()], &[CustomFastAgg::CountDistinctCol("UserID".into())], None,
@@ -137310,7 +137310,7 @@ mod tests {
             assert!(m4.iter().any(|(k, _)| k[0] == JsonValue::Null));
         }
 
-        // Upgrade D: Q27 (Shape A2: 1-Int + AvgByteLen + CountStar) & Q28 (Shape E: RegexpReplace + AvgByteLen + CountStar + MinStr + MaxStr) & Q21!
+        // Upgrade D: (Shape A2: 1-Int + AvgByteLen + CountStar) & (Shape E: RegexpReplace + AvgByteLen + CountStar + MinStr + MaxStr) &
         let url_ne_empty = [CtColPred::NotEqStr("URL".into(), String::new())];
         let q27_aggs = vec![
             CustomFastAgg::AvgByteLen("URL".into()),
@@ -137360,7 +137360,7 @@ mod tests {
         sort_canonical(&mut q28_1);
         assert_eq!(q28_4, q28_1, "Upgrade D Q28 (Shape E) 4-seg vs 1-seg parity");
 
-        // Bare 1-Str Shape E (Q21: SearchPhrase + MIN(URL) + COUNT(*))
+        // Bare 1-Str Shape E ( query_text + MIN(URL) + COUNT(*))
         let q21_aggs = vec![CustomFastAgg::MinCol("URL".into()), CustomFastAgg::CountStar];
         let mut q21_4 = store
             .aggregate_columnar_fast_multi_topk(
@@ -137378,7 +137378,7 @@ mod tests {
         sort_canonical(&mut q21_1);
         assert_eq!(q21_4, q21_1, "Upgrade D Q21 (bare 1-Str Shape E) 4-seg vs 1-seg parity");
 
-        // Upgrade E: Q32 single-pass scatter (with NULLs!), Q16/Q18 bulk 128-row unpack (with "" & NULLs!), Q12 DictStr flat array & Q33/Q34 reused FlatArenaStrMap!
+        // Upgrade E: single-pass scatter (with NULLs!) bulk 128-row unpack (with "" & NULLs!) DictStr flat array & reused FlatArenaStrMap!
         let q32_aggs = vec![
             CustomFastAgg::CountStar,
             CustomFastAgg::CountCol("ResolutionWidth".into()),
@@ -137463,8 +137463,8 @@ mod tests {
             .unwrap();
         assert_eq!(q33_4, q33_1, "Upgrade E Q33 reused FlatArenaStrMap parity");
 
-        // Upgrade F: Parallel multi-segment `read_rows_filtered_with_final` (Q19), `read_rows_filtered_topk` (Q23/Q24/Q25),
-        // and `read_rows_filtered_topk_multi` (Q26)!
+        // Upgrade F: Parallel multi-segment `read_rows_filtered_with_final`, `read_rows_filtered_topk`,
+        // and `read_rows_filtered_topk_multi`!
         let target_uid = 500_000 + 85i64;
         let q19_pred = [CtColPred::EqNum("UserID".into(), target_uid as f64)];
         let q19_4 = store
@@ -137492,7 +137492,7 @@ mod tests {
         q19_1_s.sort();
         assert_eq!(q19_4_s, q19_1_s, "Upgrade F Q19 exact multiset parity");
 
-        // Q24 (ORDER BY EventTime ASC/DESC LIMIT 10) & Q25 (ORDER BY SearchPhrase ASC/DESC LIMIT 10)
+        // (ORDER BY EventTime ASC/DESC LIMIT 10) & (ORDER BY query_text ASC/DESC LIMIT 10)
         for (ord_col, desc) in [
             ("EventTime", false),
             ("EventTime", true),
@@ -137528,7 +137528,7 @@ mod tests {
             assert_eq!(k4, k1, "Upgrade F read_rows_filtered_topk parity on {ord_col} desc={desc}");
         }
 
-        // Q26 (ORDER BY EventTime, SearchPhrase LIMIT 15 — ASC, DESC, and NULLS LAST!)
+        // (ORDER BY EventTime, query_text LIMIT 15 — ASC, DESC, and NULLS LAST!)
         for ob in [
             vec![("EventTime".into(), false, None), ("SearchPhrase".into(), false, None)],
             vec![("EventTime".into(), true, None), ("SearchPhrase".into(), true, None)],
@@ -138884,7 +138884,7 @@ mod tests {
             .unwrap();
         assert_eq!(res[0].1[0], JsonValue::Int(expected_matches));
 
-        // Verify Top-K (`Q23` path via `filter_segment_surviving_rows_plan`) returns exact matching rows!
+        // Verify Top-K ( path via `filter_segment_surviving_rows_plan`) returns exact matching rows!
         let top5 = store
             .read_rows_filtered_topk("t_like", false, &preds, None, "id", true, 5)
             .unwrap();
@@ -138918,7 +138918,7 @@ mod tests {
         store.create_table(schema, false).unwrap();
 
         // 4 segments x 12,000 rows = 48,000 rows with high-cardinality URL/Referer (TiledZstdStr!),
-        // empty strings, NULL strings, NULL CounterIDs, and multi-byte UTF-8!
+        // empty strings, NULL strings, NULL tenant_ids, and multi-byte UTF-8!
         let segs = 4usize;
         let per_seg = 12_000usize;
         let mut exp_q27: BTreeMap<Option<i64>, (u128, u64)> = BTreeMap::new();
@@ -139044,7 +139044,7 @@ mod tests {
                 .unwrap();
         }
 
-        // Verify Q27 (fused direct length pass with NULL CounterID, NULL URL, empty URL, UTF-8 byte len)
+        // Verify (fused direct length pass with NULL tenant_id, NULL URL, empty URL, UTF-8 byte len)
         let q27_preds = [CtColPred::NotEqStr("URL".into(), String::new())];
         let q27_rows = store
             .aggregate_columnar_fast_multi_topk(
@@ -139079,7 +139079,7 @@ mod tests {
             assert_eq!(vals[2], JsonValue::Int(exp_sum as i64));
         }
 
-        // Verify Q28 (lock-free single-map + direct tile-buffer pass with Referer <> '')
+        // Verify (lock-free single-map + direct tile-buffer pass with Referer <> '')
         let q28_preds = [CtColPred::NotEqStr("Referer".into(), String::new())];
         let q28_keys = [CustomGroupKey::RegexpReplace {
             col: "Referer".into(),
@@ -139117,7 +139117,7 @@ mod tests {
             assert_eq!(vals[3].as_str().unwrap(), exp_max.as_str());
         }
 
-        // Verify Q28 WITHOUT filter (NULL group key must receive exact NULL row count!)
+        // Verify WITHOUT filter (NULL group key must receive exact NULL row count!)
         let q28_all = store
             .aggregate_columnar_fast_keys_topk(
                 "hits_q27_q28",
@@ -139289,7 +139289,7 @@ mod tests {
     }
 
     /// Compact Inline-Slot Pair Radix Engine: 512/1024-Way Compact Inline-Slot Pair Radix (Tier 1 24B/40B) +
-    /// Tier 2 Wide `i64` Pair Radix (`Q30`, `Q31`, `Q32`, `Q40`, `Q41`) — 4-seg vs 1-seg parity
+    /// Tier 2 Wide `i64` Pair Radix — 4-seg vs 1-seg parity
     /// with NULL keys, NULL agg values, `i64::MIN`/`i64::MAX`, `i32::MIN`/`i32::MAX`, `i128` sums,
     /// deterministic tie-breaking Top-K, and `top_k = None`.
     #[test]
@@ -139469,7 +139469,7 @@ mod tests {
             ],
         };
 
-        // 1A. Tier 1 Compact Pair Radix (Q30/Q31/Q32): CountStar + Sum(i16) + Avg(i32), Top-K + full
+        // 1A. Tier 1 Compact Pair Radix: CountStar + Sum(i16) + Avg(i32), Top-K + full
         let q32_aggs = [
             CustomFastAgg::CountStar,
             CustomFastAgg::SumCol("v_i16".into()),
@@ -139515,7 +139515,7 @@ mod tests {
     }
 
     /// Disjoint Empty-String Fast-Lane Radix Engine: Disjoint Empty-String Fast Lane + 512/1024-Way Radix for
-    /// `(1..=2 Ints, 1 Str) + CountStar` (`Q16`, `Q18`, `Q14`) — 4-seg vs 1-seg parity across
+    /// `(1..=2 Ints, 1 Str) + CountStar` — 4-seg vs 1-seg parity across
     /// `DictStrFdbp`, `TiledZstdStr`, `ExtractMinute`, wide `i64` k1, reversed `(Str, Int)` order,
     /// `i64::MIN`, NULLs, empty strings, Top-K tie-breaking, and `top_k = None`.
     #[test]
@@ -139675,7 +139675,7 @@ mod tests {
             ],
         };
 
-        // 2A. Q16: (uid, phrase_dict) — Top-K + full
+        // 2A. (uid, phrase_dict) — Top-K + full
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["uid".into(), "phrase_dict".into()], &aggs, Some(&tk2)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["uid".into(), "phrase_dict".into()], &aggs, Some(&tk2)).unwrap().unwrap();
         assert_agg_rows_parity("engine2_q16_topk", &r4, &r1, true);
@@ -139696,7 +139696,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["phrase_dict".into(), "uid".into()], &aggs, None).unwrap().unwrap();
         assert_agg_rows_parity("engine2_reversed_full", &r4, &r1, false);
 
-        // 2C. Q18: (uid, ExtractMinute(ev_time), phrase_dict) — compact 16B Lane 0 + Lane 1, Top-K + full
+        // 2C. (uid, ExtractMinute(ev_time), phrase_dict) — compact 16B Lane 0 + Lane 1, Top-K + full
         let q18_keys = [
             CustomGroupKey::Column("uid".into()),
             CustomGroupKey::ExtractMinute("ev_time".into()),
@@ -139719,7 +139719,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["uid".into(), "wide_k1".into(), "phrase_dict".into()], &aggs, None).unwrap().unwrap();
         assert_agg_rows_parity("engine2_wide_2int_full", &r4, &r1, false);
 
-        // 2E. Q14: Filtered `phrase_dict <> ''` (100% Lane 1!)
+        // 2E. Filtered `phrase_dict <> ''` (100% Lane 1!)
         let q14_preds = [CtColPred::NotEqStr("phrase_dict".into(), String::new())];
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &q14_preds, &["uid".into(), "phrase_dict".into()], &aggs, Some(&tk2)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &q14_preds, &["uid".into(), "phrase_dict".into()], &aggs, Some(&tk2)).unwrap().unwrap();
@@ -139738,8 +139738,8 @@ mod tests {
     }
 
     /// Zero-Copy Pointer Radix Engine: Zero-Copy 256/512-Way Pointer Radix for `1-Str + CountStar`
-    /// (`Q33`, `Q34`, `Q12`, `TiledZstdStr`, `DictStrFdbp`, AND mixed-encoding segments!) +
-    /// Lock-Free 256/512-Way Radix for `1-Int + CountStar` (`Q15`, `Q35`).
+    /// (`TiledZstdStr`, `DictStrFdbp`, AND mixed-encoding segments!) +
+    /// Lock-Free 256/512-Way Radix for `1-Int + CountStar`.
     #[test]
     fn test_wave2_radix_engine3_1str_ptr_radix_and_1int_radix_parity() {
         let dir = temp_test_dir("wave2_radix_engine3");
@@ -139876,7 +139876,7 @@ mod tests {
             ],
         };
 
-        // 3A. Q33/Q34 Zero-Copy Pointer Radix on TiledZstdStr `url` — Top-K, full, and filtered
+        // 3A. Zero-Copy Pointer Radix on TiledZstdStr `url` — Top-K, full, and filtered
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["url".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["url".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         assert_agg_rows_parity("engine3_url_ptr_topk", &r4, &r1, true);
@@ -139892,7 +139892,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &neq_empty, &["url".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         assert_agg_rows_parity("engine3_url_ptr_filtered_topk", &r4, &r1, true);
 
-        // 3B. Q12 DictStrFdbp `phrase` — Top-K + full
+        // 3B. DictStrFdbp `phrase` — Top-K + full
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["phrase".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["phrase".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         assert_agg_rows_parity("engine3_phrase_dict_topk", &r4, &r1, true);
@@ -139910,7 +139910,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["mixed_s".into()], &aggs, None).unwrap().unwrap();
         assert_agg_rows_parity("engine3_mixed_enc_full", &r4, &r1, false);
 
-        // 3D. Q15/Q35 1-Int Lock-Free Radix `cid` — Top-K + full
+        // 3D. 1-Int Lock-Free Radix `cid` — Top-K + full
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["cid".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["cid".into()], &aggs, Some(&tk1)).unwrap().unwrap();
         assert_agg_rows_parity("engine3_1int_topk", &r4, &r1, true);
@@ -139925,8 +139925,8 @@ mod tests {
     }
 
     /// Lock-Free L2-Resident Radix COUNT(DISTINCT) Engine: 256-Way Lock-Free L2-Resident Radix `COUNT(DISTINCT)` covering
-    /// `Q04` (ungrouped int), `Q05` (ungrouped str dict & tiled), `Q08`/`Q09` (1-int grouped solo &
-    /// multi-agg), `Q10`/`Q13` (1-str grouped dict & tiled), and `Q11` (2-key `(Int, Str)` AND
+    /// (ungrouped int) (ungrouped str dict & tiled) (1-int grouped solo &
+    /// multi-agg) (1-str grouped dict & tiled), and (2-key `(Int, Str)` AND
     /// `(Str, Int)` `COUNT(DISTINCT)`) — including all-NULL-uid zero-count groups, NULL keys,
     /// `i64::MIN`, empty strings, Top-K tie-breaking, and `top_k = None`.
     #[test]
@@ -140125,7 +140125,7 @@ mod tests {
             ],
         };
 
-        // 4A. Q04: Ungrouped COUNT(DISTINCT uid) — unfiltered, filtered, empty match
+        // 4A. Ungrouped COUNT(DISTINCT uid) — unfiltered, filtered, empty match
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &[], &cd_uid, None).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &[], &cd_uid, None).unwrap().unwrap();
         assert_agg_rows_parity("engine4_q04_unfiltered", &r4, &r1, false);
@@ -140139,7 +140139,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &f_empty, &[], &cd_uid, None).unwrap().unwrap();
         assert_eq!(r4[0].1[0], JsonValue::Int(0));
 
-        // 4B. Q05: Ungrouped COUNT(DISTINCT str) — DictStrFdbp (O(dict)!) AND TiledZstdStr, unfiltered + filtered
+        // 4B. Ungrouped COUNT(DISTINCT str) — DictStrFdbp (O(dict)!) AND TiledZstdStr, unfiltered + filtered
         for col in ["model", "url_hi"] {
             let ag = [CustomFastAgg::CountDistinctCol(col.into())];
             let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &[], &ag, None).unwrap().unwrap();
@@ -140151,7 +140151,7 @@ mod tests {
             assert_agg_rows_parity(&format!("engine4_q05_{col}_filtered"), &r4, &r1, false);
         }
 
-        // 4C. Q08: GROUP BY region, COUNT(DISTINCT uid) — Top-K + full + zero-count group 999_999
+        // 4C. GROUP BY region, COUNT(DISTINCT uid) — Top-K + full + zero-count group 999_999
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["region".into()], &cd_uid, Some(&tk1)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["region".into()], &cd_uid, Some(&tk1)).unwrap().unwrap();
         assert_agg_topk_parity("engine4_q08_topk", &r4, &r1, &tk1);
@@ -140162,7 +140162,7 @@ mod tests {
         let zrow = r4.iter().find(|(ks, _)| ks[0] == JsonValue::Int(999_999)).expect("missing zero-count region");
         assert_eq!(zrow.1[0], JsonValue::Int(0));
 
-        // 4D. Q09: GROUP BY region, [CountStar, Sum(metric), Avg(metric), CountDistinct(uid)]
+        // 4D. GROUP BY region, [CountStar, Sum(metric), Avg(metric), CountDistinct(uid)]
         let q09_aggs = [
             CustomFastAgg::CountStar,
             CustomFastAgg::SumCol("metric".into()),
@@ -140180,7 +140180,7 @@ mod tests {
         assert_eq!(zrow9.1[0], JsonValue::Int(16));
         assert_eq!(zrow9.1[3], JsonValue::Int(0));
 
-        // 4E. Q10/Q13: GROUP BY str, COUNT(DISTINCT uid) — DictStrFdbp `model` + TiledZstdStr `url_hi`
+        // 4E. GROUP BY str, COUNT(DISTINCT uid) — DictStrFdbp `model` + TiledZstdStr `url_hi`
         for (col, zero_k) in [("model", "all_null_uid_model"), ("url_hi", "https://all-null-uid.example/zero")] {
             let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &[col.into()], &cd_uid, Some(&tk1)).unwrap().unwrap();
             let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &[col.into()], &cd_uid, Some(&tk1)).unwrap().unwrap();
@@ -140193,7 +140193,7 @@ mod tests {
             assert_eq!(z.1[0], JsonValue::Int(0));
         }
 
-        // 4F. Q11: GROUP BY (Int, Str) AND (Str, Int), COUNT(DISTINCT uid) — all 4 NULL key combos,
+        // 4F. GROUP BY (Int, Str) AND (Str, Int), COUNT(DISTINCT uid) — all 4 NULL key combos,
         // all-NULL-uid zero-count group `(777, "all_null_uid_model") -> 0`, filtered `model <> ''`,
         // AND high-cardinality `TiledZstdStr` `(phone, url_hi)`!
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &[], &["phone".into(), "model".into()], &cd_uid, Some(&tk2)).unwrap().unwrap();
@@ -140219,7 +140219,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &[], &["model".into(), "phone".into()], &cd_uid, None).unwrap().unwrap();
         assert_agg_rows_parity("engine4_q11_str_int_full", &r4, &r1, false);
 
-        // Exact Q11 shape: `WHERE model <> ''` + Top-K
+        // Exact shape: `WHERE model <> ''` + Top-K
         let q11_preds = [CtColPred::NotEqStr("model".into(), String::new())];
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &q11_preds, &["phone".into(), "model".into()], &cd_uid, Some(&tk2)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &q11_preds, &["phone".into(), "model".into()], &cd_uid, Some(&tk2)).unwrap().unwrap();
@@ -140489,7 +140489,7 @@ mod tests {
             ],
         };
 
-        // 1. Shape B (2 active segs < workers): TiledZstdStr `url` (`Q36`/`Q38`) + DictStrFdbp `phrase`
+        // 1. Shape B (2 active segs < workers): TiledZstdStr `url` + DictStrFdbp `phrase`
         for col in ["url", "phrase"] {
             let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &preds_62, &[col.into()], &cs, Some(&tk1)).unwrap().unwrap();
             let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &preds_62, &[col.into()], &cs, Some(&tk1)).unwrap().unwrap();
@@ -140500,7 +140500,7 @@ mod tests {
             assert_agg_rows_parity(&format!("inv4_flat_shape_b_{col}_full"), &r4, &r1, false);
         }
 
-        // 2. Shape C Tier 1 Compact Radix (`Q41`: `(width: Int16, height: Int16)`)
+        // 2. Shape C Tier 1 Compact Radix ( `(width: Int16, height: Int16)`)
         let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &preds_62, &["width".into(), "height".into()], &cs, Some(&tk2)).unwrap().unwrap();
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &preds_62, &["width".into(), "height".into()], &cs, Some(&tk2)).unwrap().unwrap();
         assert_agg_topk_parity("inv4_flat_shape_c_compact_q41", &r4, &r1, &tk2);
@@ -140516,14 +140516,14 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &preds_62, &["url_hash".into(), "big_k2".into()], &f_aggs, None).unwrap().unwrap();
         assert_agg_rows_parity("inv4_flat_shape_c_tier3_float", &r4, &r1, false);
 
-        // 3. Shape D Empty-Str Radix (`Q40`: `(url_hash: Int64, event_date: Date)` & `(url_hash, phrase)`)
+        // 3. Shape D Empty-Str Radix ( `(url_hash: Int64, event_date: Date)` & `(url_hash, phrase)`)
         for scol in ["event_date", "phrase"] {
             let r1 = store.aggregate_columnar_fast_multi_topk("t1", false, &preds_62, &["url_hash".into(), scol.into()], &cs, Some(&tk2)).unwrap().unwrap();
             let r4 = store.aggregate_columnar_fast_multi_topk("t4", false, &preds_62, &["url_hash".into(), scol.into()], &cs, Some(&tk2)).unwrap().unwrap();
             assert_agg_topk_parity(&format!("inv4_flat_shape_d_q40_{scol}"), &r4, &r1, &tk2);
         }
 
-        // 4. Shape D 3-Int + 2-Str (`Q39`: `tsrc, seng, aeng, CASE WHEN seng=0 AND aeng=0 THEN referer ELSE '' END, url`)
+        // 4. Shape D 3-Int + 2-Str ( `tsrc, seng, aeng, CASE WHEN seng=0 AND aeng=0 THEN referer ELSE '' END, url`)
         let q39_keys = vec![
             CustomGroupKey::Column("tsrc".into()),
             CustomGroupKey::Column("seng".into()),
@@ -140551,7 +140551,7 @@ mod tests {
         let r4 = store.aggregate_columnar_fast_keys_topk("t4", false, &preds_62, &q39_keys, &cs, None).unwrap().unwrap();
         assert_agg_rows_parity("inv4_flat_shape_d_q39_full", &r4, &r1, false);
 
-        // 5. Q42 `TimeBucketMinute` (both DateTime Int64Bp128 AND ISO string, with NULLs, Top-K & full!)
+        // 5. `TimeBucketMinute` (both DateTime Int64Bp128 AND ISO string, with NULLs, Top-K & full!)
         let tk_q42 = CtAggTopK {
             limit: 15,
             order_by: vec![CtAggOrderKey { is_group_key: true, index: 0, desc: false }],
@@ -140685,7 +140685,7 @@ mod tests {
         let neq_empty = [CtColPred::NotEqStr("phrase".into(), String::new())];
         let proj_phr = vec!["phrase".to_string()];
 
-        // Q25 ASC with `WHERE phrase <> ''` (must exclude NULLs and `""`, return 5x "!alpha", 5x "!beta")
+        // ASC with `WHERE phrase <> ''` (must exclude NULLs and `""`, return 5x "!alpha", 5x "!beta")
         for (desc, preds, lim, label) in [
             (false, neq_empty.as_slice(), 10usize, "q25_asc_neq_empty_10"),
             (true, neq_empty.as_slice(), 10usize, "q25_desc_neq_empty_10"),
@@ -140702,7 +140702,7 @@ mod tests {
             assert_eq!(r4, r1, "mismatch on {label}");
         }
 
-        // Verify exact planted multiplicities on Q25 ASC `phrase <> ''` LIMIT 10:
+        // Verify exact planted multiplicities on ASC `phrase <> ''` LIMIT 10:
         let q25_asc = store
             .read_rows_filtered_topk("t4", false, &neq_empty, Some(&proj_phr), "phrase", false, 10)
             .unwrap();
@@ -140770,7 +140770,7 @@ mod tests {
         store.create_table(make_schema("t4"), false).unwrap();
 
         // 4 overlapping segments: seg 0 seeds tight threshold; segs 1..3 have 0..3 rows beating or
-        // TYING seg 0's `event_time` (with better `phrase` for Q26 tie-breaking!) + NULL rows!
+        // TYING seg 0's `event_time` (with better `phrase` for tie-breaking!) + NULL rows!
         let per_seg = 5_000usize;
         let num_segs = 4usize;
         let total = per_seg * num_segs;
@@ -140894,7 +140894,7 @@ mod tests {
         let preds = [CtColPred::NotEqStr("phrase".into(), String::new())];
         let proj = vec!["phrase".to_string(), "event_time".to_string()];
 
-        // 1. Q24 ASC & DESC on `event_time` (DateTime) and `score` (Int64)
+        // 1. ASC & DESC on `event_time` (DateTime) and `score` (Int64)
         for (col, desc) in [
             ("event_time", false),
             ("event_time", true),
@@ -140913,7 +140913,7 @@ mod tests {
             assert_eq!(k4, k1, "Q24 key parity failed on ({col}, desc={desc})");
         }
 
-        // 2. Q26 ASC & DESC with ties on `event_time` broken by `phrase`!
+        // 2. ASC & DESC with ties on `event_time` broken by `phrase`!
         type Q26OrderSpec<'a> = (Vec<(String, bool, Option<bool>)>, &'a str);
         let q26_cases: [Q26OrderSpec<'_>; 7] = [
             (
@@ -140968,7 +140968,7 @@ mod tests {
             assert_eq!(r4, r1, "Q26 parity failed on {label}");
         }
 
-        // Explicitly confirm Q26 ASC kept all cross-segment tie-breakers ahead of seg 0's `"zzz_seg0_*"`!
+        // Explicitly confirm ASC kept all cross-segment tie-breakers ahead of seg 0's `"zzz_seg0_*"`!
         let q26 = store
             .read_rows_filtered_topk_multi(
                 "t4",
@@ -140984,7 +140984,7 @@ mod tests {
         assert_eq!(q26[2]["phrase"], JsonValue::String("aaa_tie_seg2_2".into()));
         assert_eq!(q26[3]["phrase"], JsonValue::String("aab_tie_seg3".into()));
 
-        // Explicitly confirm Q24 nullable `ASC` puts the 2 NULL rows first!
+        // Explicitly confirm nullable `ASC` puts the 2 NULL rows first!
         let q24_null = store
             .read_rows_filtered_topk(
                 "t4",
@@ -141566,7 +141566,7 @@ mod tests {
         };
 
         // Test 3 variants:
-        // 1) Pure Float64 ALP non-null (exact TPC-H Q01 mega-fused branchless path) across 4 segments
+        // 1) Pure Float64 ALP non-null (exact relational mega-fused branchless path) across 4 segments
         // 2) Pure Float64 ALP WITH NULLs (including partial NULL tax & NULL returnflag)
         // 3) Mixed Int64 `l_quantity` + Float64 prices across 1 segment (direct finalize)
         let rfs = ["A", "N", "R"];
@@ -141973,7 +141973,7 @@ mod tests {
                 .unwrap();
         }
 
-        // 1. Float64 Q18 (`HAVING SUM(qty_f64) > 300`, `>= 300`, `= 300`) with `limit = None`.
+        // 1. Float64 (`HAVING SUM(qty_f64) > 300`, `>= 300`, `= 300`) with `limit = None`.
         for (op, rhs) in [
             (CtHavingCmpOp::Gt, 300.0),
             (CtHavingCmpOp::Ge, 300.0),
@@ -142011,7 +142011,7 @@ mod tests {
             }
         }
 
-        // 2. Int64 Q18 (`HAVING SUM(qty_i64) > 300`) + Top-K ordering!
+        // 2. Int64 (`HAVING SUM(qty_i64) > 300`) + Top-K ordering!
         let hv_gt = CtAggHaving {
             agg_idx: 0,
             op: CtHavingCmpOp::Gt,
@@ -142468,7 +142468,7 @@ mod tests {
             ],
         };
         for scol in ["phrase_dict", "phrase_tiled"] {
-            // Q16: `(user_id, scol)` — Top-K & full
+            // `(user_id, scol)` — Top-K & full
             let q16_keys = [
                 CustomGroupKey::Column("user_id".into()),
                 CustomGroupKey::Column(scol.into()),
@@ -142493,7 +142493,7 @@ mod tests {
                 .unwrap();
             assert_agg_rows_parity(&format!("v4_q16_{scol}_full"), &rf3, &rf1, false);
 
-            // Q18: `(user_id, EXTRACT(MINUTE FROM event_time), scol)` — Top-K & full
+            // `(user_id, EXTRACT(MINUTE FROM event_time), scol)` — Top-K & full
             let q18_keys = [
                 CustomGroupKey::Column("user_id".into()),
                 CustomGroupKey::ExtractMinute("event_time".into()),
@@ -142545,7 +142545,7 @@ mod tests {
         let with_nl = b"https://www.example.com/path_long_enough_for_neon_vector_lane_check\nmore";
         assert_eq!(extract_url_domain_or_orig(with_nl), with_nl);
 
-        // 2. End-to-end 4-seg vs 1-seg Q28 test with > 8,192 distinct domains (exercising BOTH
+        // 2. End-to-end 4-seg vs 1-seg test with > 8,192 distinct domains (exercising BOTH
         //    L2 `HotStrAggMap` AND 256-way tail `Q28RadixRow` spill + Pass-2 merge + zero-copy MinStr
         //    with identical 8-byte prefixes + `HAVING COUNT(*) > 50` pushdown!).
         let dir = std::env::temp_dir().join(format!(
@@ -142979,7 +142979,7 @@ mod tests {
             order_by: vec![CtAggOrderKey { is_group_key: false, index: 0, desc: true }],
         };
 
-        // Q40: Shape D (`URLHash`, `EventDate: Date`) + universal EventDate preds + selective RefererHash!
+        // Shape D (`URLHash`, `EventDate: Date`) + universal EventDate preds + selective RefererHash!
         let q40_preds = [
             CtColPred::EqNum("counter_id".into(), 62.0),
             CtColPred::GteStr("event_date".into(), "2013-07-01".into()),
@@ -143037,7 +143037,7 @@ mod tests {
             .unwrap();
         assert_agg_rows_parity("v4_q40_shape_d_small_bypass_full", &q40_f3, &q40_f1, false);
 
-        // Q41: Shape C (`win_w`, `win_h`) + universal EventDate preds + selective URLHash!
+        // Shape C (`win_w`, `win_h`) + universal EventDate preds + selective URLHash!
         let q41_preds = [
             CtColPred::EqNum("counter_id".into(), 62.0),
             CtColPred::GteStr("event_date".into(), "2013-07-01".into()),
@@ -143319,7 +143319,7 @@ mod tests {
         store.create_table(schema, false).unwrap();
 
         // 3 segments × 4,000 rows (low-cardinality -> guaranteed `COL_ENC_DICT_STR_FDBP`!):
-        // - Seg 0: mixed empty `""`, NULLs in both `CounterID` and `URL`, Cyrillic UTF-8 strings
+        // - Seg 0: mixed empty `""`, NULLs in both `tenant_id` and `URL`, Cyrillic UTF-8 strings
         // - Seg 1: NO empty strings and NO NULLs (so `bind_for_seg` universally prunes `URL <> ''`!)
         // - Seg 2: ALL empty strings in tile 0 (exercises O(1) `tile_minmax` skip) + non-empty tail
         let mut exp_filtered: HashMap<Option<i64>, (i128, u64)> = HashMap::new();
@@ -143422,7 +143422,7 @@ mod tests {
                 .unwrap();
         }
 
-        // Filtered `Q27` (`WHERE URL <> ''` + `AVG(length(URL))`, `SUM(length(URL))`, `COUNT(*)`)
+        // Filtered (`WHERE URL <> ''` + `AVG(length(URL))`, `SUM(length(URL))`, `COUNT(*)`)
         let preds = [CtColPred::NotEqStr("URL".into(), String::new())];
         let aggs = [
             CustomFastAgg::AvgByteLen("URL".into()),
@@ -143645,7 +143645,7 @@ mod tests {
             assert_eq!(tags[2], COL_ENC_DICT_STR_FDBP, "seg2 must be FDBP");
         }
 
-        // 1. Q25 mixed `DictStrFdbp` + `TiledZstdStr` Top-K parity (ASC & DESC, filtered & unfiltered,
+        // 1. mixed `DictStrFdbp` + `TiledZstdStr` Top-K parity (ASC & DESC, filtered & unfiltered,
         //    plus case-insensitive projection `"searchphrase"`!).
         let preds_ne = [CtColPred::NotEqStr("SearchPhrase".into(), String::new())];
         for (preds, proj) in [
@@ -143684,12 +143684,12 @@ mod tests {
             }
         }
 
-        // 2. Q24 (`ORDER BY EventTime LIMIT 10 WHERE SearchPhrase <> ''`) & Q26
-        //    (`ORDER BY EventTime, SearchPhrase LIMIT 10 WHERE SearchPhrase <> ''`) parity!
+        // 2. (`ORDER BY EventTime LIMIT 10 WHERE query_text <> ''`) &
+        //    (`ORDER BY EventTime, query_text LIMIT 10 WHERE query_text <> ''`) parity!
         let proj_sp = vec!["SearchPhrase".to_string()];
         let proj_both = vec!["EventTime".to_string(), "SearchPhrase".to_string()];
         for desc in [false, true] {
-            // Q24 (projected EventTime to verify exact EventTime ties cleanly)
+            // (projected EventTime to verify exact EventTime ties cleanly)
             let q24_ref = store
                 .read_rows_filtered_topk(
                     "hits_ref",
@@ -143716,7 +143716,7 @@ mod tests {
             let ts_mix: Vec<_> = q24_mix.iter().map(|r| r.get("EventTime").cloned()).collect();
             assert_eq!(ts_mix, ts_ref, "Q24 EventTime Top-K parity failed (desc={desc})");
 
-            // Q26 (deterministic secondary sort on SearchPhrase breaks ALL EventTime ties!)
+            // (deterministic secondary sort on query_text breaks ALL EventTime ties!)
             let specs = vec![
                 ("EventTime".to_string(), desc, None),
                 ("SearchPhrase".to_string(), false, None),
@@ -144343,7 +144343,7 @@ mod tests {
         assert_eq!(proj_lo, 7, "0.06 must be strictly excluded from >= (0.07 - 0.01)");
         assert!(proj_hi >= 10);
 
-        // Part 2: End-to-end ALP Integerized Filter + Q06 `SUM(ep * disc)` + Q01 Multi-Seg & Single-Seg!
+        // Part 2: End-to-end ALP Integerized Filter + `SUM(ep * disc)` + Multi-Seg & Single-Seg!
         let dir = wave_b1_temp_dir("lightyear_l1_alp_q01_q06");
         let store = CustomTableStore::open(&dir).unwrap();
         let make_schema = |name: &str| {
@@ -144478,7 +144478,7 @@ mod tests {
                 "ALP integerized filter IEEE-754 boundary mismatch on {tbl}"
             );
 
-            // 2. Q06 `SUM(l_extendedprice * l_discount)` (BOTH filtered sparse AND unfiltered dense!)
+            // 2. `SUM(l_extendedprice * l_discount)` (BOTH filtered sparse AND unfiltered dense!)
             let q06_expr = CtAggExpr::Mul(
                 Box::new(CtAggExpr::Col("l_extendedprice".into())),
                 Box::new(CtAggExpr::Col("l_discount".into())),
@@ -144521,7 +144521,7 @@ mod tests {
                 "Q06 dense mismatch on {tbl}: got={got_q06_dense} ref={ref_q06_dense}"
             );
 
-            // 3. Q01 grouped fused ALP integerized kernel (multi-seg on `li_alp_clean`,
+            // 3. grouped fused ALP integerized kernel (multi-seg on `li_alp_clean`,
             //    single-seg with exception fallback on `li_alp_exc`!)
             let dp_expr = CtAggExpr::Mul(
                 Box::new(CtAggExpr::Col("l_extendedprice".into())),
@@ -144732,7 +144732,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-405: an older build numbered every write call of a Raft entry from 1. A step it
+    /// an older build numbered every write call of a Raft entry from 1. A step it
     /// persisted, here `(41, 2)`, must cover that entry when the upgraded build re-applies it,
     /// whether the step is in `manifest.json` or only in the table WAL (rows not yet flushed).
     #[test]
@@ -146054,7 +146054,7 @@ mod tests {
                     .unwrap();
             }
 
-            // Test A: Q22-shaped query with LIKE + NOT LIKE + <> '' + MIN(str) + MAX(str) + MIN(int) + COUNT(*) + COUNT(DISTINCT uid)
+            // Test A: -shaped query with LIKE + NOT LIKE + <> '' + MIN(str) + MAX(str) + MIN(int) + COUNT(*) + COUNT(DISTINCT uid)
             let preds = vec![
                 CtColPred::Like {
                     col: "url".into(),
@@ -146162,7 +146162,7 @@ mod tests {
                 );
             }
 
-            // Test B: Include NULL `phrase` group (drop `phrase <> ''`) + Shape E (`Q21` no distinct)
+            // Test B: Include NULL `phrase` group (drop `phrase <> ''`) + Shape E ( no distinct)
             let preds_with_null_group = vec![
                 CtColPred::Like {
                     col: "title".into(),
@@ -146196,7 +146196,7 @@ mod tests {
                 "NULL group key must be preserved!"
             );
 
-            // Shape E (`Q21`): MIN(url), COUNT(*) without COUNT(DISTINCT)
+            // Shape E: MIN(url), COUNT(*) without COUNT(DISTINCT)
             let shape_e_fast = store
                 .aggregate_columnar_fast_multi(
                     "t_q22",
@@ -146405,7 +146405,7 @@ mod tests {
         assert_topk_parity("rank_int", false, false, 3);
         assert_topk_parity("rank_int", false, true, 3);
 
-        // 2. Temporal DateTime ASC & DESC (Q23 exact shape!)
+        // 2. Temporal DateTime ASC & DESC ( exact shape!)
         assert_topk_parity("ev_time", true, false, 10);
         assert_topk_parity("ev_time", true, true, 10);
 
@@ -146458,7 +146458,7 @@ mod tests {
         store.create_table(make_schema("t_mix_1"), false).unwrap();
         store.create_table(make_schema("t_mix_4"), false).unwrap();
 
-        // Case A: 20,000 unique (wid, cip) pairs -> EVERY group has count == 1 (Q32 WatchID tie storm).
+        // Case A: 20,000 unique (wid, cip) pairs -> EVERY group has count == 1 ( item_id tie storm).
         let n_all1 = 20_000usize;
         let per_seg_a = n_all1 / 4;
         let mut a_wid = Vec::with_capacity(n_all1);
@@ -146814,7 +146814,7 @@ mod tests {
             .unwrap();
         assert_agg_rows_parity("sota_q33_zipf_topk_det", &top_4, &top_1, true);
 
-        // 3. Q34 shape: GROUP BY 1, URL ORDER BY count DESC LIMIT 10 (single sort key)
+        // 3. shape: GROUP BY 1, URL ORDER BY count DESC LIMIT 10 (single sort key)
         let q34_keys = [
             CustomGroupKey::ConstInt(1),
             CustomGroupKey::Column("url".into()),
@@ -146962,7 +146962,7 @@ mod tests {
             .unwrap();
 
         let cs = [CustomFastAgg::CountStar];
-        // Q16: (uid, phrase) — full & deterministic Top-K
+        // (uid, phrase) — full & deterministic Top-K
         let q16_f1 = store
             .aggregate_columnar_fast_multi_topk("t1", false, &[], &["uid".into(), "phrase".into()], &cs, None)
             .unwrap()
@@ -146991,7 +146991,7 @@ mod tests {
             .unwrap();
         assert_agg_rows_parity("sota_q16_dict_preagg_topk", &q16_t4, &q16_t1, true);
 
-        // Q18: (uid, EXTRACT(MINUTE FROM ev_time), phrase) — full & deterministic Top-K
+        // (uid, EXTRACT(MINUTE FROM ev_time), phrase) — full & deterministic Top-K
         let q18_keys = [
             CustomGroupKey::Column("uid".into()),
             CustomGroupKey::ExtractMinute("ev_time".into()),
@@ -147264,7 +147264,7 @@ mod tests {
             assert!(d3.check_insert(0, 0), "reset() must clear cached entries");
         }
 
-        // 2. End-to-end 3-segment exact parity for Q04, Q08, Q09, Q13 (both DictStrFdbp & TiledZstdStr)
+        // 2. End-to-end 3-segment exact parity for (both DictStrFdbp & TiledZstdStr)
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_dist_agg_{}_{}",
             std::process::id(),
@@ -147402,7 +147402,7 @@ mod tests {
                 .unwrap();
         }
 
-        // Q04: ungrouped COUNT(DISTINCT uid)
+        // ungrouped COUNT(DISTINCT uid)
         let q04 = store
             .aggregate_columnar_fast_multi(
                 "hits_dist",
@@ -147416,7 +147416,7 @@ mod tests {
         assert_eq!(q04.len(), 1);
         assert_eq!(q04[0].1, vec![JsonValue::Int(exp_q04.len() as i64)]);
 
-        // Q08: GROUP BY grp, COUNT(DISTINCT uid)
+        // GROUP BY grp, COUNT(DISTINCT uid)
         let q08 = store
             .aggregate_columnar_fast_multi(
                 "hits_dist",
@@ -147437,7 +147437,7 @@ mod tests {
             assert_eq!(v, vec![JsonValue::Int(exp_q08[&gk].len() as i64)]);
         }
 
-        // Q09: GROUP BY grp, COUNT(DISTINCT uid), COUNT(*), SUM(val)
+        // GROUP BY grp, COUNT(DISTINCT uid), COUNT(*), SUM(val)
         let q09 = store
             .aggregate_columnar_fast_multi(
                 "hits_dist",
@@ -147464,7 +147464,7 @@ mod tests {
             assert_eq!(v[2], JsonValue::Int(exp_q09_sum[&gk] as i64));
         }
 
-        // Q13 (DictStrFdbp & TiledZstdStr): WHERE phrase <> '' GROUP BY phrase COUNT(DISTINCT uid)
+        // (DictStrFdbp & TiledZstdStr): WHERE phrase <> '' GROUP BY phrase COUNT(DISTINCT uid)
         for (col, exp) in [
             ("phrase_dict", &exp_q13_dict),
             ("phrase_tiled", &exp_q13_tiled),
@@ -147590,7 +147590,7 @@ mod tests {
             .expect("Q05 cold header-only path must succeed");
         assert_eq!(r_cold[0].1, vec![JsonValue::Int(expected.len() as i64)]);
 
-        // Populate `block_cache` by running a filtered scan, then re-run unfiltered Q05 to test
+        // Populate `block_cache` by running a filtered scan, then re-run unfiltered to test
         // warm `block_cache` header-only dict scan!
         let _ = store_cold
             .aggregate_columnar_fast_multi(
@@ -147654,7 +147654,7 @@ mod tests {
             let mut u_fdbp_has_null = false;
 
             for i in 0..n {
-                // Sorted `CounterID` runs to exercise register run-length batching!
+                // Sorted `tenant_id` runs to exercise register run-length batching!
                 let cid = (i / 250) as i64;
                 let cid_null = seg_idx == 2 && i % 43 == 7;
                 if cid_null {
@@ -147837,7 +147837,7 @@ mod tests {
             }
         }
 
-        // 3. `DictStrFdbp` multi-byte UTF-8 with NULLs in both CounterID & URL
+        // 3. `DictStrFdbp` multi-byte UTF-8 with NULLs in both tenant_id & URL
         let preds_f = [CtColPred::NotEqStr("url_fdbp_utf8".into(), String::new())];
         let rf = store
             .aggregate_columnar_fast_multi(
@@ -147955,7 +147955,7 @@ mod tests {
                 }
 
                 // `ref_fdbp`: 5,000 distinct URLs (< n/2 -> guaranteed `COL_ENC_DICT_STR_FDBP`!)
-                // Exercises BOTH `Q28` per-dict frequency memo AND `CompiledRegexpReplace::dict_memo` (>4096)!
+                // Exercises BOTH per-dict frequency memo AND `CompiledRegexpReplace::dict_memo` (>4096)!
                 if i % 601 == 7 {
                     set_null(&mut r_fdbp_nbm, i);
                     set_null(&mut all_fdbp_nbm, g);
@@ -148036,7 +148036,7 @@ mod tests {
             rows
         };
 
-        // Q28 parity on BOTH `ref_tiled` (>12k domains, zero tile pinning) AND `ref_fdbp` (dict freq memo)!
+        // parity on BOTH `ref_tiled` (>12k domains, zero tile pinning) AND `ref_fdbp` (dict freq memo)!
         for col in ["ref_tiled", "ref_fdbp"] {
             let preds = [CtColPred::NotEqStr(col.into(), String::new())];
             let gkeys = [CustomGroupKey::RegexpReplace {
@@ -148409,7 +148409,7 @@ fn tra283_catalog_files(data_dir: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-/// TRA-283 (c): after `store`'s catalog records were folded while other work ran, the folded
+/// (c): after `store`'s catalog records were folded while other work ran, the folded
 /// files reopen with the tables, schemas and flushed sequences `store` held, and with the same
 /// ones as a control catalog that a full checkpoint (`persist_catalog_locked`) wrote from
 /// `store`'s in-memory tables, as the checkpoint did before the fold existed.
@@ -148449,7 +148449,7 @@ fn tra283_reopen_matches_full_checkpoint(store: Arc<CustomTableStore>, dir: &Pat
     assert_eq!(reopened, full, "reopen after the fold must match a full checkpoint");
 }
 
-/// TRA-283: a catalog checkpoint that comes due (more than 64 pending records, from CREATE and
+/// a catalog checkpoint that comes due (more than 64 pending records, from CREATE and
 /// DROP of one name) while OPTIMIZE of another table is paused mid-build completes, and
 /// `catalog.json` changes, before that OPTIMIZE ends. The checkpoint used to take the
 /// whole-store write lock, which waits for the OPTIMIZE's lease and queues every lookup behind
@@ -148517,7 +148517,7 @@ fn tra283_catalog_checkpoint_runs_while_optimize_is_paused() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// TRA-283: as [`tra283_catalog_checkpoint_runs_while_optimize_is_paused`], with a join scan of
+/// as [`tra283_catalog_checkpoint_runs_while_optimize_is_paused`], with a join scan of
 /// `big` paused inside its callback, holding its pin, instead of an OPTIMIZE. The checkpoint
 /// that comes due completes, and `catalog.json` changes, before the scan ends; the folded files
 /// then reopen with the tables, schemas and flushed sequences of a full checkpoint written from
@@ -148605,7 +148605,7 @@ fn tra283_catalog_checkpoint_runs_while_scan_is_paused() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// TRA-283: folding the pending catalog records (CREATE, ALTER, RENAME, DROP then CREATE of
+/// folding the pending catalog records (CREATE, ALTER, RENAME, DROP then CREATE of
 /// the same name, TRUNCATE) gives the catalog entries that replaying them at open gives, in
 /// plaintext and under a TDE master key, publishes the last record's sequence and removes
 /// every record. The store reopens with the same tables either way.
@@ -148708,7 +148708,7 @@ fn tra283_fold_crash_child() {
     panic!("the armed crash point was not reached");
 }
 
-/// TRA-283: a crash after a fold published `catalog.json` and before it removed the folded
+/// a crash after a fold published `catalog.json` and before it removed the folded
 /// records loses nothing: every record left behind is at or below the published sequence, so
 /// open skips it (no DROP, RENAME or CREATE is applied a second time, and no rename's file
 /// moves are redone), the tables reopen as before the fold, and the next fold removes the
@@ -148789,7 +148789,7 @@ fn tra283_crash_between_fold_publish_and_record_removal_loses_nothing() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// TRA-283: while a RENAME whose file moves did not finish holds a table unavailable, no
+/// while a RENAME whose file moves did not finish holds a table unavailable, no
 /// fold runs and the rename's record stays pending, including when the hold appears while
 /// the fold waits for the DDL gate (a RENAME places it under that gate). Once the hold is
 /// gone, the fold runs.
@@ -151060,7 +151060,7 @@ mod scan_perf_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ---------------------------------------------------------------- dense SUM run path (Q15-P2)
+    // ---------------------------------------------------------------- dense SUM run path ( -P2)
 
     #[test]
     fn dense_sum_contiguous_run_bit_identical_to_row_path() {
@@ -154665,7 +154665,7 @@ mod maintenance_io_concurrency_tests {
 
         // Verify raw `.ctseg` encoding tags on disk:
         // - nf_flush uses COL_ENC_JSON_LINES_NF for container/mixed/extra columns containing specials
-        // - nf_finite_only uses ZERO COL_ENC_JSON_LINES_NF blocks (100% unchanged format)
+        // - nf_finite_only uses zero COL_ENC_JSON_LINES_NF blocks (100% unchanged format)
         {
             let kr = store.key_ring_clone();
             let check_tags = |tbl: &str| -> HashMap<String, u8> {
@@ -155285,7 +155285,7 @@ mod maintenance_io_concurrency_tests {
             )
             .unwrap();
 
-        // Populate `rmt_nf64` with NaN (v1 + v2), +Inf, -Inf, and NULL.
+        // Populate `rmt_nf64` with NaN, +Inf, -Inf, and NULL.
         store
             .insert_rows(
                 "rmt_nf64",
@@ -155447,7 +155447,7 @@ mod maintenance_io_concurrency_tests {
             "after DELETE NaN",
         );
 
-        // RMT DELETE targeting ONLY +Inf on `rmt_f64` must leave NaN (v2) and -Inf intact.
+        // RMT DELETE targeting ONLY +Inf on `rmt_f64` must leave NaN and -Inf intact.
         let deleted_pos_inf = store
             .delete_where("rmt_f64", |row| {
                 matches!(row.get("x"), Some(JsonValue::Float(f)) if *f == f64::INFINITY)
@@ -156396,7 +156396,7 @@ mod ctseg_cts1_stats_and_bloom_tests {
             g.segments.iter().map(|s| s.path.clone()).collect()
         };
 
-        // 1. Q19-style 64-bit > 2^53 lookup (`EqStr` as emitted by SQL executor):
+        // 1. -style 64-bit > 2^53 lookup (`EqStr` as emitted by SQL executor):
         let rows_64 = store
             .read_rows_filtered(
                 "hits_bloom",
@@ -157144,7 +157144,7 @@ mod fdbp_storage_compact_tests {
         );
         store.create_table(schema, false).unwrap();
 
-        // 5 outer tiles (5 * 32,768 = 163,840 rows), ordered by `id` (NOT `ts`, matching Q23!):
+        // 5 outer tiles (5 * 32,768 = 163,840 rows), ordered by `id` (NOT `ts`, matching):
         // - Tile 0 (rows 0..32768): lowest timestamps, >95% unique URLs, NO "%needle%" match
         // - Tile 1 (rows 32768..65536): mid timestamps, >95% unique URLs
         // - Tile 2 (rows 65536..98304): ALL non-null empty strings `""`!
@@ -157236,7 +157236,7 @@ mod fdbp_storage_compact_tests {
                 full_map[&url_cid][0]
             );
 
-            // Part A: Exact Q23 cold multi-batch sparse-read reproduction with `keep_col_ids`.
+            // Part A: Exact cold multi-batch sparse-read reproduction with `keep_col_ids`.
             // Batch 1 touches ONLY tile 0 (< 75% tiles -> sparse block), Batch 2 touches tile 4,
             // Batch 3 touches all-empty non-null tile 2!
             let preds_like = [CtColPred::Like {
@@ -157354,7 +157354,7 @@ mod fdbp_storage_compact_tests {
             );
         }
 
-        // End-to-end cold AND warm `read_rows_filtered_topk` (`Q23` exact shape!).
+        // End-to-end cold AND warm `read_rows_filtered_topk` ( exact shape!).
         let preds_like = [CtColPred::Like {
             col: "url".into(),
             pattern: "%needle%".into(),
@@ -157578,8 +157578,8 @@ mod fdbp_storage_compact_tests {
             );
         }
 
-        // 4. Q05 (`COUNT(DISTINCT phrase)`) cold -> populates `Arc<DictStrFdbpHeader>` cache ->
-        //    hot Q05 hits `parsed_shards` with 0 raw block loads and exact distinct count!
+        // 4. (`COUNT(DISTINCT phrase)`) cold -> populates `Arc<DictStrFdbpHeader>` cache ->
+        //    hot hits `parsed_shards` with 0 raw block loads and exact distinct count!
         store.block_cache.clear();
         let before = store.block_cache_stats_detailed();
         let aggs = vec![CustomFastAgg::CountDistinctCol("phrase".into())];
@@ -157706,8 +157706,8 @@ mod fdbp_storage_compact_tests {
 
     #[test]
     fn test_v2_superblocks_partial_pread_like_and_legacy_v2_compat() {
-        // Part A: Multi-segment V2_SUPERBLOCKS cold partial-pread LIKE / NOT LIKE (Q20) &
-        // Wave Top-K (Q23) brute-force parity + observability verification.
+        // Part A: Multi-segment V2_SUPERBLOCKS cold partial-pread LIKE / NOT LIKE &
+        // Wave Top-K brute-force parity + observability verification.
         let dir = std::env::temp_dir().join(format!(
             "tdb_v2_sb_{}_{}",
             std::process::id(),
@@ -157832,7 +157832,7 @@ mod fdbp_storage_compact_tests {
             assert_eq!(scanned_entries, hdr.dict_len());
         }
 
-        // Cold Q20 positive LIKE, zero-match LIKE, NOT LIKE, and ILIKE parity!
+        // Cold positive LIKE, zero-match LIKE, NOT LIKE, and ILIKE parity!
         let run_count_star = |preds: &[CtColPred]| -> u64 {
             let res = store
                 .aggregate_columnar_fast_multi(
@@ -157897,7 +157897,7 @@ mod fdbp_storage_compact_tests {
         }];
         assert_eq!(run_count_star(&ci_pred), exp_pos, "Q20 ILIKE count mismatch");
 
-        // Cold Q23 Wave Top-K (`WHERE url LIKE '%needle-alpha%' ORDER BY ts ASC LIMIT 10`)!
+        // Cold Wave Top-K (`WHERE url LIKE '%needle-alpha%' ORDER BY ts ASC LIMIT 10`)!
         store.clear_block_cache();
         let before_rows = V2_SUPERBLOCK_LIKE_ROWS_HITS.load(AtomicOrdering::Relaxed);
         let top_rows = store
@@ -158205,7 +158205,7 @@ mod fdbp_storage_compact_tests {
                     urls.push(u.clone());
                 }
             }
-            // 5. Empty strings (100/seg -> total 800, rank #2 overall, excluded in Q12)
+            // 5. Empty strings (100/seg -> total 800, rank #2 overall, excluded in)
             for _ in 0..100 {
                 urls.push(String::new());
             }
@@ -158239,7 +158239,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap();
         }
 
-        // Q33: GROUP BY url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
+        // GROUP BY url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
         let tk_q33 = CtAggTopK {
             limit: 10,
             order_by: vec![
@@ -158282,7 +158282,7 @@ mod fdbp_storage_compact_tests {
         assert_eq!(got_q33_pairs[0].0, "https://spiky-winner.example.org/burst");
         assert_eq!(got_q33_pairs[0].1, 907);
 
-        // Q12: WHERE url <> '' GROUP BY url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
+        // WHERE url <> '' GROUP BY url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
         let before_q12 = columnar_topk::STR_TOPK_PIGEONHOLE_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let got_q12 = store
             .aggregate_columnar_fast_multi_topk(
@@ -158308,7 +158308,7 @@ mod fdbp_storage_compact_tests {
             .collect();
         assert_eq!(got_q12_pairs, exp_q12, "Q12 exactness");
 
-        // Q34: GROUP BY 1, url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
+        // GROUP BY 1, url ORDER BY COUNT(*) DESC, url ASC LIMIT 10
         let tk_q34 = CtAggTopK {
             limit: 10,
             order_by: vec![
@@ -158368,7 +158368,7 @@ mod fdbp_storage_compact_tests {
         );
         store.create_table(schema.clone(), false).unwrap();
 
-        // Table A: 100% unique (watch_id, client_ip) pairs -> count == 1 for every key (Q32!)
+        // Table A: 100% unique (watch_id, client_ip) pairs -> count == 1 for every key
         let mut all_unique_rows: HashSet<(i64, i64)> = HashSet::new();
         let mut wid = 1_000_000_000i64;
         for seg_i in 0..6usize {
@@ -158461,7 +158461,7 @@ mod fdbp_storage_compact_tests {
             .map(|(rows, _)| rows)
         };
 
-        // Case A (Q32 unfiltered, 100% unique): short-circuit MUST fire!
+        // Case A ( unfiltered, 100% unique): short-circuit MUST fire!
         let before = columnar_topk::TOPK_SINGLETON_SHORT_CIRCUIT_HITS.load(AtomicOrdering::Relaxed);
         let got_a = run_bloom("q32_hits", &[], &tk_count_only)
             .expect("Q32 2-pass bloom short-circuit must succeed");
@@ -159122,7 +159122,7 @@ mod fdbp_storage_compact_tests {
                 .unwrap();
         }
 
-        // Test Q18 shape: (user_id, extract(minute FROM ev_ts), phrase)
+        // Test shape: (user_id, extract(minute FROM ev_ts), phrase)
         let gkeys = [
             CustomGroupKey::Column("user_id".into()),
             CustomGroupKey::ExtractMinute("ev_ts".into()),

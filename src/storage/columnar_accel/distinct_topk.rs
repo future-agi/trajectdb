@@ -4,7 +4,7 @@ use super::cmp_final_agg_rows;
 use super::super::*;
 
 // =============================================================================
-// 1. Exact Upper-Bound `COUNT(DISTINCT int_col)` Top-K Pruning (`Q08`, `Q09`, `Q13`)
+// 1. Exact Upper-Bound `COUNT(DISTINCT int_col)` Top-K Pruning
 // =============================================================================
 
 /// Tiny L1-resident open-addressed `i64 -> u16` lookup table for `<= 2048` candidate groups.
@@ -95,7 +95,7 @@ fn is_distinct_desc_topk(top_k: Option<&CtAggTopK>, dist_agg_idx: usize, n_aggs:
     Some(tk)
 }
 
-/// Exact Upper-Bound `COUNT(DISTINCT int_col)` Top-K Pruning for 1-Int `GROUP BY` (`Q08`, `Q09`!).
+/// Exact Upper-Bound `COUNT(DISTINCT int_col)` Top-K Pruning for 1-Int `GROUP BY`.
 ///
 /// Mathematical theorem: for every group `g`, `COUNT(DISTINCT v) <= COUNT(*)` (total rows of `g`).
 /// - Step 1: 1 fast parallel pass over `g` + other non-distinct aggs (**NEVER loads `dist_col`**)
@@ -103,7 +103,7 @@ fn is_distinct_desc_topk(top_k: Option<&CtAggTopK>, dist_agg_idx: usize, n_aggs:
 /// - Step 2: Iteratively evaluate exact `COUNT(DISTINCT v)` ONLY for candidate groups in descending
 ///   `row_count` order, tracking `(last_gid, last_v)` in registers and skipping 128-row `v` blocks
 ///   with zero candidate rows, stopping ONLY when `evaluated.len() >= K` AND
-///   `max_unevaluated_row_count < B_K` (100% mathematically proven exact!).
+///   `max_unevaluated_row_count < B_K` (exact!).
 #[cfg(test)]
 #[allow(dead_code)]
 pub(in crate::storage::custom_tables) fn try_execute_multi_seg_1int_count_distinct_int_upper_bound(
@@ -395,7 +395,7 @@ fn try_execute_multi_seg_1int_count_distinct_int_upper_bound_inner(
                         }
                         if all_non_null {
                             if other_n == 0 {
-                                // Sorted-run register collapse for `Q08`!
+                                // Sorted-run register collapse for
                                 let mut run_k = g_buf[0];
                                 let mut run_c = 1u64;
                                 for &k in &g_buf[1..take] {
@@ -409,7 +409,7 @@ fn try_execute_multi_seg_1int_count_distinct_int_upper_bound_inner(
                                 }
                                 w_map.get_or_insert_slice(run_k)[0].add_count(run_c);
                             } else {
-                                // Cache last slot offset across consecutive identical keys (`Q09`!).
+                                // Cache last slot offset across consecutive identical keys.
                                 let mut last_k = g_buf[0];
                                 let mut last_off = w_map.get_or_insert_off(last_k);
                                 for j in 0..take {
@@ -583,7 +583,7 @@ fn try_execute_multi_seg_1int_count_distinct_int_upper_bound_inner(
         if let Some(b_k) = b_k_opt
             && groups[next_idx].1 < b_k
         {
-            // 100% MATHEMATICALLY PROVEN EXACT!
+            // exact!
             // Every unevaluated group has `COUNT(DISTINCT v) <= row_count <= groups[next_idx].1 < b_k`.
             break;
         }
@@ -880,19 +880,19 @@ fn try_execute_multi_seg_1int_count_distinct_int_upper_bound_inner(
     Ok(Some((out, total_sk)))
 }
 
-/// Exact Upper-Bound `COUNT(DISTINCT int_col)` Top-K Pruning for 1-Str `GROUP BY` (`Q13`!).
+/// Exact upper-bound `COUNT(DISTINCT int_col)` Top-K pruning for single-string `GROUP BY`.
 ///
-/// - Step 1: Fast exact `COUNT(*)` per string group (**NEVER loads `dist_col`**!):
-///   - When `pred_plan` is empty or single-column on `group_col_idx` AND a segment encodes
+/// - Step 1: Compute exact `COUNT(*)` per string group without loading `dist_col`:
+///   - When `pred_plan` is empty or single-column on `group_col_idx` and a segment encodes
 ///     `group_col_idx` as `DictStrFdbp` with `dict_entry_counts() == Some(counts)`: reads
-///     `counts[code]` directly (**ZERO BP128 unpack, ~5 ms across 139 segments!**).
-///   - Otherwise: fast per-segment dict-code / string frequency scan into 64 lock-free shards,
-///     extracting top `M = 2048` candidate strings + exact `max_outside_m`!
-/// - Step 2: Iteratively evaluate exact `COUNT(DISTINCT v)` ONLY for candidate strings:
-///   - On lex-sorted `DictStrFdbp`: O(log D) binary search per candidate -> if 0 candidates match
-///     in this segment, SKIP ENTIRE SEGMENT (0 BP128 unpack, 0 `UserID` read)! Otherwise unpack
-///     `UserID` ONLY for 128-row blocks containing a candidate code!
-///   - Stop ONLY when `evaluated.len() >= K` AND `next_upper_bound < B_K` (100% proven exact!).
+///     `counts[code]` directly without unpacking BP128 row codes.
+///   - Otherwise: per-segment dict-code / string frequency scan into 64 lock-free shards,
+///     extracting top `M = 2048` candidate strings and exact `max_outside_m`.
+/// - Step 2: Iteratively evaluate exact `COUNT(DISTINCT v)` only for candidate strings:
+///   - On lex-sorted `DictStrFdbp`: O(log D) binary search per candidate; skip segments with no
+///     matching candidates without reading `dist_col`, and unpack `dist_col` only for 128-row
+///     blocks containing a candidate code.
+///   - Terminate only when `evaluated.len() >= K` and `next_upper_bound < B_K` (exact).
 pub(in crate::storage::custom_tables) fn try_execute_multi_seg_1str_count_distinct_int_upper_bound(
     plan: &super::MultiSegDistinctTopKPlan<'_>,
 ) -> Result<Option<super::MultiSegAggResult>> {
@@ -954,7 +954,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
 
     let (seg_workers, per_seg_workers) = multi_seg_worker_plan(active_segs);
 
-    // Step 1 pre-pass (pigeonhole lower-bound pruning): 100% mathematically exact Pigeonhole Lower-Bound Pruning!
+    // Step 1 pre-pass (pigeonhole lower-bound pruning): exact Pigeonhole Lower-Bound Pruning!
     // When `S = active_segs.len() >= 4`, `header_dict_pred.is_some()`, and `k_lim <= 64`:
     // 1. Probe up to 3 spread segments' header `entry_counts` and pick the single segment `seg0`
     //    with the highest `k_lim`-th matching `entry_count`.
@@ -1447,7 +1447,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
                 })?;
 
                 if s_ok.load(AtomicOrdering::Relaxed) {
-                    // Parallelize per-slot `FlatI64Set` merge across `0..seed_len` (`Q10`/`Q13`!)
+                    // Parallelize per-slot `FlatI64Set` merge across `0..seed_len`
                     // with capacity pre-sizing so zero rehashes occur during merge!
                     let merge_workers = ct_worker_count().min(seed_len).max(1);
                     let sws_ref = seed_worker_sets.as_slice();
@@ -1671,8 +1671,8 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
             }
             let seg = active_segs[idx];
 
-            // Ultra-Fast Header-Only Path (Compact V2 FDBP header-only): read ONLY the Compact V2 FDBP
-            // dictionary header + `dict_counts` via partial `pread` (ZERO BP128 row-code I/O and
+            // Fast Header-Only Path (Compact V2 FDBP header-only): read ONLY the Compact V2 FDBP
+            // dictionary header + `dict_counts` via partial `pread` (zero BP128 row-code I/O and
             // ZERO `block_cache` pollution on cold queries!).
             if let Some(ref dpred) = header_dict_pred
                 && matches!(resolve_pgm_row_window(seg, schema, pred_plan), PgmWindowOutcome::Full)
@@ -1806,7 +1806,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
             }
             let sels_ref = phase1_sels.as_deref();
 
-            // Ultra-Fast Path: ZERO row scan via `ParsedDictStrFdbp::dict_entry_counts()`!
+            // Fast Path: ZERO row scan via `ParsedDictStrFdbp::dict_entry_counts`!
             if pred_only_on_group_col
                 && pgm_row_window.is_none()
                 && let CtBlockView::DictStrFdbp(d) = &views[gv]
@@ -2208,7 +2208,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
         if let Some(b_k) = b_k_opt
             && next_upper_bound < b_k
         {
-            // 100% MATHEMATICALLY PROVEN EXACT!
+            // exact!
             break;
         }
         if next_idx >= candidates.len() {
@@ -2318,7 +2318,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
                 let mut last_hit_gid = u16::MAX;
                 let mut last_hit_v = 0i64;
 
-                // Ultra-Fast Dict Path: O(log D) binary search per candidate on lex-sorted `DictStrFdbp`!
+                // Fast Dict Path: O(log D) binary search per candidate on lex-sorted `DictStrFdbp`!
                 if let Some(dict) = views[gv].dict_entries() {
                     let is_lex_sorted = matches!(&views[gv], CtBlockView::DictStrFdbp(d) if d.lex_sorted);
                     let mut code_to_gid: Vec<(u32, u16)> = Vec::new();

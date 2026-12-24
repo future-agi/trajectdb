@@ -1,4 +1,4 @@
-//! TRA-120: HTTP metadata updates merge into the stored media track header under the append
+//! HTTP metadata updates merge into the stored media track header under the append
 //! lock and refuse to commit when the track identity changed after authorization.
 use super::*;
 

@@ -200,7 +200,7 @@ jobs:
           python3 -m unittest discover -s deploy/migration -p 'test_*.py' -v
           python3 -m unittest discover -s deploy/sandbox -p 'test_*.py' -v
           python3 -m unittest benchmarks/prod_10k_suite/test_cutover_rollback.py -v
-      - name: Verify Helm & Sandbox Image Tags Match Release Workflows (TRA-51)
+      - name: Verify Helm & Sandbox Image Tags Match Release Workflows
         run: |
           python3 - << 'PYEOF'
           import glob, re, subprocess, sys, yaml
@@ -245,14 +245,16 @@ jobs:
           tags: trajectdb:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Verify single workflow owner per GHCR image tag (TRA-109)
+      - name: Verify single workflow owner per GHCR image tag
         run: python3 scripts/check_workflow_ghcr_owners.py
-      - name: Verify release.yml alone attaches GitHub Release assets incl. the Python SDK (TRA-162)
+      - name: Verify release.yml alone attaches GitHub Release assets incl. the Python SDK
         run: python3 scripts/check_workflow_release_assets.py
-      - name: "Verify fuzz targets agree: fuzz.yml matrix, fuzz/Cargo.toml [[bin]] names and fuzz/fuzz_targets/*.rs (TRA-133)"
+      - name: "Verify fuzz targets agree: fuzz.yml matrix, fuzz/Cargo.toml [[bin]] names and fuzz/fuzz_targets/*.rs"
         run: python3 scripts/check_fuzz_matrix.py
-      - name: Verify GitHub repo owner URLs & installer shell usage (TRA-114)
+      - name: Verify GitHub repo owner URLs & installer shell usage
         run: python3 scripts/check_docs_github_urls.py
+      - name: Enforce public codebase hygiene gate
+        run: python3 scripts/check_code_hygiene.py
       - name: Validate Kubernetes YAML syntax
         run: |
           python3 -c "
@@ -359,7 +361,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - name: Studio JSON integers above 2^53 in the browser (TRA-353)
+      - name: Studio JSON integers above 2^53 in the browser
         run: node studio/tests_js/test_studio_json_bigint.mjs
 
   ci-required:
