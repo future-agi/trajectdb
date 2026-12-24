@@ -1,11 +1,14 @@
 """Mock-server unit tests for Python SDK idempotency 409 retries, AmbiguousWriteError,
-Retry-After HTTP-date parsing/capping, and BatchSpanProcessor failure observability & close."""
+Retry-After HTTP-date parsing/capping, BatchSpanProcessor failure observability & close,
+and trace_agent / trace_tool behavior on sync and async functions."""
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import email.utils
 import http.server
+import inspect
 import json
 import socket
 import threading
@@ -444,6 +447,158 @@ class RetryAndBatchSafetyTests(unittest.TestCase):
             self.assertEqual(errors[0][0][0]["name"], "failing_user_op")
         finally:
             client.close()
+
+
+class _CaptureClient(TrajectClient):
+    """Client that keeps exported spans in memory, keyed by span name."""
+
+    def __init__(self):
+        super().__init__("http://127.0.0.1:1")
+        self.spans: Dict[str, Dict[str, Any]] = {}
+
+    def ingest_span(self, span, **_kwargs):
+        self.spans[span["name"]] = dict(span)
+        return {"accepted": 1}
+
+
+class TraceDecoratorTests(unittest.TestCase):
+    def setUp(self):
+        self.client = _CaptureClient()
+        self.addCleanup(self.client.close)
+
+    def assert_child_of(self, child: Dict[str, Any], parent: Dict[str, Any]) -> None:
+        self.assertEqual(child["trace_id"], parent["trace_id"])
+        self.assertEqual(child["parent_span_id"], parent["span_id"])
+
+    def test_async_agent_and_tool_record_awaited_result_duration_and_parent(self):
+        @self.client.trace_tool("lookup")
+        async def lookup(q: str, limit: int = 1) -> str:
+            await asyncio.sleep(0.02)
+            return f"{limit} hit for {q}"
+
+        @self.client.trace_agent("Planner", experiment_id="exp_1")
+        async def plan(task: str) -> str:
+            return "plan: " + await lookup(task, limit=3)
+
+        self.assertTrue(inspect.iscoroutinefunction(plan))
+        self.assertTrue(inspect.iscoroutinefunction(lookup))
+        self.assertEqual(plan.__name__, "plan")
+        self.assertEqual(asyncio.run(plan("retries")), "plan: 3 hit for retries")
+
+        agent = self.client.spans["invoke_agent Planner"]
+        tool = self.client.spans["execute_tool lookup"]
+        self.assert_child_of(tool, agent)
+        self.assertNotIn("parent_span_id", agent)
+        self.assertEqual((agent["status"], tool["status"]), ("OK", "OK"))
+        self.assertEqual(agent["experiment_id"], "exp_1")
+        self.assertEqual(agent["output_text"], "plan: 3 hit for retries")
+        self.assertEqual(tool["tool_result"], "3 hit for retries")
+        self.assertEqual(json.loads(tool["tool_args"]), {"args": ["retries"], "kwargs": {"limit": 3}})
+        for span in (agent, tool):
+            self.assertGreaterEqual(span["end_ns"] - span["start_ns"], 10_000_000)
+
+    def test_async_exception_marks_spans_as_error_and_propagates(self):
+        @self.client.trace_tool("broken")
+        async def broken() -> None:
+            await asyncio.sleep(0)
+            raise RuntimeError("tool failed")
+
+        @self.client.trace_agent("Failing")
+        async def agent() -> None:
+            await broken()
+
+        with self.assertRaisesRegex(RuntimeError, "tool failed"):
+            asyncio.run(agent())
+        for name in ("execute_tool broken", "invoke_agent Failing"):
+            self.assertEqual(self.client.spans[name]["status"], "ERROR")
+            self.assertEqual(self.client.spans[name]["status_message"], "tool failed")
+
+    def test_cancelled_task_marks_span_as_error_and_propagates(self):
+        async def main() -> None:
+            started = asyncio.Event()
+
+            @self.client.trace_agent("Cancelled")
+            async def agent() -> None:
+                started.set()
+                await asyncio.Event().wait()
+
+            task = asyncio.ensure_future(agent())
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(task.cancelled())
+
+        asyncio.run(main())
+        span = self.client.spans["invoke_agent Cancelled"]
+        self.assertEqual(span["status"], "ERROR")
+        self.assertEqual(span["status_message"], "CancelledError")
+        self.assertNotIn("output_text", span)
+
+    def test_span_context_manager_marks_cancellation_as_error(self):
+        with self.assertRaises(asyncio.CancelledError):
+            with self.client.span("manual"):
+                raise asyncio.CancelledError("shutting down")
+        self.assertEqual(self.client.spans["manual"]["status"], "ERROR")
+        self.assertEqual(self.client.spans["manual"]["status_message"], "shutting down")
+
+    def test_concurrent_async_agents_keep_separate_traces(self):
+        in_flight = 0
+
+        def make_agent(name: str, ready: asyncio.Event):
+            @self.client.trace_tool(name)
+            async def tool() -> str:
+                await asyncio.sleep(0)
+                return f"{name} result"
+
+            @self.client.trace_agent(name)
+            async def agent() -> str:
+                nonlocal in_flight
+                in_flight += 1
+                if in_flight == 2:
+                    ready.set()
+                await asyncio.wait_for(ready.wait(), timeout=5.0)
+                return await tool()
+
+            return agent
+
+        async def main() -> List[str]:
+            ready = asyncio.Event()
+            return await asyncio.gather(make_agent("A", ready)(), make_agent("B", ready)())
+
+        self.assertEqual(asyncio.run(main()), ["A result", "B result"])
+        agents = [self.client.spans[f"invoke_agent {n}"] for n in "AB"]
+        tools = [self.client.spans[f"execute_tool {n}"] for n in "AB"]
+        for agent, tool in zip(agents, tools):
+            self.assertNotIn("parent_span_id", agent)
+            self.assert_child_of(tool, agent)
+        self.assertNotEqual(agents[0]["trace_id"], agents[1]["trace_id"])
+        self.assertLess(max(a["start_ns"] for a in agents), min(a["end_ns"] for a in agents))
+
+    def test_sync_agent_and_tool_behavior(self):
+        @self.client.trace_tool("add")
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        @self.client.trace_agent("Sync")
+        def agent(fail: bool) -> int:
+            total = add(1, b=2)
+            if fail:
+                raise ValueError("agent failed")
+            return total
+
+        self.assertFalse(inspect.iscoroutinefunction(agent))
+        self.assertEqual(agent(False), 3)
+        span, tool = self.client.spans["invoke_agent Sync"], self.client.spans["execute_tool add"]
+        self.assert_child_of(tool, span)
+        self.assertEqual((span["status"], span["output_text"]), ("OK", "3"))
+        self.assertEqual((tool["status"], tool["tool_result"]), ("OK", "3"))
+        self.assertEqual(json.loads(tool["tool_args"]), {"args": [1], "kwargs": {"b": 2}})
+
+        with self.assertRaisesRegex(ValueError, "agent failed"):
+            agent(True)
+        span = self.client.spans["invoke_agent Sync"]
+        self.assertEqual((span["status"], span["status_message"]), ("ERROR", "agent failed"))
 
 
 if __name__ == "__main__":
