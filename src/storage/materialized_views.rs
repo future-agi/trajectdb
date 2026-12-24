@@ -6383,6 +6383,14 @@ impl MaterializedViewCatalog {
                         );
                         if loaded.def.source_table == MvSourceTable::Spans {
                             loaded.mark_state_incomplete();
+                            let bytes = loaded.encode_state_with_runs(&[], true);
+                            let disk_bytes = if let Some(kr) = active_kr {
+                                kr.encrypt(&mv_state_aad(&loaded.def.name), &bytes)?
+                            } else {
+                                bytes
+                            };
+                            atomic_write_bytes(&state_path, &disk_bytes)?;
+                            init_mv_wal_file(&wal_path)?;
                         }
                     }
                 }
@@ -9671,6 +9679,8 @@ fn init_mv_wal_file(path: &Path) -> Result<()> {
     atomic_write_bytes(path, &buf)
 }
 
+const MAX_MV_WAL_FRAME_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+
 fn append_mv_wal_frame_opts(
     path: &Path,
     wal_seq: u64,
@@ -9691,9 +9701,91 @@ fn append_mv_wal_frame_opts(
     frame.extend_from_slice(&checksum.to_le_bytes());
     frame.extend_from_slice(payload);
 
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    f.write_all(&frame)?;
-    if sync_wal {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let prev_len = f.seek(SeekFrom::End(0))?;
+    let write_res = f.write_all(&frame).and_then(|()| {
+        if sync_wal {
+            f.sync_data()
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(err) = write_res {
+        let _ = f.set_len(prev_len).and_then(|()| f.sync_data());
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn has_later_valid_mv_wal_frame(tail: &[u8], prev_seq: Option<u64>) -> Option<(usize, u64)> {
+    if tail.len() <= 17 {
+        return None;
+    }
+    let internal_prefix = crate::codec::json::INTERNAL_STORAGE_PREFIX.as_bytes();
+    let mut crc_budget = tail.len().saturating_mul(4);
+    for off in 1..=tail.len().saturating_sub(17) {
+        let cand_seq = u64::from_le_bytes(tail[off..off + 8].try_into().unwrap());
+        if let Some(prev) = prev_seq
+            && cand_seq <= prev
+        {
+            continue;
+        }
+        let cand_len = u32::from_le_bytes(tail[off + 8..off + 12].try_into().unwrap()) as usize;
+        if cand_len == 0 || cand_len > MAX_MV_WAL_FRAME_PAYLOAD_BYTES {
+            continue;
+        }
+        let Some(end) = off.checked_add(16).and_then(|v| v.checked_add(cand_len)) else {
+            continue;
+        };
+        if end > tail.len() {
+            continue;
+        }
+        let payload = &tail[off + 16..end];
+        let plausible_prefix = is_aead_envelope(payload)
+            || payload.starts_with(MV_WAL_DELTA_V2_MAGIC)
+            || payload.starts_with(b"{")
+            || payload.starts_with(internal_prefix);
+        if !plausible_prefix {
+            continue;
+        }
+        let expected_crc = u32::from_le_bytes(tail[off + 12..off + 16].try_into().unwrap());
+        if crc_budget == 0 {
+            // Exhausted linear checksum scan budget; fail safe by assuming trailing valid frame.
+            return Some((off, cand_seq));
+        }
+        crc_budget = crc_budget.saturating_sub(cand_len);
+        if crc32c(payload) == expected_crc {
+            return Some((off, cand_seq));
+        }
+    }
+    None
+}
+
+fn read_wal_tail_bytes(f: &mut fs::File, from_offset: u64) -> std::io::Result<Vec<u8>> {
+    f.seek(SeekFrom::Start(from_offset))?;
+    let mut tail = Vec::new();
+    f.read_to_end(&mut tail)?;
+    Ok(tail)
+}
+
+fn truncate_mv_wal_torn_tail(
+    path: &Path,
+    f: &mut fs::File,
+    valid_offset: u64,
+    reason: &str,
+    read_only: bool,
+) -> std::io::Result<()> {
+    eprintln!(
+        "[trajectdb] WARN: truncating torn tail in MV WAL '{}' to offset {valid_offset} ({reason})",
+        path.display()
+    );
+    if !read_only {
+        f.set_len(valid_offset)?;
         f.sync_data()?;
     }
     Ok(())
@@ -9757,13 +9849,20 @@ fn replay_mv_wal_file(
     }
 
     let mut valid_offset = MV_WAL_HEADER_LEN as u64;
+    let mut last_valid_seq: Option<u64> = None;
     loop {
         let mut fhdr = [0u8; 16];
         match f.read_exact(&mut fhdr) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                if !read_only && valid_offset < file_len
-                    && let Err(ioe) = f.set_len(valid_offset).and_then(|_| f.sync_data())
+                if valid_offset < file_len
+                    && let Err(ioe) = truncate_mv_wal_torn_tail(
+                        path,
+                        &mut f,
+                        valid_offset,
+                        &format!("partial frame header ({} trailing bytes)", file_len - valid_offset),
+                        read_only,
+                    )
                 {
                     return MvLoadOutcome::FailClosed(DbError::Io(ioe));
                 }
@@ -9776,12 +9875,43 @@ fn replay_mv_wal_file(
         ]);
         let payload_len = u32::from_le_bytes([fhdr[8], fhdr[9], fhdr[10], fhdr[11]]) as usize;
         let expected_crc = u32::from_le_bytes([fhdr[12], fhdr[13], fhdr[14], fhdr[15]]);
-        if valid_offset + 16 + payload_len as u64 > file_len {
-            if !read_only && let Err(ioe) = f.set_len(valid_offset).and_then(|_| f.sync_data()) {
+        let frame_end_opt = valid_offset
+            .checked_add(16)
+            .and_then(|v| v.checked_add(payload_len as u64));
+        if frame_end_opt.is_none_or(|end| end > file_len) {
+            let tail = match read_wal_tail_bytes(&mut f, valid_offset) {
+                Ok(t) => t,
+                Err(ioe) => return MvLoadOutcome::FailClosed(DbError::Io(ioe)),
+            };
+            let later = has_later_valid_mv_wal_frame(&tail, last_valid_seq);
+            let sane_torn_len =
+                payload_len > 0 && payload_len <= MAX_MV_WAL_FRAME_PAYLOAD_BYTES;
+            if later.is_some() || !sane_torn_len {
+                let err = DbError::Corruption(format!(
+                    "MV '{}' WAL mid-file frame length corruption at offset {valid_offset} (frame_seq={frame_seq}, payload_len={payload_len}, file_len={file_len}); refusing to truncate trailing frames",
+                    mv.def.name
+                ));
+                return if active_kr.is_some() {
+                    MvLoadOutcome::FailClosed(err)
+                } else {
+                    MvLoadOutcome::LegacyCorrupt(err)
+                };
+            }
+            if let Err(ioe) = truncate_mv_wal_torn_tail(
+                path,
+                &mut f,
+                valid_offset,
+                &format!(
+                    "torn frame payload ({} trailing bytes, declared payload_len={payload_len})",
+                    file_len - valid_offset
+                ),
+                read_only,
+            ) {
                 return MvLoadOutcome::FailClosed(DbError::Io(ioe));
             }
             break;
         }
+        let frame_end = frame_end_opt.unwrap();
         let mut payload = vec![0u8; payload_len];
         if let Err(e) = f.read_exact(&mut payload) {
             return MvLoadOutcome::FailClosed(DbError::Io(e));
@@ -9793,7 +9923,29 @@ fn replay_mv_wal_file(
                     mv.def.name
                 )));
             }
-            if !read_only && let Err(ioe) = f.set_len(valid_offset).and_then(|_| f.sync_data()) {
+            if frame_end < file_len {
+                return MvLoadOutcome::LegacyCorrupt(DbError::Corruption(format!(
+                    "MV '{}' WAL mid-file CRC32C corruption at offset {valid_offset} (frame_seq={frame_seq}, frame_end={frame_end}, file_len={file_len}); refusing to truncate trailing frames",
+                    mv.def.name
+                )));
+            }
+            let tail = match read_wal_tail_bytes(&mut f, valid_offset) {
+                Ok(t) => t,
+                Err(ioe) => return MvLoadOutcome::FailClosed(DbError::Io(ioe)),
+            };
+            if has_later_valid_mv_wal_frame(&tail, last_valid_seq).is_some() {
+                return MvLoadOutcome::LegacyCorrupt(DbError::Corruption(format!(
+                    "MV '{}' WAL mid-file CRC32C corruption at offset {valid_offset} (frame_seq={frame_seq}) with later valid frame; refusing to truncate",
+                    mv.def.name
+                )));
+            }
+            if let Err(ioe) = truncate_mv_wal_torn_tail(
+                path,
+                &mut f,
+                valid_offset,
+                &format!("torn final frame CRC32C mismatch ({} bytes)", file_len - valid_offset),
+                read_only,
+            ) {
                 return MvLoadOutcome::FailClosed(DbError::Io(ioe));
             }
             break;
@@ -9832,7 +9984,8 @@ fn replay_mv_wal_file(
             }
             mv.batches_since_checkpoint += 1;
         }
-        valid_offset += 16 + payload_len as u64;
+        last_valid_seq = Some(frame_seq);
+        valid_offset = frame_end;
         if let Err(e) = f.seek(SeekFrom::Start(valid_offset)) {
             return MvLoadOutcome::FailClosed(DbError::Io(e));
         }
