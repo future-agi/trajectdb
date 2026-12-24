@@ -9016,15 +9016,27 @@ impl MerkleDagStore {
             {
                 write_pack_idx_from_packfile(&self.dir, self.active_pack_id)?;
             }
-            self.active_pack_id += 1;
-            let p = pack_path(&self.dir, self.active_pack_id);
-            self.active_pack = OpenOptions::new()
+            let next_pack_id = self
+                .active_pack_id
+                .checked_add(1)
+                .ok_or_else(|| DbError::Storage("merkle pack id overflow".into()))?;
+            let p = pack_path(&self.dir, next_pack_id);
+            let existed = p.exists();
+            let new_pack = OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .read(true)
                 .write(true)
-                .open(p)?;
-            crate::storage::kernel_io::sync_dir(&self.dir)?;
+                .open(&p)?;
+            if let Err(e) = crate::storage::kernel_io::sync_dir(&self.dir) {
+                drop(new_pack);
+                if !existed {
+                    let _ = fs::remove_file(&p);
+                }
+                return Err(e.into());
+            }
+            self.active_pack_id = next_pack_id;
+            self.active_pack = new_pack;
             self.active_pack_len = 0;
         }
         Ok(())
