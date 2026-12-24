@@ -34,6 +34,8 @@ mod e2e_mv_plaintext_checkpoint_quarantine;
 mod e2e_gc_retired_segments_delete_errors;
 #[path = "e2e_gc_custom_table_segments.rs"]
 mod e2e_gc_custom_table_segments;
+#[path = "e2e_gcs_conditional_create_keepalive.rs"]
+mod e2e_gcs_conditional_create_keepalive;
 #[path = "e2e_non_finite_float_preservation.rs"]
 mod e2e_non_finite_float_preservation;
 #[path = "e2e_object_store_timed_publisher.rs"]
