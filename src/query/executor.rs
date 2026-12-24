@@ -13825,6 +13825,18 @@ fn execute_statement_inner_body(
                     )?;
                     custom_owned_by_caller = true;
                 }
+                let mut map_defaults: BTreeMap<String, JsonValue> = BTreeMap::new();
+                for col in &schema.columns {
+                    if matches!(unwrap_custom_col_type(&col.col_type), CustomColType::Map(_, _))
+                        && let Some(def_val) = declared_subscript_default(&col.col_type)
+                        && !matches!(def_val, JsonValue::Null)
+                    {
+                        map_defaults.insert(col.name.to_ascii_lowercase(), def_val);
+                    }
+                }
+                if !map_defaults.is_empty() {
+                    def = def.with_map_col_defaults(map_defaults);
+                }
             }
 
             let rls_pairs: Vec<(String, String)> = rls_policies
@@ -24487,16 +24499,27 @@ fn mv_value_unsupported(expr: &Expr, depth: usize) -> Option<String> {
                     .or_else(|| mv_value_unsupported(right, depth + 1))
             }
         }
-        Expr::JsonExtract { .. } => Some(format!(
-            "map lookup '{}' inside an expression (use it only as a whole group key)",
-            expr_to_sql(expr)
-        )),
+        Expr::JsonExtract { column, .. } => {
+            if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
+                && !column.is_empty()
+                && column
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
+            {
+                None
+            } else {
+                Some(format!(
+                    "map lookup '{}' inside an expression (use it only as a whole group key)",
+                    expr_to_sql(expr)
+                ))
+            }
+        }
         other => Some(format!("expression '{}'", expr_to_sql(other))),
     }
 }
 
 /// Mirror of `eval_mv_condition` for the first argument of `if(cond, a, b)`: one comparison,
-/// one `IS [NOT] NULL` test on a column, or a value read as true or false.
+/// one `IS [NOT] NULL` test on a column or map subscript, or a value read as true or false.
 fn mv_condition_unsupported(cond: &Expr, depth: usize) -> Option<String> {
     if depth > MV_EVAL_MAX_DEPTH {
         return Some(format!("expression nested more than {MV_EVAL_MAX_DEPTH} levels deep"));
@@ -24504,6 +24527,15 @@ fn mv_condition_unsupported(cond: &Expr, depth: usize) -> Option<String> {
     if let Expr::IsNull { expr: inner, .. } = cond {
         return match &**inner {
             Expr::Column(c) if mv_is_plain_ident(c.rsplit('.').next().unwrap_or(c)) => None,
+            Expr::JsonExtract { column, .. }
+                if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
+                    && !column.is_empty()
+                    && column
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.') =>
+            {
+                None
+            }
             _ => Some(format!("if() condition '{}'", expr_to_sql(cond))),
         };
     }
