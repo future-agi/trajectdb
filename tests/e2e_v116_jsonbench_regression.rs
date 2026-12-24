@@ -1011,3 +1011,105 @@ fn json_shred_node_local_flush_compact_ndjson_and_snapshot_import_respect_shard_
     let _ = fs::remove_dir_all(&dir_imp);
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn jshred_wide_table_keeps_fast_path_via_dotted_key_meta() {
+    let dir = temp_test_dir("wide_dotted_meta");
+    let db = open_db(&dir, None);
+
+    // 1. AST-flushed wide JSON table with 400 distinct residual keys (saturates 256-bit residual
+    //    Bloom filter) and zero literal dotted keys: nested promoted path `a.b` MUST keep its
+    //    shredded sub-column fast path!
+    db.query("CREATE TABLE j_wide_clean (id Int64, data JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    let mut rows = Vec::with_capacity(400);
+    for i in 0..400i64 {
+        let mut obj = BTreeMap::new();
+        let mut inner = BTreeMap::new();
+        inner.insert("b".to_string(), JsonValue::Int(i + 1));
+        obj.insert("a".to_string(), JsonValue::Object(inner));
+        obj.insert(format!("extra_field_{i}"), JsonValue::Int(i));
+        let mut row = CustomRow::new();
+        row.insert("id".into(), JsonValue::Int(i));
+        row.insert("data".into(), JsonValue::Object(obj));
+        rows.push(row);
+    }
+    db.custom_tables().insert_rows("j_wide_clean", rows).unwrap();
+    db.custom_tables().flush_table("j_wide_clean").unwrap();
+
+    let resolved = db
+        .custom_tables()
+        .resolve_json_subcol("j_wide_clean", "data", "a.b");
+    assert!(
+        resolved.is_some(),
+        "wide JSON table with 400 distinct non-dotted keys must retain shredded fast path for a.b"
+    );
+    let sum_res = db
+        .query("SELECT sum(data.a.b) FROM j_wide_clean")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&sum_res[0][0]), 400 * 401 / 2);
+
+    // 2. Streaming NDJSON-ingested wide JSON table with 400 distinct residual keys + 1 unrelated
+    //    literal dotted key ("x.y"): `a.b` STILL retains its shredded fast path via dotted_bloom!
+    db.query("CREATE TABLE j_wide_ndjson (data JSON) ENGINE = MergeTree ORDER BY ()")
+        .unwrap();
+    let ndjson_owned: Vec<String> = (0..400)
+        .map(|i| {
+            if i == 0 {
+                format!(r#"{{"a":{{"b":{}}},"x.y":1,"k_{i}":{i}}}"#, i + 1)
+            } else {
+                format!(r#"{{"a":{{"b":{}}},"k_{i}":{i}}}"#, i + 1)
+            }
+        })
+        .collect();
+    let ndjson_refs: Vec<&[u8]> = ndjson_owned.iter().map(|s| s.as_bytes()).collect();
+    db.custom_tables()
+        .ingest_ndjson_json_column_no_wal("j_wide_ndjson", "data", &ndjson_refs)
+        .unwrap();
+    let resolved_nd = db
+        .custom_tables()
+        .resolve_json_subcol("j_wide_ndjson", "data", "a.b");
+    assert!(
+        resolved_nd.is_some(),
+        "NDJSON wide table with unrelated dotted key x.y must retain fast path for a.b"
+    );
+    let sum_nd = db
+        .query("SELECT sum(data.a.b) FROM j_wide_ndjson")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&sum_nd[0][0]), 400 * 401 / 2);
+
+    // 3. Soundness check: when a conflicting literal dotted key "a.b" IS present in residual,
+    //    resolve_json_subcol MUST decline so results match row evaluation!
+    db.query("CREATE TABLE j_wide_conflict (data JSON) ENGINE = MergeTree ORDER BY ()")
+        .unwrap();
+    let conflict_owned: Vec<String> = (0..400)
+        .map(|i| {
+            if i == 0 {
+                r#"{"a.b":1000,"k_0":0}"#.to_string()
+            } else {
+                format!(r#"{{"a":{{"b":1}},"k_{i}":{i}}}"#)
+            }
+        })
+        .collect();
+    let conflict_refs: Vec<&[u8]> = conflict_owned.iter().map(|s| s.as_bytes()).collect();
+    db.custom_tables()
+        .ingest_ndjson_json_column_no_wal("j_wide_conflict", "data", &conflict_refs)
+        .unwrap();
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("j_wide_conflict", "data", "a.b")
+            .is_none(),
+        "conflicting literal dotted key a.b in residual must decline shredded fast path"
+    );
+    let sum_conf = db
+        .query("SELECT sum(data.a.b) FROM j_wide_conflict")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&sum_conf[0][0]), 1000 + 399);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

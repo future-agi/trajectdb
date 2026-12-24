@@ -2234,32 +2234,59 @@ fn multi_seg_unfiltered_int_group_by_polls_query_limits_cooperatively() {
     use std::sync::atomic::AtomicBool;
     let dir = TempDirGuard::new("multi_seg_int_gb_limits");
 
-    // Seed 2 flushed segments x 6,000,000 rows (12,000,000 rows) with 20,000 distinct integer
-    // group keys: `active_segs.len() == 2` hits the unfiltered `seg_workers >= 2` branch in
-    // `execute_multi_seg_shape_a_1int` and exceeds the 16K direct threshold so Phase 1
-    // unpack+radix scatter dominates total runtime while Phase 2 merge stays small.
+    // 1. Low-cardinality (128 distinct keys < DIRECT_L2_LIMIT = 16,384) 2 x 24,000,000 rows on
+    //    both non-nullable and nullable Int64 tables:
+    //    - `active_segs.len() == 2` enters the unfiltered `seg_workers >= 2` fast loops in
+    //      `execute_multi_seg_shape_a_1int`.
+    //    - Staying in `Worker1IntState::Direct` avoids Phase 2 radix merge and materializes only
+    //      128/129 rows (< 0.5 ms), so >99% of `full_elapsed` is spent inside the unfiltered
+    //      `while row < row_count` scan loops. Without in-loop cooperative polling, Phase 1 scans
+    //      all 48M rows before the post-Phase-1 check and fails `abort_elapsed * 3 < full_elapsed`.
+    // 2. High-cardinality (20,000 keys) 2 x 6,000,000 rows for Pass-2 Top-K cooperative cancel &
+    //    deadline coverage.
     const SEGS: usize = 2;
-    const ROWS_PER_SEG: usize = 6_000_000;
+    const DIRECT_ROWS_PER_SEG: usize = 24_000_000;
+    const DIRECT_GROUPS: u64 = 128;
+    const TOPK_ROWS_PER_SEG: usize = 6_000_000;
     {
         let mut cfg = DbConfig::new(dir.path());
         cfg.enable_query_cache = false;
         let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE t_uf_direct (g Int64) ENGINE = MergeTree ORDER BY ()")
+            .unwrap();
+        db.query("CREATE TABLE t_uf_direct_null (g Nullable(Int64)) ENGINE = MergeTree ORDER BY ()")
+            .unwrap();
         db.query("CREATE TABLE t_uf_int (g Int64) ENGINE = MergeTree ORDER BY g")
             .unwrap();
         for s in 0..SEGS {
-            let mut vals = Vec::with_capacity(ROWS_PER_SEG);
+            let mut vals = Vec::with_capacity(DIRECT_ROWS_PER_SEG);
             let mut x: u64 =
                 0x9E37_79B9_7F4A_7C15u64 ^ (s as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            for _ in 0..ROWS_PER_SEG {
+            for _ in 0..DIRECT_ROWS_PER_SEG {
                 x ^= x << 13;
                 x ^= x >> 7;
                 x ^= x << 17;
-                vals.push((x % 20_000) as i64);
+                vals.push((x % DIRECT_GROUPS) as i64);
             }
+            let mut nbm = vec![0u8; DIRECT_ROWS_PER_SEG.div_ceil(8)];
+            nbm[0] |= 1; // Ensure null bitmap is present so the nullable unfiltered loop runs.
             db.custom_tables()
                 .ingest_columnar_segment_no_wal(
-                    "t_uf_int",
-                    ROWS_PER_SEG,
+                    "t_uf_direct_null",
+                    DIRECT_ROWS_PER_SEG,
+                    vec![(
+                        "g".to_string(),
+                        trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
+                            values: vals.clone(),
+                            null_bm: Some(nbm),
+                        },
+                    )],
+                )
+                .unwrap();
+            db.custom_tables()
+                .ingest_columnar_segment_no_wal(
+                    "t_uf_direct",
+                    DIRECT_ROWS_PER_SEG,
                     vec![(
                         "g".to_string(),
                         trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
@@ -2269,24 +2296,99 @@ fn multi_seg_unfiltered_int_group_by_polls_query_limits_cooperatively() {
                     )],
                 )
                 .unwrap();
+
+            let mut topk_vals = Vec::with_capacity(TOPK_ROWS_PER_SEG);
+            for _ in 0..TOPK_ROWS_PER_SEG {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                topk_vals.push((x % 20_000) as i64);
+            }
+            db.custom_tables()
+                .ingest_columnar_segment_no_wal(
+                    "t_uf_int",
+                    TOPK_ROWS_PER_SEG,
+                    vec![(
+                        "g".to_string(),
+                        trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
+                            values: topk_vals,
+                            null_bm: None,
+                        },
+                    )],
+                )
+                .unwrap();
         }
         drop(db);
 
-        // Positive controls on warm DB (both plain GROUP BY and Pass-2 Top-K).
+        // Measure steady-state warm full scan vs mid-flight cooperative cancel (flag starts
+        // `false`, so query entry succeeds and enters the unfiltered scan loop, then flips `true`
+        // after 5 ms) on both non-nullable and nullable unfiltered 1-Int loops.
+        for (tbl, expected_groups) in [
+            ("t_uf_direct", DIRECT_GROUPS as usize),
+            ("t_uf_direct_null", DIRECT_GROUPS as usize + 1),
+        ] {
+            let q = format!("SELECT g, count() FROM {tbl} GROUP BY g");
+            let mut ctrl_cfg = DbConfig::new(dir.path());
+            ctrl_cfg.enable_query_cache = false;
+            let db_ctrl = TrajectDb::open(ctrl_cfg).unwrap();
+            db_ctrl
+                .custom_tables()
+                .set_block_cache_bytes(256 * 1024 * 1024);
+            let warm = db_ctrl.query(&q).expect("warm-up scan must succeed");
+            assert_eq!(warm.rows.len(), expected_groups);
+            let t_full = Instant::now();
+            let res = db_ctrl
+                .query(&q)
+                .expect("full multi-segment integer GROUP BY control must succeed");
+            let full_elapsed = t_full.elapsed();
+            assert_eq!(res.rows.len(), expected_groups);
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
+            let delay = (full_elapsed / 8).clamp(Duration::from_millis(2), Duration::from_millis(10));
+            let trigger = std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                cancel_bg.store(true, Ordering::Release);
+            });
+            let t_abort = Instant::now();
+            let err = db_ctrl
+                .query_with_cancel(&q, None, "", Some(cancel))
+                .expect_err("mid-flight cancel must abort unfiltered multi-segment integer GROUP BY");
+            let abort_elapsed = t_abort.elapsed();
+            trigger.join().unwrap();
+            assert!(
+                matches!(err, trajectdb::error::DbError::QueryCancelled(_)),
+                "{tbl}: expected QueryCancelled error, got {err:?}"
+            );
+            assert!(
+                abort_elapsed * 3 < full_elapsed,
+                "{tbl}: unfiltered integer GROUP BY did not abort inside scan loop: abort={abort_elapsed:?}, full={full_elapsed:?}, delay={delay:?}"
+            );
+            drop(db_ctrl);
+
+            let mut tight_cfg = DbConfig::new(dir.path());
+            tight_cfg.enable_query_cache = false;
+            tight_cfg.max_query_ms = Some(1);
+            let db_tight = TrajectDb::open(tight_cfg).unwrap();
+            let err = db_tight
+                .query(&q)
+                .expect_err("1 ms deadline must time out unfiltered multi-segment integer GROUP BY");
+            assert!(
+                matches!(err, trajectdb::error::DbError::Timeout(_)),
+                "{tbl}: expected Timeout error, got {err:?}"
+            );
+            drop(db_tight);
+        }
+
+        // Positive controls + cooperative cancel & deadline on Pass-2 Top-K form.
         let mut ctrl_cfg = DbConfig::new(dir.path());
         ctrl_cfg.enable_query_cache = false;
         let db_ctrl = TrajectDb::open(ctrl_cfg).unwrap();
-        let res = db_ctrl
-            .query("SELECT g, count() FROM t_uf_int GROUP BY g")
-            .expect("full multi-segment integer GROUP BY control must succeed");
-        assert_eq!(res.rows.len(), 20_000);
         let res_topk = db_ctrl
             .query("SELECT g, count() FROM t_uf_int GROUP BY g ORDER BY count() DESC LIMIT 10")
             .expect("full multi-segment integer Top-K GROUP BY control must succeed");
         assert_eq!(res_topk.rows.len(), 10);
 
-        // Deterministic cooperative cancellation on the already-warm DB (immune to cold-open CI
-        // I/O jitter) for both plain GROUP BY and Pass-2 Top-K:
         for sql in [
             "SELECT g, count() FROM t_uf_int GROUP BY g",
             "SELECT g, count() FROM t_uf_int GROUP BY g ORDER BY count() DESC LIMIT 10",
@@ -2302,24 +2404,17 @@ fn multi_seg_unfiltered_int_group_by_polls_query_limits_cooperatively() {
         }
         drop(db_ctrl);
 
-        // Tight 1 ms deadline: cooperative polling inside the unfiltered scan loops and Pass-2
-        // Top-K must time out cleanly on both plain and Top-K forms.
         let mut tight_cfg = DbConfig::new(dir.path());
         tight_cfg.enable_query_cache = false;
         tight_cfg.max_query_ms = Some(1);
         let db_tight = TrajectDb::open(tight_cfg).unwrap();
-        for sql in [
-            "SELECT g, count() FROM t_uf_int GROUP BY g",
-            "SELECT g, count() FROM t_uf_int GROUP BY g ORDER BY count() DESC LIMIT 10",
-        ] {
-            let err = db_tight
-                .query(sql)
-                .expect_err("1 ms deadline must time out multi-segment integer GROUP BY");
-            assert!(
-                matches!(err, trajectdb::error::DbError::Timeout(_)),
-                "expected Timeout error for `{sql}`, got {err:?}"
-            );
-        }
+        let err = db_tight
+            .query("SELECT g, count() FROM t_uf_int GROUP BY g ORDER BY count() DESC LIMIT 10")
+            .expect_err("1 ms deadline must time out Top-K multi-segment integer GROUP BY");
+        assert!(
+            matches!(err, trajectdb::error::DbError::Timeout(_)),
+            "expected Timeout error for Top-K query, got {err:?}"
+        );
         drop(db_tight);
     }
 }

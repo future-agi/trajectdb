@@ -1124,9 +1124,12 @@ pub(crate) fn legacy_columnar_temporal_precision_active() -> bool {
 
 /// Returns `true` when `Variant` member dispatch must preserve pre-level-3 declared-order
 /// matching on this thread or on a scoped worker executing on its behalf.
+///
+/// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
+/// and Multi-Raft entries at or above [`LEVEL_VARIANT_EXACT_FIT_DISPATCH`].
 #[inline]
 pub(crate) fn legacy_variant_exact_fit_dispatch_active() -> bool {
-    replicated_apply_below(LEVEL_VARIANT_EXACT_FIT_DISPATCH)
+    !apply_semantics_at_least(LEVEL_VARIANT_EXACT_FIT_DISPATCH)
         || WORKER_LEGACY_VARIANT_EXACT_FIT_DISPATCH.with(Cell::get)
 }
 

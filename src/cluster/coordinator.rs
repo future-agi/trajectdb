@@ -38529,10 +38529,13 @@ fn eval_derived_leaf_agg_inner(
             } else {
                 std::cmp::Ordering::Greater
             };
+            let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
             let mut best: Option<JsonValue> = None;
             for r in group {
                 let v = eval_derived_row_expr(arg, r, ctx, 0);
-                if matches!(v, JsonValue::Null) {
+                if matches!(v, JsonValue::Null)
+                    || (skip_nan && matches!(v, JsonValue::Float(f) if f.is_nan()))
+                {
                     continue;
                 }
                 if best.as_ref().is_none_or(|b| cell_sort_cmp(&v, b) == want_ord) {
@@ -38551,13 +38554,16 @@ fn eval_derived_leaf_agg_inner(
             } else {
                 std::cmp::Ordering::Greater
             };
+            let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
             let mut best: Option<JsonValue> = None;
             for r in group {
                 if !json_val_is_truthy(&eval_derived_row_expr(cond_e, r, ctx, 0)) {
                     continue;
                 }
                 let v = eval_derived_row_expr(val_e, r, ctx, 0);
-                if matches!(v, JsonValue::Null) {
+                if matches!(v, JsonValue::Null)
+                    || (skip_nan && matches!(v, JsonValue::Float(f) if f.is_nan()))
+                {
                     continue;
                 }
                 if best.as_ref().is_none_or(|b| cell_sort_cmp(&v, b) == want_ord) {
@@ -54586,5 +54592,65 @@ mod route_fence_cutover_tests {
             vec![Expr::Literal(Literal::Int(1))],
             "shard re-parse of Dremel map_sql must preserve constant literal instead of ordinal"
         );
+    }
+
+    #[test]
+    fn coordinator_derived_table_min_max_skips_nan_at_level_3() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::query::ast::Statement;
+
+        let cols = vec!["id".to_string(), "x".to_string()];
+        let rows = vec![
+            vec![JsonValue::Int(1), JsonValue::Float(10.0)],
+            vec![JsonValue::Int(2), JsonValue::Float(f64::NAN)],
+            vec![JsonValue::Int(3), JsonValue::Float(99.0)],
+        ];
+        let sql = "SELECT MAX(x) AS mx, MIN(x) AS mn, MAXIF(x, id >= 0) AS mx_if, MINIF(x, id >= 0) AS mn_if FROM (SELECT id, x FROM t)";
+        let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+            panic!("expected select");
+        };
+
+        // Direct / level-3 evaluation skips NaN in MAX/MIN/MAXIF/MINIF over derived tables.
+        let (_, out) = eval_select_over_derived_table(&sel, &cols, &rows).unwrap();
+        assert_eq!(
+            out,
+            vec![vec![
+                JsonValue::Float(99.0),
+                JsonValue::Float(10.0),
+                JsonValue::Float(99.0),
+                JsonValue::Float(10.0),
+            ]],
+            "coordinator derived-table MIN/MAX/MINIF/MAXIF must skip NaN"
+        );
+
+        // All-NaN input returns NULL at level 3 (matching executor row/columnar paths).
+        let nan_only = vec![vec![JsonValue::Int(1), JsonValue::Float(f64::NAN)]];
+        let (_, nan_out) = eval_select_over_derived_table(&sel, &cols, &nan_only).unwrap();
+        assert_eq!(
+            nan_out,
+            vec![vec![
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Null,
+            ]],
+            "coordinator derived-table all-NaN MIN/MAX must return NULL"
+        );
+
+        // Level-2 replicated apply preserves legacy NaN ordering.
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            let (_, l2_out) = eval_select_over_derived_table(&sel, &cols, &rows).unwrap();
+            assert!(
+                matches!(l2_out[0][0], JsonValue::Float(f) if f.is_nan()),
+                "level-2 derived-table MAX must preserve legacy NaN, got {:?}",
+                l2_out[0][0]
+            );
+            assert!(
+                matches!(l2_out[0][2], JsonValue::Float(f) if f.is_nan()),
+                "level-2 derived-table MAXIF must preserve legacy NaN, got {:?}",
+                l2_out[0][2]
+            );
+        }
     }
 }

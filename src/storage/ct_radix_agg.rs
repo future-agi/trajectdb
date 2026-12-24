@@ -12892,6 +12892,7 @@ mod tests {
             cols_by_id,
             json_subcols: HashMap::new(),
             json_residual_blooms: HashMap::new(),
+            json_dotted_meta: HashMap::new(),
             pgm_index: None,
             text_indexes: HashMap::new(),
             tde_encrypted: false,

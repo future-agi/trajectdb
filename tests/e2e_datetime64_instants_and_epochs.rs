@@ -3115,3 +3115,153 @@ fn columnar_datetime64_group_by_and_extract_honors_declared_precision() {
         );
     }
 }
+
+
+#[test]
+fn datetime64_level1_and_migration_preserve_declared_precision() {
+    let dir = DirGuard(temp_dir("dt64_l1_mig_prec"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 2026-01-01 00:00:00 UTC and 2026-01-01 01:00:00 UTC in microseconds (DateTime64(6)).
+    db.query("CREATE TABLE dt6_prec_l1 (id Int64, ts DateTime64(6)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO dt6_prec_l1 VALUES (1, 1767225600000000), (2, 1767229200000000)")
+        .unwrap();
+    db.custom_tables().flush_table("dt6_prec_l1").unwrap();
+
+    // Level-1 apply must preserve declared DateTime64(6) precision in columnar GROUP BY
+    // (1767225600000000 us -> hour 0 and 1767229200000000 us -> hour 1, identical to v1.13.2).
+    {
+        let _l1 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
+        let l1_hr = db
+            .query("SELECT toHour(ts), count() FROM dt6_prec_l1 GROUP BY toHour(ts) ORDER BY toHour(ts)")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l1_hr,
+            vec![
+                vec![JsonValue::Int(0), JsonValue::Int(1)],
+                vec![JsonValue::Int(1), JsonValue::Int(1)],
+            ],
+            "level-1 apply must preserve declared DateTime64(6) precision in columnar GROUP BY"
+        );
+    }
+
+    // Single-server migration (query_in_session_replicated_apply) must also preserve declared
+    // DateTime64(6) precision.
+    let mig_hr = db
+        .query_in_session_replicated_apply(
+            "SELECT toHour(ts), count() FROM dt6_prec_l1 GROUP BY toHour(ts) ORDER BY toHour(ts)",
+            None,
+            "mig_dt6_prec",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        mig_hr,
+        vec![
+            vec![JsonValue::Int(0), JsonValue::Int(1)],
+            vec![JsonValue::Int(1), JsonValue::Int(1)],
+        ],
+        "migrations must preserve declared DateTime64(6) precision in columnar GROUP BY"
+    );
+}
+
+#[test]
+fn datetime64_whole_and_fractional_float_select_update_delete_parity() {
+    let dir = DirGuard(temp_dir("dt64_float_pred_dml"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        let tbl = format!("dt3_pred_{phase}");
+        db.query(&format!(
+            "CREATE TABLE {tbl} (id Int64, ts DateTime64(3), tag String) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!(
+            "INSERT INTO {tbl} VALUES              (1, 1704067200.0, 'whole_sec_float'),              (2, 1704067200.5, 'half_sec_float'),              (3, 1704067200.123, 'ms_float'),              (4, -0.5, 'neg_half_float'),              (5, 1704067200, 'raw_int_ticks')"
+        ))
+        .unwrap();
+        if phase == "flushed" {
+            db.custom_tables().flush_table(&tbl).unwrap();
+        }
+
+        // Exact SELECT matches for whole-second float, fractional float, non-dyadic ms float,
+        // negative fractional float, decimal epoch string, and raw integer ticks.
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = 1704067200.0")).unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "[{phase}] WHERE ts = 1704067200.0 must match inserted 1704067200.0"
+        );
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = 1704067200.5")).unwrap().rows,
+            vec![vec![JsonValue::Int(2)]],
+            "[{phase}] WHERE ts = 1704067200.5 must match inserted 1704067200.5"
+        );
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = 1704067200.123")).unwrap().rows,
+            vec![vec![JsonValue::Int(3)]],
+            "[{phase}] WHERE ts = 1704067200.123 must match inserted 1704067200.123"
+        );
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = -0.5")).unwrap().rows,
+            vec![vec![JsonValue::Int(4)]],
+            "[{phase}] WHERE ts = -0.5 must match inserted -0.5"
+        );
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = 1704067200")).unwrap().rows,
+            vec![vec![JsonValue::Int(5)]],
+            "[{phase}] WHERE ts = 1704067200 (integer) must match raw integer ticks"
+        );
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} WHERE ts = '1704067200.0'")).unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "[{phase}] WHERE ts = '1704067200.0' must match inserted 1704067200.0"
+        );
+
+        // UPDATE and DELETE with `WHERE ts = 1704067200.0` must find and mutate row 1.
+        db.query(&format!(
+            "UPDATE {tbl} SET tag = 'updated' WHERE ts = 1704067200.0"
+        ))
+        .unwrap();
+        assert_eq!(
+            db.query(&format!("SELECT tag FROM {tbl} WHERE id = 1")).unwrap().rows,
+            vec![vec![JsonValue::String("updated".into())]],
+            "[{phase}] UPDATE WHERE ts = 1704067200.0 must update row 1"
+        );
+
+        db.query(&format!("DELETE FROM {tbl} WHERE ts = 1704067200.0"))
+            .unwrap();
+        let remaining: Vec<i64> = db
+            .query(&format!("SELECT id FROM {tbl} ORDER BY id"))
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![2, 3, 4, 5],
+            "[{phase}] DELETE WHERE ts = 1704067200.0 must delete only row 1"
+        );
+    }
+
+    // Level-2 parity: under apply level 2, INSERT 1704067200.0 stores raw ticks (1704067200) and
+    // WHERE ts = 1704067200.0 matches that raw-tick row identically to v1.13.2.
+    db.query("CREATE TABLE dt3_l2_par (id Int64, ts DateTime64(3)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        db.query("INSERT INTO dt3_l2_par VALUES (1, 1704067200.0)")
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM dt3_l2_par WHERE ts = 1704067200.0").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "level-2 apply must preserve v1.13.2 raw-tick parity on INSERT and WHERE"
+        );
+    }
+}

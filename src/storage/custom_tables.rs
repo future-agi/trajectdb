@@ -7612,7 +7612,7 @@ impl FastTsScale {
         }
         let legacy_col_prec =
             crate::cluster::apply_level::legacy_columnar_temporal_precision_active();
-        match CtTemporalKind::from_col_type_for_apply(ct) {
+        match CtTemporalKind::from_col_type(ct) {
             CtTemporalKind::DateTimePrec(p) if p >= 7 => Self::RawNs,
             CtTemporalKind::DateTimePrec(p) => Self::Prec(p),
             CtTemporalKind::DateDays if !legacy_col_prec => Self::DateDays,
@@ -9232,7 +9232,7 @@ fn dt64_effective_tick_prec(prec: u8) -> u32 {
 /// `1704067200.0`, while leaving raw ms/us/ns tick floats like `1704067200500.0` untouched) into
 /// signed 64-bit `DateTime64(prec)` ticks (`10^-p` s for `prec <= 6`, `10^-9` s for `prec >= 7`),
 /// rounding half away from zero to match [`parse_decimal_unix_seconds_to_dt64_ticks`].
-fn f64_unix_seconds_to_dt64_ticks(f: f64, prec: u8) -> Option<Result<i64>> {
+pub(crate) fn f64_unix_seconds_to_dt64_ticks(f: f64, prec: u8) -> Option<Result<i64>> {
     if !f.is_finite() {
         return None;
     }
@@ -9485,15 +9485,25 @@ fn variant_member_matches_kind(ty: &CustomColType, val: &JsonValue) -> bool {
     )
 }
 
-fn variant_member_fits_exact(ty: &CustomColType, val: &JsonValue) -> bool {
+fn variant_member_fits(
+    ty: &CustomColType,
+    val: &JsonValue,
+    allow_widen: bool,
+    allow_null_in_non_nullable: bool,
+) -> bool {
     if matches!(val, JsonValue::Null) {
-        return ty.is_nullable() || matches!(ty, CustomColType::Dynamic);
+        return allow_null_in_non_nullable
+            || ty.is_nullable()
+            || matches!(ty, CustomColType::Dynamic);
     }
     match ty {
         CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
-            variant_member_fits_exact(inner, val)
+            variant_member_fits(inner, val, allow_widen, allow_null_in_non_nullable)
         }
         CustomColType::Dynamic => true,
+        CustomColType::Variant(inner_types) => inner_types
+            .iter()
+            .any(|it| variant_member_fits(it, val, allow_widen, allow_null_in_non_nullable)),
         CustomColType::Bool => matches!(val, JsonValue::Bool(_)),
         CustomColType::String => matches!(val, JsonValue::String(_)),
         CustomColType::FixedString(max_bytes) => {
@@ -9540,10 +9550,18 @@ fn variant_member_fits_exact(ty: &CustomColType, val: &JsonValue) -> bool {
             JsonValue::UInt(_) => true,
             _ => false,
         },
-        CustomColType::Float32 => {
-            matches!(val, JsonValue::Float(f) if f.is_nan() || ((*f as f32) as f64) == *f)
-        }
-        CustomColType::Float64 => matches!(val, JsonValue::Float(_)),
+        CustomColType::Float32 => match val {
+            JsonValue::Float(f) => f.is_nan() || ((*f as f32) as f64) == *f,
+            JsonValue::Int(i) if allow_widen => ((*i as f32) as i128) == (*i as i128),
+            JsonValue::UInt(u) if allow_widen => ((*u as f32) as u128) == (*u as u128),
+            _ => false,
+        },
+        CustomColType::Float64 => match val {
+            JsonValue::Float(_) => true,
+            JsonValue::Int(i) if allow_widen => ((*i as f64) as i128) == (*i as i128),
+            JsonValue::UInt(u) if allow_widen => ((*u as f64) as u128) == (*u as u128),
+            _ => false,
+        },
         CustomColType::Decimal { precision, scale } => match val {
             JsonValue::Float(f) if f.is_finite() => {
                 let factor = 10f64.powi(i32::from(*scale));
@@ -9552,33 +9570,49 @@ fn variant_member_fits_exact(ty: &CustomColType, val: &JsonValue) -> bool {
                     && (scaled.round() / factor) == *f
                     && scaled.round().abs() < 10f64.powi(i32::from(*precision))
             }
+            JsonValue::Int(i) if allow_widen && *precision >= *scale => {
+                let int_digits = *precision - *scale;
+                let fits_digits =
+                    int_digits >= 19 || (*i as i128).unsigned_abs() < 10u128.pow(u32::from(int_digits));
+                fits_digits && ((*i as f64) as i128) == (*i as i128)
+            }
+            JsonValue::UInt(u) if allow_widen && *precision >= *scale => {
+                let int_digits = *precision - *scale;
+                let fits_digits =
+                    int_digits >= 20 || (*u as u128) < 10u128.pow(u32::from(int_digits));
+                fits_digits && ((*u as f64) as u128) == (*u as u128)
+            }
             _ => false,
         },
         CustomColType::Array(elem_ty) => match val {
-            JsonValue::Array(items) => items
-                .iter()
-                .all(|item| variant_member_fits_exact(elem_ty, item)),
+            JsonValue::Array(items) => items.iter().all(|item| {
+                variant_member_fits(elem_ty, item, allow_widen, allow_null_in_non_nullable)
+            }),
             _ => false,
         },
         CustomColType::Tuple(elem_tys) => match val {
             JsonValue::Array(items) => {
                 items.len() == elem_tys.len()
-                    && items
-                        .iter()
-                        .zip(elem_tys.iter())
-                        .all(|(item, et)| variant_member_fits_exact(et, item))
+                    && items.iter().zip(elem_tys.iter()).all(|(item, et)| {
+                        variant_member_fits(et, item, allow_widen, allow_null_in_non_nullable)
+                    })
             }
             _ => false,
         },
         CustomColType::Json => matches!(val, JsonValue::Object(_)),
         CustomColType::Map(kty, vty) => match val {
             JsonValue::Object(map) => map.iter().all(|(k, v)| {
-                variant_map_key_fits_exact(kty, k) && variant_member_fits_exact(vty, v)
+                variant_map_key_fits_exact(kty, k)
+                    && variant_member_fits(vty, v, allow_widen, allow_null_in_non_nullable)
             }),
             _ => false,
         },
         _ => false,
     }
+}
+
+fn variant_member_fits_exact(ty: &CustomColType, val: &JsonValue) -> bool {
+    variant_member_fits(ty, val, false, false)
 }
 
 fn variant_map_key_fits_exact(kty: &CustomColType, k: &str) -> bool {
@@ -9661,13 +9695,25 @@ fn variant_matching_member<'a>(
     if crate::cluster::apply_level::legacy_variant_exact_fit_dispatch_active() {
         return types.iter().find(|ty| variant_member_matches_kind_legacy(ty, val));
     }
-    if let Some(exact) = types
-        .iter()
-        .find(|ty| variant_member_matches_kind(ty, val) && variant_member_fits_exact(ty, val))
-    {
-        return Some(exact);
+    for (allow_widen, allow_null) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, true),
+    ] {
+        if let Some(exact) = types.iter().find(|ty| {
+            variant_member_matches_kind(ty, val)
+                && variant_member_fits(ty, val, allow_widen, allow_null)
+        }) {
+            return Some(exact);
+        }
     }
-    types.iter().find(|ty| variant_member_matches_kind(ty, val))
+    // When no member fits losslessly, fall back to the narrower legacy matcher rather than
+    // clamping out-of-range integer values (such as negative ints on `UInt128` or `u64::MAX` on
+    // `Int64`) that prior releases preserved unchanged.
+    types
+        .iter()
+        .find(|ty| variant_member_matches_kind_legacy(ty, val))
 }
 
 #[inline]
@@ -14538,6 +14584,7 @@ struct CtsegMeta {
     cols_by_id: HashMap<u32, CtsegColEntry>,
     json_subcols: HashMap<(u32, String), JsonSubcolMeta>,
     json_residual_blooms: HashMap<u32, JsonResidualBloom>,
+    json_dotted_meta: HashMap<u32, JsonDottedMeta>,
     pgm_index: Option<CtsegPgmIndex>,
     text_indexes: HashMap<u32, CtsegTextIndex>,
     tde_encrypted: bool,
@@ -30797,36 +30844,60 @@ impl CustomTableStore {
                 seg_out_mem_ref.check()?;
                 ct_query_check()?;
                 let out = eval_seg_time_bucket(segs_ref[i], Some(per_seg), false, None)?;
+                let mut seg_est = 0usize;
                 if let Some((SegmentAggOut::Mergeable(ref seg_groups), _)) = out {
-                    let est = seg_groups.len().saturating_mul(
-                        group_keys.len().saturating_mul(48).saturating_add(keys_acc_base).saturating_add(32),
-                    );
-                    seg_out_mem_ref.reserve(est)?;
+                    let mut batch = 0usize;
+                    for (gidx, (gkey, _)) in seg_groups.iter().enumerate() {
+                        batch = batch
+                            .saturating_add(estimate_canonical_keys_bytes(gkey))
+                            .saturating_add(keys_acc_base);
+                        if (gidx & 255) == 255 {
+                            seg_out_mem_ref.reserve(batch)?;
+                            seg_est = seg_est.saturating_add(batch);
+                            batch = 0;
+                        }
+                    }
+                    if batch > 0 {
+                        seg_out_mem_ref.reserve(batch)?;
+                        seg_est = seg_est.saturating_add(batch);
+                    }
                 }
-                Ok::<_, DbError>(out)
+                Ok::<_, DbError>((out, seg_est))
             });
             for res in results {
-                let Some((SegmentAggOut::Mergeable(seg_groups), sk)) = res? else {
+                let (out, seg_est) = res?;
+                let Some((SegmentAggOut::Mergeable(seg_groups), sk)) = out else {
+                    seg_out_mem.release(seg_est);
                     return Ok(None);
                 };
                 pgm_tiles_skipped = pgm_tiles_skipped.saturating_add(sk);
                 let mut seg_batch = 0usize;
+                let mut seg_drained = 0usize;
+                let mut seg_released = 0usize;
                 for (gidx, (gkey, seg_accs)) in seg_groups.into_iter().enumerate() {
-                    if (gidx & 255) == 0 {
-                        keys_mem.reserve(seg_batch)?;
-                        seg_batch = 0;
-                    }
+                    let entry_bytes =
+                        estimate_canonical_keys_bytes(&gkey).saturating_add(keys_acc_base);
+                    seg_drained = seg_drained.saturating_add(entry_bytes);
                     if let Some(existing) = global_groups.get_mut(&gkey) {
                         for (dst, src) in existing.iter_mut().zip(seg_accs) {
                             dst.merge(src);
                         }
                     } else {
-                        seg_batch = seg_batch
-                            .saturating_add(estimate_canonical_keys_bytes(&gkey))
-                            .saturating_add(keys_acc_base);
+                        seg_batch = seg_batch.saturating_add(entry_bytes);
                         global_groups.insert(gkey, seg_accs);
                     }
+                    if (gidx & 255) == 255 {
+                        seg_out_mem.release(seg_drained);
+                        seg_released = seg_released.saturating_add(seg_drained);
+                        seg_drained = 0;
+                        if seg_batch > 0 {
+                            keys_mem.reserve(seg_batch)?;
+                            seg_batch = 0;
+                        }
+                    }
                 }
+                let rem = seg_est.saturating_sub(seg_released).max(seg_drained);
+                seg_out_mem.release(rem);
                 if seg_batch > 0 {
                     keys_mem.reserve(seg_batch)?;
                 }
@@ -54841,6 +54912,7 @@ mod ctseg_tile_index_tests {
             cols_by_id: entries.into_iter().map(|e| (e.col_id, e)).collect(),
             json_subcols: HashMap::new(),
             json_residual_blooms: HashMap::new(),
+            json_dotted_meta: HashMap::new(),
             pgm_index: None,
             text_indexes: HashMap::new(),
             tde_encrypted: false,
@@ -56934,7 +57006,8 @@ fn write_ctseg_from_encoded_blocks_full(
 
     let cols_by_id: HashMap<u32, CtsegColEntry> =
         entries.into_iter().map(|e| (e.col_id, e)).collect();
-    let (json_subcols, json_residual_blooms) = extract_json_shred_meta_from_cols(&cols_by_id);
+    let (json_subcols, json_residual_blooms, json_dotted_meta) =
+        extract_json_shred_meta_from_cols(&cols_by_id);
     let persisted_pgm = if let Some(pgm) = pgm_index
         && pgm.index.len() as u64 == row_count
         && let Some(col_entry) = cols_by_id.get(&pgm.col_id)
@@ -57004,6 +57077,7 @@ fn write_ctseg_from_encoded_blocks_full(
         cols_by_id,
         json_subcols,
         json_residual_blooms,
+        json_dotted_meta,
         pgm_index: persisted_pgm,
         text_indexes: HashMap::new(),
         tde_encrypted,
@@ -58923,7 +58997,8 @@ fn open_ctseg_meta_from_reader(
         }
     }
 
-    let (json_subcols, json_residual_blooms) = extract_json_shred_meta_from_cols(&cols_by_id);
+    let (json_subcols, json_residual_blooms, json_dotted_meta) =
+        extract_json_shred_meta_from_cols(&cols_by_id);
     let init_bloom_state = if !tde_encrypted
         && version == CTSEG_VERSION_V2
         && matches!(source, CtsegSource::Local(_))
@@ -58946,6 +59021,7 @@ fn open_ctseg_meta_from_reader(
         cols_by_id,
         json_subcols,
         json_residual_blooms,
+        json_dotted_meta,
         pgm_index: None,
         text_indexes: HashMap::new(),
         tde_encrypted,
@@ -62205,6 +62281,24 @@ impl CtTemporalKind {
         if !f.is_finite() || f < 0.0 {
             return None;
         }
+        if !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+            && let Self::DateTimePrec(p) = self
+            && p >= 1
+        {
+            match f64_unix_seconds_to_dt64_ticks(f, p) {
+                Some(Ok(ticks)) => return self.i64_to_ns_u64_exact(ticks),
+                Some(Err(_)) => {
+                    let whole_f = f.trunc();
+                    let frac = f - whole_f;
+                    let whole_ns = (whole_f as u128).checked_mul(1_000_000_000)?;
+                    let frac_ns = (frac * 1_000_000_000.0).round().max(0.0) as u128;
+                    return whole_ns
+                        .checked_add(frac_ns)
+                        .and_then(|t| u64::try_from(t).ok());
+                }
+                None => {}
+            }
+        }
         if let Some(exact_i) = f64_to_exact_i64(f) {
             return self.i64_to_ns_u64_exact(exact_i);
         }
@@ -62269,6 +62363,17 @@ impl CtTemporalKind {
     pub(crate) fn f64_to_ns_signed(self, f: f64) -> Option<i64> {
         if !self.is_temporal() || !f.is_finite() {
             return None;
+        }
+        if !legacy_ct_temporal_apply()
+            && !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+            && let Self::DateTimePrec(p) = self
+            && p >= 1
+        {
+            match f64_unix_seconds_to_dt64_ticks(f, p) {
+                Some(Ok(ticks)) => return self.i64_to_ns_signed(ticks),
+                Some(Err(_)) => return None,
+                None => {}
+            }
         }
         if let Some(u) = self.f64_to_ns_u64(f)
             && let Ok(i) = i64::try_from(u)

@@ -803,3 +803,102 @@ fn custom_table_multi_segment_dict_str_k5_enforces_query_memory_budget() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn multi_seg_five_plus_collector_charges_key_lengths_without_double_counting() {
+    use trajectdb::storage::custom_tables::BulkColumnInput;
+
+    let dir = temp_dir("gb_5seg_collector_mem");
+    const SEGS: usize = 6;
+
+    // 1. Long string keys across 6 segments (6 * 128 groups * 4 KiB = 3 MiB of distinct keys):
+    //    must trip a 2 MiB budget (previously missed because the 5+ segment collector omitted key
+    //    lengths from its estimate).
+    {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE gb_5seg_long (ts DateTime64(3), s String, x Int64) ENGINE = MergeTree ORDER BY ts",
+        )
+        .unwrap();
+        let pad = "k".repeat(4_096);
+        for seg_i in 0..SEGS {
+            let mut ts = Vec::with_capacity(128);
+            let mut s = Vec::with_capacity(128);
+            let mut x = Vec::with_capacity(128);
+            for j in 0..128i64 {
+                ts.push(1_704_067_200_000 + j * 60_000);
+                s.push(format!("seg{seg_i}_{j:04}_{pad}"));
+                x.push(j);
+            }
+            db.custom_tables()
+                .ingest_columnar_segment_no_wal(
+                    "gb_5seg_long",
+                    128,
+                    vec![
+                        ("ts".into(), BulkColumnInput::Int64 { values: ts, null_bm: None }),
+                        ("s".into(), BulkColumnInput::Str { values: s, null_bm: None }),
+                        ("x".into(), BulkColumnInput::Int64 { values: x, null_bm: None }),
+                    ],
+                )
+                .unwrap();
+        }
+        // 2. Shared groups across 6 segments: 64 groups * 3 KiB (~200 KiB per segment -> ~1.2 MiB
+        //    total across 6 unmerged segments, ~200 KiB merged). Under a 2 MiB budget, a
+        //    non-double-counting merge succeeds cleanly.
+        db.query(
+            "CREATE TABLE gb_5seg_shared (ts DateTime64(3), s String, x Int64) ENGINE = MergeTree ORDER BY ts",
+        )
+        .unwrap();
+        let pad2 = "m".repeat(3_072);
+        for _ in 0..SEGS {
+            let mut ts = Vec::with_capacity(64);
+            let mut s = Vec::with_capacity(64);
+            let mut x = Vec::with_capacity(64);
+            for j in 0..64i64 {
+                ts.push(1_704_067_200_000 + j * 60_000);
+                s.push(format!("shared_{j:04}_{pad2}"));
+                x.push(1);
+            }
+            db.custom_tables()
+                .ingest_columnar_segment_no_wal(
+                    "gb_5seg_shared",
+                    64,
+                    vec![
+                        ("ts".into(), BulkColumnInput::Int64 { values: ts, null_bm: None }),
+                        ("s".into(), BulkColumnInput::Str { values: s, null_bm: None }),
+                        ("x".into(), BulkColumnInput::Int64 { values: x, null_bm: None }),
+                    ],
+                )
+                .unwrap();
+        }
+        drop(db);
+    }
+
+    let mut tight = DbConfig::new(&dir);
+    tight.enable_query_cache = false;
+    tight.max_query_memory_bytes = 2 * 1024 * 1024;
+    let db = TrajectDb::open(tight).unwrap();
+
+    // `GROUP BY toStartOfMinute(ts), s` with `sum(x)` uses the general Mergeable collector
+    // (active_segs.len() == 6 >= 5).
+    let err = db
+        .query("SELECT toStartOfMinute(ts), s, sum(x) FROM gb_5seg_long GROUP BY toStartOfMinute(ts), s")
+        .expect_err("6-segment collector with 3 MiB of long string keys must exceed 2 MiB budget");
+    assert!(
+        matches!(err, trajectdb::error::DbError::ResourceExhausted(_)),
+        "expected ResourceExhausted for long string keys across 6 segments, got {err:?}"
+    );
+
+    // Positive control: 6 segments with 64 shared 3 KiB groups (~1.2 MiB total unmerged,
+    // ~200 KiB merged) must succeed under 2 MiB without double-counting during merge.
+    let ok = db
+        .query("SELECT toStartOfMinute(ts), s, sum(x) FROM gb_5seg_shared GROUP BY toStartOfMinute(ts), s")
+        .expect("6-segment shared groups fitting within 2 MiB must not fail from double-counting");
+    assert_eq!(ok.rows.len(), 64);
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

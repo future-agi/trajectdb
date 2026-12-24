@@ -24,6 +24,7 @@ const JSON_SHRED_COL_ID_SPAN: u32 = JSON_SHRED_COL_ID_END - JSON_SHRED_COL_ID_ST
 
 const JSON_SHRED_PREFIX: &str = "__jshred:";
 const JSON_SHRED_META_PREFIX: &str = "__jshred_meta:";
+const JSON_SHRED_FLAGS_PREFIX: &str = "__jshred_flags:";
 const JSON_SHRED_FLAG_OVERFLOW: u8 = 0x01;
 const JSON_SHRED_MAX_DEPTH: usize = 8;
 const MAX_NDJSON_NESTING_DEPTH: usize = 128;
@@ -132,6 +133,19 @@ impl JsonResidualBloom {
     }
 }
 
+/// Per-segment literal dotted-key summary for a shredded `JSON` column (`__jshred_flags:`).
+///
+/// When `has_dotted_keys == false`, no JSON object key anywhere in the segment contains `.`, so
+/// nested path lookups (`a.b`) skip the residual Bloom filter completely in O(1) even when the
+/// segment has hundreds of distinct unpromoted keys. When `has_dotted_keys == true`,
+/// `dotted_bloom` records only paths containing a literal dotted key segment so non-dotted keys
+/// never saturate alternate-spelling checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct JsonDottedMeta {
+    pub(crate) has_dotted_keys: bool,
+    pub(crate) dotted_bloom: JsonResidualBloom,
+}
+
 const FNV_OFFSET_64: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME_64: u64 = 0x0000_0100_0000_01b3;
 
@@ -218,14 +232,41 @@ fn parse_jshred_meta_name(col_name: &str) -> Option<(u32, JsonResidualBloom)> {
     Some((parent_col_id, bloom))
 }
 
+fn parse_jshred_flags_name(col_name: &str) -> Option<(u32, JsonDottedMeta)> {
+    let rest = col_name.strip_prefix(JSON_SHRED_FLAGS_PREFIX)?;
+    let (parent_s, payload) = rest.split_once(':')?;
+    let parent_col_id = parent_s.parse::<u32>().ok()?;
+    if payload == "0" {
+        return Some((
+            parent_col_id,
+            JsonDottedMeta {
+                has_dotted_keys: false,
+                dotted_bloom: JsonResidualBloom::new_empty(),
+            },
+        ));
+    }
+    let hex = payload.strip_prefix("1:")?;
+    let dotted_bloom = JsonResidualBloom::from_hex(hex)?;
+    Some((
+        parent_col_id,
+        JsonDottedMeta {
+            has_dotted_keys: true,
+            dotted_bloom,
+        },
+    ))
+}
+
+#[allow(clippy::type_complexity)]
 pub(super) fn extract_json_shred_meta_from_cols(
     cols_by_id: &HashMap<u32, CtsegColEntry>,
 ) -> (
     HashMap<(u32, String), JsonSubcolMeta>,
     HashMap<u32, JsonResidualBloom>,
+    HashMap<u32, JsonDottedMeta>,
 ) {
     let mut subcols = HashMap::new();
     let mut blooms = HashMap::new();
+    let mut dotted = HashMap::new();
     for entry in cols_by_id.values() {
         if entry.col_id < JSON_SHRED_COL_ID_START || entry.col_id >= JSON_SHRED_COL_ID_END {
             continue;
@@ -241,9 +282,11 @@ pub(super) fn extract_json_shred_meta_from_cols(
             );
         } else if let Some((parent_col_id, bloom)) = parse_jshred_meta_name(&entry.col_name) {
             blooms.insert(parent_col_id, bloom);
+        } else if let Some((parent_col_id, dm)) = parse_jshred_flags_name(&entry.col_name) {
+            dotted.insert(parent_col_id, dm);
         }
     }
-    (subcols, blooms)
+    (subcols, blooms, dotted)
 }
 
 pub(super) fn allocate_jshred_col_id(
@@ -328,6 +371,35 @@ fn make_jshred_meta_entry(
     let entry = CtsegColEntry {
         col_id: meta_col_id,
         col_name: format!("{JSON_SHRED_META_PREFIX}{parent_col_id}:{}", bloom.to_hex()),
+        col_type: CustomColType::UInt8,
+        zone_map: None,
+        temporal_zm_mode: TemporalZmMode::Legacy,
+        non_null_count: 0,
+        offset: 0,
+        compressed_len: 0,
+        uncompressed_len: 0,
+        block_crc32c: crc32c(&[]),
+    };
+    (entry, Vec::new())
+}
+
+fn make_jshred_flags_entry(
+    parent_col_id: u32,
+    dotted: JsonDottedMeta,
+    used_ids: &mut HashSet<u32>,
+) -> (CtsegColEntry, Vec<u8>) {
+    let flags_col_id = allocate_jshred_col_id(parent_col_id, "__jshred_flags__", used_ids);
+    let col_name = if dotted.has_dotted_keys {
+        format!(
+            "{JSON_SHRED_FLAGS_PREFIX}{parent_col_id}:1:{}",
+            dotted.dotted_bloom.to_hex()
+        )
+    } else {
+        format!("{JSON_SHRED_FLAGS_PREFIX}{parent_col_id}:0")
+    };
+    let entry = CtsegColEntry {
+        col_id: flags_col_id,
+        col_name,
         col_type: CustomColType::UInt8,
         zone_map: None,
         temporal_zm_mode: TemporalZmMode::Legacy,
@@ -824,14 +896,26 @@ fn collect_ast_shred_stats(
     prefix.truncate(saved_len);
 }
 
-fn mark_ast_subtree_bloom(v: &JsonValue, cur_hash: u64, depth: usize, bloom: &mut JsonResidualBloom) {
+fn mark_ast_subtree_bloom(
+    v: &JsonValue,
+    cur_hash: u64,
+    depth: usize,
+    anc_has_dot: bool,
+    bloom: &mut JsonResidualBloom,
+    dotted: &mut JsonDottedMeta,
+) {
     bloom.insert_hash(cur_hash);
+    if anc_has_dot {
+        dotted.has_dotted_keys = true;
+        dotted.dotted_bloom.insert_hash(cur_hash);
+    }
     if depth + 1 < JSON_SHRED_MAX_DEPTH
         && let JsonValue::Object(map) = v
     {
         for (k, child) in map {
+            let child_has_dot = anc_has_dot || k.as_bytes().contains(&b'.');
             let ch = fnv_extend_raw_key_seg(cur_hash, true, k.as_bytes());
-            mark_ast_subtree_bloom(child, ch, depth + 1, bloom);
+            mark_ast_subtree_bloom(child, ch, depth + 1, child_has_dot, bloom, dotted);
         }
     }
 }
@@ -842,19 +926,25 @@ fn extract_ast_obj_shredded(
     prefix: &mut String,
     path_hash: u64,
     depth: usize,
+    anc_has_dot: bool,
     row_idx: usize,
     promoted_map: &HashMap<&str, (usize, ShredScalarKind)>,
     prefix_set: &HashSet<&str>,
     bufs: &mut [ShredSubcolBuf],
     overflows: &mut [bool],
     res_bloom: &mut JsonResidualBloom,
+    dotted: &mut JsonDottedMeta,
 ) -> Result<BTreeMap<String, JsonValue>> {
     let mut residual = BTreeMap::new();
     let saved_len = prefix.len();
     for (k, v) in obj {
+        let cur_has_dot = anc_has_dot || k.as_bytes().contains(&b'.');
+        if cur_has_dot {
+            dotted.has_dotted_keys = true;
+        }
         if !is_promotable_jshred_key_seg(k) {
             let cur_hash = fnv_extend_raw_key_seg(path_hash, saved_len > 0, k.as_bytes());
-            mark_ast_subtree_bloom(v, cur_hash, depth, res_bloom);
+            mark_ast_subtree_bloom(v, cur_hash, depth, cur_has_dot, res_bloom, dotted);
             residual.insert(k.clone(), v.clone());
             continue;
         }
@@ -880,18 +970,23 @@ fn extract_ast_obj_shredded(
             // replicated apply preserves prior-release Bloom contents bit-for-bit.
             if !crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active() {
                 res_bloom.insert_hash(cur_hash);
+                if cur_has_dot {
+                    dotted.dotted_bloom.insert_hash(cur_hash);
+                }
             }
             let child_res = extract_ast_obj_shredded(
                 child,
                 prefix,
                 cur_hash,
                 depth + 1,
+                cur_has_dot,
                 row_idx,
                 promoted_map,
                 prefix_set,
                 bufs,
                 overflows,
                 res_bloom,
+                dotted,
             )?;
             if !child_res.is_empty() {
                 residual.insert(k.clone(), JsonValue::Object(child_res));
@@ -919,6 +1014,9 @@ fn extract_ast_obj_shredded(
                 }
                 (_, JsonValue::Null) => {
                     // Explicit JSON null stays in residual without marking type overflow.
+                    if cur_has_dot {
+                        dotted.dotted_bloom.insert_hash(cur_hash);
+                    }
                     residual.insert(k.clone(), JsonValue::Null);
                     true
                 }
@@ -931,7 +1029,7 @@ fn extract_ast_obj_shredded(
         }
 
         // Unpromoted path, array, empty object, or type-overflow value -> keep in residual!
-        mark_ast_subtree_bloom(v, cur_hash, depth, res_bloom);
+        mark_ast_subtree_bloom(v, cur_hash, depth, cur_has_dot, res_bloom, dotted);
         residual.insert(k.clone(), v.clone());
     }
     prefix.truncate(saved_len);
@@ -994,6 +1092,7 @@ pub(super) fn encode_shredded_json_col_from_values(
         .collect();
     let mut residuals: Vec<JsonValue> = Vec::with_capacity(n);
     let mut res_bloom = JsonResidualBloom::new_empty();
+    let mut dotted_meta = JsonDottedMeta::default();
     let mut parent_non_null = 0u32;
 
     for (row_idx, &v) in vals.iter().enumerate() {
@@ -1009,12 +1108,14 @@ pub(super) fn encode_shredded_json_col_from_values(
                     &mut prefix,
                     FNV_OFFSET_64,
                     0,
+                    false,
                     row_idx,
                     &promoted_map,
                     &prefix_set,
                     &mut bufs,
                     &mut overflows,
                     &mut res_bloom,
+                    &mut dotted_meta,
                 )?;
                 residuals.push(JsonValue::Object(res_map));
             }
@@ -1099,6 +1200,13 @@ pub(super) fn encode_shredded_json_col_from_values(
     }
 
     out.push(make_jshred_meta_entry(col.col_id, res_bloom, used_col_ids));
+    if !crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active() {
+        out.push(make_jshred_flags_entry(
+            col.col_id,
+            dotted_meta,
+            used_col_ids,
+        ));
+    }
     Ok(Some(out))
 }
 
@@ -1369,13 +1477,16 @@ fn parse_fast_i64(s: &[u8]) -> Option<i64> {
 /// Skip any JSON value starting at `*pos` (validating syntax and enforcing
 /// `MAX_NDJSON_NESTING_DEPTH`) and optionally mark all nested object paths up to
 /// `JSON_SHRED_MAX_DEPTH` in `bloom_opt` with zero allocations.
+#[allow(clippy::too_many_arguments)]
 fn skip_json_value_and_bloom(
     b: &[u8],
     pos: &mut usize,
     cur_hash: u64,
     bloom_depth: usize,
     nesting_depth: usize,
+    anc_has_dot: bool,
     mut bloom_opt: Option<&mut JsonResidualBloom>,
+    mut dotted_opt: Option<&mut JsonDottedMeta>,
 ) -> Result<(usize, usize)> {
     if nesting_depth > MAX_NDJSON_NESTING_DEPTH {
         return Err(DbError::InvalidArgument(
@@ -1390,6 +1501,12 @@ fn skip_json_value_and_bloom(
     let start = *pos;
     if let Some(bloom) = bloom_opt.as_deref_mut() {
         bloom.insert_hash(cur_hash);
+    }
+    if anc_has_dot
+        && let Some(dotted) = dotted_opt.as_deref_mut()
+    {
+        dotted.has_dotted_keys = true;
+        dotted.dotted_bloom.insert_hash(cur_hash);
     }
     match b[*pos] {
         b'"' => {
@@ -1411,27 +1528,29 @@ fn skip_json_value_and_bloom(
             loop {
                 skip_ws(b, pos);
                 let (ks, ke, has_esc) = scan_json_string_raw(b, pos)?;
-                let child_hash = if bloom_opt.is_some() && bloom_depth + 1 < JSON_SHRED_MAX_DEPTH {
-                    let key_bytes: &[u8] = if !has_esc {
-                        &b[ks..ke]
+                let (child_hash, child_has_dot) =
+                    if bloom_opt.is_some() && bloom_depth + 1 < JSON_SHRED_MAX_DEPTH {
+                        let key_bytes: &[u8] = if !has_esc {
+                            &b[ks..ke]
+                        } else {
+                            key_scratch.clear();
+                            unescape_json_str_into(&b[ks..ke], &mut key_scratch)?;
+                            &key_scratch
+                        };
+                        let has_dot = anc_has_dot || key_bytes.contains(&b'.');
+                        (fnv_extend_raw_key_seg(cur_hash, true, key_bytes), has_dot)
                     } else {
-                        key_scratch.clear();
-                        unescape_json_str_into(&b[ks..ke], &mut key_scratch)?;
-                        &key_scratch
+                        (0, anc_has_dot)
                     };
-                    fnv_extend_raw_key_seg(cur_hash, true, key_bytes)
-                } else {
-                    0
-                };
                 skip_ws(b, pos);
                 if *pos >= len || b[*pos] != b':' {
                     return Err(DbError::InvalidArgument("expected ':' in JSON object".into()));
                 }
                 *pos += 1;
-                let pass_bloom = if bloom_depth + 1 < JSON_SHRED_MAX_DEPTH {
-                    bloom_opt.as_deref_mut()
+                let (pass_bloom, pass_dotted) = if bloom_depth + 1 < JSON_SHRED_MAX_DEPTH {
+                    (bloom_opt.as_deref_mut(), dotted_opt.as_deref_mut())
                 } else {
-                    None
+                    (None, None)
                 };
                 skip_json_value_and_bloom(
                     b,
@@ -1439,7 +1558,9 @@ fn skip_json_value_and_bloom(
                     child_hash,
                     bloom_depth + 1,
                     nesting_depth + 1,
+                    child_has_dot,
                     pass_bloom,
+                    pass_dotted,
                 )?;
                 skip_ws(b, pos);
                 if *pos >= len {
@@ -1478,6 +1599,8 @@ fn skip_json_value_and_bloom(
                     0,
                     JSON_SHRED_MAX_DEPTH,
                     nesting_depth + 1,
+                    false,
+                    None,
                     None,
                 )?;
                 skip_ws(b, pos);
@@ -1589,7 +1712,7 @@ fn sample_ndjson_obj_stats(
             return Err(DbError::InvalidArgument("unexpected EOF after ':'".into()));
         }
         if !promotable {
-            skip_json_value_and_bloom(b, pos, 0, JSON_SHRED_MAX_DEPTH, depth + 1, None)?;
+            skip_json_value_and_bloom(b, pos, 0, JSON_SHRED_MAX_DEPTH, depth + 1, false, None, None)?;
         } else {
             match b[*pos] {
                 b'"' => {
@@ -1607,6 +1730,8 @@ fn sample_ndjson_obj_stats(
                             0,
                             JSON_SHRED_MAX_DEPTH,
                             depth + 1,
+                            false,
+                            None,
                             None,
                         )?;
                     }
@@ -1619,6 +1744,8 @@ fn sample_ndjson_obj_stats(
                         0,
                         JSON_SHRED_MAX_DEPTH,
                         depth + 1,
+                        false,
+                        None,
                         None,
                     )?;
                 }
@@ -1629,6 +1756,8 @@ fn sample_ndjson_obj_stats(
                         0,
                         JSON_SHRED_MAX_DEPTH,
                         depth + 1,
+                        false,
+                        None,
                         None,
                     )?;
                     stats.entry(prefix.clone()).or_default().bool_cnt += 1;
@@ -1640,6 +1769,8 @@ fn sample_ndjson_obj_stats(
                         0,
                         JSON_SHRED_MAX_DEPTH,
                         depth + 1,
+                        false,
+                        None,
                         None,
                     )?;
                 }
@@ -1761,6 +1892,7 @@ fn shred_ndjson_obj_streaming(
     node_idx: usize,
     path_hash: u64,
     depth: usize,
+    anc_has_dot: bool,
     row_idx: usize,
     row_gen: u64,
     force_keep_empty: bool,
@@ -1768,6 +1900,7 @@ fn shred_ndjson_obj_streaming(
     bufs: &mut [ShredSubcolBuf],
     overflows: &mut [bool],
     res_bloom: &mut JsonResidualBloom,
+    dotted: &mut JsonDottedMeta,
     node_seen_gen: &mut [u64],
     key_scratch: &mut Vec<u8>,
     str_scratch: &mut Vec<u8>,
@@ -1798,7 +1931,7 @@ fn shred_ndjson_obj_streaming(
         let (ks, ke, has_esc) = scan_json_string_raw(b, pos)?;
         let raw_key_with_quotes = &b[raw_key_quote_start..*pos];
 
-        let child_node_opt = {
+        let (child_node_opt, cur_has_dot) = {
             let key_bytes: &[u8] = if !has_esc {
                 &b[ks..ke]
             } else {
@@ -1806,12 +1939,17 @@ fn shred_ndjson_obj_streaming(
                 unescape_json_str_into(&b[ks..ke], key_scratch)?;
                 key_scratch.as_slice()
             };
-            if is_promotable_jshred_key_bytes(key_bytes) {
+            let has_dot = anc_has_dot || key_bytes.contains(&b'.');
+            let node_opt = if is_promotable_jshred_key_bytes(key_bytes) {
                 trie.nodes[node_idx].find_child(key_bytes)
             } else {
                 None
-            }
+            };
+            (node_opt, has_dot)
         };
+        if cur_has_dot {
+            dotted.has_dotted_keys = true;
+        }
 
         skip_ws(b, pos);
         if *pos >= len || b[*pos] != b':' {
@@ -1857,6 +1995,9 @@ fn shred_ndjson_obj_streaming(
                 // Bloom contents bit-for-bit.
                 if !crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active() {
                     res_bloom.insert_hash(child_hash);
+                    if cur_has_dot {
+                        dotted.dotted_bloom.insert_hash(child_hash);
+                    }
                 }
                 let saved_out = res_out.len();
                 if wrote_any {
@@ -1871,6 +2012,7 @@ fn shred_ndjson_obj_streaming(
                     child_idx,
                     child_hash,
                     depth + 1,
+                    cur_has_dot,
                     row_idx,
                     row_gen,
                     is_dup,
@@ -1878,6 +2020,7 @@ fn shred_ndjson_obj_streaming(
                     bufs,
                     overflows,
                     res_bloom,
+                    dotted,
                     node_seen_gen,
                     key_scratch,
                     str_scratch,
@@ -1940,6 +2083,15 @@ fn shred_ndjson_obj_streaming(
                     (_, b'n') if b.get(*pos..*pos + 4) == Some(b"null") => {
                         // Explicit JSON null stays in residual (does NOT mark type overflow!).
                         *pos += 4;
+                        if cur_has_dot {
+                            let key_bytes = if !has_esc {
+                                &b[ks..ke]
+                            } else {
+                                key_scratch.as_slice()
+                            };
+                            let ch = fnv_extend_raw_key_seg(path_hash, depth > 0, key_bytes);
+                            dotted.dotted_bloom.insert_hash(ch);
+                        }
                         if wrote_any {
                             res_out.push(b',');
                         }
@@ -1970,7 +2122,9 @@ fn shred_ndjson_obj_streaming(
                 child_hash,
                 depth,
                 depth + 1,
+                cur_has_dot,
                 Some(res_bloom),
+                Some(dotted),
             )?;
             if wrote_any {
                 res_out.push(b',');
@@ -2064,7 +2218,15 @@ fn seg_has_jshred_alt_spelling(
         return false;
     }
     let bloom = seg.json_residual_blooms.get(&parent_col_id);
+    let dotted_meta = seg.json_dotted_meta.get(&parent_col_id);
     for alt in alt_spellings {
+        let alt_needs_dotted_key = alt.contains(JSON_SHRED_KEY_DOT_ESC);
+        if alt_needs_dotted_key
+            && let Some(dm) = dotted_meta
+            && !dm.has_dotted_keys
+        {
+            continue;
+        }
         if seg
             .json_subcols
             .contains_key(&(parent_col_id, alt.clone()))
@@ -2079,7 +2241,13 @@ fn seg_has_jshred_alt_spelling(
         }) {
             return true;
         }
-        if bloom.is_none_or(|b| b.may_contain_path(alt)) {
+        if alt_needs_dotted_key
+            && let Some(dm) = dotted_meta
+        {
+            if dm.dotted_bloom.may_contain_path(alt) {
+                return true;
+            }
+        } else if bloom.is_none_or(|b| b.may_contain_path(alt)) {
             return true;
         }
     }
@@ -2267,6 +2435,7 @@ impl CustomTableStore {
             .collect();
         let mut overflows = vec![false; specs.len()];
         let mut res_bloom = JsonResidualBloom::new_empty();
+        let mut dotted_meta = JsonDottedMeta::default();
         let mut residual_raw = Vec::with_capacity(1 + row_count * 12);
         residual_raw.push(COL_ENC_JSON_LINES);
         let mut parent_non_null = 0u32;
@@ -2302,6 +2471,7 @@ impl CustomTableStore {
                                 0,
                                 FNV_OFFSET_64,
                                 0,
+                                false,
                                 row_idx,
                                 row_gen,
                                 false,
@@ -2309,6 +2479,7 @@ impl CustomTableStore {
                                 &mut bufs,
                                 &mut overflows,
                                 &mut res_bloom,
+                                &mut dotted_meta,
                                 &mut node_seen_gen,
                                 &mut key_scratch,
                                 &mut str_scratch,
@@ -2343,6 +2514,8 @@ impl CustomTableStore {
                                 0,
                                 JSON_SHRED_MAX_DEPTH,
                                 0,
+                                false,
+                                None,
                                 None,
                             )?;
                             skip_ws(line, &mut pos);
@@ -2523,6 +2696,12 @@ impl CustomTableStore {
                 make_jshred_meta_entry(target_col.col_id, res_bloom, &mut used_col_ids);
             entries.push(meta_ent);
             blocks.push(meta_blk);
+            if !legacy_jshred {
+                let (flags_ent, flags_blk) =
+                    make_jshred_flags_entry(target_col.col_id, dotted_meta, &mut used_col_ids);
+                entries.push(flags_ent);
+                blocks.push(flags_blk);
+            }
         }
 
         let seg_path = ctseg_path_in(&table_dir, seg_id);

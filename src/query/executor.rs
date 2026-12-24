@@ -22345,7 +22345,21 @@ fn push_ct_cmp_pred(
                 }
             }
             JsonValue::Int(i) => {
-                if i.unsigned_abs() > (1u64 << 53) {
+                let dt64_scaled = matches!(
+                    col_ty,
+                    Some(CustomColType::DateTime64(prec) | CustomColType::DateTime64Tz(prec, _))
+                        if *prec >= 1
+                ) && !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active();
+                if dt64_scaled {
+                    if *i < 0 {
+                        return false;
+                    }
+                    if (*i as u64) < 10_000_000_000 || (*i as u64) > (1u64 << 53) {
+                        push_str(col, op, i.to_string(), out);
+                    } else {
+                        push_num(col, op, *i as f64, out);
+                    }
+                } else if i.unsigned_abs() > (1u64 << 53) {
                     if matches!(col_ty, Some(CustomColType::UInt64)) {
                         return false;
                     }
@@ -22356,6 +22370,24 @@ fn push_ct_cmp_pred(
                 is_declared
             }
             JsonValue::Float(f) if f.is_finite() => {
+                if let Some(
+                    CustomColType::DateTime64(prec) | CustomColType::DateTime64Tz(prec, _),
+                ) = col_ty
+                    && *prec >= 1
+                    && !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+                {
+                    if *f < 0.0 {
+                        return false;
+                    }
+                    match crate::storage::custom_tables::f64_unix_seconds_to_dt64_ticks(*f, *prec) {
+                        Some(Ok(ticks)) => {
+                            push_str(col, op, ticks.to_string(), out);
+                            return is_declared;
+                        }
+                        Some(Err(_)) => return false,
+                        None => {}
+                    }
+                }
                 push_num(col, op, *f, out);
                 is_declared
             }
@@ -45962,7 +45994,9 @@ fn execute_select_leaf_inner(
                 let mut cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
                 let aliased_schema_for_ctx: Option<CustomTableSchema> = if alias_fix
                     && !stmt.from_column_aliases.is_empty()
-                    && stmt.from_column_aliases.len() == schema.columns.len()
+                    && (stmt.from_column_aliases.len() == schema.columns.len()
+                        || (schema.allow_extra_columns
+                            && stmt.from_column_aliases.len() >= schema.columns.len()))
                 {
                     let mut s = schema.clone();
                     for (c, alias_name) in s.columns.iter_mut().zip(&stmt.from_column_aliases) {
@@ -46213,8 +46247,32 @@ fn execute_select_leaf_inner(
                                 cols.iter()
                                     .any(|c| c.eq_ignore_ascii_case(&p.filter_column))
                             })));
+                let alias_allows_count_star_fast_agg = !stmt.from_column_aliases.is_empty()
+                    && stmt.where_clause.is_none()
+                    && stmt.group_by.is_empty()
+                    && stmt.group_by_exprs.is_empty()
+                    && stmt.having.is_none()
+                    && stmt.order_by.is_empty()
+                    && stmt.from_column_aliases.len() == schema.columns.len()
+                    && stmt.projections.iter().all(|p| {
+                        matches!(
+                            p,
+                            SelectItem::Expr {
+                                expr: Expr::Function { name, args },
+                                ..
+                            } if name.eq_ignore_ascii_case("COUNT")
+                                && (args.is_empty()
+                                    || matches!(
+                                        args.as_slice(),
+                                        [Expr::Column(c)] if c == "*"
+                                    )
+                                    || matches!(args.as_slice(), [Expr::Literal(v)] if !matches!(v, Literal::Null)))
+                        )
+                    });
                 if !rls_applies_to_custom
-                    && (!alias_fix || stmt.from_column_aliases.is_empty())
+                    && (!alias_fix
+                        || stmt.from_column_aliases.is_empty()
+                        || alias_allows_count_star_fast_agg)
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46862,15 +46920,34 @@ fn execute_select_leaf_inner(
                     return Ok(lj_res);
                 }
 
+                let alias_proj_ok = alias_fix
+                    && !stmt.from_column_aliases.is_empty()
+                    && stmt.from_column_aliases.len() == schema.columns.len()
+                    && !has_ci_duplicate_cols(&stmt.from_column_aliases);
                 let custom_proj: Option<Vec<String>> = if (!alias_fix
-                    || stmt.from_column_aliases.is_empty())
+                    || stmt.from_column_aliases.is_empty()
+                    || alias_proj_ok)
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !ctx.has_correlated_subqueries
                 {
                     let mut cols_needed: HashSet<String> = HashSet::new();
                     let mut need_all = false;
-                    let declared_by_low: HashMap<String, String> = schema
+                    let declared_by_low: HashMap<String, String> = if alias_proj_ok {
+                        schema
+                            .columns
+                            .iter()
+                            .zip(stmt.from_column_aliases.iter())
+                            .map(|(c, a)| (a.to_ascii_lowercase(), c.name.clone()))
+                            .collect()
+                    } else {
+                        schema
+                            .columns
+                            .iter()
+                            .map(|c| (c.name.to_ascii_lowercase(), c.name.clone()))
+                            .collect()
+                    };
+                    let phys_declared_by_low: HashMap<String, String> = schema
                         .columns
                         .iter()
                         .map(|c| (c.name.to_ascii_lowercase(), c.name.clone()))
@@ -47213,7 +47290,7 @@ fn execute_select_leaf_inner(
                     if !caller_id.is_admin {
                         for pol in &span_rls_policies {
                             if let Some(actual) =
-                                declared_by_low.get(&pol.filter_column.to_ascii_lowercase())
+                                phys_declared_by_low.get(&pol.filter_column.to_ascii_lowercase())
                             {
                                 cols_needed.insert(actual.clone());
                             } else if schema.allow_extra_columns {
@@ -47288,7 +47365,9 @@ fn execute_select_leaf_inner(
                 });
                 let push_limit: Option<usize> = if all_where_pushed
                     && !rls_applies_to_custom
-                    && (!alias_fix || stmt.from_column_aliases.is_empty())
+                    && (!alias_fix
+                        || stmt.from_column_aliases.is_empty()
+                        || stmt.from_column_aliases.len() == schema.columns.len())
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -47508,10 +47587,18 @@ fn execute_select_leaf_inner(
                         }
                     }
                     if !extra_cols.is_empty() {
-                        ctx.comparison_sources.bind_custom(
-                            &schema, stmt.from_alias.as_deref().unwrap_or(&actual_name),
-                        );
-                        cols.extend(extra_cols);
+                        if let Some(effective_schema) = effective_schema_opt {
+                            ctx.comparison_sources.bind_custom(
+                                effective_schema,
+                                stmt.from_alias.as_deref().unwrap_or(&actual_name),
+                            );
+                        }
+                        if !alias_fix
+                            || stmt.from_column_aliases.is_empty()
+                            || stmt.from_column_aliases.len() != cols.len()
+                        {
+                            cols.extend(extra_cols);
+                        }
                     }
                 }
                 if !caller_id.is_admin && !span_rls_policies.is_empty() {
@@ -51345,14 +51432,7 @@ fn temporal_value_to_unix_ns_for_col(v: &JsonValue, ct: &CustomColType) -> Optio
     }
     match v {
         JsonValue::Int(i) => kind.i64_to_ns_signed(*i),
-        JsonValue::Float(f) if f.is_finite() => {
-            if let Some(u) = kind.f64_to_ns_u64(*f)
-                && let Ok(i) = i64::try_from(u)
-            {
-                return Some(i);
-            }
-            kind.i64_to_ns_signed(*f as i64)
-        }
+        JsonValue::Float(f) if f.is_finite() => kind.f64_to_ns_signed(*f),
         JsonValue::String(s) => {
             let t = s.trim();
             if crate::cluster::apply_level::epoch_datetime_compare_active()
@@ -51395,7 +51475,7 @@ fn temporal_value_to_unix_ns_i128_for_col(v: &JsonValue, ct: &CustomColType) -> 
         JsonValue::Float(f) if f.is_finite() => kind
             .f64_to_ns_u64(*f)
             .map(i128::from)
-            .or_else(|| kind.i64_to_ns_signed(*f as i64).map(i128::from)),
+            .or_else(|| kind.f64_to_ns_signed(*f).map(i128::from)),
         JsonValue::String(s) => {
             let t = s.trim();
             if let Some(u) = parse_overflow_unix_ns_str(t) {
@@ -51465,6 +51545,12 @@ fn temporal_operand_to_unix_ns(
                             .unwrap_or(i128::from(i)),
                     ),
                 };
+            }
+            if !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+                && let Some(ns) =
+                    crate::storage::custom_tables::parse_decimal_epoch_str_to_unix_ns_signed(t)
+            {
+                return Some(i128::from(ns));
             }
             parse_iso_str_to_unix_ns_signed(t).map(i128::from)
         }
@@ -51860,6 +51946,7 @@ fn temporal_sort_key_i128_with_scale(
                 return kind
                     .f64_to_ns_u64(*f)
                     .map(i128::from)
+                    .or_else(|| kind.f64_to_ns_signed(*f).map(i128::from))
                     .or_else(|| epoch_json_to_order_i128_with_scale(v, false));
             }
             epoch_json_to_order_i128_with_scale(v, false)
