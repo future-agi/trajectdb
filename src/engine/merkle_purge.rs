@@ -1,7 +1,9 @@
 //! Shared by local execution, recovery and follower WAL application. Capture
 //! roots before dropping rows; re-mark from current rows under the vacuum gate.
 use super::*;
-use crate::storage::merkle_dag::MerkleRoots;
+use crate::storage::merkle_dag::{
+    span_reclaim_owned_refs, MerkleRoots, ReclaimOwnedRef,
+};
 
 // Reserve one bit of the existing per-batch writer counter for the short
 // publication drain. Never block a writer that already holds a read handle.
@@ -379,13 +381,92 @@ fn mark_eval_roots_from_snapshot(
     Ok(())
 }
 
-fn mark_wal_entries(roots: &mut MerkleRoots, entries: &[WalEntry]) -> Result<()> {
+#[derive(Default)]
+struct WalPurgeFloorState {
+    purged_users: HashMap<String, u64>,
+    purged_traces: HashMap<TraceId, u64>,
+}
+
+impl WalPurgeFloorState {
+    fn observe_entries(&mut self, entries: &[WalEntry]) -> Result<()> {
+        for entry in entries {
+            match entry.record_type {
+                WalRecordType::GdprPurgeUser => {
+                    if let Some(purge) = decode_gdpr_wal_payload(&entry.payload)? {
+                        self.purged_users
+                            .entry(purge.target.to_owned())
+                            .and_modify(|v| *v = (*v).max(entry.lsn))
+                            .or_insert(entry.lsn);
+                    }
+                }
+                WalRecordType::GdprPurgeTrace => {
+                    if let Some(purge) = decode_gdpr_wal_payload(&entry.payload)? {
+                        let (tid, _) = TraceId::parse_lossless(purge.target);
+                        if !tid.is_zero() {
+                            self.purged_traces
+                                .entry(tid)
+                                .and_modify(|v| *v = (*v).max(entry.lsn))
+                                .or_insert(entry.lsn);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn span_covered(&self, sp: &Span, lsn: u64) -> bool {
+        if self.purged_users.get(&sp.user_id).is_some_and(|&v| v > lsn)
+            || self.purged_traces.get(&sp.trace_id).is_some_and(|&v| v > lsn)
+        {
+            return true;
+        }
+        if let crate::model::span::SpanIdentity::Integer(id) =
+            crate::storage::columnar_seg::purge_identity(sp)
+        {
+            let user = id.to_string();
+            if self.purged_users.get(&user).is_some_and(|&v| v > lsn) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn record_retained_owner_matches(
+    sp: &Span,
+    owner_refs: &HashSet<ReclaimOwnedRef>,
+    owner_hashes: &HashSet<Hash256>,
+    matched: &mut HashSet<ReclaimOwnedRef>,
+) {
+    if owner_refs.is_empty() || !span_references(sp).any(|h| owner_hashes.contains(&h)) {
+        return;
+    }
+    for r in span_reclaim_owned_refs(sp) {
+        if r.user_digest != [0u8; 32] && owner_refs.contains(&r) {
+            matched.insert(r);
+        }
+    }
+}
+
+fn mark_wal_entries_with_purges_and_owners(
+    roots: &mut MerkleRoots,
+    entries: &[WalEntry],
+    floors: &WalPurgeFloorState,
+    owner_refs: &HashSet<ReclaimOwnedRef>,
+    owner_hashes: &HashSet<Hash256>,
+    matched_owners: &mut HashSet<ReclaimOwnedRef>,
+) -> Result<()> {
     record_reclaim_scan();
     for entry in entries {
         match entry.record_type {
             WalRecordType::Span => {
-                if let Ok(sp) = Span::decode_bin(&entry.payload) {
+                if let Ok(sp) = Span::decode_bin(&entry.payload)
+                    && !floors.span_covered(&sp, entry.lsn)
+                {
                     mark_span(roots, &sp)?;
+                    record_retained_owner_matches(&sp, owner_refs, owner_hashes, matched_owners);
                 }
             }
             WalRecordType::Checkpoint => {
@@ -420,10 +501,46 @@ fn mark_wal_entries(roots: &mut MerkleRoots, entries: &[WalEntry]) -> Result<()>
     Ok(())
 }
 
+fn mark_wal_entries(roots: &mut MerkleRoots, entries: &[WalEntry]) -> Result<()> {
+    let empty_floors = WalPurgeFloorState::default();
+    let empty_refs = HashSet::new();
+    let empty_hashes = HashSet::new();
+    let mut unused = HashSet::new();
+    mark_wal_entries_with_purges_and_owners(
+        roots,
+        entries,
+        &empty_floors,
+        &empty_refs,
+        &empty_hashes,
+        &mut unused,
+    )
+}
+
 fn mark_snapshot_dir_roots(
     dir: &Path,
     key_ring: Option<&KeyRing>,
     roots: &mut MerkleRoots,
+) -> Result<()> {
+    let empty_refs = HashSet::new();
+    let empty_hashes = HashSet::new();
+    let mut unused = HashSet::new();
+    mark_snapshot_dir_roots_with_owners(
+        dir,
+        key_ring,
+        roots,
+        &empty_refs,
+        &empty_hashes,
+        &mut unused,
+    )
+}
+
+fn mark_snapshot_dir_roots_with_owners(
+    dir: &Path,
+    key_ring: Option<&KeyRing>,
+    roots: &mut MerkleRoots,
+    owner_refs: &HashSet<ReclaimOwnedRef>,
+    owner_hashes: &HashSet<Hash256>,
+    matched_owners: &mut HashSet<ReclaimOwnedRef>,
 ) -> Result<()> {
     record_reclaim_scan();
     let seg_dir = dir.join("segments");
@@ -450,7 +567,12 @@ fn mark_snapshot_dir_roots(
                 Err(e) => return Err(e),
             }
         }
-        mark_segments(roots, segs)?;
+        for seg in &segs {
+            for sp in seg.read_all_spans()? {
+                mark_span(roots, &sp)?;
+                record_retained_owner_matches(&sp, owner_refs, owner_hashes, matched_owners);
+            }
+        }
     }
     let eval_dir = dir.join("eval_lsm");
     if eval_dir.join("LSM_MANIFEST").is_file() {
@@ -464,9 +586,17 @@ fn mark_snapshot_dir_roots(
         }
     }
     if dir.join("wal").is_dir() || dir.join("wal_archive").is_dir() {
+        let empty_floors = WalPurgeFloorState::default();
         let wal_snap = crate::storage::wal::snapshot_wal_segments(dir)?;
         crate::storage::wal::visit_wal_segment_snapshot(dir, &wal_snap, key_ring, |entries| {
-            mark_wal_entries(roots, &entries)
+            mark_wal_entries_with_purges_and_owners(
+                roots,
+                &entries,
+                &empty_floors,
+                owner_refs,
+                owner_hashes,
+                matched_owners,
+            )
         })?;
     }
     Ok(())
@@ -639,6 +769,7 @@ pub(super) struct WalPurges {
 #[derive(Default)]
 struct PayloadPurge {
     roots: MerkleRoots,
+    superseded_roots: MerkleRoots,
     traces: HashSet<TraceId>,
     deleted_heads: HashMap<TraceId, HashSet<Hash256>>,
     shared_heads: HashMap<TraceId, HashSet<Hash256>>,
@@ -748,7 +879,12 @@ impl MerklePurgeTarget<'_> {
         }
     }
 
-    fn capture(self, columnar: &ColumnarStore, memtable: &[Arc<Span>]) -> Result<PayloadPurge> {
+    fn capture(
+        self,
+        columnar: &ColumnarStore,
+        memtable: &[Arc<Span>],
+        include_deleted_roots: bool,
+    ) -> Result<PayloadPurge> {
         let mut purge = PayloadPurge::default();
         let user = match self {
             Self::User(id) => Some(SpanUserMatch::purge(id)),
@@ -757,27 +893,50 @@ impl MerklePurgeTarget<'_> {
                 None
             }
         };
-        let mut visit = |sp: &Span| -> Result<()> {
+        let mut visit = |sp: &Span, deleted_only: bool| -> Result<()> {
             if user.is_some_and(|target| target.matches(sp))
                 || matches!(self, Self::Trace(tid) if tid == sp.trace_id)
             {
-                purge.traces.insert(sp.trace_id);
-                purge.spans.insert((sp.trace_id, sp.span_id));
-                mark_span(&mut purge.roots, sp)?;
+                if deleted_only {
+                    mark_span(&mut purge.superseded_roots, sp)?;
+                } else {
+                    purge.traces.insert(sp.trace_id);
+                    purge.spans.insert((sp.trace_id, sp.span_id));
+                    mark_span(&mut purge.roots, sp)?;
+                }
             }
             Ok(())
         };
         for sp in memtable {
-            visit(sp)?;
+            visit(sp, false)?;
         }
         for seg in &columnar.segments {
-            let rows = match self {
-                Self::Trace(id) => seg.read_trace_spans(&id)?,
-                Self::User(_) if user.is_some_and(|target| !target.may_match(seg)) => continue,
-                Self::User(_) => seg.read_all_spans()?,
-            };
-            for sp in rows {
-                visit(&sp)?;
+            let has_deleted = seg.live_row_count() < u64::from(seg.zonemap.row_count);
+            match self {
+                Self::Trace(id) => {
+                    for sp in seg.read_trace_spans(&id)? {
+                        visit(&sp, false)?;
+                    }
+                    if include_deleted_roots && has_deleted && seg.zonemap.may_match_trace(&id) {
+                        for (sp, is_deleted) in seg.read_all_spans_with_deleted_status()? {
+                            if is_deleted {
+                                visit(&sp, true)?;
+                            }
+                        }
+                    }
+                }
+                Self::User(_) if user.is_some_and(|target| !target.may_match(seg)) => {}
+                Self::User(_) if include_deleted_roots && has_deleted => {
+                    // Single decompression pass for both live rows and soft-deleted LWW revisions.
+                    for (sp, is_deleted) in seg.read_all_spans_with_deleted_status()? {
+                        visit(&sp, is_deleted)?;
+                    }
+                }
+                Self::User(_) => {
+                    for sp in seg.read_all_spans()? {
+                        visit(&sp, false)?;
+                    }
+                }
             }
         }
         Ok(purge)
@@ -851,8 +1010,9 @@ impl MerklePurgeTarget<'_> {
         include_trace_linked: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
     ) -> Result<usize> {
+        let include_deleted_roots = merkle.reclaim_pending() || merkle.has_reclaim_owners();
         let mut purge = match spans {
-            Some((columnar, memtable)) => self.capture(columnar, memtable)?,
+            Some((columnar, memtable)) => self.capture(columnar, memtable, include_deleted_roots)?,
             None => PayloadPurge::default(),
         };
         if let Some(extra) = extra_links {
@@ -867,6 +1027,22 @@ impl MerklePurgeTarget<'_> {
             spans,
             extra_links.and_then(|e| e.exclusive_traces),
         );
+        let matched_reclaim_owners =
+            if matches!(key_filter, PurgeKeyFilter::All) && (recovery.is_none() || spans.is_some())
+            {
+                let (ud, tid) = match self {
+                    Self::User(uid) => (Some(MerkleDagStore::reclaim_user_digest(uid)), None),
+                    Self::Trace(id) => (None, Some(id)),
+                };
+                merkle.promote_reclaim_owners_into(
+                    ud,
+                    tid,
+                    recovery.map(|r| r.cursor),
+                    &mut purge.superseded_roots,
+                )
+            } else {
+                Vec::new()
+            };
         let assets = lsm.media_assets_for_purge()?;
         let all_tracks = lsm.all_media_tracks()?;
         let mut removed = Vec::new();
@@ -1045,12 +1221,16 @@ impl MerklePurgeTarget<'_> {
         if let Some(owner) = &edge_owner {
             purge.roots.chunks.extend(merkle.edge_owner_hashes(owner, edge_before));
         }
-        merkle.queue_purge(
+        merkle.queue_purge_with_protected(
             purge.roots,
+            purge.superseded_roots,
+            &matched_reclaim_owners,
+            MerkleRoots::default(),
             &purge.traces,
             purge.deleted_heads,
             purge.shared_heads,
         )?;
+        merkle.release_reclaim_owners(&matched_reclaim_owners)?;
         if let Some(owner) = &edge_owner {
             merkle.release_edge_owner(owner, edge_before)?;
         }
@@ -1208,6 +1388,7 @@ impl TrajectDb {
         let mut roots = MerkleRoots::default();
         db.mark_tapes(&mut roots)?;
         db.merkle.mark_store_roots(&mut roots)?;
+        let owner_roots = db.merkle.reclaim_owner_roots();
         drop(db);
         mark_eval_roots_from_snapshot(&eval_snap, &mut roots)?;
         for sp in spans {
@@ -1215,8 +1396,24 @@ impl TrajectDb {
         }
         mark_segments(&mut roots, segments)?;
         let live = roots.expand_with(&handle)?;
-        let shared = pending.intersection(&live).copied().collect();
+        let mut shared: HashSet<Hash256> = pending.intersection(&live).copied().collect();
         drop(live);
+        if !owner_roots.is_empty() {
+            for h in &owner_roots.chunks {
+                if pending.contains(h) {
+                    shared.insert(*h);
+                }
+            }
+            let owner_compound = MerkleRoots {
+                heads: owner_roots.heads,
+                manifests: owner_roots.manifests,
+                chunks: HashSet::new(),
+            };
+            if !owner_compound.is_empty() {
+                let owner_expanded = owner_compound.expand_best_effort(&handle);
+                shared.extend(pending.intersection(&owner_expanded).copied());
+            }
+        }
         let mut db = self.inner.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         db.merkle.install_visibility(&handle, revision, shared);
         Ok(db)
@@ -1580,9 +1777,11 @@ impl TrajectDb {
             }
             let has_purge = db.merkle.purge_pending();
             let has_reclaim = db.merkle.reclaim_pending();
+            let has_owners = db.merkle.has_reclaim_owners();
             let data_dir = db.config.data_dir.clone();
             let legacy_migrated = data_dir.join("legacy_uploads.migrated").try_exists()?;
             let include_lww = has_reclaim && legacy_migrated;
+            let include_owner_retention = has_owners && legacy_migrated;
             if !has_purge && !include_lww {
                 // Never run a routine-only LWW sweep before legacy orphan migration completes;
                 // when a GDPR purge IS pending, proceed with the GDPR sweep without LWW drops.
@@ -1595,15 +1794,22 @@ impl TrajectDb {
                 return Ok("deferred_tape");
             }
             let key_ring = db.config.resolved_key_ring();
-            let (wal_snapshot, acl_hashes, legacy_uploads) = if include_lww {
-                db.wal.sync()?;
-                let wal_snap = crate::storage::wal::snapshot_wal_segments(&data_dir)?;
-                let acls = self.media_acl.all_registered_hashes()?;
-                let legacy = db.merkle.legacy_uploads().clone();
-                (wal_snap, acls, legacy)
-            } else {
-                (Vec::new(), HashSet::new(), HashSet::new())
-            };
+            let (wal_snapshot, acl_hashes, legacy_uploads) =
+                if include_lww || include_owner_retention {
+                    db.wal.sync()?;
+                    let wal_snap = crate::storage::wal::snapshot_wal_segments(&data_dir)?;
+                    let (acls, legacy) = if include_lww {
+                        (
+                            self.media_acl.all_registered_hashes()?,
+                            db.merkle.legacy_uploads().clone(),
+                        )
+                    } else {
+                        (HashSet::new(), HashSet::new())
+                    };
+                    (wal_snap, acls, legacy)
+                } else {
+                    (Vec::new(), HashSet::new(), HashSet::new())
+                };
             let memtable_spans = db.snapshot_all_memtable();
             let eval_snap = db.eval_lsm.snapshot_linked_text_reader();
             let segments = db.columnar.snapshot_segments();
@@ -1614,7 +1820,11 @@ impl TrajectDb {
             let snap_generation = db.data_generation.load(Ordering::Acquire);
             let snap_wal_lsn = db.wal.last_lsn();
             let snap_acl_gen = self.media_acl.generation();
-            let plan = db.merkle.prepare_repack_with_lww(&mut roots, include_lww)?;
+            let plan = db.merkle.prepare_repack_with_lww_and_owners(
+                &mut roots,
+                include_lww,
+                include_owner_retention,
+            )?;
             (
                 plan,
                 roots,
@@ -1646,22 +1856,44 @@ impl TrajectDb {
             mark_segments(&mut roots, segments)?;
             let mut permanent_upload_roots = MerkleRoots::default();
             let mut transient_retention_roots = MerkleRoots::default();
-            if plan.has_reclaim_roots() {
+            let mut matched_retention_owners: HashSet<ReclaimOwnedRef> = HashSet::new();
+            if plan.has_reclaim_roots() || plan.has_owner_refs() {
                 permanent_upload_roots.chunks.extend(acl_hashes);
                 permanent_upload_roots.chunks.extend(legacy_uploads);
+                let owner_refs = plan.owner_refs_snapshot().clone();
+                let owner_hashes = plan.owner_hashes_snapshot().clone();
                 let retention_res = (|| -> Result<()> {
+                    let mut floors = WalPurgeFloorState::default();
                     crate::storage::wal::visit_wal_segment_snapshot(
                         &data_dir,
                         &wal_snapshot,
                         key_ring.as_ref(),
-                        |entries| mark_wal_entries(&mut transient_retention_roots, &entries),
+                        |entries| floors.observe_entries(&entries),
+                    )?;
+                    crate::storage::wal::visit_wal_segment_snapshot(
+                        &data_dir,
+                        &wal_snapshot,
+                        key_ring.as_ref(),
+                        |entries| {
+                            mark_wal_entries_with_purges_and_owners(
+                                &mut transient_retention_roots,
+                                &entries,
+                                &floors,
+                                &owner_refs,
+                                &owner_hashes,
+                                &mut matched_retention_owners,
+                            )
+                        },
                     )?;
                     let pitr_base = data_dir.join("pitr_base");
                     if pitr_base.is_dir() {
-                        mark_snapshot_dir_roots(
+                        mark_snapshot_dir_roots_with_owners(
                             &pitr_base,
                             key_ring.as_ref(),
                             &mut transient_retention_roots,
+                            &owner_refs,
+                            &owner_hashes,
+                            &mut matched_retention_owners,
                         )?;
                     }
                     let backups_dir = data_dir.join("backups");
@@ -1671,10 +1903,13 @@ impl TrajectDb {
                         for entry in entries.flatten() {
                             let p = entry.path();
                             if p.is_dir() && p.join("BACKUP_MANIFEST.json").is_file() {
-                                mark_snapshot_dir_roots(
+                                mark_snapshot_dir_roots_with_owners(
                                     &p,
                                     key_ring.as_ref(),
                                     &mut transient_retention_roots,
+                                    &owner_refs,
+                                    &owner_hashes,
+                                    &mut matched_retention_owners,
                                 )?;
                             }
                         }
@@ -1689,13 +1924,19 @@ impl TrajectDb {
                         "[trajectdb] deferring routine LWW reclaim because local retention scan failed: {e}"
                     );
                     plan.clear_reclaim_roots();
+                    matched_retention_owners.clear();
                     lww_retention_deferred = true;
                     if !plan.has_purge_pending() {
                         return Ok(false);
                     }
                 }
             }
-            plan.build_with_retention(roots, permanent_upload_roots, transient_retention_roots)
+            plan.build_with_retention_and_owners(
+                roots,
+                permanent_upload_roots,
+                transient_retention_roots,
+                matched_retention_owners,
+            )
         })();
         let repacked = match build_res {
             Ok(repacked) => repacked,

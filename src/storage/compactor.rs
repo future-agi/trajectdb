@@ -3175,7 +3175,7 @@ pub struct PlannedTenantRepack {
     pub max_lsn: u64,
     pub rows_repacked: usize,
     pub tenant_pure_segments_created: usize,
-    pub(crate) superseded_refs: Vec<crate::model::ids::Hash256>,
+    pub(crate) superseded_refs: Vec<crate::storage::merkle_dag::ReclaimOwnedRef>,
     replaced_meta: Vec<ReplacedSegmentMeta>,
     row_sources: Vec<Vec<(u64, u32)>>,
 }
@@ -3673,7 +3673,7 @@ pub(crate) fn compact_local_tenant_partitioned_unpinned_with_reclaim_and_barrier
     target_rows: usize,
     is_pinned: F,
     watermark_barriers: &[u64],
-) -> Result<(usize, Vec<crate::model::ids::Hash256>)>
+) -> Result<(usize, Vec<crate::storage::merkle_dag::ReclaimOwnedRef>)>
 where
     F: Fn(u64) -> bool,
 {
@@ -4037,7 +4037,7 @@ where
     let mut rows_repacked = 0usize;
     let mut tenant_pure_segments_created = 0usize;
 
-    let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
+    let mut superseded_refs: Vec<crate::storage::merkle_dag::ReclaimOwnedRef> = Vec::new();
     let build_res: Result<()> = (|| {
         // P1-4: Global cross-group LWW reconciliation across ALL selected segments BEFORE
         // partitioning into tenant groups, so a tombstone in group `""` (or a migrated tenant)
@@ -4178,7 +4178,7 @@ where
                         {
                             if !partial_winner_keys.contains(&k) {
                                 superseded_refs.extend(
-                                    crate::storage::merkle_dag::span_merkle_refs(&sp),
+                                    crate::storage::merkle_dag::span_reclaim_owned_refs(&sp),
                                 );
                             }
                             return;
