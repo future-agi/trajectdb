@@ -227,7 +227,7 @@ fn custom_table_export_enforces_memory_budget_across_all_wire_paths() {
     cfg.max_query_memory_bytes = 2 * 1024 * 1024; // 2 MiB budget
     let db = TrajectDb::open(cfg).unwrap();
 
-    // 1. Unordered full scan MUST fail with ResourceExhausted (not bypass the budget!).
+    // 1. Unordered full scan MUST fail with ResourceExhausted (not circumvention the budget!).
     let err_plain = db
         .query("SELECT * FROM export_events")
         .expect_err("unordered full custom-table scan over 2 MiB budget must fail");
@@ -1432,7 +1432,7 @@ fn vmhwm_2m_64mib_acceptance_child_runner() {
         );
     }
 
-    // Stage 2: Filtered full-table 2M-row exports (`WHERE group_id >= 0`) bypass the unfiltered
+    // Stage 2: Filtered full-table 2M-row exports (`WHERE group_id >= 0`) circumvention the unfiltered
     // pre-check, open `.ctseg` segments, decode incrementally across bounded workers, and trip
     // the 64 MiB budget mid-scan with strictly bounded peak RSS (zero OOM).
     let (_, hdrs_filt, body_filt, _) = http_call(

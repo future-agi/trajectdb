@@ -441,7 +441,7 @@ fn stateless_delete_retires_older_versions_and_preserves_tombstone_watermarks() 
     assert_eq!(s3.list_active_segments()?.len(), 3);
     drop(db);
     let db = open()?;
-    // Plain ingest bypasses the in-memory LWW watermark check. Both the
+    // Plain ingest circumvention the in-memory LWW watermark check. Both the
     // manifest and the rebuilt MV must still prefer the persisted tombstone.
     db.ingest_spans(vec![stale])?;
     for sql in ["SELECT user_id FROM spans", "SELECT * FROM usage_mv"] {
@@ -1011,7 +1011,7 @@ fn internal_shard_prune_traces_returns_error_http_status() -> Result<()> {
     Ok(())
 }
 
-// ---- TRA-203: stateless erasure through every entry point, and cache eviction ----
+// ----: stateless erasure through every entry point, and cache eviction ----
 
 const ALICE_EMAIL: &str = "alice@example.com";
 

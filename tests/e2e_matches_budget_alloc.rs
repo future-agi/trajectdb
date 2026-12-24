@@ -1,0 +1,131 @@
+//! Acceptance check 3 at the specified scale. This is its own test binary because it
+//! installs a counting `#[global_allocator]`.
+//!
+//! Fixture: 200,000 spans that all contain the term `t`, flushed into 10 segments, then the store
+//! is reopened so the in-memory BM25 index is incomplete and `WHERE MATCHES` takes the exact
+//! fallback. With `max_query_memory_bytes = 4 MiB`,
+//! `SELECT trace_id FROM spans WHERE MATCHES 't' LIMIT 20` must either fail with the
+//! `max_query_memory_bytes budget` error or finish with peak heap growth (measured by the counting
+//! allocator) under 4 MiB. It must never succeed above the budget.
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use trajectdb::query::executor::{exact_matches_spans_decoded, reset_exact_matches_spans_decoded};
+use trajectdb::{DbConfig, Span, SpanId, TraceId, TrajectDb};
+
+struct Count;
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+#[global_allocator]
+static ALLOC: Count = Count;
+unsafe impl GlobalAlloc for Count {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            let n = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK.fetch_max(n, Ordering::Relaxed);
+        }
+        ptr
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+const BUDGET: usize = 4 << 20;
+const SEGMENTS: usize = 10;
+const PER_SEGMENT: usize = 20_000;
+
+fn base_cfg(root: &std::path::Path) -> DbConfig {
+    let mut cfg = DbConfig::new(root);
+    cfg.auto_sketch_embeddings = false;
+    cfg.enable_query_cache = false;
+    // Only the explicit flushes below create segments.
+    cfg.span_memtable_flush_rows = 10_000_000;
+    cfg.span_memtable_flush_bytes = usize::MAX;
+    cfg
+}
+
+#[test]
+fn matches_exact_fallback_stays_within_4mib_budget_at_200k_matching_spans() {
+    let root = std::env::temp_dir().join(format!(
+        "tdb_budget_alloc_{}",
+        SpanId::new_random().to_hex()
+    ));
+    {
+        let db = TrajectDb::open(base_cfg(&root)).unwrap();
+        for seg in 0..SEGMENTS {
+            let spans: Vec<Span> = (0..PER_SEGMENT)
+                .map(|i| {
+                    let n = seg * PER_SEGMENT + i;
+                    Span {
+                        trace_id: TraceId(((n + 1) as u128).to_be_bytes()),
+                        span_id: SpanId(((n + 1) as u64).to_be_bytes()),
+                        name: "budget".into(),
+                        start_ns: 1_760_000_000_000_000_000 + n as u64,
+                        end_ns: 1_760_000_000_000_001_000 + n as u64,
+                        output_text: format!("t row {n}"),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            db.ingest_spans(spans).unwrap();
+            if seg + 1 == SEGMENTS {
+                // One output over the 2 KiB in-memory field cap also marks the index incomplete,
+                // independent of the reopen. It does not contain the term `t`.
+                db.ingest_span(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: "budget".into(),
+                    start_ns: 1_760_000_000_100_000_000,
+                    end_ns: 1_760_000_000_100_001_000,
+                    output_text: "pad ".repeat(700),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            db.flush().unwrap();
+        }
+        let total = db.query("SELECT count() FROM spans").unwrap();
+        assert_eq!(
+            total.rows[0][0].as_i64(),
+            Some((SEGMENTS * PER_SEGMENT + 1) as i64),
+            "fixture must hold 200,000 matching spans plus one long non-matching span"
+        );
+    }
+
+    // Reopen with the 4 MiB budget: the saved `fulltext.tidx` has documents, so the index is
+    // incomplete and MATCHES takes the exact fallback.
+    let mut cfg = base_cfg(&root);
+    cfg.max_query_memory_bytes = BUDGET;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    reset_exact_matches_spans_decoded();
+    let base = LIVE.load(Ordering::Relaxed);
+    PEAK.store(base, Ordering::Relaxed);
+    let res = db.query("SELECT trace_id FROM spans WHERE MATCHES 't' LIMIT 20");
+    let peak_growth = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+    let decoded = exact_matches_spans_decoded();
+    println!("tdb budget: decoded={decoded} peak_growth={peak_growth} ok={}", res.is_ok());
+    assert!(
+        decoded > 0,
+        "the reopened store must take the exact MATCHES fallback (decoded={decoded})"
+    );
+    match res {
+        Ok(rows) => {
+            assert_eq!(rows.rows.len(), 20);
+            assert!(
+                peak_growth < BUDGET,
+                "MATCHES succeeded with peak heap growth {peak_growth} B >= budget {BUDGET} B"
+            );
+        }
+        Err(err) => assert!(
+            err.to_string().contains("max_query_memory_bytes budget"),
+            "MATCHES over budget must fail with the max_query_memory_bytes budget error, got: {err}"
+        ),
+    }
+    drop(db);
+    let _ = fs::remove_dir_all(&root);
+}

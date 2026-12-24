@@ -1,0 +1,224 @@
+//! Inspect Iceberg metadata and the physical Parquet footer independently.
+use std::{fs, path::PathBuf, sync::Arc};
+
+use arrow_schema::DataType;
+use bytes::Bytes;
+use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, basic::Type};
+use trajectdb::{
+    codec::json::{self, JsonValue as J},
+    model::ids::SpanId,
+    storage::{
+        iceberg::{
+            append_iceberg_v2_data_local, append_iceberg_v2_data_object_store,
+            export_iceberg_v2_local, export_iceberg_v2_object_store,
+        },
+        iceberg_catalog::read_iceberg_table_to_rows,
+        object_store::{InMemoryObjectStore, ObjectStore},
+    },
+};
+
+fn temp_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()))
+}
+
+fn fixture() -> (Vec<String>, Vec<Vec<J>>) {
+    let rows = (1..=2150)
+        .map(|i| {
+            vec![
+                J::Int(i),
+                if i <= 2100 { J::Null } else { J::Int(i) },
+                if i == 2101 { J::Float(2.5) } else { J::Int(1) },
+                J::Array(vec![J::Int(i), J::Null]),
+                J::Null,
+            ]
+        })
+        .collect();
+    (
+        ["id", "sparse", "mixed", "arr", "empty"]
+            .map(String::from)
+            .to_vec(),
+        rows,
+    )
+}
+
+fn metadata(data: Vec<u8>) -> J {
+    json::parse(std::str::from_utf8(&data).unwrap()).unwrap()
+}
+
+fn fields(meta: &J) -> &[J] {
+    meta.get("schemas").unwrap().as_array().unwrap()[0]
+        .get("fields")
+        .unwrap()
+        .as_array()
+        .unwrap()
+}
+
+fn assert_schema(meta: &J, data: Vec<u8>) {
+    let fields = fields(meta);
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(data)).unwrap();
+    let footer = reader.parquet_schema();
+    assert_eq!(fields.len(), 5);
+    assert_eq!(footer.num_columns(), 5);
+    for (i, (name, ty)) in [
+        ("long", Type::INT64),
+        ("long", Type::INT64),
+        ("double", Type::DOUBLE),
+        ("list", Type::INT64),
+        ("string", Type::BYTE_ARRAY),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = fields[i].get("type").unwrap();
+        assert_eq!(
+            t.as_str().or_else(|| t.get("type")?.as_str()),
+            Some(name),
+            "field {i}"
+        );
+        assert_eq!(footer.column(i).physical_type(), ty);
+    }
+    let list = fields[3].get("type").unwrap();
+    assert_eq!(list.get("element").unwrap().as_str(), Some("long"));
+    assert_eq!(list.get("element-required"), Some(&J::Bool(false)));
+    assert!(
+        matches!(reader.schema().field(3).data_type(), DataType::List(e) if *e.data_type() == DataType::Int64)
+    );
+    assert_eq!(reader.schema().field(4).data_type(), &DataType::Utf8);
+    assert_eq!(meta.get("last-column-id"), Some(&J::Int(6)));
+
+    let mut ids = std::collections::BTreeSet::new();
+    for (i, field) in footer.root_schema().get_fields().iter().enumerate() {
+        let info = field.get_basic_info();
+        assert!(info.has_id(), "missing id for field {i}");
+        assert_eq!(fields[i].get("id"), Some(&J::Int(info.id().into())));
+        assert!(ids.insert(info.id()));
+    }
+    let element_id = footer.column(3).self_type().get_basic_info().id();
+    assert_eq!(list.get("element-id"), Some(&J::Int(element_id.into())));
+    assert!(ids.insert(element_id));
+    assert_eq!(ids, (1..=6).collect());
+}
+
+#[test]
+fn sparse_mixed_and_list_local() {
+    let dir = temp_dir();
+    let (cols, rows) = fixture();
+    let rep = export_iceberg_v2_local(&dir, "events", &cols, &rows).unwrap();
+    let meta = metadata(fs::read(&rep.metadata_path).unwrap());
+    assert_schema(&meta, fs::read(&rep.data_file_path).unwrap());
+    let append = append_iceberg_v2_data_local(
+        &dir,
+        "events",
+        &cols,
+        &[vec![
+            J::Int(2151),
+            J::Null,
+            J::Int(3),
+            J::Array(vec![]),
+            J::Null,
+        ]],
+    )
+    .unwrap();
+    assert_schema(&meta, fs::read(&append.data_file_path).unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sparse_mixed_and_list_object_store() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::default());
+    let (cols, rows) = fixture();
+    let rep = export_iceberg_v2_object_store(&store, "lake", "events", &cols, &rows).unwrap();
+    let meta = metadata(store.get(&rep.metadata_path).unwrap());
+    assert_schema(&meta, store.get(&rep.data_file_path).unwrap());
+    let append = append_iceberg_v2_data_object_store(
+        &store,
+        "lake",
+        "events",
+        &cols,
+        &[vec![J::Int(2151), J::Null, J::Int(3), J::Null, J::Null]],
+    )
+    .unwrap();
+    assert_schema(&meta, store.get(&append.data_file_path).unwrap());
+}
+
+#[test]
+fn data_fields_have_ids_even_for_primitive_only_tables() {
+    let dir = temp_dir();
+    let rep = export_iceberg_v2_local(&dir, "events", &["id".into()], &[vec![J::Int(1)]]).unwrap();
+    let meta = metadata(fs::read(&rep.metadata_path).unwrap());
+    let data = fs::read(&rep.data_file_path).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(data)).unwrap();
+    let field = reader.parquet_schema().column(0);
+    let info = field.self_type().get_basic_info();
+    assert!(info.has_id());
+    assert_eq!(fields(&meta)[0].get("id"), Some(&J::Int(info.id().into())));
+}
+
+#[test]
+fn reject_incompatible_append_before_writing() {
+    let dir = temp_dir();
+    let cols = ["id".into(), "tags".into()];
+    let rows = [vec![J::Int(1), J::Array(vec![J::Int(1)])]];
+    export_iceberg_v2_local(&dir, "events", &cols, &rows).unwrap();
+    for row in [
+        vec![J::Float(1.5), J::Null],
+        vec![J::Int(2), J::Array(vec![J::String("x".into())])],
+        vec![J::Int(3)],
+    ] {
+        let error = append_iceberg_v2_data_local(&dir, "events", &cols, &[row]).unwrap_err();
+        assert!(error.to_string().contains("Iceberg"), "{error}");
+    }
+    assert!(
+        append_iceberg_v2_data_local(&dir, "events", &["bad".into(), "tags".into()], &rows)
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(dir.join("data")).unwrap().count(), 1);
+    assert!(!dir.join("metadata/v2.metadata.json").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reject_incompatible_append_on_object_store() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::default());
+    let cols = ["id".into()];
+    export_iceberg_v2_object_store(&store, "lake", "events", &cols, &[vec![J::Int(1)]]).unwrap();
+    let error = append_iceberg_v2_data_object_store(
+        &store,
+        "lake",
+        "events",
+        &cols,
+        &[vec![J::Bool(true)]],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Iceberg"), "{error}");
+    assert_eq!(store.list("lake/iceberg/events/data/").unwrap().len(), 1);
+}
+
+#[test]
+fn primitive_round_trip_control() {
+    let dir = temp_dir();
+    let cols = ["trace_id".into(), "cost".into()];
+    let rows = [
+        vec![J::String("a".into()), J::Float(0.125)],
+        vec![J::String("b".into()), J::Float(0.25)],
+    ];
+    let rep = export_iceberg_v2_local(&dir, "events", &cols, &rows).unwrap();
+    let meta = metadata(fs::read(&rep.metadata_path).unwrap());
+    let data = fs::read(&rep.data_file_path).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(data)).unwrap();
+    for (i, (name, ty)) in [("string", DataType::Utf8), ("double", DataType::Float64)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(fields(&meta)[i].get("type").unwrap().as_str(), Some(name));
+        assert_eq!(reader.schema().field(i).data_type(), &ty);
+    }
+    let (_, read) = read_iceberg_table_to_rows(&rep.table_location, &dir, None, None).unwrap();
+    assert_eq!(read.len(), 2);
+    for (row, expected) in read.iter().zip(rows.iter()) {
+        assert_eq!(row.get("trace_id"), Some(&expected[0]));
+        assert_eq!(row.get("cost"), Some(&expected[1]));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

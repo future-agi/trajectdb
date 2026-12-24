@@ -526,7 +526,7 @@ fn null_literal_policy_never_matches_missing_or_null_project() -> Result<()> {
     }
 
     for pass in ["memtable", "flushed"] {
-        // Under fail-closed NULL RLS semantics (`TRA-226`), a policy value of 'NULL' or 'null'
+        // Under fail-closed NULL RLS semantics, a policy value of 'NULL' or 'null'
         // denies all rows (missing, JSON null, and literal strings) identically across spans and
         // every trace-linked table, while superuser positive control sees all 4 rows.
         for role in ["null_upper_reader", "null_lower_reader"] {

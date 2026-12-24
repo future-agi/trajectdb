@@ -1,0 +1,227 @@
+//! A follower is down while the leader deletes a memory and compacts its evaluation
+//! store and Raft log. The restarted follower installs a snapshot, then receives a correction
+//! stamped earlier than its local installation clock and a stale write.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use trajectdb::cluster::multi_raft::{
+    MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+};
+use trajectdb::cluster::raft::RaftRole;
+use trajectdb::memory::MemoryRecord;
+use trajectdb::{DbConfig, SpanId, TrajectDb};
+
+fn temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_keyed_snapshot_{}",
+        SpanId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn open_db(base: &Path, node_id: u64) -> Arc<TrajectDb> {
+    let mut cfg = DbConfig::new(base.join(format!("db_{node_id}")));
+    cfg.node_id = format!("node-{node_id}-shard-0");
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    Arc::new(TrajectDb::open(cfg).expect("open shard db"))
+}
+
+fn node_config(node_id: u64, addr: &str, base: &Path) -> MultiRaftNodeConfig {
+    let mut cfg = MultiRaftNodeConfig::new(node_id, addr, base.join(format!("node_{node_id}")));
+    cfg.heartbeat_ms = 35;
+    cfg.election_timeout_ms = 260;
+    cfg.snapshot_threshold = 0;
+    cfg
+}
+
+fn peer_map_for(nodes: &[Arc<MultiRaftClusterNode>], self_id: u64) -> HashMap<u64, String> {
+    nodes
+        .iter()
+        .filter(|n| n.node_id() != self_id)
+        .map(|n| (n.node_id(), n.addr().to_string()))
+        .collect()
+}
+
+fn wait_until<F>(timeout: Duration, desc: &str, mut cond: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for condition: {desc}");
+}
+
+fn wait_for_leader(nodes: &[Arc<MultiRaftClusterNode>]) -> usize {
+    let mut leader = None;
+    wait_until(Duration::from_secs(6), "shard 0 leader commits its no-op", || {
+        leader = nodes.iter().position(|n| {
+            n.shard_status(0)
+                .is_ok_and(|st| st.role == RaftRole::Leader && st.commit_index >= 1)
+        });
+        leader.is_some()
+    });
+    leader.expect("shard 0 leader")
+}
+
+fn memory(id: &str, version: u64, content: &str) -> MemoryRecord {
+    let raw = format!(
+        r#"{{"memory_id":"{id}","user_id":"{id}","valid_from_ns":1,"recorded_ns":{version},"content":"{content}"}}"#
+    );
+    MemoryRecord::from_json(&trajectdb::codec::json::parse(&raw).expect("memory json"))
+        .expect("memory record")
+}
+
+/// Memory contents ordered by `memory_id`.
+fn contents(db: &TrajectDb) -> Vec<String> {
+    let mut rows: Vec<(String, String)> = db
+        .query("SELECT memory_id, content FROM memories")
+        .expect("query memories")
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row[0].as_str().expect("memory_id").to_owned(),
+                row[1].as_str().expect("content").to_owned(),
+            )
+        })
+        .collect();
+    rows.sort();
+    rows.into_iter().map(|(_, content)| content).collect()
+}
+
+#[test]
+fn keyed_snapshot_preserves_deletion_and_version() {
+    let dir = temp_dir();
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        nodes.push(
+            MultiRaftClusterNode::spawn(node_config(node_id, "127.0.0.1:0", &dir))
+                .expect("spawn node"),
+        );
+    }
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let db = open_db(&dir, node.node_id());
+        node.add_shard(0, peer_map_for(&nodes, node.node_id()), db.clone(), None)
+            .expect("add shard 0");
+        dbs.push(db);
+    }
+    let leader_idx = wait_for_leader(&nodes);
+    let mut replicas = HashMap::new();
+    replicas.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", n.addr()),
+                    n.addr().to_string(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+
+    // Every replica starts with the same two rows at version 100.
+    for db in &dbs {
+        db.put_memory(memory("a", 100, "removed")).expect("put a");
+        db.put_memory(memory("b", 100, "original")).expect("put b");
+        assert_eq!(contents(db), ["removed", "original"]);
+    }
+
+    // The follower is down while the leader deletes `a`.
+    let lag_idx = (leader_idx + 1) % 3;
+    let lag_node_id = nodes[lag_idx].node_id();
+    let lag_addr = nodes[lag_idx].addr().to_string();
+    let lag_peers = peer_map_for(&nodes, lag_node_id);
+    nodes[lag_idx].stop();
+    drop(dbs.remove(lag_idx));
+    let deleted = router
+        .propose_delete_by_filter_quorum(0, None, Some("a".into()), None, Duration::from_secs(5))
+        .expect("replicated user delete");
+    wait_until(
+        Duration::from_secs(5),
+        "remaining replicas apply the delete",
+        || {
+            nodes.iter().enumerate().all(|(i, n)| {
+                i == lag_idx
+                    || n.shard_status(0)
+                        .is_ok_and(|st| st.last_applied >= deleted.index)
+            }) && dbs.iter().all(|db| contents(db) == ["original"])
+        },
+    );
+
+    // Compact the evaluation store files, then the Raft log of either possible leader, so the
+    // follower can only learn about the delete from a snapshot.
+    for db in &dbs {
+        db.vacuum().expect("vacuum");
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        if i != lag_idx {
+            node.force_compact_snapshot(0).expect("compact snapshot");
+        }
+    }
+
+    // Restart the follower on its old address with its old data.
+    let restart_cfg = node_config(lag_node_id, &lag_addr, &dir);
+    let mut spawned = None;
+    for _ in 0..20 {
+        match MultiRaftClusterNode::spawn(restart_cfg.clone()) {
+            Ok(n) => {
+                spawned = Some(n);
+                break;
+            }
+            Err(_) => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    let restarted = spawned.expect("restart lagging follower");
+    let restarted_db = open_db(&dir, lag_node_id);
+    restarted
+        .add_shard(0, lag_peers, restarted_db.clone(), None)
+        .expect("re-attach shard 0");
+    wait_until(
+        Duration::from_secs(15),
+        "follower installs the snapshot and drops the deleted memory",
+        || {
+            restarted
+                .shard_status(0)
+                .is_ok_and(|st| st.snapshot_index >= deleted.index)
+                && contents(&restarted_db) == ["original"]
+        },
+    );
+
+    // The installed row keeps the leader's version: a correction stamped before the install
+    // clock wins on every replica, and an older write loses on every replica.
+    dbs.push(restarted_db);
+    for (version, content) in [(101, "corrected"), (99, "stale")] {
+        for db in &dbs {
+            db.put_memory(memory("b", version, content)).expect("put b");
+        }
+    }
+    for db in &dbs {
+        assert_eq!(contents(db), ["corrected"]);
+    }
+
+    restarted.stop();
+    for (i, n) in nodes.iter().enumerate() {
+        if i != lag_idx {
+            n.stop();
+        }
+    }
+    drop(dbs);
+    let _ = fs::remove_dir_all(&dir);
+}
