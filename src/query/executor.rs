@@ -5025,6 +5025,23 @@ fn enforce_statement_privileges(
     Ok(())
 }
 
+/// Return `true` if creating a custom table named `name` in `default` collides with an existing
+/// incremental materialized view. Matching an MV's own name (`by_name`) always collides
+/// (case-insensitively); matching only a `TO <target>` name (`by_target`) collides only when that
+/// custom table does not already exist in `default` (so `CREATE TABLE IF NOT EXISTS <target>` on
+/// an existing `TO <target>` custom table follows normal custom-table idempotency and ownership
+/// rules).
+fn has_default_incremental_mv_collision(db: &TrajectDb, name: &str) -> Result<bool> {
+    let (matches_name, matches_target) = db.mv_catalog().has_mv_name_or_target_ci(name)?;
+    if matches_name {
+        return Ok(true);
+    }
+    if matches_target {
+        return Ok(!db.custom_tables().table_exists_in_database_ci(name, "default")?);
+    }
+    Ok(false)
+}
+
 /// Pre-validate RBAC privileges and CREATE ownership conflicts before a Multi-Raft
 /// leader proposes `ExecuteDdl` or a SQL `ApplyLocalHttpWrite` to the Raft log.
 pub(crate) fn pre_check_ddl_authorization_at_level(
@@ -5032,6 +5049,7 @@ pub(crate) fn pre_check_ddl_authorization_at_level(
     stmt: &Statement,
     active_role: Option<&str>,
     apply_level: u32,
+    default_database: Option<&str>,
 ) -> Result<()> {
     enforce_statement_privileges(db, stmt, active_role)?;
     let caller = resolve_caller_identity(db, active_role)?;
@@ -5052,7 +5070,8 @@ pub(crate) fn pre_check_ddl_authorization_at_level(
             if_not_exists,
             ..
         } => {
-            let db_name = database.as_deref().unwrap_or("default");
+            let effective_db = database.as_deref().or(default_database);
+            let db_name = effective_db.unwrap_or("default");
             let table_lower = name.to_ascii_lowercase();
             let enforce_default_collision = db_name.eq_ignore_ascii_case("default")
                 && apply_level >= crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
@@ -5103,7 +5122,7 @@ pub(crate) fn pre_check_ddl_authorization_at_level(
                         "table '{name}' already exists"
                     )));
                 }
-                let has_incremental_mv = db.mv_catalog().get_mv(name)?.is_some();
+                let has_incremental_mv = has_default_incremental_mv_collision(db, name)?;
                 if has_stored_view || has_incremental_mv {
                     if let Some(ref rname) = non_admin_role_name {
                         return Err(DbError::PermissionDenied(format!(
@@ -5120,7 +5139,7 @@ pub(crate) fn pre_check_ddl_authorization_at_level(
             }
             db.custom_tables().check_create_owner_precheck(
                 name,
-                database.as_deref(),
+                effective_db,
                 *if_not_exists,
                 requested_role,
                 requested_tenant,
@@ -9518,7 +9537,7 @@ fn execute_statement_inner_body(
                         "table '{name}' already exists"
                     )));
                 }
-                let has_incremental_mv = db.mv_catalog().get_mv(&name)?.is_some();
+                let has_incremental_mv = has_default_incremental_mv_collision(db, &name)?;
                 if has_stored_view || has_incremental_mv {
                     if let Some(ref rname) = non_admin_role_name {
                         return Err(DbError::PermissionDenied(format!(
@@ -147182,24 +147201,108 @@ mod tests {
             "CREATE TABLE without IF NOT EXISTS on existing view must fail"
         );
 
-        // ClickHouse incremental MV collision: IF NOT EXISTS is a no-op and plain CREATE errors.
+        // ClickHouse incremental MV collision (including case-insensitive names):
+        // IF NOT EXISTS is a no-op and plain CREATE errors.
         db.query(
-            "CREATE MATERIALIZED VIEW spans_inc_mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+            "CREATE MATERIALIZED VIEW Spans_Inc_Mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
         )
         .unwrap();
         db.query("CREATE TABLE IF NOT EXISTS spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
             .unwrap();
+        db.query("CREATE TABLE IF NOT EXISTS SPANS_INC_MV (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+            .unwrap();
         assert!(
             db.custom_tables().resolve_table_name("spans_inc_mv").is_none(),
-            "CREATE TABLE IF NOT EXISTS must not shadow incremental MV 'spans_inc_mv'"
+            "CREATE TABLE IF NOT EXISTS must not shadow incremental MV 'Spans_Inc_Mv' regardless of case"
         );
         assert!(
             db.query("CREATE TABLE spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
                 .is_err(),
-            "CREATE TABLE without IF NOT EXISTS on existing incremental MV must fail"
+            "CREATE TABLE without IF NOT EXISTS on existing incremental MV (lowercase) must fail"
+        );
+        assert!(
+            db.query("CREATE TABLE SPANS_INC_MV (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+                .is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing incremental MV (uppercase) must fail"
         );
 
-        // Leader pre-proposal check matches apply level 3 and preserves level 2 compatibility.
+        // `TO <target>` custom table already exists in `default`: a non-admin with table grant
+        // running `CREATE TABLE IF NOT EXISTS agg_tgt` must succeed (by_target-only match on an
+        // existing custom table is NOT an MV shadow conflict), while shadowing the MV's own name
+        // (even with different casing) must still be denied.
+        db.query(
+            "CREATE TABLE agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_to_agg_tgt TO agg_tgt AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "agg_writer".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: ["agg_tgt".to_string()].into_iter().collect(),
+            api_key: None,
+            created_ns: 0,
+        })
+        .unwrap();
+        let agg_if_not_exists = crate::query::parser::parse_query(
+            "CREATE TABLE IF NOT EXISTS AGG_TGT (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+        )
+        .unwrap();
+        assert!(
+            pre_check_ddl_authorization_at_level(
+                &db,
+                &agg_if_not_exists,
+                Some("agg_writer"),
+                crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                None,
+            )
+            .is_ok(),
+            "non-admin leader pre-check for CREATE TABLE IF NOT EXISTS on existing TO target custom table must succeed"
+        );
+        db.query_as_role(
+            "CREATE TABLE IF NOT EXISTS agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+            Some("agg_writer"),
+        )
+        .expect("non-admin CREATE TABLE IF NOT EXISTS on existing TO target custom table must succeed");
+        db.query_as_role(
+            "CREATE TABLE IF NOT EXISTS AGG_TGT (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+            Some("agg_writer"),
+        )
+        .expect("non-admin case-variant CREATE TABLE IF NOT EXISTS on existing TO target custom table must succeed");
+        let shadow_mv_by_role = crate::query::parser::parse_query(
+            "CREATE TABLE IF NOT EXISTS MV_TO_AGG_TGT (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                pre_check_ddl_authorization_at_level(
+                    &db,
+                    &shadow_mv_by_role,
+                    Some("agg_writer"),
+                    crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                    None,
+                ),
+                Err(DbError::PermissionDenied(_))
+            ),
+            "non-admin pre-check must reject shadowing an incremental MV name regardless of case"
+        );
+        assert!(
+            matches!(
+                db.query_as_role(
+                    "CREATE TABLE IF NOT EXISTS MV_TO_AGG_TGT (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
+                    Some("agg_writer"),
+                ),
+                Err(DbError::PermissionDenied(_))
+            ),
+            "non-admin apply must reject shadowing an incremental MV name regardless of case"
+        );
+
+        // Leader pre-proposal check matches apply level 3, preserves level 2 compatibility, and
+        // honors explicit non-default database context.
         let plain_custom_stmt = crate::query::parser::parse_query(
             "CREATE TABLE orders (id Int64, v String) ENGINE = MergeTree ORDER BY id",
         )
@@ -147210,6 +147313,7 @@ mod tests {
                 &plain_custom_stmt,
                 None,
                 crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                None,
             )
             .is_err(),
             "leader pre-check at level 3 must reject custom table collision with relational table"
@@ -147220,6 +147324,7 @@ mod tests {
                 &plain_custom_stmt,
                 None,
                 crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD - 1,
+                None,
             )
             .is_ok(),
             "leader pre-check below level 3 must keep level-2 rolling-upgrade compatibility"
@@ -147234,9 +147339,21 @@ mod tests {
                 &inc_mv_stmt,
                 None,
                 crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                None,
             )
             .is_err(),
-            "leader pre-check at level 3 must reject custom table collision with incremental MV"
+            "leader pre-check at level 3 must reject custom table collision with incremental MV (case-insensitive)"
+        );
+        assert!(
+            pre_check_ddl_authorization_at_level(
+                &db,
+                &inc_mv_stmt,
+                None,
+                crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                Some("analytics"),
+            )
+            .is_ok(),
+            "leader pre-check with explicit non-default database must not collide with default-database incremental MV"
         );
 
         // Level-2 replicated apply preserves pre-level-3 rolling-upgrade semantics while level-3
