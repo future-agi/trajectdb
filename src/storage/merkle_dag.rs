@@ -6374,6 +6374,29 @@ fn discover_max_remote_pack_id(
     Ok((max_id, existing_tidx_keys))
 }
 
+/// Compute the sibling path for the remote published watermark file outside `chunks/` so
+/// `chunks/` stays strictly restricted to known pack/log/marker files (`LocalRepack`, `VACUUM`,
+/// GDPR purge, and rollback compatibility). For `<data_dir>/chunks` this resolves to
+/// `<data_dir>/remote_published_watermark.meta`; for standalone non-`chunks` test directories
+/// such as `<base>/writer` and `<base>/reader` it scopes the sibling filename by directory name
+/// so adjacent stores under the same parent never share a watermark file.
+fn remote_published_watermark_path(dir: &Path) -> PathBuf {
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("chunks");
+    let file_name = if dir_name == "chunks" {
+        REMOTE_PUBLISHED_WATERMARK_FILE.to_string()
+    } else {
+        format!(".{dir_name}.{REMOTE_PUBLISHED_WATERMARK_FILE}")
+    };
+    match dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
 fn write_remote_published_watermark(
     dir: &Path,
     prefix: &str,
@@ -6385,12 +6408,12 @@ fn write_remote_published_watermark(
     let body = format!(
         "version=1\nprefix={prefix}\npack_id={pack_id}\npack_offset={pack_offset}\ndag_offset={dag_offset}\nlast_remote_pack_id={last_remote_pack_id}\n"
     );
-    let tmp_name = format!(
-        "{REMOTE_PUBLISHED_WATERMARK_FILE}.tmp.{}",
-        std::process::id()
-    );
-    let tmp_path = dir.join(tmp_name);
-    let final_path = dir.join(REMOTE_PUBLISHED_WATERMARK_FILE);
+    let final_path = remote_published_watermark_path(dir);
+    let final_name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(REMOTE_PUBLISHED_WATERMARK_FILE);
+    let tmp_path = final_path.with_file_name(format!("{final_name}.tmp.{}", std::process::id()));
     {
         let mut f = OpenOptions::new()
             .create(true)
@@ -6401,12 +6424,16 @@ fn write_remote_published_watermark(
         f.sync_all()?;
     }
     fs::rename(&tmp_path, &final_path)?;
-    crate::storage::kernel_io::sync_dir(dir)?;
+    if let Some(parent) = final_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        crate::storage::kernel_io::sync_dir(parent)?;
+    }
     Ok(())
 }
 
 fn read_remote_published_watermark(dir: &Path, expected_prefix: &str) -> Option<(u32, u64, u64, u32)> {
-    let path = dir.join(REMOTE_PUBLISHED_WATERMARK_FILE);
+    let path = remote_published_watermark_path(dir);
     let text = fs::read_to_string(path).ok()?;
     let mut version = None;
     let mut prefix = None;
@@ -6436,9 +6463,19 @@ fn read_remote_published_watermark(dir: &Path, expected_prefix: &str) -> Option<
 }
 
 fn remove_remote_published_watermark(dir: &Path) {
-    let path = dir.join(REMOTE_PUBLISHED_WATERMARK_FILE);
+    let path = remote_published_watermark_path(dir);
     if path.exists() {
-        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(&path);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = crate::storage::kernel_io::sync_dir(parent);
+        }
+    }
+    // Also remove any legacy in-dir watermark file if present from a prior dev build.
+    let legacy = dir.join(REMOTE_PUBLISHED_WATERMARK_FILE);
+    if legacy != path && legacy.exists() {
+        let _ = fs::remove_file(&legacy);
         let _ = crate::storage::kernel_io::sync_dir(dir);
     }
 }
@@ -6827,33 +6864,21 @@ impl PendingRemoteMerkleBatch {
                 let tpak_key = remote_pack_key(&self.prefix, pack.pack_id);
                 let tidx_key = remote_pack_tidx_key(&self.prefix, pack.pack_id);
                 puts_issued_total.fetch_add(1, Ordering::Relaxed);
-                let mut tpak_ready = put_if_none_match_with_retry(&tpak_key, &pack.tpak_bytes)?;
-                let mut created_tpak_this_call = tpak_ready;
-                if !tpak_ready {
-                    // Across flushes, if an earlier flush committed `.tpak` before failing on
-                    // `.tidx` (and could not delete the uncommitted `.tpak`), reuse the identical
-                    // `.tpak` when no `.tidx` exists yet instead of leaving a half-pack orphan.
-                    if !self.store.exists(&tidx_key).unwrap_or(true)
-                        && let Ok(existing) = self.store.get(&tpak_key)
-                        && existing == pack.tpak_bytes
-                    {
-                        tpak_ready = true;
-                        created_tpak_this_call = false;
-                    }
-                }
-                if tpak_ready {
+                let created_tpak = put_if_none_match_with_retry(&tpak_key, &pack.tpak_bytes)?;
+                if created_tpak {
                     puts_issued_total.fetch_add(1, Ordering::Relaxed);
                     match put_if_none_match_with_retry(&tidx_key, &pack.tidx_bytes) {
                         Ok(true) => return Ok(()),
                         Ok(false) => {
-                            if created_tpak_this_call {
-                                let _ = self.store.delete(&tpak_key);
-                            }
+                            // `Ok(false)` means `tidx_key` already exists in object storage; NEVER
+                            // delete `tpak_key` here because a live `.tidx` may reference it.
                         }
                         Err(e) => {
-                            // Clean up uncommitted `.tpak` best-effort so the next flush does not
-                            // leave an unreferenced half-pack behind if it picks a new pack ID.
-                            if created_tpak_this_call {
+                            // Clean up our uncommitted `.tpak` ONLY when `tidx_key` is confirmed
+                            // absent (`Ok(false)`). If `exists(&tidx_key)` returns `Ok(true)` or
+                            // `Err(_)` (ambiguous), keep `tpak_key` intact so a committed `.tidx`
+                            // is never orphaned.
+                            if matches!(self.store.exists(&tidx_key), Ok(false)) {
                                 let _ = self.store.delete(&tpak_key);
                             }
                             return Err(e);

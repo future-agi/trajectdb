@@ -258,7 +258,12 @@ fn tra276_rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
         ),
         (
             "mv_nested_attr",
-            "SELECT coalesce(attributes['team'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "SELECT coalesce(attributes['a']['b'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "arrayelement",
+        ),
+        (
+            "mv_arrow_json_path",
+            "SELECT coalesce(attributes->'a'->'b', 'none') AS b, countState() AS c FROM spans GROUP BY b",
             "attributes",
         ),
         (
@@ -314,6 +319,13 @@ fn tra276_rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
         );
     }
 
+    // Positive control: single-level bracket subscript inside `coalesce` is computed per row.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_coalesce_attr TO mv_coalesce_attr_t \
+         AS SELECT coalesce(attributes['team'], 'none') AS b, countState() AS c \
+         FROM spans GROUP BY b",
+    )
+    .expect("single-level attributes['team'] inside coalesce() must create");
     // Positive control: an `if` on one comparison and `+ - * /` arithmetic are computed per row.
     db.query(
         "CREATE MATERIALIZED VIEW mv_if TO mv_if_t \
@@ -509,7 +521,12 @@ fn migrations_dir_refuses_every_view_body_the_query_path_refuses() {
         ),
         (
             "mv_nested_attr",
-            "SELECT coalesce(attributes['team'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "SELECT coalesce(attributes['a']['b'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "arrayelement",
+        ),
+        (
+            "mv_arrow_json_path",
+            "SELECT coalesce(attributes->'a'->'b', 'none') AS b, countState() AS c FROM spans GROUP BY b",
             "attributes",
         ),
         (
@@ -980,7 +997,11 @@ fn incremental_mv_rejects_unevaluable_where_and_if_conditions() {
         ),
         (
             "mv_bad_nested_attr_fn",
-            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['score']) > 0.5 GROUP BY model",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['a']['b']) > 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_arrow_json_path",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes->'a'->'b') > 0.5 GROUP BY model",
         ),
         (
             "mv_bad_cast_attr",

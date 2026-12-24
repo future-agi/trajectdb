@@ -97942,7 +97942,10 @@ fn try_multi_seg_q17_early_probe(
     Ok(Some((rows, pgm_skipped_atomic.load(AtomicOrdering::Relaxed))))
 }
 
-fn run_q04_pass2_dedup(parts_ref: &RadixPartChunks<i64>, num_parts: usize) -> Result<u64> {
+fn run_ungrouped_count_distinct_int_pass2(
+    parts_ref: &RadixPartChunks<i64>,
+    num_parts: usize,
+) -> Result<u64> {
     let p2_workers = ct_worker_count().min(num_parts).max(1);
     let next_p = AtomicUsize::new(0);
     let next_p_ref = &next_p;
@@ -98161,7 +98164,7 @@ fn execute_multi_seg_ungrouped_count_distinct_int(
     }
 
     // Pass 2 (100% LOCK-FREE!): steal `0..num_parts`, reuse ONE L2-resident `FlatI64Set` per worker!
-    let total = run_q04_pass2_dedup(parts_ref, num_parts)?;
+    let total = run_ungrouped_count_distinct_int_pass2(parts_ref, num_parts)?;
     let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
     if !ct_int_expr_legacy() {
         note_ct_sota_fast_path_hit();
@@ -148023,7 +148026,7 @@ mod tests {
     }
 
     #[test]
-    fn test_q04_pass2_observes_cancel_deadline_and_keyed_hash_spread() {
+    fn test_ungrouped_count_distinct_int_pass2_observes_cancel_deadline_and_keyed_hash_spread() {
         // 1. Keyed per-process `ct_mul_hash_u64` spreads the unkeyed Fibonacci collision family
         //    across top-byte radix partitions rather than collapsing every key into partition 0.
         const INV_FIB: u64 = 0xF1DE_83E1_9937_733D;
@@ -148060,7 +148063,8 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
             );
             let _scope = enter_ct_query_budget(Some(budget));
-            let total = run_q04_pass2_dedup(&parts, 64).expect("uncancelled pass 2 must succeed");
+            let total = run_ungrouped_count_distinct_int_pass2(&parts, 64)
+                .expect("uncancelled pass 2 must succeed");
             assert_eq!(total, 4_096);
         }
 
@@ -148070,7 +148074,8 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(true));
             let budget = CtQueryBudget::new(None, cancel, 0, Arc::new(AtomicUsize::new(0)));
             let _scope = enter_ct_query_budget(Some(budget));
-            let err = run_q04_pass2_dedup(&parts, 64).expect_err("cancelled pass 2 must abort");
+            let err = run_ungrouped_count_distinct_int_pass2(&parts, 64)
+                .expect_err("cancelled pass 2 must abort");
             assert!(
                 matches!(err, DbError::QueryCancelled(_)),
                 "expected QueryCancelled, got {err:?}"
@@ -148095,7 +148100,8 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
             );
             let _scope = enter_ct_query_budget(Some(budget));
-            let err = run_q04_pass2_dedup(&parts, 64).expect_err("expired pass 2 must time out");
+            let err = run_ungrouped_count_distinct_int_pass2(&parts, 64)
+                .expect_err("expired pass 2 must time out");
             assert!(
                 matches!(err, DbError::Timeout(_)),
                 "expected Timeout, got {err:?}"

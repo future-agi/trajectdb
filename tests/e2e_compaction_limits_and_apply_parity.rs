@@ -393,6 +393,10 @@ fn e2e_compaction_multiraft_replicas_with_different_index_sizes_do_not_diverge()
     } else {
         // Emptier node 2 or 3 leads: proposal succeeds and EVERY replica (including full node 1)
         // must store the edge identically!
+        let before_mem: Vec<usize> = dbs
+            .iter()
+            .map(|db| db.compaction_index_mem_stats().expect("mem stats before").0)
+            .collect();
         let (idx, term, n) = leader_group
             .propose_cmd_local(big_cmd, None)
             .expect("emptier leader propose ok")
@@ -408,27 +412,31 @@ fn e2e_compaction_multiraft_replicas_with_different_index_sizes_do_not_diverge()
             assert!(Instant::now() < wait_dl, "wait apply big_cmd");
             std::thread::sleep(Duration::from_millis(20));
         }
-        // Verify ALL 3 replicas stored the edge via HTTP rehydrate or compaction analyze!
-        for (i, db) in dbs.iter().enumerate() {
-            let req = HttpRequest {
-                method: "POST".into(),
-                path: "/api/v1/compaction/analyze".into(),
-                query: String::new(),
-                headers: HashMap::new(),
-                body: br#"{"trace_id":"replicated-big-parity","tenant_id":"tenant-pre"}"#.to_vec(),
-            };
-            let resp = handle_request(db, &req);
-            assert_eq!(
-                resp.status, 200,
-                "replica {i} must store replicated compaction edge identically regardless of local index size; body={}",
-                String::from_utf8_lossy(&resp.body)
-            );
-            let body_s = String::from_utf8_lossy(&resp.body);
-            assert!(
-                body_s.contains("20000") || body_s.contains("edge_count"),
-                "replica {i} missing stored compaction edge: {body_s}"
-            );
-        }
+        // Verify ALL 3 replicas stored the 20,000-turn edge identically (same index memory growth,
+        // and full node 0 stored it even above its local cap rather than rejecting at apply!).
+        let deltas: Vec<usize> = dbs
+            .iter()
+            .enumerate()
+            .map(|(i, db)| {
+                let (after, _, _) = db.compaction_index_mem_stats().expect("mem stats after");
+                let delta = after.saturating_sub(before_mem[i]);
+                assert!(
+                    delta >= 2 * 1024 * 1024,
+                    "replica {i} must store replicated 20k-turn compaction edge regardless of local index size (before={}, after={}, delta={delta})",
+                    before_mem[i],
+                    after
+                );
+                delta
+            })
+            .collect();
+        assert_eq!(
+            deltas[0], deltas[1],
+            "replica 0 (full) and replica 1 must record identical index growth: {deltas:?}"
+        );
+        assert_eq!(
+            deltas[1], deltas[2],
+            "replica 1 and replica 2 must record identical index growth: {deltas:?}"
+        );
         let _ = rep_cmd;
     }
 

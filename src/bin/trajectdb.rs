@@ -1637,6 +1637,8 @@ fn print_serve_usage() {
            --copy-allowed-dir DIR               Server root for backup/tape/PITR (default: <data_dir>/backups), COPY/Iceberg (default: <data_dir>/exports) and DLPack rings (default: <data_dir>/dlpack; e.g. /dev/shm for shared-memory rings). Overrides TRAJECTDB_COPY_ALLOWED_DIR on this start.\n\
            --dictionary-allowed-file-dirs DIRS  Allowlist directories for admin FILE(...) dictionaries on standalone (non-Multi-Raft) servers (repeatable or comma-separated; unset disables new FILE dictionary creation; refused when Multi-Raft is enabled because file paths are node-local; env: TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS)\n\
            --cors-allow-origin ORIGIN           Explicit CORS allowlist origin(s) (repeatable or comma-separated, '*' forbidden; env: TRAJECTDB_CORS_ALLOW_ORIGINS)\n\
+           --compaction-index-max-mb N          Total compaction edge index memory budget in MiB (env: TRAJECTDB_COMPACTION_INDEX_MAX_MB)\n\
+           --compaction-index-per-tenant-max-mb N  Per-tenant compaction edge index memory budget in MiB (env: TRAJECTDB_COMPACTION_INDEX_PER_TENANT_MAX_MB)\n\
            --run-crypto-post                    Run FIPS 140-3 style 11-engine Crypto POST on startup (env: TRAJECTDB_RUN_CRYPTO_POST)\n\
            --disable-query-cache                Disable the SQL query result cache (env: TRAJECTDB_DISABLE_QUERY_CACHE)\n\
            --iceberg-refresh-interval-secs N    Scheduled Iceberg v2 incremental refresh interval in seconds (env: TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS)\n\

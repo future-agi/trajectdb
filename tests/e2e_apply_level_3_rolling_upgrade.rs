@@ -244,6 +244,16 @@ fn e2e_apply_level_3_rolling_upgrade_parity_and_adoption() {
     );
     wait_all_applied(&nodes, idx, Duration::from_secs(10));
     for (i, db) in dbs.iter().flatten().enumerate() {
+        let mv_def = db
+            .mv_catalog()
+            .get_mv("mv_map_l2_v")
+            .expect("get mv_map_l2_v")
+            .expect("mv_map_l2_v exists");
+        assert!(
+            mv_def.map_col_defaults.is_empty(),
+            "node {i}: CREATE MATERIALIZED VIEW at apply level 2 must leave map_col_defaults empty for v1.13.2 parity, got {:?}",
+            mv_def.map_col_defaults
+        );
         let qr = db
             .query("SELECT r, countMerge(c) AS cnt FROM mv_map_l2_v GROUP BY r ORDER BY r")
             .expect("query mv_map_l2_v");
@@ -385,6 +395,16 @@ fn e2e_apply_level_3_rolling_upgrade_parity_and_adoption() {
     );
     wait_all_applied(&nodes, idx, Duration::from_secs(10));
     for (i, db) in dbs.iter().flatten().enumerate() {
+        let mv_def = db
+            .mv_catalog()
+            .get_mv("mv_map_l3_v")
+            .expect("get mv_map_l3_v")
+            .expect("mv_map_l3_v exists");
+        assert_eq!(
+            mv_def.map_col_defaults.get("metadata"),
+            Some(&JsonValue::String(String::new())),
+            "node {i}: CREATE MATERIALIZED VIEW at apply level 3 must record map_col_defaults"
+        );
         let qr = db
             .query("SELECT r, countMerge(c) AS cnt FROM mv_map_l3_v GROUP BY r ORDER BY r")
             .expect("query mv_map_l3_v");

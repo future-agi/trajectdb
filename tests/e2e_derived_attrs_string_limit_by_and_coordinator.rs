@@ -179,6 +179,8 @@ fn e2e_coordinator_two_shards_derived_json_paths_and_alias_filters() {
     for db in [&db0, &db1] {
         db.query("CREATE TABLE ev (id Int64, payload String, name String) ENGINE = MergeTree ORDER BY id")
             .expect("create ev on shard");
+        db.query("CREATE TABLE ev_nested (id Int64, payload String, name String) ENGINE = MergeTree ORDER BY id")
+            .expect("create ev_nested on shard");
     }
     db0.query(
         r#"INSERT INTO ev VALUES (1, '{"name":"json_ann","status":"ok","user":{"name":"u_ann"}}', 'col_ann')"#,
@@ -188,6 +190,14 @@ fn e2e_coordinator_two_shards_derived_json_paths_and_alias_filters() {
         r#"INSERT INTO ev VALUES (2, '{"name":"json_bob","status":"err","user":{"name":"u_bob"}}', 'col_bob')"#,
     )
     .expect("insert shard 1");
+    db0.query(
+        r#"INSERT INTO ev_nested VALUES (1, '{"name":{"first":"f_ann"}}', '{"first":"wrong_ann"}')"#,
+    )
+    .expect("insert ev_nested shard 0");
+    db1.query(
+        r#"INSERT INTO ev_nested VALUES (2, '{"name":{"first":"f_bob"}}', '{"first":"wrong_bob"}')"#,
+    )
+    .expect("insert ev_nested shard 1");
 
     let s0 = spawn_server(db0, "127.0.0.1:0", 4).expect("spawn shard 0");
     let s1 = spawn_server(db1, "127.0.0.1:0", 4).expect("spawn shard 1");
@@ -259,6 +269,22 @@ fn e2e_coordinator_two_shards_derived_json_paths_and_alias_filters() {
             (JsonValue::Int(2), JsonValue::String("u_bob".into())),
         ],
         "coordinator must resolve nested JSON arrow path p->'user'->'name'"
+    );
+
+    // 3b. Dotted JSON path followed by arrow (`p.name->'first'`) when inner SELECT also projects
+    //     an unrelated `name` column must resolve `p.name` on `p` before falling back to `name`.
+    let (st3b, j3b) = http_sql(
+        &coord.addr,
+        "SELECT id, p.name->'first' AS fname FROM (SELECT id, payload AS p, name FROM ev_nested) s ORDER BY id ASC",
+    );
+    assert_eq!(st3b, 200, "coord p.name->first failed: {j3b:?}");
+    assert_eq!(
+        extract_row_pairs(&j3b, "fname"),
+        vec![
+            (JsonValue::Int(1), JsonValue::String("f_ann".into())),
+            (JsonValue::Int(2), JsonValue::String("f_bob".into())),
+        ],
+        "coordinator must resolve p.name->'first' via p rather than unrelated inner `name` column"
     );
 
     // 4. Filter on an outer SELECT alias over a derived table through the coordinator.

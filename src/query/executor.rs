@@ -13896,17 +13896,21 @@ fn execute_statement_inner_body(
                     )?;
                     custom_owned_by_caller = true;
                 }
-                let mut map_defaults: BTreeMap<String, JsonValue> = BTreeMap::new();
-                for col in &schema.columns {
-                    if matches!(unwrap_custom_col_type(&col.col_type), CustomColType::Map(_, _))
-                        && let Some(def_val) = declared_subscript_default(&col.col_type)
-                        && !matches!(def_val, JsonValue::Null)
-                    {
-                        map_defaults.insert(col.name.to_ascii_lowercase(), def_val);
+                if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active() {
+                    let mut map_defaults: BTreeMap<String, JsonValue> = BTreeMap::new();
+                    for col in &schema.columns {
+                        if matches!(
+                            unwrap_custom_col_type(&col.col_type),
+                            CustomColType::Map(_, _)
+                        ) && let Some(def_val) = declared_subscript_default(&col.col_type)
+                            && !matches!(def_val, JsonValue::Null)
+                        {
+                            map_defaults.insert(col.name.to_ascii_lowercase(), def_val);
+                        }
                     }
-                }
-                if !map_defaults.is_empty() {
-                    def = def.with_map_col_defaults(map_defaults);
+                    if !map_defaults.is_empty() {
+                        def = def.with_map_col_defaults(map_defaults);
+                    }
                 }
             }
 
@@ -24576,13 +24580,12 @@ fn mv_value_unsupported(expr: &Expr, depth: usize) -> Option<String> {
                     .or_else(|| mv_value_unsupported(right, depth + 1))
             }
         }
-        Expr::JsonExtract { column, .. } => {
-            if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
-                && !column.is_empty()
-                && column
-                    .chars()
-                    .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
-            {
+        Expr::JsonExtract {
+            column,
+            path,
+            source_column,
+        } => {
+            if mv_json_extract_supported(column, path, source_column) {
                 None
             } else {
                 Some(format!(
@@ -24595,6 +24598,26 @@ fn mv_value_unsupported(expr: &Expr, depth: usize) -> Option<String> {
     }
 }
 
+/// Returns `true` when `Expr::JsonExtract` is a single-level bracket subscript (`col['key']`)
+/// that `split_mv_bracket_subscript` and `eval_mv_expr_outcome_depth` compute accurately per row.
+/// Rejects arrow JSON paths (`source_column.0.is_none()`), `mapContains(...)`, non-ASCII
+/// identifiers, and keys containing single quotes that cannot round-trip cleanly through
+/// `expr_to_sql`.
+fn mv_json_extract_supported(
+    column: &str,
+    path: &str,
+    source_column: &crate::query::ast::SubscriptSource,
+) -> bool {
+    !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
+        && source_column.0.is_some()
+        && source_column.1 == crate::query::ast::SubscriptForm::Subscript
+        && !column.is_empty()
+        && column
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        && !path.contains('\'')
+}
+
 /// Mirror of `eval_mv_condition` for the first argument of `if(cond, a, b)`: one comparison,
 /// one `IS [NOT] NULL` test on a column or map subscript, or a value read as true or false.
 fn mv_condition_unsupported(cond: &Expr, depth: usize) -> Option<String> {
@@ -24604,15 +24627,11 @@ fn mv_condition_unsupported(cond: &Expr, depth: usize) -> Option<String> {
     if let Expr::IsNull { expr: inner, .. } = cond {
         return match &**inner {
             Expr::Column(c) if mv_is_plain_ident(c.rsplit('.').next().unwrap_or(c)) => None,
-            Expr::JsonExtract { column, .. }
-                if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
-                    && !column.is_empty()
-                    && column
-                        .chars()
-                        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.') =>
-            {
-                None
-            }
+            Expr::JsonExtract {
+                column,
+                path,
+                source_column,
+            } if mv_json_extract_supported(column, path, source_column) => None,
             _ => Some(format!("if() condition '{}'", expr_to_sql(cond))),
         };
     }

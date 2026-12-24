@@ -37875,23 +37875,23 @@ fn eval_derived_row_expr(
             path,
             source_column,
         } => {
+            let resolve_col_or_dot = |name: &str| -> Option<JsonValue> {
+                if let Some(idx) = ctx.in_cols.iter().position(|col| col.eq_ignore_ascii_case(name))
+                {
+                    return row.get(idx).cloned();
+                }
+                if name.contains('.')
+                    && let Some(v) = resolve_derived_dot_path(name, row, ctx)
+                {
+                    return Some(v);
+                }
+                resolve_derived_col_idx(name, ctx.from_alias, ctx.in_cols)
+                    .and_then(|idx| row.get(idx).cloned())
+            };
             let cell_opt: Option<JsonValue> = source_column
                 .written_column(column)
-                .and_then(|written| {
-                    resolve_derived_col_idx(&written, ctx.from_alias, ctx.in_cols)
-                        .and_then(|idx| row.get(idx).cloned())
-                        .or_else(|| resolve_derived_dot_path(&written, row, ctx))
-                })
-                .or_else(|| {
-                    resolve_derived_col_idx(column, ctx.from_alias, ctx.in_cols)
-                        .and_then(|idx| row.get(idx).cloned())
-                })
-                .or_else(|| {
-                    column
-                        .contains('.')
-                        .then(|| resolve_derived_dot_path(column, row, ctx))
-                        .flatten()
-                })
+                .and_then(|written| resolve_col_or_dot(&written))
+                .or_else(|| resolve_col_or_dot(column))
                 .or_else(|| {
                     (!column.contains('.')).then(|| {
                         ctx.outer_projs

@@ -642,3 +642,120 @@ fn e2e_pending_remote_uploads_stay_bounded_in_ram_during_outage_and_publish_on_r
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&reader_dir);
 }
+
+/// ObjectStore wrapper simulating an ambiguous `.tidx` conditional PUT where attempt 1 commits
+/// the `.tidx` remotely but returns a transient network error, and subsequent `.tidx` read-back
+/// `get()` calls fail transiently so `put_if_none_match_with_retry` returns `Err(...)`.
+struct AmbiguousTidxCommitStore {
+    inner: InMemoryObjectStore,
+    tidx_commits_then_errors: AtomicBool,
+    fail_tidx_gets: AtomicBool,
+    fail_tidx_exists: AtomicBool,
+    tpak_deletes: AtomicUsize,
+}
+
+impl AmbiguousTidxCommitStore {
+    fn new(fail_tidx_exists: bool) -> Self {
+        Self {
+            inner: InMemoryObjectStore::new(),
+            tidx_commits_then_errors: AtomicBool::new(true),
+            fail_tidx_gets: AtomicBool::new(true),
+            fail_tidx_exists: AtomicBool::new(fail_tidx_exists),
+            tpak_deletes: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ObjectStore for AmbiguousTidxCommitStore {
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.inner.put(key, data)
+    }
+
+    fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+        if key.ends_with(".tidx") && self.tidx_commits_then_errors.swap(false, Ordering::AcqRel) {
+            // Commit the `.tidx` in remote storage, then simulate a lost HTTP 200 response.
+            let _ = self.inner.put_if_none_match(key, data)?;
+            return Err(DbError::Storage(
+                "simulated lost HTTP response after tidx commit".into(),
+            ));
+        }
+        self.inner.put_if_none_match(key, data)
+    }
+
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        if key.ends_with(".tidx") && self.fail_tidx_gets.load(Ordering::Acquire) {
+            return Err(DbError::Storage("simulated transient tidx GET error".into()));
+        }
+        self.inner.get(key)
+    }
+
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, start, end_inclusive)
+    }
+
+    fn exists(&self, key: &str) -> Result<bool> {
+        if key.ends_with(".tidx") && self.fail_tidx_exists.load(Ordering::Acquire) {
+            return Err(DbError::Storage(
+                "simulated transient tidx HEAD/exists error".into(),
+            ));
+        }
+        self.inner.exists(key)
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        if key.ends_with(".tpak") {
+            self.tpak_deletes.fetch_add(1, Ordering::AcqRel);
+        }
+        self.inner.delete(key)
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn e2e_ambiguous_tidx_error_after_commit_never_deletes_live_tpak() {
+    for fail_exists in [false, true] {
+        let dir = make_temp_dir(&format!("ambig_tidx_{fail_exists}"));
+        let reader_dir = make_temp_dir(&format!("ambig_tidx_reader_{fail_exists}"));
+        let remote = Arc::new(AmbiguousTidxCommitStore::new(fail_exists));
+        let store: Arc<dyn ObjectStore> = remote.clone();
+        let prefix = "shard_ambig_tidx/s0";
+
+        let blob = b"live-tpak-payload-must-survive-ambiguous-tidx-error-0123456789".to_vec();
+        let hash = {
+            let mut writer = MerkleDagStore::open(&dir).expect("open writer");
+            writer.attach_remote_store(Arc::clone(&store), prefix);
+            let h = writer.intern_blob(&blob).expect("intern blob");
+            writer.sync_local_only().expect("sync local");
+            let err = writer.publish_remote_packs();
+            assert!(
+                err.is_err(),
+                "expected ambiguous tidx read-back error to surface, got {err:?}"
+            );
+            h
+        };
+
+        assert_eq!(
+            remote.tpak_deletes.load(Ordering::Acquire),
+            0,
+            "committed .tidx (fail_exists={fail_exists}) must NEVER trigger deletion of its live .tpak"
+        );
+
+        // Once transient GET/HEAD errors clear, a cold reader MUST read back the committed pack!
+        remote.fail_tidx_gets.store(false, Ordering::Release);
+        remote.fail_tidx_exists.store(false, Ordering::Release);
+        let mut reader = MerkleDagStore::open(&reader_dir).expect("open cold reader");
+        reader.attach_remote_store(Arc::clone(&store), prefix);
+        assert_eq!(
+            reader
+                .read_blob(hash)
+                .expect("cold reader must read live pack after ambiguous tidx error"),
+            blob
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&reader_dir);
+    }
+}

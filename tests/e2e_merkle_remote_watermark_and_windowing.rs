@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::error::Result;
-use trajectdb::model::ids::SpanId;
+use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::storage::merkle_dag::MerkleDagStore;
 use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 use trajectdb::storage::wal::SyncMode;
@@ -280,4 +282,71 @@ fn e2e_merkle_take_pending_remote_batch_windows_local_packs_off_lock() {
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&reader_dir);
+}
+
+#[test]
+fn e2e_merkle_watermark_outside_chunks_allows_vacuum_local_repack() {
+    let dir = make_temp_dir("watermark_vacuum_repack");
+    let remote = Arc::new(CountingRemoteStore::new());
+    let store: Arc<dyn ObjectStore> = remote.clone();
+
+    let mut cfg = DbConfig::new(&dir);
+    cfg.object_store_primary = true;
+    cfg.wal_sync_mode = SyncMode::Always;
+    cfg.block_cache_bytes = 0;
+    let db = TrajectDb::open(cfg).expect("open db");
+    db.attach_cold_object_store(Arc::clone(&store))
+        .expect("attach remote store");
+
+    let trace_del = TraceId::new_random();
+    let trace_keep = TraceId::new_random();
+    let mut sp_del = Span {
+        trace_id: trace_del,
+        span_id: SpanId::new_random(),
+        name: "delete-me".into(),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        start_ns: 1_700_000_000_000_000_000,
+        end_ns: 1_700_000_001_000_000_000,
+        output_text: "ephemeral-user-secret-payload-to-repack".into(),
+        ..Default::default()
+    };
+    sp_del
+        .attributes
+        .insert("user.id".into(), JsonValue::String("u_repack".into()));
+    let sp_keep = Span {
+        trace_id: trace_keep,
+        span_id: SpanId::new_random(),
+        name: "keep-me".into(),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        start_ns: 1_700_000_002_000_000_000,
+        end_ns: 1_700_000_003_000_000_000,
+        output_text: "retained-span-payload-after-repack".into(),
+        ..Default::default()
+    };
+    db.ingest_span(sp_del).expect("ingest sp_del");
+    db.ingest_span(sp_keep).expect("ingest sp_keep");
+    db.flush().expect("flush initial publish");
+
+    // Watermark must live as a sibling beside `chunks/`, NEVER inside `chunks/`.
+    assert!(
+        dir.join("remote_published_watermark.meta").exists(),
+        "watermark file must be persisted as sibling next to chunks/"
+    );
+    assert!(
+        !dir.join("chunks")
+            .join("remote_published_watermark.meta")
+            .exists(),
+        "watermark file must NOT be placed inside chunks/ (breaks LocalRepack / rollback)"
+    );
+
+    // Trigger GDPR deletion + VACUUM (LocalRepack of `chunks/`): must succeed cleanly!
+    db.query("DELETE USER 'u_repack'")
+        .expect("DELETE USER before VACUUM");
+    db.query("VACUUM")
+        .expect("VACUUM / LocalRepack must succeed after remote watermark persistence");
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -217,6 +217,29 @@ fn e2e_legacy_stored_mv_with_unsupported_filter_reported_on_open_show_system_and
         "reading legacy unsupported view mv_legacy_if must fail with a clear error"
     );
 
+    // Public transparent span-rewrite helpers must ALSO exclude legacy unsupported MVs
+    // (including `mv_legacy_if` which has no WHERE filter), while keeping `mv_valid` eligible.
+    let cands = db
+        .mv_catalog()
+        .list_span_rewrite_candidates()
+        .expect("list span rewrite candidates");
+    assert!(
+        !cands.iter().any(|c| c.def.name == "mv_legacy_if" || c.def.name == "mv_legacy_mod"),
+        "legacy unsupported MVs must be excluded from list_span_rewrite_candidates, got {:?}",
+        cands.iter().map(|c| &c.def.name).collect::<Vec<_>>()
+    );
+    assert!(
+        cands.iter().any(|c| c.def.name == "mv_valid"),
+        "positive control: mv_valid must remain a span rewrite candidate"
+    );
+    assert!(
+        db.mv_catalog()
+            .query_span_rewrite_candidate_and_rows("mv_legacy_if", 2, None, true)
+            .expect("query_span_rewrite_candidate_and_rows")
+            .is_none(),
+        "query_span_rewrite_candidate_and_rows must exclude legacy unsupported MV mv_legacy_if"
+    );
+
     // Positive control: valid MV still queries cleanly and accurately.
     let valid_res = db
         .query("SELECT model, countMerge(cnt) FROM mv_valid GROUP BY model")

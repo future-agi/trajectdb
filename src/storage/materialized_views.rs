@@ -6948,6 +6948,7 @@ impl MaterializedViewCatalog {
         }
         for mv in guard.views.values() {
             if !mv.coverage_valid
+                || mv.unsupported_eval_reason.is_some()
                 || mv.def.source_table != MvSourceTable::Spans
                 || mv.def.where_filter.is_some()
                 || mv.uncond_count_idx.is_none()
@@ -7033,6 +7034,7 @@ impl MaterializedViewCatalog {
         let mv = &guard.views[&resolved];
         if self.span_rebuild_pending()
             || !mv.coverage_valid
+            || mv.unsupported_eval_reason.is_some()
             || mv.def.source_table != MvSourceTable::Spans
             || mv.def.where_filter.is_some()
         {
@@ -11188,17 +11190,64 @@ fn validate_mv_expr_str_static(raw: &str, depth: usize) -> Option<String> {
     }
     let is_backticked =
         s.starts_with('`') && s.ends_with('`') && s.len() >= 2 && !s[1..s.len() - 1].contains('`');
-    if !is_backticked
-        && (s.chars().any(char::is_whitespace)
-            || s.contains('\'')
-            || s.contains('(')
-            || s.contains(')')
-            || s.contains('%')
-            || s.contains("||"))
-    {
+    if !is_backticked && looks_like_unsupported_mv_expr_syntax(s) {
         return Some(format!("unsupported MV expression '{s}'"));
     }
     None
+}
+
+/// Returns `true` when an unquoted leaf expression string contains SQL expression syntax
+/// (operators, quotes, parentheses, casts, or SQL clause keywords) rather than a plain column or
+/// span attribute key (including legitimate OTel attribute keys with spaces or `[0]` indices such
+/// as `user name` or `gen_ai.prompt[0]`).
+fn looks_like_unsupported_mv_expr_syntax(s: &str) -> bool {
+    if s.contains('\'')
+        || s.contains('(')
+        || s.contains(')')
+        || s.contains('%')
+        || s.contains("||")
+        || s.contains('=')
+        || s.contains('!')
+        || s.contains('<')
+        || s.contains('>')
+        || s.contains('~')
+        || s.contains(',')
+        || s.contains(';')
+        || s.contains("::")
+    {
+        return true;
+    }
+    if s.chars().any(char::is_whitespace) {
+        for tok in s.split_whitespace() {
+            if matches!(
+                tok.to_ascii_uppercase().as_str(),
+                "AND"
+                    | "OR"
+                    | "NOT"
+                    | "LIKE"
+                    | "ILIKE"
+                    | "IN"
+                    | "IS"
+                    | "BETWEEN"
+                    | "CASE"
+                    | "WHEN"
+                    | "THEN"
+                    | "ELSE"
+                    | "END"
+                    | "CAST"
+                    | "AS"
+                    | "MOD"
+                    | "DIV"
+                    | "SIMILAR"
+                    | "REGEXP"
+                    | "RLIKE"
+                    | "MATCHES"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn eval_mv_condition_outcome(
