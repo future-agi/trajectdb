@@ -1343,3 +1343,139 @@ fn exact_numeric_and_mergetree_decimal_copy_roundtrip() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pgwire_constraint_violations_return_sqlstate_23505_and_23502() {
+    use trajectdb::error::DbError;
+    use trajectdb::server::pgwire::pg_sqlstate;
+
+    let dir = temp_dir("constraint_sqlstates");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let server = spawn_pgwire_server_with_config(
+        db.clone(),
+        PgWireConfig::new("127.0.0.1:0"),
+    )
+    .unwrap();
+    let addr = server.addr.clone();
+
+    let mut s1 = pg_connect(&addr);
+    let mut s2 = pg_connect(&addr);
+
+    // Positive control: table creation and unique non-null insert succeed.
+    let r = pg_simple(
+        &mut s1,
+        "CREATE TABLE claims (id INT PRIMARY KEY, owner TEXT NOT NULL)",
+    );
+    assert!(r.error_code.is_none(), "create table failed: {:?}", r.error_msg);
+    let r = pg_simple(&mut s1, "INSERT INTO claims VALUES (1, 'a')");
+    assert!(r.error_code.is_none(), "initial insert failed: {:?}", r.error_msg);
+
+    // Direct duplicate primary key -> 23505 (unique_violation).
+    let dup = pg_simple(&mut s1, "INSERT INTO claims VALUES (1, 'b')");
+    assert_eq!(
+        dup.error_code.as_deref(),
+        Some("23505"),
+        "duplicate PK INSERT must report SQLSTATE 23505, got {:?} ({:?})",
+        dup.error_code,
+        dup.error_msg
+    );
+
+    // Concurrent transaction race refused at COMMIT -> 23505.
+    assert!(pg_simple(&mut s1, "BEGIN").error_code.is_none());
+    assert!(pg_simple(&mut s2, "BEGIN").error_code.is_none());
+    assert!(pg_simple(&mut s1, "INSERT INTO claims VALUES (2, 'worker1')").error_code.is_none());
+    assert!(pg_simple(&mut s2, "INSERT INTO claims VALUES (2, 'worker2')").error_code.is_none());
+    let c1 = pg_simple(&mut s1, "COMMIT");
+    assert!(c1.error_code.is_none(), "winner COMMIT failed: {:?}", c1.error_msg);
+    let c2 = pg_simple(&mut s2, "COMMIT");
+    assert_eq!(
+        c2.error_code.as_deref(),
+        Some("23505"),
+        "losing COMMIT on duplicate PK must report SQLSTATE 23505, got {:?} ({:?})",
+        c2.error_code,
+        c2.error_msg
+    );
+    let _ = pg_simple(&mut s2, "ROLLBACK");
+
+    // NOT NULL violations on relational columns and PK -> 23502 (not_null_violation).
+    let nn1 = pg_simple(&mut s1, "INSERT INTO claims VALUES (3, NULL)");
+    assert_eq!(
+        nn1.error_code.as_deref(),
+        Some("23502"),
+        "NOT NULL column violation must report SQLSTATE 23502, got {:?} ({:?})",
+        nn1.error_code,
+        nn1.error_msg
+    );
+    let nn2 = pg_simple(&mut s1, "INSERT INTO claims VALUES (NULL, 'c')");
+    assert_eq!(
+        nn2.error_code.as_deref(),
+        Some("23502"),
+        "NULL primary key violation must report SQLSTATE 23502, got {:?} ({:?})",
+        nn2.error_code,
+        nn2.error_msg
+    );
+
+    // Non-Nullable MergeTree float column NULL refusal -> 23502.
+    let r = pg_simple(
+        &mut s1,
+        "CREATE TABLE mt_nn_sqlstate (id Int64, x Float64) ENGINE = MergeTree ORDER BY id",
+    );
+    assert!(r.error_code.is_none(), "create MergeTree failed: {:?}", r.error_msg);
+    let nn_mt = pg_simple(&mut s1, "INSERT INTO mt_nn_sqlstate VALUES (1, NULL)");
+    assert_eq!(
+        nn_mt.error_code.as_deref(),
+        Some("23502"),
+        "non-Nullable MergeTree NULL insert must report SQLSTATE 23502, got {:?} ({:?})",
+        nn_mt.error_code,
+        nn_mt.error_msg
+    );
+
+    // Relayed coordinator / shard / Multi-Raft constraint errors preserve 23505 and 23502,
+    // while unrelated identifier text stays 42000.
+    for (err, expected) in [
+        (
+            DbError::InvalidArgument(
+                r#"shard query HTTP 400: {"error":"Invalid argument: UNIQUE / PRIMARY KEY constraint violated on 'claims.id' = 1"}"#.into(),
+            ),
+            "23505",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"{"error":"Invalid argument: UNIQUE / PRIMARY KEY constraint violated on 'claims.id' = 1"}"#.into(),
+            ),
+            "23505",
+        ),
+        (
+            DbError::InvalidArgument(
+                "Multi-Raft quorum write failed for shard 0: Invalid argument: UNIQUE / PRIMARY KEY constraint violated on 'claims.id' = 1".into(),
+            ),
+            "23505",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"shard query HTTP 400: {"error":"Invalid argument: NOT NULL / PRIMARY KEY constraint violated on 'claims.owner'"}"#.into(),
+            ),
+            "23502",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"{"error":"Invalid argument: cannot insert NULL into non-Nullable column 'x' of type Float64"}"#.into(),
+            ),
+            "23502",
+        ),
+        (
+            DbError::QueryExec(
+                "unknown column 'UNIQUE / PRIMARY KEY constraint violated on claims.id'".into(),
+            ),
+            "42000",
+        ),
+    ] {
+        assert_eq!(pg_sqlstate(&err, false), expected, "{err}");
+    }
+
+    drop(s1);
+    drop(s2);
+    drop(server);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
