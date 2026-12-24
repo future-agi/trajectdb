@@ -39,6 +39,9 @@ use crate::storage::object_store::ObjectStore;
 
 const SEG_MAGIC: &[u8; 4] = b"TSEG";
 const SEG_VERSION: u32 = 2;
+/// Compact columnar row-group prefix inside `.tseg` `rg_i` payloads (first byte `0x00` can never
+/// collide with legacy row-major `rg_i`, which begins with `varint(row_count)` for `row_count >= 1`).
+const CRG1_MAGIC: &[u8; 5] = b"\x00CRG1";
 /// Independent compressed row-group row limit inside `.tseg` files (enables partial byte-range GETs,
 /// row-group pruning on time/trace_id, streaming early-stop LIMIT, and sub-ms random point-fetches!).
 pub const ROW_GROUP_ROWS: usize = 512;
@@ -140,6 +143,924 @@ fn decompress_section_bounded(input: &[u8], max_decompressed: usize) -> Result<V
             "unknown section compression mode {other}"
         ))),
     }
+}
+
+fn crg1_encode_str_col<'a>(vals: impl Iterator<Item = &'a str> + Clone, out: &mut Vec<u8>) {
+    let mut n = 0usize;
+    let mut all_empty = true;
+    for s in vals.clone() {
+        n += 1;
+        if !s.is_empty() {
+            all_empty = false;
+        }
+    }
+    if all_empty {
+        out.push(0);
+        return;
+    }
+    let mut dict: Vec<&'a str> = Vec::new();
+    let mut map: HashMap<&'a str, u32> = HashMap::new();
+    let dict_cap = (n / 2).clamp(16, 4096);
+    let mut use_dict = true;
+    for s in vals.clone() {
+        if !map.contains_key(s) {
+            if dict.len() >= dict_cap {
+                use_dict = false;
+                break;
+            }
+            let id = dict.len() as u32;
+            dict.push(s);
+            map.insert(s, id);
+        }
+    }
+    if use_dict {
+        out.push(1);
+        varint::encode_u64(dict.len() as u64, out);
+        for d in &dict {
+            varint::encode_u64(d.len() as u64, out);
+            out.extend_from_slice(d.as_bytes());
+        }
+        for s in vals {
+            let id = map[s];
+            varint::encode_u64(id as u64, out);
+        }
+    } else {
+        out.push(2);
+        for s in vals {
+            varint::encode_u64(s.len() as u64, out);
+            out.extend_from_slice(s.as_bytes());
+        }
+    }
+}
+
+fn crg1_decode_str_col(raw: &[u8], pos: &mut usize, n: usize) -> Result<Vec<String>> {
+    let tag = *raw
+        .get(*pos)
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 string col tag".into()))?;
+    *pos += 1;
+    match tag {
+        0 => Ok(vec![String::new(); n]),
+        1 => {
+            let dlen = varint::decode_u64(raw, pos)? as usize;
+            if dlen > crate::codec::columnar::MAX_COL_ROWS {
+                return Err(DbError::Corruption("CRG1 dict len exceeds cap".into()));
+            }
+            let mut dict = Vec::with_capacity(dlen.min(4096));
+            for _ in 0..dlen {
+                let slen = varint::decode_u64(raw, pos)? as usize;
+                let end = pos
+                    .checked_add(slen)
+                    .filter(|&e| e <= raw.len())
+                    .ok_or_else(|| DbError::Corruption("truncated CRG1 dict string".into()))?;
+                let s = std::str::from_utf8(&raw[*pos..end])
+                    .map_err(|_| DbError::Corruption("invalid UTF-8 in CRG1 dict".into()))?;
+                dict.push(s.to_string());
+                *pos = end;
+            }
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let id = varint::decode_u64(raw, pos)? as usize;
+                let s = dict
+                    .get(id)
+                    .ok_or_else(|| DbError::Corruption("CRG1 dict id out of bounds".into()))?;
+                out.push(s.clone());
+            }
+            Ok(out)
+        }
+        2 => {
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let slen = varint::decode_u64(raw, pos)? as usize;
+                let end = pos
+                    .checked_add(slen)
+                    .filter(|&e| e <= raw.len())
+                    .ok_or_else(|| DbError::Corruption("truncated CRG1 raw string".into()))?;
+                let s = std::str::from_utf8(&raw[*pos..end])
+                    .map_err(|_| DbError::Corruption("invalid UTF-8 in CRG1 string".into()))?;
+                out.push(s.to_string());
+                *pos = end;
+            }
+            Ok(out)
+        }
+        other => Err(DbError::Corruption(format!("unknown CRG1 string tag {other}"))),
+    }
+}
+
+fn crg1_encode_u8_col(vals: impl Iterator<Item = u8> + Clone, n: usize, out: &mut Vec<u8>) {
+    let mut first = None;
+    let mut constant = true;
+    for v in vals.clone() {
+        match first {
+            None => first = Some(v),
+            Some(f) if f != v => {
+                constant = false;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if constant {
+        out.push(0);
+        out.push(first.unwrap_or(0));
+    } else {
+        out.push(1);
+        out.reserve(n);
+        for v in vals {
+            out.push(v);
+        }
+    }
+}
+
+fn crg1_decode_u8_col(raw: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8>> {
+    let tag = *raw
+        .get(*pos)
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 u8 tag".into()))?;
+    *pos += 1;
+    match tag {
+        0 => {
+            let v = *raw
+                .get(*pos)
+                .ok_or_else(|| DbError::Corruption("truncated CRG1 u8 const".into()))?;
+            *pos += 1;
+            Ok(vec![v; n])
+        }
+        1 => {
+            let end = pos
+                .checked_add(n)
+                .filter(|&e| e <= raw.len())
+                .ok_or_else(|| DbError::Corruption("truncated CRG1 u8 col".into()))?;
+            let out = raw[*pos..end].to_vec();
+            *pos = end;
+            Ok(out)
+        }
+        other => Err(DbError::Corruption(format!("unknown CRG1 u8 tag {other}"))),
+    }
+}
+
+fn crg1_encode_u64_col(vals: impl Iterator<Item = u64> + Clone, out: &mut Vec<u8>) {
+    if vals.clone().all(|v| v == 0) {
+        out.push(0);
+        return;
+    }
+    out.push(1);
+    for v in vals {
+        varint::encode_u64(v, out);
+    }
+}
+
+fn crg1_decode_u64_col(raw: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u64>> {
+    let tag = *raw
+        .get(*pos)
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 u64 tag".into()))?;
+    *pos += 1;
+    match tag {
+        0 => Ok(vec![0u64; n]),
+        1 => {
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push(varint::decode_u64(raw, pos)?);
+            }
+            Ok(out)
+        }
+        other => Err(DbError::Corruption(format!("unknown CRG1 u64 tag {other}"))),
+    }
+}
+
+fn crg1_encode_opt_hash_col(
+    vals: impl Iterator<Item = Option<crate::model::ids::Hash256>> + Clone,
+    n: usize,
+    out: &mut Vec<u8>,
+) {
+    if vals.clone().all(|v| v.is_none()) {
+        out.push(0);
+        return;
+    }
+    out.push(1);
+    let mut bitmap = vec![0u8; n.div_ceil(8)];
+    let mut hashes = Vec::new();
+    for (i, h) in vals.enumerate() {
+        if let Some(hv) = h {
+            bitmap[i >> 3] |= 1u8 << (i & 7);
+            hashes.push(hv);
+        }
+    }
+    out.extend_from_slice(&bitmap);
+    for hv in hashes {
+        out.extend_from_slice(&hv.0);
+    }
+}
+
+fn crg1_decode_opt_hash_col(
+    raw: &[u8],
+    pos: &mut usize,
+    n: usize,
+) -> Result<Vec<Option<crate::model::ids::Hash256>>> {
+    let tag = *raw
+        .get(*pos)
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 opt_hash tag".into()))?;
+    *pos += 1;
+    match tag {
+        0 => Ok(vec![None; n]),
+        1 => {
+            let bm_len = n.div_ceil(8);
+            let bm_end = pos
+                .checked_add(bm_len)
+                .filter(|&e| e <= raw.len())
+                .ok_or_else(|| DbError::Corruption("truncated CRG1 opt_hash bitmap".into()))?;
+            let bitmap = &raw[*pos..bm_end];
+            *pos = bm_end;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                if (bitmap[i >> 3] & (1u8 << (i & 7))) != 0 {
+                    let end = pos
+                        .checked_add(32)
+                        .filter(|&e| e <= raw.len())
+                        .ok_or_else(|| DbError::Corruption("truncated CRG1 hash".into()))?;
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&raw[*pos..end]);
+                    *pos = end;
+                    out.push(Some(crate::model::ids::Hash256(h)));
+                } else {
+                    out.push(None);
+                }
+            }
+            Ok(out)
+        }
+        other => Err(DbError::Corruption(format!("unknown CRG1 opt_hash tag {other}"))),
+    }
+}
+
+/// Encode a row group of `spans` in `CRG1` field-columnar layout so low-cardinality metadata,
+/// repeated attribute maps, monotonic timestamps, RLE `trace_id` runs, and contiguous short text
+/// payloads compress 4×–15× tighter inside standard LZ4-HC / Zstd `.tseg` sections.
+fn encode_columnar_row_group(spans: &[&Span]) -> Vec<u8> {
+    use crate::codec::json::JsonValue;
+    let n = spans.len();
+    let mut out = Vec::with_capacity(n.saturating_mul(96).saturating_add(64));
+    out.extend_from_slice(CRG1_MAGIC);
+    varint::encode_u64(n as u64, &mut out);
+    if n == 0 {
+        return out;
+    }
+
+    // 1. Run-length encoded `trace_id` (spans are sorted by `trace_id`).
+    let mut trace_runs: Vec<(TraceId, usize)> = Vec::new();
+    for s in spans {
+        if let Some(last) = trace_runs.last_mut()
+            && last.0 == s.trace_id
+        {
+            last.1 += 1;
+        } else {
+            trace_runs.push((s.trace_id, 1));
+        }
+    }
+    varint::encode_u64(trace_runs.len() as u64, &mut out);
+    for (tid, run_len) in trace_runs {
+        out.extend_from_slice(&tid.0);
+        varint::encode_u64(run_len as u64, &mut out);
+    }
+
+    // 2. Contiguous `span_id`s + optional bitmap-packed `parent_span_id`s.
+    for s in spans {
+        out.extend_from_slice(&s.span_id.0);
+    }
+    if spans.iter().all(|s| s.parent_span_id.is_none()) {
+        out.push(0);
+    } else {
+        out.push(1);
+        let mut bm = vec![0u8; n.div_ceil(8)];
+        for (i, s) in spans.iter().enumerate() {
+            if s.parent_span_id.is_some() {
+                bm[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        out.extend_from_slice(&bm);
+        for s in spans {
+            if let Some(p) = s.parent_span_id {
+                out.extend_from_slice(&p.0);
+            }
+        }
+    }
+
+    // 3. Dictionary/contiguous metadata string columns.
+    crg1_encode_str_col(spans.iter().map(|s| s.session_id.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.conversation_id.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.user_id.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.agent_name.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.agent_version.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.generation_id.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.rollout_group_id.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.embodiment_id.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.name.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.operation_name.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.provider.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.model.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.status_message.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.finish_reason.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.tool_name.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.mcp_method.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.mcp_resource_uri.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.experiment_id.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.dataset_item_id.as_str()), &mut out);
+
+    // 4. Enum & numeric columns (delta timestamps, bit-exact dictionary cost_usd).
+    crg1_encode_u8_col(spans.iter().map(|s| s.kind as u8), n, &mut out);
+    crg1_encode_u8_col(spans.iter().map(|s| s.status as u8), n, &mut out);
+    crg1_encode_u8_col(spans.iter().map(|s| s.cost_provenance.to_u8()), n, &mut out);
+    let mut prev_start = spans[0].start_ns;
+    varint::encode_u64(prev_start, &mut out);
+    for s in spans.iter().skip(1) {
+        let delta = (s.start_ns as i128 - prev_start as i128) as i64;
+        varint::encode_i64(delta, &mut out);
+        prev_start = s.start_ns;
+    }
+    for s in spans {
+        let dur = (s.end_ns as i128 - s.start_ns as i128) as i64;
+        varint::encode_i64(dur, &mut out);
+    }
+    crg1_encode_u64_col(spans.iter().map(|s| s.input_tokens), &mut out);
+    crg1_encode_u64_col(spans.iter().map(|s| s.output_tokens), &mut out);
+    crg1_encode_u64_col(spans.iter().map(|s| s.cache_read_tokens), &mut out);
+    crg1_encode_u64_col(spans.iter().map(|s| s.cache_write_tokens), &mut out);
+    crg1_encode_u64_col(spans.iter().map(|s| s.reasoning_tokens), &mut out);
+    crg1_encode_u64_col(spans.iter().map(|s| s.step_index as u64), &mut out);
+    crg1_encode_u64_col(spans.iter().map(|s| s.context_depth as u64), &mut out);
+
+    // Bit-exact `cost_usd` dictionary (preserves NaN / -0.0 bit patterns).
+    let mut cost_dict: Vec<u64> = Vec::new();
+    let mut cost_map: HashMap<u64, u32> = HashMap::new();
+    for s in spans {
+        let bits = s.cost_usd.to_bits();
+        cost_map.entry(bits).or_insert_with(|| {
+            let id = cost_dict.len() as u32;
+            cost_dict.push(bits);
+            id
+        });
+    }
+    if cost_dict.len() == 1 {
+        out.push(0);
+        out.extend_from_slice(&cost_dict[0].to_le_bytes());
+    } else if cost_dict.len() <= (n / 2).max(16) {
+        out.push(1);
+        varint::encode_u64(cost_dict.len() as u64, &mut out);
+        for bits in &cost_dict {
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        for s in spans {
+            varint::encode_u64(cost_map[&s.cost_usd.to_bits()] as u64, &mut out);
+        }
+    } else {
+        out.push(2);
+        for s in spans {
+            out.extend_from_slice(&s.cost_usd.to_le_bytes());
+        }
+    }
+
+    // 5. Optional Merkle refs & fork metadata (1 byte each when absent!).
+    crg1_encode_opt_hash_col(spans.iter().map(|s| s.context_dag_head), n, &mut out);
+    crg1_encode_opt_hash_col(spans.iter().map(|s| s.output_blob_ref), n, &mut out);
+    crg1_encode_opt_hash_col(spans.iter().map(|s| s.tool_args_ref), n, &mut out);
+    crg1_encode_opt_hash_col(spans.iter().map(|s| s.tool_result_ref), n, &mut out);
+    if spans.iter().all(|s| s.forked_from_trace.is_none()) {
+        out.push(0);
+    } else {
+        out.push(1);
+        let mut bm = vec![0u8; n.div_ceil(8)];
+        for (i, s) in spans.iter().enumerate() {
+            if s.forked_from_trace.is_some() {
+                bm[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        out.extend_from_slice(&bm);
+        for s in spans {
+            if let Some(ft) = s.forked_from_trace {
+                out.extend_from_slice(&ft.0);
+                varint::encode_u64(s.forked_from_step.unwrap_or(0) as u64, &mut out);
+            }
+        }
+    }
+
+    // 6. Inline payloads (contiguous across all rows in RG for maximal LZ4-HC/Zstd window reuse!).
+    crg1_encode_str_col(spans.iter().map(|s| s.output_text.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.tool_args.as_str()), &mut out);
+    crg1_encode_str_col(spans.iter().map(|s| s.tool_result.as_str()), &mut out);
+    if spans.iter().all(|s| s.input_messages.is_empty()) {
+        out.push(0);
+    } else {
+        out.push(1);
+        let mut bm = vec![0u8; n.div_ceil(8)];
+        for (i, s) in spans.iter().enumerate() {
+            if !s.input_messages.is_empty() {
+                bm[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        out.extend_from_slice(&bm);
+        for s in spans {
+            if !s.input_messages.is_empty() {
+                crate::model::span::write_inline_messages(&s.input_messages, &mut out);
+            }
+        }
+    }
+
+    // 7. Dictionary-encoded `attributes`, optional `tags`, `events`, and `embedding`.
+    let attr_strs: Vec<String> = spans
+        .iter()
+        .map(|s| {
+            if s.attributes.is_empty() {
+                String::new()
+            } else {
+                JsonValue::Object(s.attributes.clone()).to_tagged_internal_string()
+            }
+        })
+        .collect();
+    crg1_encode_str_col(attr_strs.iter().map(|s| s.as_str()), &mut out);
+
+    if spans.iter().all(|s| s.tags.is_empty()) {
+        out.push(0);
+    } else {
+        out.push(1);
+        for s in spans {
+            varint::encode_u64(s.tags.len() as u64, &mut out);
+            for t in &s.tags {
+                varint::encode_u64(t.len() as u64, &mut out);
+                out.extend_from_slice(t.as_bytes());
+            }
+        }
+    }
+
+    if spans.iter().all(|s| s.events.is_empty()) {
+        out.push(0);
+    } else {
+        out.push(1);
+        let ev_strs: Vec<String> = spans
+            .iter()
+            .map(|s| {
+                if s.events.is_empty() {
+                    String::new()
+                } else {
+                    JsonValue::Array(s.events.iter().map(|e| e.to_json()).collect())
+                        .to_tagged_internal_string()
+                }
+            })
+            .collect();
+        crg1_encode_str_col(ev_strs.iter().map(|s| s.as_str()), &mut out);
+    }
+
+    if spans.iter().all(|s| s.embedding.is_none()) {
+        out.push(0);
+    } else {
+        out.push(1);
+        for s in spans {
+            match &s.embedding {
+                Some(emb) => {
+                    varint::encode_u64(emb.len() as u64, &mut out);
+                    for &f in emb {
+                        out.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                None => varint::encode_u64(0, &mut out),
+            }
+        }
+    }
+
+    out
+}
+
+/// Decode a `CRG1` columnar row-group payload into full lossless `Span` structs.
+fn decode_columnar_row_group(raw: &[u8]) -> Result<Vec<Span>> {
+    use crate::codec::json;
+    use crate::model::span::{CostProvenance, SpanEvent};
+
+    if !raw.starts_with(CRG1_MAGIC) {
+        return Err(DbError::Corruption("invalid CRG1 magic".into()));
+    }
+    let mut pos = CRG1_MAGIC.len();
+    let n = varint::decode_u64(raw, &mut pos)? as usize;
+    if n > crate::codec::columnar::MAX_COL_ROWS {
+        return Err(DbError::Corruption("CRG1 row count exceeds cap".into()));
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+
+    // 1. RLE `trace_id`s
+    let run_count = varint::decode_u64(raw, &mut pos)? as usize;
+    let mut trace_ids = Vec::with_capacity(n);
+    for _ in 0..run_count {
+        let end = pos
+            .checked_add(16)
+            .filter(|&e| e <= raw.len())
+            .ok_or_else(|| DbError::Corruption("truncated CRG1 trace_id".into()))?;
+        let mut tid = [0u8; 16];
+        tid.copy_from_slice(&raw[pos..end]);
+        pos = end;
+        let run_len = varint::decode_u64(raw, &mut pos)? as usize;
+        if trace_ids.len().saturating_add(run_len) > n {
+            return Err(DbError::Corruption("CRG1 trace_id run overflow".into()));
+        }
+        trace_ids.extend(std::iter::repeat_n(TraceId(tid), run_len));
+    }
+    if trace_ids.len() != n {
+        return Err(DbError::Corruption("CRG1 trace_id count mismatch".into()));
+    }
+
+    // 2. `span_id`s + optional `parent_span_id`s
+    let sids_end = pos
+        .checked_add(n.saturating_mul(8))
+        .filter(|&e| e <= raw.len())
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 span_ids".into()))?;
+    let mut span_ids = Vec::with_capacity(n);
+    for &chunk in raw[pos..sids_end].as_chunks::<8>().0 {
+        span_ids.push(SpanId(chunk));
+    }
+    pos = sids_end;
+
+    let parent_tag = *raw
+        .get(pos)
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 parent tag".into()))?;
+    pos += 1;
+    let mut parent_span_ids = vec![None; n];
+    if parent_tag == 1 {
+        let bm_len = n.div_ceil(8);
+        let bm_end = pos
+            .checked_add(bm_len)
+            .filter(|&e| e <= raw.len())
+            .ok_or_else(|| DbError::Corruption("truncated CRG1 parent bitmap".into()))?;
+        let bm = &raw[pos..bm_end];
+        pos = bm_end;
+        for (i, slot) in parent_span_ids.iter_mut().enumerate() {
+            if (bm[i >> 3] & (1u8 << (i & 7))) != 0 {
+                let end = pos
+                    .checked_add(8)
+                    .filter(|&e| e <= raw.len())
+                    .ok_or_else(|| DbError::Corruption("truncated CRG1 parent_span_id".into()))?;
+                *slot = Some(SpanId(raw[pos..end].try_into().unwrap()));
+                pos = end;
+            }
+        }
+    } else if parent_tag != 0 {
+        return Err(DbError::Corruption("unknown CRG1 parent tag".into()));
+    }
+
+    // 3. Metadata string columns
+    let session_ids = crg1_decode_str_col(raw, &mut pos, n)?;
+    let conversation_ids = crg1_decode_str_col(raw, &mut pos, n)?;
+    let user_ids = crg1_decode_str_col(raw, &mut pos, n)?;
+    let agent_names = crg1_decode_str_col(raw, &mut pos, n)?;
+    let agent_versions = crg1_decode_str_col(raw, &mut pos, n)?;
+    let generation_ids = crg1_decode_str_col(raw, &mut pos, n)?;
+    let rollout_group_ids = crg1_decode_str_col(raw, &mut pos, n)?;
+    let embodiment_ids = crg1_decode_str_col(raw, &mut pos, n)?;
+    let names = crg1_decode_str_col(raw, &mut pos, n)?;
+    let operation_names = crg1_decode_str_col(raw, &mut pos, n)?;
+    let providers = crg1_decode_str_col(raw, &mut pos, n)?;
+    let models = crg1_decode_str_col(raw, &mut pos, n)?;
+    let status_messages = crg1_decode_str_col(raw, &mut pos, n)?;
+    let finish_reasons = crg1_decode_str_col(raw, &mut pos, n)?;
+    let tool_names = crg1_decode_str_col(raw, &mut pos, n)?;
+    let mcp_methods = crg1_decode_str_col(raw, &mut pos, n)?;
+    let mcp_resource_uris = crg1_decode_str_col(raw, &mut pos, n)?;
+    let experiment_ids = crg1_decode_str_col(raw, &mut pos, n)?;
+    let dataset_item_ids = crg1_decode_str_col(raw, &mut pos, n)?;
+
+    // 4. Enum & numeric columns
+    let kinds = crg1_decode_u8_col(raw, &mut pos, n)?;
+    let statuses = crg1_decode_u8_col(raw, &mut pos, n)?;
+    let cost_provs = crg1_decode_u8_col(raw, &mut pos, n)?;
+    let mut start_ns = Vec::with_capacity(n);
+    let mut cur_start = varint::decode_u64(raw, &mut pos)?;
+    start_ns.push(cur_start);
+    for _ in 1..n {
+        let delta = varint::decode_i64(raw, &mut pos)?;
+        cur_start = (cur_start as i128 + delta as i128) as u64;
+        start_ns.push(cur_start);
+    }
+    let mut end_ns = Vec::with_capacity(n);
+    for &st in &start_ns {
+        let dur = varint::decode_i64(raw, &mut pos)?;
+        end_ns.push((st as i128 + dur as i128) as u64);
+    }
+    let input_tokens = crg1_decode_u64_col(raw, &mut pos, n)?;
+    let output_tokens = crg1_decode_u64_col(raw, &mut pos, n)?;
+    let cache_read_tokens = crg1_decode_u64_col(raw, &mut pos, n)?;
+    let cache_write_tokens = crg1_decode_u64_col(raw, &mut pos, n)?;
+    let reasoning_tokens = crg1_decode_u64_col(raw, &mut pos, n)?;
+    let step_indices = crg1_decode_u64_col(raw, &mut pos, n)?;
+    let context_depths = crg1_decode_u64_col(raw, &mut pos, n)?;
+
+    let cost_tag = *raw
+        .get(pos)
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 cost tag".into()))?;
+    pos += 1;
+    let cost_usd: Vec<f64> = match cost_tag {
+        0 => {
+            let end = pos
+                .checked_add(8)
+                .filter(|&e| e <= raw.len())
+                .ok_or_else(|| DbError::Corruption("truncated CRG1 const cost".into()))?;
+            let c = f64::from_le_bytes(raw[pos..end].try_into().unwrap());
+            pos = end;
+            vec![c; n]
+        }
+        1 => {
+            let dlen = varint::decode_u64(raw, &mut pos)? as usize;
+            let dict_end = pos
+                .checked_add(dlen.saturating_mul(8))
+                .filter(|&e| e <= raw.len())
+                .ok_or_else(|| DbError::Corruption("truncated CRG1 cost dict".into()))?;
+            let mut dict = Vec::with_capacity(dlen);
+            for &ch in raw[pos..dict_end].as_chunks::<8>().0 {
+                dict.push(f64::from_le_bytes(ch));
+            }
+            pos = dict_end;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let id = varint::decode_u64(raw, &mut pos)? as usize;
+                let v = *dict
+                    .get(id)
+                    .ok_or_else(|| DbError::Corruption("CRG1 cost dict id out of bounds".into()))?;
+                out.push(v);
+            }
+            out
+        }
+        2 => {
+            let end = pos
+                .checked_add(n.saturating_mul(8))
+                .filter(|&e| e <= raw.len())
+                .ok_or_else(|| DbError::Corruption("truncated CRG1 raw cost".into()))?;
+            let out = raw[pos..end]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&ch| f64::from_le_bytes(ch))
+                .collect();
+            pos = end;
+            out
+        }
+        other => return Err(DbError::Corruption(format!("unknown CRG1 cost tag {other}"))),
+    };
+
+    // 5. Optional Merkle refs & fork metadata
+    let context_dag_heads = crg1_decode_opt_hash_col(raw, &mut pos, n)?;
+    let output_blob_refs = crg1_decode_opt_hash_col(raw, &mut pos, n)?;
+    let tool_args_refs = crg1_decode_opt_hash_col(raw, &mut pos, n)?;
+    let tool_result_refs = crg1_decode_opt_hash_col(raw, &mut pos, n)?;
+
+    let fork_tag = *raw
+        .get(pos)
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 fork tag".into()))?;
+    pos += 1;
+    let mut forked_from_traces = vec![None; n];
+    let mut forked_from_steps = vec![None; n];
+    if fork_tag == 1 {
+        let bm_len = n.div_ceil(8);
+        let bm_end = pos
+            .checked_add(bm_len)
+            .filter(|&e| e <= raw.len())
+            .ok_or_else(|| DbError::Corruption("truncated CRG1 fork bitmap".into()))?;
+        let bm = &raw[pos..bm_end];
+        pos = bm_end;
+        for i in 0..n {
+            if (bm[i >> 3] & (1u8 << (i & 7))) != 0 {
+                let end = pos
+                    .checked_add(16)
+                    .filter(|&e| e <= raw.len())
+                    .ok_or_else(|| DbError::Corruption("truncated CRG1 fork trace".into()))?;
+                forked_from_traces[i] = Some(TraceId(raw[pos..end].try_into().unwrap()));
+                pos = end;
+                forked_from_steps[i] = Some(varint::decode_u64(raw, &mut pos)? as u32);
+            }
+        }
+    } else if fork_tag != 0 {
+        return Err(DbError::Corruption("unknown CRG1 fork tag".into()));
+    }
+
+    // 6. Inline text payloads & inline `input_messages`
+    let output_texts = crg1_decode_str_col(raw, &mut pos, n)?;
+    let tool_args_vec = crg1_decode_str_col(raw, &mut pos, n)?;
+    let tool_results = crg1_decode_str_col(raw, &mut pos, n)?;
+
+    let msg_tag = *raw
+        .get(pos)
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 messages tag".into()))?;
+    pos += 1;
+    let mut input_messages_col = vec![Vec::new(); n];
+    if msg_tag == 1 {
+        let bm_len = n.div_ceil(8);
+        let bm_end = pos
+            .checked_add(bm_len)
+            .filter(|&e| e <= raw.len())
+            .ok_or_else(|| DbError::Corruption("truncated CRG1 messages bitmap".into()))?;
+        let bm = &raw[pos..bm_end];
+        pos = bm_end;
+        for (i, slot) in input_messages_col.iter_mut().enumerate() {
+            if (bm[i >> 3] & (1u8 << (i & 7))) != 0 {
+                *slot = crate::model::span::read_inline_messages(raw, &mut pos)?;
+            }
+        }
+    } else if msg_tag != 0 {
+        return Err(DbError::Corruption("unknown CRG1 messages tag".into()));
+    }
+
+    // 7. `attributes`, `tags`, `events`, `embedding`
+    let attr_strs = crg1_decode_str_col(raw, &mut pos, n)?;
+    let mut parsed_attrs_cache: HashMap<&str, BTreeMap<String, crate::codec::json::JsonValue>> =
+        HashMap::new();
+    let mut attrs_col = Vec::with_capacity(n);
+    for s in &attr_strs {
+        if s.is_empty() || s == "{}" {
+            attrs_col.push(BTreeMap::new());
+        } else if let Some(cached) = parsed_attrs_cache.get(s.as_str()) {
+            attrs_col.push(cached.clone());
+        } else {
+            let map = json::parse_tagged_internal(s)?
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            parsed_attrs_cache.insert(s.as_str(), map.clone());
+            attrs_col.push(map);
+        }
+    }
+
+    let tags_tag = *raw
+        .get(pos)
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 tags tag".into()))?;
+    pos += 1;
+    let mut tags_col = vec![Vec::new(); n];
+    if tags_tag == 1 {
+        for slot in &mut tags_col {
+            let tlen = varint::decode_u64(raw, &mut pos)? as usize;
+            let mut tags = Vec::with_capacity(tlen.min(64));
+            for _ in 0..tlen {
+                let slen = varint::decode_u64(raw, &mut pos)? as usize;
+                let end = pos
+                    .checked_add(slen)
+                    .filter(|&e| e <= raw.len())
+                    .ok_or_else(|| DbError::Corruption("truncated CRG1 tag string".into()))?;
+                let s = std::str::from_utf8(&raw[pos..end])
+                    .map_err(|_| DbError::Corruption("invalid UTF-8 in CRG1 tag".into()))?;
+                tags.push(s.to_string());
+                pos = end;
+            }
+            *slot = tags;
+        }
+    } else if tags_tag != 0 {
+        return Err(DbError::Corruption("unknown CRG1 tags tag".into()));
+    }
+
+    let ev_tag = *raw
+        .get(pos)
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 events tag".into()))?;
+    pos += 1;
+    let mut events_col = vec![Vec::new(); n];
+    if ev_tag == 1 {
+        let ev_strs = crg1_decode_str_col(raw, &mut pos, n)?;
+        for (slot, s) in events_col.iter_mut().zip(ev_strs.iter()) {
+            if !s.is_empty() && s != "[]" {
+                *slot = json::parse_tagged_internal(s)?
+                    .as_array()
+                    .map(|a| a.iter().filter_map(SpanEvent::from_json).collect())
+                    .unwrap_or_default();
+            }
+        }
+    } else if ev_tag != 0 {
+        return Err(DbError::Corruption("unknown CRG1 events tag".into()));
+    }
+
+    let emb_tag = *raw
+        .get(pos)
+        .ok_or_else(|| DbError::Corruption("truncated CRG1 embedding tag".into()))?;
+    pos += 1;
+    let mut emb_col = vec![None; n];
+    if emb_tag == 1 {
+        for slot in &mut emb_col {
+            let elen = varint::decode_u64(raw, &mut pos)? as usize;
+            if elen > 0 {
+                let bytes = elen
+                    .checked_mul(4)
+                    .and_then(|b| pos.checked_add(b))
+                    .filter(|&e| e <= raw.len())
+                    .ok_or_else(|| DbError::Corruption("truncated CRG1 embedding".into()))?;
+                let mut v = Vec::with_capacity(elen);
+                for &ch in raw[pos..bytes].as_chunks::<4>().0 {
+                    v.push(f32::from_le_bytes(ch));
+                }
+                pos = bytes;
+                *slot = Some(v);
+            }
+        }
+    } else if emb_tag != 0 {
+        return Err(DbError::Corruption("unknown CRG1 embedding tag".into()));
+    }
+
+    // Reassemble `n` full lossless `Span` values by moving out of column vectors.
+    let mut spans = Vec::with_capacity(n);
+    let mut it_tid = trace_ids.into_iter();
+    let mut it_sid = span_ids.into_iter();
+    let mut it_pid = parent_span_ids.into_iter();
+    let mut it_sess = session_ids.into_iter();
+    let mut it_conv = conversation_ids.into_iter();
+    let mut it_user = user_ids.into_iter();
+    let mut it_agent = agent_names.into_iter();
+    let mut it_aver = agent_versions.into_iter();
+    let mut it_gen = generation_ids.into_iter();
+    let mut it_roll = rollout_group_ids.into_iter();
+    let mut it_embid = embodiment_ids.into_iter();
+    let mut it_name = names.into_iter();
+    let mut it_op = operation_names.into_iter();
+    let mut it_prov = providers.into_iter();
+    let mut it_model = models.into_iter();
+    let mut it_smsg = status_messages.into_iter();
+    let mut it_fin = finish_reasons.into_iter();
+    let mut it_tool = tool_names.into_iter();
+    let mut it_mcpm = mcp_methods.into_iter();
+    let mut it_mcpr = mcp_resource_uris.into_iter();
+    let mut it_exp = experiment_ids.into_iter();
+    let mut it_ds = dataset_item_ids.into_iter();
+    let mut it_kind = kinds.into_iter();
+    let mut it_stat = statuses.into_iter();
+    let mut it_cprov = cost_provs.into_iter();
+    let mut it_st = start_ns.into_iter();
+    let mut it_en = end_ns.into_iter();
+    let mut it_itok = input_tokens.into_iter();
+    let mut it_otok = output_tokens.into_iter();
+    let mut it_crtok = cache_read_tokens.into_iter();
+    let mut it_cwtok = cache_write_tokens.into_iter();
+    let mut it_rtok = reasoning_tokens.into_iter();
+    let mut it_step = step_indices.into_iter();
+    let mut it_cdep = context_depths.into_iter();
+    let mut it_cost = cost_usd.into_iter();
+    let mut it_dag = context_dag_heads.into_iter();
+    let mut it_outref = output_blob_refs.into_iter();
+    let mut it_argref = tool_args_refs.into_iter();
+    let mut it_resref = tool_result_refs.into_iter();
+    let mut it_ft = forked_from_traces.into_iter();
+    let mut it_fs = forked_from_steps.into_iter();
+    let mut it_outt = output_texts.into_iter();
+    let mut it_targs = tool_args_vec.into_iter();
+    let mut it_tres = tool_results.into_iter();
+    let mut it_msgs = input_messages_col.into_iter();
+    let mut it_attrs = attrs_col.into_iter();
+    let mut it_tags = tags_col.into_iter();
+    let mut it_evs = events_col.into_iter();
+    let mut it_emb = emb_col.into_iter();
+
+    for _ in 0..n {
+        spans.push(Span {
+            trace_id: it_tid.next().unwrap(),
+            span_id: it_sid.next().unwrap(),
+            parent_span_id: it_pid.next().unwrap(),
+            session_id: it_sess.next().unwrap(),
+            conversation_id: it_conv.next().unwrap(),
+            user_id: it_user.next().unwrap(),
+            agent_name: it_agent.next().unwrap(),
+            agent_version: it_aver.next().unwrap(),
+            generation_id: it_gen.next().unwrap(),
+            rollout_group_id: it_roll.next().unwrap(),
+            embodiment_id: it_embid.next().unwrap(),
+            name: it_name.next().unwrap(),
+            operation_name: it_op.next().unwrap(),
+            kind: SpanKind::from_u8(it_kind.next().unwrap()),
+            provider: it_prov.next().unwrap(),
+            model: it_model.next().unwrap(),
+            start_ns: it_st.next().unwrap(),
+            end_ns: it_en.next().unwrap(),
+            status: SpanStatus::from_u8(it_stat.next().unwrap()),
+            status_message: it_smsg.next().unwrap(),
+            finish_reason: it_fin.next().unwrap(),
+            input_tokens: it_itok.next().unwrap(),
+            output_tokens: it_otok.next().unwrap(),
+            cache_read_tokens: it_crtok.next().unwrap(),
+            cache_write_tokens: it_cwtok.next().unwrap(),
+            reasoning_tokens: it_rtok.next().unwrap(),
+            cost_usd: it_cost.next().unwrap(),
+            cost_provenance: CostProvenance::from_u8(it_cprov.next().unwrap()),
+            replaced_eqver_ambiguous_cost: false,
+            step_index: it_step.next().unwrap() as u32,
+            tool_name: it_tool.next().unwrap(),
+            mcp_method: it_mcpm.next().unwrap(),
+            mcp_resource_uri: it_mcpr.next().unwrap(),
+            context_dag_head: it_dag.next().unwrap(),
+            context_depth: it_cdep.next().unwrap() as u32,
+            output_blob_ref: it_outref.next().unwrap(),
+            tool_args_ref: it_argref.next().unwrap(),
+            tool_result_ref: it_resref.next().unwrap(),
+            input_messages: it_msgs.next().unwrap(),
+            output_text: it_outt.next().unwrap(),
+            tool_args: it_targs.next().unwrap(),
+            tool_result: it_tres.next().unwrap(),
+            experiment_id: it_exp.next().unwrap(),
+            dataset_item_id: it_ds.next().unwrap(),
+            forked_from_trace: it_ft.next().unwrap(),
+            forked_from_step: it_fs.next().unwrap(),
+            embedding: it_emb.next().unwrap(),
+            tags: it_tags.next().unwrap(),
+            attributes: it_attrs.next().unwrap(),
+            events: it_evs.next().unwrap(),
+            rls_alert_tenant_override: None,
+        });
+    }
+    Ok(spans)
 }
 
 fn decompress_section(input: &[u8]) -> Result<Vec<u8>> {
@@ -2662,6 +3583,7 @@ impl ColumnarSegment {
         let mut row_cursor = 0usize;
         let mut rg_idx = 0usize;
         while row_cursor < sorted.len() {
+            let start_row_idx = row_cursor;
             let start_row = row_cursor as u32;
             let mut rg_min_start = u64::MAX;
             let mut rg_max_start = 0u64;
@@ -2671,13 +3593,19 @@ impl ColumnarSegment {
             let mut rg_max_cost = f64::NEG_INFINITY;
             let mut min_trace_id = sorted[row_cursor].trace_id;
             let mut max_trace_id = min_trace_id;
-            let mut rg_payload = Vec::new();
+            let mut est_raw_bytes = 0usize;
             let mut rg_rows = 0usize;
 
             while row_cursor < sorted.len() && rg_rows < ROW_GROUP_ROWS {
                 let s = &sorted[row_cursor];
-                let bin = s.encode_bin();
-                if rg_rows > 0 && rg_payload.len().saturating_add(bin.len() + 8) > ROW_GROUP_MAX_RAW_BYTES {
+                let est_row = 192usize
+                    .saturating_add(s.output_text.len())
+                    .saturating_add(s.tool_args.len())
+                    .saturating_add(s.tool_result.len())
+                    .saturating_add(s.input_messages_bytes())
+                    .saturating_add(s.attributes.len().saturating_mul(48))
+                    .saturating_add(s.embedding.as_ref().map_or(0, |e| e.len().saturating_mul(4)));
+                if rg_rows > 0 && est_raw_bytes.saturating_add(est_row) > ROW_GROUP_MAX_RAW_BYTES {
                     break;
                 }
                 if s.trace_id < min_trace_id {
@@ -2693,15 +3621,12 @@ impl ColumnarSegment {
                 rg_max_dur = rg_max_dur.max(dur);
                 rg_min_cost = rg_min_cost.min(s.cost_usd);
                 rg_max_cost = rg_max_cost.max(s.cost_usd);
-                varint::encode_u64(bin.len() as u64, &mut rg_payload);
-                rg_payload.extend_from_slice(&bin);
+                est_raw_bytes = est_raw_bytes.saturating_add(est_row);
                 rg_rows += 1;
                 row_cursor += 1;
             }
 
-            let mut raw_rg = Vec::with_capacity(rg_payload.len() + 10);
-            varint::encode_u64(rg_rows as u64, &mut raw_rg);
-            raw_rg.extend_from_slice(&rg_payload);
+            let raw_rg = encode_columnar_row_group(&sorted[start_row_idx..row_cursor]);
 
             rg_metas.push(RowGroupMeta {
                 rg_idx: rg_idx as u32,
@@ -6475,6 +7400,22 @@ impl ColumnarSegment {
         base_row: usize,
         dv: Option<&DeletionVector>,
     ) -> Result<Vec<Span>> {
+        if raw.starts_with(CRG1_MAGIC) {
+            let decoded = decode_columnar_row_group(raw)?;
+            let mut out = Vec::with_capacity(decoded.len());
+            for (row_offset, sp) in decoded.into_iter().enumerate() {
+                let global_row = base_row.saturating_add(row_offset);
+                let deleted = match (dv, u32::try_from(global_row)) {
+                    (Some(d), Ok(r)) => d.contains(r),
+                    _ => false,
+                };
+                if !deleted {
+                    out.push(sp);
+                }
+            }
+            record_decoded_span_rows(out.len());
+            return Ok(out);
+        }
         let mut pos = 0usize;
         let count = varint::decode_u64(raw, &mut pos)? as usize;
         let mut out = Vec::with_capacity(count.min(raw.len() / 8 + 1));
@@ -6522,8 +7463,24 @@ impl ColumnarSegment {
         &self,
         mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let mut block = |section: &str, base| {
+        let mut block = |section: &str, base: usize| {
             let raw = decompress_section(&self.read_section_cow(section)?)?;
+            if raw.starts_with(CRG1_MAGIC) {
+                let spans = decode_columnar_row_group(&raw)?;
+                let dv = self.deletion_vec.as_deref();
+                for (row_offset, sp) in spans.into_iter().enumerate() {
+                    let global_row = base.saturating_add(row_offset);
+                    let deleted = match (dv, u32::try_from(global_row)) {
+                        (Some(d), Ok(r)) => d.contains(r),
+                        _ => false,
+                    };
+                    if !deleted {
+                        let bin = sp.encode_bin();
+                        visit(global_row, &bin)?;
+                    }
+                }
+                return Ok(());
+            }
             let mut pos = 0;
             let count = varint::decode_u64(&raw, &mut pos)? as usize;
             Self::visit_span_rows(
@@ -6583,6 +7540,26 @@ impl ColumnarSegment {
             let size = u32::from_le_bytes(header.try_into().unwrap()) as usize;
             frame.reserve(size)?;
             let raw = decompress_section_bounded(&compressed, size)?;
+            if raw.starts_with(CRG1_MAGIC) {
+                let spans = decode_columnar_row_group(&raw)?;
+                for (offset, span) in spans.into_iter().enumerate() {
+                    qctx.check()?;
+                    let row = base_row.saturating_add(offset);
+                    if range.as_ref().is_some_and(|r| row >= r.end) {
+                        break;
+                    }
+                    if range.as_ref().is_none_or(|r| r.contains(&row)) && !self.is_row_deleted(row) {
+                        let mut decoded = QueryScratch::new(qctx);
+                        let actual = crate::storage::stateless_ingest::span_memory_bytes(&span);
+                        decoded.reserve(actual.max(std::mem::size_of::<Span>()))?;
+                        record_decoded_span_rows(1);
+                        if !visit(row, span)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                return Ok(true);
+            }
             let mut pos = 0;
             let count = varint::decode_u64(&raw, &mut pos)? as usize;
             for offset in 0..count {
@@ -6729,6 +7706,20 @@ impl ColumnarSegment {
                     j += 1;
                 }
                 let raw = decompress_section(&self.read_section_cow(&format!("rg_{rg_idx}"))?)?;
+                if raw.starts_with(CRG1_MAGIC) {
+                    let mut spans = decode_columnar_row_group(&raw)?;
+                    let mut decoded_in_rg = 0usize;
+                    for &target_row in &live_rows[i..j] {
+                        let local = target_row - rg_base;
+                        if local < spans.len() {
+                            visit(target_row, std::mem::take(&mut spans[local]));
+                            decoded_in_rg += 1;
+                        }
+                    }
+                    record_decoded_span_rows(decoded_in_rg);
+                    i = j;
+                    continue;
+                }
                 let mut rpos = 0usize;
                 let rg_total = varint::decode_u64(&raw, &mut rpos)? as usize;
                 if rg_total > crate::codec::columnar::MAX_COL_ROWS {
@@ -6918,6 +7909,21 @@ impl ColumnarSegment {
         local_end: usize,
     ) -> Result<Vec<Span>> {
         let raw = decompress_section(&self.read_section_cow(&format!("rg_{rg_idx}"))?)?;
+        if raw.starts_with(CRG1_MAGIC) {
+            let decoded = decode_columnar_row_group(&raw)?;
+            let end = local_end.min(decoded.len());
+            if local_start >= end {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::with_capacity(end - local_start);
+            for (row_idx, sp) in decoded.into_iter().enumerate().take(end).skip(local_start) {
+                if !self.is_row_deleted(rg_base.saturating_add(row_idx)) {
+                    out.push(sp);
+                }
+            }
+            record_decoded_span_rows(out.len());
+            return Ok(out);
+        }
         let mut rpos = 0usize;
         let total = varint::decode_u64(&raw, &mut rpos)? as usize;
         if total > crate::codec::columnar::MAX_COL_ROWS {

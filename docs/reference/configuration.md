@@ -72,6 +72,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `max_query_memory_bytes` | `256 * 1024 * 1024` |
 | `max_vector_memory_bytes` | `None` |
 | `ivf_cache_bytes` | `None` |
+| `merkle_inline_payload_threshold_bytes` | `0` |
 | `query_spill_threshold_bytes` | `None` |
 | `encryption_key` | `None` |
 | `key_ring` | `None` |
@@ -170,6 +171,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--max-query-memory-mb` | value | `TRAJECTDB_MAX_QUERY_MEMORY_MB` | 256 MiB |
 | `--max-query-ms` | value | `TRAJECTDB_MAX_QUERY_MS` | 30,000 ms |
 | `--max-vector-memory-mb` | value | `TRAJECTDB_MAX_VECTOR_MEMORY_MB` | Unset (unbounded) |
+| `--merkle-inline-threshold-bytes` | value | `TRAJECTDB_MERKLE_INLINE_THRESHOLD_BYTES` | 0 bytes (always offload non-empty payloads to Merkle-DAG; 512 bytes in bulk-convert) |
 | `--multi-raft-allowed-peers` | value | `TRAJECTDB_RAFT_ALLOWED_PEERS` | Unset |
 | `--multi-raft-bind` | value | `TRAJECTDB_MULTI_RAFT_BIND` | Unset |
 | `--multi-raft-ca` | value | `TRAJECTDB_MULTI_RAFT_CA` | Unset |

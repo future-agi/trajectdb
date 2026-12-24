@@ -285,6 +285,11 @@ pub struct DbConfig {
     /// Optional bounded in-RAM block cache budget in bytes for attached `.tivf` IVF vector indexes
     /// (`None` = default 64 MiB).
     pub ivf_cache_bytes: Option<usize>,
+    /// Minimum payload length in bytes before offloading single-message `input_messages` (without
+    /// multimodal parts/tool_calls) and text payloads (`output_text`, `tool_args`, `tool_result`)
+    /// into Merkle-DAG packfiles (`0` = always offload non-empty payloads; e.g. `512` keeps short
+    /// single-turn agent spans inline inside columnar `.tseg` row groups with zero DAG/pack overhead).
+    pub merkle_inline_payload_threshold_bytes: usize,
     /// Optional spill-to-disk threshold in bytes for external `GROUP BY` / `ORDER BY` under `<data_dir>/.spill/`.
     /// When `Some(bytes)`, large sorts and aggregations spill compressed runs to NVMe instead of failing OOM!
     pub query_spill_threshold_bytes: Option<usize>,
@@ -439,6 +444,7 @@ impl DbConfig {
             max_query_memory_bytes: 256 * 1024 * 1024,
             max_vector_memory_bytes: None,
             ivf_cache_bytes: None,
+            merkle_inline_payload_threshold_bytes: 0,
             query_spill_threshold_bytes: None,
             encryption_key: None,
             key_ring: None,
@@ -498,6 +504,13 @@ impl DbConfig {
         self.iceberg_refresh_table = table_name.into();
         self.iceberg_refresh_query = query.into();
         self.iceberg_refresh_object_store = use_object_store;
+        self
+    }
+
+    /// Configure the minimum byte threshold before short payloads are offloaded into Merkle-DAG
+    /// packfiles (`0` = always offload; e.g. `512` keeps short payloads inline inside `.tseg`).
+    pub fn with_merkle_inline_payload_threshold(mut self, bytes: usize) -> Self {
+        self.merkle_inline_payload_threshold_bytes = bytes;
         self
     }
 
@@ -3078,6 +3091,7 @@ struct IngestPrepFlags {
     auto_cost_estimation: bool,
     auto_sketch_embeddings: bool,
     async_secondary_indexing: bool,
+    merkle_inline_payload_threshold_bytes: usize,
 }
 
 /// Restoring a materialized row is distinct from accepting a new span.
@@ -8925,6 +8939,7 @@ impl TrajectDb {
             auto_cost_estimation: config.auto_cost_estimation,
             auto_sketch_embeddings: config.auto_sketch_embeddings,
             async_secondary_indexing: config.async_secondary_indexing,
+            merkle_inline_payload_threshold_bytes: config.merkle_inline_payload_threshold_bytes,
         };
         if has_mvs_at_open && !read_only {
             let wal_had_mv_replay_spans = !mv_replay_spans.is_empty();
@@ -9431,6 +9446,7 @@ impl TrajectDb {
             auto_cost_estimation: config.auto_cost_estimation,
             auto_sketch_embeddings: config.auto_sketch_embeddings,
             async_secondary_indexing: config.async_secondary_indexing,
+            merkle_inline_payload_threshold_bytes: config.merkle_inline_payload_threshold_bytes,
         };
         if storage_root.join("cli_auth_latched").exists() {
             config.auth_required = true;
@@ -16721,25 +16737,39 @@ impl TrajectDb {
         // 100% lock-free parallel Merkle FastCDC + BLAKE3 + 4 MiB Solid-Block Zstd(3) + `encode_bin()`!
         // Zero-lock fast path: when no span carries Merkle payloads/large attributes, encode WAL
         // frames directly on this writer's core without acquiring `self.inner.read()` or spawning threads!
+        let inline_payload_threshold = self.ingest_flags.merkle_inline_payload_threshold_bytes;
         let any_merkle_work = prepared_spans.iter().any(|sp| {
-            !sp.input_messages.is_empty()
-                || !sp.output_text.is_empty()
-                || !sp.tool_args.is_empty()
-                || !sp.tool_result.is_empty()
-                || sp.attributes.iter().any(|(ak, av)| {
-                    !inline_identity_attr(ak)
-                        && match av {
-                            JsonValue::String(s) => {
-                                s.len() >= ATTR_INTERN_MIN_BYTES
-                                    && !s.starts_with(ATTR_CDC_STR_PREFIX)
-                                    && !s.starts_with(ATTR_CDC_JSON_PREFIX)
-                            }
-                            JsonValue::Object(_) | JsonValue::Array(_) => true,
-                            _ => false,
+            crate::model::span::should_intern_messages_to_merkle(
+                &sp.input_messages,
+                inline_payload_threshold,
+            ) || crate::model::span::should_intern_text_to_merkle(
+                &sp.output_text,
+                inline_payload_threshold,
+            ) || crate::model::span::should_intern_text_to_merkle(
+                &sp.tool_args,
+                inline_payload_threshold,
+            ) || crate::model::span::should_intern_text_to_merkle(
+                &sp.tool_result,
+                inline_payload_threshold,
+            ) || sp.attributes.iter().any(|(ak, av)| {
+                !inline_identity_attr(ak)
+                    && match av {
+                        JsonValue::String(s) => {
+                            s.len() >= ATTR_INTERN_MIN_BYTES
+                                && !s.starts_with(ATTR_CDC_STR_PREFIX)
+                                && !s.starts_with(ATTR_CDC_JSON_PREFIX)
                         }
-                })
+                        JsonValue::Object(_) | JsonValue::Array(_) => true,
+                        _ => false,
+                    }
+            })
         });
         let pre_merkle = if !any_merkle_work {
+            for sp in &mut prepared_spans {
+                if !sp.input_messages.is_empty() && sp.context_depth == 0 {
+                    sp.context_depth = sp.input_messages.len() as u32;
+                }
+            }
             let encoded_bins: Vec<Vec<u8>> = prepared_spans.iter().map(|s| s.encode_bin()).collect();
             if has_spans_mvs && mv_spans.is_none() {
                 mv_spans = Some(prepared_spans.clone());
@@ -16776,9 +16806,10 @@ impl TrajectDb {
                         ATTR_INTERN_MIN_BYTES,
                         ATTR_CDC_STR_PREFIX,
                         ATTR_CDC_JSON_PREFIX,
+                        inline_payload_threshold,
                     )?
                 } else {
-                    crate::storage::merkle_dag::prepare_spans_merkle_parallel(
+                    crate::storage::merkle_dag::prepare_spans_merkle_parallel_with_threshold(
                         &mut prepared_spans,
                         &read_handle,
                         zstd_level,
@@ -16786,6 +16817,7 @@ impl TrajectDb {
                         ATTR_INTERN_MIN_BYTES,
                         ATTR_CDC_STR_PREFIX,
                         ATTR_CDC_JSON_PREFIX,
+                        inline_payload_threshold,
                     )?
                 };
                 if has_spans_mvs && mv_spans.is_none() {
@@ -17336,24 +17368,39 @@ impl TrajectDb {
                             {
                                 mark_lww_unreconciled = true;
                             }
+                            let inline_thresh = db.config.merkle_inline_payload_threshold_bytes;
                             // Merkle-DAG Prefix Deduplication & Content-Addressed Blob Interning (zero per-message fsync!)
-                            if !sp.input_messages.is_empty() {
+                            if crate::model::span::should_intern_messages_to_merkle(
+                                &sp.input_messages,
+                                inline_thresh,
+                            ) {
                                 let (head, depth) = db.merkle.intern_messages(&sp.input_messages)?;
                                 sp.context_dag_head = head;
                                 sp.context_depth = depth;
                                 merkle_touched = true;
+                            } else if !sp.input_messages.is_empty() {
+                                sp.context_depth = sp.input_messages.len() as u32;
                             }
-                            if !sp.output_text.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.output_text,
+                                inline_thresh,
+                            ) {
                                 sp.output_blob_ref =
                                     Some(db.merkle.intern_blob(sp.output_text.as_bytes())?);
                                 merkle_touched = true;
                             }
-                            if !sp.tool_args.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.tool_args,
+                                inline_thresh,
+                            ) {
                                 sp.tool_args_ref =
                                     Some(db.merkle.intern_blob(sp.tool_args.as_bytes())?);
                                 merkle_touched = true;
                             }
-                            if !sp.tool_result.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.tool_result,
+                                inline_thresh,
+                            ) {
                                 sp.tool_result_ref =
                                     Some(db.merkle.intern_blob(sp.tool_result.as_bytes())?);
                                 merkle_touched = true;
@@ -17393,10 +17440,18 @@ impl TrajectDb {
                                 }
                             }
 
-                            sp.input_messages.clear();
-                            sp.output_text.clear();
-                            sp.tool_args.clear();
-                            sp.tool_result.clear();
+                            if sp.context_dag_head.is_some() {
+                                sp.input_messages.clear();
+                            }
+                            if sp.output_blob_ref.is_some() {
+                                sp.output_text.clear();
+                            }
+                            if sp.tool_args_ref.is_some() {
+                                sp.tool_args.clear();
+                            }
+                            if sp.tool_result_ref.is_some() {
+                                sp.tool_result.clear();
+                            }
 
                             // Stage cached in-memory CDC triggers (published ONLY AFTER Merkle + WAL commit!)
                             if !db.cached_triggers.is_empty() {
@@ -30015,25 +30070,40 @@ impl TrajectDb {
                             sp.output_blob_ref = None;
                             sp.tool_args_ref = None;
                             sp.tool_result_ref = None;
+                            let inline_thresh = db.config.merkle_inline_payload_threshold_bytes;
                             let mut merkle_touched = false;
-                            if !sp.input_messages.is_empty() {
+                            if crate::model::span::should_intern_messages_to_merkle(
+                                &sp.input_messages,
+                                inline_thresh,
+                            ) {
                                 let (head, depth) =
                                     db.merkle.intern_messages(&sp.input_messages)?;
                                 sp.context_dag_head = head;
                                 sp.context_depth = depth;
                                 merkle_touched = true;
+                            } else if !sp.input_messages.is_empty() {
+                                sp.context_depth = sp.input_messages.len() as u32;
                             }
-                            if !sp.output_text.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.output_text,
+                                inline_thresh,
+                            ) {
                                 sp.output_blob_ref =
                                     Some(db.merkle.intern_blob(sp.output_text.as_bytes())?);
                                 merkle_touched = true;
                             }
-                            if !sp.tool_args.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.tool_args,
+                                inline_thresh,
+                            ) {
                                 sp.tool_args_ref =
                                     Some(db.merkle.intern_blob(sp.tool_args.as_bytes())?);
                                 merkle_touched = true;
                             }
-                            if !sp.tool_result.is_empty() {
+                            if crate::model::span::should_intern_text_to_merkle(
+                                &sp.tool_result,
+                                inline_thresh,
+                            ) {
                                 sp.tool_result_ref =
                                     Some(db.merkle.intern_blob(sp.tool_result.as_bytes())?);
                                 merkle_touched = true;
@@ -42696,6 +42766,7 @@ fn upload_eval_ssts_offlock(
 /// Single-thread zero-spawn Merkle FastCDC + BLAKE3 + Solid-Block Zstd + `encode_bin()` prep
 /// used when multiple concurrent streaming writers are already saturating CPU cores (eliminating
 /// nested OS thread-spawn oversubscription while producing byte-for-byte identical Merkle blocks).
+#[allow(clippy::too_many_arguments)]
 fn prepare_spans_merkle_inline(
     spans: &mut [Span],
     read_handle: &crate::storage::merkle_dag::MerkleReadHandle,
@@ -42704,6 +42775,7 @@ fn prepare_spans_merkle_inline(
     attr_intern_min_bytes: usize,
     attr_cdc_str_prefix: &str,
     attr_cdc_json_prefix: &str,
+    inline_payload_threshold_bytes: usize,
 ) -> Result<crate::storage::merkle_dag::PreparedMerkleBatch> {
     use crate::codec::compress::detect_media_format;
     use crate::codec::media::fastcdc_split;
@@ -42734,7 +42806,10 @@ fn prepare_spans_merkle_inline(
     let mut deduped_msg_refs_delta = 0u64;
 
     for sp in spans.iter_mut() {
-        if !sp.input_messages.is_empty() {
+        if crate::model::span::should_intern_messages_to_merkle(
+            &sp.input_messages,
+            inline_payload_threshold_bytes,
+        ) {
             let mut parent: Option<Hash256> = None;
             for (idx, msg) in sp.input_messages.iter().enumerate() {
                 let (node, bytes) = DagNode::for_message(msg, parent, (idx + 1) as u32);
@@ -42765,6 +42840,8 @@ fn prepare_spans_merkle_inline(
             }
             sp.context_dag_head = parent;
             sp.context_depth = sp.input_messages.len() as u32;
+        } else if !sp.input_messages.is_empty() {
+            sp.context_depth = sp.input_messages.len() as u32;
         }
 
         let mut intern_field = |text: &mut String| -> Result<Option<Hash256>> {
@@ -42790,13 +42867,22 @@ fn prepare_spans_merkle_inline(
             Ok(Some(hash))
         };
 
-        if !sp.output_text.is_empty() {
+        if crate::model::span::should_intern_text_to_merkle(
+            &sp.output_text,
+            inline_payload_threshold_bytes,
+        ) {
             sp.output_blob_ref = intern_field(&mut sp.output_text)?;
         }
-        if !sp.tool_args.is_empty() {
+        if crate::model::span::should_intern_text_to_merkle(
+            &sp.tool_args,
+            inline_payload_threshold_bytes,
+        ) {
             sp.tool_args_ref = intern_field(&mut sp.tool_args)?;
         }
-        if !sp.tool_result.is_empty() {
+        if crate::model::span::should_intern_text_to_merkle(
+            &sp.tool_result,
+            inline_payload_threshold_bytes,
+        ) {
             sp.tool_result_ref = intern_field(&mut sp.tool_result)?;
         }
 
@@ -42882,10 +42968,18 @@ fn prepare_spans_merkle_inline(
             *av = JsonValue::String(format!("{prefix}{}", blob_hash.to_hex()));
         }
 
-        sp.input_messages.clear();
-        sp.output_text.clear();
-        sp.tool_args.clear();
-        sp.tool_result.clear();
+        if sp.context_dag_head.is_some() {
+            sp.input_messages.clear();
+        }
+        if sp.output_blob_ref.is_some() {
+            sp.output_text.clear();
+        }
+        if sp.tool_args_ref.is_some() {
+            sp.tool_args.clear();
+        }
+        if sp.tool_result_ref.is_some() {
+            sp.tool_result.clear();
+        }
         encoded_bins.push(sp.encode_bin());
     }
 

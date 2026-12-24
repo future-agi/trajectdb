@@ -3738,6 +3738,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--max-query-memory-mb",
             "--max-vector-memory-mb",
             "--ivf-cache-mb",
+            "--merkle-inline-threshold-bytes",
             "--rate-limit-rps",
             "--cors-allow-origin",
             "--cors-allow-origins",
@@ -4252,6 +4253,13 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     if let Some(raw) = parsed.val_or_env("--ivf-cache-mb", "TRAJECTDB_IVF_CACHE_MB") {
         let mb = parse_guardrail_uint::<usize>(&raw, "--ivf-cache-mb", "megabytes")?;
         cfg.ivf_cache_bytes = Some(mb.saturating_mul(1024 * 1024));
+    }
+    if let Some(raw) = parsed.val_or_env(
+        "--merkle-inline-threshold-bytes",
+        "TRAJECTDB_MERKLE_INLINE_THRESHOLD_BYTES",
+    ) {
+        cfg.merkle_inline_payload_threshold_bytes =
+            parse_guardrail_uint::<usize>(&raw, "--merkle-inline-threshold-bytes", "bytes")?;
     }
     let rate_limit_rps = match parsed.val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS") {
         Some(raw) => {
