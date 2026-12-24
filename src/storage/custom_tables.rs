@@ -54,6 +54,7 @@ mod ct_radix_agg;
 use self::ct_radix_agg::*;
 
 #[path = "ct_topk_exact.rs"]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod ct_topk_exact;
 
 #[path = "ct_sota_accel.rs"]
@@ -525,20 +526,29 @@ unsafe fn find_all_contains_cs_avx2<F>(
     let ptr = haystack.as_ptr();
     let mut pos = 0usize;
     // Guarantees `pos + r1 + 32 <= hlen` and `pos + r2 + 32 <= hlen` since `r1, r2 < nlen`.
-    while pos + nlen + 31 <= hlen {
-        let a = unsafe { _mm256_loadu_si256(ptr.add(pos + r1) as *const __m256i) };
-        let b = unsafe { _mm256_loadu_si256(ptr.add(pos + r2) as *const __m256i) };
-        let eq = _mm256_and_si256(_mm256_cmpeq_epi8(a, v1), _mm256_cmpeq_epi8(b, v2));
-        let mut mask = _mm256_movemask_epi8(eq) as u32;
-        while mask != 0 {
-            let bit = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let cand = pos + bit;
-            if &haystack[cand..cand + nlen] == needle {
-                on_pos(cand);
+    if let Some(window_end) = nlen.checked_add(31)
+        && hlen >= window_end
+    {
+        let simd_limit = hlen - window_end;
+        while pos <= simd_limit {
+            // SAFETY: `r1 < nlen` (checked by `needle[r1]`) and `pos <= hlen - (nlen + 31)`, so
+            // `pos + r1 + 32 <= hlen`; unaligned load requires no alignment beyond 1 byte.
+            let a = unsafe { _mm256_loadu_si256(ptr.add(pos + r1) as *const __m256i) };
+            // SAFETY: `r2 < nlen` (checked by `needle[r2]`) and `pos <= hlen - (nlen + 31)`, so
+            // `pos + r2 + 32 <= hlen`; unaligned load requires no alignment beyond 1 byte.
+            let b = unsafe { _mm256_loadu_si256(ptr.add(pos + r2) as *const __m256i) };
+            let eq = _mm256_and_si256(_mm256_cmpeq_epi8(a, v1), _mm256_cmpeq_epi8(b, v2));
+            let mut mask = _mm256_movemask_epi8(eq) as u32;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let cand = pos + bit;
+                if &haystack[cand..cand + nlen] == needle {
+                    on_pos(cand);
+                }
             }
+            pos += 32;
         }
-        pos += 32;
     }
     while pos <= last_start {
         if haystack[pos + r1] == b1
@@ -20820,6 +20830,9 @@ impl CustomTableStore {
                             ..
                         } => match nulls[r] {
                             0 => {
+                                // SAFETY: `CtTypedColBuf::Str` is populated exclusively from validated
+                                // UTF-8 NDJSON input (`std::str::from_utf8(body)`), `\uXXXX` `char::encode_utf8`
+                                // escapes, and `String::into_bytes` defaults, sliced on ASCII delimiters.
                                 let s = unsafe {
                                     std::str::from_utf8_unchecked(
                                         &data[offsets[r]..offsets[r + 1]],
@@ -56692,6 +56705,7 @@ impl<'a> NdjsonCursor<'a> {
         match self.peek() {
             Some(b'-' | b'0'..=b'9') => {
                 let (slice, _) = self.scan_json_number().map_err(CtValParseErr::Syntax)?;
+                // SAFETY: `scan_json_number` accepts only ASCII digits, `-`, `+`, `.`, `e`, and `E`.
                 let s = unsafe { std::str::from_utf8_unchecked(slice) };
                 let f = s.parse::<f64>().map_err(|_| CtValParseErr::Fallback)?;
                 let out = if is_f32 { (f as f32) as f64 } else { f };
@@ -57394,7 +57408,11 @@ fn encode_parsed_chunks_to_ctseg_blocks(
                     }
                 } else if want_str_zm {
                     min_s.zip(max_s).map(|(lo, hi)| ZoneMapRange::Str {
+                        // SAFETY: `lo` comes from `CtTypedColBuf::Str::data`, which only stores
+                        // validated UTF-8 slices from `insert_json_each_row_columnar`.
                         min: unsafe { std::str::from_utf8_unchecked(lo) }.to_string(),
+                        // SAFETY: `hi` comes from `CtTypedColBuf::Str::data`, which only stores
+                        // validated UTF-8 slices from `insert_json_each_row_columnar`.
                         max: unsafe { std::str::from_utf8_unchecked(hi) }.to_string(),
                     })
                 } else {
@@ -63605,6 +63623,7 @@ impl CompiledTextPred {
                     re.is_match(s)
                 } else {
                     let lower: Vec<u8> = run.iter().map(u8::to_ascii_lowercase).collect();
+                    // SAFETY: every byte in `run` is ASCII alphanumeric, so `lower` is valid ASCII/UTF-8.
                     let s = unsafe { std::str::from_utf8_unchecked(&lower) };
                     re.is_match(s)
                 }
@@ -108244,7 +108263,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                                                                 let p_idx = (g_buf[j + 8] - seg_min) as usize;
                                                                 if p_idx < acc.len() {
                                                                     crate::codec::simd_hal::prefetch_l1(
-                                                                        unsafe { acc.as_ptr().add(p_idx) as *const u8 },
+                                                                        acc.as_ptr().wrapping_add(p_idx),
                                                                     );
                                                                 }
                                                             }
@@ -108258,7 +108277,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                                                                 let p_idx = (g_buf[j + 8] - seg_min) as usize;
                                                                 if p_idx < acc.len() {
                                                                     crate::codec::simd_hal::prefetch_l1(
-                                                                        unsafe { acc.as_ptr().add(p_idx) as *const u8 },
+                                                                        acc.as_ptr().wrapping_add(p_idx),
                                                                     );
                                                                 }
                                                             }
@@ -108348,7 +108367,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                                                             let p_idx = (g_buf[j + 8] - seg_min) as usize;
                                                             if p_idx < acc.len() {
                                                                 crate::codec::simd_hal::prefetch_l1(
-                                                                    unsafe { acc.as_ptr().add(p_idx) as *const u8 },
+                                                                    acc.as_ptr().wrapping_add(p_idx),
                                                                 );
                                                             }
                                                         }
@@ -108363,7 +108382,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                                                             let p_idx = (g_buf[j + 8] - seg_min) as usize;
                                                             if p_idx < acc.len() {
                                                                 crate::codec::simd_hal::prefetch_l1(
-                                                                    unsafe { acc.as_ptr().add(p_idx) as *const u8 },
+                                                                    acc.as_ptr().wrapping_add(p_idx),
                                                                 );
                                                             }
                                                         }
@@ -124805,6 +124824,8 @@ fn copy_dict_codes_range(d: &ParsedDictStr<'_>, start: usize, dst: &mut [u32]) {
         _ => {
             let src = &d.codes[start * 4..(start + len) * 4];
             #[cfg(target_endian = "little")]
+            // SAFETY: `len == dst.len()`, so `src.len() == len * 4 == size_of_val(dst)`, `dst` is
+            // a mutable slice disjoint from immutable `src`, and little-endian byte order matches `u32`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     src.as_ptr(),

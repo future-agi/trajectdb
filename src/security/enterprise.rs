@@ -4578,6 +4578,8 @@ impl AppleKeychainKmsProvider {
                     })
                 })();
                 // Defense-in-depth zeroize in case spawn failed before inner zeroize ran.
+                // SAFETY: `zeroize_bytes` overwrites `stdin_cmd` with NUL bytes (valid ASCII/UTF-8)
+                // and `stdin_cmd` is dropped immediately on the next line.
                 unsafe { zeroize_bytes(stdin_cmd.as_bytes_mut()) };
                 drop(stdin_cmd);
 

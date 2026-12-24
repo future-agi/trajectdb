@@ -6854,6 +6854,7 @@ mod tests {
         let env_bytes = crate::query::executor::QueryExecutionContext::env_spill_memory_bytes();
         let r_env = db_env.query(q_spans_gb).unwrap();
         let s_env = db_env.query(q_scores_gb).unwrap();
+        // SAFETY: unit test restores the environment variable immediately after reading.
         unsafe {
             std::env::remove_var("TRAJECTDB_SPILL_MEMORY_MB");
         }

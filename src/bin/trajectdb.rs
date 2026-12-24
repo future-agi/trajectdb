@@ -3,6 +3,8 @@
 //! Stateless S3 Compactor (`compactor`), Deferred S3 GC (`gc`), Native Probes (`healthcheck`, `flush`),
 //! Interactive SQL/ATQL Shell, Demo & Benchmarks.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -83,6 +85,8 @@ unsafe extern "C" {
 fn install_signal_handlers() {
     SIGNAL_STOP.store(false, Ordering::SeqCst);
     #[cfg(unix)]
+    // SAFETY: `handle_posix_signal` is an async-signal-safe `extern "C"` handler that only sets
+    // an atomic flag, and `2`/`15` are standard POSIX `SIGINT`/`SIGTERM` signal numbers.
     unsafe {
         // SIGINT = 2, SIGTERM = 15 on POSIX (Linux & macOS)
         signal(2, handle_posix_signal);

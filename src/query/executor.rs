@@ -37072,7 +37072,7 @@ fn decorrelate_where_subqueries(
                                                                 if pv >= min_k && pv <= max_k {
                                                                     let pw = ((pv.wrapping_sub(min_k) as u64) as usize) >> 6;
                                                                     crate::codec::simd_hal::prefetch_l1(
-                                                                        unsafe { cand_bits.as_ptr().add(pw) as *const u8 },
+                                                                        cand_bits.as_ptr().wrapping_add(pw),
                                                                     );
                                                                 }
                                                             }
@@ -37146,7 +37146,7 @@ fn decorrelate_where_subqueries(
                                                                 if pv >= min_k && pv <= max_k {
                                                                     let pw = ((pv.wrapping_sub(min_k) as u64) as usize) >> 6;
                                                                     crate::codec::simd_hal::prefetch_l1(
-                                                                        unsafe { cand_bits.as_ptr().add(pw) as *const u8 },
+                                                                        cand_bits.as_ptr().wrapping_add(pw),
                                                                     );
                                                                 }
                                                             }

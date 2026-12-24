@@ -268,6 +268,8 @@ impl ScopedWorkerPool {
                     if task_idx >= job.num_tasks {
                         break;
                     }
+                    // SAFETY: `job.ctx` points to the caller's live stack closure `F: Fn(usize) + Sync`
+                    // kept alive until `active_workers` reaches zero, and `task_idx < job.num_tasks`.
                     let res = catch_unwind(AssertUnwindSafe(|| unsafe {
                         (job.call)(job.ctx, task_idx);
                     }));

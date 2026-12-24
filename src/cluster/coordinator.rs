@@ -43460,6 +43460,7 @@ fn validate_or_init_coord_state_dir(dir: &Path, is_temp_fallback: bool) -> Resul
                 fn geteuid() -> u32;
             }
             let uid = meta.uid();
+            // SAFETY: POSIX `geteuid()` has no preconditions and cannot fail.
             let euid = unsafe { geteuid() };
             let mode = meta.permissions().mode();
             if uid != euid || (mode & 0o022) != 0 {

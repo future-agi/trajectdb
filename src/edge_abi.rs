@@ -300,6 +300,8 @@ pub unsafe extern "C" fn traject_edge_set_encryption_key_hex(
         set_last_error("key_hex pointer is null or len != 64");
         return -1;
     }
+    // SAFETY: Caller guarantees `handle` is live or NULL and `key_hex_ptr` is readable for 64 bytes;
+    // `run_tdb_rc_dyn` checks null handles and catches panics across the FFI boundary.
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
             validate_ffi_byte_slice(key_hex_ptr as *const u8, key_hex_len, 64)?;
@@ -332,6 +334,8 @@ pub unsafe extern "C" fn traject_edge_set_encryption_passphrase(
         set_last_error("invalid passphrase or salt (salt must be at least 16 bytes)");
         return -1;
     }
+    // SAFETY: Caller guarantees `handle` is live or NULL and `pass_ptr`/`salt_ptr` are readable
+    // for `pass_len`/`salt_len` bytes; bounds are re-validated inside `run_tdb_rc_dyn`.
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
             let pass_str = ffi_utf8(pass_ptr, pass_len, 64 * 1024)?;
@@ -350,6 +354,7 @@ pub unsafe extern "C" fn traject_edge_set_encryption_passphrase(
 /// `handle` must be a valid handle returned by `traject_edge_open*` (or NULL).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn traject_edge_is_encrypted(handle: *mut TrajectEdgeHandle) -> i32 {
+    // SAFETY: Caller guarantees `handle` is live or NULL; `run_tdb_rc_dyn` checks null and catches panics.
     unsafe { run_tdb_rc_dyn(handle, &mut |db| Ok(i32::from(db.is_encrypted()))) }
 }
 
@@ -371,6 +376,8 @@ pub unsafe extern "C" fn traject_edge_set_encryption_key_bytes(
         set_last_error("encryption key must be exactly 32 raw bytes");
         return -1;
     }
+    // SAFETY: Caller guarantees `handle` is live or NULL and `key_ptr` is readable for 32 bytes;
+    // `run_tdb_rc_dyn` checks null handles and catches panics across the FFI boundary.
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
             validate_ffi_byte_slice(key_ptr, key_len, 32)?;
@@ -470,6 +477,7 @@ pub unsafe extern "C" fn traject_edge_set_format_level(
     handle: *mut TrajectEdgeHandle,
     level: u32,
 ) -> i32 {
+    // SAFETY: Caller guarantees `handle` is live or NULL; `run_tdb_rc_dyn` checks null and catches panics.
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
             let level =
@@ -488,6 +496,7 @@ pub unsafe extern "C" fn traject_edge_set_format_level(
 #[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn traject_edge_format_level(handle: *mut TrajectEdgeHandle) -> i32 {
+    // SAFETY: Caller guarantees `handle` is live or NULL; `run_tdb_rc_dyn` checks null and catches panics.
     unsafe { run_tdb_rc_dyn(handle, &mut |db| Ok(i32::from(db.edge_format_level()))) }
 }
 
@@ -510,6 +519,7 @@ pub unsafe extern "C" fn traject_edge_set_encryption_passphrase_generated_salt(
         set_last_error("passphrase pointer is null or empty");
         return -1;
     }
+    // SAFETY: Caller guarantees `handle` is live or NULL and `pass_ptr` is readable for `pass_len` bytes.
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
             let pass_str = ffi_utf8(pass_ptr, pass_len, 64 * 1024)?;
@@ -609,6 +619,7 @@ pub unsafe extern "C" fn traject_edge_open_persistent(
         }
     }
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<*mut TrajectEdgeHandle> {
+        // SAFETY: `path_ptr` was checked non-null and caller guarantees `path_len` readable bytes.
         let path = unsafe { ffi_utf8(path_ptr, path_len, 65_536)? };
         if path.trim().is_empty() {
             return Err(inv_arg("persistent path must not be blank"));
@@ -660,6 +671,7 @@ pub unsafe extern "C" fn traject_edge_open_persistent(
 #[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn traject_edge_flush_wal(handle: *mut TrajectEdgeHandle) -> i32 {
+    // SAFETY: Caller guarantees `handle` is live or NULL; `run_tdb_rc_dyn` checks null and catches panics.
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
             db.sync_wal()?;
@@ -896,7 +908,10 @@ pub unsafe extern "C" fn traject_edge_exec_json(
             op_json_ptr,
             op_json_len,
             true,
-            |db, req| dispatch_json_op(db, req.unwrap()),
+            |db, req| {
+                let req = req.ok_or_else(|| inv_arg("missing JSON input"))?;
+                dispatch_json_op(db, req)
+            },
         )
     }
 }
@@ -942,7 +957,10 @@ pub unsafe extern "C" fn traject_edge_prolly_children_json(
             hashes_json_ptr,
             hashes_json_len,
             true,
-            |db, val| prolly_children_json_from_val(db, val.unwrap()),
+            |db, val| {
+                let val = val.ok_or_else(|| inv_arg("missing hashes JSON input"))?;
+                prolly_children_json_from_val(db, val)
+            },
         )
     }
 }
@@ -966,7 +984,10 @@ pub unsafe extern "C" fn traject_edge_build_delta_for_keys_json(
             keys_json_ptr,
             keys_json_len,
             true,
-            |db, val| build_delta_for_keys_json_from_val(db, val.unwrap()),
+            |db, val| {
+                let val = val.ok_or_else(|| inv_arg("missing keys JSON input"))?;
+                build_delta_for_keys_json_from_val(db, val)
+            },
         )
     }
 }
@@ -994,6 +1015,7 @@ unsafe fn ffi_utf8_nonempty_owned(
     if ptr.is_null() || len == 0 {
         return Err(inv_arg("input pointer is null or empty"));
     }
+    // SAFETY: Caller guarantees non-null `ptr` is readable for `len` bytes; `ffi_utf8` checks bounds and UTF-8.
     Ok(unsafe { ffi_utf8(ptr, len, max_len)? }.to_owned())
 }
 
@@ -1135,18 +1157,25 @@ unsafe fn run_tdb_str_in_out(
     f: fn(&mut TrajectEdgeDb, &str) -> Result<String>,
 ) -> i32 {
     clear_last_error();
-    if let Err(e) = validate_out_slots(out_ptr, out_len, &[(in_ptr as *const u8, in_len)]) {
-        return set_err_rc(e);
-    }
-    // Read & copy input BEFORE zeroing output slots so inputs can never be clobbered.
-    let input_res = unsafe { ffi_utf8_nonempty_owned(in_ptr, in_len, max_in_len) };
-    if let Err(e) = unsafe { init_out_buf(out_ptr, out_len) } {
-        return set_err_rc(e);
-    }
-    let input = match input_res {
-        Ok(s) => s,
-        Err(e) => return set_err_rc(e),
+    let prep = catch_unwind(AssertUnwindSafe(|| -> Result<String> {
+        validate_out_slots(out_ptr, out_len, &[(in_ptr as *const u8, in_len)])?;
+        // Read & copy input BEFORE zeroing output slots so inputs can never be clobbered.
+        // SAFETY: Caller guarantees `in_ptr` is readable for `in_len` bytes when non-null.
+        let input_res = unsafe { ffi_utf8_nonempty_owned(in_ptr, in_len, max_in_len) };
+        // SAFETY: `validate_out_slots` verified non-null, non-overlapping output pointers.
+        unsafe { init_out_buf(out_ptr, out_len)? };
+        input_res
+    }));
+    let input = match prep {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return set_err_rc(e),
+        Err(_) => {
+            set_last_error_str("panic in FFI");
+            return -1;
+        }
     };
+    // SAFETY: Caller guarantees `handle` is live or NULL and `out_ptr`/`out_len` are writable
+    // non-overlapping output slots (already validated above).
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
             let out_json = f(db, &input)?;
@@ -1173,6 +1202,7 @@ pub unsafe extern "C" fn traject_edge_apply_sync_delta_json(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
+    // SAFETY: Caller upholds handle, input buffer, and output slot contracts for `run_tdb_str_in_out`.
     unsafe {
         run_tdb_str_in_out(
             handle,
@@ -1207,6 +1237,7 @@ pub unsafe extern "C" fn traject_edge_ingest_span_json(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
+    // SAFETY: Caller upholds handle, input buffer, and output slot contracts for `run_tdb_str_in_out`.
     unsafe {
         run_tdb_str_in_out(
             handle,
@@ -1239,6 +1270,7 @@ pub unsafe extern "C" fn tdb_edge_compaction_record_json(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
+    // SAFETY: Caller upholds handle, input buffer, and output slot contracts for `run_tdb_str_in_out`.
     unsafe {
         run_tdb_str_in_out(
             handle,
@@ -1271,28 +1303,36 @@ pub unsafe extern "C" fn tdb_edge_compaction_rehydrate_json(
     out_len: *mut usize,
 ) -> i32 {
     clear_last_error();
-    if let Err(e) = validate_out_slots(
-        out_ptr,
-        out_len,
-        &[
-            (trace_ptr as *const u8, trace_len),
-            (mode_ptr as *const u8, mode_len),
-        ],
-    ) {
-        return set_err_rc(e);
-    }
-    let inputs_res: Result<(String, String)> = (|| {
-        let trace_id = unsafe { ffi_utf8_nonempty_owned(trace_ptr, trace_len, 65_536)? };
-        let mode = unsafe { ffi_utf8_nonempty_owned(mode_ptr, mode_len, 256)? };
-        Ok((trace_id, mode))
-    })();
-    if let Err(e) = unsafe { init_out_buf(out_ptr, out_len) } {
-        return set_err_rc(e);
-    }
-    let (trace_id, mode) = match inputs_res {
-        Ok(pair) => pair,
-        Err(e) => return set_err_rc(e),
+    let prep = catch_unwind(AssertUnwindSafe(|| -> Result<(String, String)> {
+        validate_out_slots(
+            out_ptr,
+            out_len,
+            &[
+                (trace_ptr as *const u8, trace_len),
+                (mode_ptr as *const u8, mode_len),
+            ],
+        )?;
+        let inputs_res: Result<(String, String)> = (|| {
+            // SAFETY: Caller guarantees `trace_ptr` is readable for `trace_len` bytes when non-null.
+            let trace_id = unsafe { ffi_utf8_nonempty_owned(trace_ptr, trace_len, 65_536)? };
+            // SAFETY: Caller guarantees `mode_ptr` is readable for `mode_len` bytes when non-null.
+            let mode = unsafe { ffi_utf8_nonempty_owned(mode_ptr, mode_len, 256)? };
+            Ok((trace_id, mode))
+        })();
+        // SAFETY: `validate_out_slots` verified non-null, non-overlapping output pointers.
+        unsafe { init_out_buf(out_ptr, out_len)? };
+        inputs_res
+    }));
+    let (trace_id, mode) = match prep {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return set_err_rc(e),
+        Err(_) => {
+            set_last_error_str("panic in FFI");
+            return -1;
+        }
     };
+    // SAFETY: Caller guarantees `handle` is live or NULL and `out_ptr`/`out_len` are writable
+    // non-overlapping output slots (already validated above).
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
             let out_json = db.rehydrate_compaction_json(&trace_id, &mode)?;
@@ -1318,6 +1358,7 @@ pub unsafe extern "C" fn tdb_edge_compaction_analyze_json(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
+    // SAFETY: Caller upholds handle, input buffer, and output slot contracts for `run_tdb_str_in_out`.
     unsafe {
         run_tdb_str_in_out(
             handle,
@@ -1346,6 +1387,7 @@ pub unsafe extern "C" fn tdb_edge_flight_deploy_policy_json(
         set_last_error("policy_ptr is null or empty");
         return -1;
     }
+    // SAFETY: Caller guarantees `handle` is live or NULL and `policy_ptr` is readable for `policy_len` bytes.
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
             let policy_json = ffi_utf8(policy_ptr, policy_len, 4 * 1024 * 1024)?;
@@ -1372,6 +1414,7 @@ pub unsafe extern "C" fn tdb_edge_flight_ingest_frame_json(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
+    // SAFETY: Caller upholds handle, input buffer, and output slot contracts for `run_tdb_str_in_out`.
     unsafe {
         run_tdb_str_in_out(
             handle,
@@ -1402,9 +1445,20 @@ pub unsafe extern "C" fn tdb_edge_flight_drain_clips_json(
     out_len: *mut usize,
 ) -> i32 {
     clear_last_error();
-    if let Err(e) = unsafe { init_out_buf(out_ptr, out_len) } {
-        return set_err_rc(e);
+    match catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+        // SAFETY: Caller guarantees `out_ptr`/`out_len` are writable non-overlapping slots;
+        // `init_out_buf` validates null/overlap before writing.
+        unsafe { init_out_buf(out_ptr, out_len) }
+    })) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return set_err_rc(e),
+        Err(_) => {
+            set_last_error_str("panic in FFI");
+            return -1;
+        }
     }
+    // SAFETY: Caller guarantees `handle` is live or NULL and `out_ptr`/`out_len` are writable
+    // non-overlapping output slots (validated by `init_out_buf` above).
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
             let clips = db.flight_upload_mut().drain_upload_batch(max_bytes);
@@ -1431,6 +1485,7 @@ unsafe fn run_tdb_clip_id_op(
         set_last_error("clip_id pointer is null or clip_id_len != 64");
         return -1;
     }
+    // SAFETY: Caller guarantees `handle` is live or NULL and `clip_id_ptr` is readable for 64 bytes.
     unsafe {
         run_tdb_rc_dyn(handle, &mut |db| {
             let hex = ffi_utf8(clip_id_ptr, clip_id_len, 64)?;
@@ -1450,6 +1505,7 @@ pub unsafe extern "C" fn tdb_edge_flight_ack_clip(
     clip_id_ptr: *const c_char,
     clip_id_len: usize,
 ) -> i32 {
+    // SAFETY: Caller guarantees `handle` and `clip_id_ptr`/`clip_id_len` satisfy `run_tdb_clip_id_op`.
     unsafe { run_tdb_clip_id_op(handle, clip_id_ptr, clip_id_len, TrajectEdgeDb::flight_ack_clip) }
 }
 
@@ -1465,6 +1521,7 @@ pub unsafe extern "C" fn tdb_edge_flight_nack_clip(
     clip_id_ptr: *const c_char,
     clip_id_len: usize,
 ) -> i32 {
+    // SAFETY: Caller guarantees `handle` and `clip_id_ptr`/`clip_id_len` satisfy `run_tdb_clip_id_op`.
     unsafe { run_tdb_clip_id_op(handle, clip_id_ptr, clip_id_len, TrajectEdgeDb::flight_nack_clip) }
 }
 
@@ -2575,6 +2632,7 @@ pub mod jni {
         if jstr.is_null() {
             return Ok(None);
         }
+        // SAFETY: Caller passes a valid `JNIEnv*` (or NULL, which `jni_vtable` rejects).
         let vt = unsafe { jni_vtable(env)? };
         let len_fn = vt
             .get_string_length
@@ -2585,6 +2643,7 @@ pub mod jni {
         let rel_fn = vt
             .release_string_chars
             .ok_or_else(|| inv_arg("JNIEnv.ReleaseStringChars is null"))?;
+        // SAFETY: `env` and non-null `jstr` are valid JNI handles for this call; `len_fn` comes from `env`'s vtable.
         let raw_len = unsafe { len_fn(env, jstr) };
         if raw_len < 0 {
             return Err(inv_arg("JNI string length is negative"));
@@ -2596,6 +2655,7 @@ pub mod jni {
         if utf16_len == 0 {
             return Ok(Some(String::new()));
         }
+        // SAFETY: `env` and non-null `jstr` are valid JNI handles; `isCopy` may be NULL per JNI spec.
         let chars = unsafe { get_fn(env, jstr, ptr::null_mut()) };
         if chars.is_null() {
             return Err(inv_arg("JNIEnv.GetStringChars returned null"));
@@ -2617,6 +2677,7 @@ pub mod jni {
     }
 
     unsafe fn read_jstring_req(env: JNIEnv, jstr: JString, max_len: usize) -> Result<String> {
+        // SAFETY: Caller guarantees `env` and `jstr` satisfy `read_jstring_opt`'s JNI preconditions.
         unsafe { read_jstring_opt(env, jstr, max_len)? }
             .ok_or_else(|| inv_arg("required JNI string argument is null"))
     }
@@ -2624,6 +2685,7 @@ pub mod jni {
     /// Construct a JNI `jstring` safely via UTF-16 (`NewString`), handling ALL valid Unicode
     /// including 4-byte UTF-8 emojis (`🚀`/`🤖`) and CJK without MUTF-8 `SIGABRT` on Android ART!
     unsafe fn new_jstring(env: JNIEnv, s: &str) -> Result<JString> {
+        // SAFETY: Caller passes a valid `JNIEnv*` (or NULL, which `jni_vtable` rejects).
         let vt = unsafe { jni_vtable(env)? };
         let new_fn = vt
             .new_string
@@ -2632,6 +2694,7 @@ pub mod jni {
         if utf16.len() > JSize::MAX as usize {
             return Err(too_large("JNI string exceeds jsize limit"));
         }
+        // SAFETY: `env` is a valid `JNIEnv*` and `utf16` stays alive with `utf16.len() <= JSize::MAX`.
         let out = unsafe { new_fn(env, utf16.as_ptr(), utf16.len() as JSize) };
         if out.is_null() {
             return Err(DbError::Io(std::io::Error::other(
@@ -2665,6 +2728,7 @@ pub mod jni {
         if arr.is_null() {
             return Ok(None);
         }
+        // SAFETY: Caller passes a valid `JNIEnv*` (or NULL, which `jni_vtable` rejects).
         let vt = unsafe { jni_vtable(env)? };
         let len_fn = vt
             .get_array_length
@@ -2675,6 +2739,7 @@ pub mod jni {
         let rel_fn = vt
             .release_byte_array_elements
             .ok_or_else(|| inv_arg("JNIEnv.ReleaseByteArrayElements is null"))?;
+        // SAFETY: `env` and non-null `arr` are valid JNI handles; `len_fn` comes from `env`'s vtable.
         let raw_len = unsafe { len_fn(env, arr) };
         if raw_len < 0 {
             return Err(inv_arg("JNI byte array length is negative"));
@@ -2686,6 +2751,7 @@ pub mod jni {
         if len == 0 {
             return Ok(Some(Vec::new()));
         }
+        // SAFETY: `env` and non-null `arr` are valid JNI handles; `isCopy` may be NULL per JNI spec.
         let elems = unsafe { get_fn(env, arr, ptr::null_mut()) };
         if elems.is_null() {
             return Err(inv_arg("JNIEnv.GetByteArrayElements returned null"));
@@ -2705,6 +2771,7 @@ pub mod jni {
         if bytes.len() > JSize::MAX as usize {
             return Err(too_large("byte array exceeds JNI jsize limit"));
         }
+        // SAFETY: Caller passes a valid `JNIEnv*` (or NULL, which `jni_vtable` rejects).
         let vt = unsafe { jni_vtable(env)? };
         let new_fn = vt
             .new_byte_array
@@ -2713,6 +2780,7 @@ pub mod jni {
             .set_byte_array_region
             .ok_or_else(|| inv_arg("JNIEnv.SetByteArrayRegion is null"))?;
         let jlen = bytes.len() as JSize;
+        // SAFETY: `env` is valid and `0 <= jlen <= JSize::MAX`.
         let arr = unsafe { new_fn(env, jlen) };
         if arr.is_null() {
             return Err(DbError::Io(std::io::Error::other(
@@ -2799,6 +2867,7 @@ pub mod jni {
     ) -> JString {
         jni_wrap_jobj(|| {
             let ver = concat!(env!("CARGO_PKG_VERSION"), "-edge");
+            // SAFETY: Caller passes a valid `JNIEnv*` (or NULL, which `new_jstring` rejects).
             unsafe { new_jstring(env, ver) }
         })
     }
@@ -2822,6 +2891,7 @@ pub mod jni {
                 })
                 .unwrap_or(None);
             match err_opt {
+                // SAFETY: Caller passes a valid `JNIEnv*` (or NULL, which `new_jstring` rejects).
                 Some(msg) => unsafe { new_jstring(env, &msg) },
                 None => Ok(ptr::null_mut()),
             }
@@ -2862,10 +2932,12 @@ pub mod jni {
             if checkpoint_threshold_bytes < 0 {
                 return Err(inv_arg("checkpoint_threshold_bytes must be >= 0"));
             }
+            // SAFETY: Caller guarantees `env` is a valid `JNIEnv*` and `path` is a valid `jstring` or NULL.
             let path_str = unsafe { read_jstring_req(env, path, 65_536)? };
             if path_str.trim().is_empty() {
                 return Err(inv_arg("persistent path must not be blank"));
             }
+            // SAFETY: Caller guarantees `env` is valid and `key_hex` is a valid `jstring` or NULL.
             let key_hex_opt = unsafe { read_jstring_opt(env, key_hex, 256)? }.map(ZeroizeString);
             let thresh = if checkpoint_threshold_bytes == 0 {
                 DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES
@@ -2910,10 +2982,12 @@ pub mod jni {
             if checkpoint_threshold_bytes < 0 {
                 return Err(inv_arg("checkpoint_threshold_bytes must be >= 0"));
             }
+            // SAFETY: Caller guarantees `env` is valid and `path` is a valid `jstring` or NULL.
             let path_str = unsafe { read_jstring_req(env, path, 65_536)? };
             if path_str.trim().is_empty() {
                 return Err(inv_arg("persistent path must not be blank"));
             }
+            // SAFETY: Caller guarantees `env` is valid and `key_bytes` is a valid `jbyteArray` or NULL.
             let mut key_raw_opt =
                 unsafe { read_jbyte_array_opt(env, key_bytes, 128)? }.map(ZeroizeVec);
             let thresh = if checkpoint_threshold_bytes == 0 {
@@ -2970,6 +3044,7 @@ pub mod jni {
     ) -> JInt {
         jni_wrap_jint(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `key_bytes` is a valid `jbyteArray` or NULL.
             let mut raw = ZeroizeVec(
                 unsafe { read_jbyte_array_opt(env, key_bytes, 128)? }
                     .ok_or_else(|| inv_arg("encryption key byte array is null"))?,
@@ -2996,7 +3071,9 @@ pub mod jni {
     ) -> JInt {
         jni_wrap_jint(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `passphrase` is a valid `jstring` or NULL.
             let pass_str = ZeroizeString(unsafe { read_jstring_req(env, passphrase, 64 * 1024)? });
+            // SAFETY: Caller guarantees `env` is valid and `salt` is a valid `jbyteArray` or NULL.
             let salt_bytes = ZeroizeVec(
                 unsafe { read_jbyte_array_opt(env, salt, 64 * 1024)? }
                     .ok_or_else(|| inv_arg("encryption salt byte array is null"))?,
@@ -3038,11 +3115,13 @@ pub mod jni {
     ) -> JString {
         jni_wrap_jobj(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `op_json` is a valid `jstring` or NULL.
             let req_str = unsafe { read_jstring_req(env, op_json, MAX_EDGE_SNAPSHOT_BYTES)? };
             let req_val = json::parse(&req_str)?;
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out_val = dispatch_json_op(&mut db, &req_val)?;
             let out_str = out_val.to_canonical_string();
+            // SAFETY: `env` was validated above for this JNI call.
             unsafe { new_jstring(env, &out_str) }
         })
     }
@@ -3062,11 +3141,13 @@ pub mod jni {
     ) -> JString {
         jni_wrap_jobj(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `delta_json` is a valid `jstring` or NULL.
             let raw = unsafe { read_jstring_req(env, delta_json, MAX_EDGE_SNAPSHOT_BYTES)? };
             let val = json::parse(&raw)?;
             let delta = EdgeSyncDelta::from_json(&val)?;
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out_str = db.apply_sync_delta(&delta)?.to_json().to_canonical_string();
+            // SAFETY: `env` was validated above for this JNI call.
             unsafe { new_jstring(env, &out_str) }
         })
     }
@@ -3086,6 +3167,7 @@ pub mod jni {
     ) -> JString {
         jni_wrap_jobj(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `span_json` is a valid `jstring` or NULL.
             let raw = unsafe { read_jstring_req(env, span_json, MAX_EDGE_SNAPSHOT_BYTES)? };
             let val = json::parse(&raw)?;
             let span = parse_span_from_json(&val)?;
@@ -3095,6 +3177,7 @@ pub mod jni {
             j_bool(&mut m, "ok", true);
             j_int(&mut m, "spans", db.stats().spans as i64);
             let out_str = JsonValue::Object(m).to_canonical_string();
+            // SAFETY: `env` was validated above for this JNI call.
             unsafe { new_jstring(env, &out_str) }
         })
     }
@@ -3113,6 +3196,7 @@ pub mod jni {
             let db_arc = lookup_handle(handle)?;
             let db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let bytes = db.to_bytes()?;
+            // SAFETY: Caller passes a valid `JNIEnv*` (or NULL, which `new_jbyte_array` rejects).
             unsafe { new_jbyte_array(env, &bytes) }
         })
     }
@@ -3132,6 +3216,7 @@ pub mod jni {
         key_bytes: JByteArray,
     ) -> JLong {
         jni_wrap_jlong(|| {
+            // SAFETY: Caller guarantees `env` is valid and `snapshot_bytes` is a valid `jbyteArray` or NULL.
             let snap = unsafe {
                 read_jbyte_array_opt(env, snapshot_bytes, MAX_EDGE_SNAPSHOT_BYTES + 1024)?
             }
@@ -3139,6 +3224,7 @@ pub mod jni {
             if snap.is_empty() {
                 return Err(inv_arg("snapshot byte array is empty"));
             }
+            // SAFETY: Caller guarantees `env` is valid and `key_bytes` is a valid `jbyteArray` or NULL.
             let key_opt = if let Some(raw_vec) =
                 unsafe { read_jbyte_array_opt(env, key_bytes, 128)? }
             {
@@ -3187,9 +3273,11 @@ pub mod jni {
     ) -> JString {
         jni_wrap_jobj(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `request_json` is a valid `jstring` or NULL.
             let req = unsafe { read_jstring_req(env, request_json, MAX_EDGE_SNAPSHOT_BYTES)? };
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out = db.record_compaction_json(&req)?;
+            // SAFETY: `env` was validated above for this JNI call.
             unsafe { new_jstring(env, &out) }
         })
     }
@@ -3208,10 +3296,13 @@ pub mod jni {
     ) -> JString {
         jni_wrap_jobj(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `trace_id` is a valid `jstring` or NULL.
             let tid = unsafe { read_jstring_req(env, trace_id, 65_536)? };
+            // SAFETY: Caller guarantees `env` is valid and `mode` is a valid `jstring` or NULL.
             let mode_str = unsafe { read_jstring_req(env, mode, 256)? };
             let db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out = db.rehydrate_compaction_json(&tid, &mode_str)?;
+            // SAFETY: `env` was validated above for this JNI call.
             unsafe { new_jstring(env, &out) }
         })
     }
@@ -3229,9 +3320,11 @@ pub mod jni {
     ) -> JString {
         jni_wrap_jobj(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `trace_id` is a valid `jstring` or NULL.
             let tid = unsafe { read_jstring_req(env, trace_id, 65_536)? };
             let db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out = db.analyze_compaction_json(&tid)?;
+            // SAFETY: `env` was validated above for this JNI call.
             unsafe { new_jstring(env, &out) }
         })
     }
@@ -3261,6 +3354,7 @@ pub mod jni {
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             db.configure_flight_recorder(ring_bytes, max_ring_duration_ms)?;
             let out = db.flight_recorder_stats_json();
+            // SAFETY: Caller passes a valid `JNIEnv*` (or NULL, which `new_jstring` rejects).
             unsafe { new_jstring(env, &out) }
         })
     }
@@ -3278,9 +3372,11 @@ pub mod jni {
     ) -> JString {
         jni_wrap_jobj(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `frame_json` is a valid `jstring` or NULL.
             let frame = unsafe { read_jstring_req(env, frame_json, MAX_EDGE_SNAPSHOT_BYTES)? };
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out = db.flight_ingest_frame_json(&frame)?;
+            // SAFETY: `env` was validated above for this JNI call.
             unsafe { new_jstring(env, &out) }
         })
     }
@@ -3299,6 +3395,7 @@ pub mod jni {
     ) -> JInt {
         jni_wrap_jint(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `policy_json` is a valid `jstring` or NULL.
             let policy = unsafe { read_jstring_req(env, policy_json, 4 * 1024 * 1024)? };
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let _ = db.deploy_flight_trigger_policy_json(&policy)?;
@@ -3328,6 +3425,7 @@ pub mod jni {
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let clips = db.flight_upload_mut().drain_upload_batch(budget);
             let out_json = frozen_clips_batch_to_json(&clips).to_canonical_string();
+            // SAFETY: Caller passes a valid `JNIEnv*` (or NULL, which `new_jstring` rejects).
             match unsafe { new_jstring(env, &out_json) } {
                 Ok(jstr) => Ok(jstr),
                 Err(e) => {
@@ -3354,6 +3452,7 @@ pub mod jni {
     ) -> JInt {
         jni_wrap_jint(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `clip_id` is a valid `jstring` or NULL.
             let cid = unsafe { read_jstring_req(env, clip_id, 64)? };
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             Ok(JInt::from(db.flight_ack_clip(&cid)?))
@@ -3375,6 +3474,7 @@ pub mod jni {
     ) -> JInt {
         jni_wrap_jint(|| {
             let db_arc = lookup_handle(handle)?;
+            // SAFETY: Caller guarantees `env` is valid and `clip_id` is a valid `jstring` or NULL.
             let cid = unsafe { read_jstring_req(env, clip_id, 64)? };
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             Ok(JInt::from(db.flight_nack_clip(&cid)?))
@@ -3391,24 +3491,30 @@ mod tests {
     use std::ffi::CStr;
 
     fn call_op(handle: *mut TrajectEdgeHandle, op_json: &str) -> JsonValue {
+        // SAFETY: Test passes a live `handle` and valid UTF-8 `op_json` slice.
         let ptr = unsafe {
             traject_edge_exec_json(handle, op_json.as_ptr() as *const c_char, op_json.len())
         };
-        assert!(!ptr.is_null(), "op failed: {:?}", unsafe {
+        // SAFETY: `traject_edge_last_error` returns NULL or a valid NUL-terminated thread-local C string.
+        let last_err = unsafe {
             let e = traject_edge_last_error();
             if e.is_null() {
                 None
             } else {
                 Some(CStr::from_ptr(e).to_string_lossy().into_owned())
             }
-        });
+        };
+        assert!(!ptr.is_null(), "op failed: {last_err:?}");
+        // SAFETY: `ptr` is a non-null NUL-terminated UTF-8 string returned by `traject_edge_exec_json`.
         let out = unsafe { CStr::from_ptr(ptr).to_str().unwrap().to_string() };
+        // SAFETY: `ptr` was returned by `traject_edge_exec_json` and is freed once.
         unsafe { traject_edge_free_str(ptr) };
         json::parse(&out).unwrap()
     }
 
     #[test]
     fn test_c_abi_end_to_end_roundtrip() {
+        // SAFETY: `traject_edge_version` returns a static NUL-terminated ASCII C string.
         let ver = unsafe { CStr::from_ptr(traject_edge_version()).to_str().unwrap() };
         assert!(ver.ends_with("-edge"));
         assert_eq!(traject_edge_ptr_size(), std::mem::size_of::<usize>());
@@ -3417,6 +3523,7 @@ mod tests {
         let buf = traject_edge_alloc(std::mem::size_of::<usize>());
         assert!(!buf.is_null());
         assert_eq!((buf as usize) % std::mem::align_of::<usize>(), 0);
+        // SAFETY: `buf` was allocated by `traject_edge_alloc` with `size_of::<usize>()` and freed once.
         unsafe { traject_edge_dealloc(buf, std::mem::size_of::<usize>()) };
 
         let h = traject_edge_open();
@@ -3442,13 +3549,16 @@ mod tests {
 
         // Save to binary snapshot buffer
         let mut out_len: usize = 0;
+        // SAFETY: `h` is a live handle and `&mut out_len` is a valid writable `usize`.
         let bytes_ptr = unsafe { traject_edge_save_bytes(h, &mut out_len) };
         assert!(!bytes_ptr.is_null());
         assert!(out_len > 14);
 
         // Open a second handle from the saved bytes!
+        // SAFETY: `bytes_ptr` is readable for `out_len` bytes from `traject_edge_save_bytes`.
         let h2 = unsafe { traject_edge_open_bytes(bytes_ptr, out_len) };
         assert!(!h2.is_null());
+        // SAFETY: `bytes_ptr` and `h` are live FFI allocations freed once here.
         unsafe {
             traject_edge_free_bytes(bytes_ptr, out_len);
             traject_edge_close(h);
@@ -3474,16 +3584,20 @@ mod tests {
         assert_eq!(mem.get("hits").unwrap().as_array().unwrap().len(), 1);
 
         // Error reporting + oversized FFI slice rejection (no UB / no deref)
+        // SAFETY: `h2` is live and `b"{bad"` is readable for 4 bytes.
         let bad = unsafe { traject_edge_exec_json(h2, b"{bad".as_ptr() as *const c_char, 4) };
         assert!(bad.is_null());
         assert!(!traject_edge_last_error().is_null());
 
+        // SAFETY: `validate_ffi_byte_slice` rejects `usize::MAX` before dereferencing the pointer.
         let huge_open = unsafe { traject_edge_open_bytes(b"x".as_ptr(), usize::MAX) };
         assert!(huge_open.is_null());
+        // SAFETY: `validate_ffi_byte_slice` rejects `usize::MAX` before dereferencing the pointer.
         let huge_exec =
             unsafe { traject_edge_exec_json(h2, b"x".as_ptr() as *const c_char, usize::MAX) };
         assert!(huge_exec.is_null());
 
+        // SAFETY: `h2` is a live handle closed once.
         unsafe { traject_edge_close(h2) };
     }
 
@@ -3539,6 +3653,7 @@ mod tests {
         assert_eq!(applied.get("spans_inserted").unwrap().as_i64(), Some(1));
         assert_eq!(applied.get("chunks_inserted").unwrap().as_i64(), Some(1));
 
+        // SAFETY: `h1` and `h2` are live handles from `traject_edge_open` closed once.
         unsafe {
             traject_edge_close(h1);
             traject_edge_close(h2);
@@ -3561,9 +3676,12 @@ mod tests {
         );
 
         // 1. Direct C-ABI `traject_edge_prolly_summary_json`
+        // SAFETY: `h1` is a live handle returned by `traject_edge_open`.
         let sum1_ptr = unsafe { traject_edge_prolly_summary_json(h1) };
         assert!(!sum1_ptr.is_null());
+        // SAFETY: `sum1_ptr` is a non-null NUL-terminated UTF-8 string from the C-ABI export.
         let sum1_str = unsafe { CStr::from_ptr(sum1_ptr).to_str().unwrap().to_string() };
+        // SAFETY: `sum1_ptr` was allocated by `traject_edge_prolly_summary_json` and freed once.
         unsafe { traject_edge_free_str(sum1_ptr) };
         let sum1 = json::parse(&sum1_str).unwrap();
         assert_eq!(sum1.get("total_items").and_then(JsonValue::as_i64), Some(7));
@@ -3572,6 +3690,7 @@ mod tests {
 
         // 2. Direct C-ABI `traject_edge_prolly_children_json`
         let req_hashes = format!(r#"["{root_hash}"]"#);
+        // SAFETY: `h1` is live and `req_hashes` is readable for `req_hashes.len()` bytes.
         let ch_ptr = unsafe {
             traject_edge_prolly_children_json(
                 h1,
@@ -3580,7 +3699,9 @@ mod tests {
             )
         };
         assert!(!ch_ptr.is_null());
+        // SAFETY: `ch_ptr` is a non-null NUL-terminated UTF-8 string from the C-ABI export.
         let ch_str = unsafe { CStr::from_ptr(ch_ptr).to_str().unwrap().to_string() };
+        // SAFETY: `ch_ptr` was allocated by `traject_edge_prolly_children_json` and freed once.
         unsafe { traject_edge_free_str(ch_ptr) };
         let ch_val = json::parse(&ch_str).unwrap();
         let nodes = ch_val.get("nodes").and_then(JsonValue::as_array).unwrap();
@@ -3594,6 +3715,7 @@ mod tests {
 
         // 3. Direct C-ABI `traject_edge_build_delta_for_keys_json` -> apply on h2 -> root hashes match!
         let keys_json = JsonValue::Array(keys).to_canonical_string();
+        // SAFETY: `h1` is live and `keys_json` is readable for `keys_json.len()` bytes.
         let delta_ptr = unsafe {
             traject_edge_build_delta_for_keys_json(
                 h1,
@@ -3602,7 +3724,9 @@ mod tests {
             )
         };
         assert!(!delta_ptr.is_null());
+        // SAFETY: `delta_ptr` is a non-null NUL-terminated UTF-8 string from the C-ABI export.
         let delta_str = unsafe { CStr::from_ptr(delta_ptr).to_str().unwrap().to_string() };
+        // SAFETY: `delta_ptr` was allocated by `traject_edge_build_delta_for_keys_json` and freed once.
         unsafe { traject_edge_free_str(delta_ptr) };
         let delta = json::parse(&delta_str).unwrap();
 
@@ -3617,8 +3741,10 @@ mod tests {
         assert_eq!(sum2.get("root_hash").and_then(JsonValue::as_str), Some(root_hash.as_str()));
 
         // 4. Error handling: null handle & invalid hex rejected cleanly
+        // SAFETY: NULL handle is explicitly accepted and rejected with NULL return.
         assert!(unsafe { traject_edge_prolly_summary_json(ptr::null_mut()) }.is_null());
         let bad_hex = r#"["not-a-valid-hex-hash"]"#;
+        // SAFETY: `h1` is live and `bad_hex` is readable for `bad_hex.len()` bytes.
         assert!(unsafe {
             traject_edge_prolly_children_json(h1, bad_hex.as_ptr() as *const c_char, bad_hex.len())
         }
@@ -3641,6 +3767,7 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].get("id").and_then(JsonValue::as_str), Some("rq1"));
 
+        // SAFETY: `h1` and `h2` are live handles from `traject_edge_open` closed once.
         unsafe {
             traject_edge_close(h1);
             traject_edge_close(h2);
@@ -3651,17 +3778,23 @@ mod tests {
     fn test_c_abi_xchacha20_encryption_exports_and_fail_closed() {
         // 1. Entropy seeding (valid 32B & invalid < 16B / null)
         let seed = [0xA5u8; 32];
+        // SAFETY: `seed` is readable for 32 bytes; null/short inputs are rejected before reading.
         assert_eq!(unsafe { traject_edge_seed_entropy(seed.as_ptr(), seed.len()) }, 0);
+        // SAFETY: NULL pointer is checked and rejected by `traject_edge_seed_entropy`.
         assert_eq!(unsafe { traject_edge_seed_entropy(ptr::null(), 32) }, -1);
+        // SAFETY: `seed` has 32 bytes and length 8 is rejected before reading.
         assert_eq!(unsafe { traject_edge_seed_entropy(seed.as_ptr(), 8) }, -1);
 
         let h = traject_edge_open();
         assert!(!h.is_null());
+        // SAFETY: `h` is a live handle.
         assert_eq!(unsafe { traject_edge_is_encrypted(h) }, 0);
+        // SAFETY: NULL handle is checked and rejected with `-1`.
         assert_eq!(unsafe { traject_edge_is_encrypted(ptr::null_mut()) }, -1);
 
         // 2. Reject invalid hex length / non-hex chars
         assert_eq!(
+            // SAFETY: `h` is live and `b"short"` is readable for 5 bytes.
             unsafe {
                 traject_edge_set_encryption_key_hex(h, b"short".as_ptr() as *const c_char, 5)
             },
@@ -3669,6 +3802,7 @@ mod tests {
         );
         let bad_hex = "z".repeat(64);
         assert_eq!(
+            // SAFETY: `h` is live and `bad_hex` is readable for 64 bytes.
             unsafe {
                 traject_edge_set_encryption_key_hex(
                     h,
@@ -3678,12 +3812,14 @@ mod tests {
             },
             -1
         );
+        // SAFETY: `h` is a live handle.
         assert_eq!(unsafe { traject_edge_is_encrypted(h) }, 0);
 
         // 3. Set valid 64-char hex key, ingest secret canary, export encrypted TEDE snapshot
         let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let wrong_hex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         assert_eq!(
+            // SAFETY: `h` is live and `key_hex` is readable for 64 bytes.
             unsafe {
                 traject_edge_set_encryption_key_hex(
                     h,
@@ -3693,6 +3829,7 @@ mod tests {
             },
             0
         );
+        // SAFETY: `h` is a live handle.
         assert_eq!(unsafe { traject_edge_is_encrypted(h) }, 1);
 
         let _ = call_op(
@@ -3701,9 +3838,11 @@ mod tests {
         );
 
         let mut out_len: usize = 0;
+        // SAFETY: `h` is live and `&mut out_len` is a valid writable `usize`.
         let snap_ptr = unsafe { traject_edge_save_bytes(h, &mut out_len) };
         assert!(!snap_ptr.is_null());
         assert!(out_len > 48);
+        // SAFETY: `snap_ptr` is readable for `out_len` bytes until freed below.
         let snap_slice = unsafe { std::slice::from_raw_parts(snap_ptr, out_len) };
         assert_eq!(&snap_slice[0..4], b"TEDE");
         assert!(
@@ -3713,11 +3852,14 @@ mod tests {
         );
 
         // 4. Open without key & with wrong key -> FAIL CLOSED (NULL)
+        // SAFETY: `snap_ptr` is readable for `out_len` bytes.
         assert!(unsafe { traject_edge_open_bytes(snap_ptr, out_len) }.is_null());
         assert!(
+            // SAFETY: `snap_ptr` is readable for `out_len` bytes and key is NULL with len 0.
             unsafe { traject_edge_from_snapshot_with_key_hex(snap_ptr, out_len, ptr::null(), 0) }
                 .is_null()
         );
+        // SAFETY: `snap_ptr` and `wrong_hex` are readable for their respective lengths.
         assert!(unsafe {
             traject_edge_from_snapshot_with_key_hex(
                 snap_ptr,
@@ -3729,6 +3871,7 @@ mod tests {
         .is_null());
 
         // 5. Open with right key -> succeeds & restores memory
+        // SAFETY: `snap_ptr` and `key_hex` are readable for their respective lengths.
         let h_restored = unsafe {
             traject_edge_from_snapshot_with_key_hex(
                 snap_ptr,
@@ -3738,6 +3881,7 @@ mod tests {
             )
         };
         assert!(!h_restored.is_null());
+        // SAFETY: `h_restored` is a live handle.
         assert_eq!(unsafe { traject_edge_is_encrypted(h_restored) }, 1);
         let rec = call_op(
             h_restored,
@@ -3749,6 +3893,7 @@ mod tests {
         let pass = "cabi-strong-passphrase";
         let salt = b"cabi-salt-16byte";
         assert_eq!(
+            // SAFETY: `h_restored` is live and `pass`/`b"short"` are readable for their lengths.
             unsafe {
                 traject_edge_set_encryption_passphrase(
                     h_restored,
@@ -3761,6 +3906,7 @@ mod tests {
             -1
         );
         assert_eq!(
+            // SAFETY: `h_restored` is live and `pass`/`salt` are readable for their lengths.
             unsafe {
                 traject_edge_set_encryption_passphrase(
                     h_restored,
@@ -3772,8 +3918,10 @@ mod tests {
             },
             0
         );
+        // SAFETY: `h_restored` is a live handle.
         assert_eq!(unsafe { traject_edge_is_encrypted(h_restored) }, 1);
 
+        // SAFETY: `snap_ptr`, `h`, and `h_restored` are live FFI allocations freed once here.
         unsafe {
             traject_edge_free_bytes(snap_ptr, out_len);
             traject_edge_close(h);
@@ -3788,37 +3936,50 @@ mod tests {
     #[test]
     fn test_c_abi_format_level_2_passphrase_round_trip() {
         let seed = [0x6Bu8; 32];
+        // SAFETY: `seed` is readable for 32 bytes.
         assert_eq!(unsafe { traject_edge_seed_entropy(seed.as_ptr(), seed.len()) }, 0);
         let pass = "cabi-level2-passphrase";
         let pass_ptr = pass.as_ptr() as *const c_char;
         let h = traject_edge_open();
         assert!(!h.is_null());
+        // SAFETY: `h` is a live handle.
         assert_eq!(unsafe { traject_edge_format_level(h) }, 1);
         assert_eq!(
+            // SAFETY: `h` is live and `pass_ptr` is readable for `pass.len()` bytes.
             unsafe { traject_edge_set_encryption_passphrase_generated_salt(h, pass_ptr, pass.len()) },
             -1
         );
+        // SAFETY: `h` is a live handle.
         assert_eq!(unsafe { traject_edge_set_format_level(h, 3) }, -1);
+        // SAFETY: `h` is a live handle.
         assert_eq!(unsafe { traject_edge_set_format_level(h, 258) }, -1);
+        // SAFETY: `h` is a live handle.
         assert_eq!(unsafe { traject_edge_format_level(h) }, 1);
+        // SAFETY: `h` is a live handle.
         assert_eq!(unsafe { traject_edge_set_format_level(h, 2) }, 0);
+        // SAFETY: `h` is a live handle.
         assert_eq!(unsafe { traject_edge_format_level(h) }, 2);
         let _ = call_op(
             h,
             r#"{"op":"remember","id":"m-cabi-l2","user_id":"alice","content":"CABI_LEVEL2_CANARY","valid_from_ms":100,"importance":0.9}"#,
         );
         assert_eq!(
+            // SAFETY: `h` is live and `pass_ptr` is readable for `pass.len()` bytes.
             unsafe { traject_edge_set_encryption_passphrase_generated_salt(h, pass_ptr, pass.len()) },
             0
         );
+        // SAFETY: `h` is a live handle.
         assert_eq!(unsafe { traject_edge_is_encrypted(h) }, 1);
         // Level 1 would store no salt, so it is refused while this key is active.
+        // SAFETY: `h` is a live handle.
         assert_eq!(unsafe { traject_edge_set_format_level(h, 1) }, -1);
 
         let mut out_len: usize = 0;
+        // SAFETY: `h` is live and `&mut out_len` is a valid writable `usize`.
         let snap_ptr = unsafe { traject_edge_save_bytes(h, &mut out_len) };
         assert!(!snap_ptr.is_null());
         let wrong = "wrong-passphrase";
+        // SAFETY: `snap_ptr` and `wrong` are readable for their respective lengths.
         assert!(unsafe {
             traject_edge_from_snapshot_with_passphrase(
                 snap_ptr,
@@ -3829,14 +3990,18 @@ mod tests {
         }
         .is_null());
         assert!(
+            // SAFETY: `snap_ptr` is readable for `out_len` bytes; NULL passphrase is rejected before read.
             unsafe { traject_edge_from_snapshot_with_passphrase(snap_ptr, out_len, ptr::null(), 0) }
                 .is_null()
         );
+        // SAFETY: `snap_ptr` and `pass_ptr` are readable for their respective lengths.
         let h2 = unsafe {
             traject_edge_from_snapshot_with_passphrase(snap_ptr, out_len, pass_ptr, pass.len())
         };
         assert!(!h2.is_null());
+        // SAFETY: `h2` is a live handle.
         assert_eq!(unsafe { traject_edge_is_encrypted(h2) }, 1);
+        // SAFETY: `h2` is a live handle.
         assert_eq!(unsafe { traject_edge_format_level(h2) }, 2);
         let rec = call_op(
             h2,
@@ -3848,6 +4013,7 @@ mod tests {
         assert!(!h1.is_null());
         let salt = b"cabi-salt-16byte";
         assert_eq!(
+            // SAFETY: `h1` is live and `pass_ptr`/`salt` are readable for their respective lengths.
             unsafe {
                 traject_edge_set_encryption_passphrase(
                     h1,
@@ -3860,13 +4026,16 @@ mod tests {
             0
         );
         let mut level1_len: usize = 0;
+        // SAFETY: `h1` is live and `&mut level1_len` is a valid writable `usize`.
         let level1_ptr = unsafe { traject_edge_save_bytes(h1, &mut level1_len) };
         assert!(!level1_ptr.is_null());
+        // SAFETY: `level1_ptr` and `pass_ptr` are readable for their respective lengths.
         assert!(unsafe {
             traject_edge_from_snapshot_with_passphrase(level1_ptr, level1_len, pass_ptr, pass.len())
         }
         .is_null());
 
+        // SAFETY: All pointers and handles were allocated by C-ABI functions above and freed once.
         unsafe {
             traject_edge_free_bytes(snap_ptr, out_len);
             traject_edge_free_bytes(level1_ptr, level1_len);
@@ -3879,6 +4048,7 @@ mod tests {
     #[test]
     fn test_c_abi_compaction_and_flight_recorder_exports() {
         let seed = [0x5Au8; 32];
+        // SAFETY: `seed` is readable for 32 bytes.
         assert_eq!(unsafe { traject_edge_seed_entropy(seed.as_ptr(), seed.len()) }, 0);
 
         let h = traject_edge_open();
@@ -3887,11 +4057,13 @@ mod tests {
         // Helper to invoke out_ptr/out_len C-ABI calls safely
         let read_out_json = |ptr: *mut u8, len: usize| -> JsonValue {
             assert!(!ptr.is_null() && len > 0);
+            // SAFETY: `ptr` is a non-null FFI response buffer readable for `len` bytes.
             let s = unsafe {
                 std::str::from_utf8(std::slice::from_raw_parts(ptr, len))
                     .unwrap()
                     .to_string()
             };
+            // SAFETY: `ptr` was allocated by the C-ABI export with `len` bytes and freed once.
             unsafe { traject_edge_free_bytes(ptr, len) };
             json::parse(&s).unwrap()
         };
@@ -3901,6 +4073,7 @@ mod tests {
         let mut out_len: usize = 0;
         let t0_req = r#"{"trace_id":"cabi-tr","role":"system","content":"NEVER modify Cargo.toml."}"#;
         assert_eq!(
+            // SAFETY: `h` is live, `t0_req` is readable, and `out_ptr`/`out_len` are writable non-overlapping slots.
             unsafe {
                 tdb_edge_compaction_record_json(
                     h,
@@ -3919,6 +4092,7 @@ mod tests {
             r#"{{"trace_id":"cabi-tr","parent_hash":"{t0_h}","role":"user","content":"Fix E0597 in src/storage/wal.rs timeout 500ms","tool_name":"fs_read"}}"#
         );
         assert_eq!(
+            // SAFETY: `h` is live, `t1_req` is readable, and `out_ptr`/`out_len` are writable non-overlapping slots.
             unsafe {
                 tdb_edge_compaction_record_json(
                     h,
@@ -3937,6 +4111,7 @@ mod tests {
             r#"{{"trace_id":"cabi-tr","parent_hash":"{t0_h}","role":"system","content":"[Summary] Fixed src/storage/wal.rs (500ms)."}}"#
         );
         assert_eq!(
+            // SAFETY: `h` is live, `s1_req` is readable, and `out_ptr`/`out_len` are writable non-overlapping slots.
             unsafe {
                 tdb_edge_compaction_record_json(
                     h,
@@ -3955,6 +4130,7 @@ mod tests {
             r#"{{"kind":"edge","trace_id":"cabi-tr","compaction_seq":1,"pre_compaction_head":"{t1_h}","compacted_turn_hashes":["{t1_h}"],"summary_node_hash":"{s1_h}","strategy":"sliding_summary"}}"#
         );
         assert_eq!(
+            // SAFETY: `h` is live, `edge_req` is readable, and `out_ptr`/`out_len` are writable non-overlapping slots.
             unsafe {
                 tdb_edge_compaction_record_json(
                     h,
@@ -3973,6 +4149,7 @@ mod tests {
         let tid = "cabi-tr";
         let mode = "full_lossless";
         assert_eq!(
+            // SAFETY: `h` is live, `tid`/`mode` are readable, and `out_ptr`/`out_len` are writable non-overlapping slots.
             unsafe {
                 tdb_edge_compaction_rehydrate_json(
                     h,
@@ -3991,6 +4168,7 @@ mod tests {
 
         // Analyze dropped-entity recall -> detects dropped E0597 and fs_read
         assert_eq!(
+            // SAFETY: `h` is live, `tid` is readable, and `out_ptr`/`out_len` are writable non-overlapping slots.
             unsafe {
                 tdb_edge_compaction_analyze_json(
                     h,
@@ -4009,6 +4187,7 @@ mod tests {
         // 2. Enable encryption -> propagates to Flight Recorder -> deploy policy -> ingest -> drain -> ack
         let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         assert_eq!(
+            // SAFETY: `h` is live and `key_hex` is readable for 64 bytes.
             unsafe {
                 traject_edge_set_encryption_key_hex(
                     h,
@@ -4020,6 +4199,7 @@ mod tests {
         );
         let policy = r#"{"policy_id":"cabi-veh","version":1,"fleet_id":"fleet-cabi","vehicle_or_node_id":"vin-1","max_ring_bytes":65536,"max_ring_duration_ms":10000,"rules":[{"rule_id":"p0_steer","priority":0,"pre_trigger_ms":1000,"post_trigger_ms":500,"cooldown_ms":100,"max_clips_per_hour":60,"condition":{"type":"human_steering_override","min_torque_nm":4.0}}]}"#;
         assert_eq!(
+            // SAFETY: `h` is live and `policy` is readable for `policy.len()` bytes.
             unsafe {
                 tdb_edge_flight_deploy_policy_json(
                     h,
@@ -4035,6 +4215,7 @@ mod tests {
         let f3 = r#"{"timestamp_ms":2500,"modality":"camera:0","payload_text":"post_trigger_frame"}"#;
         for (idx, frame) in [f1, f2, f3].iter().enumerate() {
             assert_eq!(
+                // SAFETY: `h` is live, `frame` is readable, and `out_ptr`/`out_len` are writable non-overlapping slots.
                 unsafe {
                     tdb_edge_flight_ingest_frame_json(
                         h,
@@ -4053,6 +4234,7 @@ mod tests {
         }
 
         assert_eq!(
+            // SAFETY: `h` is live and `out_ptr`/`out_len` are writable non-overlapping slots.
             unsafe { tdb_edge_flight_drain_clips_json(h, 1024 * 1024, &mut out_ptr, &mut out_len) },
             0
         );
@@ -4070,6 +4252,7 @@ mod tests {
 
         let clip_id = clip0.get("clip_id").unwrap().as_str().unwrap();
         assert_eq!(
+            // SAFETY: `h` is live and `clip_id` is readable for `clip_id.len()` bytes.
             unsafe {
                 tdb_edge_flight_ack_clip(h, clip_id.as_ptr() as *const c_char, clip_id.len())
             },
@@ -4077,6 +4260,7 @@ mod tests {
         );
         // Second ack is idempotent -> returns 0
         assert_eq!(
+            // SAFETY: `h` is live and `clip_id` is readable for `clip_id.len()` bytes.
             unsafe {
                 tdb_edge_flight_ack_clip(h, clip_id.as_ptr() as *const c_char, clip_id.len())
             },
@@ -4085,14 +4269,17 @@ mod tests {
 
         // Null handle safety checks
         assert_eq!(
+            // SAFETY: NULL handle is checked and rejected; `out_ptr`/`out_len` are valid writable slots.
             unsafe { tdb_edge_flight_drain_clips_json(ptr::null_mut(), 1024, &mut out_ptr, &mut out_len) },
             -1
         );
         assert_eq!(
+            // SAFETY: `h` is live and `b"bad"` is readable for 3 bytes (rejected for length != 64).
             unsafe { tdb_edge_flight_ack_clip(h, b"bad".as_ptr() as *const c_char, 3) },
             -1
         );
 
+        // SAFETY: `h` is a live handle closed once.
         unsafe { traject_edge_close(h) };
     }
 
@@ -4124,6 +4311,7 @@ mod tests {
             let units = if len == 0 {
                 Vec::new()
             } else {
+                // SAFETY: Mock JNI caller guarantees `chars` is readable for `len` UTF-16 code units.
                 unsafe { std::slice::from_raw_parts(chars, len as usize).to_vec() }
             };
             Box::into_raw(Box::new(MockJString { units })) as JString
@@ -4133,6 +4321,7 @@ mod tests {
             if jstr.is_null() {
                 return 0;
             }
+            // SAFETY: Mock JNI string pointers are live `Box<MockJString>` allocations created by this test.
             let s = unsafe { &*(jstr as *const MockJString) };
             s.units.len() as JSize
         }
@@ -4146,9 +4335,11 @@ mod tests {
                 return ptr::null();
             }
             if !is_copy.is_null() {
+                // SAFETY: Non-null `is_copy` is a writable `JBoolean` out-parameter.
                 unsafe { *is_copy = 0 };
             }
             STR_BORROWS.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: Mock JNI string pointers are live `Box<MockJString>` allocations created by this test.
             let s = unsafe { &*(jstr as *const MockJString) };
             s.units.as_ptr()
         }
@@ -4165,6 +4356,7 @@ mod tests {
             if arr.is_null() {
                 return 0;
             }
+            // SAFETY: Mock JNI byte arrays are live `Box<MockJByteArray>` allocations created by this test.
             let a = unsafe { &*(arr as *const MockJByteArray) };
             a.bytes.len() as JSize
         }
@@ -4187,9 +4379,11 @@ mod tests {
                 return ptr::null_mut();
             }
             if !is_copy.is_null() {
+                // SAFETY: Non-null `is_copy` is a writable `JBoolean` out-parameter.
                 unsafe { *is_copy = 0 };
             }
             ARR_BORROWS.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: Mock JNI byte arrays are exclusively accessed single-threaded in this test.
             let a = unsafe { &mut *(arr as *mut MockJByteArray) };
             a.bytes.as_mut_ptr() as *mut JByte
         }
@@ -4210,7 +4404,9 @@ mod tests {
             len: JSize,
             buf: *const JByte,
         ) {
+            // SAFETY: `arr` is a live `MockJByteArray` allocated by `mock_new_byte_array`.
             let a = unsafe { &mut *(arr as *mut MockJByteArray) };
+            // SAFETY: `buf` is readable for `len` bytes per JNI `SetByteArrayRegion`.
             let src = unsafe { std::slice::from_raw_parts(buf as *const u8, len as usize) };
             let st = start as usize;
             a.bytes[st..st + len as usize].copy_from_slice(src);
@@ -4227,11 +4423,13 @@ mod tests {
         };
         let take_str = |js: JString| -> String {
             assert!(!js.is_null());
+            // SAFETY: `js` was created by `Box::into_raw(Box::new(MockJString))` and taken once.
             let boxed = unsafe { Box::from_raw(js as *mut MockJString) };
             String::from_utf16(&boxed.units).unwrap()
         };
         let drop_str = |js: JString| {
             if !js.is_null() {
+                // SAFETY: `js` was created by `Box::into_raw(Box::new(MockJString))` and dropped once.
                 let _ = unsafe { Box::from_raw(js as *mut MockJString) };
             }
         };
@@ -4240,11 +4438,13 @@ mod tests {
         };
         let take_bytes = |ja: JByteArray| -> Vec<u8> {
             assert!(!ja.is_null());
+            // SAFETY: `ja` was created by `Box::into_raw(Box::new(MockJByteArray))` and taken once.
             let boxed = unsafe { Box::from_raw(ja as *mut MockJByteArray) };
             boxed.bytes
         };
         let drop_bytes = |ja: JByteArray| {
             if !ja.is_null() {
+                // SAFETY: `ja` was created by `Box::into_raw(Box::new(MockJByteArray))` and dropped once.
                 let _ = unsafe { Box::from_raw(ja as *mut MockJByteArray) };
             }
         };
@@ -4265,18 +4465,22 @@ mod tests {
         let cls: JClass = ptr::null_mut::<c_void>();
 
         // 1. Version + null JNIEnv safety
+        // SAFETY: `env` points to a valid initialized mock `JniNativeInterface`.
         let ver_js = unsafe { Java_ai_futureagi_trajectdb_TrajectEdge_nativeVersion(env, cls) };
         let ver = take_str(ver_js);
         assert!(ver.ends_with("-edge"));
+        // SAFETY: NULL `JNIEnv` is handled safely and returns NULL.
         assert!(unsafe {
             Java_ai_futureagi_trajectdb_TrajectEdge_nativeVersion(ptr::null_mut(), cls)
         }
         .is_null());
 
         // 2. Open, encrypt with 32B raw key, ingest secret canary, snapshot roundtrip
+        // SAFETY: `env` points to a valid mock `JNIEnv`.
         let h = unsafe { Java_ai_futureagi_trajectdb_TrajectEdge_nativeOpen(env, cls) };
         assert!(h > 0);
         assert_eq!(
+            // SAFETY: `env` is valid and `h` is an active JNI handle ID.
             unsafe { Java_ai_futureagi_trajectdb_TrajectEdge_nativeIsEncrypted(env, cls, h) },
             0
         );
@@ -4284,6 +4488,7 @@ mod tests {
         let key32 = [0x3Cu8; 32];
         let key_arr = make_bytes(&key32);
         assert_eq!(
+            // SAFETY: `env` is valid, `h` is active, and `key_arr` is a live mock `JByteArray`.
             unsafe {
                 Java_ai_futureagi_trajectdb_TrajectEdge_nativeSetEncryptionKey(
                     env, cls, h, key_arr,
@@ -4292,6 +4497,7 @@ mod tests {
             0
         );
         assert_eq!(
+            // SAFETY: `env` is valid and `h` is active.
             unsafe { Java_ai_futureagi_trajectdb_TrajectEdge_nativeIsEncrypted(env, cls, h) },
             1
         );
@@ -4299,11 +4505,13 @@ mod tests {
         let op_js = make_str(
             r#"{"op":"remember","id":"jni-m1","user_id":"android","content":"JNI_SECRET_CANARY_42","valid_from_ms":1000,"importance":0.95}"#,
         );
+        // SAFETY: `env` is valid, `h` is active, and `op_js` is a live mock `JString`.
         let res_js =
             unsafe { Java_ai_futureagi_trajectdb_TrajectEdge_nativeExecJson(env, cls, h, op_js) };
         drop_str(op_js);
         assert!(take_str(res_js).contains("\"ok\":true"));
 
+        // SAFETY: `env` is valid and `h` is active.
         let snap_arr =
             unsafe { Java_ai_futureagi_trajectdb_TrajectEdge_nativeSaveSnapshot(env, cls, h) };
         let snap = take_bytes(snap_arr);
@@ -4315,6 +4523,7 @@ mod tests {
         // Fail closed without key, succeed with key32
         let snap_in = make_bytes(&snap);
         assert_eq!(
+            // SAFETY: `env` is valid, `snap_in` is a live mock `JByteArray`, and NULL key is allowed.
             unsafe {
                 Java_ai_futureagi_trajectdb_TrajectEdge_nativeLoadSnapshot(
                     env,
@@ -4325,6 +4534,7 @@ mod tests {
             },
             0
         );
+        // SAFETY: `env` is valid and `snap_in`/`key_arr` are live mock `JByteArray`s.
         let h2 = unsafe {
             Java_ai_futureagi_trajectdb_TrajectEdge_nativeLoadSnapshot(env, cls, snap_in, key_arr)
         };
@@ -4334,16 +4544,19 @@ mod tests {
 
         // 3. Invalid handles, null pointers, and unpaired UTF-16 surrogates fail closed safely
         let bad_utf16 = make_raw_utf16(&[0xD800u16, 0x0041u16]);
+        // SAFETY: `env` is valid, `h2` is active, and `bad_utf16` is a live mock `JString`.
         assert!(unsafe {
             Java_ai_futureagi_trajectdb_TrajectEdge_nativeExecJson(env, cls, h2, bad_utf16)
         }
         .is_null());
         drop_str(bad_utf16);
+        // SAFETY: `env` is valid.
         let err_js = unsafe { Java_ai_futureagi_trajectdb_TrajectEdge_nativeLastError(env, cls) };
         assert!(take_str(err_js).to_lowercase().contains("utf-16"));
 
         // Forged handle 0x7FFF_DEAD_BEEF must NOT crash!
         let ping_js = make_str(r#"{"op":"stats"}"#);
+        // SAFETY: `env` and `ping_js` are valid; forged handle IDs are rejected by table lookup.
         assert!(unsafe {
             Java_ai_futureagi_trajectdb_TrajectEdge_nativeExecJson(
                 env,
@@ -4353,21 +4566,25 @@ mod tests {
             )
         }
         .is_null());
+        // SAFETY: `env` is valid and NULL `op_json` is rejected cleanly.
         assert!(unsafe {
             Java_ai_futureagi_trajectdb_TrajectEdge_nativeExecJson(env, cls, h2, ptr::null_mut())
         }
         .is_null());
         assert_eq!(
+            // SAFETY: `env` is valid and invalid handle `0` returns `-1`.
             unsafe { Java_ai_futureagi_trajectdb_TrajectEdge_nativeFlushWal(env, cls, 0) },
             -1
         );
 
         // Close + double-close + post-close use-after-free protection
+        // SAFETY: `nativeClose` removes IDs from the handle table and is idempotent.
         unsafe {
             Java_ai_futureagi_trajectdb_TrajectEdge_nativeClose(env, cls, h);
             Java_ai_futureagi_trajectdb_TrajectEdge_nativeClose(env, cls, h);
             Java_ai_futureagi_trajectdb_TrajectEdge_nativeClose(env, cls, h2);
         }
+        // SAFETY: `env` and `ping_js` are valid; closed handle ID `h2` is rejected by lookup.
         assert!(unsafe {
             Java_ai_futureagi_trajectdb_TrajectEdge_nativeExecJson(env, cls, h2, ping_js)
         }

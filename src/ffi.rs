@@ -76,22 +76,30 @@ thread_local! {
 
 fn set_last_error(msg: impl AsRef<str>) {
     let clean = msg.as_ref().replace('\0', " ");
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = CString::new(clean).ok();
+    let _ = LAST_ERROR.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = CString::new(clean).ok();
+        }
     });
 }
 
 fn clear_last_error() {
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = None;
+    let _ = LAST_ERROR.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = None;
+        }
     });
 }
 
-fn cstr_to_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str> {
+/// Convert a caller-provided NUL-terminated UTF-8 C string pointer into `&str`.
+///
+/// # Safety
+/// If non-null, `ptr` must point to a valid NUL-terminated C string remaining readable for `'a`.
+unsafe fn cstr_to_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str> {
     if ptr.is_null() {
         return Err(DbError::InvalidArgument(format!("{name} pointer is null")));
     }
-    // SAFETY: Caller passed a valid NUL-terminated C string pointer.
+    // SAFETY: Caller upholds that non-null `ptr` is a valid NUL-terminated C string for `'a`.
     unsafe { CStr::from_ptr(ptr) }
         .to_str()
         .map_err(|e| DbError::InvalidArgument(format!("{name} is not valid UTF-8: {e}")))
@@ -259,10 +267,12 @@ pub extern "C" fn trajectdb_version() -> *const c_char {
 /// Thread-local last error string (NULL if last call succeeded; do NOT free).
 #[unsafe(no_mangle)]
 pub extern "C" fn trajectdb_last_error() -> *const c_char {
-    LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
-        Some(cs) => cs.as_ptr(),
-        None => ptr::null(),
-    })
+    LAST_ERROR
+        .try_with(|slot| match slot.try_borrow().ok().and_then(|g| g.as_ref().map(|c| c.as_ptr())) {
+            Some(p) => p,
+            None => ptr::null(),
+        })
+        .unwrap_or(ptr::null())
 }
 
 /// Free a UTF-8 C string previously allocated by a `trajectdb_*_json` function.
@@ -289,7 +299,8 @@ pub unsafe extern "C" fn trajectdb_free_string(ptr: *mut c_char) {
 pub unsafe extern "C" fn trajectdb_open(path: *const c_char) -> *mut TrajectDbHandle {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<*mut TrajectDbHandle> {
-        let p = cstr_to_str(path, "path")?;
+        // SAFETY: Caller guarantees `path` is NULL or a valid NUL-terminated C string for this call.
+        let p = unsafe { cstr_to_str(path, "path")? };
         let handle = TrajectDbHandle::open_embedded(p)?;
         Ok(Box::into_raw(Box::new(handle)))
     }));
@@ -378,8 +389,10 @@ pub unsafe extern "C" fn trajectdb_query_json(
         return ptr::null_mut();
     }
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String> {
+        // SAFETY: Caller guarantees non-null `handle` is live for the duration of this call.
         let h = unsafe { &*handle };
-        let sql_str = cstr_to_str(sql, "sql")?;
+        // SAFETY: Caller guarantees `sql` is NULL or a valid NUL-terminated C string for this call.
+        let sql_str = unsafe { cstr_to_str(sql, "sql")? };
         let qr = h.db_ref()?.query(sql_str)?;
         Ok(qr.to_json().to_canonical_string())
     }));
@@ -411,8 +424,10 @@ pub unsafe extern "C" fn trajectdb_ingest_spans_json(
         return ptr::null_mut();
     }
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String> {
+        // SAFETY: Caller guarantees non-null `handle` is live for the duration of this call.
         let h = unsafe { &*handle };
-        let raw = cstr_to_str(spans_json, "spans_json")?;
+        // SAFETY: Caller guarantees `spans_json` is NULL or a valid NUL-terminated C string.
+        let raw = unsafe { cstr_to_str(spans_json, "spans_json")? };
         let parsed = json::parse(raw)?;
         let mut spans = Vec::new();
         match parsed {
@@ -470,8 +485,10 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
         return ptr::null_mut();
     }
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String> {
+        // SAFETY: Caller guarantees non-null `handle` is live for the duration of this call.
         let h = unsafe { &*handle };
-        let raw = cstr_to_str(req_json, "req_json")?;
+        // SAFETY: Caller guarantees `req_json` is NULL or a valid NUL-terminated C string.
+        let raw = unsafe { cstr_to_str(req_json, "req_json")? };
         let val = json::parse(raw)?;
         let obj = val
             .as_object()
@@ -606,8 +623,10 @@ pub unsafe extern "C" fn trajectdb_vector_search_json(
         return ptr::null_mut();
     }
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String> {
+        // SAFETY: Caller guarantees non-null `handle` is live for the duration of this call.
         let h = unsafe { &*handle };
-        let raw = cstr_to_str(req_json, "req_json")?;
+        // SAFETY: Caller guarantees `req_json` is NULL or a valid NUL-terminated C string.
+        let raw = unsafe { cstr_to_str(req_json, "req_json")? };
         let val = json::parse(raw)?;
         let obj = val
             .as_object()
@@ -740,6 +759,7 @@ pub unsafe extern "C" fn trajectdb_stats_json(handle: *mut TrajectDbHandle) -> *
         return ptr::null_mut();
     }
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String> {
+        // SAFETY: Caller guarantees non-null `handle` is live for the duration of this call.
         let h = unsafe { &*handle };
         let stats = h.db_ref()?.stats()?;
         Ok(stats.to_json().to_canonical_string())
@@ -768,8 +788,10 @@ pub unsafe extern "C" fn trajectdb_pack_tdb(
 ) -> i32 {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        let src = cstr_to_str(src_dir, "src_dir")?;
-        let out = cstr_to_str(out_tdb, "out_tdb")?;
+        // SAFETY: Caller guarantees `src_dir` and `out_tdb` are valid NUL-terminated C strings.
+        let src = unsafe { cstr_to_str(src_dir, "src_dir")? };
+        // SAFETY: Caller guarantees `out_tdb` is a valid NUL-terminated C string.
+        let out = unsafe { cstr_to_str(out_tdb, "out_tdb")? };
         let _ = pack_dir_to_tdb(src, out)?;
         Ok(())
     }));
@@ -797,8 +819,10 @@ pub unsafe extern "C" fn trajectdb_unpack_tdb(
 ) -> i32 {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        let tdb = cstr_to_str(tdb_path, "tdb_path")?;
-        let dst = cstr_to_str(dst_dir, "dst_dir")?;
+        // SAFETY: Caller guarantees `tdb_path` is a valid NUL-terminated C string.
+        let tdb = unsafe { cstr_to_str(tdb_path, "tdb_path")? };
+        // SAFETY: Caller guarantees `dst_dir` is a valid NUL-terminated C string.
+        let dst = unsafe { cstr_to_str(dst_dir, "dst_dir")? };
         let _ = unpack_tdb_to_dir(tdb, dst)?;
         Ok(())
     }));
@@ -832,6 +856,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        // SAFETY: `path_c` is a valid NUL-terminated `CString` alive for the call.
         let handle = unsafe { trajectdb_open(path_c.as_ptr()) };
         assert!(!handle.is_null(), "trajectdb_open failed");
 
@@ -839,17 +864,22 @@ mod tests {
             r#"{"items":[{"trace_id":"","span_id":"   ","vector":[1.0,0.0,0.0,0.0]}],"nlist":1,"nprobe":1}"#,
         )
         .unwrap();
+        // SAFETY: `handle` is live from `trajectdb_open` and `req` is a valid `CString`.
         let build_ptr = unsafe { trajectdb_build_ivf_json(handle, req.as_ptr()) };
         assert!(!build_ptr.is_null(), "trajectdb_build_ivf_json must succeed");
+        // SAFETY: `build_ptr` was allocated by `trajectdb_build_ivf_json` and freed once.
         unsafe { trajectdb_free_string(build_ptr) };
 
         let search_req = CString::new(r#"{"vector":[1.0,0.0,0.0,0.0],"k":1}"#).unwrap();
+        // SAFETY: `handle` is live and `search_req` is a valid `CString`.
         let search_ptr = unsafe { trajectdb_vector_search_json(handle, search_req.as_ptr()) };
         assert!(!search_ptr.is_null(), "trajectdb_vector_search_json must succeed");
+        // SAFETY: `search_ptr` is a non-null NUL-terminated string from `trajectdb_vector_search_json`.
         let search_str = unsafe { std::ffi::CStr::from_ptr(search_ptr) }
             .to_str()
             .unwrap()
             .to_string();
+        // SAFETY: `search_ptr` was allocated by `trajectdb_vector_search_json` and freed once.
         unsafe { trajectdb_free_string(search_ptr) };
 
         let parsed = json::parse(&search_str).unwrap();
@@ -866,6 +896,7 @@ mod tests {
             "whitespace span_id in FFI build_ivf must map deterministically to SpanId::ZERO"
         );
 
+        // SAFETY: `handle` is a live pointer from `trajectdb_open` and closed exactly once.
         unsafe { trajectdb_close(handle) };
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3271,6 +3271,8 @@ fn run_health_probe_listener(
     let _ = h_listener.set_nonblocking(true);
     // Raise kernel listen backlog above Rust std's default 128 so sudden 300+ idle-connection
     // bursts on Linux never drop SYNs before the health reactor drains accept().
+    // SAFETY: `h_listener` owns a live bound socket fd; calling POSIX `listen` with backlog 1024
+    // only adjusts the kernel listen queue depth and ignores any non-fatal OS error.
     unsafe {
         let _ = poll_sys::listen(h_listener.as_raw_fd(), 1024);
     }

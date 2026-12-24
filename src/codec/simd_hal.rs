@@ -1278,6 +1278,7 @@ mod tests {
             #[cfg(target_arch = "aarch64")]
             {
                 // Verify baseline NEON path explicitly even on dotprod-capable CPUs.
+                // SAFETY: NEON is mandatory on all AArch64 targets.
                 let base_got = unsafe { neon::dot_u4_i8_baseline(&codes_packed, &q_i8) };
                 assert_eq!(base_got, want, "neon baseline dot_u4_i8 mismatch for dim={dim}");
             }
@@ -1292,6 +1293,7 @@ mod tests {
             assert_eq!(dot_u4_i8_scalar(&codes, &q), want);
             #[cfg(target_arch = "aarch64")]
             {
+                // SAFETY: NEON is mandatory on all AArch64 targets.
                 assert_eq!(unsafe { neon::dot_u4_i8_baseline(&codes, &q) }, want);
             }
         }

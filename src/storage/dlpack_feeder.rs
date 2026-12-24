@@ -545,6 +545,8 @@ pub struct AlignedTensorBuffer {
 // SAFETY: `AlignedTensorBuffer` uniquely owns its heap allocation and exposes only shared
 // immutable access once wrapped in `Arc` (or exclusive `&mut self` before sharing).
 unsafe impl Send for AlignedTensorBuffer {}
+// SAFETY: Shared references to `AlignedTensorBuffer` only read immutable metadata and bytes;
+// mutable access requires `&mut self` with no interior mutability.
 unsafe impl Sync for AlignedTensorBuffer {}
 
 impl AlignedTensorBuffer {
@@ -927,6 +929,8 @@ pub struct DlTensorOwner {
 // held inside `self.backing`, both of which are `Send + Sync` and keep the pointed memory alive
 // until `self` (or the exported `DLManagedTensor`) is dropped.
 unsafe impl Send for DlTensorOwner {}
+// SAFETY: Shared references to `DlTensorOwner` only expose immutable views into its `Send + Sync`
+// backing memory; no unsynchronized mutation occurs through `&DlTensorOwner`.
 unsafe impl Sync for DlTensorOwner {}
 
 impl DlTensorOwner {
@@ -1092,6 +1096,8 @@ pub struct ManagedDlTensor {
 // SAFETY: Underlying `DlpackManagerCtx` holds only `Send + Sync` backing (`Arc<AlignedTensorBuffer>`
 // or `Arc<ShmSlotLease>`) and owned heap slices.
 unsafe impl Send for ManagedDlTensor {}
+// SAFETY: Shared references to `ManagedDlTensor` only read immutable DLPack metadata and tensor
+// bytes; ownership transfer and deletion require `&mut self` or `Drop`.
 unsafe impl Sync for ManagedDlTensor {}
 
 impl ManagedDlTensor {
@@ -1273,6 +1279,7 @@ pub struct ManagedDlTensorVersioned {
 
 // SAFETY: Same ownership invariants as `ManagedDlTensor`.
 unsafe impl Send for ManagedDlTensorVersioned {}
+// SAFETY: Shared references only read immutable DLPack v1.0 metadata and backing bytes.
 unsafe impl Sync for ManagedDlTensorVersioned {}
 
 impl ManagedDlTensorVersioned {
@@ -1693,6 +1700,8 @@ pub struct ShmRingRegion {
 // Concurrent cross-thread / cross-process coordination is synchronized via atomic `write_seq` and
 // `read_seq` in `ShmRingHeader` plus `self.retire` mutex for out-of-order consumer retirement.
 unsafe impl Send for ShmRingRegion {}
+// SAFETY: All cross-thread accesses to the mapped ring synchronize through header atomics and
+// `self.retire: Mutex<RetireTracker>`.
 unsafe impl Sync for ShmRingRegion {}
 
 impl ShmRingRegion {
