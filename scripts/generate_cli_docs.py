@@ -885,6 +885,8 @@ LIMITS = [
     ("engine", "MAX_EXPLICIT_PARTITION_DIMS", "Explicit HNSW dimension partitions", "dimensions", "Distinct non-default explicit vector dimensions indexed in HNSW; REST searches for skipped dimensions return HTTP 400."),
     ("engine", "MAX_EXPLICIT_VECTOR_DIM", "Explicit HNSW vector width", "dimensions", "Maximum explicit vector width indexed in HNSW partitions; wider REST queries return HTTP 400."),
     ("storage/materialized_views", "SEEN_MEM_SPILL_THRESHOLD", "Materialized view seen spans", "entries", "Spill to sorted storage, not a fixed deduplication window."),
+    ("storage/materialized_views", "DEFAULT_MV_MAX_GROUPS", "Materialized view default groups", "groups", "Default in-memory group cap per incremental materialized view; excess new groups increment cardinality_overflow_drops and mark the view incomplete."),
+    ("storage/materialized_views", "MAX_MV_MAX_GROUPS", "Materialized view max groups", "groups", "Hard upper bound for SETTINGS max_groups on an incremental materialized view."),
     ("storage/iceberg", "ICEBERG_SEEN_CACHE_CAP", "Iceberg refresh seen fingerprints", "entries", "Fails incremental ticks cleanly before export once 65,536 unpruned entries are reached (~64 B RAM / 16 B disk per row); narrow the query or use a plain FROM spans incremental query so flushed entries prune below the WAL watermark."),
     ("engine", "max_query_ms", "Query deadline", "ms", "Cooperative cancellation at a deadline check."),
     ("engine", "max_query_memory_bytes", "Query memory budget", "MiB", "Accounted operators can fail. This is not an RSS cap."),

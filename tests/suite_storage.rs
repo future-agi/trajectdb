@@ -250,3 +250,5 @@ mod mv_shared_rls_scope_reads;
 mod mv_rls_scope_exit_retraction;
 #[path = "mv_owned_custom_table_scope.rs"]
 mod mv_owned_custom_table_scope;
+#[path = "mv_group_cardinality_limit.rs"]
+mod mv_group_cardinality_limit;

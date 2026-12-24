@@ -12603,6 +12603,7 @@ fn execute_statement_inner_body(
                         )
                         .is_ok();
                 if is_priv || owner_ok || (mv.owner_role.is_none() && mv.tenant_scope.is_none() && explicit_grant) {
+                    let stats = db.mv_catalog().mv_runtime_stats(&mv.name);
                     let row_cnt = db
                         .mv_catalog()
                         .query_mv_rows_scoped(
@@ -12611,16 +12612,25 @@ fn execute_statement_inner_body(
                             caller.is_admin,
                         )
                         .map(|r| r.len())
-                        .unwrap_or(0);
+                        .unwrap_or_else(|_| stats.map_or(0, |s| s.group_count));
+                    let mut desc = format!(
+                        "AggregatingMergeTree FROM {} ({} aggs)",
+                        mv.source_table.as_str(),
+                        mv.aggregates.len()
+                    );
+                    if let Some(st) = stats
+                        && st.cardinality_overflow_drops > 0
+                    {
+                        desc.push_str(&format!(
+                            " [overflow: {} dropped, max_groups={}]",
+                            st.cardinality_overflow_drops, st.max_groups
+                        ));
+                    }
                     rows.push(vec![
                         JsonValue::String(mv.name.clone()),
                         JsonValue::Int(row_cnt as i64),
                         JsonValue::Int(mv.created_ns as i64),
-                        JsonValue::String(format!(
-                            "AggregatingMergeTree FROM {} ({} aggs)",
-                            mv.source_table.as_str(),
-                            mv.aggregates.len()
-                        )),
+                        JsonValue::String(desc),
                     ]);
                 }
             }
@@ -13840,6 +13850,7 @@ fn execute_statement_inner_body(
             target_table,
             order_by,
             populate,
+            max_groups,
             select,
         } => {
             if crate::storage::custom_tables::is_reserved_table_name(&name) {
@@ -13856,6 +13867,9 @@ fn execute_statement_inner_body(
             }
             let caller = resolve_caller_identity(db, active_role)?;
             let mut def = build_mv_def_from_select(&name, target_table, &order_by, &select)?;
+            if max_groups.is_some() && crate::cluster::apply_level::mv_max_groups_limit_active() {
+                def = def.with_max_groups(max_groups);
+            }
 
             // ALWAYS check table RBAC + RLS AND custom source-table ownership REGARDLESS of `populate`!
             let source_table_name: String = match &def.source_table {
@@ -126007,6 +126021,7 @@ fn materialize_system_table(
                 if seen.insert(mv.name.to_ascii_lowercase()) {
                     let ddl = build_show_create_ddl(db, ShowCreateKind::View, &mv.name, caller)
                         .unwrap_or_default();
+                    let mv_stats = db.mv_catalog().mv_runtime_stats(&mv.name);
                     let row_cnt = db
                         .mv_catalog()
                         .query_mv_rows_scoped(
@@ -126015,7 +126030,16 @@ fn materialize_system_table(
                             caller.is_admin,
                         )
                         .map(|v| v.len())
-                        .unwrap_or(0);
+                        .unwrap_or_else(|_| mv_stats.map_or(0, |s| s.group_count));
+                    let comment = mv_stats
+                        .filter(|s| s.cardinality_overflow_drops > 0)
+                        .map(|s| {
+                            format!(
+                                "overflow: {} groups dropped, max_groups={}",
+                                s.cardinality_overflow_drops, s.max_groups
+                            )
+                        })
+                        .unwrap_or_default();
                     let mut r = BTreeMap::new();
                     r.insert("database".into(), JsonValue::String("default".into()));
                     r.insert("name".into(), JsonValue::String(mv.name.clone()));
@@ -126026,7 +126050,7 @@ fn materialize_system_table(
                     r.insert("partition_key".into(), JsonValue::String(String::new()));
                     r.insert("primary_key".into(), JsonValue::String(String::new()));
                     r.insert("create_table_query".into(), JsonValue::String(ddl));
-                    r.insert("comment".into(), JsonValue::String(String::new()));
+                    r.insert("comment".into(), JsonValue::String(comment));
                     rows.push(r);
                 }
             }

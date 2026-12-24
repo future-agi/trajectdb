@@ -473,6 +473,7 @@ pub enum Statement {
         target_table: Option<String>,
         order_by: Vec<String>,
         populate: bool,
+        max_groups: Option<usize>,
         select: Box<SelectStmt>,
     },
     RefreshMaterializedView {
