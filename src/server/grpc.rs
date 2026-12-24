@@ -8720,6 +8720,11 @@ fn execute_flight_sql(
     is_flight_sql: bool,
     tx_session: Option<String>,
 ) -> Result<FlightExecResult> {
+    let flight_tenant = ctx
+        .resolved_role
+        .map(|r| ctx.db.role_tenant_label(r))
+        .unwrap_or_else(|| "*".into());
+    let _tenant_guard = super::QueryTenantGuard::enter(flight_tenant, tx_session.clone());
     let res = super::with_query_permit(&sql, || {
         ctx.db
             .query_flight_read(&sql, ctx.resolved_role, tx_session.as_deref())

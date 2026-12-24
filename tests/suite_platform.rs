@@ -391,5 +391,7 @@ mod e2e_wire_exports_shutdown_tidx_webui_otlp;
 mod e2e_wire_native_params_int128_pgwire_types_and_414;
 #[path = "e2e_mcp_ch_http_csv_params_and_correlated_subqueries.rs"]
 mod e2e_mcp_ch_http_csv_params_and_correlated_subqueries;
+#[path = "e2e_tenant_fairness_governor.rs"]
+mod e2e_tenant_fairness_governor;
 #[path = "wide_attrs_and_multilevel.rs"]
 mod wide_attrs_and_multilevel;

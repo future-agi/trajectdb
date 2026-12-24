@@ -742,7 +742,7 @@ fn cgroup_memory_limit_from_roots(
 /// The container memory limit from cgroup v2 `memory.max` and cgroup v1
 /// `memory.limit_in_bytes`, walking `/proc/self/cgroup` ancestors (Linux only; `None` elsewhere
 /// or when unlimited).
-fn detect_cgroup_memory_limit() -> Option<u64> {
+pub(crate) fn detect_cgroup_memory_limit() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();

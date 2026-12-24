@@ -1399,6 +1399,12 @@ fn dispatch_http_route(
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
+    let run_id = req
+        .headers
+        .get("x-trajectdb-run-id")
+        .or_else(|| req.headers.get("x-trajectdb-session-id"))
+        .cloned();
+    let _tenant_guard = super::QueryTenantGuard::enter(principal.tenant_label(), run_id);
     let resolved_role = principal.resolved_role.as_deref();
     let is_admin = principal.is_admin;
     match (req.method.as_str(), req.path.as_str()) {
@@ -16181,7 +16187,7 @@ fn handle_vectors_search(
     };
 
     let Some(_permit) = global_query_governor()
-        .acquire_lane_timeout(QueryLane::Fast, DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
+        .acquire_lane_timeout(QueryLane::Heavy, DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
     else {
         return query_governor_busy_json();
     };

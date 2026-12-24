@@ -25961,14 +25961,24 @@ impl TrajectDb {
         .unwrap_or(false)
     }
 
-    /// Resolve the stable rate-limiter bucket key for a supplied credential without emitting
-    /// audit events. Returns `None` for missing, unverified, or anonymous credentials so callers
-    /// fall back to `ip:<peer_ip>`.
+    /// Resolve the stable per-tenant rate-limiter bucket key for a supplied credential without
+    /// emitting audit events. Tenant-scoped principals (RLS roles or tenant-scoped OIDC JWTs) share
+    /// a single `tenant:<scope>` bucket across all credentials belonging to that tenant so rotating
+    /// API keys or subjects cannot multiply a tenant's rate quota; unscoped/admin keys stay per
+    /// credential, and missing/unverified credentials return `None` (`ip:<peer_ip>`).
     pub fn rate_limit_principal_key(&self, supplied: Option<&str>) -> Option<String> {
         let tok = supplied?;
         if self.oidc.is_configured() && OidcVerifier::looks_like_jwt(tok) {
             let claims = self.oidc.verify_jwt(tok).ok()?;
-            self.resolve_oidc_principal(&claims).ok()?;
+            let principal = self.resolve_oidc_principal(&claims).ok()?;
+            if !principal.is_admin && !principal.tenant_scopes.is_empty() {
+                let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
+                hasher.update(claims.iss.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(principal.tenant_label().as_bytes());
+                let h = hasher.finalize();
+                return Some(format!("tenant:{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]));
+            }
             let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
             hasher.update(claims.iss.as_bytes());
             hasher.update(b"\0");
@@ -25978,31 +25988,43 @@ impl TrajectDb {
         }
         let oidc_on = self.oidc.is_configured();
         let supplied_hash = hash_api_key_bytes(tok);
-        let matched = self
+        let resolved: Option<Option<String>> = self
             .with_auth_cache(|cache| {
                 let auth_required = cache.requires_auth || cache.has_key_auth || oidc_on;
                 if !auth_required {
-                    return false;
+                    return None;
                 }
                 if let Some(expected) = cache.static_admin_keys.get(&supplied_hash)
                     && ct_bytes_eq(expected, &supplied_hash)
                 {
-                    return true;
+                    return Some(None);
                 }
                 if let Some(role) = cache.key_to_role.get(&supplied_hash)
                     && let Some(expected) = role.api_key_hash
                     && ct_bytes_eq(&expected, &supplied_hash)
                 {
-                    return true;
+                    if !role.is_superuser
+                        && !role.can_admin
+                        && !role.rls_policies.is_empty()
+                        && let Some(scope) = role.tenant_scopes.first()
+                    {
+                        return Some(Some(scope.clone()));
+                    }
+                    return Some(None);
                 }
-                false
+                None
             })
-            .unwrap_or(false);
-        if matched {
-            let h = crate::crypto::blake3::hash(tok.as_bytes());
-            Some(format!("key:{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]))
-        } else {
-            None
+            .unwrap_or(None);
+        match resolved {
+            Some(Some(scope)) => {
+                let h = crate::crypto::blake3::hash(scope.as_bytes());
+                Some(format!("tenant:{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]))
+            }
+            Some(None) => {
+                let h = crate::crypto::blake3::hash(tok.as_bytes());
+                Some(format!("key:{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]))
+            }
+            None => None,
         }
     }
 
