@@ -635,25 +635,27 @@ impl ShuffleExchange {
         self.external_lake_tables = tables
             .into_iter()
             .map(|t| {
-                t.trim_matches(|c| c == '`' || c == '"')
+                t.trim()
+                    .trim_matches(|c| c == '`' || c == '"')
                     .trim()
-                    .to_ascii_lowercase()
+                    .to_string()
             })
             .filter(|t| !t.is_empty())
             .collect();
         self
     }
 
-    /// Mark `default`-database built-in reference names (`generations`, `dataset_runs`,
-    /// `experiment`, `experiments`) that resolve to customer tables/views and must be scanned
-    /// across all shards rather than from a single shard.
+    /// Mark `default`-database built-in reference spellings (`generations`, `Generations`,
+    /// `dataset_runs`, `experiment`, `experiments`) that resolve to customer tables/views and must
+    /// be scanned across all shards rather than from a single shard.
     pub fn with_shadowed_builtin_tables(mut self, tables: HashSet<String>) -> Self {
         self.shadowed_builtin_tables = tables
             .into_iter()
             .map(|t| {
-                t.trim_matches(|c| c == '`' || c == '"')
+                t.trim()
+                    .trim_matches(|c| c == '`' || c == '"')
                     .trim()
-                    .to_ascii_lowercase()
+                    .to_string()
             })
             .filter(|t| !t.is_empty())
             .collect();
@@ -683,23 +685,21 @@ impl ShuffleExchange {
             .trim()
             .trim_matches(|c| c == '`' || c == '"')
             .eq_ignore_ascii_case("default");
-        let bare = bare_raw
-            .trim()
-            .trim_matches(|c| c == '`' || c == '"')
-            .to_ascii_lowercase();
+        let bare_exact = bare_raw.trim().trim_matches(|c| c == '`' || c == '"');
+        let bare_low = bare_exact.to_ascii_lowercase();
         if is_default_db
             && matches!(
-                bare.as_str(),
+                bare_low.as_str(),
                 "experiments" | "generations" | "dataset_runs" | "experiment"
             )
-            && !self.shadowed_builtin_tables.contains(&bare)
+            && !self.shadowed_builtin_tables.contains(bare_exact)
         {
             return true;
         }
-        if is_default_db && self.external_lake_tables.contains(&bare) {
+        if is_default_db && self.external_lake_tables.contains(bare_exact) {
             return true;
         }
-        self.broadcast_dimension_tables.contains(&bare)
+        self.broadcast_dimension_tables.contains(&bare_low)
     }
 
 
@@ -924,13 +924,8 @@ impl ShuffleExchange {
                 // physical target to bind a non-default source before scanning.
                 if is_default {
                     let target = bare
-                        .filter(|b| {
-                            let low = b
-                                .trim()
-                                .trim_matches(|c| c == '`' || c == '"')
-                                .to_ascii_lowercase();
-                            self.shadowed_builtin_tables.contains(&low)
-                        })
+                        .map(|b| b.trim().trim_matches(|c| c == '`' || c == '"'))
+                        .filter(|b| !b.is_empty())
                         .unwrap_or(&tbl);
                     self.fetch_table_from_shards_with_db(
                         target,
@@ -3696,14 +3691,11 @@ pub fn execute_multiway_shuffle_select(
             && !name.starts_with("system.")
         {
             let (db, bare) = crate::query::namespace::split_name(name, active_db);
-            let bare_low = bare
-                .trim()
-                .trim_matches(|c| c == '`' || c == '"')
-                .to_ascii_lowercase();
-            if !bare_low.is_empty()
-                && local_tables.contains_key(&crate::query::namespace::shuffle_table_key(db, &bare_low))
+            let bare_clean = bare.trim().trim_matches(|c| c == '`' || c == '"');
+            if !bare_clean.is_empty()
+                && local_tables.contains_key(&crate::query::namespace::shuffle_table_key(db, bare_clean))
             {
-                return Some(bare_low);
+                return Some(bare_clean.to_string());
             }
         }
         let n = table_ref_canonical_name(tref);
@@ -7398,6 +7390,52 @@ mod tests {
         assert!(!ex_shadow.is_broadcast_dimension_table_in_db("dataset_runs", "default"));
         assert!(!ex_shadow.is_broadcast_dimension_table_in_db("experiment", "default"));
         assert!(ex_shadow.is_broadcast_dimension_table_in_db("experiments", "default"));
+
+        // Exact casing: customer table `Events` must NOT match lowercase lake table `events`,
+        // and shadowed mixed-case `Generations` scatters while unshadowed `generations` stays broadcast.
+        assert!(ex.is_broadcast_dimension_table_in_db("events", "default"));
+        assert!(!ex.is_broadcast_dimension_table_in_db("Events", "default"));
+        let ex_mixed = ex
+            .clone()
+            .with_shadowed_builtin_tables(HashSet::from(["Generations".into()]));
+        assert!(!ex_mixed.is_broadcast_dimension_table_in_db("Generations", "default"));
+        assert!(ex_mixed.is_broadcast_dimension_table_in_db("generations", "default"));
+
+        // Verify unshadowed `dataset_runs` sends `"dataset_runs"` (not `"experiments"`) on the wire.
+        let join_sql = "SELECT s.trace_id, d.experiment_id FROM spans s JOIN dataset_runs d ON 1 = 1";
+        let crate::query::ast::Statement::Select(jsel) =
+            crate::query::parser::parse_query(join_sql).unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        let seen_targets = std::sync::Mutex::new(Vec::<String>::new());
+        let empty_ipc = encode_rows_to_arrow_ipc(&["trace_id".to_string()], &[]).unwrap();
+        let fetcher = |_shard_idx: usize,
+                       req_body: &[u8],
+                       _exclude: Option<&str>,
+                       _fanin: &AtomicU64,
+                       _max_fanin: u64|
+         -> std::result::Result<Vec<u8>, (u16, String)> {
+            let v = json::parse(std::str::from_utf8(req_body).unwrap()).unwrap();
+            if let Some(t) = v.get("table").and_then(|x| x.as_str()) {
+                seen_targets.lock().unwrap().push(t.to_string());
+            }
+            Ok(empty_ipc.clone())
+        };
+        let ex2 = ShuffleExchange::new(vec![
+            vec!["http://127.0.0.1:1".into()],
+            vec!["http://127.0.0.1:2".into()],
+        ]);
+        let _ = ex2.execute_join_shuffle_query_with_fetcher(&jsel, Instant::now(), &fetcher);
+        let targets = seen_targets.into_inner().unwrap();
+        assert!(
+            targets.iter().any(|t| t == "dataset_runs"),
+            "shuffle must send `dataset_runs` directly on the wire, got: {targets:?}"
+        );
+        assert!(
+            !targets.iter().any(|t| t == "experiments"),
+            "shuffle must not rewrite `dataset_runs` to `experiments`, got: {targets:?}"
+        );
 
         // Configured broadcast_dimension_tables still match.
         ex = ex.with_broadcast_dimension_tables(HashSet::from(["dim_models".into()]));

@@ -5040,21 +5040,21 @@ struct ShardReadRoutePolicy {
     reader_staleness_bound_ms: u64,
 }
 
-fn split_table_db_and_bare(raw: &str, active_db: &str) -> (bool, String) {
+fn split_table_db_and_bare_exact(raw: &str, active_db: &str) -> (bool, String) {
     let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
     let (db, bare) = crate::query::namespace::split_name(trimmed, active_db);
     let is_default = db
         .trim()
         .trim_matches(|c| c == '`' || c == '"')
         .eq_ignore_ascii_case("default");
-    let bare_low = bare
+    let bare_exact = bare
         .trim()
         .trim_matches(|c| c == '`' || c == '"')
-        .to_ascii_lowercase();
-    (is_default, bare_low)
+        .to_string();
+    (is_default, bare_exact)
 }
 
-/// Collect lowercased bare names of `default`-database tables in `sel` whose routing
+/// Collect exact-cased bare spellings of `default`-database tables in `sel` whose routing
 /// (single-shard built-in/lake vs sharded customer table/view/MV) must be verified on a shard.
 fn collect_default_db_probe_tables(
     sel: &crate::query::ast::SelectStmt,
@@ -5082,9 +5082,12 @@ fn collect_default_db_probe_tables(
             if !eff.contains('.') && ctes.contains(&low) {
                 return;
             }
-            let (is_default, bare_low) = split_table_db_and_bare(eff, active_db);
-            if is_default && !bare_low.is_empty() && bare_low != "__dual__" {
-                out.insert(bare_low);
+            let (is_default, bare_exact) = split_table_db_and_bare_exact(eff, active_db);
+            if is_default
+                && !bare_exact.is_empty()
+                && !bare_exact.eq_ignore_ascii_case("__dual__")
+            {
+                out.insert(bare_exact);
             }
         }
         TableRef::Experiments | TableRef::Generations => {
@@ -5096,9 +5099,9 @@ fn collect_default_db_probe_tables(
             if !eff.contains('.') && ctes.contains(&eff.to_ascii_lowercase()) {
                 return;
             }
-            let (is_default, bare_low) = split_table_db_and_bare(eff, active_db);
-            if is_default && !bare_low.is_empty() {
-                out.insert(bare_low);
+            let (is_default, bare_exact) = split_table_db_and_bare_exact(eff, active_db);
+            if is_default && !bare_exact.is_empty() {
+                out.insert(bare_exact);
             }
         }
         TableRef::Subquery(sub) => {
@@ -5115,23 +5118,38 @@ fn collect_default_db_probe_tables(
     }
 }
 
-/// Ask one healthy shard via `POST /api/v1/internal/resolve-tables` (with the caller's exact auth
-/// headers, zero row loading) how each `default`-database table name resolves.
+fn is_legacy_missing_resolve_tables_route(status: u16, msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    if status == 404 && low.contains("route not found") {
+        return true;
+    }
+    status == 403
+        && (low.contains("mutating http endpoints are not permitted")
+            || low.contains("cannot access post /api/v1/internal/resolve-tables")
+            || low.contains("tenant-scoped roles must query via rls-enforced sql/parquet endpoints")
+            || low.contains("route not found"))
+}
+
+/// Ask one healthy shard writer (via [`leader_first_read_endpoints`], never stateless readers)
+/// at `POST /api/v1/internal/resolve-tables` (with the caller's exact auth headers, zero row
+/// loading) how each exact-cased `default`-database table spelling resolves.
 ///
-/// Returns `(single_shard_tables, shadowed_builtin_tables)`:
-/// - `single_shard_tables`: names that resolve to an unshadowed `default`-db built-in reference
+/// Returns `(single_shard_tables, shadowed_builtin_tables)` with exact query spellings preserved:
+/// - `single_shard_tables`: spellings that resolve to an unshadowed `default`-db built-in reference
 ///   table or a caller-visible registered external lake table.
-/// - `shadowed_builtin_tables`: `default`-db built-in reference names (`generations`,
-///   `dataset_runs`, `experiment`, `experiments`) that resolve to a sharded customer table/view/MV.
+/// - `shadowed_builtin_tables`: `default`-db built-in reference spellings (`generations`,
+///   `Generations`, `dataset_runs`, `experiment`, `experiments`) that resolve to a sharded customer
+///   table/view/MV.
 ///
-/// On probe failure across all shards, returns a retryable HTTP 503 error (or 401 on invalid auth)
-/// and NEVER guesses.
+/// During rolling upgrades from `v1.13.2`, shards lacking `/api/v1/internal/resolve-tables` answer
+/// 404 (`route not found`) or legacy non-admin/read-only 403; the coordinator tries the next shard
+/// and, if no shard supports the route, falls back conservatively to scattering across all shards.
+/// Real `401` and `403` errors are passed through directly; network/5xx failures return `503`.
 fn probe_shard_table_routing(
     state: &CoordinatorState,
     shards: &[(u32, Vec<String>)],
     candidate_names: &HashSet<String>,
     fwd_hdrs: &[(String, String)],
-    route_policy: ShardReadRoutePolicy,
 ) -> std::result::Result<(HashSet<String>, HashSet<String>), (u16, String)> {
     if candidate_names.is_empty() {
         return Ok((HashSet::new(), HashSet::new()));
@@ -5165,23 +5183,18 @@ fn probe_shard_table_routing(
     probe_hdrs.push(("Content-Type".into(), "application/json".into()));
 
     let mut last_err: Option<(u16, String)> = None;
+    let mut saw_legacy_route = false;
     for (shard_id, shard_eps) in shards {
-        match dispatch_shard_read_with_policy(
+        let writer_eps = leader_first_read_endpoints(state, *shard_id, shard_eps);
+        match send_with_safe_failover(
             state,
-            *shard_id,
-            shard_eps,
+            &writer_eps,
             "POST",
             "/api/v1/internal/resolve-tables",
             body.as_bytes(),
             &probe_hdrs,
-            "resolve_tables",
-            route_policy.use_readers,
-            route_policy.allow_writer_fallback,
-            route_policy.reader_staleness_bound_ms,
+            true,
             256 * 1024,
-            None,
-            None,
-            None,
         ) {
             Ok((200, resp_bytes)) => {
                 if let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
@@ -5198,7 +5211,7 @@ fn probe_shard_table_routing(
                             }
                             Some("customer") => {
                                 if matches!(
-                                    name.as_str(),
+                                    name.to_ascii_lowercase().as_str(),
                                     "experiments" | "generations" | "dataset_runs" | "experiment"
                                 ) {
                                     shadowed_builtins.insert(name.clone());
@@ -5227,7 +5240,14 @@ fn probe_shard_table_routing(
                 return Err((401, msg));
             }
             Ok((status, resp_bytes)) => {
-                let msg = String::from_utf8_lossy(&resp_bytes);
+                let msg = String::from_utf8_lossy(&resp_bytes).into_owned();
+                if is_legacy_missing_resolve_tables_route(status, &msg) {
+                    saw_legacy_route = true;
+                    continue;
+                }
+                if status == 403 {
+                    return Err((403, msg));
+                }
                 last_err = Some((
                     503,
                     format!(
@@ -5235,21 +5255,35 @@ fn probe_shard_table_routing(
                     ),
                 ));
             }
-            Err((401, msg)) => return Err((401, msg)),
-            Err((_, msg)) => {
+            Err(err) => {
                 last_err = Some((
                     503,
-                    format!("shard {shard_id} table routing probe unavailable: {msg}"),
+                    format!("shard {shard_id} table routing probe unavailable: {err}"),
                 ));
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        (
-            503,
-            "coordinator table routing probe failed on all shards".into(),
-        )
-    }))
+    if let Some(err) = last_err {
+        return Err(err);
+    }
+    if saw_legacy_route {
+        // Every reachable shard runs a build without `/api/v1/internal/resolve-tables`:
+        // fall back conservatively by treating probed names as customer tables and scattering.
+        let shadowed_builtins: HashSet<String> = sorted_names
+            .into_iter()
+            .filter(|name| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "experiments" | "generations" | "dataset_runs" | "experiment"
+                )
+            })
+            .collect();
+        return Ok((HashSet::new(), shadowed_builtins));
+    }
+    Err((
+        503,
+        "coordinator table routing probe failed on all shards".into(),
+    ))
 }
 
 fn select_reads_only_reference_sources(
@@ -5282,11 +5316,12 @@ fn select_reads_only_reference_sources(
         if crate::query::namespace::references_cte(raw_name, &ctes) {
             return true;
         }
-        let resolved_raw = raw_name.map(|raw| split_table_db_and_bare(raw, active_db));
+        let resolved_raw = raw_name.map(|raw| split_table_db_and_bare_exact(raw, active_db));
         let raw_is_default_db = resolved_raw
             .as_ref()
             .map_or_else(|| active_db.trim().eq_ignore_ascii_case("default"), |(d, _)| *d);
-        let bare_raw = resolved_raw.as_ref().map(|(_, b)| b.as_str());
+        let bare_raw_exact = resolved_raw.as_ref().map(|(_, b)| b.as_str());
+        let bare_raw_low = bare_raw_exact.map(str::to_ascii_lowercase);
         match tref {
             TableRef::ExternalParquet { .. } | TableRef::ExternalIceberg { .. } => true,
             TableRef::Experiments | TableRef::Generations => {
@@ -5294,9 +5329,10 @@ fn select_reads_only_reference_sources(
                     TableRef::Generations => "generations",
                     _ => "experiments",
                 };
-                let bare = bare_raw.unwrap_or(fallback);
-                broadcast_dims.contains(bare)
-                    || (raw_is_default_db && single_shard_tables.contains(bare))
+                let bare_exact = bare_raw_exact.unwrap_or(fallback);
+                let bare_low = bare_raw_low.as_deref().unwrap_or(fallback);
+                broadcast_dims.contains(bare_low)
+                    || (raw_is_default_db && single_shard_tables.contains(bare_exact))
             }
             TableRef::Subquery(sub) => select_reads_only_reference_sources(
                 sub,
@@ -5307,24 +5343,24 @@ fn select_reads_only_reference_sources(
                 depth + 1,
             ),
             TableRef::MaterializedView(n) => {
-                let (n_is_default, bare) = split_table_db_and_bare(n, active_db);
+                let (n_is_default, bare_exact) = split_table_db_and_bare_exact(n, active_db);
+                let bare_low = bare_exact.to_ascii_lowercase();
                 // Do NOT treat `__dual__` or `system.*` as reference tables here; tableless and
                 // `system.*` queries (including CTEs over `system.*`) are governed exclusively by
                 // `is_single_shard_metadata_sql` and the node-metadata refusal guard.
-                if bare == "__dual__" || n.to_ascii_lowercase().starts_with("system.") {
+                if bare_low == "__dual__" || n.to_ascii_lowercase().starts_with("system.") {
                     return false;
                 }
                 let is_cte = raw_name.map_or(!n.contains('.'), |r| !r.contains('.'))
-                    && ctes.contains(&bare);
+                    && ctes.contains(&bare_low);
                 let is_default = resolved_raw.as_ref().map_or(n_is_default, |(d, _)| *d);
+                let eff_exact = bare_raw_exact.unwrap_or(bare_exact.as_str());
                 is_cte
-                    || broadcast_dims.contains(&bare)
-                    || bare_raw.is_some_and(|b| broadcast_dims.contains(b))
-                    || (is_default
-                        && (single_shard_tables.contains(&bare)
-                            || bare_raw.is_some_and(|b| single_shard_tables.contains(b))))
+                    || broadcast_dims.contains(&bare_low)
+                    || bare_raw_low.as_deref().is_some_and(|b| broadcast_dims.contains(b))
+                    || (is_default && single_shard_tables.contains(eff_exact))
             }
-            _ => bare_raw.is_some_and(|b| broadcast_dims.contains(b)),
+            _ => bare_raw_low.as_deref().is_some_and(|b| broadcast_dims.contains(b)),
         }
     };
     if !is_ref_source(&sel.from, sel.from_raw_name.as_deref()) {
@@ -17487,7 +17523,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 &mut default_probe_tables,
             );
         }
-        probe_shard_table_routing(state, &shards, &default_probe_tables, fwd_hdrs, route_policy)?
+        probe_shard_table_routing(state, &shards, &default_probe_tables, fwd_hdrs)?
     } else {
         (HashSet::new(), HashSet::new())
     };
@@ -54405,6 +54441,37 @@ mod route_fence_cutover_tests {
             "same Idempotency-Key must deterministically reproduce the same table-uuid"
         );
         assert_eq!(read_uuid_of(&db1, "idem_t"), ui0);
+
+        // Create with a 70 KiB field default succeeds through coordinator and stores on both shards.
+        let big_default = "c".repeat(70 * 1024);
+        let big_body = format!(
+            r#"{{"name":"big_def_t","schema":{{"type":"struct","fields":[{{"id":1,"name":"v","type":"string","initial-default":"{big_default}"}}]}}}}"#
+        );
+        let (st_big, body_big) = send("POST", "/v1/namespaces/acme/tables", None, &big_body);
+        assert_eq!(
+            st_big, 200,
+            "coordinator create with 70 KiB default must succeed: {body_big}"
+        );
+        for (label, db) in [("shard0", &db0), ("shard1", &db1)] {
+            let (st, val) = db.iceberg_catalog().load_table("acme", "big_def_t");
+            assert_eq!(st, 200, "{label} missing big_def_t: {val:?}");
+            assert_eq!(
+                val.get("metadata")
+                    .unwrap()
+                    .get("schemas")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[0]
+                    .get("fields")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[0]
+                    .get("initial-default")
+                    .unwrap(),
+                &JsonValue::String(big_default.clone()),
+                "{label} must store exact 70 KiB initial-default"
+            );
+        }
 
         drop(coord);
         srv0.stop();

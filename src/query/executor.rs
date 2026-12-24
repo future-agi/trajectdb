@@ -10325,6 +10325,9 @@ fn execute_statement_inner_body(
             }
             let mut affected = 0usize;
             for (action_idx, action) in actions.into_iter().enumerate() {
+                crate::cluster::multi_raft::set_raft_apply_action_index(
+                    (action_idx + 1) as u32,
+                );
                 let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
                 // After action 0 commits, clear the regex deadline in both the thread hook
                 // and `ctx.extras` so a later action is never aborted as a retryable timeout.
@@ -49957,6 +49960,19 @@ fn vector_distance_order(stmt: &SelectStmt) -> bool {
             }
             e if order_or_group_ordinal_index(e).is_some() => {
                 let idx = order_or_group_ordinal_index(e).unwrap();
+                let has_preceding_wildcard = stmt.projections.get(..=idx).is_none_or(|prefix| {
+                    prefix.iter().any(|item| match item {
+                        SelectItem::Wildcard => true,
+                        SelectItem::Expr { expr, .. } => match expr {
+                            Expr::Column(c) => c.trim().ends_with(".*"),
+                            Expr::Function { name, .. } => name == "__WILDCARD_EXCEPT__",
+                            _ => false,
+                        },
+                    })
+                });
+                if has_preceding_wildcard {
+                    return false;
+                }
                 let Some(SelectItem::Expr { expr: next, .. }) = stmt.projections.get(idx)
                 else { return false };
                 expr = next;
@@ -68051,7 +68067,7 @@ fn execute_aggregation(
             crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
         for ob in &stmt.order_by {
             let skip_ord_or_lit = match ob.expr.as_ref() {
-                Some(Expr::Ordinal(_)) => true,
+                Some(Expr::Ordinal(_)) | Some(Expr::Literal(Literal::Int(_))) => true,
                 Some(Expr::Literal(_)) if !legacy_ordinals => true,
                 _ => false,
             };
@@ -68061,18 +68077,18 @@ fn execute_aggregation(
             {
                 continue;
             }
-            let ob_key = if !ob.column.is_empty() {
-                ob.column.clone()
+            let (ob_key, is_internal_key) = if !ob.column.is_empty() {
+                (ob.column.clone(), false)
             } else if !legacy_ordinals
                 && let Some(ref oe) = ob.expr
             {
-                format!("__agg_ord_{oe:?}")
+                (format!("{AGG_ORD_INTERNAL_PREFIX}{oe:?}"), true)
             } else if legacy_ordinals {
-                ob.column.clone()
+                (ob.column.clone(), false)
             } else {
                 continue;
             };
-            if let std::collections::btree_map::Entry::Vacant(e) = sort_env.entry(ob_key) {
+            if is_internal_key || !sort_env.contains_key(&ob_key) {
                 let val = if let Some(ref oe) = ob.expr {
                     let rolled_up = rollup_prefix_len.is_some()
                         && (is_rollup_key_in_range(oe, None, active_k..resolved_gb.len())
@@ -68101,7 +68117,7 @@ fn execute_aggregation(
                         eval_agg_expr(&col_e, group_rows, out, ctx, qctx)?
                     }
                 };
-                e.insert(val);
+                sort_env.insert(ob_key, val);
             }
         }
         for we in &win_agg_subexprs {
@@ -68724,32 +68740,6 @@ fn rewrite_general_spill_expr(
                 else_expr: ne,
             })
         }
-        Expr::InList { expr: inner, list } => Some(Expr::InList {
-            expr: Box::new(rewrite_general_spill_expr(
-                inner,
-                resolved_gb,
-                gb_names,
-                proj_aliases,
-                prior_proj_aliases,
-                leaves,
-                allow_alias_ref,
-                visiting,
-            )?),
-            list: list.clone(),
-        }),
-        Expr::NotInList { expr: inner, list } => Some(Expr::NotInList {
-            expr: Box::new(rewrite_general_spill_expr(
-                inner,
-                resolved_gb,
-                gb_names,
-                proj_aliases,
-                prior_proj_aliases,
-                leaves,
-                allow_alias_ref,
-                visiting,
-            )?),
-            list: list.clone(),
-        }),
         _ => None,
     }
 }
@@ -68841,27 +68831,28 @@ fn try_execute_spilled_aggregation(
     let mut extra_order_rewrites: Vec<(String, Expr)> = Vec::new();
     for ob in &stmt.order_by {
         let skip_ord_or_lit = match ob.expr.as_ref() {
-            Some(Expr::Ordinal(_)) => true,
+            Some(Expr::Ordinal(_)) | Some(Expr::Literal(Literal::Int(_))) => true,
             Some(Expr::Literal(_)) if !legacy_ordinals => true,
             _ => false,
         };
         if skip_ord_or_lit {
             continue;
         }
-        let ob_key = if !ob.column.is_empty() {
-            ob.column.clone()
+        let (ob_key, is_internal_key) = if !ob.column.is_empty() {
+            (ob.column.clone(), false)
         } else if !legacy_ordinals
             && let Some(ref oe) = ob.expr
         {
-            format!("__agg_ord_{oe:?}")
+            (format!("{AGG_ORD_INTERNAL_PREFIX}{oe:?}"), true)
         } else if legacy_ordinals {
-            ob.column.clone()
+            (ob.column.clone(), false)
         } else {
             continue;
         };
-        if columns.iter().any(|c| c == &ob_key)
-            || stmt.group_by.iter().any(|g| g == &ob_key)
-            || extra_order_rewrites.iter().any(|(c, _)| c == &ob_key)
+        if extra_order_rewrites.iter().any(|(c, _)| c == &ob_key)
+            || (!is_internal_key
+                && (columns.iter().any(|c| c == &ob_key)
+                    || stmt.group_by.iter().any(|g| g == &ob_key)))
         {
             continue;
         }
@@ -69195,9 +69186,13 @@ fn try_execute_spilled_aggregation(
             }
         }
         for (cname, rw) in &extra_order_rewrites {
-            sort_env
-                .entry(cname.clone())
-                .or_insert_with(|| eval_expr_temp(rw, &synth, ctx));
+            if cname.starts_with(AGG_ORD_INTERNAL_PREFIX) {
+                sort_env.insert(cname.clone(), eval_expr_temp(rw, &synth, ctx));
+            } else {
+                sort_env
+                    .entry(cname.clone())
+                    .or_insert_with(|| eval_expr_temp(rw, &synth, ctx));
+            }
         }
         agg_finish_eval_error(ctx)?;
         out_rows.push((vals, out, sort_env));
@@ -72471,6 +72466,10 @@ fn eval_agg_expr(
 /// migrations), only written `Expr::Ordinal` nodes act as positions; below level 3 during
 /// replicated apply, positive integer `Expr::Literal(Literal::Int(_))` nodes keep `v1.13.2`
 /// positional behavior.
+/// Control-byte-prefixed sort-environment key for unprojected / rewritten derived `ORDER BY`
+/// expressions in aggregation so user columns and quoted aliases cannot collide with or hijack it.
+const AGG_ORD_INTERNAL_PREFIX: &str = "\x1f__agg_ord_";
+
 #[inline]
 fn order_or_group_ordinal_index(expr: &Expr) -> Option<usize> {
     match expr {
@@ -72528,7 +72527,7 @@ fn eval_order_key(
         }
         if !legacy_ordinals
             && ob.column.is_empty()
-            && let Some(v) = source.get(&format!("__agg_ord_{e:?}"))
+            && let Some(v) = source.get(&format!("{AGG_ORD_INTERNAL_PREFIX}{e:?}"))
         {
             return v.clone();
         }
@@ -76616,6 +76615,8 @@ fn try_custom_table_fast_agg(
 
     // Validate ORDER BY references output column names/aliases, 1-based ordinals,
     // projected group keys, or projected aggregate expressions.
+    let legacy_ordinals =
+        crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
     let mut order_col_indices: Vec<(usize, bool, Option<bool>)> =
         Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
@@ -76626,6 +76627,9 @@ fn try_custom_table_fast_agg(
             order_col_indices.push((idx, ob.desc, ob.nulls_first));
             continue;
         }
+        let skip_name_match = !legacy_ordinals
+            && ob.column.is_empty()
+            && ob.expr.as_ref().is_some_and(|e| !matches!(e, Expr::Column(_)));
         let key_name = if let Some(ref e) = ob.expr {
             match e {
                 Expr::Column(c) => c.clone(),
@@ -76634,44 +76638,81 @@ fn try_custom_table_fast_agg(
         } else {
             ob.column.clone()
         };
-        let pos_opt = out_names
-            .iter()
-            .position(|n| n.eq_ignore_ascii_case(&key_name) || n.eq_ignore_ascii_case(&ob.column))
-            .or_else(|| {
-                if let Some(ref e) = ob.expr {
-                    if let Some(a_idx) = fast_agg_exprs.iter().position(|ae| ae == e) {
-                        return out_kinds
-                            .iter()
-                            .position(|k| matches!(k, OutKind::Agg(idx) if *idx == a_idx));
-                    }
-                    if let Some(gk) = parse_group_key(e)
-                        && let Some(g_idx) = group_keys.iter().position(|existing| existing == &gk)
-                    {
-                        return out_kinds
-                            .iter()
-                            .position(|k| matches!(k, OutKind::GroupKey(idx) if *idx == g_idx));
-                    }
-                    if let Some(lit) = try_const_group_key_lit(e) {
-                        return out_kinds
-                            .iter()
-                            .position(|k| matches!(k, OutKind::ConstVal(cl, _) if cl == &lit));
-                    }
-                    if let Some((_, rw_fd)) = fd_eliminated.iter().find(|(orig, _)| orig == e)
-                        && let Some(pos) = out_kinds
-                            .iter()
-                            .position(|k| matches!(k, OutKind::DerivedExpr(de) if de == rw_fd))
-                    {
-                        return Some(pos);
-                    }
+        let pos_opt = if skip_name_match {
+            ob.expr.as_ref().and_then(|e| {
+                if let Some(pos) = stmt.projections.iter().position(|p| {
+                    matches!(p, SelectItem::Expr { expr: pe, .. } if pe == e)
+                }) {
+                    return Some(pos);
                 }
-                let resolved = resolve_col(&key_name).or_else(|| resolve_col(&ob.column))?;
-                let g_idx = group_keys.iter().position(|gk| {
-                    matches!(gk, CustomGroupKey::Column(gc) if gc.eq_ignore_ascii_case(&resolved))
-                })?;
-                out_kinds
-                    .iter()
-                    .position(|k| matches!(k, OutKind::GroupKey(idx) if *idx == g_idx))
-            });
+                if let Some(a_idx) = fast_agg_exprs.iter().position(|ae| ae == e) {
+                    return out_kinds
+                        .iter()
+                        .position(|k| matches!(k, OutKind::Agg(idx) if *idx == a_idx));
+                }
+                if let Some(gk) = parse_group_key(e)
+                    && let Some(g_idx) = group_keys.iter().position(|existing| existing == &gk)
+                {
+                    return out_kinds
+                        .iter()
+                        .position(|k| matches!(k, OutKind::GroupKey(idx) if *idx == g_idx));
+                }
+                if let Some(lit) = try_const_group_key_lit(e) {
+                    return out_kinds
+                        .iter()
+                        .position(|k| matches!(k, OutKind::ConstVal(cl, _) if cl == &lit));
+                }
+                if let Some((_, rw_fd)) = fd_eliminated.iter().find(|(orig, _)| orig == e)
+                    && let Some(pos) = out_kinds
+                        .iter()
+                        .position(|k| matches!(k, OutKind::DerivedExpr(de) if de == rw_fd))
+                {
+                    return Some(pos);
+                }
+                None
+            })
+        } else {
+            out_names
+                .iter()
+                .position(|n| {
+                    n.eq_ignore_ascii_case(&key_name) || n.eq_ignore_ascii_case(&ob.column)
+                })
+                .or_else(|| {
+                    if let Some(ref e) = ob.expr {
+                        if let Some(a_idx) = fast_agg_exprs.iter().position(|ae| ae == e) {
+                            return out_kinds
+                                .iter()
+                                .position(|k| matches!(k, OutKind::Agg(idx) if *idx == a_idx));
+                        }
+                        if let Some(gk) = parse_group_key(e)
+                            && let Some(g_idx) = group_keys.iter().position(|existing| existing == &gk)
+                        {
+                            return out_kinds
+                                .iter()
+                                .position(|k| matches!(k, OutKind::GroupKey(idx) if *idx == g_idx));
+                        }
+                        if let Some(lit) = try_const_group_key_lit(e) {
+                            return out_kinds
+                                .iter()
+                                .position(|k| matches!(k, OutKind::ConstVal(cl, _) if cl == &lit));
+                        }
+                        if let Some((_, rw_fd)) = fd_eliminated.iter().find(|(orig, _)| orig == e)
+                            && let Some(pos) = out_kinds
+                                .iter()
+                                .position(|k| matches!(k, OutKind::DerivedExpr(de) if de == rw_fd))
+                        {
+                            return Some(pos);
+                        }
+                    }
+                    let resolved = resolve_col(&key_name).or_else(|| resolve_col(&ob.column))?;
+                    let g_idx = group_keys.iter().position(|gk| {
+                        matches!(gk, CustomGroupKey::Column(gc) if gc.eq_ignore_ascii_case(&resolved))
+                    })?;
+                    out_kinds
+                        .iter()
+                        .position(|k| matches!(k, OutKind::GroupKey(idx) if *idx == g_idx))
+                })
+        };
         let Some(pos) = pos_opt else {
             return Ok(None);
         };
@@ -93955,6 +93996,15 @@ fn compute_ctseg_left_join_key_counts(
     }
 
     // Resolve an identifier (qualified or unqualified) unambiguously to `(is_right, col_name, type_kind, is_nullable)`.
+    let legacy_lj_null =
+        crate::cluster::apply_level::legacy_left_join_lc_nullable_count_active();
+    let col_is_nullable = |ct: &CustomColType| {
+        if legacy_lj_null {
+            matches!(ct, CustomColType::Nullable(_))
+        } else {
+            ct.is_nullable()
+        }
+    };
     let resolve_lr_col = |raw: &str| -> Option<(bool, String, u8, bool)> {
         if let Some((al, bare)) = raw.split_once('.') {
             let al_low = al.to_ascii_lowercase();
@@ -93970,7 +94020,7 @@ fn compute_ctseg_left_join_key_counts(
                 .iter()
                 .find(|c| c.name.eq_ignore_ascii_case(bare))?;
             let kind = vj_col_type_kind(&col.col_type)?;
-            let nullable = matches!(col.col_type, CustomColType::Nullable(_));
+            let nullable = col_is_nullable(&col.col_type);
             return Some((is_right, col.name.clone(), kind, nullable));
         }
         let in_l = left_schema
@@ -93986,13 +94036,13 @@ fn compute_ctseg_left_join_key_counts(
                 false,
                 c.name.clone(),
                 vj_col_type_kind(&c.col_type)?,
-                matches!(c.col_type, CustomColType::Nullable(_)),
+                col_is_nullable(&c.col_type),
             )),
             (None, Some(c)) => Some((
                 true,
                 c.name.clone(),
                 vj_col_type_kind(&c.col_type)?,
-                matches!(c.col_type, CustomColType::Nullable(_)),
+                col_is_nullable(&c.col_type),
             )),
             _ => None,
         }
@@ -124562,7 +124612,7 @@ fn parse_shuffle_table_ref(raw: &str) -> TableRef {
         "users" | "end_users" => TableRef::Users,
         "scores" => TableRef::Scores,
         "datasets" => TableRef::Datasets,
-        "experiments" => TableRef::Experiments,
+        "experiments" | "dataset_runs" | "experiment" => TableRef::Experiments,
         "checkpoints" => TableRef::Checkpoints,
         "prompt_cache_stats" => TableRef::PromptCacheStats,
         "memories" => TableRef::Memories,
@@ -124924,6 +124974,41 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
         .inner
         .read()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let role_opt = match active_role {
+        Some(role_name) => {
+            let Some(role) = guard.get_role_effective(role_name)? else {
+                // Unknown role fails closed for every probed table name.
+                let mut denied = BTreeMap::new();
+                for raw in tables {
+                    let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
+                    if !trimmed.is_empty() {
+                        denied.insert(trimmed.to_string(), "not_found");
+                    }
+                }
+                return Ok(denied);
+            };
+            Some(role)
+        }
+        None => None,
+    };
+    let is_admin = role_opt
+        .as_ref()
+        .is_none_or(|r| r.is_superuser || r.can_admin);
+    let role_policies: Vec<RlsPolicy> = match role_opt.as_ref() {
+        Some(r) => guard.policies_for_role_effective(&r.role_name)?,
+        None => Vec::new(),
+    };
+    let caller_tenant_for = |eff_low: &str, bare_low: &str, is_default_db: bool| -> Option<&str> {
+        role_policies
+            .iter()
+            .find(|p| {
+                p.table_name == "*"
+                    || p.table_name.eq_ignore_ascii_case(eff_low)
+                    || (is_default_db && p.table_name.eq_ignore_ascii_case(bare_low))
+            })
+            .map(|p| p.filter_value.as_str())
+    };
+
     let lake_cat = db.external_lake_catalog()?;
     let mut out = BTreeMap::new();
 
@@ -124946,15 +125031,64 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
             format!("{db_clean}.{bare_clean}")
         };
         let eff_low = eff_name.to_ascii_lowercase();
-        let key = trimmed.to_ascii_lowercase();
+        let key = trimmed.to_string();
+        let role_allows_object = role_opt.as_ref().is_none_or(|r| {
+            r.allows_table(&eff_low) || (is_default_db && r.allows_table(&bare_low))
+        });
 
         // 1. Incremental materialized view or physical custom table (wins even over built-ins like
         //    `generations`, `dataset_runs`, and `experiment` in `default`).
-        if db.mv_catalog().has_mv(&eff_name)
-            || db.mv_catalog().has_mv(&eff_low)
-            || db.custom_tables().table_exists_in_database(bare_clean, db_clean)?
+        //    If the object exists on disk but the caller is unauthorized, return `"not_found"`
+        //    immediately — NEVER fall through to built-in/lake `"single_shard"` routing.
+        if let Some(mv_def) = db
+            .mv_catalog()
+            .get_mv(&eff_name)?
+            .or(db.mv_catalog().get_mv(&eff_low)?)
         {
-            out.insert(key, "customer");
+            let authorized = if let Some(ref role) = role_opt {
+                if !role_allows_object {
+                    false
+                } else if !is_admin
+                    && (mv_def.owner_role.is_some() || mv_def.tenant_scope.is_some())
+                {
+                    mv_def
+                        .check_owner_access(
+                            Some(role.role_name.as_str()),
+                            is_admin,
+                            caller_tenant_for(&eff_low, &bare_low, is_default_db),
+                        )
+                        .is_ok()
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+            out.insert(key, if authorized { "customer" } else { "not_found" });
+            continue;
+        }
+        if let Some((owner_role, tenant_scope)) =
+            db.custom_tables().table_owner_in_database(bare_clean, db_clean)?
+        {
+            let authorized = if let Some(ref role) = role_opt {
+                if !role_allows_object {
+                    false
+                } else if !is_admin && (owner_role.is_some() || tenant_scope.is_some()) {
+                    crate::storage::custom_tables::check_owner_access(
+                        owner_role.as_deref(),
+                        tenant_scope.as_deref(),
+                        Some(role.role_name.as_str()),
+                        is_admin,
+                        caller_tenant_for(&eff_low, &bare_low, is_default_db),
+                    )
+                    .is_ok()
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+            out.insert(key, if authorized { "customer" } else { "not_found" });
             continue;
         }
 
@@ -124965,40 +125099,73 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
                 "experiments" | "dataset_runs" | "experiment" | "generations"
             )
         {
-            out.insert(key, "single_shard");
+            let builtin_canon = if bare_low == "generations" {
+                "generations"
+            } else {
+                "experiments"
+            };
+            let authorized = role_opt
+                .as_ref()
+                .is_none_or(|r| r.allows_table(builtin_canon));
+            out.insert(key, if authorized { "single_shard" } else { "not_found" });
             continue;
         }
 
-        // 3. Live views, snapshot materialized views, and relational user tables (zero row decode).
-        if guard.eval_lsm.materialized_view_exists(&eff_low)?
-            || guard.eval_lsm.user_table_exists(&eff_low)?
-        {
-            out.insert(key, "customer");
+        // 3. Live views, snapshot materialized views, and relational user tables.
+        //    If present on disk but unauthorized, return `"not_found"` immediately without
+        //    falling through to external lake tables.
+        if guard.eval_lsm.materialized_view_exists(&eff_low)? {
+            let authorized = if let Some(ref role) = role_opt {
+                if !role_allows_object {
+                    false
+                } else if is_admin
+                    || role.allowed_tables.contains(&eff_low)
+                    || (is_default_db && role.allowed_tables.contains(&bare_low))
+                {
+                    true
+                } else {
+                    guard
+                        .eval_lsm
+                        .materialized_view_owner_role(&eff_low)?
+                        .is_some_and(|owner| owner.eq_ignore_ascii_case(&role.role_name))
+                }
+            } else {
+                true
+            };
+            out.insert(key, if authorized { "customer" } else { "not_found" });
+            continue;
+        }
+        if guard.eval_lsm.user_table_exists(&eff_low)? {
+            out.insert(key, if role_allows_object { "customer" } else { "not_found" });
             continue;
         }
 
-        // 4. Registered external lake tables in `default`, strictly scoped to the caller's grants
-        //    and tenant RLS scope (`resolve_lake_tenant_scope_locked` with `target_table`).
+        // 4. Registered external lake tables and SQL external tables in `default`, strictly scoped
+        //    to the caller's grants and tenant RLS scope.
         if is_default_db {
             if lake_cat.has_table_name_ci(&bare_low)? {
-                let resolved_lake = match resolve_lake_tenant_scope_locked(
-                    db,
-                    &guard,
-                    None,
-                    active_role,
-                    Some(&bare_low),
-                ) {
-                    Ok((scope_opt, is_super, _)) => {
-                        let caller_tenant = if is_super {
-                            Some(scope_opt.unwrap_or_else(|| "default".to_string()))
-                        } else {
-                            scope_opt
-                        };
-                        caller_tenant.is_some_and(|t| {
-                            lake_cat.resolve_table(&t, is_super, &bare_low).is_ok()
-                        })
+                let resolved_lake = if !role_allows_object {
+                    false
+                } else {
+                    match resolve_lake_tenant_scope_locked(
+                        db,
+                        &guard,
+                        None,
+                        active_role,
+                        Some(&bare_low),
+                    ) {
+                        Ok((scope_opt, is_super, _)) => {
+                            let caller_tenant = if is_super {
+                                Some(scope_opt.unwrap_or_else(|| "default".to_string()))
+                            } else {
+                                scope_opt
+                            };
+                            caller_tenant.is_some_and(|t| {
+                                lake_cat.resolve_table(&t, is_super, &bare_low).is_ok()
+                            })
+                        }
+                        Err(_) => false,
                     }
-                    Err(_) => false,
                 };
                 out.insert(key, if resolved_lake { "single_shard" } else { "not_found" });
                 continue;
@@ -125006,7 +125173,13 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
             if db.external_tables().get(bare_clean)?.is_some()
                 || db.external_tables().get(&bare_low)?.is_some()
             {
-                out.insert(key, "single_shard");
+                let authorized = role_opt.as_ref().is_none_or(|r| {
+                    r.is_superuser
+                        || r.can_admin
+                        || r.allowed_tables.contains("*")
+                        || r.allowed_tables.contains(&bare_low)
+                });
+                out.insert(key, if authorized { "single_shard" } else { "not_found" });
                 continue;
             }
         }
@@ -147842,6 +148015,21 @@ mod tests {
             check_all(&format!("apply_level_{lvl}"));
         }
 
+        // `SELECT *, COSINE_DISTANCE(...) ORDER BY 1` or `ORDER BY 2` must NOT activate
+        // vector_distance_order (the wildcard expands ahead of the distance expression).
+        for wc_sql in [
+            "SELECT *, COSINE_DISTANCE(embedding, [1.0, 0.0, 0.0]) AS d FROM spans ORDER BY 1 LIMIT 5",
+            "SELECT *, COSINE_DISTANCE(embedding, [1.0, 0.0, 0.0]) AS d FROM spans ORDER BY 2 LIMIT 5",
+        ] {
+            let Statement::Select(wc_sel) = crate::query::parser::parse_query(wc_sql).unwrap() else {
+                panic!("expected Select");
+            };
+            assert!(
+                !vector_distance_order(&wc_sel),
+                "wildcard-preceded ordinal must not trigger vector_distance_order: {wc_sql}"
+            );
+        }
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -148000,11 +148188,87 @@ mod tests {
         assert_eq!(run_with_ctx(q3_spill, &qctx_mem), vec!["g1", "g4"]);
         assert_eq!(qctx_mem.exec_stats.agg_spill_flushes(), 0);
 
-        // Mode B: spilled-to-disk execution (tiny spill threshold -> agg_spill_flushes > 0 for every query!)
+        // Guaranteed-failing collision repros (both in-memory AND spilled AND MergeTree fast-agg):
+        // Project `a * b + c` while ordering by `a * (b + c)`:
+        // - 'g_high_k':    a=2, b=1, c=10 => a*b+c = 12 (smaller), a*(b+c) = 22 (LARGER)
+        // - 'g_high_proj': a=5, b=3, c=0  => a*b+c = 15 (larger),  a*(b+c) = 15 (SMALLER)
+        db.query("CREATE TABLE items_mt (grp String, expr Int64, a Int64, b Int64, c Int64, amount Int64) ENGINE = MergeTree ORDER BY grp")
+            .unwrap();
+        let mut mt_vals = vec![
+            "('g_high_k', 0, 2, 1, 10, 1)".to_string(),
+            "('g_high_proj', 999, 5, 3, 0, 9)".to_string(),
+        ];
+        for i in 0..40 {
+            mt_vals.push(format!("('mpad_{i:02}', 500, 1, 1, 1, 5)"));
+        }
+        db.query(&format!(
+            "INSERT INTO items_mt (grp, expr, a, b, c, amount) VALUES {}",
+            mt_vals.join(", ")
+        ))
+        .unwrap();
+
+        // MergeTree fast-agg path: `SELECT a * b + c ... GROUP BY a, b, c ORDER BY k DESC`
+        let mt_prec = db
+            .query("SELECT a * b + c FROM (SELECT a, b, c, a * (b + c) AS k FROM items_mt WHERE grp IN ('g_high_k', 'g_high_proj')) s GROUP BY a, b, c ORDER BY k DESC")
+            .unwrap();
+        assert_eq!(
+            mt_prec.rows,
+            vec![vec![JsonValue::Int(12)], vec![JsonValue::Int(15)]],
+            "MergeTree fast-agg must sort by a*(b+c) (22 > 15), NOT projected column a*b+c (15 > 12)"
+        );
+
+        // MergeTree fast-agg path: `SELECT expr, sum(amount) ... GROUP BY expr, amount ORDER BY flag DESC`
+        let mt_expr_flag = db
+            .query("SELECT expr, sum(amount) FROM (SELECT expr, amount, amount IN (1, 2) AS flag FROM items_mt WHERE grp IN ('g_high_k', 'g_high_proj')) s GROUP BY expr, amount ORDER BY flag DESC")
+            .unwrap();
+        assert_eq!(
+            mt_expr_flag.rows,
+            vec![
+                vec![JsonValue::Int(0), JsonValue::Int(1)],
+                vec![JsonValue::Int(999), JsonValue::Int(9)],
+            ],
+            "MergeTree fast-agg must sort by flag (`amount IN (1, 2)`), NOT column named `expr`"
+        );
+
+        // Join duplicate-column-name derived ORDER BY (both tables have column `v`).
+        db.query("CREATE TABLE j_left (id Int64, name String, v Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE j_right (id Int64, v Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO j_left (id, name, v) VALUES (1, 'first', 2), (2, 'second', 5)")
+            .unwrap();
+        db.query("INSERT INTO j_right (id, v) VALUES (1, 10), (2, 1)")
+            .unwrap();
+        // id=1: l.v + r.v*2 = 22, (l.v + r.v)*2 = 24 (larger!)
+        // id=2: l.v + r.v*2 = 7,  (l.v + r.v)*2 = 12 (smaller!)
+        // Flip for stronger collision: id=1: l.v=2, r.v=10 -> l.v*10+r.v=30, (l.v+r.v)*2=24; id=2: l.v=1, r.v=15 -> l.v*10+r.v=25, (l.v+r.v)*2=32
+        db.query("CREATE TABLE j_left2 (id Int64, name String, v Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE j_right2 (id Int64, v Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO j_left2 (id, name, v) VALUES (1, 'proj_bigger', 2), (2, 'k_bigger', 1)")
+            .unwrap();
+        db.query("INSERT INTO j_right2 (id, v) VALUES (1, 10), (2, 15)")
+            .unwrap();
+        let j_res = db
+            .query("SELECT s.name FROM (SELECT l.name, l.v * 10 + r.v AS p, (l.v + r.v) * 2 AS k FROM j_left2 l JOIN j_right2 r ON l.id = r.id) s GROUP BY s.name, s.p, s.k ORDER BY s.k DESC")
+            .unwrap();
+        assert_eq!(
+            j_res.rows,
+            vec![
+                vec![JsonValue::String("k_bigger".into())],
+                vec![JsonValue::String("proj_bigger".into())],
+            ],
+            "join derived ORDER BY with duplicate source column names must sort by k"
+        );
+
+        // Mode B: spilled-to-disk execution (tiny spill threshold -> agg_spill_flushes > 0 for arithmetic/agg ORDER BY;
+        // `IN (...)` stays in-memory without spilling so tie order remains deterministic across replicas!).
+        let q_prec_spill = "SELECT s.grp, sum(s.a) * sum(s.b) + sum(s.c) FROM (SELECT grp, a, b, c FROM items_mt) s GROUP BY s.grp ORDER BY (sum(s.a) * (sum(s.b) + sum(s.c))) DESC LIMIT 2";
         for (label, sql, expected) in [
             ("q1_unprojected_sum", q1, vec!["g2"]),
-            ("q2_two_in_exprs", q2_spill, vec!["g2", "g1"]),
             ("q3_mul_add_precedence", q3_spill, vec!["g1", "g4"]),
+            ("q_prec_projected_collision", q_prec_spill, vec!["g_high_k", "g_high_proj"]),
         ] {
             let mut qctx_spill = QueryExecutionContext::new(None, 0, None);
             qctx_spill.spill_dir = Some(dir.clone());
@@ -148078,6 +148342,363 @@ mod tests {
         // `s.amount DESC` to delete `'b'` and leave `['a']`.
         assert_eq!(run_case(Some(3)), vec!["a"], "level 3 must delete 'b'");
         assert_eq!(run_case(None), vec!["a"], "direct/standalone query must delete 'b'");
+    }
+
+    #[test]
+    fn test_delete_in_group_by_in_list_no_spill_deterministic_apply_levels() {
+        let sql = "DELETE FROM victims WHERE v IN (SELECT name FROM items GROUP BY name ORDER BY sum(amount) IN (1, 2) DESC LIMIT 1)";
+        let run_case = |level: u32| -> (Vec<String>, u64) {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_in_nospill_lvl_{level}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE items (name String, amount Int64) ENGINE = MergeTree ORDER BY name")
+                .unwrap();
+            // Multiple groups with equal IN-list sort key so spilling would shuffle tie order.
+            let mut vals = vec![
+                "('alpha', 1)".to_string(),
+                "('beta', 2)".to_string(),
+                "('gamma', 99)".to_string(),
+            ];
+            for i in 0..32 {
+                vals.push(format!("('pad_{i:02}', 50)"));
+            }
+            db.query(&format!("INSERT INTO items (name, amount) VALUES {}", vals.join(", ")))
+                .unwrap();
+            db.query("CREATE TABLE victims (v String) ENGINE = MergeTree ORDER BY v")
+                .unwrap();
+            db.query("INSERT INTO victims (v) VALUES ('alpha'), ('beta'), ('gamma')")
+                .unwrap();
+
+            let mut qctx = QueryExecutionContext::new(None, 0, None);
+            qctx.spill_dir = Some(dir.clone());
+            qctx.spill_threshold_bytes = Some(1);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                200 + u64::from(level),
+                || {
+                    let _guard = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                    let stmt = crate::query::parser::parse_query(sql).unwrap();
+                    execute_statement_with_ctx(&db, stmt, None, "test_in_nospill", &qctx).unwrap();
+                },
+            );
+            let flushes = qctx.exec_stats.agg_spill_flushes();
+            let remaining = db.query("SELECT v FROM victims ORDER BY v").unwrap();
+            let out: Vec<String> = remaining
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+            (out, flushes)
+        };
+
+        let (rem1, f1) = run_case(1);
+        let (rem2, f2) = run_case(2);
+        let (rem3, f3) = run_case(3);
+        assert_eq!(f1, 0, "level 1 IN-list ORDER BY must not spill");
+        assert_eq!(f2, 0, "level 2 IN-list ORDER BY must not spill");
+        assert_eq!(f3, 0, "level 3 IN-list ORDER BY must not spill");
+        assert_eq!(rem1.len(), 2, "must delete exactly 1 victim");
+        assert_eq!(rem1, rem2, "level 1 and level 2 must delete the exact same victim");
+        assert_eq!(rem2, rem3, "level 2 and level 3 must delete the exact same victim");
+        assert!(rem1.contains(&"gamma".to_string()), "non-matching 'gamma' must survive");
+    }
+
+    #[test]
+    fn test_delete_in_derived_zero_prio_group_by_apply_level_parity() {
+        // Replicated DELETE over derived table where `0 AS prio` shadows base column `prio`
+        // inside a `GROUP BY name` query:
+        // At levels 1 & 2 (matching v1.13.2), `Literal::Int(0)` is skipped in `build_sort_env`
+        // while `ob.column` stays `"prio"`, so `eval_order_key` reads base `prio` from `source`
+        // (or falls back consistently with v1.13.2). At level 3, `0 AS prio` is evaluated as
+        // constant `0` and breaks ties by `real_prio`.
+        let sql = "DELETE FROM victims WHERE v IN (SELECT name FROM (SELECT 0 AS prio, prio AS real_prio, name FROM items) s GROUP BY name ORDER BY prio DESC, real_prio ASC LIMIT 1)";
+        let sql_exact = "DELETE FROM victims WHERE v IN (SELECT name FROM (SELECT 0 AS prio, prio AS real_prio, name FROM items) s GROUP BY name ORDER BY prio, real_prio LIMIT 1)";
+
+        let run_case = |query_sql: &str, mode: Option<u32>| -> Vec<String> {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_zero_prio_{:?}_{}",
+                mode,
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE items (name String, prio Int64) ENGINE = MergeTree ORDER BY name")
+                .unwrap();
+            db.query("INSERT INTO items (name, prio) VALUES ('a', 10), ('b', 1)")
+                .unwrap();
+            db.query("CREATE TABLE victims (v String) ENGINE = MergeTree ORDER BY v")
+                .unwrap();
+            db.query("INSERT INTO victims (v) VALUES ('a'), ('b')")
+                .unwrap();
+
+            match mode {
+                None => {
+                    db.query(query_sql).unwrap();
+                }
+                Some(level) => {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        300 + u64::from(level),
+                        || {
+                            let _guard = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                            db.query(query_sql).unwrap();
+                        },
+                    );
+                }
+            }
+            let remaining = db.query("SELECT v FROM victims ORDER BY v").unwrap();
+            let out: Vec<String> = remaining
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+            out
+        };
+
+        // In `sql_exact` (`GROUP BY name ORDER BY prio, real_prio LIMIT 1`):
+        // Because whole-number literals are skipped in `build_sort_env` at every level, `ob[0]`
+        // (`0 AS prio`) does NOT overwrite `sort_env["prio"]` before `ob[1]` (`real_prio` -> `prio`),
+        // so `items.prio` (1 < 10) selects `'b'` (leaving `["a"]`) identically to v1.13.2!
+        assert_eq!(run_case(sql_exact, Some(1)), vec!["a"], "level 1 must delete 'b' (v1.13.2 parity)");
+        assert_eq!(run_case(sql_exact, Some(2)), vec!["a"], "level 2 must delete 'b' (v1.13.2 parity)");
+        assert_eq!(run_case(sql_exact, Some(3)), vec!["a"], "level 3 must delete 'b'");
+        assert_eq!(run_case(sql_exact, None), vec!["a"], "direct must delete 'b'");
+
+        // In `sql` (`GROUP BY name ORDER BY prio DESC, real_prio ASC LIMIT 1`):
+        // - Levels 1 & 2 skip `Literal::Int(0)` and leave `ob.column = "prio"`, so `ob[0]` reads
+        //   `sort_env["prio"]` (`items.prio` DESC -> 10 > 1 -> deletes `'a'`, leaves `["b"]`).
+        // - Level 3 & direct clear `ob.column` and treat `0 AS prio` as constant `0`, breaking ties
+        //   on `real_prio ASC` (1 < 10 -> deletes `'b'`, leaves `["a"]`).
+        assert_eq!(run_case(sql, Some(1)), vec!["b"], "level 1 must match v1.13.2 (delete 'a')");
+        assert_eq!(run_case(sql, Some(2)), vec!["b"], "level 2 must match v1.13.2 (delete 'a')");
+        assert_eq!(run_case(sql, Some(3)), vec!["a"], "level 3 must treat 0 AS prio as constant (delete 'b')");
+        assert_eq!(run_case(sql, None), vec!["a"], "direct must treat 0 AS prio as constant (delete 'b')");
+    }
+
+    #[test]
+    fn test_resolve_table_routing_kinds_rbac_and_tenant_isolation() {
+        use crate::codec::arrow_parquet::write_zstd_parquet_file;
+        use crate::engine::AuthenticatedPrincipal;
+        use crate::security::{RlsPolicy, RoleDef};
+        use crate::storage::external_lake::ExternalAccessPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_resolve_rbac_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lake_root = dir.join("exports");
+        std::fs::create_dir_all(&lake_root).unwrap();
+        let pq_path = lake_root.join("ext.parquet");
+        write_zstd_parquet_file(
+            &pq_path,
+            &["id".to_string(), "tenant_id".to_string()],
+            &[vec![
+                JsonValue::String("1".into()),
+                JsonValue::String("tenant_a".into()),
+            ]],
+        )
+        .unwrap();
+
+        let cfg = DbConfig::new(&dir)
+            .with_external_access_policy(ExternalAccessPolicy::with_local_root(&lake_root));
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.create_role(RoleDef {
+            role_name: "role_a".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("k_a".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_a".into(),
+            table_name: "*".into(),
+            role_name: "role_a".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_role(RoleDef {
+            role_name: "role_b".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from([
+                "spans".into(),
+                "priv_ct".into(),
+                "priv_mv".into(),
+                "generations".into(),
+                "shared_shadow_lake".into(),
+            ]),
+            api_key: Some("k_b".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_b".into(),
+            table_name: "*".into(),
+            role_name: "role_b".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_b".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // role_a creates private custom table, incremental MV, live view, and a private customer table
+        // shadowing `generations` AND another shadowing a lake table `shared_shadow_lake`.
+        db.query_as_role(
+            "CREATE TABLE priv_ct (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE MATERIALIZED VIEW priv_mv AS SELECT model, countState() AS c FROM spans GROUP BY model",
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE VIEW priv_view AS SELECT trace_id FROM spans",
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE TABLE generations (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE TABLE shared_shadow_lake (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
+            Some("role_a"),
+        )
+        .unwrap();
+        // Admin creates a relational table (`priv_rel`) and a SQL external table (`ext_sql_tbl`),
+        // neither granted to role_b, plus registers lake table `shared_shadow_lake` for tenant_b.
+        db.query("CREATE TABLE priv_rel (id INT, label TEXT)").unwrap();
+        db.query(&format!(
+            "CREATE EXTERNAL TABLE ext_sql_tbl (id String, tenant_id String) ENGINE = Parquet LOCATION '{}'",
+            pq_path.display()
+        ))
+        .unwrap();
+        let lake_policy = ExternalAccessPolicy::with_local_root(&lake_root);
+        db.external_lake_catalog()
+            .unwrap()
+            .register_table(
+                "tenant_b",
+                "shared_shadow_lake",
+                crate::storage::external_lake::ExternalTableFormat::Parquet,
+                &format!("file://{}", pq_path.display()),
+                &lake_policy,
+                BTreeMap::new(),
+            )
+            .unwrap();
+
+        let probe_names: Vec<String> = vec![
+            "priv_ct".into(),
+            "priv_mv".into(),
+            "priv_view".into(),
+            "priv_rel".into(),
+            "ext_sql_tbl".into(),
+            "generations".into(),
+            "shared_shadow_lake".into(),
+        ];
+
+        let mk_principal = |actor: &str, role: Option<&str>, is_super: bool, tenants: Vec<String>| {
+            AuthenticatedPrincipal {
+                actor: actor.into(),
+                resolved_role: role.map(str::to_string),
+                is_admin: is_super,
+                is_superuser: is_super,
+                can_write: true,
+                tenant_scopes: tenants,
+                unscoped_single_tenant: false,
+                auth_method: "api_key",
+                forwarding_credential: None,
+            }
+        };
+
+        let admin_p = mk_principal("admin", None, true, Vec::new());
+        let admin_res =
+            resolve_table_routing_kinds_for_principal(&db, &admin_p, "default", &probe_names)
+                .unwrap();
+        assert_eq!(admin_res.get("priv_ct").copied(), Some("customer"));
+        assert_eq!(admin_res.get("priv_mv").copied(), Some("customer"));
+        assert_eq!(admin_res.get("priv_view").copied(), Some("customer"));
+        assert_eq!(admin_res.get("priv_rel").copied(), Some("customer"));
+        assert_eq!(admin_res.get("ext_sql_tbl").copied(), Some("single_shard"));
+        assert_eq!(admin_res.get("generations").copied(), Some("customer"));
+        assert_eq!(admin_res.get("shared_shadow_lake").copied(), Some("customer"));
+
+        let role_a_p = mk_principal("role_a", Some("role_a"), false, vec!["tenant_a".into()]);
+        let a_res =
+            resolve_table_routing_kinds_for_principal(&db, &role_a_p, "default", &probe_names)
+                .unwrap();
+        assert_eq!(a_res.get("priv_ct").copied(), Some("customer"));
+        assert_eq!(a_res.get("priv_mv").copied(), Some("customer"));
+        assert_eq!(a_res.get("priv_view").copied(), Some("customer"));
+        assert_eq!(a_res.get("generations").copied(), Some("customer"));
+
+        // role_b MUST receive `"not_found"` for every private role_a object and ungranted admin
+        // object, and MUST NOT fall through to `"single_shard"` on `generations` or `shared_shadow_lake`!
+        let role_b_p = mk_principal("role_b", Some("role_b"), false, vec!["tenant_b".into()]);
+        let b_res =
+            resolve_table_routing_kinds_for_principal(&db, &role_b_p, "default", &probe_names)
+                .unwrap();
+        for name in &probe_names {
+            assert_eq!(
+                b_res.get(name).copied(),
+                Some("not_found"),
+                "role_b must receive not_found (no existence leak, no single_shard fallthrough) for `{name}`: {b_res:?}"
+            );
+        }
+
+        // Also test a wildcard-table other-tenant role (`role_b_wild` with `allowed_tables: ["*"]`):
+        // even with wildcard grants, role_a's owned custom table, MV, live view, and shadowed
+        // `generations`/`shared_shadow_lake` must STILL return `"not_found"`!
+        db.create_role(RoleDef {
+            role_name: "role_b_wild".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("k_bw".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_bw".into(),
+            table_name: "*".into(),
+            role_name: "role_b_wild".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_b".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        let bw_p = mk_principal("role_b_wild", Some("role_b_wild"), false, vec!["tenant_b".into()]);
+        let bw_res =
+            resolve_table_routing_kinds_for_principal(&db, &bw_p, "default", &probe_names)
+                .unwrap();
+        for name in ["priv_ct", "priv_mv", "priv_view", "generations", "shared_shadow_lake"] {
+            assert_eq!(
+                bw_res.get(name).copied(),
+                Some("not_found"),
+                "wildcard other-tenant role must receive not_found for `{name}`: {bw_res:?}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

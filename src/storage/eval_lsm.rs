@@ -6408,6 +6408,17 @@ impl EvalLsmStore {
             .is_some())
     }
 
+    /// Return the `owner_role` of an existing live view or snapshot materialized view, or `None`
+    /// if it is unowned or does not exist.
+    pub(crate) fn materialized_view_owner_role(&self, name: &str) -> Result<Option<String>> {
+        let Some(bytes) = self.get_exact(LsmNamespace::MaterializedView, &name.to_ascii_lowercase())?
+        else {
+            return Ok(None);
+        };
+        let mv = MaterializedView::decode_bin(&bytes)?;
+        Ok(mv.owner_role)
+    }
+
     pub fn all_materialized_views(&self) -> Result<Vec<MaterializedView>> {
         let rows = self.scan_prefix(LsmNamespace::MaterializedView, "")?;
         rows.into_iter()

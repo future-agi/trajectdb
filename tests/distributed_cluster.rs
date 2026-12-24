@@ -2049,3 +2049,391 @@ fn test_coordinator_non_default_db_generations_and_dataset_runs_scatter() {
     }
     let _ = fs::remove_dir_all(&base_dir);
 }
+
+
+#[test]
+fn test_coordinator_probe_mixed_case_prefer_readers_dataset_runs_and_legacy_v1132_fallback() {
+    use std::collections::HashSet;
+    use std::net::TcpListener;
+    use trajectdb::cluster::coordinator::{
+        spawn_coordinator_with_config, CoordinatorConfig, ReadRoutingPolicy,
+    };
+    use trajectdb::codec::arrow_parquet::write_zstd_parquet_file;
+    use trajectdb::model::eval::Experiment;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+    use trajectdb::storage::external_lake::ExternalAccessPolicy;
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "trajectdb_coord_probe_r3_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    let lake_root = base_dir.join("lake");
+    fs::create_dir_all(&lake_root).unwrap();
+
+    let pq_path = lake_root.join("events_lake.parquet");
+    write_zstd_parquet_file(
+        &pq_path,
+        &["id".to_string(), "label".to_string()],
+        &[
+            vec![JsonValue::String("l1".into()), JsonValue::String("lake_one".into())],
+            vec![JsonValue::String("l2".into()), JsonValue::String("lake_two".into())],
+        ],
+    )
+    .unwrap();
+
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for sid in 0..3usize {
+        let sdir = base_dir.join(format!("shard_{sid}"));
+        let cfg = DbConfig::new(&sdir)
+            .with_external_access_policy(ExternalAccessPolicy::with_local_root(&lake_root));
+        let db = TrajectDb::open(cfg).expect("open shard db");
+        db.create_role(RoleDef {
+            role_name: "admin_super".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_admin".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_role(RoleDef {
+            role_name: "ro_reader".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_reader".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_ro_reader".into(),
+            table_name: "*".into(),
+            role_name: "ro_reader".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "t_ro".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.put_experiment(Experiment {
+            experiment_id: "exp_dsr_wire".into(),
+            name: "wire_check".into(),
+            dataset_name: "ds1".into(),
+            dataset_version: 1,
+            agent_name: "a".into(),
+            agent_version: "1".into(),
+            model: "m".into(),
+            prompt_hash: String::new(),
+            config: std::collections::BTreeMap::new(),
+            created_ns: 1000,
+        })
+        .unwrap();
+        let h = spawn_server(db, "127.0.0.1:0", 4).expect("spawn shard http");
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+    }
+
+    // Stateless reader node WITHOUT the registered lake table catalog!
+    let reader_dir = base_dir.join("stateless_reader");
+    let reader_db = TrajectDb::open(DbConfig::new(&reader_dir)).expect("open reader db");
+    reader_db
+        .create_role(RoleDef {
+            role_name: "admin_super".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_admin".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    let reader_srv = spawn_server(reader_db, "127.0.0.1:0", 4).expect("spawn reader http");
+
+    let mut ring = ConsistentHashRing::new(128);
+    for (sid, addr) in shard_addrs.iter().enumerate() {
+        ring.add_shard(sid as u32, vec![format!("http://{addr}")]);
+    }
+    let tids = pick_trace_ids_per_shard(&ring, 3, 4); // 12 traces (4 per shard)
+
+    let coord = spawn_coordinator(ring.clone(), "127.0.0.1:0").expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+    let coord_pref_cfg = CoordinatorConfig::new("127.0.0.1:0")
+        .with_read_routing_policy(ReadRoutingPolicy::PreferReaders)
+        .with_reader_pool(vec![format!("http://{}", reader_srv.addr)]);
+    let coord_pref =
+        spawn_coordinator_with_config(ring.clone(), coord_pref_cfg).expect("spawn prefer_readers coord");
+
+    let admin = [("X-API-Key", "key_admin")];
+    let query_hdrs = |addr: &str, sql: &str, hdrs: &[(&str, &str)]| -> JsonValue {
+        let payload = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.to_string()).to_canonical_string()
+        );
+        let (st, body) = http_req_headers(addr, "POST", "/api/v1/query", hdrs, payload.as_bytes());
+        assert_eq!(st, 200, "SQL `{sql}` failed ({st}): {body}");
+        json::parse(&body).expect("parse query json")
+    };
+
+    // Register lake table `events` (2 rows) on all 3 writer shards (NOT on stateless reader).
+    let reg = format!(
+        r#"{{"name":"events","format":"parquet","location":"file://{}","tenant_id":"default"}}"#,
+        pq_path.display()
+    );
+    let (st, body) = http_req_headers(
+        &coord_addr,
+        "POST",
+        "/api/v1/lake/external-tables",
+        &admin,
+        reg.as_bytes(),
+    );
+    assert!((200..300).contains(&st), "register lake table failed ({st}): {body}");
+
+    // Ingest 12 spans across all 3 shards.
+    let spans_json: Vec<JsonValue> = tids
+        .iter()
+        .enumerate()
+        .map(|(i, tid)| {
+            Span {
+                trace_id: *tid,
+                span_id: SpanId::new_random(),
+                name: format!("r3_sp_{i}"),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                ..Span::default()
+            }
+            .to_json()
+        })
+        .collect();
+    let batch_body = JsonValue::Array(spans_json).to_canonical_string();
+    let (st, body) = http_req_headers(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &admin,
+        batch_body.as_bytes(),
+    );
+    assert_eq!(st, 201, "span batch failed ({st}): {body}");
+
+    // 1. PreferReaders with a reader lacking the lake catalog MUST still probe writers and return
+    //    2 rows (single shard), NEVER 6 (3x scatter).
+    assert_eq!(
+        first_int_val(&query_hdrs(&coord_pref.addr, "SELECT count(*) FROM events", &admin)),
+        2,
+        "lake table under PreferReaders must probe writers and return 2 rows (not 6)"
+    );
+
+    // 2. Mixed-case `Generations` in `default` must scatter across all 3 shards (12 rows, SELECT + JOIN).
+    query_hdrs(
+        &coord_addr,
+        "CREATE TABLE Generations (trace_id String, tenant_id String, tag String) ENGINE = MergeTree ORDER BY trace_id",
+        &admin,
+    );
+    let gen_vals: Vec<String> = tids
+        .iter()
+        .enumerate()
+        .map(|(i, tid)| format!("('{}', 't_ro', 'gen_{i}')", tid.to_hex()))
+        .collect();
+    query_hdrs(
+        &coord_addr,
+        &format!("INSERT INTO Generations (trace_id, tenant_id, tag) VALUES {}", gen_vals.join(", ")),
+        &admin,
+    );
+    assert_eq!(
+        first_int_val(&query_hdrs(&coord_addr, "SELECT count(*) FROM Generations", &admin)),
+        12,
+        "mixed-case customer table `Generations` must scatter across all 3 shards"
+    );
+    let gen_join = query_hdrs(
+        &coord_addr,
+        "SELECT s.trace_id, g.tag FROM spans s JOIN Generations g ON s.trace_id = g.trace_id",
+        &admin,
+    );
+    assert_eq!(
+        gen_join.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(12),
+        "spans JOIN mixed-case `Generations` must return 12 rows: {gen_join:?}"
+    );
+
+    // 3. Mixed-case `Events` next to lowercase lake table `events`: alone AND in a JOIN!
+    query_hdrs(
+        &coord_addr,
+        "CREATE TABLE Events (trace_id String, tenant_id String, tag String) ENGINE = MergeTree ORDER BY trace_id",
+        &admin,
+    );
+    let ev_vals: Vec<String> = tids
+        .iter()
+        .enumerate()
+        .map(|(i, tid)| format!("('{}', 't_ro', 'ev_{i}')", tid.to_hex()))
+        .collect();
+    query_hdrs(
+        &coord_addr,
+        &format!("INSERT INTO Events (trace_id, tenant_id, tag) VALUES {}", ev_vals.join(", ")),
+        &admin,
+    );
+    assert_eq!(
+        first_int_val(&query_hdrs(&coord_addr, "SELECT count(*) FROM Events", &admin)),
+        12,
+        "mixed-case customer table `Events` must scatter across all 3 shards (12 rows)"
+    );
+    assert_eq!(
+        first_int_val(&query_hdrs(&coord_addr, "SELECT count(*) FROM events", &admin)),
+        2,
+        "lowercase lake table `events` next to `Events` must stay single-shard (2 rows)"
+    );
+    let ev_sp_join = query_hdrs(
+        &coord_addr,
+        "SELECT s.trace_id, e.tag FROM spans s JOIN Events e ON s.trace_id = e.trace_id",
+        &admin,
+    );
+    assert_eq!(
+        ev_sp_join.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(12),
+        "spans JOIN mixed-case `Events` must return 12 rows: {ev_sp_join:?}"
+    );
+    let ev_lake_join = query_hdrs(
+        &coord_addr,
+        "SELECT e.trace_id, l.label FROM Events e JOIN events l ON 1 = 1",
+        &admin,
+    );
+    assert_eq!(
+        ev_lake_join.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(24),
+        "Events (12 rows, 3 shards) JOIN events (2 rows, 1 shard) must return 24 rows: {ev_lake_join:?}"
+    );
+
+    // 4. Unshadowed `dataset_runs` in JOIN works via direct wire name `dataset_runs`.
+    let dsr_join = query_hdrs(
+        &coord_addr,
+        "SELECT s.trace_id, d.experiment_id FROM spans s JOIN dataset_runs d ON 1 = 1",
+        &admin,
+    );
+    assert_eq!(
+        dsr_join.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(12),
+        "spans JOIN unshadowed built-in `dataset_runs` must return 12 rows: {dsr_join:?}"
+    );
+
+    // 5. Rolling-upgrade fallback against fake v1.13.2 servers lacking `/api/v1/internal/resolve-tables`:
+    //    - admin receives 404 "route not found" from probe -> falls back to scatter -> HTTP 200 & 12 rows
+    //    - non-admin receives 403 "tenant-scoped roles must query via RLS-enforced SQL/Parquet endpoints" -> falls back to scatter -> HTTP 200 & 12 rows
+    //    - real non-legacy 403 ("forbidden: ip address denied") passes through as HTTP 403!
+    let spawn_legacy_v1132_proxy = |backend_addr: String| -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind legacy proxy");
+        let proxy_addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut client) = stream else { break };
+                let backend = backend_addr.clone();
+                std::thread::spawn(move || {
+                    let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = client.read(&mut tmp) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr_str = String::from_utf8_lossy(&req_buf[..header_end]).to_string();
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while req_buf.len() < header_end + content_len {
+                        let Ok(n) = client.read(&mut tmp) else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let first_line = hdr_str.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST /api/v1/internal/resolve-tables ") {
+                        let hdr_low = hdr_str.to_ascii_lowercase();
+                        let (status_line, body) = if hdr_low.contains("x-api-key: key_real_403") {
+                            ("403 Forbidden", r#"{"error":"forbidden: ip address denied"}"#)
+                        } else if hdr_low.contains("x-api-key: key_reader") {
+                            (
+                                "403 Forbidden",
+                                r#"{"error":"forbidden: tenant-scoped roles must query via RLS-enforced SQL/Parquet endpoints"}"#,
+                            )
+                        } else {
+                            (
+                                "404 Not Found",
+                                r#"{"error":"route not found: POST /api/v1/internal/resolve-tables"}"#,
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = client.write_all(resp.as_bytes());
+                        return;
+                    }
+                    if let Ok(mut upstream) = TcpStream::connect(&backend) {
+                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = upstream.write_all(&req_buf);
+                        let mut resp_bytes = Vec::new();
+                        let _ = upstream.read_to_end(&mut resp_bytes);
+                        let _ = client.write_all(&resp_bytes);
+                    }
+                });
+            }
+        });
+        proxy_addr
+    };
+
+    let mut legacy_ring = ConsistentHashRing::new(128);
+    for (sid, saddr) in shard_addrs.iter().enumerate() {
+        let paddr = spawn_legacy_v1132_proxy(saddr.clone());
+        legacy_ring.add_shard(sid as u32, vec![format!("http://{paddr}")]);
+    }
+    let legacy_coord = spawn_coordinator(legacy_ring, "127.0.0.1:0").expect("spawn legacy coord");
+
+    assert_eq!(
+        first_int_val(&query_hdrs(&legacy_coord.addr, "SELECT count(*) FROM Events", &admin)),
+        12,
+        "admin query against v1.13.2 shards lacking resolve-tables must fall back and return all 12 rows"
+    );
+    let reader_hdrs = [("X-API-Key", "key_reader")];
+    assert_eq!(
+        first_int_val(&query_hdrs(&legacy_coord.addr, "SELECT count(*) FROM Events", &reader_hdrs)),
+        12,
+        "non-admin query against v1.13.2 shards lacking resolve-tables must fall back and return all 12 rows"
+    );
+    let (real_403_st, real_403_body) = http_req_headers(
+        &legacy_coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[("X-API-Key", "key_real_403")],
+        br#"{"query":"SELECT count(*) FROM Events"}"#,
+    );
+    assert_eq!(
+        real_403_st, 403,
+        "real non-legacy 403 from probe must pass through as HTTP 403, got {real_403_st}: {real_403_body}"
+    );
+
+    legacy_coord.stop();
+    coord_pref.stop();
+    coord.stop();
+    reader_srv.stop();
+    for h in shard_handles {
+        h.stop();
+    }
+    let _ = fs::remove_dir_all(&base_dir);
+}

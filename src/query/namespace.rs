@@ -31,11 +31,12 @@ pub(crate) fn cte_key(name: &str) -> String {
 const QUALIFIED_SHUFFLE_PREFIX: char = '\x1f';
 
 pub(crate) fn shuffle_table_key(database: &str, bare: &str) -> String {
-    let db = database.trim().trim_matches(|c| c == '`' || c == '"');
+    let db = database
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"')
+        .to_ascii_lowercase();
     let tbl = bare.trim().trim_matches(|c| c == '`' || c == '"');
-    let mut key = format!("{QUALIFIED_SHUFFLE_PREFIX}{db}{QUALIFIED_SHUFFLE_PREFIX}{tbl}");
-    key.make_ascii_lowercase();
-    key
+    format!("{QUALIFIED_SHUFFLE_PREFIX}{db}{QUALIFIED_SHUFFLE_PREFIX}{tbl}")
 }
 
 pub(super) fn implicit_alias(name: &str) -> &str {

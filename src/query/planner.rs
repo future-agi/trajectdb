@@ -1520,6 +1520,17 @@ fn lookup_projection_alias<'a>(
     None
 }
 
+fn select_item_expands_wildcard(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Wildcard => true,
+        SelectItem::Expr { expr, .. } => match expr {
+            Expr::Column(c) => c.trim().ends_with(".*"),
+            Expr::Function { name, .. } => name == "__WILDCARD_EXCEPT__",
+            _ => false,
+        },
+    }
+}
+
 fn resolve_expr_aliases<'a>(
     expr: &'a Expr,
     projections: &'a [SelectItem],
@@ -1539,7 +1550,12 @@ fn resolve_expr_aliases<'a>(
         }
         Expr::Ordinal(ord) if *ord >= 1 => {
             let idx = *ord - 1;
-            if let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx) {
+            let has_preceding_wildcard = projections
+                .get(..=idx)
+                .is_none_or(|prefix| prefix.iter().any(select_item_expands_wildcard));
+            if !has_preceding_wildcard
+                && let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx)
+            {
                 let (resolved, nested_alias) =
                     resolve_expr_aliases(proj_expr, projections, depth + 1);
                 (resolved, alias.clone().or(nested_alias))
@@ -1552,6 +1568,9 @@ fn resolve_expr_aliases<'a>(
                 && crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active() =>
         {
             if let Ok(idx) = usize::try_from(*ord - 1)
+                && projections
+                    .get(..=idx)
+                    .is_some_and(|prefix| !prefix.iter().any(select_item_expands_wildcard))
                 && let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx)
             {
                 let (resolved, nested_alias) =
@@ -2552,6 +2571,21 @@ mod tests {
             .expect("ORDER BY 1 on COSINE_DISTANCE must resolve native vector top-k spec");
         assert!(spec_vec.vector_metric.is_some());
         assert_eq!(spec_vec.query_vector.as_deref(), Some(&[1.0f32, 0.0, 0.0][..]));
+
+        for sql in [
+            "SELECT *, COSINE_DISTANCE(embedding, [1, 0, 0]) AS d FROM spans ORDER BY 1 LIMIT 5",
+            "SELECT *, COSINE_DISTANCE(embedding, [1, 0, 0]) AS d FROM spans ORDER BY 2 LIMIT 5",
+            "SELECT s.*, COSINE_DISTANCE(embedding, [1, 0, 0]) AS d FROM spans s ORDER BY 2 LIMIT 5",
+        ] {
+            let stmt_wc = match crate::query::parser::parse_query(sql).unwrap() {
+                crate::query::ast::Statement::Select(s) => s,
+                other => panic!("expected Select, got {other:?}"),
+            };
+            assert!(
+                extract_hybrid_order_spec(&stmt_wc).is_none(),
+                "wildcard-preceded ordinal must not resolve to vector distance: {sql}"
+            );
+        }
 
         let stmt_const = match crate::query::parser::parse_query(
             "SELECT COSINE_DISTANCE(embedding, [1, 0, 0]) AS d, name FROM spans ORDER BY (1) LIMIT 5",
