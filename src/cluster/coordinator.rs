@@ -65,6 +65,7 @@ use crate::server::http::{
 };
 
 mod automatic;
+mod rebalance_gate;
 use automatic::AutomaticSplit;
 
 const MAX_KEEPALIVE_REQUESTS: usize = 1000;
@@ -5411,7 +5412,21 @@ fn can_shuffle_virtual_entity(
         )?)
 }
 
-fn custom_table_row_shard_key(target_lower: &str, row: &JsonValue) -> Option<String> {
+pub(crate) fn custom_table_row_shard_key_cols(target_lower: &str) -> &'static [&'static str] {
+    match target_lower {
+        "traces" => &["trace_id", "id"],
+        "trace_sessions" => &["trace_id", "trace_session_id", "id"],
+        "end_users" => &["trace_id", "end_user_id", "id"],
+        "trajectory_items" => &["trace_id", "item_hash", "scope_id"],
+        "model_hub_cell" | "usage_apicalllog" => &["trace_id", "id", "project_id"],
+        _ => &["trace_id"],
+    }
+}
+
+pub(crate) fn custom_table_row_shard_key_map(
+    target_lower: &str,
+    row: &BTreeMap<String, JsonValue>,
+) -> Option<String> {
     if let Some(tid) = row
         .get("trace_id")
         .and_then(|v| v.as_str())
@@ -5451,6 +5466,11 @@ fn custom_table_row_shard_key(target_lower: &str, row: &JsonValue) -> Option<Str
             .map(canonical_shard_key),
         _ => None,
     }
+}
+
+fn custom_table_row_shard_key(target_lower: &str, row: &JsonValue) -> Option<String> {
+    row.as_object()
+        .and_then(|m| custom_table_row_shard_key_map(target_lower, m))
 }
 
 /// Evaluate a constant SQL literal expression inside `INSERT INTO ... VALUES (...)`.
@@ -6889,15 +6909,20 @@ fn try_route_sql_insert(
                 let mut q_obj = BTreeMap::new();
                 q_obj.insert("query".into(), JsonValue::String(rewritten_sql));
                 let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
-                if (state.broadcast_dimension_tables.contains(&target_low) || dict_target.is_some())
-                    && shards.len() > 1
-                {
-                    return Some(fanout_broadcast_dim_sql_dml(
-                        state,
-                        &shards,
-                        &q_body,
-                        fwd_hdrs,
-                    ));
+                if state.broadcast_dimension_tables.contains(&target_low) || dict_target.is_some() {
+                    if let Some((new_sid, ref new_eps, _)) = dual
+                        && !shards.iter().any(|(sid, _)| *sid == new_sid)
+                    {
+                        shards.push((new_sid, new_eps.clone()));
+                    }
+                    if shards.len() > 1 {
+                        return Some(fanout_broadcast_dim_sql_dml(
+                            state,
+                            &shards,
+                            &q_body,
+                            fwd_hdrs,
+                        ));
+                    }
                 }
                 let primary_sid = shards[0].0;
                 let primary_eps = &shards[0].1;
@@ -9279,6 +9304,19 @@ fn route_edge_sync_push(
     // every shard that needs them (both natural metadata shards for metadata-only pages and every
     // shard receiving spans or memories that reference them) so every shard verifies them
     // cryptographically and interns payloads directly in O(unique items) without JSON expansion.
+    if let Some((_, _, ref t_ring)) = dual_write_target
+        && let Some(mems) = val.get("memories").and_then(JsonValue::as_array)
+        && mems.iter().any(|m| {
+            let k = crate::cluster::route_classes::edge_sync_memory_key(m);
+            key_moves_in_rebalance(&ring, Some(t_ring), &k)
+        })
+    {
+        return HttpResponse::error_json(
+            503,
+            "a live rebalance is moving a memory key in this push; retry after the rebalance completes",
+        )
+        .with_header("Retry-After", "5");
+    }
     let parts = match split_edge_sync_push(&val, extract_span_json_partition_key, |k| {
         ring.route(k).map(|sg| sg.shard_id)
     }) {
@@ -11503,6 +11541,26 @@ fn route_keyed_write(
         }
     }
 
+    let explicit_user_key = (req.path == "/api/v1/memories")
+        .then(|| {
+            parsed_body
+                .as_ref()
+                .and_then(|v| v.get("user_id").and_then(JsonValue::as_str))
+                .map(str::trim)
+                .filter(|st| !st.is_empty())
+                .map(canonical_shard_key)
+        })
+        .flatten();
+    if let Some(ref mem_key) = explicit_user_key {
+        let target_ring = dual_write_target.as_ref().map(|(_, _, t_ring)| t_ring);
+        if key_moves_in_rebalance(&ring, target_ring, mem_key) {
+            return HttpResponse::error_json(
+                503,
+                "a live rebalance is moving this memory key; retry after the rebalance completes",
+            )
+            .with_header("Retry-After", "5");
+        }
+    }
     let key = parsed_body
         .as_ref()
         .and_then(|v| {
@@ -12272,6 +12330,23 @@ fn forward_to_key_shard_inner(
         Ok(s) => s,
         Err(e) => return HttpResponse::error_json(500, &e),
     };
+    let bare_path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    if (bare_path == "/api/v1/memories"
+        || bare_path.starts_with("/api/v1/memories/")
+        || bare_path == "/api/v1/datasets"
+        || bare_path.starts_with("/api/v1/datasets/"))
+        && key_moves_in_rebalance(
+            &ring,
+            dual_write_target.as_ref().map(|(_, _, t_ring)| t_ring),
+            key,
+        )
+    {
+        return HttpResponse::error_json(
+            503,
+            "a live rebalance is moving this key; retry after the rebalance completes",
+        )
+        .with_header("Retry-After", "5");
+    }
     let (primary_sid, primary_eps) = match ring.route(key) {
         Some(sg) => (sg.shard_id, sg.endpoints.clone()),
         None => return HttpResponse::error_json(500, "empty shard ring"),
@@ -15774,6 +15849,7 @@ impl CoordinatorClickHouseHandler {
                     return Err(match resp.status {
                         401 | 403 => DbError::PermissionDenied(msg),
                         404 => DbError::NotFound(msg),
+                        503 => DbError::ResourceExhausted(msg),
                         _ => DbError::InvalidArgument(msg),
                     });
                 }
@@ -15797,6 +15873,7 @@ impl CoordinatorClickHouseHandler {
             return Err(match resp.status {
                 401 | 403 => DbError::PermissionDenied(msg),
                 404 => DbError::NotFound(msg),
+                503 => DbError::ResourceExhausted(msg),
                 _ => DbError::InvalidArgument(msg),
             });
         }
@@ -15823,6 +15900,7 @@ impl CoordinatorClickHouseHandler {
                 401 | 403 => DbError::PermissionDenied(msg),
                 404 => DbError::NotFound(msg),
                 499 => DbError::QueryCancelled(msg),
+                503 => DbError::ResourceExhausted(msg),
                 _ => DbError::InvalidArgument(msg),
             }),
         }
@@ -16343,6 +16421,7 @@ impl crate::server::clickhouse_tcp::ClickHouseTcpHandler for CoordinatorClickHou
             Err(match resp.status {
                 401 | 403 => DbError::PermissionDenied(msg),
                 404 => DbError::NotFound(msg),
+                503 => DbError::ResourceExhausted(msg),
                 _ => DbError::InvalidArgument(msg),
             })
         }
@@ -20402,6 +20481,100 @@ fn custom_table_replacing_delete_col(
     parse_replacing_delete_col_from_show_create_ddl(ddl, &quoted_target)
 }
 
+fn custom_table_has_final_merge_semantics(
+    state: &CoordinatorState,
+    shard0_eps: &[String],
+    raw_target_parts: &[&str],
+    fwd_hdrs: &[(String, String)],
+) -> std::result::Result<bool, (u16, String)> {
+    const MAX_SHOW_CREATE_RESP_BYTES: usize = 16 * 1024 * 1024;
+    if raw_target_parts.is_empty() {
+        return Ok(false);
+    }
+    let quoted_target = raw_target_parts
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(".");
+    let mut payload = BTreeMap::new();
+    payload.insert(
+        "sql".into(),
+        JsonValue::String(format!("SHOW CREATE TABLE {quoted_target}")),
+    );
+    let body = JsonValue::Object(payload).to_canonical_string();
+    let mut hdrs = fwd_hdrs.to_vec();
+    hdrs.push(("Content-Type".into(), "application/json".into()));
+    let (status, resp_bytes) = match send_with_safe_failover(
+        state,
+        shard0_eps,
+        "POST",
+        "/api/v1/query",
+        body.as_bytes(),
+        &hdrs,
+        true,
+        MAX_SHOW_CREATE_RESP_BYTES,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            return Err((
+                503,
+                format!("cannot read table engine of '{quoted_target}' during rebalance: {e}"),
+            ));
+        }
+    };
+    if status != 200 {
+        if is_show_create_table_not_found(status, &resp_bytes) {
+            return Ok(false);
+        }
+        return Err((
+            if status == 401 || status == 403 { status } else { 503 },
+            format!(
+                "cannot read table engine of '{quoted_target}' during rebalance (HTTP {status}): {}",
+                String::from_utf8_lossy(&resp_bytes)
+            ),
+        ));
+    }
+    let Ok(resp_str) = std::str::from_utf8(&resp_bytes) else {
+        return Ok(false);
+    };
+    let Ok(v) = json::parse(resp_str) else {
+        return Ok(false);
+    };
+    let Some(ddl) = v
+        .get("rows")
+        .and_then(JsonValue::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(|first_row| {
+            first_row
+                .as_array()
+                .and_then(|cols| cols.first())
+                .and_then(JsonValue::as_str)
+                .or_else(|| {
+                    first_row
+                        .as_object()
+                        .and_then(|obj| obj.values().next())
+                        .and_then(JsonValue::as_str)
+                })
+        })
+    else {
+        return Ok(false);
+    };
+    if let Ok(crate::query::ast::Statement::CreateCustomTable { engine, .. }) =
+        crate::query::parser::parse_query(ddl)
+    {
+        return Ok(!matches!(
+            engine,
+            crate::query::ast::ClickHouseTableEngineSpec::MergeTree
+        ));
+    }
+    let up = ddl.to_ascii_uppercase();
+    Ok(up.contains("REPLACINGMERGETREE")
+        || up.contains("COLLAPSINGMERGETREE")
+        || up.contains("VERSIONEDCOLLAPSINGMERGETREE")
+        || up.contains("SUMMINGMERGETREE")
+        || up.contains("AGGREGATINGMERGETREE"))
+}
+
 /// Distributed ClickHouse `INSERT INTO <table> ... FORMAT JSONEachRow` router:
 /// parses FutureAGI/ClickHouse NDJSON rows into canonical `Span`s or `EvalScore`s, partitions by
 /// consistent-hash shard (`trace_id`), and fans out in parallel via Multi-Raft quorum or HTTP!
@@ -20638,8 +20811,15 @@ fn route_clickhouse_jsoneachrow_insert_inner(
             for sg in &all_shards {
                 by_shard.insert(sg.shard_id, (sg.endpoints.clone(), rows_json.clone()));
             }
+            if let Some((new_sid, ref new_eps, _)) = dual_write_target {
+                by_shard
+                    .entry(new_sid)
+                    .or_insert_with(|| (new_eps.clone(), rows_json.clone()));
+            }
         } else if state.broadcast_dimension_tables.contains(&target) {
-            if all_shards.len() > 1 && !rows_json.is_empty() {
+            if all_shards.len() + usize::from(dual_write_target.is_some()) > 1
+                && !rows_json.is_empty()
+            {
                 // Discover DEFAULT column expressions via `SHOW CREATE TABLE` (since `DESCRIBE
                 // TABLE` returns only `name,type` on custom tables) and evaluate them ONCE on the
                 // coordinator so every shard receives identical deterministic UUIDs and timestamps.
@@ -20726,7 +20906,77 @@ fn route_clickhouse_jsoneachrow_insert_inner(
             for sg in &all_shards {
                 by_shard.insert(sg.shard_id, (sg.endpoints.clone(), rows_json.clone()));
             }
+            if let Some((new_sid, ref new_eps, _)) = dual_write_target {
+                by_shard
+                    .entry(new_sid)
+                    .or_insert_with(|| (new_eps.clone(), rows_json.clone()));
+            }
         } else {
+            // During a live rebalance, refuse moving rows on tables that rely on shard-local
+            // FINAL merge semantics or local trace joins (and unkeyed writes when the target
+            // shard ID is below every current shard ID) before sending data to any shard.
+            if let Some((new_sid, _, ref t_ring)) = dual_write_target {
+                let min_existing_sid = all_shards.iter().map(|sg| sg.shard_id).min();
+                let mut any_key_moves = false;
+                let mut any_unkeyed = false;
+                for row in &rows_json {
+                    match custom_table_row_shard_key(&target, row) {
+                        Some(k) => {
+                            if key_moves_in_rebalance(&ring, Some(t_ring), &k) {
+                                any_key_moves = true;
+                            }
+                        }
+                        None => any_unkeyed = true,
+                    }
+                }
+                if any_unkeyed && min_existing_sid.is_some_and(|m| new_sid < m) {
+                    return HttpResponse::bytes(
+                        503,
+                        "text/plain; charset=utf-8",
+                        format!(
+                            "Code: 202. DB::Exception: a live rebalance is changing the default shard owner for table '{target}'; retry after the rebalance completes
+"
+                        )
+                        .into_bytes(),
+                    )
+                    .with_header("Retry-After", "5");
+                }
+                if any_key_moves {
+                    let refuse_moving = if target == "traces" {
+                        true
+                    } else {
+                        match custom_table_has_final_merge_semantics(
+                            state,
+                            &all_shards[0].endpoints,
+                            &raw_target_parts,
+                            fwd_hdrs,
+                        ) {
+                            Ok(has_final) => has_final,
+                            Err((code, msg)) => {
+                                return HttpResponse::bytes(
+                                    code,
+                                    "text/plain; charset=utf-8",
+                                    format!("Code: 202. DB::Exception: {msg}
+").into_bytes(),
+                                )
+                                .with_header("Retry-After", "5");
+                            }
+                        }
+                    };
+                    if refuse_moving {
+                        return HttpResponse::bytes(
+                            503,
+                            "text/plain; charset=utf-8",
+                            format!(
+                                "Code: 202. DB::Exception: a live rebalance is moving rows for table '{target}'; retry after the rebalance completes
+"
+                            )
+                            .into_bytes(),
+                        )
+                        .with_header("Retry-After", "5");
+                    }
+                }
+            }
             // Partition custom-table rows by `trace_id` (or `id` for `traces` so physical `traces`
             // co-locates on the exact same shard as `spans`!, `trace_session_id` / `end_user_id` /
             // `item_hash` for companion tables); otherwise route to shard 0 (canonical owner).
@@ -41752,6 +42002,37 @@ fn handle_cluster_rebalance(
             );
         }
     }
+    // Pre-Preparing inventory check: verify access settings, roles, policies, schema parity,
+    // broadcast/dictionary row counts, and absence of unmigrated moving records before entering
+    // Preparing or registering any target shard state.
+    {
+        let (preflight_sources, preflight_target_ring) = {
+            let Ok(ring) = state.ring.read() else {
+                return HttpResponse::error_json(500, "coordinator ring lock poisoned");
+            };
+            let sources: Vec<(u32, Vec<String>)> = ring
+                .all_shards()
+                .into_iter()
+                .map(|s| (s.shard_id, s.endpoints.clone()))
+                .collect();
+            let mut t_ring = ring.clone();
+            t_ring.add_shard(new_shard_id, norm_eps.clone());
+            (sources, t_ring)
+        };
+        if let Err((code, msg)) = rebalance_gate::check_rebalance_inventory_for_cluster(
+            state,
+            &preflight_sources,
+            &norm_eps,
+            &preflight_target_ring,
+            new_shard_id,
+            prune_source,
+            true,
+            &internal_hdrs,
+        ) {
+            return HttpResponse::error_json(code, &msg);
+        }
+    }
+
     let mr_reps_for_persist = parsed_mr_replicas.clone();
     if let (Some(router), Some(mr_reps)) = (state.multi_raft_router.as_ref(), parsed_mr_replicas) {
         router.register_shard(new_shard_id, mr_reps);
@@ -41937,6 +42218,21 @@ fn handle_cluster_rebalance(
         );
     }
 
+    // Post-drain inventory check: re-verify policies, schema, and moving unmigrated data after
+    // pre-migration writers have drained and moving-write refusals are active.
+    if let Err((code, msg)) = rebalance_gate::check_rebalance_inventory_for_cluster(
+        state,
+        &source_shards,
+        &norm_eps,
+        &target_ring,
+        new_shard_id,
+        prune_source,
+        true,
+        &internal_hdrs,
+    ) {
+        return abort_migration(msg, code);
+    }
+
     // Phase 2 (BACKFILLING): Stream all spans & eval scores whose trace_id routes to new_shard_id in target_ring
     if let Ok(mut guard) = state.active_migration.write()
         && let Some(ref mut mig) = *guard
@@ -42008,6 +42304,21 @@ fn handle_cluster_rebalance(
                 502,
             );
         }
+    }
+
+    // Post-flush access and schema check before cutover so any policy or DDL broadcast that failed
+    // on the target shard during backfill aborts cleanly before the ring swap.
+    if let Err((code, msg)) = rebalance_gate::check_rebalance_inventory_for_cluster(
+        state,
+        &source_shards,
+        &norm_eps,
+        &target_ring,
+        new_shard_id,
+        prune_source,
+        false,
+        &internal_hdrs,
+    ) {
+        return abort_migration(msg, code);
     }
 
     // Phase 4 (ATOMIC CUTOVER -> `RebalancePhase::Pruning` -> ROLL-FORWARD TO `Committed`):

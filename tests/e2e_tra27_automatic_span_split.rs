@@ -347,3 +347,81 @@ fn test_tra27_shipped_binary_split_recovers_after_coordinator_kill() {
         out.status.code()
     );
 }
+
+#[test]
+fn test_tra27_automatic_split_refuses_missing_policy_on_spare() {
+    use std::collections::HashSet;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let tmp = temp_dir("missing_policy");
+    let dbs: Vec<TrajectDb> = (0..4)
+        .map(|i| {
+            TrajectDb::open(DbConfig::new(tmp.0.join(format!("shard_{i}")))).expect("open shard")
+        })
+        .collect();
+    // Create the same CLI-managed reader role on all four shards, but create policy `p`
+    // only on the three source shards (leaving the spare missing `p`).
+    for db in &dbs {
+        db.create_role_cli_managed_or_replace(RoleDef {
+            role_name: "acme_reader".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: Some("acme-auto-split-key".into()),
+            created_ns: 1,
+        })
+        .expect("create role");
+    }
+    for db in &dbs[..3] {
+        db.create_policy(RlsPolicy {
+            policy_name: "p".into(),
+            table_name: "spans".into(),
+            role_name: "acme_reader".into(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: 2,
+        })
+        .expect("create policy on source");
+    }
+
+    let ids: Vec<u64> = (0..SPANS).collect();
+    for chunk in ids.chunks(100) {
+        dbs[0]
+            .ingest_spans(chunk.iter().map(|&i| span(i)).collect())
+            .expect("seed spans");
+    }
+    let servers: Vec<_> = dbs
+        .iter()
+        .map(|db| spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn shard"))
+        .collect();
+    let endpoints: Vec<String> = servers.iter().map(|s| format!("http://{}", s.addr)).collect();
+    let seed = parse_shard_spec(&format!(
+        "0={},1={},2={}",
+        endpoints[0], endpoints[1], endpoints[2]
+    ))
+    .expect("seed ring");
+    let spare = endpoints[3].clone();
+    let state = tmp.0.join("coord_state");
+
+    let (cfg, ring) = configured(&state, &seed, &spare, Some(SPANS / 2));
+    let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
+
+    // Let several automatic-split monitor ticks run; the spare must stay empty and the ring at 3.
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        topology_shards(&coord.addr),
+        3,
+        "automatic split must not cut over while the spare is missing policy `p`"
+    );
+    assert_eq!(
+        shard_count(&dbs[3]),
+        0,
+        "spare shard must remain empty when inventory parity fails"
+    );
+
+    coord.stop();
+    for server in servers {
+        server.stop();
+    }
+}
