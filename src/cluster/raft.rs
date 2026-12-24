@@ -174,11 +174,11 @@ pub fn validate_snapshot_term_order(req: &InstallSnapshotReq) -> Result<()> {
 
 /// Highest Raft log index a node allocates (`i64::MAX`), so every index stays a nonnegative JSON
 /// integer on the wire. At this index there is no room for another write or for a new leader's
-/// current-term barrier (`TRA-65`).
+/// current-term barrier.
 const MAX_RAFT_LOG_INDEX: u64 = i64::MAX as u64;
 
 /// Encode unsigned metadata (status fields, control-plane and cutover epochs) without sign wrap:
-/// a JSON integer through `i64::MAX` and a decimal string above it (`TRA-65`).
+/// a JSON integer through `i64::MAX` and a decimal string above it.
 pub(crate) fn encode_lossless_u64_json(v: u64) -> JsonValue {
     if v <= i64::MAX as u64 {
         JsonValue::Int(v as i64)
@@ -189,7 +189,7 @@ pub(crate) fn encode_lossless_u64_json(v: u64) -> JsonValue {
 
 /// Read unsigned metadata `field` written by [`encode_lossless_u64_json`] or, by an older build,
 /// as a plain JSON integer. A missing or null field is `None`. A negative, fractional or malformed
-/// value is an error instead of a silent zero (`TRA-65`).
+/// value is an error instead of a silent zero.
 pub(crate) fn optional_lossless_u64(obj: &JsonValue, field: &str) -> Result<Option<u64>> {
     let invalid = || {
         DbError::InvalidArgument(format!(
@@ -316,7 +316,7 @@ pub struct RaftStateSnapshot {
 
 impl RaftStateSnapshot {
     /// The control-plane health reply (`node_id`, `term`, `commit_index`). Each value is a JSON
-    /// integer through `i64::MAX` and a decimal string above it, so none turns negative (`TRA-65`).
+    /// integer through `i64::MAX` and a decimal string above it, so none turns negative.
     pub fn health_json(&self) -> JsonValue {
         JsonValue::Object(BTreeMap::from([
             ("node_id".to_string(), encode_lossless_u64_json(self.node_id)),
@@ -585,7 +585,7 @@ impl RaftNode {
     }
 
     /// The term the next election would use. Fails at `MAX_RAFT_TERM`, and also when the log has
-    /// no index left for the current-term barrier a new leader must append (`TRA-65`).
+    /// no index left for the current-term barrier a new leader must append.
     pub(crate) fn next_election_term(&self) -> Result<u64> {
         self.next_log_index()?;
         self.current_term
@@ -600,7 +600,7 @@ impl RaftNode {
     }
 
     /// Abandon a local campaign or leadership and become a Follower without changing this term's
-    /// durable vote (`TRA-65`).
+    /// durable vote.
     pub(crate) fn retire_campaign(&mut self) {
         self.role = RaftRole::Follower;
         self.leader_id = None;
@@ -693,7 +693,7 @@ impl RaftNode {
     }
 
     /// Propose a new replicated command on the Leader (O(1) append-only log fsync!).
-    /// A leader whose log has no index left retires to Follower (`TRA-65`).
+    /// A leader whose log has no index left retires to Follower.
     pub fn propose(&mut self, command: Vec<u8>) -> Result<u64> {
         if self.role != RaftRole::Leader {
             return Err(DbError::Storage(format!(
@@ -1097,7 +1097,7 @@ impl RaftNode {
 
     /// Observe a strictly higher Raft term from an external fencing barrier or redirect hint.
     /// Steps down to Follower, then persists the new term; returns `true` if advanced. If the
-    /// write fails the node stays a Follower in its old term (`TRA-65`).
+    /// write fails the node stays a Follower in its old term.
     pub fn observe_higher_term(&mut self, new_term: u64) -> Result<bool> {
         validate_raft_term(new_term, "observed term")?;
         if new_term > self.current_term {
@@ -1110,7 +1110,7 @@ impl RaftNode {
     /// Raft Figure 2 §5.1 safety: ONLY clear `voted_for` when advancing to a STRICTLY higher term!
     /// Stepping down from Candidate -> Follower within the SAME term preserves `voted_for` so a
     /// node can NEVER vote twice in the same term! The node retires before the new term is
-    /// written, so a failed write never leaves it leading or campaigning (`TRA-65`).
+    /// written, so a failed write never leaves it leading or campaigning.
     fn step_down(&mut self, new_term: u64) -> Result<()> {
         validate_raft_term(new_term, "step_down term")?;
         self.retire_campaign();
@@ -1130,7 +1130,7 @@ impl RaftNode {
         }
     }
 
-    /// Persist `term` and `voted_for`, and only then adopt them in memory (`TRA-65`). A failure
+    /// Persist `term` and `voted_for`, and only then adopt them in memory. A failure
     /// before the rename leaves both the file and the in-memory state unchanged. Once the rename
     /// has happened the new state is adopted even if the directory sync then fails, so memory
     /// always matches the visible file.
@@ -1689,7 +1689,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: a leader at the last term cannot start another election, and a leader at the last
+    /// a leader at the last term cannot start another election, and a leader at the last
     /// log index cannot append. Both retire to Follower without moving the term, the vote or
     /// the log.
     #[test]
@@ -1730,7 +1730,7 @@ mod tests {
         assert_eq!(node.log.len(), 1);
     }
 
-    /// TRA-65: the term and vote move in memory only after `raft_meta.state` is replaced. A
+    /// the term and vote move in memory only after `raft_meta.state` is replaced. A
     /// failed write leaves the node a Follower in its old term with its old vote, on disk and in
     /// memory.
     #[test]
@@ -1778,7 +1778,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: status metadata above `i64::MAX` is written as a decimal string instead of a
+    /// status metadata above `i64::MAX` is written as a decimal string instead of a
     /// negative integer, and the reader refuses negative, fractional or malformed values.
     #[test]
     fn tra65_health_and_epoch_metadata_are_lossless() {

@@ -184,7 +184,7 @@ pub(crate) type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
 /// Cooperative cancellation token, live wall-clock deadline, and strict per-query memory budget
 /// checked between every segment and every row group during query execution!
 /// Rebalance ownership filter attached to a shard-local `QueryExecutionContext` when the
-/// coordinator sends `X-TrajectDB-Exclude-Migrated-To` (`TRA-18`): to a source shard while its
+/// coordinator sends `X-TrajectDB-Exclude-Migrated-To`: to a source shard while its
 /// migration is in `RebalancePhase::Pruning`, and after commit for `prune_source: false`.
 /// On the query paths that apply it, excludes trace-keyed records whose canonical `trace_id`
 /// now routes to `excluded_shard_id` in `target_ring`, so the source shard does not return
@@ -325,12 +325,12 @@ pub struct QueryExecutionContext {
     pub active_actor: Option<String>,
     /// When `true`, SQL `VERSION()` returns the PostgreSQL wire version string instead of ClickHouse.
     pub pg_dialect: bool,
-    /// When `true`, ClickHouse `LIKE`/`ILIKE` honors `\` escapes (`\%`, `\_`, `\\`) (`TRA-21`).
+    /// When `true`, ClickHouse `LIKE`/`ILIKE` honors `\` escapes (`\%`, `\_`, `\\`).
     pub clickhouse_dialect: bool,
-    /// Optional rebalance ownership filter excluding traces already migrated to a new shard (`TRA-18`).
+    /// Optional rebalance ownership filter excluding traces already migrated to a new shard.
     pub exclude_migrated_ring: Option<Arc<RebalanceExcludeFilter>>,
     /// When `true`, reject all non-read-only SQL statements (including `EXPLAIN ANALYZE <write>`)
-    /// with `DbError::PermissionDenied` (`TRA-74`).
+    /// with `DbError::PermissionDenied`.
     pub read_only_request: bool,
     /// Optional TrajectDB CoW data branch name (`?branch=` / `X-TrajectDB-Branch`).
     pub branch: Option<String>,
@@ -342,17 +342,17 @@ pub struct QueryExecutionContext {
     pub skip_memtable: bool,
     /// Optional atomic flag set to `true` when execution falls back to full LWW deduplication scan.
     pub lww_scan_used: Option<Arc<AtomicBool>>,
-    /// Per-query cache of evaluated lazy live SQL `VIEW`s (e.g., TPC-H Q15 `revenue0` evaluated once
+    /// Per-query cache of evaluated lazy live SQL `VIEW`s (e.g., relational `supplier_revenue` evaluated once
     /// across both outer join and scalar `MAX(...)` subquery within the same query!).
     pub live_view_cache: Arc<std::sync::Mutex<HashMap<String, Arc<QueryResult>>>>,
-    /// Per-query execution statistics shared by every clone of this context (`TRA-84`, `TRA-8`).
+    /// Per-query execution statistics shared by every clone of this context.
     pub exec_stats: Arc<QueryExecStats>,
 }
 
 /// Per-query execution statistics, shared by every clone of one [`QueryExecutionContext`] so a
 /// caller can observe what one specific query did (unlike the process-global
 /// [`crate::query::spill::total_agg_spill_flushes`]). Telemetry only: no result, plan or
-/// replicated state reads these counters (`TRA-84`, `TRA-8`, `TRA-151`, `TRA-217`).
+/// replicated state reads these counters.
 #[derive(Debug, Default)]
 pub struct QueryExecStats {
     agg_spill_flushes: Arc<std::sync::atomic::AtomicU64>,
@@ -367,7 +367,7 @@ pub struct QueryExecStats {
 
 impl QueryExecStats {
     /// Row-group decodes a stateless span scan made to find LWW rivals (newer copies, higher
-    /// `_version` rows and tombstones) in other segments (`TRA-218`). A probed row group is
+    /// `_version` rows and tombstones) in other segments. A probed row group is
     /// decoded once and kept in a per-query cache while it fits, so this grows with segments
     /// times row groups, not with the number of traces. A probe the cache cannot serve decodes
     /// the trace's range directly and counts once.
@@ -383,7 +383,7 @@ impl QueryExecStats {
 
     /// In-memory strategy each `execute_join` call took under this context, in call order:
     /// `"asof"`, `"grace_hash"`, `"morsel_hash"`, `"int_hash"`, `"general_hash"` or
-    /// `"nested_loop"` (`TRA-217`). A call that fails its entry check records nothing.
+    /// `"nested_loop"`. A call that fails its entry check records nothing.
     pub fn join_strategies(&self) -> Vec<&'static str> {
         self.join_strategies
             .lock()
@@ -393,7 +393,7 @@ impl QueryExecStats {
 
     /// Cancel and deadline checks `execute_join` ran through its join tracker under this context:
     /// the entry check plus the interval checks in its ASOF, hash build, probe-key, output,
-    /// nested-loop and unmatched-row loops (`TRA-217`). The morsel probe's own per-morsel checks,
+    /// nested-loop and unmatched-row loops. The morsel probe's own per-morsel checks,
     /// the grace-hash path's checks and the checks inside `reserve_memory` are not counted.
     pub fn join_checks(&self) -> u64 {
         self.join_checks.load(AtomicOrdering::Relaxed)
@@ -504,7 +504,7 @@ impl QueryExecutionContext {
         self
     }
 
-    /// Attach a rebalance ownership exclusion filter for source-shard scatter-gather reads (`TRA-18`).
+    /// Attach a rebalance ownership exclusion filter for source-shard scatter-gather reads.
     pub fn with_exclude_migrated_ring(mut self, filter: Option<Arc<RebalanceExcludeFilter>>) -> Self {
         self.exclude_migrated_ring = filter;
         self
@@ -516,7 +516,7 @@ impl QueryExecutionContext {
         self
     }
 
-    /// Enforce read-only SQL execution (`is_read_only_stmt`) for this request (`TRA-74`).
+    /// Enforce read-only SQL execution (`is_read_only_stmt`) for this request.
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only_request = read_only;
         self
@@ -555,7 +555,7 @@ impl QueryExecutionContext {
         self
     }
 
-    /// Enable ClickHouse SQL dialect (`LIKE`/`ILIKE` backslash escaping — `TRA-21`).
+    /// Enable ClickHouse SQL dialect (`LIKE`/`ILIKE` backslash escaping).
     pub fn with_clickhouse_dialect(mut self, clickhouse_dialect: bool) -> Self {
         self.clickhouse_dialect = clickhouse_dialect;
         self
@@ -3192,7 +3192,7 @@ fn infer_expr_ch_type_depth(
     }
 }
 
-/// The ordered value of `PERCENTILE_DISC`, which is also its result type (`TRA-57`).
+/// The ordered value of `PERCENTILE_DISC`, which is also its result type.
 /// The parser lowers `FILTER (WHERE cond)` to `CASE WHEN cond THEN value ELSE NULL END`,
 /// so unwrap that form; otherwise an all-NULL result loses the column's wire type.
 fn percentile_disc_ordered_expr(ordered: &Expr) -> &Expr {
@@ -4408,7 +4408,7 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
             } else if name.eq_ignore_ascii_case("DATE_TRUNC")
                 && let Some(Expr::Literal(Literal::Str(unit))) = args.first()
             {
-                // Validate literal DATE_TRUNC units up front so 0-row tables fail closed (`TRA-10`).
+                // Validate literal DATE_TRUNC units up front so 0-row tables fail closed.
                 trunc_ns_by_unit_checked(0, &unit.to_ascii_lowercase())?;
             } else if matches!(name.as_str(), "TOSTARTOFWEEK" | "TOLASTDAYOFWEEK") {
                 parse_week_mode_and_tz_args(name, args)?;
@@ -4438,7 +4438,7 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
                 "PERCENTILE_DISC_ASC" | "PERCENTILE_DISC_DESC"
             ) && let Some(p_arg) = args.first()
             {
-                // Validate constant PERCENTILE_DISC fraction across row, vectorized, and derived/coordinator paths (`TRA-57`).
+                // Validate constant PERCENTILE_DISC fraction across row, vectorized, and derived/coordinator paths.
                 let const_p: Option<Result<f64>> = match p_arg {
                     Expr::Literal(Literal::Null) => None,
                     Expr::Literal(Literal::Float(f)) => Some(Ok(*f)),
@@ -4946,7 +4946,7 @@ fn enforce_statement_privileges(
             "permission denied: role '{role_name}' lacks write privileges for this statement"
         )));
     }
-    // Check table-level RBAC grants BEFORE `ensure_tx_writable_if_mutating` (`TRA-23`) so an
+    // Check table-level RBAC grants BEFORE `ensure_tx_writable_if_mutating` so an
     // unauthorized role inside `BEGIN` cannot probe custom-table existence via `0A000` vs `42501`.
     let dml_target_table = match stmt {
         Statement::InsertInto { table, .. }
@@ -5153,12 +5153,12 @@ pub(crate) fn pre_check_ddl_authorization(
     Ok(())
 }
 
-/// TRA-308 / TRA-238: leader-side check run before a Multi-Raft entry carrying `stmt` is
+/// leader-side check run before a Multi-Raft entry carrying `stmt` is
 /// proposed. Rejects string literals that `INSERT ... VALUES`, `UPDATE ... SET` or
 /// `ALTER TABLE ... UPDATE` would write into an `Array`, `Tuple` or `Map` column of a custom
-/// table when they are not JSON text of that shape (TRA-308). For `UPDATE ... SET` and
+/// table when they are not JSON text of that shape. For `UPDATE... SET` and
 /// `ALTER TABLE ... UPDATE` it also rejects a literal, or an `[...]` array of literals, assigned
-/// to a `Vector(N)` column unless it is exactly `N` finite numbers (TRA-238), whether or not any
+/// to a `Vector(N)` column unless it is exactly `N` finite numbers, whether or not any
 /// row matches. An entry whose leader did not stamp it for strict value checks is applied with
 /// the earlier coercion on every replica, so for such entries this is where those writes are
 /// refused. Other expressions, whose values are known only per row, are judged at apply when
@@ -8781,7 +8781,7 @@ pub const NAMED_KEY_SECRET_KDF_ITERATIONS: u32 =
     crate::crypto::blake3::PBKDF2_SHA256_MIN_ITERATIONS;
 
 /// Returns the key bytes plus, for `FROM SECRET`, the password-KDF record (KDF id, iterations,
-/// random salt) that the caller seals with the key version in the named-key vault (TRA-153).
+/// random salt) that the caller seals with the key version in the named-key vault.
 fn prepare_named_key(
     db: &TrajectDb,
     clean: &str,
@@ -8859,7 +8859,7 @@ fn execute_statement_inner_body(
     ensure_sql_writable_if_mutating(db, &stmt, qctx)?;
     // Statements on the read-only list (`SHOW ATTESTATION PUBLIC KEY`, `PROVE TRACE`, `VERIFY
     // PROOF`, ...) may only use attestation keys that already exist when they run as a read-only
-    // request or on a read-only replica; they never generate or persist key material (`TRA-74`).
+    // request or on a read-only replica; they never generate or persist key material.
     let _ro_key_scope = (db.is_read_only() || qctx.read_only_request)
         .then(crate::engine::ReadOnlyKeyMaterialScope::enter);
     ensure_stateless_session_no_tx_control(session_id, &stmt)?;
@@ -9181,7 +9181,7 @@ fn execute_statement_inner_body(
         Statement::BeginTx { read_only } => {
             // A read-only request (PGwire `default_transaction_read_only = on` in autocommit)
             // that opens a transaction through the engine, e.g. `EXPLAIN ANALYZE BEGIN`, gets a
-            // read-only transaction, so it can never leave the session writable (`TRA-129`).
+            // read-only transaction, so it can never leave the session writable.
             let read_only = read_only || qctx.read_only_request;
             let tx_id = db.begin_tx_in_with_mode(session_id, read_only)?;
             Ok(ok_status_res("BEGIN", tx_id as i64, start))
@@ -9542,7 +9542,7 @@ fn execute_statement_inner_body(
             }
             // Keep `db: None` during DML row evaluation so scalar helpers such as
             // `MERKLE_LCA`/`DIVERGENCE_POINT`/`MERKLE_PREFIX_SHARE` never re-enter
-            // `db.inner.read()` while this thread holds `db.inner.write()` (`TRA-181`).
+            // `db.inner.read` while this thread holds `db.inner.write`.
             let mut ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
@@ -9562,7 +9562,7 @@ fn execute_statement_inner_body(
             let empty_row = BTreeMap::new();
 
             // Once an earlier action has committed, later actions run without the max_query_ms
-            // deadline, so a committed ALTER is never reported as a retryable timeout (`TRA-219`).
+            // deadline, so a committed ALTER is never reported as a retryable timeout.
             // The copy keeps the cancel flag and the memory budget.
             let mut post_commit_qctx = qctx.clone();
             post_commit_qctx.deadline = None;
@@ -11151,7 +11151,7 @@ fn execute_statement_inner_body(
                 scope.warm_source_table_meta();
             }
             // Keep `db: None` during DML evaluation so Merkle functions never take
-            // `db.inner.read()` while holding `db.inner.write()` (`TRA-181`).
+            // `db.inner.read` while holding `db.inner.write`.
             let mut ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
@@ -11349,7 +11349,7 @@ fn execute_statement_inner_body(
             }
             // Keep `db: None` during DML evaluation so Merkle functions never take
             // `db.inner.read()` while holding `db.inner.write()`; restore `normalize_otel_trace_id`
-            // for `DELETE FROM spans` so uppercase/dashed trace IDs match and flush (`TRA-181`).
+            // for `DELETE FROM spans` so uppercase/dashed trace IDs match and flush.
             let mut ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
@@ -13168,7 +13168,7 @@ fn execute_statement_inner_body(
                         ("cost_usd", "Float64"),
                         ("attributes", "Map(String, Nullable(String))"),
                         // The other columns `span_to_row` emits, typed as in
-                        // `known_builtin_column_type` (TRA-174). The test
+                        // `known_builtin_column_type`. The test
                         // `tra174_describe_spans_and_users_cover_every_row_column` keeps the list
                         // in step with `span_to_row`.
                         ("agent_version", "String"),
@@ -13247,7 +13247,7 @@ fn execute_statement_inner_body(
                     ("pass_rate", "Float64"),
                     ("avg_score", "Float64"),
                     // The other columns `user_to_row` and the streaming users rollup emit
-                    // (TRA-174), typed as in `known_builtin_column_type`.
+                    // , typed as in `known_builtin_column_type`.
                     ("session_count", "UInt64"),
                     ("first_seen_ns", "Int64"),
                     ("last_seen_ns", "Int64"),
@@ -17161,7 +17161,7 @@ fn execute_statement_inner_body(
         Statement::ProveTrace { trace_id, tenant } => {
             let allowed_tenants =
                 resolve_merkle_tenant_scope_candidates(db, tenant.as_deref(), active_role)?;
-            // Both scans run under this statement's deadline, KILL QUERY and budget (TRA-218).
+            // Both scans run under this statement's deadline, KILL QUERY and budget.
             let eff_tenant = db.resolve_trace_tenant_for_proof_with_ctx(
                 &trace_id,
                 allowed_tenants.as_deref(),
@@ -18007,7 +18007,7 @@ fn execute_statement_inner_body(
                 max_clips: Some(limit.unwrap_or(1_000).clamp(1, 10_000)),
                 ..ScenarioQuery::default()
             };
-            // The span scan runs under this statement's deadline, KILL QUERY and budget (TRA-218).
+            // The span scan runs under this statement's deadline, KILL QUERY and budget.
             let report = db.mine_scenarios_with_ctx(&query, Some(qctx))?;
             let rows: Vec<Vec<JsonValue>> = report
                 .clips
@@ -18722,7 +18722,7 @@ struct EvalContextExtras {
     hybrid_bm25_scores: Option<HybridBm25ScoreCache>,
     /// `(col_name_lower, query_str) -> exact corpus-wide Okapi BM25 stats for custom tables`
     custom_bm25_stats: Option<CustomBm25StatsCache>,
-    /// `(optional_col_lower, query_str) -> exact corpus-wide Okapi BM25 stats over caller-visible rows (TRA-28)`
+    /// `(optional_col_lower, query_str) -> exact corpus-wide Okapi BM25 stats over caller-visible rows`
     span_bm25_stats: Option<SpanBm25StatsCache>,
     /// Linked media/action/voice searchable text for generic BM25 & RRF parity with streaming top-k.
     linked_span_text: Option<Arc<LinkedSpanTextMap>>,
@@ -18737,10 +18737,10 @@ struct EvalContextExtras {
     /// for correlated subquery evaluation!
     qctx: Option<QueryExecutionContext>,
     /// Lowercased column names known to store raw Unix nanoseconds (e.g. `DateTime64(9)`)
-    /// so `DATE_TRUNC` never rescales near-epoch values (`TRA-10`).
+    /// so `DATE_TRUNC` never rescales near-epoch values.
     raw_ns_columns: Option<Arc<HashSet<String>>>,
     /// Declared types for Map/Array columns so subscripts resolve ClickHouse type defaults
-    /// even for empty or nested collections (`TRA-231`).
+    /// even for empty or nested collections.
     subscript_column_types: Option<Arc<HashMap<String, CustomColType>>>,
     /// Preserves pre-level-2 column-name temporal comparison during replicated DML apply
     /// for entries below [`crate::cluster::apply_level::LEVEL_DATETIME64_DML_INSTANT_COMPARE`].
@@ -19508,7 +19508,7 @@ pub(crate) struct EvalContext {
     permission_error: Arc<std::sync::OnceLock<String>>,
     /// First evaluation error (correlated subquery error, unsupported regex escape, invalid
     /// `DATE_TRUNC` unit, etc.) recorded during expression evaluation so outer queries always fail
-    /// closed instead of silently returning empty sets or NULL (`TRA-8`, `TRA-10`, `TRA-12`).
+    /// closed instead of silently returning empty sets or NULL.
     eval_error: Arc<std::sync::Mutex<Option<DbError>>>,
     eval_failed: Arc<AtomicBool>,
     db: Option<TrajectDb>,
@@ -19824,9 +19824,9 @@ impl EvalContext {
 }
 
 /// Evaluate a standalone boolean `WHERE` predicate expression against a custom-table row map
-/// (used by enforced custom-table `TTL ... DELETE WHERE <expr>` compaction rules — `TRA-9`).
+/// (used by enforced custom-table `TTL... DELETE WHERE <expr>` compaction rules).
 /// Evaluate a standalone `WHERE` expression (e.g. custom-table `TTL ... DELETE WHERE`) and
-/// propagate any runtime evaluation error instead of silently swallowing it (`TRA-9`).
+/// propagate any runtime evaluation error instead of silently swallowing it.
 pub(crate) fn eval_standalone_where_expr_checked(
     expr: &Expr,
     row_data: &BTreeMap<String, JsonValue>,
@@ -21234,7 +21234,7 @@ fn resolve_branch_tenant_scope_required(
 /// Fail-closed RBAC + RLS + explicit `allowed_tables` resolver for Zero-ETL external lakehouse
 /// operations (SQL `SHOW EXTERNAL TABLES`, SQL `SELECT`/`EXPLAIN` on registered external tables,
 /// HTTP `GET /api/v1/lake/external-tables`, HTTP `POST /api/v1/lake/query`, and MCP
-/// `query_external_lake` — `[RT5-P0-1]` & `[RT5-P0-3]`).
+/// `query_external_lake`).
 ///
 /// Returns `(resolved_tenant_scope, is_superuser, non_superuser_allowed_tables)`.
 /// - Only `is_superuser` (or direct embedded `active_role == None`) bypasses tenant scoping.
@@ -21607,7 +21607,7 @@ fn resolve_custom_table_name(db: &TrajectDb, name: &str) -> Option<String> {
     db.custom_tables().sql_table_name(name)
 }
 
-/// `TRA-40`: a custom table whose `catalog.json` entry failed to load is held unavailable, not
+/// a custom table whose `catalog.json` entry failed to load is held unavailable, not
 /// absent. Called only where a statement is about to answer "not found" for `table`, so it never
 /// changes a statement that resolves today; it returns the unavailable-table error instead.
 /// Skipped while a replicated Multi-Raft entry is applied, so a committed entry fails on every
@@ -22506,7 +22506,7 @@ fn collect_custom_ct_predicates(
                 return false;
             };
             // Decline pushing down patterns with backslashes so ClickHouse-dialect `\%` / `\_`
-            // escaping is evaluated with exact `like_escape_char()` semantics (`TRA-21`).
+            // escaping is evaluated with exact `like_escape_char` semantics.
             if pattern.contains('\\') {
                 return false;
             }
@@ -22933,7 +22933,7 @@ fn extract_custom_ct_predicates(
 
 /// Same as [`extract_custom_ct_predicates`], plus pushes down decorrelator-generated
 /// `__CORR_INT_SET_MATCH(col, slot_id, false)` conjuncts into exact `CtColPred::InIntSet`
-/// (unlocking zero-`RowMap` `.ctseg` execution for TPC-H `Q04` and `Q22` at SF1/SF10!).
+/// (unlocking zero-`RowMap` `.ctseg` execution for relational at SF1/SF10!).
 /// Push an **exact (0% false-positive)** integer set predicate: automatically selects
 /// 1-cycle [`CtColPred::BitsetInt`] for dense domains (`>= 16` keys), falling back to exact
 /// [`CtColPred::InIntSet`] for sparse/tiny domains. Safe when `all_pushed = true` (NEVER lossy!).
@@ -24214,7 +24214,7 @@ fn validate_mv_select_expr(
     }
 }
 
-/// TRA-276: the group key and aggregate argument check below is new, so it is skipped while a
+/// the group key and aggregate argument check below is new, so it is skipped while a
 /// statement is applied from a replicated log (or a migration run, which uses the same entry
 /// point). A Multi-Raft leader runs it before proposing instead
 /// (`pre_check_incremental_mv_create`), so an entry an older version committed still applies
@@ -24445,7 +24445,7 @@ fn mv_eval_error(part: &str, ctx: &str) -> DbError {
     ))
 }
 
-/// TRA-276: leader-side check run before a Multi-Raft entry carrying `stmt` is proposed. It
+/// leader-side check run before a Multi-Raft entry carrying `stmt` is proposed. It
 /// builds the incremental view definition exactly as the apply path does, including the group
 /// key and aggregate argument check that apply skips, so such a body is refused before the log.
 pub(crate) fn pre_check_incremental_mv_create(stmt: &Statement) -> Result<()> {
@@ -24886,7 +24886,7 @@ fn window_key(expr: &Expr) -> String {
 }
 
 /// Detect if a `SELECT ... FROM spans` can execute purely on compressed columnar projections +
-/// shredded attribute subcolumns (ZERO row deserialization, ZERO JSON parsing, ZERO Merkle-DAG reads!).
+/// shredded attribute subcolumns (ZERO row deserialization, zero JSON parsing, ZERO Merkle-DAG reads!).
 fn analyze_span_fast_path(stmt: &SelectStmt) -> (bool, Vec<String>) {
     if !matches!(stmt.from, TableRef::Spans) {
         return (false, Vec::new());
@@ -27293,7 +27293,7 @@ fn table_ref_is_builtin_otel(t: &TableRef) -> bool {
 fn collect_stmt_table_aliases(stmt: &SelectStmt) -> HashSet<String> {
     let mut aliases = HashSet::new();
     // Standard SQL scoping: when an explicit table alias is given (`FROM ev e2`), the alias
-    // hides the base table name in this scope so `ev.k` resolves to the outer query (`TRA-181`).
+    // hides the base table name in this scope so `ev.k` resolves to the outer query.
     if let Some(ref al) = stmt.from_alias {
         aliases.insert(al.to_ascii_lowercase());
     } else {
@@ -28091,7 +28091,7 @@ fn resolve_table_ref_known_cols_dml(
             .iter()
             .map(|c| (*c).to_string())
             .collect();
-        // Trace rows carry the merged span `attributes` (`TRA-181`), so `attributes.<key>` and
+        // Trace rows carry the merged span `attributes`, so `attributes.<key>` and
         // `attributes->'key'` in a traces subquery bind to the trace row. Statements applied
         // from a replicated log keep the older column list, so a committed entry applies the
         // same way everywhere.
@@ -28188,7 +28188,7 @@ fn resolve_known_inner_cols_dml(
     Some(out)
 }
 
-/// Hardened DML correlation detector (`TRA-181`): catches aliased self-references (`ev.k` in
+/// Hardened DML correlation detector: catches aliased self-references (`ev.k` in
 /// `FROM ev e2`), unqualified outer columns at any nesting depth (including inside nested
 /// `EXISTS`/`IN`/scalar subqueries), outer references inside derived tables (`FROM (SELECT ...)`),
 /// and CTE queries referencing outer DML target columns. JSON paths (`ev.meta->'x'`),
@@ -28307,7 +28307,7 @@ fn subquery_is_correlated_dml_scoped(
                     }
                     // It binds inside the subquery only when an in-scope table has an
                     // `attributes` column. Otherwise it can only reach the DML target row (or
-                    // nothing, and read NULL), so fail closed (`TRA-181`).
+                    // nothing, and read NULL), so fail closed.
                     match scope_cols {
                         Some(scols) => !scols.contains("attributes"),
                         None => outer_cols.is_none_or(|ocols| ocols.contains("attributes")),
@@ -28453,7 +28453,7 @@ fn subquery_is_correlated_dml_scoped(
                 })
             }
             // No wildcard arm: a new `Expr` variant must be modeled here before it compiles,
-            // so the detector never fails open on an expression it does not know (`TRA-181`).
+            // so the detector never fails open on an expression it does not know.
         }
     }
 
@@ -28665,7 +28665,7 @@ fn expr_has_dml_correlated_subquery(
 /// Precompute uncorrelated subqueries for DML (`DELETE`, `UPDATE`, `ALTER TABLE ... DELETE/UPDATE`)
 /// strictly BEFORE acquiring any table/DB write lock, enforcing full RBAC/RLS/error propagation
 /// and failing closed on correlated subqueries (which would otherwise re-enter table locks or
-/// silently evaluate to empty sets) (`TRA-181`).
+/// silently evaluate to empty sets).
 fn enforce_dml_subquery_table_grant(
     db: &TrajectDb,
     tref: &TableRef,
@@ -28936,7 +28936,7 @@ fn expr_has_dml_subquery(expr: &Expr) -> bool {
 
 /// `true` when `stmt` is a `DELETE`, `UPDATE` or `ALTER TABLE ... DELETE WHERE / UPDATE` whose
 /// predicate or assignments hold a subquery, correlated or not: the statements
-/// [`pre_check_dml_correlation`] checks, found without reading any schema (`TRA-181`).
+/// [`pre_check_dml_correlation`] checks, found without reading any schema.
 pub(crate) fn dml_statement_has_subquery(stmt: &Statement) -> bool {
     match stmt {
         Statement::DeleteFrom { where_clause, .. } => {
@@ -28966,7 +28966,7 @@ pub(crate) fn dml_statement_has_subquery(stmt: &Statement) -> bool {
 }
 
 /// The DML correlation check for a statement that will run in replicated-apply mode: a Multi-Raft
-/// entry before its leader proposes it, or a migration statement before it runs (`TRA-181`).
+/// entry before its leader proposes it, or a migration statement before it runs.
 ///
 /// Statements applied from a replicated log, and migration statements, run with the newer
 /// detector branches off (a JSON path, `attributes.<key>`, `alias.TRAJECTORY` and `ARRAY JOIN` /
@@ -30029,7 +30029,7 @@ pub(crate) const REPLICATED_VOLATILE_FUNCTION_MSG: &str = "replicated write call
 
 /// Error prefix returned when a replicated SQL `INSERT ... VALUES` would leave a column with a
 /// dynamic DEFAULT (`generateUUIDv4()`, `now()`, `now64(...)`, `toUnixTimestamp64*(...)`) for
-/// each replica to fill (TRA-290). The omitted column names follow after `: `.
+/// each replica to fill. The omitted column names follow after `: `.
 pub(crate) const REPLICATED_OMITTED_DYNAMIC_DEFAULT_MSG: &str = "replicated SQL INSERT omits columns whose DEFAULT every Raft replica would compute separately (generateUUIDv4, now, now64 or toUnixTimestamp64*), leaving replicas with different data; list these columns with values, or insert through the coordinator with constant VALUES or FORMAT JSONEachRow, which fill them once before replication";
 
 /// A volatile DEFAULT that the DDL folds into a constant when it applies. Dynamic DEFAULTs
@@ -30046,7 +30046,7 @@ fn assignments_call_volatile_function(assignments: &[(String, Expr)]) -> bool {
 }
 
 /// `true` when applying `stmt` from the Raft log would evaluate a volatile function separately
-/// on every replica, so one committed entry leaves replicas with different rows (TRA-290):
+/// on every replica, so one committed entry leaves replicas with different rows:
 /// `ALTER TABLE ... UPDATE col = now()`, `DELETE ... WHERE ts < now() - INTERVAL 1 DAY`,
 /// `UPDATE ... SET id = generateUUIDv4()`, `INSERT ... VALUES (today())`,
 /// `PROMOTE DATASET ... WHERE start_time > now() - ...`, a populating materialized view over a
@@ -30796,7 +30796,7 @@ fn select_has_row_multiplying_func(stmt: &SelectStmt) -> bool {
         })
 }
 
-/// Pass A — Derived-Table Merging (`Q07`, `Q08`, `Q09`, `Q22`):
+/// Pass A — Derived-Table Merging:
 /// Flattens `SELECT ... FROM (SELECT ... FROM t1, t2 WHERE ...) AS sub ...` into a single
 /// flat `SelectStmt` whenever `inner` is a pure projection/filter/join (no GROUP BY, aggregates,
 /// DISTINCT, LIMIT/OFFSET, HAVING, window functions, set ops, CTEs, or derived column aliases).
@@ -31059,7 +31059,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     true
 }
 
-/// Pass B — CNF Common-Conjunct Factoring (`Q19`):
+/// Pass B — CNF Common-Conjunct Factoring:
 /// In `WHERE`, if any top-level `AND` conjunct is an `OR` chain `B1 OR ... OR Bk` where every
 /// branch `Bi` is a conjunction sharing structurally identical predicates `P`, hoist `P` to
 /// top-level `AND` (100% exact under Kleene SQL 3-valued logic!).
@@ -31275,7 +31275,7 @@ fn qualify_outer_refs_in_subquery(
     }
 }
 
-/// Pass C — Comma-to-Inner + Schema-Driven Auto-Qualification (`17/22` TPC-H queries):
+/// Pass C — Comma-to-Inner + Schema-Driven Auto-Qualification (`17/22` relational queries):
 /// Converts comma joins (`JoinKind::Cross` with `on: None`) to `JoinKind::Inner`, assigns
 /// deterministic table aliases where missing (when unambiguous), and qualifies every uniquely
 /// owned column across `SELECT`/`WHERE`/`ON`/`GROUP BY`/`HAVING`/`ORDER BY` (preserving
@@ -31717,7 +31717,7 @@ fn substitute_precomputed_subqueries(stmt: &mut SelectStmt, ctx: &mut EvalContex
     let mut changed = false;
     if let Some(ref mut w) = stmt.where_clause {
         // Fast-path top-level `AND` conjuncts `col IN (65..=2M pure ints)` -> `__CORR_INT_SET_MATCH`
-        // for O(1) `HashSet` lookup + zero `Vec<Literal>` AST cloning (e.g., TPC-H Q20 `forest%`!).
+        // for O(1) `HashSet` lookup + zero `Vec<Literal>` AST cloning (e.g., relational `forest%`!).
         fn rewrite_top_level_in_subq(
             e: &mut Expr,
             in_subqueries: &HashMap<String, HashSet<TypedGroupKey>>,
@@ -32287,7 +32287,7 @@ fn try_collect_selective_outer_int_keys(
         .unwrap_or(outer_col)
         .to_ascii_lowercase();
 
-    // 1. Direct `outer_col IN (int literals)` already present in outer WHERE (e.g. TPC-H Q20!).
+    // 1. Direct `outer_col IN (int literals)` already present in outer WHERE.
     for c in outer_conjs {
         if let Expr::InList { expr, list } = c
             && let Expr::Column(col) = expr.as_ref()
@@ -32310,7 +32310,7 @@ fn try_collect_selective_outer_int_keys(
             return Ok(Some(keys));
         }
         // 1b. Direct `__CORR_INT_SET_MATCH(outer_col, slot_id, false)` already substituted by
-        // Pass D (`Q20` `ps_partkey IN (SELECT p_partkey ...)` -> 0.01 ms zero-scan key extract!).
+        // Pass D ( `ps_partkey IN (SELECT p_partkey...)` -> 0.01 ms zero-scan key extract!).
         if let Expr::Function { name, args } = c
             && name == "__CORR_INT_SET_MATCH"
             && args.len() == 3
@@ -32442,7 +32442,7 @@ fn try_collect_selective_outer_int_keys(
 }
 
 /// Multi-table selective semi-join key superset collector for correlated Pattern 3 subqueries
-/// (e.g. TPC-H `Q21`: `nation(SAUDI ARABIA) -> supplier -> l1(l_receiptdate > l_commitdate)
+/// (e.g. relational `nation(SAUDI ARABIA) -> supplier -> l1(l_receiptdate > l_commitdate)
 /// -> orders(o_orderstatus = 'F')` yielding ~70K surviving `l1.l_orderkey`s out of 1.5M!).
 ///
 /// Always returns a **strict superset** of surviving non-NULL `i64` keys for `target_outer_col`
@@ -32474,7 +32474,7 @@ fn try_collect_selective_outer_join_int_keys(
 
     // Only try standalone single-table collection upfront when there is 1 outer table OR the target
     // table itself is small/medium (`<= 500_000` rows); on huge multi-way fact tables (`l1` = 6M+
-    // rows in TPC-H Q21!), propagate selective dimension filters (`nation -> supplier`) FIRST so
+    // rows in relational), propagate selective dimension filters (`nation -> supplier`) FIRST so
     // we don't scan millions of unpruned fact rows only to overflow `max_keys`!
     if (outer.custom_rels.len() < 2 || target_base_rows_fast <= 500_000)
         && let Some(single) = try_collect_selective_outer_int_keys(
@@ -32652,7 +32652,7 @@ fn try_collect_selective_outer_join_int_keys(
     };
 
     // Iteratively propagate selective key sets from small filtered dimensions (non-target)
-    // toward `target_alias` (e.g. `nation -> supplier -> l1` in Q21!).
+    // toward `target_alias` (e.g. `nation -> supplier -> l1` in).
     let mut pushed_to_rel: HashMap<String, Vec<CtColPred>> = HashMap::new();
     let mut evaluated: HashSet<String> = HashSet::new();
     for _pass in 0..outer.custom_rels.len() {
@@ -33193,7 +33193,7 @@ fn pair_copart_segments(
 }
 
 /// Project Lightyear Wave L2b — Invention #10 (Path 2): Co-Partitioned Single-Pass `EXISTS`
-/// Aggregation (`TPC-H Q04`!): when `outer` and `inner` are zone-map co-partitioned on the
+/// Aggregation: when `outer` and `inner` are zone-map co-partitioned on the
 /// correlated equi-key, executes each `(outer[i], inner[i])` shard in parallel with a tiny L1
 /// `BitsetInt` + Wave L1's `DictRankMap` + ZERO second scan of `outer` + ZERO atomics!
 #[allow(clippy::too_many_arguments)]
@@ -33659,7 +33659,7 @@ fn try_execute_copart_exists_agg(
 }
 
 /// Project Lightyear Wave L2b — Invention #10 (Path 3): Co-Partitioned Single-Pass
-/// `EXISTS + NOT EXISTS` Anti-Match Aggregation (`TPC-H Q21` `l1 ⋈ l2 ⋈ l3`!):
+/// `EXISTS + NOT EXISTS` Anti-Match Aggregation (`relational `l1 ⋈ l2 ⋈ l3`!):
 /// when `fact` (`lineitem`) and `copart_dim` (`orders`) are zone-map disjoint co-partitioned on
 /// `k = pk`, executes ALL `P` shards in parallel in ONE SINGLE L2-resident pass over `fact[i]`
 /// with L1 `BitsetInt(copart_dim[i])` + 1-cycle `DictRankMap` + ZERO global hash maps!
@@ -34382,7 +34382,7 @@ fn try_execute_copart_self_antimatch_agg(
                 return Ok(Some(vec![0u64; n_groups]));
             }
 
-            // 2-Step L1 Shard Semi-Join (`Q21`!):
+            // 2-Step L1 Shard Semi-Join:
             // When `v_bs` (`SAUDI` = 4%) AND exact shard `orders_bs` (50%) both fit in bitsets
             // AND `pk_keys` has strictly unique keys:
             //   Step 1: scan `f_seg` with `[v_bs, orders_bs]` (only ~2% decode dates!) -> ~450
@@ -34968,7 +34968,7 @@ fn try_execute_copart_self_antimatch_agg(
 }
 
 /// Project Lightyear Wave L2b — Invention #5: Single-Pass Self-Table Correlated Scalar Aggregate
-/// Fusion (`TPC-H Q17`!): executes `SELECT [c *] SUM(fact.m) [/ d] FROM fact, dim WHERE
+/// Fusion: executes `SELECT [c *] SUM(fact.m) [/ d] FROM fact, dim WHERE
 /// fact.fk = dim.pk AND dim_preds AND fact.x <op> scale * (SELECT AVG|SUM|MIN|MAX(fact2.x)
 /// FROM fact fact2 WHERE fact2.fk = dim.pk)` in ONE single `BitsetInt`-filtered parallel scan of
 /// `fact` instead of scanning `fact` twice!
@@ -35574,7 +35574,7 @@ fn eval_f64_having_cmp(v: f64, threshold: f64, cmp_op: VjCmpOp) -> bool {
     }
 }
 
-/// Fast L1-stack distinct counter for `S1-D` CSR slices (`TPC-H Q16` averages ~6.5 values/group!).
+/// Fast L1-stack distinct counter for `S1-D` CSR slices (`relational averages ~6.5 values/group!).
 #[inline]
 fn count_distinct_i64_slice(slice: &[i64], scratch: &mut Vec<i64>) -> u64 {
     let n = slice.len();
@@ -35612,7 +35612,7 @@ fn count_distinct_i64_slice(slice: &[i64], scratch: &mut Vec<i64>) -> u64 {
 }
 
 /// Project Lightyear Wave L2b — Invention #5b: General `HAVING SUM(e) <op> scale * (SELECT
-/// [scale *] SUM(e) FROM <same FROM/JOINs/WHERE>)` Total-Sum-of-Groups Fusion (`TPC-H Q11`!):
+/// [scale *] SUM(e) FROM <same FROM/JOINs/WHERE>)` Total-Sum-of-Groups Fusion (`relational):
 /// computes the global `SUM(e)` by summing the group sums from ONE single grouped scan instead of
 /// executing the entire multi-way join twice!
 #[allow(clippy::too_many_arguments)]
@@ -35933,7 +35933,7 @@ fn try_execute_having_total_sum_fusion(
     }))
 }
 
-/// General Correlated Subquery Decorrelator (`Q02`, `Q04`, `Q17`, `Q20`, `Q21`, `Q22`):
+/// General Correlated Subquery Decorrelator:
 /// Rewrites correlated `WHERE` conjuncts into set-oriented columnar executions BEFORE join ordering:
 /// - **Pattern 1**: `outer_expr <cmp> [scale *] (SELECT [scale *] MIN|MAX|SUM|AVG(e) FROM ... WHERE corr_eqs AND inner_preds)`
 /// - **Pattern 2**: `[NOT] EXISTS (SELECT ... FROM inner WHERE inner.k = outer.k [AND inner_preds])`
@@ -35962,7 +35962,7 @@ fn decorrelate_where_subqueries(
     let mut changed = false;
 
     // -------------------------------------------------------------------------
-    // Pre-pass: Batch Pattern 3 (`[NOT] EXISTS` Equi + `<>` Anti-Match, e.g. TPC-H `Q21`)!
+    // Pre-pass: Batch Pattern 3 (`[NOT] EXISTS` Equi + `<>` Anti-Match, e.g. relational)!
     // Groups ALL Pattern 3 conjuncts sharing `(inner_table, inner_k, inner_v, outer_k, outer_v)`
     // into ONE SINGLE parallel `.ctseg` pass filtered by `BloomInt(selective_outer_keys)`!
     // -------------------------------------------------------------------------
@@ -36160,7 +36160,7 @@ fn decorrelate_where_subqueries(
     // Execute each Pattern 3 group in ONE SINGLE parallel `.ctseg` pass with selective outer
     // `BloomInt` pruning!
     for grp in pat3_groups {
-        // Compute selective outer candidate key superset (`Q21`: ~70K surviving `l1.l_orderkey`s!).
+        // Compute selective outer candidate key superset ( ~70K surviving `l1.l_orderkey`s!).
         let cand_opt = try_collect_selective_outer_join_int_keys(
             db,
             &grp.outer_k,
@@ -36341,7 +36341,7 @@ fn decorrelate_where_subqueries(
                 let slots_ref = minmax_slots.as_slice();
                 // Pre-compile fast per-branch predicate evaluators (`AlwaysTrue` or single
                 // `CmpCols` on `batch.cols[lc] <op> batch.cols[rc]`) to eliminate `Vec::iter`
-                // and deep `eval_3vl_streaming` dispatch on 369K+ rows (e.g. TPC-H Q21)!
+                // and deep `eval_3vl_streaming` dispatch on 369K+ rows!
                 enum FastPat3BrPred<'a> {
                     AlwaysTrue,
                     CmpTileCols {
@@ -36651,7 +36651,7 @@ fn decorrelate_where_subqueries(
         }
 
         // -------------------------------------------------------------------------
-        // Pattern 1: Correlated Scalar Aggregate Subquery (`Q02`, `Q17`, `Q20`)
+        // Pattern 1: Correlated Scalar Aggregate Subquery
         // -------------------------------------------------------------------------
         if let Some((outer_expr, cmp_op, outer_scale, sub)) = match_corr_scalar_cmp(conj)
             && subquery_is_correlated(db, sub, ctes)
@@ -36708,7 +36708,7 @@ fn decorrelate_where_subqueries(
                     }
                 }
                 if ok && !corr_eqs.is_empty() && corr_eqs.len() <= 4 {
-                    // Selective outer key pushdown into the grouped inner query (`Q02`, `Q17`, `Q20`)!
+                    // Selective outer key pushdown into the grouped inner query!
                     let mut pushed_empty_outer = false;
                     for (ic, oc) in &corr_eqs {
                         if let Some(cand_keys) = try_collect_selective_outer_int_keys(
@@ -36867,7 +36867,7 @@ fn decorrelate_where_subqueries(
         }
 
         // -------------------------------------------------------------------------
-        // Pattern 2 & Pattern 3: Correlated `[NOT] EXISTS` Subqueries (`Q04`, `Q21`, `Q22`)
+        // Pattern 2 & Pattern 3: Correlated `[NOT] EXISTS` Subqueries
         // -------------------------------------------------------------------------
         let exists_match: Option<(bool, &SelectStmt)> = match conj {
             Expr::Exists(sub) => Some((false, sub.as_ref())),
@@ -36953,7 +36953,7 @@ fn decorrelate_where_subqueries(
                 Some((actual, apply_final, schema))
             };
 
-            // Pattern 2: Single Equi Semi/Anti-Join (`Q04`, `Q22`)
+            // Pattern 2: Single Equi Semi/Anti-Join
             if ok && corr_eqs.len() == 1 && corr_neqs.is_empty() {
                 let (ref inner_k_raw, ref outer_k) = corr_eqs[0];
                 let inner_k_bare = inner_k_raw.rsplit('.').next().unwrap_or(inner_k_raw);
@@ -36995,8 +36995,8 @@ fn decorrelate_where_subqueries(
                     );
                     if all_pushed {
                         // Optional selective outer candidate key superset -> lock-free L1/L2 dense
-                        // bitset (18.75 KiB at SF1 / 188 KiB at SF10 for Q22!) + BloomInt when
-                        // late materialization skips inner predicate columns (Q04!).
+                        // bitset (18.75 KiB at SF1 / 188 KiB at SF10 for) + BloomInt when
+                        // late materialization skips inner predicate columns.
                         let outer_cand_opt = try_collect_selective_outer_int_keys(
                             db,
                             outer_k,
@@ -37024,7 +37024,7 @@ fn decorrelate_where_subqueries(
                                 }
                                 // Push exact `BitsetInt` (falling back to `BloomInt`) when inner
                                 // table has predicate columns so 2-phase late materialization
-                                // skips decoding them (Q04!).
+                                // skips decoding them.
                                 if !ct_preds.is_empty() {
                                     push_semi_int_pred_optimal(&k_col_def.name, cands, &mut ct_preds);
                                 }
@@ -37039,7 +37039,7 @@ fn decorrelate_where_subqueries(
                                     }
                                     let mut seen_merged = vec![0u64; words];
                                     // L2-resident pooled thread-local bitsets up to 512 KiB
-                                    // (covers SF10 Q22 187.5 KiB `customer` bitset completely
+                                    // (covers SF10 187.5 KiB `customer` bitset completely
                                     // inside L2 cache with ZERO atomic RMW contention!).
                                     let streamed = if words <= 65_536 {
                                         let bpool: std::sync::Mutex<Vec<Vec<u64>>> =
@@ -37208,7 +37208,7 @@ fn decorrelate_where_subqueries(
                                     if streamed {
                                         if negated && !outer_k_nullable {
                                             // Exact `NOT EXISTS` complement over candidate superset
-                                            // `S \ M`: turns Q22's 100K/1M `NOT EXISTS` into ~6.3K
+                                            // `S \ M`: turns 's 100K/1M `NOT EXISTS` into ~6.3K
                                             // positive `IN` keys!
                                             let mut anti: Vec<i64> = Vec::new();
                                             for &k in cands {
@@ -37383,7 +37383,7 @@ fn decorrelate_where_subqueries(
                 }
             }
 
-            // Pattern 3: Equi + `<>` Anti-Match via exact `(min_v, max_v)` identity (`Q21`)!
+            // Pattern 3: Equi + `<>` Anti-Match via exact `(min_v, max_v)` identity!
             if ok && corr_eqs.len() == 1 && corr_neqs.len() == 1 {
                 let (ref inner_k_raw, ref outer_k) = corr_eqs[0];
                 let (ref inner_v_raw, ref outer_v) = corr_neqs[0];
@@ -38965,7 +38965,7 @@ fn execute_select_with_ctes_depth_inner(
             }
         }
         // Zero-`RowMap` vectorized `.ctseg` fused `LEFT OUTER JOIN + GROUP BY + outer COUNT(*) histogram`
-        // (e.g. TPC-H Q13: avoids materializing 150K–1.5M intermediate `RowMap`s into `merged_ctes`!).
+        // (e.g. relational avoids materializing 150K–1.5M intermediate `RowMap`s into `merged_ctes`!).
         if trailing_set_ops.is_empty()
             && matches!(stmt.from, TableRef::Subquery(_))
             && stmt.joins.is_empty()
@@ -39594,7 +39594,7 @@ fn execute_select_leaf_inner(
     // Evaluate query-scoped clock functions (`now()`, `now64([prec])`, `today()`, `yesterday()`,
     // `current_timestamp()`) once per query and fold `now() ± INTERVAL` + constant casts/dates
     // BEFORE zonemap hints, `analyze_span_fast_path`, vectorized SIMD scan/agg, `.ctseg` pushdown,
-    // and join planning (`TRA-323`).
+    // and join planning.
     let query_now_ns = crate::model::ids::now_unix_nanos() as i64;
     if let Some(w) = stmt.where_clause.take() {
         let folded = crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(
@@ -39703,7 +39703,7 @@ fn execute_select_leaf_inner(
                 || matches!(&j.table, TableRef::MaterializedView(n) if n.eq_ignore_ascii_case("traces"))
         });
 
-    // Pass B: CNF Common-Conjunct Factoring (`Q19` hoists `p_partkey = l_partkey`, etc. out of ORs!).
+    // Pass B: CNF Common-Conjunct Factoring ( hoists `p_partkey = l_partkey`, etc. out of ORs!).
     if let Some(w) = stmt.where_clause.take() {
         stmt.where_clause = Some(factor_common_or_conjuncts(w));
     }
@@ -39711,7 +39711,7 @@ fn execute_select_leaf_inner(
     normalize_comma_joins_and_qualify(db, &mut stmt, ctes);
 
     // Invention #5b: General `HAVING SUM(e) <op> scale * (SELECT SUM(e) FROM <same tables/WHERE>)`
-    // Total-Sum-of-Groups Fusion (`TPC-H Q11` — cuts 2 full joins into 1 single vectorized scan!).
+    // Total-Sum-of-Groups Fusion (`relational — cuts 2 full joins into 1 single vectorized scan!).
     if stmt.having.is_some()
         && let Some(fused_having_res) = try_execute_having_total_sum_fusion(
             db,
@@ -39728,7 +39728,7 @@ fn execute_select_leaf_inner(
     }
 
     // Invention #8c: General Semi-Join Pushdown Into Uncorrelated `outer_col IN (SELECT inner_col
-    // FROM inner_tbl WHERE ...)` (`TPC-H Q20`: pushes 400 CANADA `s_suppkey`s into `partsupp` AND
+    // FROM inner_tbl WHERE...)` (`relational `: pushes 400 CANADA `s_suppkey`s into `partsupp` AND
     // transitively into its correlated `lineitem` subquery -> 25x fewer rows scanned!).
     if active_role.is_none()
         && caller_id.is_admin
@@ -39841,7 +39841,7 @@ fn execute_select_leaf_inner(
         prepare_numeric_predicates(&mut stmt, None)?;
     }
 
-    // Correlated Subquery Single-Pass Engines (`Q04`, `Q17`, `Q21`) + General Decorrelator!
+    // Correlated Subquery Single-Pass Engines + General Decorrelator!
     if ctx.has_correlated_subqueries {
         if let Some(res) =
             try_execute_copart_exists_agg(db, &stmt, ctes, active_role, &caller_id, start)?
@@ -39931,7 +39931,7 @@ fn execute_select_leaf_inner(
     }
     // `compile_vec_pred` charges each `MATCHES` / `SIMILAR TO` hit-set copy it makes for a
     // `VecPred` through `extras.qctx`. That was set only for correlated or scalar subqueries,
-    // so a plain `WHERE MATCHES` copied the whole hit set uncharged (`TRA-337`).
+    // so a plain `WHERE MATCHES` copied the whole hit set uncharged.
     if !all_hints.fulltext_queries.is_empty() || !all_hints.vector_queries.is_empty() {
         let ex = ctx
             .extras
@@ -40214,7 +40214,7 @@ fn execute_select_leaf_inner(
         && qctx.exclude_migrated_ring.is_none()
         && let Some(spec) = vector_topk::plan(&stmt)
     {
-        // Route observable (`TRA-8`): this branch always answers the query, success or error.
+        // Route observable: this branch always answers the query, success or error.
         qctx.exec_stats.note_vector_topk_route();
         if let Some(bm25_q) = spec.bm25_query.as_deref() {
             validate_fulltext_query_operands("BM25_SCORE", bm25_q)?;
@@ -40235,7 +40235,7 @@ fn execute_select_leaf_inner(
 
     // Track 3C: Cost-Based Hybrid / Vector / BM25 Top-K Search on `spans` (out-of-line `#[inline(never)]`)!
     // Skip CBO shortcut while a rebalance exclusion filter is active so migrated traces on
-    // unpruned source shards are filtered consistently through the standard span scan (`TRA-18`).
+    // unpruned source shards are filtered consistently through the standard span scan.
     if has_hybrid_order && specialized_covers_rrf && qctx.exclude_migrated_ring.is_none() {
         drop(guard);
         if let Some(hybrid_res) = try_execute_cbo_hybrid_search(
@@ -40454,12 +40454,12 @@ fn execute_select_leaf_inner(
     let index_only_vectors = ranking.is_none() && !all_hints.vector_queries.is_empty();
     if !all_hints.fulltext_queries.is_empty() || index_only_vectors {
         // Ensure any in-flight async secondary indexing batches have settled before checking
-        // completeness (`TRA-11`).
+        // completeness.
         guard.indexer.sync_barrier();
         let lww_dedup_ft = guard.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
         let corpus_rows_ft = (guard.columnar.total_rows() as u64)
             .saturating_add(guard.total_memtable_len() as u64);
-        // Every MATCHES operand must be applicable on every path below (`TRA-368`).
+        // Every MATCHES operand must be applicable on every path below.
         for q in &all_hints.fulltext_queries {
             validate_fulltext_query_operands("MATCHES", q)?;
         }
@@ -40477,9 +40477,9 @@ fn execute_select_leaf_inner(
                 && (idx.fulltext.primary_doc_count() as u64) == corpus_rows_ft;
             for q in &all_hints.fulltext_queries {
                 if ft_is_complete {
-                    // Unbounded exact match from complete in-memory index (no 50k cap — `TRA-11`).
+                    // Unbounded exact match from complete in-memory index (no 50k cap).
                     let hits = idx.fulltext.matching_docs(q);
-                    // Charge the retained hit sets like the exact fallback does (`TRA-337`).
+                    // Charge the retained hit sets like the exact fallback does.
                     qctx.reserve_memory(hits.len().saturating_mul(64))?;
                     let mut sp_set = HashSet::with_capacity(hits.len());
                     let mut tr_set = HashSet::new();
@@ -40546,7 +40546,7 @@ fn execute_select_leaf_inner(
             let exact_memtable = guard.snapshot_all_memtable();
             let exact_merkle = guard.merkle.read_handle();
             // Budgeted linked-text snapshot: only the linked namespaces are cloned under the
-            // guard, and each cloned entry is charged to `qctx` (`TRA-337`).
+            // guard, and each cloned entry is charged to `qctx`.
             let eval_lsm_snap = guard.eval_lsm.linked_search_text_snapshot(qctx)?;
             drop(guard);
             let linked_map = read_linked_text_with_retry(db, &eval_lsm_snap, qctx, |snap| {
@@ -40618,7 +40618,7 @@ fn execute_select_leaf_inner(
     let mut lww_span_fallback: Option<LwwSpanSnapshot> = None;
 
     let stmt_uses_bm25 = stmt_has_bm25_call(&stmt);
-    // `BM25_SCORE` statistics over every `FROM` span the caller can see (`TRA-28`): such a
+    // `BM25_SCORE` statistics over every `FROM` span the caller can see: such a
     // statement decodes every span, never the left-side join scan that applies the left-only
     // `WHERE` and projects only referenced columns. A replicated log entry keeps the earlier row
     // set, so a committed statement scores the same on every replica and binary version.
@@ -40651,7 +40651,7 @@ fn execute_select_leaf_inner(
             );
         }
     }
-    // ULTRA-FAST LOCK-FREE COLUMNAR + SHREDDED-ATTRIBUTE PATH for `FROM spans`!
+    // FAST LOCK-FREE COLUMNAR + SHREDDED-ATTRIBUTE PATH for `FROM spans`!
     if use_span_fast_path {
         // Snapshot Arc segment handles + memtable under brief read lock, then DROP `guard` BEFORE I/O!
         let g = guard_opt.take().unwrap();
@@ -40731,7 +40731,7 @@ fn execute_select_leaf_inner(
         };
         let eff_lww_active = eff_lww_read_dedup || fast_has_lww_tombs;
         // This list replaces `matching_segs` when LWW is active, so it keeps every segment for
-        // BM25 statements too, as the standard path's copy does (`TRA-28`).
+        // BM25 statements too, as the standard path's copy does.
         let lww_candidate_segs: Vec<Arc<ColumnarSegment>> = if eff_lww_active {
             let mut segs: Vec<Arc<ColumnarSegment>> = g
                 .columnar
@@ -40818,7 +40818,7 @@ fn execute_select_leaf_inner(
         }
         // Fast-path skip: pure aggregations like `SELECT count(), uniq(trace_id) FROM spans`
         // produce identical results whether raw IDs are present or not -> skip `confirm_raw_id_active`
-        // (avoids touching `SA02` `shredded_attrs` completely on `Q1`!).
+        // (avoids touching `SA02` `shredded_attrs` completely on !).
         let mut fast_traj_fallback = false;
         if !all_hints.trajectory_patterns.is_empty() && !is_lww_now {
             if evaluate_trajectory_patterns_columnar(
@@ -41519,7 +41519,7 @@ fn execute_select_leaf_inner(
         loaded_spans.sort_by_key(|a| a.start_ns);
 
         // Evaluate `WHERE MATCHES` over the live, payload-restored, LWW-deduplicated S3 span
-        // corpus (`TRA-338`) using the exact same `ParsedBm25Query` semantics as local mode.
+        // corpus using the exact same `ParsedBm25Query` semantics as local mode.
         if !stateless_pending_ft_queries.is_empty() {
             use crate::storage::fulltext::ParsedBm25Query;
             let mut jpaths: Vec<(String, String)> = Vec::new();
@@ -43417,7 +43417,7 @@ fn execute_select_leaf_inner(
             // 512 B per span — sound even under RLS policies, FROM aliases, span extensions, or
             // mixed payload/subquery WHERE clauses (because every top-level AND conjunct must hold).
             // They are evaluated on `span_to_row_with_exts`, the row the full WHERE sees later, so
-            // a conjunct on a `spans` extension column reads its value or DEFAULT (`TRA-323`).
+            // a conjunct on a `spans` extension column reads its value or DEFAULT.
             //
             // Under read-time last-write-wins the conjuncts must not drop a version before dedup:
             // an older version that passes would then win over a newer one that fails. Instead
@@ -43716,7 +43716,7 @@ fn execute_select_leaf_inner(
         }
     }
 
-    // Rebalance ownership filter (`TRA-18`): when the coordinator sent an exclusion header, drop
+    // Rebalance ownership filter: when the coordinator sent an exclusion header, drop
     // spans and preloaded scores whose canonical `trace_id` now routes to the new shard, so this
     // source shard does not return rows for traces the new shard also holds.
     if let Some(ref ex) = qctx.exclude_migrated_ring {
@@ -45469,7 +45469,7 @@ fn execute_select_leaf_inner(
                 };
 
                 // Semi-join pushdown from an already-cached live SQL `VIEW` on `INNER JOIN`
-                // (e.g. TPC-H Q15 `supplier JOIN revenue0 WHERE s_suppkey = supplier_no AND
+                // (e.g. relational `supplier JOIN supplier_revenue WHERE s_suppkey = supplier_no AND
                 // total_revenue = <max>` -> pushes `s_suppkey = 8449` into `supplier` BEFORE
                 // decoding 10,000 supplier rows!).
                 if stmt.joins.len() == 1
@@ -46067,7 +46067,7 @@ fn execute_select_leaf_inner(
                 }
 
                 // Zero-RowMap exact corpus-wide Okapi BM25 Top-K fast path for custom tables
-                // (`ORDER BY BM25_SCORE(col, 'query') DESC LIMIT k`, SearchBench Q33–Q53!).
+                // (`ORDER BY BM25_SCORE(col, 'query') DESC LIMIT k`, full-text).
                 if !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
@@ -46095,7 +46095,7 @@ fn execute_select_leaf_inner(
                     return Ok(bm25_res);
                 }
 
-                // Vectorized `.ctidx`-driven `COUNT(DISTINCT a.key)` semi-join (`Q84–Q92`):
+                // Vectorized `.ctidx`-driven `COUNT(DISTINCT a.key)` semi-join:
                 // builds compact `u128` hex32 key set on the smaller/non-text side and probes
                 // the `.ctidx`-filtered side with 0 bytes of `Body` read!
                 if stmt.joins.len() == 1
@@ -46516,7 +46516,7 @@ fn execute_select_leaf_inner(
                     }
                     // When every WHERE predicate is 100% pushed down into `ct_preds` (single-table,
                     // no joins/array_joins), `read_rows_filtered_*` evaluates WHERE exactly so
-                    // WHERE-only columns (e.g. `Timestamp` on interior Q81 segments or `.ctidx`
+                    // WHERE-only columns (e.g. `Timestamp` on interior segments or `.ctidx`
                     // `Body`) do NOT need to be read & materialized just to re-evaluate WHERE!
                     if !all_where_pushed
                         && let Some(ref w) = stmt.where_clause
@@ -47266,7 +47266,7 @@ fn execute_select_leaf_inner(
             }
             arc
         };
-        // Fast direct-columnar `SELECT MIN|MAX(col) FROM live_view` (e.g. TPC-H Q15 scalar subquery!)
+        // Fast direct-columnar `SELECT MIN|MAX(col) FROM live_view` (e.g. relational scalar subquery!)
         // — avoids allocating 10,000+ `BTreeMap` `RowMap`s just to compute a scalar extremum!
         if stmt.joins.is_empty()
             && stmt.array_joins.is_empty()
@@ -47331,7 +47331,7 @@ fn execute_select_leaf_inner(
             }
         }
         // Pre-filter `v_res.rows` on a simple `col = literal` WHERE BEFORE building `RowMap`s
-        // (e.g. TPC-H Q15 `revenue0 WHERE total_revenue = <max>` -> builds 1 RowMap instead of 10K!).
+        // (e.g. relational `supplier_revenue WHERE total_revenue = <max>` -> builds 1 RowMap instead of 10K!).
         let prefilter_eq: Option<(usize, JsonValue)> = if stmt.joins.is_empty()
             && stmt.array_joins.is_empty()
             && stmt.from_column_aliases.is_empty()
@@ -47547,7 +47547,7 @@ fn execute_select_leaf_inner(
         )?;
     }
 
-    // Rebalance ownership filter (`TRA-18`): ONLY filter `scores` (which rebalance backfill
+    // Rebalance ownership filter: ONLY filter `scores` (which rebalance backfill
     // migrates alongside `spans`). Never filter unmigrated auxiliary tables (`checkpoints`,
     // `rl_signals`, `plans`, `media_assets`, `voice_*`, etc.) on source shards during `PRUNING`,
     // because those tables still live exclusively on their original shard!
@@ -47681,7 +47681,7 @@ fn execute_select_leaf_inner(
 
     // `BM25_SCORE` corpus statistics cover every span the caller can see. A JOIN, ARRAY JOIN or
     // SAMPLE below, and the left-only WHERE prefilter, change the row set `finish_select`
-    // receives, so build the statistics of calls on the `FROM` span rows here (`TRA-28`). Not
+    // receives, so build the statistics of calls on the `FROM` span rows here. Not
     // while a replicated log entry is applied: a statement an older version committed (an
     // `INSERT ... SELECT`, say) keeps the scores it had, on every replica and binary version.
     if is_span_table
@@ -47842,7 +47842,7 @@ fn execute_select_leaf_inner(
                 }
             }
             // Pass E: For `LEFT OUTER JOIN` (and `INNER JOIN`), push right-only `ON` conjuncts
-            // (e.g., Q13 `o_comment NOT LIKE '%special%requests%'`) straight into the right `.ctseg`
+            // ( `o_comment NOT LIKE '%special%requests%'`) straight into the right `.ctseg`
             // scan and strip them from `effective_jc.on` so unmatched left rows stay exact while
             // unlocking zero-decode column pruning & fast equi-hash join!
             if matches!(jc.kind, JoinKind::Left | JoinKind::Inner)
@@ -48332,7 +48332,7 @@ fn execute_select_leaf_inner(
                 effective_from_alias.as_deref(),
                 &r_join_cols,
             )?;
-            // Eager join-prefix residual filter (e.g. TPC-H Q02 `ps_supplycost = __CORR_SCALAR_LOOKUP(0, p_partkey)`
+            // Eager join-prefix residual filter (e.g. relational `ps_supplycost = __CORR_SCALAR_LOOKUP(0, p_partkey)`
             // right after `part JOIN partsupp`, pruning 1,840 -> 460 rows BEFORE loading `supplier`!).
             if !source_rows.is_empty()
                 && !has_later_right_or_full
@@ -48575,7 +48575,7 @@ fn execute_select_leaf_inner(
             offset: 0,
             set_ops: Vec::new(),
         };
-        // Declared subscript types of the right side (`TRA-231`). A derived table, CTE or view,
+        // Declared subscript types of the right side. A derived table, CTE or view,
         // and a RIGHT/FULL join to a custom table, take this path, so bind the types of the
         // columns it returns under the qualifier `execute_join` gives them, as the FROM side and
         // the direct custom-table join do. With column aliases the inferred names would not
@@ -49874,7 +49874,7 @@ fn public_span_attributes(attrs: &BTreeMap<String, JsonValue>) -> BTreeMap<Strin
 
 /// Hidden span-row key with the input message contents of a span whose `input` attribute is a
 /// string. `input_text` then holds that attribute, not the messages; these contents stay
-/// searchable here instead of in `__tdb_search_extras` (`TRA-239`).
+/// searchable here instead of in `__tdb_search_extras`.
 const SPAN_ROW_INPUT_MESSAGES: &str = "__tdb_input_messages";
 
 /// Hidden span-row key with the stored `content` of the input messages, joined as
@@ -50022,7 +50022,7 @@ fn span_to_row(s: &Span) -> RowMap {
         let has_input_attr = s.attributes.contains_key("input");
         // A string `input` attribute replaces the messages in `input_text`
         // (`Span::input_text`). Keep their contents under their own key so BM25 can
-        // tokenise them as the streaming ranker does (`TRA-239`).
+        // tokenise them as the streaming ranker does.
         let input_attr_is_text = s
             .attributes
             .get("input")
@@ -53140,7 +53140,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
             "DATE_TRUNC" => {
                 // Calendar-exact DATE_TRUNC across year, quarter, month, week (Monday), day,
-                // hour, minute, second, millisecond, microsecond; unknown units fail closed (TRA-10).
+                // hour, minute, second, millisecond, microsecond; unknown units fail closed.
                 if args.len() < 2 {
                     return JsonValue::Null;
                 }
@@ -55443,7 +55443,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     Some(n) => n,
                     None => {
                         // A NULL count is unknown for every unit, and a nonnumeric count has
-                        // no fixed duration, so neither becomes one unit (TRA-87). A nonnumeric
+                        // no fixed duration, so neither becomes one unit. A nonnumeric
                         // calendar count still reaches the calendar error below. While a
                         // migration statement or a Multi-Raft log entry stamped below the apply
                         // level that adopts this check is applied, the earlier one-unit count is
@@ -57558,7 +57558,7 @@ fn format_ts_ns_iso_datetime(ts_ns: i64) -> String {
 /// exact only on a fixed-unit interval (no month part) and scales its nanoseconds with the same
 /// f64 rounding as a fractional standalone `INTERVAL n <unit>`. On a MONTH/QUARTER/YEAR
 /// interval it returns `None`, so evaluation reaches the calendar INTERVAL error instead of
-/// truncating the multiplier to a whole number of months (`TRA-268`).
+/// truncating the multiplier to a whole number of months.
 ///
 /// While a migration statement, or a Multi-Raft log entry stamped below the apply level that
 /// adopts exact multipliers, is applied, the multiplier keeps the earlier whole-number scaling,
@@ -57599,7 +57599,7 @@ fn extract_calendar_interval_runtime(
 
 /// Evaluate a runtime interval operand, resolving its counts, units, and multipliers with
 /// `eval`. Row evaluation passes `eval_expr`; grouped and distributed evaluators pass their own
-/// evaluator so an aggregate count (`INTERVAL(max(k), 'month')`) resolves per group (`TRA-87`).
+/// evaluator so an aggregate count (`INTERVAL(max(k), 'month')`) resolves per group.
 fn extract_calendar_interval_with<F: FnMut(&Expr) -> JsonValue>(
     e: &Expr,
     eval: &mut F,
@@ -57715,7 +57715,7 @@ fn collect_interval_operands<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 /// `date ± interval` (or `interval + date`) with both operands kept as expressions until the
-/// row, group, or distributed evaluator has resolved them (`TRA-87`). A calendar interval has
+/// row, group, or distributed evaluator has resolved them. A calendar interval has
 /// no standalone nanosecond value, so evaluating the two sides separately and adding them
 /// loses the calendar math; grouped projections, `HAVING`, and the coordinator's
 /// post-aggregation and derived-table evaluators apply the exact shift through this instead.
@@ -57880,7 +57880,7 @@ fn parse_iso_date_ymd(s: &str) -> Option<(i64, u32, u32)> {
 /// Value of a typed `DATE '...'` (`DATE_LIT`) or `TIMESTAMP '...'` (`TIMESTAMP_LIT`) literal.
 /// Row evaluation and the coordinator's post-aggregation and derived-table evaluators share it,
 /// so `HAVING max(d) + INTERVAL 1 MONTH = DATE '2024-02-29'` compares the same value on a
-/// single node and after a distributed merge (`TRA-87`).
+/// single node and after a distributed merge.
 pub(crate) fn eval_time_literal(name: &str, value: JsonValue) -> JsonValue {
     const DAY_NS: i64 = 86_400_000_000_000;
     let timestamp = name == "TIMESTAMP_LIT";
@@ -58203,7 +58203,7 @@ fn is_valid_uuid_str(s: &str) -> bool {
 
 /// Find non-overlapping regex matches (returning first capture group if present, else full match)
 /// using the PikeVM `LinearRegex` engine — leftmost-greedy/lazy capture semantics, no
-/// backtracking, zero extra crates (`TRA-182`). Each match is one `find_captures_from` call that
+/// backtracking, zero extra crates. Each match is one `find_captures_from` call that
 /// re-collects the rest of `haystack`, so collecting `k` matches costs `O(k * len(haystack))`.
 ///
 /// Like `regex::Regex::captures_iter`, an empty match at the exact end of the previous match is
@@ -60454,7 +60454,7 @@ fn validate_expr_functions(expr: &Expr) -> Result<()> {
     validate_expr_functions_ex(expr, false)
 }
 
-/// Validate functions used in a standalone custom-table `TTL ... DELETE WHERE` expression (`TRA-9`).
+/// Validate functions used in a standalone custom-table `TTL... DELETE WHERE` expression.
 /// Calls the engine's canonical unknown-function validator (`validate_expr_functions`) and additionally
 /// rejects dictionary (`dict*`), aggregate, window, and query-context-dependent functions that cannot
 /// evaluate against a standalone row during compaction.
@@ -62266,7 +62266,7 @@ impl ExactSumAcc {
     }
 }
 
-/// Scale an untyped integer Unix timestamp to nanoseconds (`TRA-10`):
+/// Scale an untyped integer Unix timestamp to nanoseconds:
 /// - `0` -> `0` ns (1970-01-01)
 /// - `0 < |v| < 1e10` -> Unix seconds (`v * 1e9`)
 /// - `1e10 <= |v| < 1e13` -> Unix milliseconds (`v * 1e6`)
@@ -62369,7 +62369,7 @@ fn expr_returns_unix_ns_for_eval(expr: &Expr, legacy: bool) -> bool {
         ))
 }
 
-/// Parse a timestamp expression for `DATE_TRUNC` and `EXTRACT` (`TRA-10`):
+/// Parse a timestamp expression for `DATE_TRUNC` and `EXTRACT`:
 /// - `DateTime64(9)` schema columns and explicit nanosecond expressions (`start_ns`, `end_ns`,
 ///   `created_ns`, `timestamp_ns`, `fromUnixTimestamp*`, `DATE_TRUNC`, etc.) are ALWAYS treated
 ///   as raw Unix nanoseconds without rescaling.
@@ -62754,11 +62754,11 @@ fn clickhouse_int_type_name(i: i64) -> &'static str {
     }
 }
 
-/// Zero-alloc fast path for ClickBench `Q28`'s exact domain extraction regex:
+/// Zero-alloc fast path for columnar 's exact domain extraction regex:
 /// Fast domain extractor matching URL-domain extraction regexes equivalent to
-/// `^https?://(?:www\.)?([^/]+)/.*$` with `\1`, `$1`, or `${1}` (`TRA-98`).
+/// `^https?://(?:www\.)?([^/]+)/.*$` with `\1`, `$1`, or `${1}`.
 #[inline]
-fn extract_clickbench_url_domain(s: &str) -> Option<&str> {
+fn extract_url_domain_str(s: &str) -> Option<&str> {
     let dom = crate::query::regex::extract_url_domain_bytes(s.as_bytes())?;
     std::str::from_utf8(dom).ok()
 }
@@ -62934,7 +62934,7 @@ fn eval_regexp_replace_checked(
         return None;
     }
     if crate::query::regex::is_url_domain_extract_pattern(pattern, replacement, ci) {
-        let dom = extract_clickbench_url_domain(text).unwrap_or(text);
+        let dom = extract_url_domain_str(text).unwrap_or(text);
         if !dom.is_empty() && !ctx.reserve_eval_memory(dom.len()) {
             return None;
         }
@@ -63054,7 +63054,7 @@ pub(crate) fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
 
 /// Fixed nanosecond step ONLY for constant-width epoch-aligned units (`<= day`).
 /// Calendar units (`week` Monday-start, `month`, `quarter`, `year`) return `None` so callers
-/// always route through calendar-exact [`trunc_ns_by_unit_checked`] (`TRA-10`).
+/// always route through calendar-exact [`trunc_ns_by_unit_checked`].
 #[inline]
 fn trunc_ns_fixed_step(unit: &str) -> Option<i64> {
     match unit {
@@ -63073,7 +63073,7 @@ fn trunc_ns_fixed_step(unit: &str) -> Option<i64> {
 
 /// Calendar-exact timestamp truncation for `DATE_TRUNC` and `toStartOf*` across all paths
 /// (scalar eval, custom tables, and vectorized span `GROUP BY`). Fails closed with
-/// `InvalidArgument` on unknown units (`TRA-10`).
+/// `InvalidArgument` on unknown units.
 #[inline]
 /// Validate ClickHouse `toStartOfWeek(t[, mode[, tz]])` / `toLastDayOfWeek(t[, mode[, tz]])`
 /// arguments. Returns `Ok(true)` for Monday-start modes (odd modes 1, 3, 5, 7, 9) and `Ok(false)`
@@ -63531,7 +63531,7 @@ fn row_matches_phrase(row: &RowMap, phrase: &str) -> bool {
 
 /// Single-document fallback BM25 scorer (used only when no table corpus is present, e.g. scalar
 /// literal `SELECT BM25_SCORE('hello world', 'hello')`). Uses standard Okapi BM25 (`N=1, df=1`)
-/// with no synthetic phrase or all-terms multipliers (`TRA-28`).
+/// with no synthetic phrase or all-terms multipliers.
 fn bm25_score_tokens(doc_toks: &[String], query_toks: &[String], k1: f64, b: f64) -> f64 {
     if doc_toks.is_empty() || query_toks.is_empty() {
         return 0.0;
@@ -63578,7 +63578,7 @@ fn compute_row_bm25_score(row: &RowMap, query: &str, k1: f64, b: f64) -> f64 {
 }
 
 /// Call `f` with each input text of a span row, as `accumulate_span_bm25` reads the span
-/// (`TRA-239`). A string `input` attribute replaces the messages in `input_text`
+/// . A string `input` attribute replaces the messages in `input_text`
 /// (`Span::input_text`), and the attribute walk already tokenises it, so the message contents
 /// come from [`SPAN_ROW_INPUT_MESSAGES`] instead. Otherwise `input_text` is the messages.
 fn for_each_span_row_bm25_input(row: &RowMap, mut f: impl FnMut(&str)) {
@@ -63605,7 +63605,7 @@ fn for_each_span_row_bm25_input(row: &RowMap, mut f: impl FnMut(&str)) {
     }
 }
 
-/// Extract tokens from `row` for Okapi BM25 scoring (`TRA-28`).
+/// Extract tokens from `row` for Okapi BM25 scoring.
 ///
 /// - When `col_lower` is `Some(c)`: tokenizes `format_cell(row[c])` via `fulltext::tokenize`.
 /// - When `col_lower` is `None` on a Span row: extracts the same 9 span text fields, the input
@@ -63742,7 +63742,7 @@ pub(crate) fn stmt_has_bm25_call(stmt: &SelectStmt) -> bool {
 /// default k1/b, and only for the rows they return. Any other BM25 call (a
 /// different query or column, tuned k1/b, or any call inside WHERE) would
 /// fall back to single-document statistics there, so such statements must
-/// take the generic path, which builds corpus statistics first (`TRA-28`).
+/// take the generic path, which builds corpus statistics first.
 fn topk_serves_bm25_calls(stmt: &SelectStmt, spec: &HybridOrderSpec) -> bool {
     let ranked_col = spec
         .bm25_column
@@ -63797,7 +63797,7 @@ fn topk_serves_bm25_calls(stmt: &SelectStmt, spec: &HybridOrderSpec) -> bool {
 /// would count as the term `timeout`. No top-k plan takes such a call
 /// (`topk_serves_bm25_calls` sends every call with k1/b arguments to the
 /// generic path). So refuse only operators combined with non-default k1/b,
-/// rather than return plain-text scores for them (`TRA-28`).
+/// rather than return plain-text scores for them.
 fn reject_span_bm25_operators_with_tuned_params(stmt: &SelectStmt) -> Result<()> {
     let mut offending: Option<(String, String)> = None;
     let mut bad_operand: Option<DbError> = None;
@@ -63807,7 +63807,7 @@ fn reject_span_bm25_operators_with_tuned_params(stmt: &SelectStmt) -> Result<()>
                 return;
             }
             // Operands the shared parser cannot apply (a bare `-`, an empty prefix) are refused
-            // on every path, as the top-k plans and `MATCHES` already do (`TRA-368`).
+            // on every path, as the top-k plans and `MATCHES` already do.
             if bad_operand.is_none() {
                 // The query is `args[1]` when it is a string (`(col_or_text, 'q', ..)`),
                 // otherwise `args[0]` (`('q')`, `('q', k1, b)`), as `eval_bm25_func` reads it.
@@ -63893,7 +63893,7 @@ fn bm25_param_arg_is_default(arg: &Expr, default: f64, max: f64) -> bool {
 
 type SpanBm25CallSpec = (Option<String>, Option<Expr>, String);
 
-/// Corpus statistics per `(target key, query)` of the span `BM25_SCORE` calls (`TRA-28`).
+/// Corpus statistics per `(target key, query)` of the span `BM25_SCORE` calls.
 type SpanBm25StatsMap = HashMap<(Option<String>, String), SpanBm25CorpusStats>;
 
 /// The statistics key, the text argument and the query of one `BM25_SCORE` call: `(None, None,
@@ -64192,7 +64192,7 @@ fn bm25_row_has_column(row: &RowMap, name: &str) -> bool {
 
 /// `BM25_SCORE` corpus statistics over the rows of `FROM spans` that the caller can see, built
 /// before a JOIN, ARRAY JOIN or SAMPLE changes the row set and before the left-only `WHERE`
-/// prefilter, so `N`, `df` and `avgdl` are the same as without those clauses (`TRA-28`).
+/// prefilter, so `N`, `df` and `avgdl` are the same as without those clauses.
 ///
 /// Only calls whose text comes from the `FROM` span rows are built here: the column-less form,
 /// and a column or expression whose every column is not qualified by a joined table and is
@@ -64271,7 +64271,7 @@ fn build_from_span_bm25_stats(
 }
 
 /// Okapi BM25 corpus statistics (`N`, `df` per query term, `avgdl`, and exact operator-query
-/// scores) for each `(target, query)` of `calls`, over `source_rows` (`TRA-28`).
+/// scores) for each `(target, query)` of `calls`, over `source_rows`.
 fn span_bm25_corpus_stats(
     calls: Vec<SpanBm25CallSpec>,
     source_rows: &[RowMap],
@@ -64446,8 +64446,8 @@ fn row_matches_fuzzy(row: &RowMap, needle: &str, max_dist_opt: Option<usize>) ->
 }
 
 /// Exact case-sensitive O(|pattern|)-space SQL `LIKE` matching with optional escape character
-/// (`Some('\\')` under ClickHouse dialect so `\%`, `\_`, `\\` match literals — `TRA-21`).
-/// Escaped patterns use the shared matcher in `codec::like` (`TRA-118`).
+/// (`Some('\\')` under ClickHouse dialect so `\%`, `\_`, `\\` match literals).
+/// Escaped patterns use the shared matcher in `codec::like`.
 pub(crate) fn sql_like_cs_with_escape(text: &str, pattern: &str, escape: Option<char>) -> bool {
     if escape.is_some_and(|esc| pattern.contains(esc)) {
         return crate::codec::like::sql_like_match_with_escape(text, pattern, false, escape);
@@ -64457,7 +64457,7 @@ pub(crate) fn sql_like_cs_with_escape(text: &str, pattern: &str, escape: Option<
 
 /// Exact case-insensitive O(|pattern|)-space SQL `ILIKE` matching with optional escape character.
 /// The escape is resolved on the raw pattern before case folding, so `ILIKE 'AX_B' ESCAPE 'X'`
-/// keeps `X` as the escape (`TRA-118`).
+/// keeps `X` as the escape.
 pub(crate) fn sql_like_with_escape(text: &str, pattern: &str, escape: Option<char>) -> bool {
     if escape.is_some_and(|esc| pattern.contains(esc)) {
         return crate::codec::like::sql_like_match_with_escape(text, pattern, true, escape);
@@ -68246,7 +68246,7 @@ pub(crate) fn json_is_non_null_falsy(v: &JsonValue) -> bool {
     !matches!(v, JsonValue::Null) && !json_truthy(v)
 }
 
-/// Shared SQL 3-Valued Logic (3VL) `AND` evaluator (`TRA-87`): any non-NULL falsy operand
+/// Shared SQL 3-Valued Logic (3VL) `AND` evaluator: any non-NULL falsy operand
 /// (`Bool(false)`, `Int(0)`, `Float(0.0)`, etc.) dominates `NULL` and yields `Bool(false)`;
 /// otherwise any `NULL` yields `Null`; otherwise both operands are truthy (`Bool(true)`).
 #[inline]
@@ -68261,7 +68261,7 @@ pub(crate) fn eval_3vl_and(lv: &JsonValue, rv: &JsonValue) -> JsonValue {
 }
 
 /// Grouped `date ± INTERVAL` (`max(d) + INTERVAL 1 MONTH`, `max(d) + INTERVAL(max(k), 'month')`)
-/// keeps the exact calendar shift of the single-row path (`TRA-87`): the date and the interval's
+/// keeps the exact calendar shift of the single-row path: the date and the interval's
 /// counts are resolved with the grouped evaluator, and the interval is never evaluated as a
 /// standalone value (a calendar unit has none). `Ok(None)` keeps the ordinary arithmetic path,
 /// which reports the calendar INTERVAL error when the interval has no exact value. A date value
@@ -68304,7 +68304,7 @@ fn eval_agg_interval_shift(
     Ok(Some(eval_arithmetic(&lv, op, &rv)))
 }
 
-/// Shared SQL 3VL `OR` evaluator (`TRA-87`), used on a single node and by the cluster
+/// Shared SQL 3VL `OR` evaluator, used on a single node and by the cluster
 /// coordinator. A true Boolean or nonzero numeric flag dominates `NULL` and yields
 /// `Bool(true)`; otherwise any `NULL` yields `Null`; otherwise `Bool(false)`. `right` is only
 /// evaluated when `left` is not already true.
@@ -71435,7 +71435,7 @@ fn eval_order_key(
 /// needle prunes only segments where `!seg.zonemap.has_upper_case_expansion`, so ASCII segments
 /// keep full `.tidx` speed. Segments with `ß`, `ﬁ`, `ı`, `ſ` use a required ASCII fragment
 /// ([`upper_fst_literal`]) or are scanned, so they never drop rows.
-/// A case mapping nested UNDER `UPPER` is never unwrapped (TRA-81): `UPPER(LOWER(x))` maps `ẞ`
+/// A case mapping nested UNDER `UPPER` is never unwrapped: `UPPER(LOWER(x))` maps `ẞ`
 /// (whose own uppercase does not expand, so its segment is not flagged) to `ß` and then to `SS`.
 fn unwrap_fst_target(expr: &Expr) -> (&Expr, bool) {
     match expr {
@@ -72004,7 +72004,7 @@ fn eval_fst_plan_on_segment_partitioned(
 
         for branch in clause {
             // An `UPPER()` needle on a segment with case-expanding text keeps only its required
-            // ASCII fragment; a branch left with no needle cannot narrow this segment (TRA-81).
+            // ASCII fragment; a branch left with no needle cannot narrow this segment.
             let Some(needle_refs) = fst_branch_needles_for_segment(seg, branch) else {
                 clause_sound = false;
                 break;
@@ -72071,7 +72071,7 @@ fn eval_fst_plan_on_segment_partitioned_with_verified(
     }
     // Single-needle fast path: coalesce trigram dictionary + postings with exact-word dictionary +
     // postings into ONE `.tidx` pass (eliminates the second `.tidx` lookup on `SEARCH_TEXT` &
-    // `ANY_ATTR_CONTAINS` while keeping 100% mathematical substring soundness!).
+    // `ANY_ATTR_CONTAINS` while keeping exact substring soundness).
     if fst_plan.clauses.len() == 1
         && fst_plan.clauses[0].len() == 1
         && fst_plan.clauses[0][0].len() == 1
@@ -72079,7 +72079,7 @@ fn eval_fst_plan_on_segment_partitioned_with_verified(
         let (needle, scope, via_upper) = &fst_plan.clauses[0][0][0];
         let needle: &str = if *via_upper && seg.zonemap.has_upper_case_expansion {
             // Narrow to an ASCII fragment that survives Unicode case conversion, or scan the
-            // segment when none remains (e.g. `STRASSE`). Its rows stay candidates (TRA-81).
+            // segment when none remains (e.g. `STRASSE`). Its rows stay candidates.
             let Some(piece) = upper_fst_literal(needle) else {
                 return Ok(None);
             };
@@ -72466,7 +72466,7 @@ fn extract_streaming_text_pred(conjuncts: &[&Expr]) -> Option<StreamingTextPred>
             }
             // `PositionCiOr` matches the stored text, so an `UPPER()` target (`ß` -> `SS`,
             // `ı` -> `I`) stays on the row path. On case-expanding segments its `.tidx`
-            // candidates come from an ASCII fragment and still need that check (TRA-81).
+            // candidates come from an ASCII fragment and still need that check.
             let (Expr::Column(c), false) = unwrap_fst_target(target) else {
                 return None;
             };
@@ -72554,7 +72554,7 @@ fn is_wan_provenance_pass0_unsafe(seg: &ColumnarSegment, w_low: &str) -> bool {
     )
 }
 
-/// Compute 100% mathematically verified Pass-0 `.tidx` row IDs for `pred` on `seg` (zero Merkle I/O!).
+/// Compute soundly verified Pass-0 `.tidx` row IDs for `pred` on `seg` (zero Merkle I/O!).
 /// Every returned `row_idx: u32` is live (`.tdv`-filtered), sorted ascending, and guaranteed to
 /// satisfy `pred` without reading `.tpak` payloads!
 fn seg_pass0_verified_rows_for_streaming_pred(
@@ -75215,7 +75215,7 @@ fn try_custom_table_fast_agg(
         return Ok(None);
     }
 
-    // Optional post-aggregation `HAVING` rewrite (ClickBench `Q27`, `Q28`!).
+    // Optional post-aggregation `HAVING` rewrite.
     // Rewrites group keys, output aliases, and aggregate calls into synthetic `__fg_i`/`__fa_j`
     // column references evaluated over aggregated group rows BEFORE `ORDER BY` + `LIMIT`!
     #[allow(clippy::too_many_arguments)]
@@ -75439,7 +75439,7 @@ fn try_custom_table_fast_agg(
         }
     };
 
-    // Ultra-fast O(1) metadata path for unfiltered `SELECT COUNT(*) FROM <table>`!
+    // Fast O(1) metadata path for unfiltered `SELECT COUNT(*) FROM <table>`!
     if ct_preds.is_empty()
         && group_keys.is_empty()
         && having_rw.is_none()
@@ -75531,7 +75531,7 @@ fn try_custom_table_fast_agg(
         order_col_indices.push((pos, ob.desc, ob.nulls_first));
     }
 
-    // Optional pushed-down `CtAggHaving` (`HAVING agg_expr <cmp> const_num`, e.g. TPC-H Q18
+    // Optional pushed-down `CtAggHaving` (`HAVING agg_expr <cmp> const_num`, e.g. relational
     // `GROUP BY l_orderkey HAVING sum(l_quantity) > 300`) evaluated inside each parallel radix
     // partition BEFORE `JsonValue` materialization and Top-K pruning!
     let ct_having_opt: Option<crate::storage::custom_tables::CtAggHaving> =
@@ -75589,7 +75589,7 @@ fn try_custom_table_fast_agg(
         };
 
     // Do NOT push down Top-K truncation before unpushed `HAVING` filters or when explicit
-    // `NULLS FIRST/LAST` is requested; raise Top-K limit cap to `65_536` (ClickBench `Q41`!).
+    // `NULLS FIRST/LAST` is requested; raise Top-K limit cap to `65_536`.
     let has_explicit_nulls_order = order_col_indices.iter().any(|&(_, _, nf)| nf.is_some());
     let parse_fa_idx_local = |e: &Expr| -> Option<usize> {
         if let Expr::Column(c) = e
@@ -75665,7 +75665,7 @@ fn try_custom_table_fast_agg(
                             && let Some(a_idx) = parse_fa_idx_local(&args[0]) =>
                     {
                         // `us * 1000` is strictly monotone on Int64 (and preserves NULL) ->
-                        // exact Top-K pushdown for `JSONBench Q4`!
+                        // exact Top-K pushdown for `JSON analytical !
                         order_by.push(crate::storage::custom_tables::CtAggOrderKey {
                             is_group_key: false,
                             index: a_idx,
@@ -75729,7 +75729,7 @@ fn try_custom_table_fast_agg(
 
     // V4 `HAVING` pushdown pruning hint: recognize simple numeric aggregate comparisons like
     // `HAVING COUNT(*) > 100000` (including flipped `100000 < COUNT(*)` and conjunctive `AND`
-    // branches) so storage engines (`Q28` Shape E) can prune non-qualifying groups BEFORE
+    // branches) so storage engines ( Shape E) can prune non-qualifying groups BEFORE
     // `JsonValue` allocation! Exact `having_rw` ALWAYS runs below when `!having_pushed_down`.
     fn extract_having_hint(expr: &Expr) -> Option<crate::storage::custom_tables::CtAggHaving> {
         use crate::storage::custom_tables::{CtAggHaving, CtHavingCmpOp};
@@ -76163,7 +76163,7 @@ fn try_custom_table_fast_agg(
     }
 
     if ordered_and_sliced_early || !fd_eliminated.is_empty() {
-        crate::storage::custom_tables::note_ct_sota_fast_path_hit();
+        crate::storage::custom_tables::note_columnar_accel_hit();
     }
 
     let mut rows: Vec<Vec<JsonValue>> = Vec::with_capacity(groups.len());
@@ -76411,7 +76411,7 @@ fn try_custom_table_fast_agg(
 }
 
 /// Zero-`RowMap` `.ctseg` fast path for single-table `GROUP BY SUBSTRING(str_col, start, len)`
-/// with `COUNT(*)`, `COUNT(col)`, `SUM(num_col)`, `AVG(num_col)` (e.g. TPC-H `Q22` outer query!).
+/// with `COUNT(*)`, `COUNT(col)`, `SUM(num_col)`, `AVG(num_col)` (e.g. relational outer query!).
 /// Streams filtered `.ctseg` tiles in parallel via `scan_segment_tiles_for_join` with ZERO `RowMap`s.
 #[allow(clippy::too_many_arguments)]
 fn try_execute_ctseg_substr_group_agg(
@@ -77517,7 +77517,7 @@ impl VjLit {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VjGroupExpr {
     Col(VjColRef),
-    /// 3-cycle ASCII 4-byte `'YYYY'` parse for `EXTRACT(YEAR FROM col)` (`Q07, Q08, Q09`).
+    /// 3-cycle ASCII 4-byte `'YYYY'` parse for `EXTRACT(YEAR FROM col)`.
     ExtractYear(VjColRef),
 }
 
@@ -77713,20 +77713,20 @@ enum VjBoolExpr {
         code_res: Vec<u8>,
         null_res: u8,
     },
-    /// Decorrelated Pattern 3 `[NOT] EXISTS (inner.k = outer.k AND inner.v <> outer.v)` (`Q21`!).
+    /// Decorrelated Pattern 3 `[NOT] EXISTS (inner.k = outer.k AND inner.v <> outer.v)`.
     CorrNeExists {
         k_col: VjColRef,
         v_col: VjColRef,
         table: Arc<FastHashMap<i64, (i64, i64)>>,
         negated: bool,
     },
-    /// Decorrelated Pattern 2/3 integer set membership (`Q04`, `Q21`, `Q22`!).
+    /// Decorrelated Pattern 2/3 integer set membership.
     CorrIntSetMatch {
         col: VjColRef,
         set: Arc<HashSet<i64, FastBuildHasher>>,
         negated: bool,
     },
-    /// Decorrelated Pattern 1 scalar lookup comparison (`Q17`: `l_quantity < __CORR_SCALAR_LOOKUP(0, p_partkey)`!).
+    /// Decorrelated Pattern 1 scalar lookup comparison ( `l_quantity < __CORR_SCALAR_LOOKUP(0, p_partkey)`!).
     CmpColCorrScalar {
         val_col: VjColRef,
         op: VjCmpOp,
@@ -77927,7 +77927,7 @@ impl VjHavingPred {
         self.eval_3vl(gkeys, aggs) == Some(true)
     }
 
-    /// Fast-path single `Agg(0) <op> Const(f64)` check for `S1-A` (`TPC-H Q11`!) BEFORE
+    /// Fast-path single `Agg(0) <op> Const(f64)` check for `S1-A` BEFORE
     /// materializing any group key `JsonValue`s!
     fn as_simple_agg0_f64_cmp(&self) -> Option<(VjCmpOp, f64)> {
         let VjHavingPred::Cmp { left, op, right, .. } = self else {
@@ -78850,23 +78850,23 @@ fn vj_cmp_streaming_cols(
 }
 
 /// Flattened, specialized numeric expression compiled once before the hot fact-table join loop,
-/// eliminating recursive `Box<VjNumExpr>` enum dispatch per row on TPC-H revenue/charge/CASE loops!
+/// eliminating recursive `Box<VjNumExpr>` enum dispatch per row on relational revenue/charge/CASE loops!
 enum VjFastNumExpr<'a> {
     Const(f64),
     Null,
     Col(VjColRef),
-    /// `price * (1.0 - discount)` (TPC-H Q01/Q03/Q05/Q06/Q07/Q08/Q09/Q10/Q14/Q19)
+    /// `price * (1.0 - discount)`
     Revenue {
         price: VjColRef,
         discount: VjColRef,
     },
-    /// `price * (1.0 - discount) * (1.0 + tax)` (TPC-H Q01)
+    /// `price * (1.0 - discount) * (1.0 + tax)`
     Charge {
         price: VjColRef,
         discount: VjColRef,
         tax: VjColRef,
     },
-    /// `price * (1.0 - discount) - cost * qty` (TPC-H Q09!)
+    /// `price * (1.0 - discount) - cost * qty`
     RevenueMinusCost {
         price: VjColRef,
         discount: VjColRef,
@@ -78881,7 +78881,7 @@ enum VjFastNumExpr<'a> {
         a: VjColRef,
         b: VjColRef,
     },
-    /// `CASE WHEN cond THEN then_expr ELSE else_val END` (TPC-H Q12/Q14)
+    /// `CASE WHEN cond THEN then_expr ELSE else_val END`
     CaseSingle {
         cond: &'a VjBoolExpr,
         then_expr: Box<VjFastNumExpr<'a>>,
@@ -79381,7 +79381,7 @@ impl VjNumExpr {
 
 #[derive(Clone)]
 enum VjIntDistinctAcc {
-    /// Inline compact vec for small distinct counts (`<= 32`, e.g. TPC-H `Q16` ~6.5/group!).
+    /// Inline compact vec for small distinct counts (`<= 32`, e.g. relational ~6.5/group!).
     Small(Vec<i64>),
     Large(HashSet<i64, FastBuildHasher>),
 }
@@ -80649,7 +80649,7 @@ impl VjGroupKey {
 }
 
 /// Compact 16-byte-per-slot open-addressed per-worker accumulator for high-cardinality `S1-A`
-/// (`65_536 < num_slots <= 2_000_000`, e.g. TPC-H `Q03` 1.46M orders & `Q10` 450K customers!).
+/// (`65_536 < num_slots <= 2_000_000`, e.g. relational 1.46M orders & 450K customers!).
 /// Only allocates memory proportional to slots ACTUALLY touched by this worker (L2/L3 friendly!).
 struct FlatSlotSumMap {
     /// `slot_plus1 == 0` is empty; `any != 0` iff at least one non-NULL numeric value was added.
@@ -80781,7 +80781,7 @@ enum CtJoinLookup {
         rows: Vec<u32>,
     },
     /// Direct-indexed composite CSR bucket array for unique `(k1, k2) -> val` when `k1` is dense
-    /// (`Q09` `partsupp(ps_partkey, ps_suppkey)` -> ~4 entries in 1 cache line, ZERO hashing!).
+    /// ( `partsupp(ps_partkey, ps_suppkey)` -> ~4 entries in 1 cache line, ZERO hashing!).
     DensePairUnique {
         min1: i64,
         starts: Vec<u32>,
@@ -81274,7 +81274,7 @@ impl CtJoinLookup {
                 mask: 0,
             };
         }
-        // Direct-Indexed Composite CSR Bucket Array (`Q09` `partsupp(ps_partkey, ps_suppkey)`!):
+        // Direct-Indexed Composite CSR Bucket Array ( `partsupp(ps_partkey, ps_suppkey)`!):
         // when `k1` has bounded dense span (`<= 4M`) and small bucket fan-out (`max_bucket <= 32`),
         // store all `(k2, val)` entries per `k1` contiguously -> 4-element linear scan in ONE
         // cache line, ZERO hashing!
@@ -82508,7 +82508,7 @@ impl VjCompactSlotAssigner {
     }
 }
 
-/// Late Dimension Materialization descriptor (`Q10` and general PK-FD Top-K queries!):
+/// Late Dimension Materialization descriptor ( and general PK-FD Top-K queries!):
 /// defers loading heavy non-filter/non-sort payload columns (e.g. `c_name, c_address, c_phone,
 /// c_comment`) on a unique-PK dimension `dim_rel` until AFTER Top-K selects ONLY the K winning PKs!
 struct DeferredDimFetch<'a> {
@@ -82662,14 +82662,14 @@ fn vj_agg_uses_col(a: &VjAggSpec, rel: usize, col: usize) -> bool {
 }
 
 /// Project Lightyear Wave L2b — Invention #10: Automatic Zone-Map-Detected Co-Partitioned
-/// L1/L2-Local Multi-Way Join Engine (`Q03, Q05, Q07, Q08, Q09, Q10, Q12`)!
+/// L1/L2-Local Multi-Way Join Engine!
 ///
 /// Triggered ONLY when `probe_rel` and one large direct child `copart_dim` have strictly disjoint
 /// integer segment zone-map ranges on their equi-join key (verified automatically via
 /// `segment_key_ranges` + `is_disjoint_key_partitioned`). Runs all `P` `(probe_seg, matching_c_segs)`
 /// shards in parallel across CPU cores with ZERO global `copart_dim` materialization, L1-resident
 /// shard-local `BitsetInt`, L2-resident `DirectU8`/`DirectU16`/`DenseUnique`, shard-local Top-K
-/// (`Q03`), and Late Dimension Materialization (`Q10`)!
+/// , and Late Dimension Materialization!
 #[inline(never)]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn try_execute_copart_ctseg_join_agg(
@@ -82915,7 +82915,7 @@ fn try_execute_copart_ctseg_join_agg(
     let single_probe_sum = agg_specs.len() == 1
         && matches!(agg_specs[0], VjAggSpec::SumExpr(ref e) if e.only_uses_rel(probe_rel));
 
-    // Detect functional-dependency PK dim inside `c_branch_rels` for Modes C1 (`Q03`) & C2 (`Q10`)!
+    // Detect functional-dependency PK dim inside `c_branch_rels` for Modes C1 & C2!
     let mut fd_pk_dim: Option<usize> = None;
     if sibling_branches.is_empty() && all_groups_on_dims && residuals_probe_only && single_probe_sum
     {
@@ -82947,7 +82947,7 @@ fn try_execute_copart_ctseg_join_agg(
     let shard_workers = ct_worker_count().min(shards.len()).max(1);
 
     // =========================================================================
-    // SHARD MODE C1: Co-Partitioned `GROUP BY copart_dim.pk` + Single Probe SUM (`Q03`!)
+    // SHARD MODE C1: Co-Partitioned `GROUP BY copart_dim.pk` + Single Probe SUM
     // Groups NEVER span shards -> shard-local dense array + shard-local Top-K (10 rows/shard)!
     // =========================================================================
     if fd_pk_dim == Some(copart_dim) && deferred_dim.is_none() {
@@ -83166,7 +83166,7 @@ fn try_execute_copart_ctseg_join_agg(
                         active_out.push((slot, v_opt));
                     }
                 }
-                // Shard-local Top-K truncation (`Q03`: keeps ONLY 10 rows per shard!)
+                // Shard-local Top-K truncation ( keeps ONLY 10 rows per shard!)
                 if can_direct_sort
                     && let Some(lim) = stmt_limit
                 {
@@ -83240,7 +83240,7 @@ fn try_execute_copart_ctseg_join_agg(
     }
 
     // =========================================================================
-    // SHARD MODE C2: Single-Branch Co-Partitioned Descendant PK GROUP BY + SUM (`Q10`!)
+    // SHARD MODE C2: Single-Branch Co-Partitioned Descendant PK GROUP BY + SUM
     // + Late Dimension Materialization (only decodes heavy strings for Top-20 winners!)
     // =========================================================================
     if let Some(d_pk) = fd_pk_dim
@@ -83254,7 +83254,7 @@ fn try_execute_copart_ctseg_join_agg(
             return Ok(Some((Vec::new(), true)));
         }
         let c_desc_ref = c_desc.as_slice();
-        // Precompute `d_pk`'s descendant row links ONCE globally (`customer -> nation` in Q10!).
+        // Precompute `d_pk`'s descendant row links ONCE globally (`customer -> nation` in).
         let mut d_desc: Vec<usize> = Vec::new();
         collect_desc_cp(d_pk, children, &mut d_desc);
 
@@ -83623,7 +83623,7 @@ fn try_execute_copart_ctseg_join_agg(
 
     // =========================================================================
     // SHARD MODE C3: General Multi-Branch / Multi-Agg Co-Partitioned Join
-    // Covers `Q05, Q07, Q08, Q09, Q12` (supports BOTH unique AND multi-match `copart_dim`!)
+    // Covers (supports BOTH unique AND multi-match `copart_dim`!)
     // Uses shard-local zero-hash L1 flat-array accumulation + `dict_bytes_year_lut` + 8-ahead prefetch!
     // =========================================================================
     let c_desc_ref = c_desc.as_slice();
@@ -83688,7 +83688,7 @@ fn try_execute_copart_ctseg_join_agg(
             shard_dims[copart_dim] = Some(&c_tbl);
 
             // Invention #2b: When `copart_dim` is ONLY used as a single bounded `ExtractYear` or
-            // `DictStr` group axis (`Q09` `orders.o_orderdate` -> 7 years!), fold the axis digit
+            // `DictStr` group axis ( `orders.o_orderdate` -> 7 years!), fold the axis digit
             // `0..radix-1` DIRECTLY as the `u32` payload in `c_int_pairs` -> `DirectU8` (`1B/key`,
             // 4x smaller than `DenseUnique`, fits in L2!) with ZERO secondary `c_tbl` lookup!
             enum DirectFoldSpec<'a> {
@@ -83855,7 +83855,7 @@ fn try_execute_copart_ctseg_join_agg(
             }
 
             // Build shard-local zero-hash L1 flat-array axes when all group exprs are bounded
-            // dim `DictStr` or `ExtractYear(DictStr)` (`Q05`, `Q08`, `Q09`!)!
+            // dim `DictStr` or `ExtractYear(DictStr)`!
             enum CpFlatAxis<'a> {
                 Dict {
                     rel: usize,
@@ -84651,7 +84651,7 @@ fn try_stream_probe_ctseg_join_rows(
 
     // =========================================================================
     // STREAMING MODE S1: Single-Branch Unique Chain + Dimension-Only GROUP BY
-    // (TPC-H Q03, Q10, Q11, Q16, Q18, and general star/chain PK-FK group-by joins!)
+    // (relational, and general star/chain PK-FK group-by joins!)
     // Collapses the entire dimension chain into ONE `probe_key -> group_slot`
     // lookup BEFORE streaming `probe_rel` tiles, with functional-dependency PK
     // slot assignment (ZERO String hashing/cloning!) and pre-materialization Top-K!
@@ -84857,7 +84857,7 @@ fn try_stream_probe_ctseg_join_rows(
             }
             let folded_lookup = CtJoinLookup::build_int_pairs(&key_to_slot_pairs);
 
-            // S1-A: Single probe-only `SUM(expr)` (`Q03`, `Q10`, `Q11`, `Q18`!) up to `2_000_000` slots!
+            // S1-A: Single probe-only `SUM(expr)` up to `2_000_000` slots!
             if num_slots <= MAX_S1_SLOTS
                 && agg_specs.len() == 1
                 && let VjAggSpec::SumExpr(ref sum_e) = agg_specs[0]
@@ -84982,7 +84982,7 @@ fn try_stream_probe_ctseg_join_rows(
                         }
                     }
                 } else {
-                    // High-cardinality S1-A (`65_536 < num_slots <= 2_000_000`, e.g. Q03 146K..1.46M!):
+                    // High-cardinality S1-A (`65_536 < num_slots <= 2_000_000` 146K..1.46M!):
                     // compact per-worker `FlatSlotSumMap` (16B/touched slot!) merged once!
                     let pool: Mutex<Vec<FlatSlotSumMap>> = Mutex::new(Vec::new());
                     let streamed = db.custom_tables().scan_segment_tiles_for_join(
@@ -85113,7 +85113,7 @@ fn try_stream_probe_ctseg_join_rows(
                     }
                 }
 
-                // Pre-materialization Top-K & sort (`Q03` LIMIT 10, `Q10` LIMIT 20, `Q11`, `Q18` LIMIT 100!):
+                // Pre-materialization Top-K & sort ( LIMIT 10 LIMIT 20 LIMIT 100!):
                 // NEVER allocates `JsonValue::String` for pruned groups!
                 let having_done = having_pred.is_none() || simple_having.is_some();
                 let can_direct_sort = having_done
@@ -85282,7 +85282,7 @@ fn try_stream_probe_ctseg_join_rows(
                 return Ok(Some((rows, false)));
             }
 
-            // S1-D: Single probe-only `COUNT(DISTINCT int_col)` (`TPC-H Q16`!) via flat CSR scatter!
+            // S1-D: Single probe-only `COUNT(DISTINCT int_col)` via flat CSR scatter!
             // Zero per-group HashSets during scan -> ~3ms for 118K partsupp rows & 18,314 groups!
             if num_slots <= MAX_S1_SLOTS
                 && agg_specs.len() == 1
@@ -85416,8 +85416,8 @@ fn try_stream_probe_ctseg_join_rows(
                         cursor[su] += 1;
                     }
                 }
-                // Parallel 16-core CSR distinct-count reduction with L1 stack fast-path (`len <= 8`
-                // covers TPC-H Q16's ~6.5 suppliers/group with zero heap sort overhead!).
+                // Parallel CSR distinct-count reduction with L1 stack fast-path (`len <= 8`
+                // covers small-fanout groups with zero heap sort overhead).
                 let dedup_workers = crate::storage::custom_tables::ct_worker_count()
                     .min(seen_words.div_ceil(16))
                     .max(1);
@@ -85469,7 +85469,7 @@ fn try_stream_probe_ctseg_join_rows(
                     }
                     merged
                 };
-                // Direct sort before String materialization (huge win for Q16's 18,314–27,840 groups!).
+                // Direct sort before String materialization (huge win for 's 18,314–27,840 groups!).
                 let can_direct_sort = having_pred.is_none()
                     && !order_col_indices.is_empty()
                     && order_col_indices.iter().all(|&(pos, _, nf)| {
@@ -85553,7 +85553,7 @@ fn try_stream_probe_ctseg_join_rows(
                     if let Some(lim) = stmt_limit {
                         active_out.truncate(lim);
                     }
-                    // Parallelize JsonValue row materialization for large output sets (e.g. Q16 27,840 rows!)
+                    // Parallelize JsonValue row materialization for large output sets ( 27,840 rows!)
                     let mat_workers = if active_out.len() >= 2048 {
                         crate::storage::custom_tables::ct_worker_count()
                             .min(active_out.len() / 1024)
@@ -85773,8 +85773,8 @@ fn try_stream_probe_ctseg_join_rows(
 
     // =========================================================================
     // STREAMING MODE S2: Multi-Branch Unique-Key Pre-Folded Streaming Probe!
-    // Covers TPC-H Q05 (6-way cyclic), Q07/Q08/Q09 (ExtractYear + composite 2-int
-    // partsupp PK!), Q12, Q14, Q19, Q21!
+    // Covers relational (6-way cyclic) (ExtractYear + composite 2-int
+    // partsupp PK!)
     // =========================================================================
     if deferred_dim.is_some() {
         return Ok(None);
@@ -85929,7 +85929,7 @@ fn try_stream_probe_ctseg_join_rows(
     // Probe most selective (smallest L1-resident) dimension branch FIRST!
     branches.sort_by_key(|b| b.est_active);
 
-    // S2-A: Ungrouped (`Q14`, `Q19`) -> pooled per-worker scalar accumulators!
+    // S2-A: Ungrouped -> pooled per-worker scalar accumulators!
     if effective_group_exprs.is_empty() {
         let pool: Mutex<Vec<(Vec<VjAcc>, Vec<usize>)>> = Mutex::new(Vec::new());
         let streamed = db.custom_tables().scan_segment_tiles_for_join(
@@ -86031,7 +86031,7 @@ fn try_stream_probe_ctseg_join_rows(
         return Ok(Some((vec![row], false)));
     }
 
-    // S2-B: Single `DictStr` dimension `VjGroupExpr::Col` (`Q05` `n.n_name`, `Q21` `s.s_name`!)
+    // S2-B: Single `DictStr` dimension `VjGroupExpr::Col` ( `n.n_name` `s.s_name`!)
     // -> flat vec indexed by dict code (ZERO hashing!).
     if effective_group_exprs.len() == 1
         && let VjGroupExpr::Col(gcol) = effective_group_exprs[0]
@@ -86170,7 +86170,7 @@ fn try_stream_probe_ctseg_join_rows(
     }
 
     // S2-C-Flat: Zero-hash L1 flat-array GROUP BY when all group expressions are bounded
-    // `DictStr` or `ExtractYear(DictStr)` on dimensions (`Q08` 2 slots, `Q09` 208 slots!):
+    // `DictStr` or `ExtractYear(DictStr)` on dimensions ( 2 slots 208 slots!):
     // uses `dict_bytes_year_lut` (1-cycle year lookup!) + 8-ahead `prefetch_l1`!
     {
         enum FlatDimGroupAxis<'a> {
@@ -86489,7 +86489,7 @@ fn try_stream_probe_ctseg_join_rows(
         }
     }
 
-    // S2-D: Single Probe Int64 Col `SUM(expr)` (`TPC-H Q11`: `GROUP BY ps_partkey`!)
+    // S2-D: Single Probe Int64 Col `SUM(expr)` (`relational `GROUP BY ps_partkey`!)
     // - Disjoint segments (`is_disjoint_key_partitioned` on copart `partsupp`): parallel per-shard
     //   L1/L2 flat `Vec<f64>` (`12.5K * 8B = 100 KiB`!), ZERO HashMap & ZERO cross-shard merge!
     // - Non-disjoint dense global span (`<= 2M` on non-copart `partsupp`): pooled `FlatSlotSumMap`
@@ -86524,7 +86524,7 @@ fn try_stream_probe_ctseg_join_rows(
                 .max(1);
             let ranges_ref = seg_ranges.as_slice();
             if let Some(fspec) = fused_total_spec {
-                // Zero-Allocation Fused Q11 Path: accumulate per-shard sums + shard total in pure
+                // Zero-Allocation Fused Path: accumulate per-shard sums + shard total in pure
                 // `f64` arrays across all cores, compute global `threshold = total_sum * scale`
                 // in nanoseconds, and materialize `Vec<JsonValue>` ONLY for surviving groups!
                 type FusedShardOut = (i64, Vec<f64>, Vec<u64>, Vec<u64>, f64, bool, bool, f64, bool);
@@ -87137,7 +87137,7 @@ fn try_stream_probe_ctseg_join_rows(
         .collect();
     let dim_year_luts_ref = dim_year_luts.as_slice();
 
-    // S2-C: General N-expression GROUP BY (`Q07`, `Q12`, and arbitrary multi-column shapes!)
+    // S2-C: General N-expression GROUP BY (and arbitrary multi-column shapes!)
     type StreamGroupMap = HashMap<Vec<VjGroupKey>, Vec<VjAcc>, FastBuildHasher>;
     type ProbeYearLutCache = Vec<(usize, usize, Option<Vec<i32>>)>;
     type StreamGroupBuf = (StreamGroupMap, Vec<usize>, Vec<VjGroupKey>, ProbeYearLutCache);
@@ -87323,7 +87323,7 @@ fn try_stream_probe_ctseg_join_rows(
     Ok(Some((rows, false)))
 }
 
-/// Vectorized `.ctidx`-driven `COUNT(DISTINCT a.key)` semi-join (`SearchBench Q84–Q92`):
+/// Vectorized `.ctidx`-driven `COUNT(DISTINCT a.key)` semi-join:
 /// builds a compact `CtCompactStrKeySet` (`u128` for strictly lowercase 32-char hex keys + exact
 /// `Box<[u8]>` fallback) on one side and probes the other via `.ctidx` + PGM + sparse tile decode
 /// with **0 bytes of `Body` read** and full RBAC / `check_owner_access` / `tenant_scope` / RLS
@@ -87764,7 +87764,7 @@ fn try_execute_ctseg_distinct_join_count(
         jc.final_modifier || matches!(b_schema.engine, CustomTableEngine::ReplacingMergeTree { .. });
 
     // Fix 5C: Single-Pass 16-Way Radix-Partitioned Parallel Self-Join when `t1 == t2` and same
-    // join key column (`Q84–Q92`) — reads `TraceId` AT MOST ONCE per segment over union active tiles!
+    // join key column — reads `TraceId` AT MOST ONCE per segment over union active tiles!
     let distinct_count = if from_actual == b_actual
         && a_key_def.name.eq_ignore_ascii_case(&b_key_def.name)
     {
@@ -88176,7 +88176,7 @@ fn try_execute_vectorized_ctseg_join_agg(
     };
 
     // 3. Parse GROUP BY expressions (supports Col including Float64 via `FloatBits`, AND
-    // `EXTRACT_PART("YEAR", col)` for TPC-H `Q07, Q08, Q09`!).
+    // `EXTRACT_PART("YEAR", col)` for relational).
     let mut group_exprs: Vec<VjGroupExpr> = Vec::new();
     let mut group_expr_meta: Vec<(usize, String, bool)> = Vec::new();
     for raw_ge in resolve_group_by_exprs(stmt) {
@@ -88671,7 +88671,7 @@ fn try_execute_vectorized_ctseg_join_agg(
     }
 
     // 5. Compile SELECT projections & optional HAVING into `VjPostAggExpr` + `VjAggSpec`
-    // (deduplicating identical aggregates between SELECT and HAVING, e.g. TPC-H Q11!).
+    // (deduplicating identical aggregates between SELECT and HAVING, e.g. relational).
     let mut agg_specs: Vec<VjAggSpec> = Vec::new();
     let mut agg_expr_keys: Vec<Expr> = Vec::new();
     let mut out_names: Vec<String> = Vec::with_capacity(stmt.projections.len());
@@ -89125,7 +89125,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         }
     }
 
-    // Fast non-aggregated column-projection mode (`Q02`, `Q20`, general INNER JOIN SELECT!):
+    // Fast non-aggregated column-projection mode (general INNER JOIN SELECT!):
     // unlocks zero-`RowMap` Yannakakis+ `BitsetInt` vectorized join execution for non-agg queries!
     let mut plain_proj_cols: Vec<VjColRef> = Vec::new();
     let mut plain_proj_meta: Vec<(usize, String)> = Vec::new();
@@ -89310,9 +89310,9 @@ fn try_execute_vectorized_ctseg_join_agg(
         all_conjuncts.extend(split_and_conjuncts_vec(w));
     }
 
-    // Extract single-table predicates per relation (sound even for cross-table DNF ORs like Q19!)
+    // Extract single-table predicates per relation (sound even for cross-table DNF ORs like)
     // AND refresh post-filter `est_rows` using ALL `ON` + `WHERE` filters so `probe_rel` picks
-    // the largest post-filter relation (fixing Q12 where filtered `lineitem` is 30K vs 1.5M `orders`!).
+    // the largest post-filter relation (fixing where filtered `lineitem` is 30K vs 1.5M `orders`!).
     let mut single_rel_preds: Vec<Vec<CtColPred>> = rels
         .iter()
         .map(|r| r.rls_preds.clone())
@@ -89400,7 +89400,7 @@ fn try_execute_vectorized_ctseg_join_agg(
     }
 
     // Pick probe root = largest post-filter `est_rows` (tie-break on `base_rows`) so filtered
-    // tables like Q12 `lineitem` (30K vs 1.5M unfiltered `orders`) become the build side and push
+    // tables like `lineitem` (30K vs 1.5M unfiltered `orders`) become the build side and push
     // `InIntSet`/`BloomInt` into `orders`, while unfiltered `lineitem` stays the probe root!
     let probe_rel = (0..n_rels)
         .max_by(|&a, &b| {
@@ -89413,7 +89413,7 @@ fn try_execute_vectorized_ctseg_join_agg(
     // Build spanning join tree rooted at `probe_rel` via Prim-style PK-first frontier expansion:
     // prioritize attaching each unvisited dimension `v` via any column in its primary/sort key
     // (`order_by.iter().any(...)`, fixing `orders` where `order_by = ["o_orderdate", "o_orderkey"]`!)
-    // and combine 2-column integer composite PK edges (`Q09`: `ps_partkey = l_partkey AND ps_suppkey = l_suppkey`)
+    // and combine 2-column integer composite PK edges ( `ps_partkey = l_partkey AND ps_suppkey = l_suppkey`)
     // into `VjJoinKey::PairInt` so `partsupp` stays 100% unique on Track 1!
     let mut visited = vec![false; n_rels];
     visited[probe_rel] = true;
@@ -89511,7 +89511,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         let v_cr1 = add_col_ref(v, v_col);
         tree_edge_conj.insert(conj_idx);
 
-        // Check for a 2nd distinct integer equi-join edge between the SAME `(u, v)` (`Q09 partsupp`)!
+        // Check for a 2nd distinct integer equi-join edge between the SAME `(u, v)` ( partsupp`)!
         let mut pair_edge: Option<(usize, &str, &str)> = None;
         if kind == 1 {
             for e2 in &eq_edges {
@@ -89546,7 +89546,7 @@ fn try_execute_vectorized_ctseg_join_agg(
 
     // Deduplicate all duplicate / transitively-implied equi-join edges already guaranteed by
     // `tree_edge_conj` (e.g. `ON` + `WHERE` copies promoted by `optimize_custom_inner_join_order`),
-    // while strictly keeping TRUE cycle edges (like Q05 `c_nationkey = s_nationkey`!) in `residual_preds`!
+    // while strictly keeping TRUE cycle edges (like `c_nationkey = s_nationkey`!) in `residual_preds`!
     let mut tree_uf: Vec<usize> = (0..eq_nodes.len()).collect();
     for e in &eq_edges {
         if tree_edge_conj.contains(&e.conj_idx)
@@ -89575,7 +89575,7 @@ fn try_execute_vectorized_ctseg_join_agg(
     }
 
     // Build residual predicates: every conjunct NOT already enforced by a tree equi-join edge OR
-    // a 100%-pushed single-table filter (including cyclic equi-join edges like Q05 `c_nationkey = s_nationkey`!).
+    // a 100%-pushed single-table filter (including cyclic equi-join edges like `c_nationkey = s_nationkey`!).
     let mut residual_preds: Vec<VjBoolExpr> = Vec::new();
     let mut per_rel_residual: Vec<Vec<VjBoolExpr>> = (0..n_rels).map(|_| Vec::new()).collect();
     for (ci, conj) in all_conjuncts.iter().enumerate() {
@@ -89797,7 +89797,7 @@ fn try_execute_vectorized_ctseg_join_agg(
     };
 
     // Seed `eq_int_sets` from any pre-pushed `InIntSet`/`BitsetInt` single-table predicates (e.g.
-    // Q21 `__CORR_INT_SET_MATCH(l1.l_orderkey)` or Q18 `o.o_orderkey IN (...)`) so every
+    // `__CORR_INT_SET_MATCH(l1.l_orderkey)` or `o.o_orderkey IN (...)`) so every
     // equi-joined table in the same equivalence class (e.g. `orders.o_orderkey`!) receives
     // semi-join pruning BEFORE Step 8!
     for (ri, preds) in single_rel_preds.iter().enumerate() {
@@ -89852,7 +89852,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         }
     }
 
-    // Yannakakis Top-Down Semi-Join Pre-Pass (e.g. TPC-H Q18 `orders(57) -> customer(150,000)`!):
+    // Yannakakis Top-Down Semi-Join Pre-Pass (e.g. relational `orders(57) -> customer(150,000)`!):
     // When a parent dimension `p` has a highly selective direct filter (`est_rows <= 10K` and
     // `< 25%` of `base_rows`) AND has a much larger child `c` (`est_rows[c] > 4 * est_rows[p]`),
     // pre-load `p` once into `tables_opt[p]` and push its distinct `c`-facing integer join keys
@@ -89971,8 +89971,8 @@ fn try_execute_vectorized_ctseg_join_agg(
         tables_opt[p] = Some(p_tbl);
     }
 
-    // 8a. Detect Zone-Map Co-Partitioned `(probe_rel, copart_dim)` shard pairing (`Q03, Q05,
-    // Q07, Q08, Q09, Q10, Q12`)! 100% automatic from integer segment zone maps, seamless fallback!
+    // 8a. Detect Zone-Map Co-Partitioned `(probe_rel, copart_dim)` shard pairing (
+    // )! 100% automatic from integer segment zone maps, seamless fallback!
     let mut copart_plan: Option<(usize, VjColRef, VjColRef, CopartShardList)> = None;
     if plain_proj_cols.is_empty() {
         let mut best_base_rows = 0usize;
@@ -90049,7 +90049,7 @@ fn try_execute_vectorized_ctseg_join_agg(
     }
     let copart_dim_opt: Option<usize> = copart_plan.as_ref().map(|p| p.0);
 
-    // 8b. Detect Late Dimension Materialization opportunity (`Q10` and general PK-FD Top-K queries!):
+    // 8b. Detect Late Dimension Materialization opportunity ( and general PK-FD Top-K queries!):
     // Defers loading heavy non-filter/non-sort payload columns on a unique-PK dimension until
     // AFTER Top-K selects ONLY the K winning PKs (e.g. 20 rows instead of 150K..1.5M rows!).
     struct DeferredPlanOwned {
@@ -91032,7 +91032,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         .all(|&u| lookups[u].as_ref().is_some_and(CtJoinLookup::is_unique));
 
     // =========================================================================
-    // NON-AGGREGATED VECTORIZED JOIN PROJECTION (`Q02`, `Q20`, general SELECT!)
+    // NON-AGGREGATED VECTORIZED JOIN PROJECTION (general SELECT!)
     // =========================================================================
     if !plain_proj_cols.is_empty() {
         if !all_dims_unique {
@@ -91886,7 +91886,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         let res_preds_ref = &residual_preds;
         let specs_ref = &agg_specs;
 
-        // J2-A: Ungrouped (`Q14`, `Q19`) -> flat per-worker scalar accumulators in registers!
+        // J2-A: Ungrouped -> flat per-worker scalar accumulators in registers!
         if effective_group_exprs.is_empty() {
             let partials: Vec<Vec<VjAcc>> =
                 crate::query::morsel::run_scoped_map(workers, workers, |wi| {
@@ -91949,7 +91949,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             return Ok(Some(finish_rows(vec![row])));
         }
 
-        // J2-B: Single `DictStr` GROUP BY column (`Q05` `n.n_name`, `Q12` `l.l_shipmode`!)
+        // J2-B: Single `DictStr` GROUP BY column ( `n.n_name` `l.l_shipmode`!)
         if effective_group_exprs.len() == 1
             && let VjGroupExpr::Col(gcol) = effective_group_exprs[0]
             && let CtTypedCol::DictStr {
@@ -92150,7 +92150,7 @@ fn try_execute_vectorized_ctseg_join_agg(
     // =========================================================================
     // MODE J3: General 1-to-Many Tree-DFS Parallel Probe!
     // Handles arbitrary duplicate/non-unique join keys across any star/chain
-    // (including Q12 where `orders` probes filtered `lineitem`!).
+    // (including where `orders` probes filtered `lineitem`!).
     // =========================================================================
     let mut dfs_order: Vec<usize> = Vec::with_capacity(n_rels - 1);
     fn preorder_dims(u: usize, probe_rel: usize, children: &[Vec<usize>], out: &mut Vec<usize>) {
@@ -92559,7 +92559,7 @@ enum CtLeftJoinCounts {
 }
 
 /// Core vectorized `.ctseg` `LEFT OUTER JOIN` per-left-key counter (shared by standalone
-/// `GROUP BY left.k, COUNT(right.c)` and fused outer `GROUP BY c_count` histogram like TPC-H Q13!).
+/// `GROUP BY left.k, COUNT(right.c)` and fused outer `GROUP BY c_count` histogram like relational).
 /// Enforces full RBAC, tenant-scope, and RLS on BOTH tables before scanning.
 fn compute_ctseg_left_join_key_counts(
     db: &TrajectDb,
@@ -93314,7 +93314,7 @@ fn compute_ctseg_left_join_key_counts(
 }
 
 /// Shape B: Zero-`RowMap` Fused `LEFT OUTER JOIN + GROUP BY left.k + outer GROUP BY c_count`
-/// distribution query (`TPC-H Q13`!).
+/// distribution query.
 fn try_execute_vectorized_ctseg_left_join_histogram(
     db: &TrajectDb,
     outer: &SelectStmt,
@@ -96895,7 +96895,7 @@ pub(crate) fn span_eval_context_for_dialect(clickhouse_dialect: bool) -> EvalCon
     }
 }
 
-/// Fallible span `WHERE` evaluator propagating runtime evaluation errors (`TRA-12`, `TRA-181`).
+/// Fallible span `WHERE` evaluator propagating runtime evaluation errors.
 pub(crate) fn eval_where_on_span_with_ctx_checked(
     expr: &Expr,
     sp: &Span,
@@ -97663,7 +97663,7 @@ fn is_vec_non_null_core_col(cl: &str) -> bool {
 }
 
 /// Arrays are stored whole under their parent key. An indexed path needs typed
-/// values, including in prefilters run before row hydration (TRA-289, TRA-361).
+/// values, including in prefilters run before row hydration.
 /// The per-segment Bloom exception list can be absent on wide segments.
 fn is_shredded_path(path: &str) -> bool {
     !crate::codec::json::path_may_index_array(path)
@@ -98763,7 +98763,7 @@ fn evaluate_trajectory_patterns_over_spans(
     Ok(())
 }
 
-/// Budget charged for the `MATCHES` / `SIMILAR TO` hit-set copy a `VecPred` makes (`TRA-337`):
+/// Budget charged for the `MATCHES` / `SIMILAR TO` hit-set copy a `VecPred` makes:
 /// the query context in `extras.qctx`. `None` while a replicated log entry is applied, so one
 /// node's memory budget cannot fail a committed entry on some replicas only.
 fn vec_pred_hit_set_budget(ctx: Option<&EvalContext>) -> Option<&QueryExecutionContext> {
@@ -100479,7 +100479,7 @@ fn eval_vec_pred_bitmask(
                     scol.eval_starts_with_mask(&pfx, *negated, &mut mask);
                 } else {
                     // DaMoN '26 compressed-domain `FsstPatternDfa` on FSST columns (0 B/row decompression!),
-                    // seamlessly handling Dict/DictRle/Dense with optional dialect escape char (`TRA-21`).
+                    // seamlessly handling Dict/DictRle/Dense with optional dialect escape char.
                     scol.eval_like_pattern_mask_with_escape(
                         pattern,
                         !*case_sensitive,
@@ -101011,14 +101011,14 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
 
 /// Hybrid Exact (`<= 2,048` samples) -> `DdSketch(0.01)` (~4 KiB O(1) RAM!) quantile accumulator.
 /// Used by approximate `quantile`/`quantileTDigest` aggregates on the vectorized spans path.
-/// `ExactUnbounded` is used by `PERCENTILE_DISC` (`TRA-57`), `quantileExact`/`quantilesExact`,
-/// and single-node `p25..p99`/`median` (`TRA-84`) so exact percentile functions NEVER degrade to
+/// `ExactUnbounded` is used by `PERCENTILE_DISC`, `quantileExact`/`quantilesExact`,
+/// and single-node `p25..p99`/`median` so exact percentile functions NEVER degrade to
 /// `DdSketch` regardless of group size, cross-segment merges, or disk spill.
 enum HybridQuantile {
     Exact(Vec<f64>),
     ExactUnbounded(Vec<f64>),
     /// Exact unbounded i64 multiset for integer-column `PERCENTILE_DISC` (`start_ns`, `end_ns`,
-    /// etc.) so values above 2^53 are never truncated by `as f64` (`TRA-57`).
+    /// etc.) so values above 2^53 are never truncated by `as f64`.
     ExactUnboundedInt(Vec<i64>),
     Sketch(crate::cluster::ddsketch::DdSketch),
 }
@@ -101921,7 +101921,7 @@ fn try_vectorized_span_aggregation(
                         col_mask.add(ColMask::DURATION_NS);
                     }
                     let unit_low = unit.to_ascii_lowercase();
-                    // Fail closed / decline unknown DATE_TRUNC units so row path raises InvalidArgument (TRA-10).
+                    // Fail closed / decline unknown DATE_TRUNC units so row path raises InvalidArgument.
                     if trunc_ns_by_unit_checked(0, &unit_low).is_err() {
                         return Ok(None);
                     }
@@ -103940,7 +103940,7 @@ fn try_vectorized_span_aggregation(
             return Ok(());
         }
 
-        // 0. O(1) METADATA-ONLY SHORT-CIRCUIT: ZERO disk reads, ZERO LZ4, <0.05ms over 1B+ rows!
+        // 0. O(1) METADATA-ONLY SHORT-CIRCUIT: ZERO disk reads, zero LZ4, <0.05ms over 1B+ rows!
         // Strictly guarded by `seg.deleted_row_count() == 0` so `.tdv`-deleted rows NEVER inflate O(1) KPIs,
         // and by `<= i64::MAX as u64` so values >= 2^63 use the same signed-cast comparison as the row path!
         let zm_signed_safe = seg.zonemap.max_start_ns <= i64::MAX as u64
@@ -104594,7 +104594,7 @@ fn try_vectorized_span_aggregation(
                 verified_owned = seg_pass0_verified_rows_for_streaming_pred(seg, st_p)?;
                 verified_owned.as_deref()
             };
-            // Ultra-fast zero-bitmask `SELECT count() FROM spans WHERE SEARCH_TEXT/ANY_ATTR_CONTAINS`
+            // Fast zero-bitmask `SELECT count() FROM spans WHERE SEARCH_TEXT/ANY_ATTR_CONTAINS`
             // when every candidate row is already 100% Pass-0 verified!
             if mask_opt.is_none()
                 && group_specs.is_empty()
@@ -105387,7 +105387,7 @@ fn try_vectorized_span_aggregation(
             update_row_accs_bound(accs, &leaf_bindings, proj, shredded, cond_masks, i)
         };
 
-        // 3. ULTRA-FAST UNGROUPED HARDWARE SIMD PATH
+        // 3. FAST UNGROUPED HARDWARE SIMD PATH
         if group_specs.is_empty() {
             let accs = local.entry(Vec::new()).or_insert_with(&make_accs);
             // One typed integer sample vector may feed several `PERCENTILE_DISC`
@@ -108630,7 +108630,7 @@ fn try_vectorized_span_aggregation(
 
             // Use direct L1-cache flat array ONLY for fixed-step units (`<= day`) when segment time
             // range spans `<= 4_096` buckets; calendar units (`week`/`month`/`quarter`/`year`) use
-            // exact calendar bucketing in `HashMap<i64>` below (`TRA-10`).
+            // exact calendar bucketing in `HashMap<i64>` below.
             let step_ns = fixed_step_ns.unwrap_or(0);
             let flat_bounds: Option<(i64, usize)> = if !is_end
                 && use_euclid
@@ -119345,7 +119345,7 @@ impl<'a> JoinMemTracker<'a> {
         Ok(())
     }
 
-    /// Record the in-memory join strategy taken (telemetry only, `TRA-217`).
+    /// Record the in-memory join strategy taken (telemetry only).
     #[inline]
     fn note_strategy(&self, strategy: &'static str) {
         if let Some(qc) = self.qctx {
@@ -120147,7 +120147,7 @@ fn execute_join(
                     .min(MAX_QUERY_WORKERS);
                 let morsel_join = ParallelMorselHashJoin::build(&build_hashes, threads);
                 mem.check()?;
-                // TRA-217: the probe checks cancel/deadline before every morsel and charges each
+                // the probe checks cancel/deadline before every morsel and charges each
                 // growth of its pair buffers to the query budget before allocating, so a hot-key
                 // fan-out fails with the budget error instead of growing uncharged.
                 let probe_reserved = AtomicUsize::new(0);
@@ -121335,8 +121335,8 @@ fn expr_all_cols_qualified(
 /// Selectivity-aware connected left-deep join planner for all-`INNER` joins over physical
 /// custom `.ctseg` tables with qualified column aliases.
 ///
-/// Chooses the smallest estimated post-filter relation as the root `FROM` (e.g., `part` in TPC-H
-/// Q19, `region` in Q05, filtered `lineitem` in Q12) and promotes cross-alias `WHERE a.k = b.k`
+/// Chooses the smallest estimated post-filter relation as the root `FROM` (e.g., `part` in relational
+/// , `region` in, filtered `lineitem` in) and promotes cross-alias `WHERE a.k = b.k`
 /// equi-join predicates into `ON` clauses so every downstream custom-table scan gets maximal
 /// `InIntSet`/`InStrSet` semi-join pruning.
 fn optimize_custom_inner_join_order(
@@ -121690,7 +121690,7 @@ fn optimize_custom_inner_join_order(
     }
 
     // Exact connected subset-DP join ordering for `n <= 10` (prevents many-to-many blowups
-    // such as joining `supplier` x `customer` on `nationkey` before `orders`/`lineitem` in TPC-H Q05!).
+    // such as joining `supplier` x `customer` on `nationkey` before `orders`/`lineitem` in relational).
     let mut dp_order: Option<Vec<usize>> = None;
     if n <= 10 {
         let num_masks = 1usize << n;
@@ -122795,7 +122795,7 @@ fn compute_window_columns(
             // the matching keys form one contiguous run that `partition_point` can find. String
             // keys sort as text ('10' < '9') while their bounds are numeric, and mixed-type or NaN
             // keys can break the order too; those partitions use the per-key scan below, which
-            // gives exactly the frames of the pre-TRA-267 full scan.
+            // gives exactly the frames of the pre full scan.
             let (ord_f64, nn_start, nn_end, nn_sorted): (Vec<Option<f64>>, usize, usize, bool) =
                 if has_numeric_range_offset {
                     let mut vals = Vec::with_capacity(n);
@@ -122942,7 +122942,7 @@ fn compute_window_columns(
 
                         if !nn_sorted {
                             // Keys out of numeric order: test every key by value, as the
-                            // pre-TRA-267 scan did. The per-row loop checks the query context
+                            // pre scan did. The per-row loop checks the query context
                             // before each of these O(n) scans.
                             let mut first_j: Option<usize> = None;
                             let mut last_j: Option<usize> = None;
@@ -124529,7 +124529,7 @@ pub fn extract_trace_entity_lookup(
         observe(sp);
     }
     for seg in &segments {
-        // TRA-80: trust a legacy segment's zonemap and trace Bloom only after its file CRC.
+        // trust a legacy segment's zonemap and trace Bloom only after its file CRC.
         seg.verify_legacy_crc_before_prune()?;
         if seg.live_row_count() == 0 {
             continue;
@@ -124582,7 +124582,7 @@ pub(crate) fn lookup_shuffle_source<'a>(
 
 /// Evaluate a boolean SQL expression over a single joined `RowMap` (used by distributed shuffle
 /// residual `ON` predicates), propagating any evaluation error instead of silently returning false
-/// (`TRA-10`, `TRA-12`).
+/// .
 pub(crate) fn eval_expr_bool_row_checked(
     expr: &Expr,
     row: &BTreeMap<String, JsonValue>,
@@ -127127,7 +127127,7 @@ pub fn is_read_only_sql_allow_parse_err(sql: &str) -> bool {
 /// Out-of-line read-only replica / read-only request SQL guard (`#[inline(never)]` keeps
 /// `execute_statement_with_ctx` stack frames tiny on 2 MiB debug stacks!). Rejects ALL DDL, DML,
 /// and mutating statements (including `EXPLAIN ANALYZE <write>`) with `DbError::PermissionDenied`
-/// when `db.is_read_only()` or `qctx.read_only_request` is `true` (`TRA-74`).
+/// when `db.is_read_only` or `qctx.read_only_request` is `true`.
 #[inline(never)]
 fn ensure_sql_writable_if_mutating(
     db: &TrajectDb,
@@ -127151,7 +127151,7 @@ fn ensure_sql_writable_if_mutating(
 /// Reject multi-statement transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`) on
 /// stateless per-request sessions (`HTTP /api/v1/query`, ClickHouse HTTP `/`, MCP
 /// `trajectdb_query_sql`, transaction-less Arrow Flight RPCs) so stateless callers can neither
-/// believe they hold a multi-request transaction nor lock out shared engine paths (`TRA-23`).
+/// believe they hold a multi-request transaction nor lock out shared engine paths.
 #[inline(never)]
 fn ensure_stateless_session_no_tx_control(session_id: &str, stmt: &Statement) -> Result<()> {
     if !session_id.starts_with(crate::engine::STATELESS_TX_SESSION_PREFIX) {
@@ -127227,7 +127227,7 @@ fn ensure_set_role_supported(
 
 /// Out-of-line read-only transaction guard (`BEGIN READ ONLY` / `START TRANSACTION READ ONLY`).
 /// Runs BEFORE statement privilege checks without touching table catalogs so `25006` is returned
-/// consistently without leaking custom-table existence (`TRA-23`).
+/// consistently without leaking custom-table existence.
 #[inline(never)]
 fn ensure_tx_not_read_only_if_mutating(
     db: &TrajectDb,
@@ -127248,7 +127248,7 @@ fn ensure_tx_not_read_only_if_mutating(
     Ok(())
 }
 
-/// Out-of-line transactional scope guard (`TRA-23`): runs AFTER privilege checks so unauthorized
+/// Out-of-line transactional scope guard: runs AFTER privilege checks so unauthorized
 /// roles receive `PermissionDenied` rather than `SQLSTATE 0A000` custom-table existence signals.
 #[inline(never)]
 fn ensure_tx_writable_if_mutating(
@@ -127265,7 +127265,7 @@ fn ensure_tx_writable_if_mutating(
     if is_read_only_stmt(stmt) || matches!(stmt, Statement::ExecutePrepared { .. }) {
         return Ok(());
     }
-    // Shared transactional scope guard (`TRA-23`): explicit transactions (`BEGIN`/`SAVEPOINT`/
+    // Shared transactional scope guard: explicit transactions (`BEGIN`/`SAVEPOINT`/
     // `ROLLBACK`) stage writes ONLY for legacy relational `UserTable`s. Fail closed with
     // `SQLSTATE 0A000` for custom `.ctseg` tables (including `CREATE TABLE traces`), `spans`,
     // dictionaries, `PURGE TRACE`, `DELETE USER`, `REPLAY`, `PREPARE` (and engine-level
@@ -128282,7 +128282,7 @@ fn extract_canonical_rrf_args_key(stmt: &SelectStmt) -> Option<String> {
 }
 
 /// Linked searchable text & flattened attribute paths attached to a `(TraceId, SpanId)` from
-/// multimodal `media_assets`, `computer_actions`, and `voice_turns` (`TRA-11`).
+/// multimodal `media_assets`, `computer_actions`, and `voice_turns`.
 type LinkedSpanTextMap = HashMap<(TraceId, SpanId), (Vec<String>, Vec<(String, String)>)>;
 
 #[inline]
@@ -128425,7 +128425,7 @@ thread_local! {
 
 /// Deadline tests only (`0` in production): pause (ms) after each `ALTER TABLE` action that
 /// completes on the calling thread, so a `max_query_ms` deadline can expire between actions
-/// (`TRA-219`). Thread-local, so it never affects statements run by other threads.
+/// . Thread-local, so it never affects statements run by other threads.
 #[doc(hidden)]
 pub fn set_alter_action_test_pause_ms(ms: u64) {
     ALTER_ACTION_TEST_PAUSE_MS.with(|p| p.set(ms));
@@ -128444,7 +128444,7 @@ static EXACT_MATCHES_TEST_PAUSE_SKIPS_CHECK: std::sync::atomic::AtomicBool =
 
 /// Deadline tests only (`false` in production): when `true`, the pause set by
 /// [`set_exact_matches_test_pause_ms`] sleeps without calling `qctx.check()`, so a deadline that
-/// expires during the pause must be caught by the exact scan's own checks (`TRA-337`).
+/// expires during the pause must be caught by the exact scan's own checks.
 pub fn set_exact_matches_test_pause_skips_check(skip: bool) {
     EXACT_MATCHES_TEST_PAUSE_SKIPS_CHECK.store(skip, AtomicOrdering::Relaxed);
 }
@@ -128455,14 +128455,13 @@ static EXACT_LINKED_TEXT_TEST_PAUSE_MS: std::sync::atomic::AtomicU64 =
 /// Optional pause (ms) injected at the start of the off-lock linked media / computer-action /
 /// voice text read used by exact `WHERE MATCHES`, the exact `ORDER BY BM25_SCORE` fallback,
 /// `search_fulltext` / `search_hybrid` and the column-less `BM25_SCORE` leg of the SQL vector
-/// top-k (`vector_topk::Snapshot::query`) (`0` in production; concurrency tests only, `TRA-337`,
-/// `TRA-237`).
+/// top-k (`vector_topk::Snapshot::query`) (`0` in production; concurrency tests only).
 pub fn set_exact_linked_text_test_pause_ms(ms: u64) {
     EXACT_LINKED_TEXT_TEST_PAUSE_MS.store(ms, AtomicOrdering::Relaxed);
 }
 
 /// Reject `MATCHES` / `BM25_SCORE` / engine search operands that the shared query parser cannot
-/// apply, instead of silently dropping them (`TRA-368`). Statements applied from a replicated log
+/// apply, instead of silently dropping them. Statements applied from a replicated log
 /// keep the lenient parse, so replaying an entry an older version accepted stays deterministic.
 pub(crate) fn validate_fulltext_query_operands(kind: &str, query: &str) -> Result<()> {
     if crate::engine::in_replicated_apply() {
@@ -128678,7 +128677,7 @@ fn exact_fulltext_matching_ids_from_snapshot(
 
 /// Exact parallel streaming Okapi BM25 top-K over ALL live hydrated spans (and linked media,
 /// computer-action, and voice searchable text when `bm25_col` is `None`), using whole-corpus
-/// `N`, `avgdl`, and `df` even when `allowed_ids` restricts returned rows (`TRA-11`).
+/// `N`, `avgdl`, and `df` even when `allowed_ids` restricts returned rows.
 /// Collect span-less / orphan multimodal documents (`media_assets`, `computer_actions`,
 /// `voice_turns` with `span_id == None` plus `media_tracks` chunk transcripts) for cross-modal
 /// engine search (`search_fulltext` / `search_hybrid`) when the in-memory index is incomplete.
@@ -128690,7 +128689,7 @@ fn collect_linked_searchable_text_from_snapshot(
     qctx: &QueryExecutionContext,
 ) -> Result<LinkedSpanTextMap> {
     // Concurrency-test hook: the linked-text read runs after the `DbInner` guard is released
-    // (`TRA-337`), so a pause here must never block ingest.
+    // , so a pause here must never block ingest.
     let mut pause_left = EXACT_LINKED_TEXT_TEST_PAUSE_MS.load(AtomicOrdering::Relaxed);
     while pause_left > 0 {
         qctx.check()?;
@@ -128700,7 +128699,7 @@ fn collect_linked_searchable_text_from_snapshot(
     }
     // Each namespace is streamed through the budgeted reader: `.tsst` rows are charged while
     // merged and `qctx.check()` runs per row, so no namespace is materialized and decoded
-    // before the first check (`TRA-337`). What the map keeps is charged here and released
+    // before the first check. What the map keeps is charged here and released
     // again if the read fails, so a caller that retries is not left charged.
     let mut map: LinkedSpanTextMap = HashMap::new();
     let mut kept = 0usize;
@@ -128768,7 +128767,7 @@ fn collect_orphan_multimodal_docs_from_snapshot(
     lsm: &crate::storage::eval_lsm::EvalLsmLinkedSnapshot,
     qctx: &QueryExecutionContext,
 ) -> Result<Vec<OrphanMultimodalDoc>> {
-    // Same budgeted streaming read as `collect_linked_searchable_text_from_snapshot` (`TRA-337`).
+    // Same budgeted streaming read as `collect_linked_searchable_text_from_snapshot`.
     let mut out = Vec::new();
     let mut kept = 0usize;
     let result = (|| -> Result<()> {
@@ -128843,7 +128842,7 @@ fn collect_orphan_multimodal_docs_from_snapshot(
 }
 
 /// `true` when an off-lock eval-LSM read failed because a `.tsst` file captured by its
-/// snapshot was unlinked meanwhile by a concurrent eval merge or publish (`TRA-337`).
+/// snapshot was unlinked meanwhile by a concurrent eval merge or publish.
 fn eval_sst_vanished(err: &DbError) -> bool {
     match err {
         DbError::Io(e) => e.kind() == std::io::ErrorKind::NotFound,
@@ -128859,7 +128858,7 @@ const LINKED_TEXT_READ_ATTEMPTS: usize = 4;
 /// before `read` opened it, take a fresh budgeted snapshot under a brief `DbInner` read lock and
 /// run `read` again, up to [`LINKED_TEXT_READ_ATTEMPTS`] times in all. Without this, the
 /// `WHERE MATCHES`, `BM25_SCORE` and engine search paths failed with `NotFound` while only the
-/// maintenance rebuild retried (`TRA-337`). The caller must not hold the `DbInner` guard.
+/// maintenance rebuild retried. The caller must not hold the `DbInner` guard.
 fn read_linked_text_with_retry<T>(
     db: &TrajectDb,
     snap: &crate::storage::eval_lsm::EvalLsmLinkedSnapshot,
@@ -129142,7 +129141,7 @@ pub(crate) struct ExactBm25EngineSnapshot {
     merkle: crate::storage::merkle_dag::MerkleReadHandle,
     eval_lsm: crate::storage::eval_lsm::EvalLsmLinkedSnapshot,
     /// Budget and deadline of the exact scan: the store's configured `max_query_ms` and
-    /// `max_query_memory_bytes`, started when the snapshot is taken (`TRA-337`).
+    /// `max_query_memory_bytes`, started when the snapshot is taken.
     qctx: QueryExecutionContext,
 }
 
@@ -129195,7 +129194,7 @@ pub(crate) fn exact_bm25_full_corpus_topk_from_snapshot(
 
 /// Compute exact Okapi BM25 strictly over `allowed_map` (using untruncated hydrated spans,
 /// ALL `input_messages`, ALL attributes, and linked media/computer/voice text) so RLS-scoped
-/// BM25 `N`, `avgdl`, and `df(term)` NEVER depend on out-of-scope tenants (`TRA-11`).
+/// BM25 `N`, `avgdl`, and `df(term)` NEVER depend on out-of-scope tenants.
 #[inline(never)]
 fn score_bm25_local_corpus(
     allowed_map: &HashMap<(TraceId, SpanId), (Span, RowMap)>,
@@ -129362,7 +129361,7 @@ fn try_execute_cbo_hybrid_search(
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
-        // Ensure in-flight async secondary indexing has completed before checking BM25 coverage (`TRA-11`).
+        // Ensure in-flight async secondary indexing has completed before checking BM25 coverage.
         guard.indexer.sync_barrier();
 
         let zms: Vec<_> = guard.columnar.segments.iter().map(|s| &s.zonemap).collect();
@@ -129408,7 +129407,7 @@ fn try_execute_cbo_hybrid_search(
             Arc::clone(&guard.indexes),
             guard.merkle.read_handle(),
             // Budgeted linked-text snapshot: only the linked namespaces are cloned under the
-            // guard, each entry charged to `qctx` (`TRA-337`).
+            // guard, each entry charged to `qctx`.
             guard.eval_lsm.linked_search_text_snapshot(qctx)?,
             lww_dedup_chk,
             mem_rows,
@@ -129424,7 +129423,7 @@ fn try_execute_cbo_hybrid_search(
     else {
         return Ok(None);
     };
-    // Reject BM25 operands the shared parser cannot apply instead of dropping them (`TRA-368`).
+    // Reject BM25 operands the shared parser cannot apply instead of dropping them.
     if let Some(bm25_q) = spec.bm25_query.as_deref() {
         validate_fulltext_query_operands("BM25_SCORE", bm25_q)?;
     }
@@ -129466,11 +129465,11 @@ fn try_execute_cbo_hybrid_search(
         }
     }
     // This plan scores only the ranked BM25 call with corpus statistics. Any other BM25 call
-    // (any call in WHERE, or one with tuned k1/b) takes the generic path (`TRA-28`).
+    // (any call in WHERE, or one with tuned k1/b) takes the generic path.
     if !topk_serves_bm25_calls(stmt, &spec) {
         return Ok(None);
     }
-    // Route observable (`TRA-8`): past this point the function never returns `Ok(None)`, so the
+    // Route observable: past this point the function never returns `Ok(None)`, so the
     // CBO hybrid route answers the query (success or error).
     qctx.exec_stats.note_cbo_hybrid_route();
 
@@ -129523,7 +129522,7 @@ fn try_execute_cbo_hybrid_search(
     // `lww_dedup` is active so newer tombstones/updates are never pruned out!).
     // Also returns the exact set of `(TraceId, SpanId)` originating from memtable or any segment
     // NOT in `ivf_covered_segs` so the prefilter vector leg ALWAYS scores uncovered spans
-    // regardless of corpus size (`TRA-79`).
+    // regardless of corpus size.
     let estimate_span_bytes = |sp: &Span| -> usize {
         std::mem::size_of::<Span>()
             .saturating_add(sp.name.len())
@@ -129806,7 +129805,7 @@ fn try_execute_cbo_hybrid_search(
         //      tenant-scoped (no cross-tenant IDF side channel).
         //    - For admin callers (`!rls_active`), corpus statistics ALWAYS come from the WHOLE live
         //      corpus — matching complete-index `search_with_prefilter` semantics even when the
-        //      in-memory index is capped, truncated, multi-message, or LWW-deduped (`TRA-11`)!
+        //      in-memory index is capped, truncated, multi-message, or LWW-deduped!
         let mut bm25_hits: Vec<(TraceId, SpanId, f64)> = Vec::new();
         if let Some(ref bm25_q) = spec.bm25_query {
             if rls_active {
@@ -129938,7 +129937,7 @@ fn try_execute_cbo_hybrid_search(
                         }
                     }
                 }
-                // Supplement any allowed spans not covered by `.tivf` (`TRA-79`):
+                // Supplement any allowed spans not covered by `.tivf`:
                 // - If `.tivf` returned 0 hits, `mem_rows > 0`, or `allowed_map.len() <= 4_096`,
                 //   exact-score ALL missing allowed rows (preserving 100% recall when memtable is non-empty).
                 // - Otherwise (`mem_rows == 0` and `allowed_map.len() > 4_096`), score every live span
@@ -130086,7 +130085,7 @@ fn try_execute_cbo_hybrid_search(
     // - `mem_rows > 0` (ensures fresh un-flushed memtable spans not yet in `.tivf` are ALWAYS visible!)
     // - RLS / non-admin caller has a BM25 leg (prevents cross-tenant IDF side-channel & starvation!)
     // - In-memory FullTextIndex is incomplete (`!ft_is_complete`: capped > 250k, field truncated > 2 KiB,
-    //   multi-message span, or doc_count != corpus_rows — `TRA-11`)!
+    //   multi-message span, or doc_count != corpus_rows)!
     let use_index_first = !hp.push_prefilter
         && !matches!(hp.strategy, HybridSearchStrategy::FullScanFallback)
         && needed_k <= DEFAULT_HYBRID_MAX_OVERFETCH
@@ -130114,7 +130113,7 @@ fn try_execute_cbo_hybrid_search(
 
     let mut need_prefilter_fallback = !use_index_first;
     if use_index_first {
-        // Exact-scan ONLY segments not listed in `ivf_covered_segs` (`TRA-79`, e.g., post-build
+        // Exact-scan ONLY segments not listed in `ivf_covered_segs` (e.g., post-build
         // flushes, newly compacted/repacked segments, or pre-coverage `.tivf` builds) with a bounded
         // top-K heap so memory and Merkle hydration stay bounded while post-build spans remain
         // eligible in both `VectorOnly` and `HybridRrf` (admin and RLS callers).
@@ -130442,7 +130441,7 @@ fn try_execute_cbo_hybrid_search(
         rrf_score_map.clear();
         bm25_score_map.clear();
         // Fast exact parallel streaming path for unfiltered admin `Bm25Only` queries when the
-        // in-memory FullTextIndex is incomplete or targeting a specific column (`TRA-11`): scores
+        // in-memory FullTextIndex is incomplete or targeting a specific column: scores
         // ALL live hydrated spans with zero per-row `RowMap` allocation and materializes ONLY the
         // winning `<= needed_k` spans!
         if matches!(spec.kind, HybridQueryKind::Bm25Only)
@@ -130577,7 +130576,7 @@ mod tests {
             .collect()
     }
 
-    /// TRA-267: the non-aggregate projection stops at the query deadline with the in-execution
+    /// the non-aggregate projection stops at the query deadline with the in-execution
     /// deadline error. Without a query context it returns every row unchanged.
     #[test]
     fn tra267_projection_stops_at_the_deadline() {
@@ -130607,7 +130606,7 @@ mod tests {
         }
     }
 
-    /// TRA-267: the ORDER BY sort evaluates its keys under the query deadline and stops with the
+    /// the ORDER BY sort evaluates its keys under the query deadline and stops with the
     /// in-execution deadline error. Without a query context it is a stable sort, as before.
     #[test]
     fn tra267_order_by_sort_stops_at_the_deadline_and_stays_stable() {
@@ -130651,7 +130650,7 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// TRA-267: the ORDER BY sort charges its key vectors to the query budget while it evaluates
+    /// the ORDER BY sort charges its key vectors to the query budget while it evaluates
     /// them. With 10,000 rows and a 16 KiB budget the entry check passes and the charge at row
     /// 1,024 fails, so the error comes from inside the key loop. Under a large budget the sort
     /// gives the same order as without a context and releases its charge afterwards.
@@ -130689,7 +130688,7 @@ mod tests {
         assert_eq!(used(&roomy), 0, "the sort releases its charge");
     }
 
-    /// TRA-267: `finish_select` passes its query context to the ORDER BY sort. No other step of
+    /// `finish_select` passes its query context to the ORDER BY sort. No other step of
     /// this plain projection charges the budget, so the 16 KiB budget error can only come from
     /// the sort's key charge. Without a context the same statement returns every row, sorted.
     #[test]
@@ -130836,7 +130835,7 @@ mod tests {
         assert_eq!(eval(&null_month), (JsonValue::Null, true));
     }
 
-    /// TRA-268: a fractional multiplier scales a fixed-unit interval exactly and refuses a
+    /// a fractional multiplier scales a fixed-unit interval exactly and refuses a
     /// calendar interval, except under `ReplicatedApplyGuard` (a replicated log entry or a
     /// migration statement), which keeps the earlier whole-number scaling.
     #[test]
@@ -135418,7 +135417,7 @@ mod tests {
     }
 
 
-    /// TRA-337: the `VecPred` copy of a `MATCHES` / `SIMILAR TO` hit set is charged to the query
+    /// the `VecPred` copy of a `MATCHES` / `SIMILAR TO` hit set is charged to the query
     /// memory budget, except while a replicated log entry is applied.
     #[test]
     fn tra337_vec_pred_hit_set_copy_is_charged_except_in_replicated_apply() {
@@ -135461,7 +135460,7 @@ mod tests {
         }
     }
 
-    /// TRA-28: under a JOIN, `BM25_SCORE` corpus statistics come from the `FROM` span rows,
+    /// under a JOIN, `BM25_SCORE` corpus statistics come from the `FROM` span rows,
     /// not the joined rows. A replicated log entry keeps the joined-row statistics earlier
     /// versions used, so a committed statement scores the same on every replica and version.
     #[test]
@@ -135578,7 +135577,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// TRA-174: `DESCRIBE spans` and `DESCRIBE users` list every column their row builders emit,
+    /// `DESCRIBE spans` and `DESCRIBE users` list every column their row builders emit,
     /// so columns a query can filter on, such as `spans.embodiment_id` or `users.total_tokens`,
     /// are discoverable. Hidden `__tdb_` span keys and the users `start_ns`/`end_ns` window keys
     /// are left out.
@@ -137573,13 +137572,13 @@ mod tests {
         .unwrap();
         db.flush().unwrap();
 
-        // Q17: unordered GROUP BY + LIMIT
+        // unordered GROUP BY + LIMIT
         let q17 = db
             .query("SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase LIMIT 2")
             .unwrap();
         assert_eq!(q17.rows.len(), 2);
 
-        // Q18: EXTRACT(MINUTE FROM EventTime)
+        // EXTRACT(MINUTE FROM EventTime)
         let q18 = db
             .query(
                 "SELECT UserID, EXTRACT(MINUTE FROM EventTime) AS m, SearchPhrase, COUNT(*) AS c \
@@ -137604,7 +137603,7 @@ mod tests {
             ]
         );
 
-        // Q26: multi-column Top-K pushdown
+        // multi-column Top-K pushdown
         let q26 = db
             .query("SELECT EventTime, SearchPhrase FROM hits ORDER BY EventTime ASC, SearchPhrase ASC LIMIT 2")
             .unwrap();
@@ -137616,7 +137615,7 @@ mod tests {
             ]
         );
 
-        // Q27: HAVING + AVG(STRLEN(URL)) (UTF-8 byte length: "https://café.io/a" is 18 bytes!)
+        // HAVING + AVG(STRLEN(URL)) (UTF-8 byte length: "https://café.io/a" is 18 bytes!)
         let q27 = db
             .query(
                 "SELECT SearchPhrase, COUNT(*) AS c, AVG(STRLEN(URL)) AS avg_len \
@@ -137639,7 +137638,7 @@ mod tests {
             ]
         );
 
-        // Q28: REGEXP_REPLACE & ClickHouse replaceRegexpOne group key + HAVING + AVG(STRLEN(Referer)) + MIN(Referer)
+        // REGEXP_REPLACE & ClickHouse replaceRegexpOne group key + HAVING + AVG(STRLEN(Referer)) + MIN(Referer)
         let q28 = db
             .query(
                 "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
@@ -137656,7 +137655,7 @@ mod tests {
         );
 
 
-        // Q29: 90x SUM(ResolutionWidth + 0..89)
+        // 90x SUM(width + 0..89)
         let sum_cols: Vec<String> = (0..90)
             .map(|k| {
                 if k == 0 {
@@ -137675,7 +137674,7 @@ mod tests {
             assert_eq!(q29.rows[0][k as usize], JsonValue::Int(base_sum + 5 * k));
         }
 
-        // Q34: SELECT 1, URL, COUNT(*) GROUP BY 1, URL (including HAVING pushdown & ORDER BY const)
+        // SELECT 1, URL, COUNT(*) GROUP BY 1, URL (including HAVING pushdown & ORDER BY const)
         let q34 = db
             .query("SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC, URL ASC LIMIT 2")
             .unwrap();
@@ -137727,7 +137726,7 @@ mod tests {
         );
         assert!(cancelled_res.is_err(), "pre-cancelled qctx must abort fast agg");
 
-        // Q35: ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 (bijection + distinct columns!)
+        // ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 (bijection + distinct columns!)
         let q35 = db
             .query(
                 "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c \
@@ -137746,7 +137745,7 @@ mod tests {
             ]]
         );
 
-        // Q39: CASE WHEN SearchEngineID = 0 AND AdvEngineID = 0 THEN Referer ELSE '' END
+        // CASE WHEN engine_id = 0 AND category_id = 0 THEN Referer ELSE '' END
         let q39 = db
             .query(
                 "SELECT CASE WHEN SearchEngineID = 0 AND AdvEngineID = 0 THEN Referer ELSE '' END AS ref_key, \
@@ -137763,7 +137762,7 @@ mod tests {
             ]
         );
 
-        // Q41: OFFSET + LIMIT
+        // OFFSET + LIMIT
         let q41 = db
             .query("SELECT ClientIP, COUNT(*) AS c FROM hits GROUP BY ClientIP ORDER BY ClientIP ASC LIMIT 1 OFFSET 1")
             .unwrap();
@@ -137772,7 +137771,7 @@ mod tests {
             vec![vec![JsonValue::Int(600), JsonValue::Int(1)]]
         );
 
-        // Q42: DATE_TRUNC('minute', EventTime)
+        // DATE_TRUNC('minute', EventTime)
         let q42 = db
             .query(
                 "SELECT DATE_TRUNC('minute', EventTime) AS m, COUNT(*) AS c \
@@ -137800,7 +137799,7 @@ mod tests {
         ));
         let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
 
-        // 1. Exact calendar DATE ± INTERVAL & decimal-exact constant folding (Q01/Q04/Q05/Q06/Q10/Q15)
+        // 1. Exact calendar DATE ± INTERVAL & decimal-exact constant folding
         let r = db
             .query(
                 "SELECT \
@@ -139214,7 +139213,7 @@ mod tests {
         check_1m_cells(&res_1m.rows[0], "1M ungrouped");
 
         // Grouped 1,000,000 values with every `sql_1m` column: both quantileExact forms at all
-        // five levels, quantilesExact and every shorthand (`TRA-84`).
+        // five levels, quantilesExact and every shorthand.
         let grp_sql_1m_full = sql_1m
             .replacen("SELECT ", "SELECT model, ", 1)
             .replacen("FROM spans", "FROM spans GROUP BY model", 1);
@@ -139248,7 +139247,7 @@ mod tests {
 
         // 1M SELECT DISTINCT row-path parity check with raised memory budget, for every `sql_1m`
         // column (all five levels in both quantileExact forms, quantilesExact, p25..p99, median),
-        // ungrouped and grouped (`TRA-84`).
+        // ungrouped and grouped.
         let qctx_1m_distinct = QueryExecutionContext::new(None, 2 * 1024 * 1024 * 1024, None);
         let distinct_1m = execute_statement_with_ctx(
             &db_1m,

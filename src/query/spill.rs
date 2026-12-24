@@ -46,7 +46,7 @@ const MAX_SPILL_VEC_LEN: usize = 16 * 1024 * 1024;
 /// Raw sample-payload budget of one encoded [`ExternalHashAggregator`] spill entry. A group whose
 /// exact-sample state (`SpillAcc::ExactSamples` / `SpillAcc::ExactIntSamples`) is larger is written
 /// as one head entry plus continuation entries for the same key, so no spill frame ever exceeds
-/// [`MAX_SPILL_FRAME_BYTES`] however many values a single group holds (`TRA-57`).
+/// [`MAX_SPILL_FRAME_BYTES`] however many values a single group holds.
 const MAX_SPILL_ENTRY_SAMPLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MERGE_FAN_IN: usize = 64;
 
@@ -1343,9 +1343,9 @@ pub enum SpillAcc {
     AnyVal(Option<JsonValue>, bool), // (value, is_last)
     MinJson(Option<JsonValue>),
     MaxJson(Option<JsonValue>),
-    /// Exact unbounded f64 multiset for `PERCENTILE_DISC` so disk spill never degrades to DDSketch (`TRA-57`).
+    /// Exact unbounded f64 multiset for `PERCENTILE_DISC` so disk spill never degrades to DDSketch.
     ExactSamples(Vec<f64>),
-    /// Exact unbounded i64 multiset for integer-column `PERCENTILE_DISC` (`start_ns`, `end_ns`, etc.) so >2^53 ints stay exact across spill (`TRA-57`).
+    /// Exact unbounded i64 multiset for integer-column `PERCENTILE_DISC` (`start_ns`, `end_ns`, etc.) so >2^53 ints stay exact across spill.
     ExactIntSamples(Vec<i64>),
     /// Exact `i128`/`u128` partial sum/avg accumulator so spilled GROUP BY preserves full integer precision.
     ExactSum(SpillExactSum),
@@ -1966,7 +1966,7 @@ pub struct ExternalHashAggregator {
     spilled_bytes: u64,
     spill_flushes: usize,
     /// Optional per-query flush counter (`QueryExecutionContext::exec_stats`), bumped once per
-    /// spill flush alongside the process-global [`total_agg_spill_flushes`] (`TRA-84`).
+    /// spill flush alongside the process-global [`total_agg_spill_flushes`].
     flush_counter: Option<std::sync::Arc<AtomicU64>>,
 }
 
@@ -2003,7 +2003,7 @@ impl ExternalHashAggregator {
 
     /// Attach a per-query counter that is incremented once per spill flush, so a caller can tell
     /// whether one specific query spilled (the process-global [`total_agg_spill_flushes`] also
-    /// counts every concurrent query) (`TRA-84`).
+    /// counts every concurrent query).
     pub fn with_flush_counter(mut self, counter: std::sync::Arc<AtomicU64>) -> Self {
         self.flush_counter = Some(counter);
         self
@@ -2071,7 +2071,7 @@ impl ExternalHashAggregator {
             let mut w = BufWriter::with_capacity(64 * 1024, f);
             let mut idx = 0usize;
             // Entry index within `items[idx]`: a group with more exact samples than one entry holds
-            // is written as a head plus continuation entries (`TRA-57`, see `encode_spill_entry`).
+            // is written as a head plus continuation entries (see `encode_spill_entry`).
             let mut part = 0usize;
             while idx < items.len() {
                 body_bytes.clear();
@@ -7207,7 +7207,7 @@ mod tests {
     fn test_tra57_single_group_beyond_spill_frame_limit_stays_exact() {
         // One GROUP BY group whose exact samples exceed the 64 MiB spill frame must spill and
         // finalize with every sample instead of failing with "spill frame payload ... exceeds max"
-        // (`TRA-57`). The first partial alone holds more than 64 MiB of samples (one flush entry
+        // . The first partial alone holds more than 64 MiB of samples (one flush entry
         // that the unsplit encoding could not write); a second small partial for the same key
         // spills in a later flush, after all of the first flush's continuations.
         let base = std::env::temp_dir().join(format!("tdb_spill_tra57_big_{}", now_unix_nanos()));

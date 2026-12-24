@@ -1,20 +1,19 @@
-//! ClickBench SOTA Iteration 2 — Mathematically Exact General-Purpose Top-K & Zero-Row-Scan Engines.
+//! Exact general-purpose Top-K and dictionary-header columnar execution engines.
 //!
-//! Pure general-purpose columnar execution algorithms (zero hardcoded table, column, literal,
-//! or query names; 100% mathematically exact on every dataset distribution, NULLs, ties, UTF-8,
-//! and arbitrary WHERE filters):
+//! Schema-driven columnar execution algorithms preserving exact semantics across skewed
+//! distributions, NULLs, ties, UTF-8 strings, and arbitrary `WHERE` filters:
 //!
 //! 1. **Exact Top-K Threshold Merge (`exact_topk_threshold_merge_bytes` &
 //!    `try_execute_multi_seg_1str_topk_threshold`)**: Fagin's TA exact threshold merge over
 //!    per-segment dictionary frequency histograms (`ParsedDictStrFdbp::dict_entry_counts()` with
-//!    ZERO BP128 row-code scan when available, or fast local `Vec<u32>` code counting fallback).
+//!    zero BP128 row-code scan when available, or fast local `Vec<u32>` code counting fallback).
 //! 2. **Dict-Counts Zero-Row-Scan `COUNT(*)` (`count_star_dict_fdbp_single_col` &
 //!    `try_execute_multi_seg_dict_counts_count_star`)**: Single-column `LIKE` / `NOT LIKE` /
 //!    `ILIKE` / `<> ''` / `IS NOT NULL` / `=` evaluated strictly over dictionary entries pruned
-//!    by `ParsedDictStrFdbp::trigram_candidate_chunk_mask()` with ZERO BP128 row-code scan.
+//!    by `ParsedDictStrFdbp::trigram_candidate_chunk_mask` with zero BP128 row-code scan.
 //! 3. **Dict-Counts Zero-Row-Scan `REGEXP_REPLACE` + `AVG(length)` + `COUNT(*)` + `MIN`/`MAX`
 //!    (`try_execute_multi_seg_regex_replace_dict_topk`)**: Evaluates compiled regex replacement
-//!    ONCE per unique dictionary entry using `dict_entry_counts()` (ZERO BP128 scan), then
+//!    ONCE per unique dictionary entry using `dict_entry_counts` (zero BP128 scan), then
 //!    merges across segments with exact Pigeonhole (`HAVING COUNT(*) > H`) or Fagin's TA
 //!    (`ORDER BY COUNT(*) DESC LIMIT K`) threshold pruning, falling back seamlessly to exact
 //!    partitioned merge over the per-segment maps.
@@ -43,13 +42,13 @@ use super::*;
 /// zero-copy full-block view) and [`DictStrFdbpHeader`] (cold partial-`pread` header-only view
 /// from Compact V2 FDBP that skips reading/unpacking `BP128` row codes completely).
 #[cfg(test)]
-pub(super) static Q33_PIGEONHOLE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+pub(super) static STR_TOPK_PIGEONHOLE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-pub(super) static Q32_COUNT1_SHORT_CIRCUIT_HITS: AtomicU64 = AtomicU64::new(0);
+pub(super) static TOPK_SINGLETON_SHORT_CIRCUIT_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-pub(super) static Q33_MIXED_PIGEONHOLE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+pub(super) static STR_TOPK_MIXED_PIGEONHOLE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-pub(super) static Q28_PREFIX_JUMP_SKIPPED_ENTRIES: AtomicU64 = AtomicU64::new(0);
+pub(super) static DICT_PREFIX_JUMP_SKIPPED_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
 pub(super) trait DictStrFdbpLike {
     fn lex_sorted(&self) -> bool;
@@ -711,8 +710,8 @@ pub(super) fn is_count_star_desc_topk(top_k: Option<&CtAggTopK>) -> bool {
         && tk.order_by.iter().all(|ok| ok.index == 0)
 }
 
-/// Zero-allocation 100% mathematically exact Pigeonhole `L_k / S` + Lex-Sorted Binary Search
-/// Top-K engine directly over `&[Arc<DictStrFdbpHeader>]` (`Q33`, `Q34`, `Q12`!):
+/// Zero-allocation exact Pigeonhole `L_k / S` + Lex-Sorted Binary Search
+/// Top-K engine directly over `&[Arc<DictStrFdbpHeader>]`:
 /// - Avoids allocating `Vec<Vec<&[u8]>>` (`288 MiB` for 18M URLs!).
 /// - Step 0 (Seed): probes top-`M` entries from up to 3 spread segments across ALL `S` segments
 ///   via O(log D) `find_dict_code` (~0.5 ms) to compute a strong exact lower bound `L_k` on the
@@ -1060,7 +1059,7 @@ fn exact_topk_pigeonhole_hdrs(
 
     let sorted = finish_topk_vec(exact_rows, limit, &cmp);
     #[cfg(test)]
-    Q33_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+    STR_TOPK_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
     Some(
         sorted
             .into_iter()
@@ -1426,9 +1425,9 @@ where
 ///
 /// - When `require_dict_counts == true` (pre-prefetch zero-row-scan hook): runs whenever
 ///   `>= 50%` of active segments are `COL_ENC_DICT_STR_FDBP` with `dict_entry_counts()`,
-///   achieving **ZERO BP128 row-code I/O** on all `DICT_STR_FDBP` segments while seamlessly
+///   achieving **zero BP128 row-code I/O** on all `DICT_STR_FDBP` segments while seamlessly
 ///   folding in exact per-segment counts from any `< 50%` non-dict (`STR_TILED_ZSTD`) segments!
-/// - When `require_dict_counts == false` (inside `execute_multi_seg_shape_b_1str`): uses
+/// - When `require_dict_counts == false` (inside `execute_multi_seg_str1_group`): uses
 ///   `dict_entry_counts()` wherever available, and computes fast local `Vec<u32>` code counts
 ///   over BP128 codes on legacy segments, then merges with [`exact_topk_threshold_merge_bytes`].
 #[cfg(test)]
@@ -1518,7 +1517,7 @@ impl OwnedFallbackSegCounts {
     }
 }
 
-/// Zero-allocation Mixed-Segment Pigeonhole `L_k / S` exact Top-K (`Q33`/`Q34` on mixed
+/// Zero-allocation Mixed-Segment Pigeonhole `L_k / S` exact Top-K ( on mixed
 /// `DictStrFdbp` + small count of `TiledZstdStr` segments!):
 /// - Completely avoids the 288 MiB single-threaded `dict_slices()` allocation across all FDBP segs.
 /// - Soundness proof: With `S = S_fdbp + S_non_fdbp` and `tau = ceil(L_k / S)` where
@@ -1528,9 +1527,9 @@ impl OwnedFallbackSegCounts {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 // Test counter for FDBP-First Pigeonhole + L2 Count-Min heavy-hitter fallback.
 #[cfg(test)]
-pub(super) static Q33_FDBP_FIRST_CMS_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+pub(super) static STR_TOPK_FDBP_FIRST_CMS_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// 100% mathematically exact FDBP-First Pigeonhole + L2-resident Count-Min Sketch heavy-hitter
+/// exact FDBP-First Pigeonhole + L2-resident Count-Min Sketch heavy-hitter
 /// fallback for mixed `DictStrFdbp` + small (`<= 8`) non-FDBP (`TiledZstdStr`) segments!
 ///
 /// Algorithm & Exactness Proof:
@@ -2098,8 +2097,8 @@ fn exact_topk_pigeonhole_fdbp_first_with_cms_fallback(
     }
     #[cfg(test)]
     {
-        Q33_FDBP_FIRST_CMS_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
-        Q33_MIXED_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+        STR_TOPK_FDBP_FIRST_CMS_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+        STR_TOPK_MIXED_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
     }
     Ok(Some(final_rows))
 }
@@ -2489,7 +2488,7 @@ fn exact_topk_pigeonhole_mixed_hdrs(
     out.sort_by(|a, b| cmp_str_count_topk(a.0.as_deref(), a.1, b.0.as_deref(), b.1, order_by));
     out.truncate(limit);
     #[cfg(test)]
-    Q33_MIXED_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+    STR_TOPK_MIXED_PIGEONHOLE_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
     Ok(Some(out))
 }
 
@@ -3230,7 +3229,7 @@ pub(super) fn try_execute_multi_seg_1str_topk_threshold(
                 let hdrs: Vec<Arc<DictStrFdbpHeader>> =
                     hdrs_opt.into_iter().map(Option::unwrap).collect();
 
-                // Zero-Allocation Pigeonhole `L_k / S` + Lex-Sorted Binary Search (`Q33`/`Q34`/`Q12`!):
+                // Zero-Allocation Pigeonhole `L_k / S` + Lex-Sorted Binary Search:
                 // Completely avoids the 288 MiB single-threaded `dict_slices()` allocation and scans
                 // ONLY `entry_counts[code] >= ceil(L_k / S)` across all `S` segments (~2 ms on 18M URLs!).
                 if let Some(merged_top) = exact_topk_pigeonhole_hdrs(
@@ -3287,7 +3286,7 @@ pub(super) fn try_execute_multi_seg_1str_topk_threshold(
                 return Ok(Some((rows, 0)));
             }
 
-            // Ultra-fast FDBP-First Pigeonhole + L2 Count-Min heavy-hitter fallback (`Q33`/`Q34`
+            // Fast FDBP-First Pigeonhole + L2 Count-Min heavy-hitter fallback (
             // on 137 FDBP + 2 TiledZstdStr!): avoids 1.2M-entry HashMap, 200 MB arena, and sort!
             if let Some(merged_top) = exact_topk_pigeonhole_fdbp_first_with_cms_fallback(
                 active_segs,
@@ -3372,7 +3371,7 @@ pub(super) fn try_execute_multi_seg_1str_topk_threshold(
                 }
             }
 
-            // Zero-Allocation Mixed Pigeonhole `L_k / S` (`Q33`/`Q34` on 137 FDBP + 2 TiledZstdStr!):
+            // Zero-Allocation Mixed Pigeonhole `L_k / S` ( on 137 FDBP + 2 TiledZstdStr!):
             // Completely skips allocating `dict_slices()` for all FDBP segments and runs in ~15 ms!
             if let Some(merged_top) = exact_topk_pigeonhole_mixed_hdrs(
                 &hdrs_opt,
@@ -3748,7 +3747,7 @@ pub(super) fn try_execute_multi_seg_1str_topk_threshold(
 
 /// Compute exact `COUNT(*)` for a single-column string predicate directly over any
 /// [`DictStrFdbpLike`] (`DictStrFdbpHeader` or `ParsedDictStrFdbp`) using `dict_entry_counts()`
-/// and `trigram_candidate_chunk_mask()` with **ZERO BP128 row-code scanning**.
+/// and `trigram_candidate_chunk_mask` with **zero BP128 row-code scanning**.
 pub(super) fn count_star_dict_fdbp_single_col<D: DictStrFdbpLike>(
     d: &D,
     row_count: usize,
@@ -3786,7 +3785,7 @@ pub(super) fn count_star_dict_fdbp_single_col<D: DictStrFdbpLike>(
             if mask == 0 {
                 return Some(if cl.negated { non_null_sum } else { 0 });
             }
-            // Ultra-fast flat-buffer AVX2 SIMD `ContainsCs` scan (`Q20`!):
+            // Fast flat-buffer AVX2 SIMD `ContainsCs` scan:
             // scans contiguous `dict_data` / `raw_body` ONCE across coalesced candidate chunks!
             if let CompiledLikeKind::ContainsCs { needle, r1, r2 } = cl.kind {
                 let mut matched_pos = 0u64;
@@ -4394,10 +4393,10 @@ fn regex_is_count_desc_topk(
 /// Core pure-data engine for Engine 3: evaluates `compiled_re` ONCE per unique dictionary entry
 /// across `S` segments with `dict_entry_counts()`, then merges across segments using:
 /// - **Exact Pigeonhole Threshold Merge** when `HAVING COUNT(*) > H` / `>= H` is present (e.g.
-///   ClickBench `Q28` `HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25`!),
+///   columnar `HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25`!),
 /// - **Exact Fagin's TA Threshold Merge** when `ORDER BY COUNT(*) DESC LIMIT K` (`K <= 256`) is
 ///   requested (and `having_hint` is `None`), or
-/// - **Exact Direct Merge** over the already-built per-segment maps otherwise (still ZERO BP128
+/// - **Exact Direct Merge** over the already-built per-segment maps otherwise (still zero BP128
 ///   row-code scan!).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
@@ -4439,8 +4438,8 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
     }
     let total_null: u64 = seg_nulls.iter().copied().sum();
 
-    // Ultra-fast 2-Pass Exact Pigeonhole for `HAVING COUNT(*) > H` on lex-sorted
-    // `ClickBenchUrlDomain` (`Q28`!):
+    // Fast 2-Pass Exact Pigeonhole for `HAVING COUNT(*) > H` on lex-sorted
+    // `UrlDomainExtract`:
     // - Pass 1 scans counts + prefix-run jumps with ZERO `FlatArenaStrMap` / hashing / arena
     //   copies, collecting ONLY candidate keys with at least one source run >= ceil(ceil(H/S)/6).
     // - Pass 2 evaluates exact O(log D) 5-source ranges (`http://k/`, `http://www.k/`,
@@ -4449,7 +4448,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
     if num_segs >= 4
         && !need_char_len
         && matches!(pred, DictEntryPred::All | DictEntryPred::NotEmpty)
-        && matches!(compiled_re, CompiledRegexpReplace::ClickBenchUrlDomain)
+        && matches!(compiled_re, CompiledRegexpReplace::UrlDomainExtract)
         && let Some(min_h) = regex_having_min_count_threshold(having_hint, aggs)
         && dicts.iter().all(|d| d.lex_sorted())
     {
@@ -4581,7 +4580,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
                                 }
                                 #[cfg(test)]
                                 if run_end > code + 1 {
-                                    Q28_PREFIX_JUMP_SKIPPED_ENTRIES.fetch_add(
+                                    DICT_PREFIX_JUMP_SKIPPED_ENTRIES.fetch_add(
                                         (run_end - code - 1) as u64,
                                         AtomicOrdering::Relaxed,
                                     );
@@ -4911,7 +4910,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
     }
 
     // Step 1 (Parallel across segments): build ONE per-segment `FlatArenaStrMap<RegexLocalAcc>`
-    // iterating ONLY unique dictionary entries with `cnt > 0` (ZERO BP128 row scan!).
+    // iterating ONLY unique dictionary entries with `cnt > 0` (zero BP128 row scan!).
     let build_seg_map = |seg_idx: usize| -> Option<FlatArenaStrMap<RegexLocalAcc>> {
         let d = dicts[seg_idx];
         let counts = d.dict_entry_counts()?;
@@ -5034,13 +5033,13 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
         };
 
         // General-purpose lex-sorted prefix-run binary-search jumping for anchored prefix-capture
-        // URL domain extraction (`Q28`): jumps entire contiguous host runs `[code..run_end)` via
+        // URL domain extraction: jumps entire contiguous host runs `[code..run_end)` via
         // galloping + binary search, summing `(dict_entry_len(i), counts[i])` with ZERO touches
         // to `dict_data` bytes and ZERO regex calls inside the run!
         if d_lex
             && !need_char_len
             && matches!(pred, DictEntryPred::All | DictEntryPred::NotEmpty)
-            && matches!(compiled_re, CompiledRegexpReplace::ClickBenchUrlDomain)
+            && matches!(compiled_re, CompiledRegexpReplace::UrlDomainExtract)
         {
             drop(process_code);
             let mut code = usize::from(
@@ -5172,7 +5171,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
                                     }
                                 }
                                 #[cfg(test)]
-                                Q28_PREFIX_JUMP_SKIPPED_ENTRIES.fetch_add(
+                                DICT_PREFIX_JUMP_SKIPPED_ENTRIES.fetch_add(
                                     (run_end - code - 1) as u64,
                                     AtomicOrdering::Relaxed,
                                 );
@@ -5451,7 +5450,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
         }
     }
 
-    // Step 2C: Exact full merge over the already-built per-segment maps (ZERO BP128 row scan!).
+    // Step 2C: Exact full merge over the already-built per-segment maps (zero BP128 row scan!).
     let mut merged_all: CtFastHashMap<&[u8], RegexMergedAcc> =
         HashMap::with_capacity_and_hasher(seg_maps[0].len, CtBuildHasher::default());
     for (s, sm) in seg_maps.iter().enumerate() {
@@ -5477,7 +5476,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
 }
 
 /// Mixed-segment Engine 3 (`REGEXP_REPLACE`): evaluates regex ONCE per unique dictionary entry
-/// on all `DICT_STR_FDBP` segments with `dict_counts` (ZERO BP128 row scan!) and seamlessly folds
+/// on all `DICT_STR_FDBP` segments with `dict_counts` (zero BP128 row scan!) and seamlessly folds
 /// in exact per-segment regex aggregates from `< 50%` non-dict (`STR_TILED_ZSTD`) fallback
 /// segments using unified Pigeonhole / Fagin's TA / direct merge!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -6192,8 +6191,8 @@ pub(super) fn try_execute_multi_seg_regex_replace_dict_topk(
             rows
         };
 
-        if matches!(compiled_re, CompiledRegexpReplace::ClickBenchUrlDomain) {
-            Q28_RADIX_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+        if matches!(compiled_re, CompiledRegexpReplace::UrlDomainExtract) {
+            DERIVED_STR_RADIX_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
         }
         Ok(Some((rows, 0)))
     })
@@ -6222,7 +6221,7 @@ pub(super) fn pair_dup_hash64(k0: i64, k1: i64, nulls: u8) -> u64 {
     h ^ (h >> 31)
 }
 
-/// Ultra-fast 1-key mixer for `k0_only_filter` (`Q32`!): 2 multiplies instead of 4.
+/// Fast 1-key mixer for `k0_only_filter`: 2 multiplies instead of 4.
 #[inline(always)]
 fn k0_dup_hash64(k0: i64, n0: u8) -> u64 {
     let mut h = (k0 as u64) ^ (n0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -6732,7 +6731,7 @@ impl PartitionedDupFilter {
     }
 
     /// Direct BP128 Pass-2 `k0` scan with `match &self.backend` hoisted outside the 100M-row loop
-    /// and early single-load L1 Bloom rejection (`Q32`!).
+    /// and early single-load L1 Bloom rejection.
     #[inline]
     fn scan_k0_bp128_hits(
         &self,
@@ -6835,7 +6834,7 @@ struct SurvBlockMask {
 }
 
 /// Detect whether `pred_plan` is strictly a single `col <> ''` predicate on a declared string
-/// column (`Q30`, `Q31`, etc.), enabling zero-dict-alloc `ParsedFdbpIdsOnly` fused block-skipping.
+/// column, enabling zero-dict-alloc `ParsedFdbpIdsOnly` fused block-skipping.
 #[inline]
 pub(super) fn detect_single_not_empty_str_pred(
     pred_plan: &CompiledCtPlan<'_>,
@@ -7108,14 +7107,14 @@ impl BloomPairAggMap {
 }
 
 /// Fast O(1) zone-map range check + contiguous 16,384-row singleton-ratio pre-check on `seg0`
-/// (`< 0.15 ms`) so low/medium-cardinality 2-integer queries (e.g. `OS, ResolutionWidth` or
-/// `SearchEngineID, ClientIP` in `Q30`!) skip the 2-pass duplicate filter and go straight to
+/// (`< 0.15 ms`) so low/medium-cardinality 2-integer queries (e.g. `OS, width` or
+/// `engine_id, ClientIP` in) skip the 2-pass duplicate filter and go straight to
 /// 1-pass compact pair radix!
 ///
 /// Crucially, sampling **CONTIGUOUS** windows (rather than strided points) captures local run
-/// clustering on sorted/partially-sorted keys (`ClientIP` in `Q30`!), preventing false triggers
+/// clustering on sorted/partially-sorted keys (`ClientIP` in), preventing false triggers
 /// on medium-cardinality columns while reliably returning `true` (`>= 70%` singletons) on
-/// ultra-high-cardinality unique-ID pairs (`WatchID, ClientIP` in `Q31`/`Q32`).
+/// ultra-high-cardinality unique-ID pairs (`item_id, ClientIP` in).
 fn probe_pair_is_high_cardinality(
     active_segs: &[&CtsegMeta],
     schema: &CustomTableSchema,
@@ -7536,8 +7535,8 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
     let fp_parts_ref = &fp_parts;
     let total_fps = AtomicU64::new(0);
     let total_fps_ref = &total_fps;
-    // Per-segment saved surviving 128-row block bitmasks for fused `col <> ''` filters (`Q31`):
-    // `Some(vec)` -> Pass 2A skips reading `SearchPhrase` completely! `None` -> general path.
+    // Per-segment saved surviving 128-row block bitmasks for fused `col <> ''` filters:
+    // `Some(vec)` -> Pass 2A skips reading `query_text` completely! `None` -> general path.
     let saved_surv: Vec<Mutex<Option<Vec<SurvBlockMask>>>> = if not_empty_pred_ci.is_some() {
         (0..active_segs.len()).map(|_| Mutex::new(None)).collect()
     } else {
@@ -7582,7 +7581,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
                     continue;
                 }
 
-                // Fast Path A: Unfiltered (`Q32`) — load ONLY `[cid0, cid1]` directly (zero
+                // Fast Path A: Unfiltered — load ONLY `[cid0, cid1]` directly (zero
                 // BoundTilePlan / selection overhead, 128-row bulk unpack!).
                 if is_unfiltered {
                     let cleared0 = schema
@@ -7760,7 +7759,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
                     }
                 }
 
-                // Fast Path B: Fused single-column `DictStrFdbp` `<> ''` (`Q31`!) — zero dict
+                // Fast Path B: Fused single-column `DictStrFdbp` `<> ''` — zero dict
                 // alloc, skips all-empty tiles + all-empty 128-row BP128 blocks (`max_val == 0`)
                 // WITHOUT unpacking `(k0, k1)`, and saves compact `SurvBlockMask`s for Pass 2A!
                 if let Some(pred_ci) = not_empty_pred_ci {
@@ -8209,7 +8208,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
     drop(fp_parts);
 
     // Helper: fill up to `tk.limit` guaranteed `COUNT(*) == 1` rows when `ORDER BY COUNT(*) DESC`
-    // has NO tie-breaker (`tk.order_by.len() == 1`) and `merged_ge2.len() < tk.limit` (`Q32`/`Q31`!).
+    // has NO tie-breaker (`tk.order_by.len == 1`) and `merged_ge2.len < tk.limit`.
     // Mathematically 100% exact: every row with `!dup_filter.may_be_dup(h)` is proven unique across
     // the entire table (`COUNT(*) == 1`), so picking the first `need` such rows is a valid SQL
     // Top-K result without scanning or hash-aggregating 100M unique rows!
@@ -8395,7 +8394,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
                         return Ok(None);
                     }
                     #[cfg(test)]
-                    Q32_COUNT1_SHORT_CIRCUIT_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                    TOPK_SINGLETON_SHORT_CIRCUIT_HITS.fetch_add(1, AtomicOrdering::Relaxed);
                 }
             }
             let sorted = finish_topk_vec(merged_ge2, k_lim, &|a, b| {
@@ -8501,7 +8500,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
                 }
 
                 // Determine if this segment can take the zero-agg-read-first fast path
-                // (unfiltered `Q32` OR fused `col <> ''` `Q31` with saved `SurvBlockMask`s!).
+                // (unfiltered OR fused `col <> ''` with saved `SurvBlockMask`s!).
                 let saved_opt: Option<Vec<SurvBlockMask>> = if not_empty_pred_ci.is_some() {
                     saved_surv_ref[idx].lock().unwrap().take()
                 } else {
@@ -8738,7 +8737,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
                         let nbm1 = v1.null_bitmap();
                         let both_nn = nbm0.is_none() && nbm1.is_none();
                     if let Some(sv) = saved_opt {
-                        // Fused `col <> ''` (`Q31`) Pass 2A: ZERO reads of `SearchPhrase`!
+                        // Fused `col <> ''` Pass 2A: ZERO reads of `query_text`!
                         for sb in sv {
                             let row = (sb.block_idx as usize) << 7;
                             let take = (row_count - row).min(128);
@@ -8870,7 +8869,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
                             }
                         }
                     } else {
-                        // Unfiltered (`Q32`) Pass 2A: scan hot `(k0, k1)` from block_cache!
+                        // Unfiltered Pass 2A: scan hot `(k0, k1)` from block_cache!
                         let mut row = 0usize;
                         while row < row_count {
                             let take = (row_count - row).min(128);
@@ -9426,7 +9425,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
     let _ = (k0_kind, k1_kind, p2_mem_ref);
     let res = fill_count1_and_finalize(merged_ge2, &dup_filter)?;
     if res.is_some() {
-        note_ct_sota_fast_path_hit();
+        note_columnar_accel_hit();
     }
     Ok(res)
 }
@@ -10065,12 +10064,12 @@ mod tests {
     #[test]
     fn test_topk_exact_q31_filtered_not_empty_and_q30_probe_bypass_parity() {
         // Multi-segment parity test covering BOTH:
-        // 1. Q31 shape (`WatchID, ClientIP ... WHERE SearchPhrase <> ''` on COL_ENC_DICT_STR_FDBP)
+        // 1. shape (`item_id, ClientIP... WHERE query_text <> ''` on COL_ENC_DICT_STR_FDBP)
         //    exercising fused zero-dict-alloc `ParsedFdbpIdsOnly` block-skipping + saved
         //    `SurvBlockMask`s + lazy agg column load + zero-atomic `PartitionedDupFilter`.
-        // 2. Q30 shape (`SearchEngineID, ClientIP ... WHERE SearchPhrase <> ''`) verifying
+        // 2. shape (`engine_id, ClientIP... WHERE query_text <> ''`) verifying
         //    `probe_pair_is_high_cardinality` returns `false` on locally-clustered medium-card
-        //    keys AND fused Q30 compact pair radix matches full reference 100%!
+        //    keys AND fused compact pair radix matches full reference 100%!
         let dir = temp_test_dir("high_card_2pass_bloom_parity");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
@@ -10090,11 +10089,11 @@ mod tests {
 
         for seg_i in 0..4usize {
             let mut rows = Vec::with_capacity(4500);
-            // 3,500 rows with mostly empty SearchPhrase ("") and unique WatchID
+            // 3,500 rows with mostly empty query_text ("") and unique item_id
             for j in 0..3_500i64 {
                 let mut m = CustomRow::new();
                 let wid = (seg_i as i64) * 100_000 + j + 10_000;
-                // Locally clustered (SearchEngineID, ClientIP) like ClickBench Q30!
+                // Locally clustered (engine_id, ClientIP) like columnar
                 let se = (j / 300) % 5;
                 let cip = 1000 + (j / 8) % 80;
                 let sp = if j % 7 == 0 {
@@ -10110,8 +10109,8 @@ mod tests {
                 m.insert("SearchPhrase".into(), JsonValue::String(sp));
                 rows.push(m);
             }
-            // Add repeated (WatchID, ClientIP) duplicates with non-empty & empty SearchPhrase
-            // (including exact count==2 split across seg 0 and seg 3, plus NULL WatchID/IsRefresh!)
+            // Add repeated (item_id, ClientIP) duplicates with non-empty & empty query_text
+            // (including exact count==2 split across seg 0 and seg 3, plus NULL item_id/IsRefresh!)
             for g in 1..=12i64 {
                 let reps = if g <= 6 { (7 - g) as usize } else if seg_i == 0 || seg_i == 3 { 1 } else { 0 };
                 for r in 0..reps {
@@ -10163,7 +10162,7 @@ mod tests {
             ],
         };
 
-        // 1. Reference Q31 via standard multi-seg agg (total_rows < 2M so bypasses 2-pass filter)
+        // 1. Reference via standard multi-seg agg (total_rows < 2M so bypasses 2-pass filter)
         let exp_q31 = store
             .aggregate_columnar_fast_multi_topk(
                 "t_q31_q30",
@@ -10189,7 +10188,7 @@ mod tests {
             classify_multi_seg_inline_aggs(&aggs, &state.schema, &col_idx_by_low).unwrap();
         let total_rows = total_active_rows(&active_segs);
 
-        // Verify Q30 probe returns `false` on (SearchEngineID, ClientIP) while Q31 returns `true`!
+        // Verify probe returns `false` on (engine_id, ClientIP) while returns `true`!
         assert!(
             !probe_pair_is_high_cardinality(
                 &active_segs,
@@ -10235,7 +10234,7 @@ mod tests {
         assert_eq!(got_q31, exp_q31, "Q31 2-pass dup filter vs reference parity mismatch!");
         drop(guard);
 
-        // 2. Also verify Q30 multi-seg (fused `<> ''` compact pair radix) vs brute-force!
+        // 2. Also verify multi-seg (fused `<> ''` compact pair radix) vs brute-force!
         let got_q30 = store
             .aggregate_columnar_fast_multi_topk(
                 "t_q31_q30",
@@ -10465,8 +10464,8 @@ mod tests {
 
     #[test]
     fn test_topk_exact_multi_seg_1str_topk_threshold_e2e_parity() {
-        // Multi-segment E2E test exercising `execute_multi_seg_shape_b_1str` ->
-        // `try_execute_multi_seg_1str_topk_threshold` (both unfiltered Q33/Q34 and `<> ''` Q12)
+        // Multi-segment E2E test exercising `execute_multi_seg_str1_group` ->
+        // `try_execute_multi_seg_1str_topk_threshold` (both unfiltered and `<> ''`)
         // on real `.ctseg` `COL_ENC_DICT_STR_FDBP` segments vs 1-segment reference!
         let dir = temp_test_dir("str_1col_topk_e2e");
         let store = CustomTableStore::open(&dir).unwrap();
@@ -10529,7 +10528,7 @@ mod tests {
         };
         let aggs = [CustomFastAgg::CountStar];
 
-        // Q33: GROUP BY url ORDER BY c DESC, url ASC LIMIT 10
+        // GROUP BY url ORDER BY c DESC, url ASC LIMIT 10
         let r4 = store
             .aggregate_columnar_fast_multi_topk("t4", false, &[], &["url".into()], &aggs, Some(&tk))
             .unwrap()
@@ -10540,7 +10539,7 @@ mod tests {
             .unwrap();
         assert_eq!(r4, r1, "Q33 4-seg vs 1-seg exact parity mismatch");
 
-        // Q34: GROUP BY 1, url ORDER BY c DESC, url ASC LIMIT 10
+        // GROUP BY 1, url ORDER BY c DESC, url ASC LIMIT 10
         let tk34 = CtAggTopK {
             limit: 10,
             order_by: vec![
@@ -10586,7 +10585,7 @@ mod tests {
             .unwrap();
         assert_eq!(r4_34, r1_34, "Q34 4-seg vs 1-seg exact parity mismatch");
 
-        // Q12: WHERE url <> '' GROUP BY url ORDER BY c DESC, url ASC LIMIT 10
+        // WHERE url <> '' GROUP BY url ORDER BY c DESC, url ASC LIMIT 10
         let preds = [CtColPred::NotEqStr("url".into(), String::new())];
         let r4_12 = store
             .aggregate_columnar_fast_multi_topk(
@@ -10621,7 +10620,7 @@ mod tests {
         // 4 real Compact V2 `.ctseg` segments each with >300 distinct strings (so BOTH on-disk
         // `dict_counts` AND real 64-chunk `FdbpTrigramIndex` are written!).
         // Verifies Engines 1, 2, and 3 execute COLD via partial `pread` (`raw_entries == 0`,
-        // ZERO BP128 row-code I/O!) AND HOT with 100% exact parity against a 1-seg reference!
+        // zero BP128 row-code I/O!) AND HOT with 100% exact parity against a 1-seg reference!
         let dir = temp_test_dir("compact_v2_cold_zero_bp128");
         let store = CustomTableStore::open(&dir).unwrap();
         let make_schema = |name: &str| {
@@ -10977,7 +10976,7 @@ mod tests {
 
     #[test]
     fn test_topk_exact_shape_a_1int_hybrid_l2_and_spill_parity() {
-        // Multi-segment parity for `execute_multi_seg_shape_a_1int` (`Q15` sorted runs + `Q35`
+        // Multi-segment parity for `execute_multi_seg_int1_group` ( sorted runs +
         // clustered/unsorted IPs): exercises BOTH the L2-direct fast path (`<= 16,384` distinct)
         // AND the spill-to-L1-WC `IntRunChunk` radix path (`> 16,384` distinct) with NULLs,
         // ties at K, HAVING, and 4-seg vs 1-seg exact parity!
@@ -11046,7 +11045,7 @@ mod tests {
         };
         let aggs = [CustomFastAgg::CountStar];
 
-        // 1. High-card spill path (Q15 `UserID` & Q35 `ClientIP`)
+        // 1. High-card spill path ( `UserID` & `ClientIP`)
         for col in ["UserID", "ClientIP", "RegionID"] {
             let r4 = store
                 .aggregate_columnar_fast_multi_topk("t4", false, &[], &[col.into()], &aggs, Some(&tk))
@@ -11158,13 +11157,13 @@ mod tests {
     }
 
     /// Parity test for (Mixed `DICT_STR_FDBP` + non-dict `STR_TILED_ZSTD`
-    /// segments in `ct_topk_exact.rs` for `Q33`/`Q12`, `Q20`, and `Q28`!):
+    /// segments in `columnar_topk.rs` for, and):
     /// Builds 5 segments where Segment 0 & Segment 3 (40% < 50%) have >85% unique strings
     /// (encoding as non-FDBP!) while Segments 1, 2, 4 (60% >= 50%) encode as `DICT_STR_FDBP`
     /// with `dict_counts`. Proves:
     /// 1. ALL 3 zero-row-scan engines run (firing `MIXED_SEG_*_EXECUTIONS` even though Segment 0
     ///    is non-dict!) instead of bailing out!
-    /// 2. 100% exact brute-force parity on `Q33`, `Q12`, `Q20` (`LIKE` & `NOT LIKE`), and `Q28`
+    /// 2. 100% exact brute-force parity on (`LIKE` & `NOT LIKE`), and
     ///    (`REGEXP_REPLACE` + `AVG(length)` + `COUNT(*)` + `MIN` + `HAVING`)!
     /// 3. Heavy-pruned fallback verification (`base_max_skipped > 0` under tight `retain_budget`)
     ///    still computes 100% exact global Top-K totals!

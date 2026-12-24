@@ -1660,7 +1660,7 @@ fn rt_p1_q28_zipfian_radix_over_8192_domains_having_nulls_utf8_newlines_and_topk
     )
     .unwrap();
 
-    // Build 2 segments with > 9,000 DISTINCT domains so Q28's 8,192-slot L2 `Q28HotMap`
+    // Build 2 segments with > 9,000 DISTINCT domains so Q28's 8,192-slot L2 `HotStrAggMap`
     // MUST freeze and spill into 256-way radix `tail_parts`, WITH overlapping domains appearing
     // in BOTH the hot map (seg 0) AND tail spill (seg 1)!
     let mut seg0 = String::with_capacity(14_000 * 64);

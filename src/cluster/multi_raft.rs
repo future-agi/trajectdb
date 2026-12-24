@@ -178,7 +178,7 @@ const PROPOSE_NOT_PROPOSED_PREFIX: &str = "propose refused before the log, retry
 /// is known; PostgreSQL clients get SQLSTATE 40003 (`statement_completion_unknown`).
 pub const PROPOSE_OUTCOME_UNKNOWN_PREFIX: &str = "SQLSTATE 40003: ";
 /// Maximum integer accepted on non-term Raft RPC wire fields (`i64::MAX`), ensuring JSON integer
-/// encoding and decoding agree losslessly with zero sign-wrap (`TRA-65`).
+/// encoding and decoding agree losslessly with zero sign-wrap.
 const MAX_RAFT_WIRE_U64: u64 = i64::MAX as u64;
 
 fn parse_optional_caller_role(v: &JsonValue, op: &str) -> Result<Option<String>> {
@@ -269,7 +269,7 @@ fn decode_lossless_u64_json(v: &JsonValue, field: &str, ctx: &str) -> Result<u64
 
 /// Global monotonic counter of Multi-Raft state-machine apply errors (both halted divergence/transient
 /// errors and deterministic leader-side entry errors), exported via `/metrics` as
-/// `trajectdb_multi_raft_apply_errors_total` (`TRA-62`).
+/// `trajectdb_multi_raft_apply_errors_total`.
 static MULTI_RAFT_APPLY_ERRORS_TOTAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -1479,7 +1479,7 @@ pub struct ShardGroupStatus {
     pub highest_observed_term: u64,
     pub fencing_token: FencingToken,
     pub total_spans: usize,
-    /// Cumulative number of state-machine apply errors observed by this shard group (`TRA-62`).
+    /// Cumulative number of state-machine apply errors observed by this shard group.
     pub apply_error_count: u64,
     /// Most recent halted apply error (e.g. missing local table, locked KMS KeyRing, read-only
     /// replica, or RBAC divergence) preventing `last_applied` from advancing; cleared on recovery.
@@ -1869,7 +1869,7 @@ pub fn normalize_scores_lww_for_replication(items: Vec<(EvalScore, bool)>) -> Ve
 }
 
 /// Serializable snapshot of a leader-authenticated [`crate::engine::AuthenticatedPrincipal`]
-/// stored inside committed `MultiRaftCmd::ApplyLocalHttpWrite` Raft log entries (`TRA-15`).
+/// stored inside committed `MultiRaftCmd::ApplyLocalHttpWrite` Raft log entries.
 /// Keeps raw API keys and expiring OIDC JWTs completely out of Raft logs while preserving
 /// exact RBAC, admin/superuser, and tenant-scope enforcement across followers & restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3355,7 +3355,7 @@ pub enum MultiRaftCmd {
         user_id: Option<String>,
     },
     /// Replicate any deterministic local HTTP write (keyed writes, OIDC-authenticated DDL/INSERT/OTLP,
-    /// trace deletes, migrations, rebalance imports/prunes) across all replicas via Raft (`TRA-15`).
+    /// trace deletes, migrations, rebalance imports/prunes) across all replicas via Raft.
     /// The leader authenticates transient `auth_token` before appending, strips `auth_token`, and
     /// persists only the resolved `principal` snapshot in the Raft log!
     ApplyLocalHttpWrite {
@@ -3515,7 +3515,7 @@ impl MultiRaftCmd {
             items
                 .iter()
                 .map(|(s, is_del)| {
-                    // Lossless rationale so replicas keep the score's tenant scope/key (`TRA-309`).
+                    // Lossless rationale so replicas keep the score's tenant scope/key.
                     let mut j = s.to_replication_json();
                     if *is_del
                         && let JsonValue::Object(ref mut m) = j
@@ -5139,7 +5139,7 @@ impl ShardSnapshotPayload {
             crate::cluster::apply_level::parse_apply_level_field(&v, "multi-raft snapshot")?;
         let applied_index = v.get("applied_index").and_then(|x| x.as_u64()).unwrap_or(0);
         // Leaders write their own term here as a plain integer; anything else is refused like
-        // any other malformed Raft term (`TRA-65`).
+        // any other malformed Raft term.
         let fencing_term =
             parse_optional_strict_raft_term(&v, "fencing_term", "multi-raft snapshot")?;
         let fencing_leader_id = v
@@ -5400,7 +5400,7 @@ struct StreamCatalogImport {
 
 impl SnapshotStreamChunk {
     /// Whether this chunk carries catalog state. A follower stages such chunks and applies
-    /// them only once the whole stream has arrived (`TRA-199`).
+    /// them only once the whole stream has arrived.
     fn carries_catalog(&self) -> bool {
         self.custom_tables_json.is_some()
             || self.custom_tables_chunk_json.is_some()
@@ -6351,7 +6351,7 @@ impl AppliedEntryError {
     /// - Local-state-dependent errors (`NotFound`, `PermissionDenied`, missing-object `QueryExec`)
     ///   are ONLY allowed to advance `applied_index` on the proposing leader (which has NOT acked
     ///   the client and will return the error from `wait_for_commit`). Followers MUST halt apply
-    ///   before advancing `applied_index` so acked writes are never silently dropped (`TRA-62`).
+    ///   before advancing `applied_index` so acked writes are never silently dropped.
     fn from_apply_error(err: &DbError, is_locally_proposed: bool) -> Option<Self> {
         if Self::is_transient_local_state_error(err) {
             return None;
@@ -6437,7 +6437,7 @@ struct ShardRaftRuntime {
     applied_http_responses: BTreeMap<u64, (u16, Vec<u8>)>,
     /// `ApplyLocalHttpWrite` indices proposed on THIS node whose proposer has not yet read the
     /// applied outcome in `wait_for_commit`. Their applied history is never evicted until read,
-    /// so a committed write is not reported without its outcome (`TRA-15`). Bounded by
+    /// so a committed write is not reported without its outcome. Bounded by
     /// `MAX_PENDING_HTTP_READBACKS`.
     pending_http_readbacks: std::collections::BTreeSet<u64>,
     /// Recently proposed `InsertCustomRows` `op_id -> (raft_index, term)` still awaiting apply.
@@ -6447,7 +6447,7 @@ struct ShardRaftRuntime {
     /// Raft `(index -> term)` entries proposed locally by THIS node via `propose_cmd_local`.
     /// Used to distinguish leader-local poison-pill rejections (where the client receives the error)
     /// from follower-side local-state divergence (which MUST halt apply instead of dropping acked
-    /// writes, `TRA-62`).
+    /// writes).
     locally_proposed_entries: BTreeMap<u64, u64>,
     /// Cumulative state-machine apply errors observed by this shard group.
     apply_error_count: u64,
@@ -6475,9 +6475,9 @@ struct ShardRaftRuntime {
     /// Last time this leader initiated an automatic snapshot repair for `peer_id`.
     peer_snapshot_repair_at: HashMap<u64, Instant>,
     /// Durable applied index at which a fence or applied-watermark write last failed, with the
-    /// time of its last log message (deduplicates retry-loop counter/log spam, `TRA-65`).
+    /// time of its last log message (deduplicates retry-loop counter/log spam).
     metadata_error_at: Option<(u64, Instant)>,
-    /// Per-peer supported `MultiRaftCmd` ops learned from Raft RPC responses (`TRA-325`).
+    /// Per-peer supported `MultiRaftCmd` ops learned from Raft RPC responses.
     peer_supported_ops: HashMap<u64, Vec<String>>,
     /// Per-entry apply outcome digests of this replica and, while leader, the comparison with
     /// each follower's reported digests (`crate::cluster::apply_results`).
@@ -6720,7 +6720,7 @@ impl ShardRaftRuntime {
     fn start_pre_vote(&mut self, base_ms: u64, shard_id: u32) {
         self.reset_election_deadline(base_ms, shard_id);
         // With the term or log range exhausted there is no next election: give up the campaign
-        // instead of asking peers to vote for a term this node can never use (`TRA-65`).
+        // instead of asking peers to vote for a term this node can never use.
         let Ok(next_term) = self.node.next_election_term() else {
             self.node.retire_campaign();
             self.cancel_pre_vote();
@@ -6940,14 +6940,14 @@ impl ShardRaftRuntime {
     }
 }
 
-/// Upper bound on `ShardRaftRuntime::pending_http_readbacks` (`TRA-15`). A proposer that never
+/// Upper bound on `ShardRaftRuntime::pending_http_readbacks`. A proposer that never
 /// reaches `wait_for_commit` cannot pin applied history forever: past this bound the oldest pin
 /// is dropped and that entry falls back to the ordinary eviction order.
 const MAX_PENDING_HTTP_READBACKS: usize = 8192;
 
 /// Remove the oldest keys of `map` until it holds at most `cap` entries. Keys in `pinned` are
 /// skipped, and eviction stops at key `stop_at` when given (that key and every later one stay).
-/// Returns the removed keys in ascending order (`TRA-15`).
+/// Returns the removed keys in ascending order.
 fn evict_oldest_unpinned<V>(
     map: &mut BTreeMap<u64, V>,
     cap: usize,
@@ -7180,7 +7180,7 @@ struct SnapshotInstallOwnership {
 }
 
 /// `true` when a replayed migration record or rollback reply at HTTP 5xx is a statement failure
-/// that every replica records as the entry's outcome instead of halting on (`TRA-15`). The
+/// that every replica records as the entry's outcome instead of halting on. The
 /// handler tags such a reply with the `deterministic_client` error class, which it sets only
 /// for errors that follow from the statements and the replicated catalog
 /// (`migration_error_class` in `server::routes`), such as an unknown function in a statement or
@@ -8440,7 +8440,7 @@ impl ShardRaftGroup {
         let record_applied = cfg.db.prepare_raft_apply(cfg.shard_id)?;
         record_applied(persisted_applied);
         // A lagging peer learns about deletes only from the keyed snapshot, so local SST
-        // compaction must keep the delete markers (`TRA-15`), and shared-DB shard snapshots need
+        // compaction must keep the delete markers, and shared-DB shard snapshots need
         // this group's key ownership registered before any compaction or install runs.
         cfg.db
             .register_raft_shard_keys(cfg.shard_id, &owned_keys, effective_shared_db)?;
@@ -9900,7 +9900,7 @@ impl ShardRaftGroup {
             let ok = req.term >= eff;
             if ok {
                 // A term that cannot be persisted is not acknowledged: the node has already
-                // stepped down, and the leader retries (`TRA-65`).
+                // stepped down, and the leader retries.
                 if req.term > rt.node.current_term {
                     rt.node.observe_higher_term(req.term)?;
                 } else if rt.node.role != RaftRole::Follower {
@@ -10029,7 +10029,7 @@ impl ShardRaftGroup {
         }
     }
 
-    /// Handle incoming `InstallSnapshot` RPC with strict validation and ZERO TOCTOU window
+    /// Handle incoming `InstallSnapshot` RPC with strict validation and zero TOCTOU window
     /// between term verification, local `TrajectDb` state reconciliation, and Raft snapshot commit.
     pub fn handle_install_snapshot(&self, req: &InstallSnapshotReq) -> Result<InstallSnapshotResp> {
         self.handle_install_snapshot_reporting(req)
@@ -10264,7 +10264,7 @@ impl ShardRaftGroup {
             record_applied(req.last_included_index);
             // Only the window-checked RPC term reaches the fencing guard. The payload's own
             // `fencing_term` is the term its leader held when it built the snapshot, never above
-            // `req.term` for an honest leader, and it has no jump bound (`TRA-65`).
+            // `req.term` for an honest leader, and it has no jump bound.
             self.record_observed_term(req.term, req.leader_id, req.last_included_index);
             self.commit_cv.notify_all();
             drop(_apply_guard);
@@ -10283,7 +10283,7 @@ impl ShardRaftGroup {
     /// extensions, databases, MVs, dictionaries) touches `self.db` before the exact last chunk
     /// has arrived and the term has been rechecked. The staged chunks are then replayed from
     /// disk one at a time, so a stream that stops early or is superseded never leaves a
-    /// partial install visible to reads (`TRA-15`, `TRA-199`).
+    /// partial install visible to reads.
     ///
     /// `installed_index` is set to the snapshot index only when this chunk completed an install
     /// that replaced the local state; it stays `None` otherwise.
@@ -10358,7 +10358,7 @@ impl ShardRaftGroup {
 
         // Refuse the install at chunk 0, before anything is staged, while a local custom table
         // is held unavailable (corrupt catalog entry): the custom-table reset would wipe its
-        // preserved files (`TRA-40`). `import_snapshot_chunk_bytes` re-checks on the reset. A
+        // preserved files. `import_snapshot_chunk_bytes` re-checks on the reset. A
         // table held only because its directory is missing does not refuse the install, which
         // carries its rows and clears the hold.
         if chunk.chunk_seq == 0 {
@@ -10426,7 +10426,7 @@ impl ShardRaftGroup {
 
         // Only the exact last chunk may close an install, and only the last chunk may say so.
         // A truncated or mislabelled stream is refused before anything is staged or applied, and
-        // the session is dropped so the leader restarts from chunk 0 (`TRA-199`).
+        // the session is dropped so the leader restarts from chunk 0.
         if chunk.chunk_seq >= session.total_chunks
             || done != (chunk.chunk_seq + 1 == session.total_chunks)
             || (total_chunks_hint != 0 && total_chunks_hint != session.total_chunks)
@@ -10439,7 +10439,7 @@ impl ShardRaftGroup {
 
         // Stage the exact received chunk bytes on disk (AEAD-encrypted at rest when `key_ring` is set!) so:
         // 1. The whole payload is replayed from these files, one chunk at a time and in chunk
-        //    order, only once the whole stream has arrived (`TRA-15`, `TRA-199`), and
+        //    order, only once the whole stream has arrived, and
         // 2. If this follower later becomes leader, `persist_dir/snapshot_stream_v2/` holds real chunks!
         let snap_applied_idx = chunk.applied_index.max(req.last_included_index);
         let staged_chunk_path = staging_dir.join(format!("chunk_{:06}.bin", chunk.chunk_seq));
@@ -10520,7 +10520,7 @@ impl ShardRaftGroup {
             // Every chunk is now staged and the term has been rechecked, so the payload is
             // applied only from here on, from disk, one chunk at a time and in chunk order. A
             // stream that stopped early or was restarted at chunk 0 left local reads untouched
-            // (`TRA-15`, `TRA-199`).
+            // .
             let (has_local_spans, has_local_keyed) = self.db.has_any_local_snapshot_rows()?;
             let needs_reconcile = !rt.owned_traces.is_empty()
                 || !rt.tombstone_traces.is_empty()
@@ -10812,7 +10812,7 @@ impl ShardRaftGroup {
                 }
             }
 
-            // The catalog replays last, in chunk order (`TRA-199`). MV and dictionary parts
+            // The catalog replays last, in chunk order. MV and dictionary parts
             // are rebuilt one chunk at a time and installed together after the last of them.
             let mut catalog_import = StreamCatalogImport::default();
             for (i, &seq) in session.catalog_chunks.iter().enumerate() {
@@ -10976,7 +10976,7 @@ impl ShardRaftGroup {
     }
 
     /// Read back and decode one chunk that `handle_install_stream_snapshot_chunk` staged under
-    /// `staging_dir`, so a complete stream replays one bounded chunk at a time (`TRA-15`).
+    /// `staging_dir`, so a complete stream replays one bounded chunk at a time.
     fn read_staged_stream_chunk(
         &self,
         staging_dir: &Path,
@@ -11003,7 +11003,7 @@ impl ShardRaftGroup {
     }
 
     /// Apply the catalog parts of one staged stream chunk, in the order a single chunk always
-    /// used. Called only from the last chunk of a complete stream (`TRA-199`).
+    /// used. Called only from the last chunk of a complete stream.
     ///
     /// An MV or dictionary state part only adds to `import`; the rebuilt state replaces the
     /// local catalog in [`Self::finish_stream_snapshot_catalog`].
@@ -11195,7 +11195,7 @@ impl ShardRaftGroup {
         // - Shard eval scores replicated under Multi-Raft are restored alongside spans!
         //
         // `import_state_bytes` below refuses while a local custom table is unavailable (corrupt
-        // catalog entry); refuse before reconciling spans so the install never half-applies (`TRA-40`).
+        // catalog entry); refuse before reconciling spans so the install never half-applies.
         // A hold that only guards a missing table directory is cleared by that import instead.
         if snap.custom_tables_json.is_some() {
             self.db
@@ -11374,7 +11374,7 @@ impl ShardRaftGroup {
         })
     }
 
-    /// Report a failed fence or applied-watermark write in `last_apply_error` (`TRA-65`). The
+    /// Report a failed fence or applied-watermark write in `last_apply_error`. The
     /// caller returns before publishing the watermark, so the next apply pass retries the same
     /// entries. Retries while the durable watermark stays put are counted once and logged at
     /// most once a minute, like a halt. A later entry that halted in the same pass is named
@@ -11684,7 +11684,7 @@ impl ShardRaftGroup {
                 )?;
             }
             // A committed fence must be durable in `raft_meta.state` before its applied
-            // watermark (`TRA-65`). If either write fails, return before publishing the
+            // watermark. If either write fails, return before publishing the
             // watermark so `applied_index.state` stays put and the next pass retries these
             // entries, and show the failure in `last_apply_error`. A fence above
             // `MAX_RAFT_TERM`, which only an older build could have committed, cannot become a
@@ -11752,7 +11752,7 @@ impl ShardRaftGroup {
                 }
                 // Bound the per-index applied history, oldest first, but never evict an
                 // `ApplyLocalHttpWrite` index whose local proposer has not read its outcome yet
-                // (`TRA-15`): otherwise a committed write is reported without its outcome.
+                // : otherwise a committed write is reported without its outcome.
                 let snapshot_index = rt.node.snapshot_index;
                 let rt_state = &mut *rt;
                 let pinned = &rt_state.pending_http_readbacks;
@@ -11888,7 +11888,7 @@ impl ShardRaftGroup {
                         }
                     }
                     let _reset = FlagReset(bg_flag);
-                    // A refusal (for example while a custom table is unavailable, `TRA-40`) or an
+                    // A refusal (for example while a custom table is unavailable) or an
                     // I/O error leaves the log uncompacted: log it instead of discarding it.
                     if let Err(e) = compact_snapshot_io(
                         shard_id,
@@ -11919,7 +11919,7 @@ impl ShardRaftGroup {
     /// apply without advancing `applied_index`. Local-state-dependent errors (`NotFound`,
     /// `PermissionDenied`, missing-object `QueryExec`) halt apply on non-proposing replicas
     /// (followers / restarted nodes) so committed writes acked by the leader are NEVER silently
-    /// dropped (`TRA-62`).
+    /// dropped.
     fn apply_single_entry(
         &self,
         entry: &RaftLogEntry,
@@ -11927,7 +11927,7 @@ impl ShardRaftGroup {
     ) -> Result<ApplyEntryOutcome> {
         // Decode failures (unknown op, non-UTF8, malformed JSON, missing fields) are NOT
         // deterministic application errors: halt before advancing `applied_index` so a mixed-version
-        // replica resumes cleanly once upgraded (`TRA-325`). An entry stamped with an apply level
+        // replica resumes cleanly once upgraded. An entry stamped with an apply level
         // this build does not support is such a decode failure.
         let _supported_levels = self.supported_apply_level_scope();
         let (cmd, envelope) = MultiRaftCmd::decode_log_entry(&entry.command)?;
@@ -12112,7 +12112,7 @@ impl ShardRaftGroup {
                 sql, caller_role, ..
             } => {
                 // Fail closed on unknown/empty `caller_role`: NEVER downgrade `Some(unknown)` to
-                // superuser `None` (`TRA-14`).
+                // superuser `None`.
                 let effective_role = match caller_role.as_deref() {
                     None => None,
                     Some(r) if r.trim().is_empty() || !self.db.role_exists(r) => {
@@ -12174,7 +12174,7 @@ impl ShardRaftGroup {
                     }
                 }
                 // Fail closed on unknown/empty `caller_role`: NEVER downgrade `Some(unknown)` to
-                // superuser `None` (`TRA-14`).
+                // superuser `None`.
                 let effective_role = match caller_role.as_deref() {
                     None => None,
                     Some(r) if r.trim().is_empty() || !self.db.role_exists(r) => {
@@ -13230,7 +13230,7 @@ impl ShardRaftGroup {
             // database returns 404 on the leader without entering consensus. Resolve it exactly
             // as the handler does: `?database=` found by its decoded name (exact case) before
             // `X-ClickHouse-Database`, and an invalid name refused as the handler's 400
-            // (`TRA-364`).
+            // .
             let resolved_db = crate::server::routes::resolve_clickhouse_http_database(req);
             let explicit_db = match resolved_db {
                 Ok((name, true)) => Some(name),
@@ -13317,7 +13317,7 @@ impl ShardRaftGroup {
                 }
             }
             // ClickHouse `POST /` inserts: reject a table that is missing on this leader before
-            // proposing (`TRA-62`), so a leader missing the table never records the error while
+            // proposing, so a leader missing the table never records the error while
             // followers that have it apply the rows.
             // The check always runs on the leader. `propose_cmd_local` has already waited until
             // the leader applied every entry that may change its catalog, including all entries
@@ -14232,7 +14232,7 @@ impl ShardRaftGroup {
 
     /// Reject a proposal whose fencing `term` is stale. A stale caller alone does not retire a
     /// healthy leader, but if this leader's own term has also been superseded it steps down here,
-    /// even though the proposal returns early (`TRA-65`).
+    /// even though the proposal returns early.
     /// Highest of `raft_term` and the local and external fencing guards' highest observed terms.
     fn epoch_fence_base_from(&self, raft_term: u64) -> u64 {
         raft_term
@@ -14592,7 +14592,7 @@ impl ShardRaftGroup {
                 crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
                 // Every replica runs this SQL itself at apply, so a volatile call that the rewrite
                 // below does not materialize (e.g. in `DELETE ... WHERE`, or `today()`) would give
-                // each replica its own value (TRA-290). Refuse it here, before the log; committed
+                // each replica its own value. Refuse it here, before the log; committed
                 // entries from older leaders still apply unchanged.
                 let materialized = rewrite_volatile_sql_calls_for_db(
                     &self.db,
@@ -14635,19 +14635,19 @@ impl ShardRaftGroup {
                     None,
                     crate::query::lexer::SqlDialect::Standard,
                 )?;
-                // TRA-308: refuse undecodable Array/Tuple/Map string literals before proposing.
+                // refuse undecodable Array/Tuple/Map string literals before proposing.
                 crate::query::executor::pre_check_container_text(&self.db, &stmt)?;
                 // A wrong `Vector(N)` length visible in the statement is refused here; a computed
                 // value is refused below unless the entry is stamped for strict value checks.
                 unverified_vector =
                     crate::query::executor::unverified_vector_assignment(&self.db, &stmt)?;
-                // TRA-276: refuse an incremental view body the view cannot compute per row here;
+                // refuse an incremental view body the view cannot compute per row here;
                 // apply skips that check so committed entries keep applying the same way.
                 crate::query::executor::pre_check_incremental_mv_create(&stmt)?;
                 // Unknown functions in `MATERIALIZED` / `ALIAS` column expressions are refused
                 // here; apply skips that check so committed entries keep applying the same way.
                 crate::query::executor::pre_check_computed_column_functions(&stmt)?;
-                // TRA-181: replicas apply DML with the newer correlation checks off, so a
+                // replicas apply DML with the newer correlation checks off, so a
                 // subquery that reaches the outer row through a JSON path, `attributes.<key>`,
                 // `alias.TRAJECTORY`, ARRAY JOIN or LIMIT BY is refused here, before the log.
                 // The role is normalized the way `query_as_role` normalizes it at apply.
@@ -14886,7 +14886,7 @@ impl ShardRaftGroup {
                 // Authenticate transient caller credentials on the leader BEFORE appending to the
                 // Raft log, then strip ALL raw credentials (`Authorization`, `X-Api-Key`,
                 // `X-ClickHouse-Key`, `X-ClickHouse-User`, `?user=`, `?password=`) and internal
-                // coordinator admin markers so ONLY the resolved principal enters the Raft log (`TRA-15`).
+                // coordinator admin markers so ONLY the resolved principal enters the Raft log.
                 let mut auth_headers: HashMap<String, String> = headers
                     .iter()
                     .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
@@ -14898,7 +14898,7 @@ impl ShardRaftGroup {
                 // Read `?password=` / `?user=` the way the handler reads them for ClickHouse
                 // SQL (decoded name, exact case, first pair, value decoded once), here without
                 // the handler's ClickHouse-SQL-only check, and drop every credential-named pair,
-                // in any spelling, from the query that enters the log (`TRA-364`).
+                // in any spelling, from the query that enters the log.
                 let query_creds =
                     crate::server::routes::split_query_string_credentials(query.as_str());
                 if auth_token.is_none() {
@@ -15071,7 +15071,7 @@ impl ShardRaftGroup {
                     ));
                 } else {
                     erasure = replicated_request_is_erasure(&auth_req, effective_level);
-                    // TRA-308: refuse undecodable Array/Tuple/Map strings before proposing; the
+                    // refuse undecodable Array/Tuple/Map strings before proposing; the
                     // apply path keeps the legacy coercion for every replica.
                     pre_check_http_write_container_text(
                         &self.db,
@@ -15089,8 +15089,8 @@ impl ShardRaftGroup {
                         &auth_req.body,
                         effective_level,
                     )?;
-                    // TRA-21: a ClickHouse literal must decode the same under the escape rules
-                    // replicas apply with; TRA-181: refuse correlated DML subqueries before the
+                    // a ClickHouse literal must decode the same under the escape rules
+                    // replicas apply with; refuse correlated DML subqueries before the
                     // log.
                     pre_check_http_write_clickhouse_escapes(&auth_req)?;
                     let dml_role = verified
@@ -15305,7 +15305,7 @@ impl ShardRaftGroup {
                     // An `INSERT ... VALUES` replayed as SQL (the coordinator's fallback for
                     // values it cannot fold, e.g. `now() - INTERVAL 1 HOUR` or `concat(...)`)
                     // leaves each replica to fill omitted dynamic-DEFAULT columns with its own
-                    // clock and random generator (TRA-290). Refuse it here, before the log;
+                    // clock and random generator. Refuse it here, before the log;
                     // committed entries from older leaders still apply unchanged.
                     if method.eq_ignore_ascii_case("POST") && path == "/api/v1/query" {
                         let omitted =
@@ -15602,7 +15602,7 @@ impl ShardRaftGroup {
 
         let mut idemp_guard: Option<ProposerHttpIdempGuard<'_>> = None;
         let (idx, term, is_single_node, span_count) = loop {
-            // TRA-312: a no-version dataset POST is numbered from the stored latest version plus
+            // a no-version dataset POST is numbered from the stored latest version plus
             // the log entries above `last_applied`. `apply_committed` writes entries to the DB
             // before it raises `last_applied`, holding `apply_lock` (not `runtime`) the whole
             // time. Taking `apply_lock` first (the documented `apply_lock -> runtime` order) keeps
@@ -15937,7 +15937,7 @@ impl ShardRaftGroup {
                         .unwrap_or(0),
                 );
                 // Retire first: even if the superseding term cannot be recorded (out of range or
-                // a failed write), this node must stop acting as the current leader (`TRA-65`).
+                // a failed write), this node must stop acting as the current leader.
                 rt.node.step_down_quorum_lost();
                 rt.cancel_pre_vote();
                 self.commit_cv.notify_all();
@@ -16232,7 +16232,7 @@ impl ShardRaftGroup {
                 rt.locally_proposed_entries.remove(&oldest);
             }
             if awaits_http_readback {
-                // Pin this entry's applied history until `wait_for_commit` reads it (`TRA-15`).
+                // Pin this entry's applied history until `wait_for_commit` reads it.
                 rt.pending_http_readbacks.insert(idx);
                 while rt.pending_http_readbacks.len() > MAX_PENDING_HTTP_READBACKS {
                     if rt.pending_http_readbacks.pop_first().is_none() {
@@ -16562,7 +16562,7 @@ impl ShardRaftGroup {
     ) -> Result<ProposeReceipt> {
         let res = self.wait_for_commit_inner(target_idx, proposed_term, applied_spans, timeout);
         // The proposer has read (or given up on) this entry's outcome: release the pin taken in
-        // `propose_cmd_local` so its applied history follows the ordinary eviction (`TRA-15`).
+        // `propose_cmd_local` so its applied history follows the ordinary eviction.
         if let Ok(mut rt) = self.runtime.lock() {
             rt.pending_http_readbacks.remove(&target_idx);
         }
@@ -16626,7 +16626,7 @@ impl ShardRaftGroup {
                 )));
             }
             // A committed fence can retire this leader before the batch holding `target_idx`
-            // publishes its applied watermark. The entry is still committed (`TRA-65`).
+            // publishes its applied watermark. The entry is still committed.
             let committed = rt.node.commit_index >= target_idx
                 && rt.node.term_at(target_idx) == proposed_term;
             if !committed
@@ -17176,7 +17176,7 @@ impl ShardRaftGroup {
             if resp.term > rt.node.current_term {
                 rt.cancel_pre_vote();
                 // A higher term that cannot be persisted is neither adopted nor recorded in the
-                // fencing guard; the node has already stepped down (`TRA-65`).
+                // fencing guard; the node has already stepped down.
                 if rt.node.observe_higher_term(resp.term).is_err() {
                     self.commit_cv.notify_all();
                     return false;
@@ -17256,7 +17256,7 @@ impl ShardRaftGroup {
         } else {
             // Record the peer's term in the fencing guard only if `handle_vote_response` could
             // accept it: the guard's highest term is fed to `observe_higher_term` on the next
-            // propose, so an out-of-window term would bypass the jump bound (`TRA-65`).
+            // propose, so an out-of-window term would bypass the jump bound.
             if resp.term > 0 && resp_term_in_window {
                 let _ = self
                     .fencing_guard
@@ -17331,7 +17331,7 @@ impl ShardRaftGroup {
         };
 
         // Only a term `handle_append_response` could accept reaches the fencing guard, whose
-        // highest term feeds `observe_higher_term` on the next propose (`TRA-65`).
+        // highest term feeds `observe_higher_term` on the next propose.
         if resp.term > req_term && resp_term_in_window {
             let _ = self
                 .fencing_guard
@@ -17408,7 +17408,7 @@ impl ShardRaftGroup {
             (commit_adv, role_chg, tail, resp_term_in_window)
         };
         // Only a term `handle_install_snapshot_response` could accept reaches the fencing guard,
-        // whose highest term feeds `observe_higher_term` on the next propose (`TRA-65`).
+        // whose highest term feeds `observe_higher_term` on the next propose.
         if resp.term > req_term && resp_term_in_window {
             let _ = self
                 .fencing_guard
@@ -19198,7 +19198,7 @@ impl MultiRaftTransport {
             }
             ("POST", "propose") => {
                 // Check leadership BEFORE decoding the command so a non-leader receiving an
-                // unknown future op returns retryable 503 NotLeader rather than client 400 (`TRA-325`).
+                // unknown future op returns retryable 503 NotLeader rather than client 400.
                 if let Some(nl) = group.not_leader_hint_if_not_leader() {
                     return HttpResponse::json(503, nl.to_json().to_canonical_string());
                 }
@@ -19212,7 +19212,7 @@ impl MultiRaftTransport {
                 };
                 // `MultiRaftCmd::from_json` also decodes committed log entries, so it is left as
                 // is. A proposed `epoch_fence` must carry `new_term` as a JSON integer in
-                // 0..=MAX_RAFT_TERM, the strict form the other Raft term fields use (`TRA-65`).
+                // 0..=MAX_RAFT_TERM, the strict form the other Raft term fields use.
                 if matches!(cmd, MultiRaftCmd::EpochFence { .. })
                     && let Err(e) =
                         parse_required_strict_raft_term(cmd_val, "new_term", "epoch_fence")
@@ -19601,7 +19601,7 @@ pub struct MultiRaftNodeConfig {
     /// `X-TrajectDB-Raft-Peer-Token` (defaults to `TRAJECTDB_RAFT_PEER_TOKEN` env var if set).
     pub peer_auth_token: Option<String>,
     /// Optional explicit allowlist of client-certificate identities (SAN DNS/URI or Subject CN)
-    /// permitted to authenticate over mTLS (`TRA-14`). When empty and mTLS client auth is enabled,
+    /// permitted to authenticate over mTLS. When empty and mTLS client auth is enabled,
     /// accepted client certs must bind to a configured peer node ID or non-loopback peer hostname.
     pub allowed_peer_identities: Vec<String>,
     /// Optional per-node override for [`ShardRaftConfig::preserve_downgrade`]. When `None`, each
@@ -19648,7 +19648,7 @@ impl MultiRaftNodeConfig {
         }
     }
 
-    /// Configure explicit allowed client-certificate peer identities for mTLS binding (`TRA-14`).
+    /// Configure explicit allowed client-certificate peer identities for mTLS binding.
     pub fn with_allowed_peer_identities(mut self, ids: Vec<String>) -> Self {
         self.allowed_peer_identities = ids
             .into_iter()
@@ -20450,7 +20450,7 @@ impl MultiRaftClusterNode {
             },
             None => MaybeTlsStream::Plain(stream),
         };
-        // Enforce cryptographic mTLS peer identity binding (`TRA-14`): any CA-signed cert whose
+        // Enforce cryptographic mTLS peer identity binding: any CA-signed cert whose
         // SAN/CN is NOT bound to a configured peer node ID / hostname / explicit allowlist is rejected,
         // and consensus RPCs cross-check the JSON sender ID against the authenticated cert's bound node ID!
         let mtls_peer = if tls_s.is_some_and(|t| t.require_client_auth) {
@@ -20648,7 +20648,7 @@ impl MultiRaftClusterNode {
     }
 
     /// Verify that an mTLS client certificate is bound to a configured Multi-Raft peer identity
-    /// (`TRA-14`), returning the bound node IDs so consensus RPCs (`request_vote`, `append_entries`,
+    /// , returning the bound node IDs so consensus RPCs (`request_vote`, `append_entries`,
     /// `install_snapshot`, `timeout_now`) strictly cross-check the RPC sender ID against the
     /// authenticated peer certificate:
     /// - Wildcard SANs/CNs (`*`) are always rejected; IP-only SANs are not matched for identity binding.
@@ -21163,7 +21163,7 @@ impl MultiRaftClusterNode {
                 let tr = &transferred;
                 scope.spawn(move || {
                     // Wait (bounded by `deadline`) for at least one healthy follower to catch up
-                    // to `commit_index` BEFORE stepping down or sending `TimeoutNow` (`TRA-155`).
+                    // to `commit_index` BEFORE stepping down or sending `TimeoutNow`.
                     while Instant::now() < deadline
                         && !self.shutdown.load(Ordering::Acquire)
                     {
@@ -22168,7 +22168,7 @@ impl ShardLeaderRouter {
 
     /// Replicate any deterministic local HTTP write (keyed writes, OIDC-authenticated SQL/OTLP,
     /// trace deletes, migrations, rebalance imports/prunes) through `shard_id`'s Raft quorum
-    /// (`TRA-15`). Leader verifies `auth_token` before appending and strips credentials from the log.
+    /// . Leader verifies `auth_token` before appending and strips credentials from the log.
     #[allow(clippy::too_many_arguments)]
     pub fn propose_local_http_write_quorum(
         &self,
@@ -22871,7 +22871,7 @@ fn propose_unavailable_backoff(consecutive: u32, jitter_seed: u64) -> Duration {
 /// Lower bound on the client TLS handshake budget for one Multi-Raft peer RPC.
 const RAFT_TLS_HANDSHAKE_FLOOR: Duration = Duration::from_millis(700);
 
-/// Overall client TLS handshake deadline for one Multi-Raft peer RPC dial (`TRA-179`).
+/// Overall client TLS handshake deadline for one Multi-Raft peer RPC dial.
 ///
 /// The budget follows the RPC's own I/O timeout (`rpc_timeout`, 1.5 s by default, for votes and
 /// appends), never drops below the TCP connect timeout, and never drops below
@@ -23205,7 +23205,7 @@ fn pre_check_http_write_kms_ddl(req: &HttpRequest, apply_level: u32) -> Result<b
 }
 
 /// `true` when a replayed `POST /api/v1/query` body is SQL that every replica would evaluate
-/// with its own clock or random generator (TRA-290), after the leader materializes the calls
+/// with its own clock or random generator, after the leader materializes the calls
 /// `rewrite_volatile_sql_calls` covers. Reads the body the way `handle_query` does: a JSON
 /// `query`/`sql` field, otherwise the raw text. SQL that does not parse here is left to the
 /// replica handler, which rejects it the same way on every replica.
@@ -23378,7 +23378,7 @@ fn replicated_request_is_erasure(req: &HttpRequest, apply_level: u32) -> bool {
 
 /// Columns a replicated SQL `INSERT ... VALUES` into a custom table leaves out although their
 /// DEFAULT is a stored expression (`generateUUIDv4()`, `now()`, `now64(...)`,
-/// `toUnixTimestamp64*(...)`), in schema order (TRA-290). Every replica that runs the statement
+/// `toUnixTimestamp64*(...)`), in schema order. Every replica that runs the statement
 /// fills such a column itself, with its own clock and random generator, so one committed entry
 /// would store a different value on each replica. A column counts as supplied when the column
 /// list names it exactly (apply matches names exactly), or, with no column list, when every
@@ -23459,7 +23459,7 @@ fn replicated_query_body_omitted_dynamic_defaults(
 }
 
 /// True when `normalize_dataset_http_command` numbers this command from the stored latest
-/// dataset version plus the unapplied log (`TRA-312`): a non-empty `POST /api/v1/datasets`.
+/// dataset version plus the unapplied log: a non-empty `POST /api/v1/datasets`.
 fn allocates_dataset_version(cmd: &MultiRaftCmd) -> bool {
     matches!(
         cmd,
@@ -23524,7 +23524,7 @@ fn count_sql_promotes_for_dataset(sql_text: &str, target_name: &str) -> usize {
 }
 
 /// End (exclusive) of the quoted literal or quoted identifier that starts at byte `i` of `s`,
-/// and whether it is closed, scanned the way `tokenize_query_with_dialect` scans it (TRA-290):
+/// and whether it is closed, scanned the way `tokenize_query_with_dialect` scans it:
 /// - `E'...'` at a token start, in either dialect: backslash escapes and `''`;
 /// - `'...'`: `''` always, plus backslash escapes under [`SqlDialect::ClickHouse`]
 ///   (`scan_clickhouse_quoted_literal`), so `'it\'s now()'` stays one literal there;
@@ -25054,7 +25054,7 @@ fn materialize_migration_temporal_keywords_body(db: &TrajectDb, body: &[u8]) -> 
 }
 
 /// Body of a replayed ClickHouse `INSERT INTO <custom table> FORMAT JSONEachRow` with every
-/// omitted dynamic-DEFAULT column filled once (TRA-290); `Ok(None)` when the request is not such
+/// omitted dynamic-DEFAULT column filled once; `Ok(None)` when the request is not such
 /// an insert or nothing was omitted. A failure to fill is returned, so the leader refuses the
 /// write instead of proposing the sparse body that each replica would fill differently.
 fn materialize_ch_jsoneachrow_body(
@@ -25166,7 +25166,7 @@ fn parse_ch_jsoneachrow_insert(
     Some((header_opt, table_name.to_string(), rows))
 }
 
-/// TRA-308: the SQL text of a replicated HTTP write, either the `query`/`sql` field of a
+/// the SQL text of a replicated HTTP write, either the `query`/`sql` field of a
 /// `POST /api/v1/query` JSON body or a ClickHouse `POST /` statement (from the `query`
 /// parameter, else the body). `None` when the write carries no SQL text.
 fn replicated_http_write_sql(path: &str, query: &str, body: &[u8]) -> Option<String> {
@@ -25429,7 +25429,7 @@ fn replicated_http_write_compaction_statements(
     }
 }
 
-/// TRA-308: refuse a replicated HTTP write that would store an undecodable string in an
+/// refuse a replicated HTTP write that would store an undecodable string in an
 /// `Array`/`Tuple`/`Map` column, before it is proposed. Committed entries keep the earlier
 /// coercion at apply, so this leader-side check is where such writes are refused on Multi-Raft
 /// shards. Writes this cannot parse are left to the apply path unchanged.
@@ -25460,7 +25460,7 @@ fn pre_check_http_write_container_text(
     match crate::query::parser::parse_query(&sql) {
         Ok(stmt) => {
             crate::query::executor::pre_check_container_text(db, &stmt)?;
-            // TRA-276: an incremental view body sent over HTTP gets the same leader-side check
+            // an incremental view body sent over HTTP gets the same leader-side check
             // as `ExecuteDdl`; apply skips it so committed entries keep applying the same way.
             crate::query::executor::pre_check_incremental_mv_create(&stmt)?;
             // Likewise for function names in `MATERIALIZED` / `ALIAS` column expressions.
@@ -25470,7 +25470,7 @@ fn pre_check_http_write_container_text(
     }
 }
 
-/// TRA-238: the leader-side `pre_check_container_text` for a migration recorded through the
+/// the leader-side `pre_check_container_text` for a migration recorded through the
 /// coordinator (`POST /api/v1/admin/migrations/record`). Its statements are logged as one
 /// replicated HTTP entry and applied with the permissive coercion, so they are checked before
 /// the proposal, read as the migration handler reads them at `apply_level`: `statements: [...]`,
@@ -25763,7 +25763,7 @@ fn unverified_http_write_vector_assignment(
     crate::query::executor::unverified_vector_assignment_in_sequence(db, &stmts)
 }
 
-/// TRA-181: `false` for a statement after which a later statement of the same batch may see a
+/// `false` for a statement after which a later statement of the same batch may see a
 /// different schema, i.e. anything other than DML or a transaction statement.
 pub(crate) fn statement_keeps_schema(stmt: &crate::query::ast::Statement) -> bool {
     use crate::query::ast::{AlterTableAction, Statement};
@@ -25787,7 +25787,7 @@ pub(crate) fn statement_keeps_schema(stmt: &crate::query::ast::Statement) -> boo
     }
 }
 
-/// TRA-181: the SQL texts and dialect of a replicated HTTP write, read the way its apply-time
+/// the SQL texts and dialect of a replicated HTTP write, read the way its apply-time
 /// handler reads them: a `POST /api/v1/query` body (in the request's dialect), a ClickHouse `/`
 /// statement, the statements of a migration recorded through `/api/v1/admin/migrations/record`
 /// followed by its non-empty `down` entries in reverse order (none when that version is already
@@ -25867,13 +25867,13 @@ fn replicated_http_write_sql_texts(
 }
 
 /// The refusal for a DML subquery that follows a statement that may change a schema in one
-/// replicated write (`TRA-181`).
+/// replicated write.
 const DML_SUBQUERY_AFTER_SCHEMA_CHANGE_MSG: &str = concat!(
     "correlated subqueries cannot be verified in DELETE/UPDATE after a schema-changing ",
     "statement in the same replicated write; send the DML separately"
 );
 
-/// TRA-181: the DML correlation check for a replicated HTTP write, before it is proposed.
+/// the DML correlation check for a replicated HTTP write, before it is proposed.
 /// Replicas apply the write with the newer correlation checks off (so committed entries apply
 /// unchanged), and so do migration statements, so the leader runs the full check here. A batch is
 /// checked statement by statement against the current schema up to and including its first
@@ -25957,7 +25957,7 @@ fn pre_check_http_write_dml_correlation(
     Ok(())
 }
 
-/// TRA-21: `Some(true)` when ClickHouse SQL `text` gives a different statement under the current
+/// `Some(true)` when ClickHouse SQL `text` gives a different statement under the current
 /// string-literal escape rules than under the earlier rules replicas use while applying a log
 /// entry, `Some(false)` when it lexes or parses the same way, and `None` when neither rule set
 /// parses `text` as one statement.
@@ -25988,7 +25988,7 @@ fn clickhouse_escapes_differ_at_apply(text: &str) -> Option<bool> {
     }
 }
 
-/// TRA-21: refuse a replicated ClickHouse-dialect SQL write whose string literals decode
+/// refuse a replicated ClickHouse-dialect SQL write whose string literals decode
 /// differently under the escape rules replicas apply with. Replicas lex ClickHouse literals with
 /// the earlier rules while applying the log (`\/`, `\=`, a backslash before a backtick or an ASCII
 /// control character, and `\N` keep the backslash, and a `\x` without two hex digits stays as
@@ -27504,7 +27504,7 @@ fn extract_keyed_keys_from_ddl(sql: &str, out: &mut HashSet<String>) {
 
 /// Extract all `TraceId`s touched by a successful `ApplyLocalHttpWrite` (OTLP JSON/Protobuf,
 /// `/api/v1/spans*`, `/api/v1/internal/shard/import`, `/api/v1/scores`, `/api/v1/annotations`,
-/// ClickHouse HTTP `POST /`) so `rt.owned_traces` stays complete for snapshots (`TRA-15`).
+/// ClickHouse HTTP `POST /`) so `rt.owned_traces` stays complete for snapshots.
 fn extract_trace_ids_from_local_http_write(
     path: &str,
     req_body: &[u8],
@@ -27717,7 +27717,7 @@ fn decrypt_snapshot_chunk_from_disk(
 }
 
 /// Log a failed background snapshot compaction. A refusal (for example while a custom table is
-/// unavailable, `TRA-40`) or an I/O error leaves the Raft log uncompacted, so it keeps growing.
+/// unavailable) or an I/O error leaves the Raft log uncompacted, so it keeps growing.
 /// The background compaction is retried after every apply batch over the threshold, so each
 /// `(shard, node)` logs a given message at most once a minute.
 fn log_bg_snapshot_compaction_error(shard_id: u32, node_id: u64, err: &DbError) {
@@ -27902,7 +27902,7 @@ fn compact_snapshot_io(
     };
     // Refuse before exporting any spans: a custom table held unavailable (corrupt catalog
     // entry) cannot be put in the authoritative reset header, and followers would delete it
-    // (`TRA-40`). `stream_snapshot_chunks` re-checks this for any other caller.
+    // . `stream_snapshot_chunks` re-checks this for any other caller.
     db.custom_tables()
         .ensure_no_unavailable_tables("Multi-Raft snapshot export")?;
 
@@ -28134,7 +28134,7 @@ fn compact_snapshot_io(
     }
 
     // Stream the custom-table schema header, then row batches of about 1 MiB JSON (a larger row
-    // gets its own chunk). Export decodes one whole segment at a time (`TRA-64`).
+    // gets its own chunk). Export decodes one whole segment at a time.
     const SNAPSHOT_STREAM_CUSTOM_CHUNK_RAW_BYTES: usize = 1024 * 1024;
     let tables = db.custom_tables().list_tables()?;
     if !tables.is_empty() && !key_ring.is_some_and(|k| k.has_master_key()) {
@@ -28183,7 +28183,7 @@ fn compact_snapshot_io(
     )?;
 
     // Stream `eval_lsm` keyed tables (scores, memories, media chunks, checkpoints, etc.) in
-    // chunks of about 1 MiB raw JSON (`TRA-64`), scoped to this shard group when multiple groups
+    // chunks of about 1 MiB raw JSON, scoped to this shard group when multiple groups
     // share one database. Each keyed namespace is read in bounded pages, never whole. Limit: a
     // single entry larger than the target travels in its own chunk, which a follower rejects above
     // the 96 MiB raw chunk cap.
@@ -29797,7 +29797,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-364: the leader pre-checks find the ClickHouse `query` parameter the way the apply-time
+    /// the leader pre-checks find the ClickHouse `query` parameter the way the apply-time
     /// handler does, by decoding the name once and comparing it case-sensitively.
     #[test]
     fn tra364_leader_finds_the_query_parameter_by_its_decoded_name() {
@@ -29827,7 +29827,7 @@ mod tests {
         );
     }
 
-    /// TRA-364: `?password=` and `?user=` are found the way the handler finds them for ClickHouse
+    /// `?password=` and `?user=` are found the way the handler finds them for ClickHouse
     /// SQL (decoded name, exact case, first pair, value decoded once), and every credential-named
     /// pair, in any spelling, is dropped from the query that is proposed.
     #[test]
@@ -29851,7 +29851,7 @@ mod tests {
         assert_eq!(c.clean_query, "database=analytics&flag&query=SELECT+1");
     }
 
-    /// TRA-364: the leader admits a replayed ClickHouse `POST /` as its handler will run it.
+    /// the leader admits a replayed ClickHouse `POST /` as its handler will run it.
     /// `%70assword=` / `%75ser=` authenticate (the value is decoded once) and never reach the
     /// Raft log, `PASSWORD=` supplies no credential, and the database pre-check finds
     /// `?database=` by its decoded name, so `DATABASE=` selects nothing.
@@ -29979,7 +29979,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-207: a GDPR erasure that fails only because of this replica's own state (here,
+    /// a GDPR erasure that fails only because of this replica's own state (here,
     /// detached cold segments) must halt apply on every replica, proposer included. It
     /// must never be recorded as a deterministic apply error, which would advance
     /// `applied_index` and let this replica skip an erasure the others complete.
@@ -30198,7 +30198,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-207: the same node-local blocker through the follower apply loop. A committed DELETE
+    /// the same node-local blocker through the follower apply loop. A committed DELETE
     /// USER that this replica cannot run halts the shard with `applied_index` unchanged, and the
     /// same committed entry applies once the operator attaches the cold store.
     #[test]
@@ -31862,7 +31862,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-207: the detached remote Eval SST blocker through the follower apply loop. A score
+    /// the detached remote Eval SST blocker through the follower apply loop. A score
     /// published to an object-store-primary prefix leaves only a `remote_sst` entry on local
     /// disk. Reopened without the store, the replica cannot plan a user erasure: a committed
     /// DELETE USER halts the shard with `applied_index` unchanged, and the same committed entry
@@ -33418,7 +33418,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-426: the single-payload install skips a local LWW tombstone row only when the snapshot
+    /// the single-payload install skips a local LWW tombstone row only when the snapshot
     /// carries a live row of its key. The follower keeps a replayed compact tombstone copy of K in
     /// its memtable (a detached cold segment is pending). A newer live K in the snapshot is
     /// imported; the same K tombstone in the snapshot is not imported again, so the install
@@ -33550,7 +33550,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-15: spans, scores and keyed tables of a streamed snapshot stay staged on disk, out of
+    /// spans, scores and keyed tables of a streamed snapshot stay staged on disk, out of
     /// every read, until the last chunk arrives. Then they all install together.
     #[test]
     fn streamed_snapshot_stages_every_payload_until_the_last_chunk() -> Result<()> {
@@ -34678,7 +34678,7 @@ mod tests {
         }
     }
 
-    /// `TRA-179`: the Raft peer TLS handshake budget follows the RPC's I/O timeout (no 700 ms
+    /// the Raft peer TLS handshake budget follows the RPC's I/O timeout (no 700 ms
     /// cap), and the propose per-attempt cap grows 800 ms -> 1.6 s -> 2.5 s.
     #[test]
     fn tra179_raft_tls_budget_follows_rpc_timeout_and_attempt_cap_schedule() {
@@ -34715,7 +34715,7 @@ mod tests {
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params
             .distinguished_name
-            .push(DnType::CommonName, "TRA-179 Test CA");
+            .push(DnType::CommonName, "Raft mTLS Test CA");
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let ca_pem = ca_cert.pem().into_bytes();
@@ -34734,7 +34734,7 @@ mod tests {
         (srv, cli)
     }
 
-    /// `TRA-179`: a Raft peer mTLS handshake that takes longer than the old 700 ms cap, but less
+    /// a Raft peer mTLS handshake that takes longer than the old 700 ms cap, but less
     /// than the RPC timeout, must succeed. The server holds its handshake flight back for 1.2 s.
     /// The RPC timeout is 8 s, so CPU contention cannot fail this case; only a reintroduced cap
     /// below 1.2 s can.
@@ -34771,7 +34771,7 @@ mod tests {
         );
     }
 
-    /// `TRA-179`: the handshake deadline still bounds the dial. A handshake that outlasts its
+    /// the handshake deadline still bounds the dial. A handshake that outlasts its
     /// budget fails instead of hanging or succeeding late. The peer accepts the TCP connection
     /// and never answers the ClientHello, so the result does not depend on scheduling.
     #[test]
@@ -34804,7 +34804,7 @@ mod tests {
         drop(release_tx);
     }
 
-    /// `TRA-179` keep-alive mock Raft peer for the transport pool tests. It counts accepted TCP
+    /// keep-alive mock Raft peer for the transport pool tests. It counts accepted TCP
     /// connections (one per dial, so one per mTLS handshake when `tls` is set) and answers every
     /// request with an AppendEntries success that leaves the connection open: a `Content-Length`
     /// body, no `Connection: close` and nothing after the body. With `close_first_after =
@@ -34949,7 +34949,7 @@ mod tests {
             .map_or(0, Vec::len)
     }
 
-    /// `TRA-179`: heartbeats to a peer reuse one pooled mTLS connection instead of dialing (and
+    /// heartbeats to a peer reuse one pooled mTLS connection instead of dialing (and
     /// handshaking) per RPC. Two peers, interleaved: each sees exactly one connection.
     #[test]
     fn tra179_raft_keepalive_pool_reuses_one_mtls_connection_per_peer() {
@@ -34995,7 +34995,7 @@ mod tests {
         }
     }
 
-    /// `TRA-179`: when the peer closes a pooled connection (here without a `Connection: close`
+    /// when the peer closes a pooled connection (here without a `Connection: close`
     /// header), the next RPC finds it dead, redials once and succeeds; the new connection is
     /// then pooled and reused. Runs over plain TCP and over mTLS.
     #[test]
@@ -35202,7 +35202,7 @@ mod tests {
         }
 
         // FencingToken + FencingGuard persist_map / open must round-trip losslessly across the
-        // full u64 range including 2^63, 2^63 + 1, and u64::MAX (`TRA-65`).
+        // full u64 range including 2^63, 2^63 + 1, and u64::MAX.
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_tra65_fg_unit_{}_{}",
             std::process::id(),
@@ -35229,7 +35229,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: every Raft RPC encoder refuses a term the matching decoder refuses, and
+    /// every Raft RPC encoder refuses a term the matching decoder refuses, and
     /// `MAX_RAFT_TERM` itself round-trips unchanged through each encoder/decoder pair.
     #[test]
     fn test_tra65_encoders_reject_what_decoders_reject_and_round_trip_max_term() {
@@ -35858,7 +35858,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: a snapshot payload carries its own `fencing_term`. A single-shot or streamed
+    /// a snapshot payload carries its own `fencing_term`. A single-shot or streamed
     /// install with an in-window RPC term records only that RPC term in the fencing guard, even
     /// when the payload says `MAX_RAFT_TERM`, and a payload term that is not a plain JSON integer
     /// is refused before anything is installed.
@@ -41718,7 +41718,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-290: SQL that every replica runs at apply must not evaluate volatile functions. The
+    /// SQL that every replica runs at apply must not evaluate volatile functions. The
     /// leader materializes the calls `rewrite_volatile_sql_calls` covers and refuses any that
     /// remain, on the `ExecuteDdl` path and on the replayed `POST /api/v1/query` path alike.
     /// Dynamic DEFAULTs, which are stored as text and filled once before replication, stay
@@ -41853,7 +41853,7 @@ mod tests {
         }
     }
 
-    /// TRA-181: replicas apply DML with the newer correlation checks off (so committed entries
+    /// replicas apply DML with the newer correlation checks off (so committed entries
     /// apply unchanged), so the leader refuses a DML subquery that reaches the outer row through a
     /// JSON path before the entry enters the log: on `ExecuteDdl`, on a replayed
     /// `POST /api/v1/query` or ClickHouse `POST /`, and on a recorded migration or rollback. The
@@ -42069,7 +42069,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-21: replicas lex ClickHouse literals with the earlier escape rules while applying the
+    /// replicas lex ClickHouse literals with the earlier escape rules while applying the
     /// log, so the leader refuses a replicated ClickHouse write whose literals decode differently
     /// under the current rules (`\/`, `\=`, `\N`, a `\x` without two hex digits), before the log.
     /// Literals that decode the same way under both (`\'`, `\\`, `\n`, `\_`), and Standard SQL,
@@ -43026,7 +43026,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-290: a replicated SQL `INSERT ... VALUES` that leaves a dynamic-DEFAULT column to each
+    /// a replicated SQL `INSERT... VALUES` that leaves a dynamic-DEFAULT column to each
     /// replica (the coordinator's raw-SQL fallback for values it cannot fold) is refused on the
     /// leader before the log, on the replayed-HTTP path and on `ExecuteDdl` alike. The same insert
     /// with those columns supplied is appended. A replayed ClickHouse JSONEachRow body has its
@@ -43139,7 +43139,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-364: a ClickHouse insert whose `query` parameter name is percent-encoded is still an
+    /// a ClickHouse insert whose `query` parameter name is percent-encoded is still an
     /// insert, so a missing table stays a definite answer for it, as for the plain `query=` form.
     #[test]
     fn tra364_encoded_query_name_insert_is_not_explained_by_own_commit() {
@@ -43165,7 +43165,7 @@ mod tests {
         assert!(missing_object_explained_by_own_commit(&insert("%71uery=DROP%20TABLE%20t")));
     }
 
-    /// TRA-290: the volatile-call rewriter skips quoted text exactly as the replica's lexer reads
+    /// the volatile-call rewriter skips quoted text exactly as the replica's lexer reads
     /// it, so a call spelled inside a string literal is never replaced by a value.
     #[test]
     fn tra290_rewriter_skips_dialect_quoted_literals() {
@@ -43269,7 +43269,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-405: a SELECT must take its statement slot during Raft apply even when the same text
+    /// a SELECT must take its statement slot during Raft apply even when the same text
     /// is in the query cache. A cache hit on the first apply would give the INSERT after it a
     /// lower step than the cold re-run after a crash gives it, so the re-run would insert again.
     #[test]
@@ -43369,7 +43369,7 @@ mod tests {
         assert_eq!(
             db.custom_tables().count_rows_fast("t308", false).unwrap(),
             Some(1),
-            "the committed entry must apply exactly as before TRA-308"
+            "the committed entry must apply deterministically"
         );
 
         // A committed UPDATE entry also applies with the legacy coercion. The UPDATE check is
@@ -43388,7 +43388,7 @@ mod tests {
         assert_eq!(
             rows[0][0],
             JsonValue::String("def".into()),
-            "the committed UPDATE entry must apply exactly as before TRA-308: {rows:?}"
+            "the committed UPDATE entry must apply deterministically: {rows:?}"
         );
 
         // That legacy row can still be updated in another column (unchanged values are not
@@ -43480,7 +43480,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-238: an `UPDATE` replicated through Multi-Raft is applied with the permissive coercion
+    /// an `UPDATE` replicated through Multi-Raft is applied with the permissive coercion
     /// on every replica, so the leader refuses a literal wrong-length vector before proposing it.
     #[test]
     fn test_tra238_leader_refuses_wrong_length_vector_update_before_propose() {
@@ -52766,7 +52766,7 @@ mod tests {
             );
             assert_eq!(rt.node.role, RaftRole::Leader);
             // A real vote reply from a current-build peer carries `supported_ops`; record it so
-            // the TRA-325 mixed-version gate admits `apply_local_http_write`.
+            // the mixed-version gate admits `apply_local_http_write`.
             rt.peer_supported_ops.insert(
                 2,
                 MULTI_RAFT_SUPPORTED_OPS
@@ -53401,7 +53401,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A 5xx reply advances apply only for a migration record or rollback (`TRA-15`) tagged
+    /// A 5xx reply advances apply only for a migration record or rollback tagged
     /// exactly `deterministic_client` that names no local replica state. The class header is
     /// compared trimmed and case-insensitively; the path is compared exactly and
     /// case-sensitively, as the router matches it, after a trailing `/` is removed. Every other
@@ -54112,7 +54112,7 @@ mod tests {
         assert_eq!(back.binary_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     }
 
-    /// `TRA-62` (ClickHouse `POST /` insert leg): an insert into a table missing on the leader is
+    /// (ClickHouse `POST /` insert leg): an insert into a table missing on the leader is
     /// rejected before it enters the Raft log, so a leader that lacks the table never records the
     /// miss while followers apply the rows.
     #[test]
@@ -54187,7 +54187,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// `TRA-62` raft-6: a granted tenant's DROP or TRUNCATE of another owner's custom table is
+    /// raft-6: a granted tenant's DROP or TRUNCATE of another owner's custom table is
     /// rejected on the leader before propose, so the entry never commits and no follower can
     /// halt on "object access denied". The owner can still drop the table through Raft.
     #[test]
@@ -54343,7 +54343,7 @@ mod tests {
     /// HTTP 500 tagged `deterministic_client`. Every replica, the leader included, records that
     /// reply and advances at the entry's current apply level, whatever it is: an entry without a
     /// level, level 1 and the next release's level all record it. Recording no longer waits for
-    /// a higher apply level (`TRA-15`); the level-1 entries that halted here before now record.
+    /// a higher apply level; the level-1 entries that halted here before now record.
     /// A node-local class, a decode error, a locked key ring and other paths halt at every level.
     #[test]
     fn migration_statement_errors_are_recorded_from_their_apply_level() {
@@ -54410,7 +54410,7 @@ mod tests {
             })
         };
         // Every level an entry of this release or the next can carry. Level 1 halted here before
-        // `TRA-15`; it now records like the others.
+        // ; it now records like the others.
         for level in APPLY_LEVEL_MIN..=APPLY_LEVEL_MAX + 1 {
             for local in [false, true] {
                 assert!(records(level, rollback_path, &open_tx, local), "level {level}: record");
@@ -54454,7 +54454,7 @@ mod tests {
     /// a committed migration rollback that leaves a transaction open (HTTP 500 tagged
     /// `deterministic_client`) is recorded with its reply, and the follower advances, at
     /// whatever level the entry is stamped with, an unstamped (level 1) entry included.
-    /// Recording no longer waits for a higher apply level (`TRA-15`); the level-1 entry that
+    /// Recording no longer waits for a higher apply level; the level-1 entry that
     /// halted here before now records.
     #[test]
     fn committed_migration_statement_error_follows_the_entry_level() {
@@ -56176,7 +56176,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// `TRA-15`: the applied history of an `ApplyLocalHttpWrite` still awaited by its proposer
+    /// the applied history of an `ApplyLocalHttpWrite` still awaited by its proposer
     /// (pinned) is never evicted; every other key is evicted oldest first down to the cap.
     #[test]
     fn test_tra15_evict_oldest_unpinned_keeps_pending_http_readbacks() {
@@ -56779,7 +56779,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-312: the leader's pending-entry scan counts only `PROMOTE ... TO DATASET` statements
+    /// the leader's pending-entry scan counts only `PROMOTE... TO DATASET` statements
     /// for the dataset being written, and ignores a `;` or `PROMOTE` text inside a string literal.
     #[test]
     fn tra312_count_sql_promotes_for_dataset_counts_only_target_promotes() {
@@ -56804,7 +56804,7 @@ mod tests {
         }
     }
 
-    /// TRA-312: on a 3-node shard leader, SQL `PROMOTE TO DATASET` entries that are still
+    /// on a 3-node shard leader, SQL `PROMOTE TO DATASET` entries that are still
     /// unapplied (a replicated `ExecuteDdl`, a migration record, `POST /api/v1/query` and
     /// `POST /?query=`) each reserve the next dataset version before a no-version
     /// `POST /api/v1/datasets` is allocated. The POST lands at vN+2 behind a pending promote
@@ -56968,7 +56968,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-312: `apply_committed` writes a committed promote to the DB and only later raises
+    /// `apply_committed` writes a committed promote to the DB and only later raises
     /// `last_applied`, holding `apply_lock` in between. A no-version `POST /api/v1/datasets`
     /// that arrives in that window must not count the promote twice (once from the stored latest
     /// version, once as an entry above `last_applied`). It lands at vN+2 with parent vN+1,
@@ -57347,7 +57347,7 @@ mod tests {
         assert!(!rw_alt.contains("generateUUIDv4()"), "got {rw_alt}");
     }
 
-    /// TRA-65: a leader superseded by an external fence too wide to become a Raft term still
+    /// a leader superseded by an external fence too wide to become a Raft term still
     /// retires on its next proposal. Its own term, log and metadata stay as they were, and the
     /// wider fence is kept, not narrowed.
     #[test]
@@ -57375,7 +57375,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: a caller with a stale fencing token is refused without retiring a current leader,
+    /// a caller with a stale fencing token is refused without retiring a current leader,
     /// but a leader whose own term has been superseded steps down on that refusal.
     #[test]
     fn tra65_explicit_stale_caller_does_not_retire_a_current_leader() {
@@ -57400,7 +57400,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: a committed `EpochFence` is written to `raft_meta.state` before its applied index.
+    /// a committed `EpochFence` is written to `raft_meta.state` before its applied index.
     /// When that write fails, `applied_index.state` does not move and the entry applies again
     /// on the next pass.
     #[test]
@@ -57454,7 +57454,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: a node whose term range is exhausted gives up its campaign instead of opening a
+    /// a node whose term range is exhausted gives up its campaign instead of opening a
     /// pre-vote round for a term it can never use.
     #[test]
     fn tra65_pre_vote_exhaustion_cancels_campaign() {
@@ -57477,7 +57477,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: a new leader that cannot append its current-term no-op steps down instead of
+    /// a new leader that cannot append its current-term no-op steps down instead of
     /// leading without it, and wins normally once the log is writable again.
     #[test]
     fn tra65_leader_without_noop_barrier_steps_down() {
@@ -57503,7 +57503,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: a committed fence is durable before its applied watermark. A failed fence write
+    /// a committed fence is durable before its applied watermark. A failed fence write
     /// leaves the term, the watermark and `last_applied` unchanged, names the fence and a later
     /// halted entry in `last_apply_error`, and is counted once across retries. Once storage is
     /// writable again, the next pass writes the fenced term and then the watermark.
@@ -57570,7 +57570,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-65: a failed applied-watermark write is reported in `last_apply_error` until a later
+    /// a failed applied-watermark write is reported in `last_apply_error` until a later
     /// pass writes the watermark.
     #[test]
     fn tra65_watermark_write_failure_is_visible_until_recovery() -> Result<()> {
@@ -57604,7 +57604,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-65: a fence committed in the same batch can retire the leader before the batch's
+    /// a fence committed in the same batch can retire the leader before the batch's
     /// watermark is published. `wait_for_commit` reports such an entry as committed but not yet
     /// applied, never as lost to a step-down, and returns its receipt once it applies.
     #[test]
@@ -73588,7 +73588,7 @@ mod routed_replication_tests {
             "single-payload snapshot must purge stale score of tombstone-only trace"
         );
 
-        // 2. Durable store must contain `purged_key` (v4) and MUST NOT contain `preadopt_key` (v7),
+        // 2. Durable store must contain `purged_key` and MUST NOT contain `preadopt_key`,
         //    so already-level-2 and level-1-upgrading receivers converge identically!
         {
             let inner = db.inner.read().unwrap();
@@ -73709,7 +73709,7 @@ mod routed_replication_tests {
 
         // Reopen: open-time WAL replay must see `manifest.tlwt` checkpointed at the post-import
         // floor LSN and MUST NOT seed `preadopt_key` from the imported level-1 tombstone WAL
-        // frame, while preserving `purged_key` (v4).
+        // frame, while preserving `purged_key`.
         let db2 = TrajectDb::open(DbConfig::new(&dir))?;
         assert!(db2.use_durable_lww_tombstones_for_test());
         {

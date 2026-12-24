@@ -2389,7 +2389,7 @@ impl StatelessCompactor {
         // Determine whether OTHER uncompacted segments / time buckets exist outside `selected`:
         // whenever ANY segment remains outside `selected` (another time bucket, a large segment
         // `>= target_segment_rows`, or a pinned segment), ALWAYS retain winning tombstones as
-        // compact tombstone rows regardless of `start_ns` age (`TRA-38`) so older live versions
+        // compact tombstone rows regardless of `start_ns` age so older live versions
         // in unselected segments NEVER resurrect!
         let has_uncompacted_segments = selected.len() < all_base_segments.len();
 
@@ -2577,7 +2577,7 @@ impl StatelessCompactor {
                 // Exact global LWW winner filter when LWW attributes exist on the compaction batch:
                 // handles arbitrary `start_ns` shifts across versions AND unconditionally retains
                 // compact winning tombstones whenever ANY uncompacted segment remains outside
-                // `selected` (`TRA-38`), preventing resurrection from older buckets, large segments,
+                // `selected`, preventing resurrection from older buckets, large segments,
                 // or pinned segments regardless of event-time age!
                 if let Some(ref winners) = global_lww_winners {
                     let rank = seg_base_rank[idx] + row_ord;
@@ -3789,7 +3789,7 @@ fn extract_primary_tenant_rows(seg: &ColumnarSegment) -> Result<HashMap<String, 
         return Ok(HashMap::new());
     }
     // Canonical `Span::lww_tenant_scope()` precedence so identical `SpanLwwKey`s NEVER split
-    // across tenant compaction groups (`[T0-2]`, `TRA-13`).
+    // across tenant compaction groups.
     let keys = [
         ATTR_RLS_TENANT_SCOPE.to_string(),
         "project_id".to_string(),

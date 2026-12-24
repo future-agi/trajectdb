@@ -1815,7 +1815,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// TRA-76: runs the flock branch on Unix and the LockFileEx branch on Windows.
+    /// runs the flock branch on Unix and the LockFileEx branch on Windows.
     #[cfg(any(unix, windows))]
     #[test]
     fn test_locked_bundle_os_lock_excludes_second_handle_and_keeps_sidecar() {

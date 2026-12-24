@@ -1995,7 +1995,7 @@ impl IvfVectorIndex {
 
     /// Physically compact this local `.tivf` index by removing ONLY entries whose `(trace_id, span_id)`
     /// appears in `excluded_ids` (or in `self.deleted_ids`) or whose `trace_id` appears in
-    /// `excluded_traces` (`TRA-22`).
+    /// `excluded_traces`.
     ///
     /// Preserves EVERY surviving vector (including admin-built vectors with no backing span, their
     /// exact IDs and inline `tenant_hash`, centroids, quantization parameters, exact `TV01` blocks,
@@ -3179,7 +3179,7 @@ impl IvfVectorIndex {
             )
     }
 
-    /// Rebalance-filtered [`IvfIndexSummary`] (`TRA-18`): counts only live vectors whose
+    /// Rebalance-filtered [`IvfIndexSummary`]: counts only live vectors whose
     /// `trace_id` satisfies `!should_exclude(&trace_id)`.
     pub fn summary_excluding(
         &self,
@@ -3281,7 +3281,7 @@ impl IvfVectorIndex {
     /// Compute a fast O(1) 32-byte BLAKE3 fingerprint over a local `.tivf` file's byte length,
     /// leading 128 bytes (magic/header/header_crc/total_vectors), and trailing 128 bytes
     /// (meta_crc + trailing magic) so durable exclusion journals detect stale/restored `.tivf`
-    /// files after a crash (`TRA-22`).
+    /// files after a crash.
     pub fn file_fingerprint(path: &Path) -> Result<[u8; 32]> {
         let mut f = File::open(path)?;
         let len = f.metadata()?.len();
@@ -3326,7 +3326,7 @@ impl IvfVectorIndex {
         added
     }
 
-    /// Logically tombstone pre-packed 24-byte `[trace_id | span_id]` entries in memory (`TRA-22`).
+    /// Logically tombstone pre-packed 24-byte `[trace_id | span_id]` entries in memory.
     pub fn mark_deleted_packed(&self, ids: &HashSet<[u8; 24]>) -> usize {
         if ids.is_empty() {
             return 0;
@@ -3345,7 +3345,7 @@ impl IvfVectorIndex {
         added
     }
 
-    /// Logically tombstone entire `TraceId`s in memory (`TRA-22`).
+    /// Logically tombstone entire `TraceId`s in memory.
     pub fn mark_deleted_traces(&self, traces: &HashSet<TraceId>) -> usize {
         if traces.is_empty() {
             return 0;
@@ -4074,7 +4074,7 @@ impl IvfVectorIndex {
             q_lut_ready = true;
         }
         // Fail-closed tenant hash: `Some(t)` with blank/whitespace `t` returns 0 hits
-        // BEFORE hashing so it NEVER matches untenanted vectors hashed to 0 (`TRA-149`).
+        // BEFORE hashing so it NEVER matches untenanted vectors hashed to 0.
         if tenant_id.is_some_and(|t| t.trim().is_empty()) {
             stats.stage0_us = t0.elapsed().as_secs_f64() * 1e6;
             return Ok((Vec::new(), stats));
@@ -5037,7 +5037,7 @@ impl IvfVectorIndex {
     }
 
     /// SIGMOD 2025 Extended Multi-Bit RaBitQ++ (`B = 2` / `B = 4`) search path:
-    /// - Single-stage zero-rerank when `!self.has_exact_tv01` (ZERO SQ8, ZERO TV01 disk I/O!)
+    /// - Single-stage zero-rerank when `!self.has_exact_tv01` (zero SQ8, zero TV01 disk I/O!)
     /// - Direct sparse `TV01` rerank (`rerank_k = (2*k).max(16)` for `B=4`, skipping SQ8!) when `self.has_exact_tv01`.
     #[allow(dead_code)]
     fn search_multibit_with_scratch(
@@ -5110,7 +5110,7 @@ impl IvfVectorIndex {
             set.contains(&key)
         };
         let q_norm_sq = simd_dot_f32(&scratch.q, &scratch.q);
-        // Fail-closed tenant hash: blank/whitespace `Some(t)` returns 0 hits before hashing (`TRA-149`).
+        // Fail-closed tenant hash: blank/whitespace `Some(t)` returns 0 hits before hashing.
         if tenant_id.is_some_and(|t| t.trim().is_empty()) {
             stats.stage0_us = t0.elapsed().as_secs_f64() * 1e6;
             return Ok((Vec::new(), stats));
@@ -5772,7 +5772,7 @@ impl IvfVectorIndex {
         stats.stage1_us = t1.elapsed().as_secs_f64() * 1e6;
 
         // Pure single-stage Multi-Bit RaBitQ++ mode (`has_exact_tv01 == false`):
-        // ZERO SQ8 blocks, ZERO TV01 blocks, direct Top-K return from Stage 1!
+        // zero SQ8 blocks, zero TV01 blocks, direct Top-K return from Stage 1!
         if !self.has_exact_tv01 {
             scratch.stage1.sort_unstable_by(cmp_stage1_cand);
             scratch.stage1.truncate(k);

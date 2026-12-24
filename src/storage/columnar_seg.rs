@@ -779,7 +779,7 @@ fn span_has_upper_case_expansion(sp: &Span) -> bool {
 
 /// Second byte of the TLV tag 9 payload: the upper-fold flag also covers Merkle-offloaded
 /// payload text (`output_text`, `tool_args`, `tool_result`, `input_messages`, FastCDC
-/// attributes), which ingest clears from the spans a segment is built from (TRA-81). A 1-byte
+/// attributes), which ingest clears from the spans a segment is built from. A 1-byte
 /// tag 9 was computed from inline fields only, so readers treat it as `true`.
 const UPPER_FLAG_COVERS_OFFLOADED: u8 = 1;
 
@@ -1719,7 +1719,7 @@ pub fn stats_str_hash128(s: &str) -> [u8; 16] {
 }
 
 /// Cached exact distinct trace/user/conversation IDs for one `.tseg` segment at a given `.tdv`
-/// deletion count (`TRA-377`). Populated at flush time and before cold-tier transition so
+/// deletion count. Populated at flush time and before cold-tier transition so
 /// `/metrics`, `/api/v1/stats`, and SQL `STATS` never decode columns under `DbInner::read()` and
 /// remain exact above 16 segments and across cold remote segments.
 #[derive(Debug, Clone)]
@@ -2851,7 +2851,7 @@ impl ColumnarSegment {
         // Ingest clears offloaded payloads (`output_text`, `tool_args`, `tool_result`,
         // `input_messages`) from the spans after interning them, but the `.tidx` indexes that
         // Merkle text. Build the `.tidx` image first so the upper-fold flag covers every byte it
-        // can prune on; it is persisted after the `.tseg` below (TRA-81).
+        // can prune on; it is persisted after the `.tseg` below.
         let prebuilt_tidx = if build_fst {
             Some(SegmentFstIndex::build_bytes_with_handle_workers_flagged(
                 segment_id,
@@ -3177,7 +3177,7 @@ impl ColumnarSegment {
             section_crcs.insert(name, sec_crc);
         }
         // Write per-section CRC32C directory (`section_crcs`) so every section read (local mmap,
-        // local pread, and cold remote range-GET) enforces hardware CRC32C on decode (TRA-80).
+        // local pread, and cold remote range-GET) enforces hardware CRC32C on decode.
         {
             let raw_scrc = encode_section_crcs(&section_crcs);
             let bytes = if let Some(ref kr) = key_ring {
@@ -3429,7 +3429,7 @@ impl ColumnarSegment {
             crcs
         } else {
             // Legacy .tseg without `section_crcs`: keep open metadata-only and stream
-            // whole-file CRC32C once on first data read (TRA-80).
+            // whole-file CRC32C once on first data read.
             BTreeMap::new()
         };
 
@@ -3494,7 +3494,7 @@ impl ColumnarSegment {
     ///
     /// GDPR erasure audits byte-scan these buffers next to [`Self::raw_user_ids`], so a purged id
     /// left in any field of any stored row is found even when `col_user` does not carry it
-    /// (`TRA-41`).
+    /// .
     pub fn raw_row_section_payloads(&self) -> Result<Vec<Vec<u8>>> {
         let mut sections: Vec<(String, usize)> = Vec::new();
         if self.has_row_groups() {
@@ -3862,7 +3862,7 @@ impl ColumnarSegment {
             None
         };
         // A missing directory denotes the legacy layout. Keep this open
-        // metadata-only and stream its file CRC once on first use (TRA-80).
+        // metadata-only and stream its file CRC once on first use.
         let mut section_crcs = BTreeMap::new();
         let scrc_raw_opt = if let Some(&(sc_off, sc_len)) = section_offsets.get("section_crcs") {
             if sc_len == 0
@@ -4016,7 +4016,7 @@ impl ColumnarSegment {
     }
 
     /// Return the cached exact distinct `(trace_id, user_id, conversation_id)` summary for this
-    /// segment (`TRA-377`). On cache miss (e.g., after restart or `.tdv` soft-delete), reads ONLY
+    /// segment. On cache miss (e.g., after restart or `.tdv` soft-delete), reads ONLY
     /// the 4 tiny identity columns (`col_trace_ids`, `col_user`, `col_conv`, `col_session`) once
     /// and caches the deduplicated result.
     pub fn cardinality_summary(&self) -> Result<Arc<SegmentCardinalitySummary>> {
@@ -4114,7 +4114,7 @@ impl ColumnarSegment {
         rows
     }
 
-    /// 100% mathematically sound substring search over this segment's `.tidx` FST inverted index.
+    /// exact substring search over this segment's `.tidx` FST inverted index.
     ///
     /// - Returns `Ok(None)` if this is a legacy segment without `.tidx` (or `needle` is `< 3` bytes
     ///   or non-ASCII, requiring full segment scan).
@@ -4252,7 +4252,7 @@ impl ColumnarSegment {
     }
 
     /// Zero-false-positive exact whole-word posting intersection over `.tidx` (`NS_CORE_WORD ∪ NS_ATTR_WORD`),
-    /// filtered against `.tdv` soft-deletes. Every returned `row_idx` is 100% mathematically guaranteed
+    /// filtered against `.tdv` soft-deletes. Every returned `row_idx` is soundly guaranteed
     /// to contain ALL specified whole ASCII words without reading or decompressing any Merkle payloads!
     /// Returns `Ok(None)` if this segment has no `.tidx` or any needle is not a whole `[a-z0-9_]` word.
     pub fn fst_search_verified_words(
@@ -4493,7 +4493,7 @@ impl ColumnarSegment {
     }
 
     /// [`Self::verify_legacy_crc`] for a read that is about to trust this segment's zonemap or
-    /// Bloom filters to skip it or answer from it (TRA-80). Skipped while a replicated log entry
+    /// Bloom filters to skip it or answer from it. Skipped while a replicated log entry
     /// is applied, so a committed entry does the same on every replica and build.
     pub(crate) fn verify_legacy_crc_before_prune(&self) -> Result<()> {
         if crate::engine::in_replicated_apply()
@@ -5793,7 +5793,7 @@ impl ColumnarSegment {
             // Cold ObjectStore zero-amplification `SA02` byte-range sub-column reader:
             // reads ONLY the tiny `SA02` directory (cached once) + coalesced byte ranges of the
             // requested `missing` keys (`~2–16 KiB`) instead of downloading the entire multi-MB
-            // `shredded_attrs` section! When `section_crcs` is active (`TRA-80`), require
+            // `shredded_attrs` section! When `section_crcs` is active, require
             // per-subcolumn CRC32Cs carried inside the CRC-verified `sa02_dir` (`CR01` trailer);
             // otherwise fall back to full `read_section_cow("shredded_attrs")` CRC verification.
             let require_subcol_crc = !self.footer.section_crcs.is_empty();
@@ -5932,7 +5932,7 @@ impl ColumnarSegment {
 
                         if let Some(fetched) = fetched_opt {
                             // Verify per-subcolumn and tail hardware CRC32Cs BEFORE decoding so
-                            // bit flips inside remote SA02 subcolumns fail closed (`TRA-80`).
+                            // bit flips inside remote SA02 subcolumns fail closed.
                             if let Some(ref scrcs) = dir.subcol_crcs {
                                 for (k, buf) in range_keys.iter().zip(fetched.iter()) {
                                     let Some(&expected) = scrcs.get(k.as_str()) else {
@@ -6242,7 +6242,7 @@ impl ColumnarSegment {
         }
         // On cold remote ObjectStore without AEAD encryption, fetch ONLY the tiny `SA02` header +
         // directory prefix instead of pulling the entire multi-MiB attribute subcolumn payload over
-        // GCS/S3. When `section_crcs` is active (`TRA-80`), verify the prefix against `sa02_dir`'s
+        // GCS/S3. When `section_crcs` is active, verify the prefix against `sa02_dir`'s
         // CRC-protected `prefix_crc` (failing closed on mismatch), or fall back to full section CRC.
         if self.mmap.is_none()
             && !self.path.exists()
@@ -7145,7 +7145,7 @@ impl ColumnarSegment {
     /// Read spans matching a specific `trace_id` using Split-Block Bloom pruning + O(log T) binary
     /// search on the cached `trace_index` + exact single-row-group byte-skipping!
     pub fn read_trace_spans(&self, trace_id: &TraceId) -> Result<Vec<Span>> {
-        // TRA-80: a legacy trace Bloom is covered only by the deferred whole-file CRC32C, so
+        // a legacy trace Bloom is covered only by the deferred whole-file CRC32C, so
         // verify it before a Bloom miss can return no rows.
         self.verify_legacy_crc_before_prune()?;
         if !self.zonemap.may_match_trace(trace_id) {
@@ -7348,7 +7348,7 @@ impl OffLockColumnarPublishPlan {
         }
     }
 
-    /// Phase 2 (ZERO DB LOCK HELD!): upload all staged `.tseg` + `.tidx` files to `ObjectStore`
+    /// Phase 2 (zero DB LOCK HELD!): upload all staged `.tseg` + `.tidx` files to `ObjectStore`
     /// in parallel (up to 8 worker threads) and commit the S3 CAS manifest atomically!
     pub fn upload_and_commit_cas(
         self,
@@ -7530,7 +7530,7 @@ pub struct ColumnarStore {
     pub flushed_lsn: u64,
     /// Highest LSN observed across any mounted remote `ObjectStoreManifest` (both
     /// `manifest.flushed_lsn` and all remote segments' `max_lsn`), regardless of `writer_id`,
-    /// so writable shards always fast-forward local WAL LSNs past remote watermarks (`TRA-17`).
+    /// so writable shards always fast-forward local WAL LSNs past remote watermarks.
     pub remote_manifest_max_lsn: u64,
     cold_store: Option<Arc<dyn ObjectStore>>,
     /// Active remote `ObjectStoreManifest` prefix when mounted/published via `ManifestCatalog`.
@@ -7548,7 +7548,7 @@ pub struct ColumnarStore {
     tape_purges: Option<TapePurges>,
     key_ring: Option<KeyRing>,
     /// Once encryption has been enabled on this store (master key attached or encrypted ledger
-    /// present), refuse to downgrade/write plaintext ledgers or strip the master key (`[T0-1]`).
+    /// present), refuse to downgrade/write plaintext ledgers or strip the master key.
     require_encryption: bool,
     /// Hard cap on concurrently memory-mapped `.tseg` segments (default `4_096`); excess segments
     /// stay unmapped and serve reads via zero-mmap `pread`!
@@ -7561,7 +7561,7 @@ pub struct ColumnarStore {
     merkle_handle: Option<crate::storage::merkle_dag::MerkleReadHandle>,
     /// Active columnar compression profile (`Fast`, `Balanced`, or `MaxRatio`).
     compression_profile: CompressionProfile,
-    /// Plaintext cold-segment objects replaced by a TDE re-encrypt (`TRA-414`). They are deleted
+    /// Plaintext cold-segment objects replaced by a TDE re-encrypt. They are deleted
     /// only once the caller's whole upgrade has succeeded, so a backup taken before the upgrade
     /// can still read them if a later step fails.
     tde_retired_cold_objects: Vec<(Arc<dyn ObjectStore>, String)>,
@@ -8031,7 +8031,7 @@ impl ColumnarStore {
     }
 
     /// Live-rotate the active encryption `KeyRing` for future `.tseg` writes and existing segment handles.
-    /// Fails closed if attempting to strip/lock master encryption once TDE is active (`[T0-1]`),
+    /// Fails closed if attempting to strip/lock master encryption once TDE is active,
     /// Re-encrypts plaintext local and cold-remote segments before switching the active key ring
     /// and resealing both purge ledgers, so a segment rewrite failure (e.g. ENOSPC) never leaves
     /// encrypted ledgers paired with a rolled-back plaintext key ring. The tape purge ledger is
@@ -8111,7 +8111,7 @@ impl ColumnarStore {
     ///
     /// A cold-remote segment is rewritten under a new segment id, uploaded under a new object key
     /// next to its old one and reopened through the new id's placeholder name, so the id its
-    /// sections are sealed with is the id readers derive from that name (`TRA-414`). Its plaintext
+    /// sections are sealed with is the id readers derive from that name. Its plaintext
     /// object is never overwritten: after `MANIFEST` names the new key it is only queued for
     /// `delete_tde_retired_cold_objects`, and on any failure before that commit the new objects
     /// are deleted and the plaintext one is left as it was. A local segment that also has a
@@ -8693,7 +8693,7 @@ impl ColumnarStore {
 
             // Defense-in-depth: purge already-mounted segments eligible under `purge_lsn`
             // (`is_cold_remote() || seg.zonemap.min_lsn <= purge_lsn`) BEFORE mounting new cold
-            // segments so newly ingested post-purge local hot segments are NEVER wiped (`[T0-4]`).
+            // segments so newly ingested post-purge local hot segments are NEVER wiped.
             // On failure, restore ALL pending entries untouched and return Err (zero exposure!).
             if !self.segments.is_empty() {
                 if let Err(e) = self.purge_mounted_segments_matching(
@@ -9067,7 +9067,7 @@ impl ColumnarStore {
         };
         let local_path = self.segments[pos].path.clone();
         // Populate exact trace/user/conversation cardinality cache from local mmap/disk BEFORE
-        // unlinking the local file so cold segments keep O(1)-I/O cardinality for `/metrics` & `stats()` (`TRA-377`).
+        // unlinking the local file so cold segments keep O(1)-I/O cardinality for `/metrics` & `stats`.
         let _ = self.segments[pos].cardinality_summary();
         let tidx_remote_key = tidx_key_for_segment_key(&remote_key);
         let remote_tidx_exists = store.exists(&tidx_remote_key).unwrap_or(false);
@@ -10075,7 +10075,7 @@ impl ColumnarStore {
         // Pass 1: Discover exact canonical `Span::lww_tenant_scope()`
         // (`__trajectdb_rls_scope` > `project_id` > `tenant_id` > `org_id` > `workspace_id`)
         // across all local hot segments WITHOUT hydrating full Span structs or Merkle payloads,
-        // ensuring identical `SpanLwwKey`s NEVER split across compaction groups (`[T0-2]`, `TRA-13`)!
+        // ensuring identical `SpanLwwKey`s NEVER split across compaction groups!
         let mut proj_rows_by_seg: BTreeMap<String, Vec<(usize, Vec<u32>)>> = BTreeMap::new();
         let mut proj_total_rows: BTreeMap<String, usize> = BTreeMap::new();
         let scope_key_vec = vec![
@@ -10602,7 +10602,7 @@ impl ColumnarStore {
         !self.pending_cold.is_empty()
     }
 
-    /// TRA-80: open-time WAL replay of a delete must not skip a legacy segment on an unverified
+    /// open-time WAL replay of a delete must not skip a legacy segment on an unverified
     /// zonemap or Bloom. Verifies every mounted segment whose deferred whole-file CRC32C is still
     /// pending; the error names the file or object key. A verified segment clears its pending CRC
     /// (check_legacy_crc), so later calls are cheap. No-op under a replicated apply.
@@ -10694,7 +10694,7 @@ impl ColumnarStore {
     }
 
     /// Fallible variant of [`Self::purge_matching_pruned`]: propagates predicate evaluation errors
-    /// before committing any segment replacement or remote object deletion (`TRA-181`, `TRA-12`).
+    /// before committing any segment replacement or remote object deletion.
     pub fn purge_matching_pruned_fallible<P, F>(
         &mut self,
         seg_may_match: P,
@@ -10729,7 +10729,7 @@ impl ColumnarStore {
     /// Startup WAL replay / follower-apply helper for `GdprPurgeUser` scoped to causal `purge_lsn`:
     /// records `(user_id, purge_lsn)` in the deferred GDPR purge ledger when cold segments are
     /// detached so later `attach_cold_store` sweeps cold segments and older mounted segments
-    /// (`min_lsn <= purge_lsn`) WITHOUT wiping post-purge re-ingested hot segments (`[T0-4]`).
+    /// (`min_lsn <= purge_lsn`) WITHOUT wiping post-purge re-ingested hot segments.
     pub fn purge_user_during_replay_at_lsn(
         &mut self,
         user_id: &str,
@@ -10946,7 +10946,7 @@ impl ColumnarStore {
     /// Same as [`Self::purge_mounted_segments_with`], but sets `remote_committed` once an
     /// `ObjectStoreManifest` CAS has retired a purged remote segment. An error returned after
     /// that point leaves those remote rows already removed, so the caller must keep the redo
-    /// and `.tivf` exclusion state written by `before_commit` (`TRA-22`).
+    /// and `.tivf` exclusion state written by `before_commit`.
     pub(crate) fn purge_mounted_segments_with_progress<S>(
         &mut self,
         state: &mut S,
@@ -11999,7 +11999,7 @@ fn load_remote_segment_fst_index(
 }
 
 /// Object key for a cold segment re-encrypted as `stage_name`: the old key's prefix followed by
-/// the new segment file name, so the plaintext object is never overwritten (`TRA-414`).
+/// the new segment file name, so the plaintext object is never overwritten.
 fn reencrypted_remote_segment_key(old_key: &str, stage_name: &str) -> String {
     match old_key.rsplit_once('/') {
         Some((prefix, _)) => format!("{prefix}/{stage_name}"),
@@ -12456,7 +12456,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-80: open-time replay of a delete verifies every legacy segment whose whole-file
+    /// open-time replay of a delete verifies every legacy segment whose whole-file
     /// CRC32C is still pending. A damaged zonemap that still decodes (empty user and trace
     /// Blooms) must fail the check with an error that names the file, instead of letting the
     /// replayed delete skip the segment. The intact legacy file is the control.
@@ -12986,7 +12986,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// TRA-414: a store that follows a shared `ObjectStoreManifest` refuses to re-encrypt its
+    /// a store that follows a shared `ObjectStoreManifest` refuses to re-encrypt its
     /// mounted plaintext cold segments for a TDE upgrade before writing anything, so no object
     /// that manifest lists is replaced or deleted and the store keeps its plaintext key state.
     #[test]
