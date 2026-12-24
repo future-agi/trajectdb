@@ -3069,6 +3069,10 @@ impl MvGroupEntry {
 struct SeenSpanRecord {
     version: u64,
     is_deleted: bool,
+    /// `true` when this span/score's contribution was removed by a `DELETE FROM <target>` /
+    /// `ALTER TABLE <target> DELETE WHERE` DML statement (encoded in `flags` bit 5 = `32`).
+    /// Prevents deleted groups from being resurrected during non-invertible aggregate recompute.
+    target_deleted: bool,
     /// `true` when `contribs` carries exact contributions / deterministic fingerprints for ALL
     /// aggregate variants (encoded in `flags` bit 1; pre-upgrade `dev` builds wrote bit 1 = 0 and
     /// left non-retractable `Min`/`Max`/`Uniq`/`Quantile`/`ArgMin`/`ArgMax` slots as `None`).
@@ -3089,6 +3093,7 @@ impl SeenSpanRecord {
     fn from_json(v: &JsonValue) -> Option<Self> {
         let version = v.get("ver").and_then(|x| x.as_u64()).unwrap_or(0);
         let is_deleted = v.get("del").and_then(|x| x.as_bool()).unwrap_or(false);
+        let target_deleted = v.get("tdel").and_then(|x| x.as_bool()).unwrap_or(false);
         let group_key = v
             .get("gk")
             .and_then(|x| x.as_str())
@@ -3102,6 +3107,7 @@ impl SeenSpanRecord {
         Some(Self {
             version,
             is_deleted,
+            target_deleted,
             has_full_contribs: false,
             cost_provenance: crate::model::span::CostProvenance::Legacy,
             pricing_hash: None,
@@ -3115,7 +3121,8 @@ impl SeenSpanRecord {
         let flags = u8::from(self.is_deleted)
             | if self.has_full_contribs { 2 } else { 0 }
             | self.cost_provenance.to_mv_flags_bits()
-            | if self.pricing_hash.is_some() { 16 } else { 0 };
+            | if self.pricing_hash.is_some() { 16 } else { 0 }
+            | if self.target_deleted { 32 } else { 0 };
         out.push(flags);
         let gk = self.group_key.as_bytes();
         out.extend_from_slice(&(gk.len() as u32).to_le_bytes());
@@ -3155,6 +3162,7 @@ impl SeenSpanRecord {
         let has_full_contribs = (flags & 2) != 0;
         let cost_provenance = crate::model::span::CostProvenance::from_mv_flags(flags);
         let has_pricing_hash = (flags & 16) != 0;
+        let target_deleted = (flags & 32) != 0;
         let gk_len = u32::from_le_bytes(take(4, pos)?.try_into().unwrap()) as usize;
         let gk_bytes = take(gk_len, pos)?;
         let group_key = std::str::from_utf8(gk_bytes)
@@ -3179,6 +3187,7 @@ impl SeenSpanRecord {
         Ok(Self {
             version,
             is_deleted,
+            target_deleted,
             has_full_contribs,
             cost_provenance,
             pricing_hash,
@@ -3891,6 +3900,17 @@ fn decode_exported_view(item: &JsonValue) -> Result<LoadedMv> {
     if let Some(cv) = item.get("coverage_valid").and_then(|x| x.as_bool()) {
         loaded.coverage_valid = cv;
     }
+    loaded.populated_coverage = item
+        .get("populated_coverage")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(loaded.coverage_valid);
+    if let Some(darr) = item.get("deleted_groups").and_then(|x| x.as_array()) {
+        for dg in darr {
+            if let Some(s) = dg.as_str() {
+                loaded.deleted_groups.insert(s.to_string());
+            }
+        }
+    }
     if let Some(sc) = item.get("state_corrupt").and_then(|x| x.as_bool()) {
         loaded.state_corrupt = sc;
     }
@@ -3930,6 +3950,7 @@ fn decode_exported_view(item: &JsonValue) -> Result<LoadedMv> {
                 // history. Keep the bundle importable, but never let a later
                 // update count a span twice.
                 loaded.coverage_valid = false;
+                loaded.populated_coverage = false;
                 loaded.state_corrupt = true;
             }
         }
@@ -4278,6 +4299,14 @@ struct LoadedMv {
     /// True until an untracked bulk span deletion/purge invalidates this MV's full-table coverage
     /// (restored by `populate_mv_from_spans`).
     coverage_valid: bool,
+    /// True when this view originally had full source coverage (e.g. `POPULATE` or created on an
+    /// empty source), even if a later `DELETE FROM <target>` disabled transparent MV rewrite
+    /// (`coverage_valid = false`). Preserves surviving `POPULATE` groups during recompute while
+    /// `deleted_groups` and `SeenSpanRecord::target_deleted` exclude deleted rows.
+    populated_coverage: bool,
+    /// Canonical group keys explicitly removed by `DELETE FROM <target>` / `ALTER TABLE <target>
+    /// DELETE WHERE` that have not received fresh post-delete writes yet.
+    deleted_groups: HashSet<String>,
     /// Set when this MV's own persisted state is corrupted, quarantined, or incomplete
     /// (e.g. corrupt plaintext seen SST, legacy 200k cap, or missed ingest update), refusing
     /// direct reads until rebuilt via `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE`.
@@ -4473,6 +4502,8 @@ impl LoadedMv {
             wal_groups_since_checkpoint: 0,
             has_retraction: false,
             coverage_valid: true,
+            populated_coverage: true,
+            deleted_groups: HashSet::new(),
             state_corrupt: false,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
@@ -4678,7 +4709,7 @@ impl LoadedMv {
         } else {
             prev.group_key.is_empty()
         };
-        if prev.is_deleted || no_group_to_retract {
+        if prev.is_deleted || prev.target_deleted || no_group_to_retract {
             return;
         }
         self.has_retraction = true;
@@ -4918,6 +4949,7 @@ impl LoadedMv {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: true,
+                    target_deleted: false,
                     has_full_contribs: true,
                     cost_provenance: crate::model::span::CostProvenance::Legacy,
                     pricing_hash: None,
@@ -4933,11 +4965,13 @@ impl LoadedMv {
 
         let pricing_hash = incoming_input_hash;
         if let Some((canon_key, contribs)) = self.ingest_row_returning_key(accessor, canonical_mode) {
+            self.deleted_groups.remove(&canon_key);
             touched_groups.insert(canon_key.clone());
             if let Some(key_bytes) = lww_key_bytes {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: false,
+                    target_deleted: false,
                     has_full_contribs: true,
                     cost_provenance: span.cost_provenance,
                     pricing_hash,
@@ -4965,6 +4999,7 @@ impl LoadedMv {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: false,
+                    target_deleted: false,
                     has_full_contribs: true,
                     cost_provenance: span.cost_provenance,
                     pricing_hash,
@@ -5016,10 +5051,12 @@ impl LoadedMv {
         }
         let accessor = ScoreAccessor(score);
         if let Some((canon_key, contribs)) = self.ingest_row_returning_key(&accessor, canonical_mode) {
+            self.deleted_groups.remove(&canon_key);
             touched_groups.insert(canon_key.clone());
             let rec = SeenSpanRecord {
                 version: incoming_ver,
                 is_deleted: false,
+                target_deleted: false,
                 has_full_contribs: true,
                 cost_provenance: crate::model::span::CostProvenance::Legacy,
                 pricing_hash: None,
@@ -5033,6 +5070,7 @@ impl LoadedMv {
             let rec = SeenSpanRecord {
                 version: incoming_ver,
                 is_deleted: false,
+                target_deleted: false,
                 has_full_contribs: true,
                 cost_provenance: crate::model::span::CostProvenance::Legacy,
                 pricing_hash: None,
@@ -5072,6 +5110,7 @@ impl LoadedMv {
         let rec = SeenSpanRecord {
             version: version_ns,
             is_deleted: true,
+            target_deleted: false,
             has_full_contribs: true,
             cost_provenance: crate::model::span::CostProvenance::Legacy,
             pricing_hash: None,
@@ -5435,6 +5474,7 @@ impl LoadedMv {
         if let Some(arr) = parsed.get("groups").and_then(|x| x.as_array()) {
             for item in arr {
                 let (key, entry) = MvGroupEntry::from_json(item, self.def.aggregates.len())?;
+                self.deleted_groups.remove(&key);
                 let new_cnt = cnt_idx
                     .and_then(|ci| match entry.states.get(ci) {
                         Some(AggregateState::Count(cs)) => Some(cs.finalize()),
@@ -5654,6 +5694,20 @@ impl LoadedMv {
             );
             root.insert("has_retraction".into(), JsonValue::Bool(self.has_retraction));
             root.insert("coverage_valid".into(), JsonValue::Bool(self.coverage_valid));
+            if self.populated_coverage != self.coverage_valid {
+                root.insert(
+                    "populated_coverage".into(),
+                    JsonValue::Bool(self.populated_coverage),
+                );
+            }
+            if !self.deleted_groups.is_empty() {
+                let mut dg: Vec<String> = self.deleted_groups.iter().cloned().collect();
+                dg.sort();
+                root.insert(
+                    "deleted_groups".into(),
+                    JsonValue::Array(dg.into_iter().map(JsonValue::String).collect()),
+                );
+            }
             if self.state_corrupt {
                 root.insert("state_corrupt".into(), JsonValue::Bool(true));
             }
@@ -5787,6 +5841,19 @@ impl LoadedMv {
             let _ = write!(payload_str, "{}", self.wal_seq as i64);
             push_key(&mut payload_str, "coverage_valid");
             payload_str.push_str(if self.coverage_valid { "true" } else { "false" });
+            if !self.deleted_groups.is_empty() {
+                push_key(&mut payload_str, "deleted_groups");
+                let mut dg: Vec<&str> = self.deleted_groups.iter().map(String::as_str).collect();
+                dg.sort_unstable();
+                payload_str.push('[');
+                for (i, g) in dg.iter().enumerate() {
+                    if i > 0 {
+                        payload_str.push(',');
+                    }
+                    crate::codec::json::write_escaped_str(g, &mut payload_str);
+                }
+                payload_str.push(']');
+            }
             if self.def.source_table == MvSourceTable::Spans {
                 push_key(&mut payload_str, "erasure_aware");
                 payload_str.push_str("true");
@@ -5804,6 +5871,10 @@ impl LoadedMv {
             payload_str.push_str(if self.has_retraction { "true" } else { "false" });
             push_key(&mut payload_str, "mv");
             crate::codec::json::write_escaped_str(&self.def.name, &mut payload_str);
+            if self.populated_coverage != self.coverage_valid {
+                push_key(&mut payload_str, "populated_coverage");
+                payload_str.push_str(if self.populated_coverage { "true" } else { "false" });
+            }
             if !runs.is_empty() {
                 push_key(&mut payload_str, "seen_runs");
                 payload_str.push('[');
@@ -5968,6 +6039,22 @@ impl LoadedMv {
                 .and_then(|x| x.as_bool())
                 .unwrap_or(true)
         };
+        self.populated_coverage = if legacy_capped_seen {
+            false
+        } else {
+            parsed
+                .get("populated_coverage")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(self.coverage_valid)
+        };
+        self.deleted_groups.clear();
+        if let Some(arr) = parsed.get("deleted_groups").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    self.deleted_groups.insert(s.to_string());
+                }
+            }
+        }
         self.state_corrupt = legacy_capped_seen
             || parsed
                 .get("state_corrupt")
@@ -7176,6 +7263,7 @@ impl MaterializedViewCatalog {
         let mut loaded = LoadedMv::new(def);
         if is_spans_mv {
             loaded.coverage_valid = initial_coverage_valid;
+            loaded.populated_coverage = initial_coverage_valid;
         }
         if is_custom_mv {
             loaded.init_custom_cursor(initial_custom_seq.unwrap_or(0), initial_table_uuid);
@@ -7338,9 +7426,46 @@ impl MaterializedViewCatalog {
         Ok(true)
     }
 
+    /// Verify that `caller` is permitted to modify/truncate every materialized view targeting
+    /// `target_name` (used before `TRUNCATE TABLE <target>` so unauthorized non-admin callers are
+    /// rejected before modifying the physical table).
+    pub fn check_target_views_owner_access(
+        &self,
+        target_name: &str,
+        caller_role: Option<&str>,
+        is_admin: bool,
+        caller_tenant: Option<&str>,
+    ) -> Result<()> {
+        if is_admin || self.mv_count.load(AtomicOrdering::Acquire) == 0 {
+            return Ok(());
+        }
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        for mv in guard.views.values() {
+            if mv
+                .def
+                .target_table
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(target_name))
+            {
+                mv.def
+                    .check_owner_access(caller_role, is_admin, caller_tenant)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Clear all accumulated aggregate groups and LWW tracking state for every incremental
     /// materialized view whose `TO <target_table>` matches `target_name` (used by `TRUNCATE TABLE`).
-    pub fn truncate_views_for_target(&self, target_name: &str) -> Result<usize> {
+    pub fn truncate_views_for_target(
+        &self,
+        target_name: &str,
+        caller_role: Option<&str>,
+        is_admin: bool,
+        caller_tenant: Option<&str>,
+    ) -> Result<usize> {
         if self.mv_count.load(AtomicOrdering::Acquire) == 0 {
             return Ok(0);
         }
@@ -7357,17 +7482,22 @@ impl MaterializedViewCatalog {
                 .mvs
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            guard
-                .views
-                .iter()
-                .filter(|(_, mv)| {
-                    mv.def
-                        .target_table
-                        .as_deref()
-                        .is_some_and(|t| t.eq_ignore_ascii_case(target_name))
-                })
-                .map(|(name, _)| name.clone())
-                .collect()
+            let mut out = Vec::new();
+            for (name, mv) in &guard.views {
+                if mv
+                    .def
+                    .target_table
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(target_name))
+                {
+                    if !is_admin {
+                        mv.def
+                            .check_owner_access(caller_role, is_admin, caller_tenant)?;
+                    }
+                    out.push(name.clone());
+                }
+            }
+            out
         };
         if matching.is_empty() {
             return Ok(0);
@@ -7383,12 +7513,14 @@ impl MaterializedViewCatalog {
                     cleared_groups = cleared_groups.saturating_add(mv.groups.len());
                     mv.groups.clear();
                     mv.legacy_canonical_groups.clear();
+                    mv.deleted_groups.clear();
                     mv.seen_store.mem.clear();
                     mv.seen_store.runs.clear();
                     mv.total_count_rows = 0;
                     mv.empty_project_live_groups = 0;
                     mv.has_retraction = false;
                     mv.coverage_valid = false;
+                    mv.populated_coverage = false;
                 }
             }
             let has_any_span = guard
@@ -7406,19 +7538,26 @@ impl MaterializedViewCatalog {
         let kr = self.active_master_key_ring();
         for name in &matching {
             self.checkpoint_one(name, kr.as_ref())?;
+            let _ = cleanup_mv_seen_sst_files(&self.states_dir, name, &[]);
         }
         Ok(cleared_groups)
     }
 
-    /// Delete every accumulated MV group matching `pred` across all views targeting `target_name`
-    /// (used by `DELETE FROM <target>` and `ALTER TABLE <target> DELETE WHERE ...`).
+    /// Delete every accumulated MV group matching `pred` across all caller-authorized views
+    /// targeting `target_name` (used by `DELETE FROM <target>` and `ALTER TABLE <target> DELETE
+    /// WHERE ...`). Records per-span/score target-delete tombstones in `seen_store` and tracks
+    /// `deleted_groups` while preserving `populated_coverage` so later non-invertible recomputes
+    /// never resurrect deleted groups or drop surviving `POPULATE` groups.
     pub fn delete_matching_groups_for_target<F>(
         &self,
         target_name: &str,
+        caller_role: Option<&str>,
+        is_admin: bool,
+        caller_tenant: Option<&str>,
         mut pred: F,
     ) -> Result<usize>
     where
-        F: FnMut(&BTreeMap<String, JsonValue>) -> Result<bool>,
+        F: FnMut(&MaterializedViewDef, &BTreeMap<String, JsonValue>) -> Result<bool>,
     {
         if self.mv_count.load(AtomicOrdering::Acquire) == 0 {
             return Ok(0);
@@ -7444,6 +7583,11 @@ impl MaterializedViewCatalog {
                         .target_table
                         .as_deref()
                         .is_some_and(|t| t.eq_ignore_ascii_case(target_name))
+                        && (is_admin
+                            || mv
+                                .def
+                                .check_owner_access(caller_role, is_admin, caller_tenant)
+                                .is_ok())
                 })
                 .map(|(name, _)| name.clone())
                 .collect()
@@ -7451,6 +7595,7 @@ impl MaterializedViewCatalog {
         if matching.is_empty() {
             return Ok(0);
         }
+        let kr = self.active_master_key_ring();
         let mut total_deleted = 0usize;
         let mut modified_views: Vec<String> = Vec::new();
         {
@@ -7462,14 +7607,14 @@ impl MaterializedViewCatalog {
                 let Some(mv) = guard.views.get_mut(name) else {
                     continue;
                 };
-                let mut to_remove: Vec<String> = Vec::new();
+                let mut to_remove: HashSet<String> = HashSet::new();
                 for (gkey, entry) in &mv.groups {
                     let mut flat = entry.group_keys.clone();
                     for (agg, state) in mv.def.aggregates.iter().zip(entry.states.iter()) {
                         flat.insert(agg.alias.clone(), state.finalize());
                     }
-                    if pred(&flat)? {
-                        to_remove.push(gkey.clone());
+                    if pred(&mv.def, &flat)? {
+                        to_remove.insert(gkey.clone());
                     }
                 }
                 if !to_remove.is_empty() {
@@ -7489,7 +7634,36 @@ impl MaterializedViewCatalog {
                             }
                             mv.legacy_canonical_groups.remove(gkey);
                         }
+                        mv.deleted_groups.insert(gkey.clone());
                     }
+                    // Tombstone every seen-store record currently belonging to a deleted group
+                    // across both in-memory entries and immutable `.seen.*.sst` runs so later
+                    // non-invertible aggregate recomputes exclude pre-delete rows even if new
+                    // post-delete rows arrive for the same group key.
+                    let mut latest_sst_records: HashMap<Vec<u8>, SeenSpanRecord> = HashMap::new();
+                    for run in &mv.seen_store.runs {
+                        let mut iter = SeenSstIter::new(run, kr.as_ref())?;
+                        while let Some((k, rec)) = iter.next_entry()? {
+                            latest_sst_records.insert(k, rec);
+                        }
+                    }
+                    for (k, mut rec) in latest_sst_records {
+                        if !mv.seen_store.mem.contains_key(&k)
+                            && !rec.is_deleted
+                            && !rec.target_deleted
+                            && to_remove.contains(&rec.group_key)
+                        {
+                            rec.target_deleted = true;
+                            mv.seen_store.mem.insert(k, rec);
+                        }
+                    }
+                    for rec in mv.seen_store.mem.values_mut() {
+                        if !rec.is_deleted && to_remove.contains(&rec.group_key) {
+                            rec.target_deleted = true;
+                        }
+                    }
+                    // Disable transparent MV rewrite (`coverage_valid = false`) while preserving
+                    // `mv.populated_coverage` so surviving `POPULATE` groups stay intact on recompute.
                     mv.coverage_valid = false;
                     total_deleted = total_deleted.saturating_add(to_remove.len());
                     modified_views.push(name.clone());
@@ -7509,7 +7683,6 @@ impl MaterializedViewCatalog {
                     .store(span_cov, AtomicOrdering::Release);
             }
         }
-        let kr = self.active_master_key_ring();
         for name in &modified_views {
             self.checkpoint_one(name, kr.as_ref())?;
         }
@@ -7936,6 +8109,8 @@ impl MaterializedViewCatalog {
         let restore_coverage = populate && (!mv.coverage_valid || mv.state_corrupt);
         if populate {
             mv.coverage_valid = true;
+            mv.populated_coverage = true;
+            mv.deleted_groups.clear();
             mv.state_corrupt = false;
         }
         let mut groups = HashSet::new();
@@ -8033,6 +8208,8 @@ impl MaterializedViewCatalog {
         let mv = guard.views.get_mut(name).expect("registered score MV");
         if populate {
             mv.coverage_valid = true;
+            mv.populated_coverage = true;
+            mv.deleted_groups.clear();
             mv.state_corrupt = false;
         }
         let mut matched = 0usize;
@@ -9426,8 +9603,9 @@ impl MaterializedViewCatalog {
 
     /// Recompute exact up-to-date [`MvRow`]s for a retracted `spans`-sourced MV from surviving
     /// live base spans without mutating persisted MV state (deterministic across replicas and
-    /// read-only safe). When `!mv.coverage_valid` (non-`POPULATE` view), filters base spans by
-    /// `mv.seen_store` membership so pre-creation spans are never included.
+    /// read-only safe). Respects non-`POPULATE` view membership via `mv.seen_store` (including all
+    /// `ARRAY JOIN` expansion indices), excludes target-deleted spans/groups, and preserves
+    /// surviving `POPULATE` groups after `DELETE FROM <target>`.
     pub(crate) fn recompute_mv_rows_from_spans(
         &self,
         mv_name: &str,
@@ -9436,7 +9614,14 @@ impl MaterializedViewCatalog {
         kr: Option<&KeyRing>,
         scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>, &dyn Fn(&str) -> bool) -> Result<()>,
     ) -> Result<Vec<MvRow>> {
-        let (def, legacy_canonical_def, legacy_canonical_groups, seen_snapshot) = {
+        let (
+            def,
+            legacy_canonical_def,
+            legacy_canonical_groups,
+            populated_coverage,
+            deleted_groups,
+            seen_snapshot,
+        ) = {
             let guard = self
                 .mvs
                 .read()
@@ -9461,18 +9646,21 @@ impl MaterializedViewCatalog {
                     mv.def.name
                 )));
             }
-            let seen_snap = if mv.coverage_valid {
-                None
-            } else {
+            let need_seen = !mv.populated_coverage || !mv.coverage_valid || !mv.deleted_groups.is_empty();
+            let seen_snap = if need_seen {
                 Some(SeenSpanStore {
                     mem: mv.seen_store.mem.clone(),
                     runs: mv.seen_store.runs.clone(),
                 })
+            } else {
+                None
             };
             (
                 mv.def.clone(),
                 mv.legacy_canonical_def,
                 mv.legacy_canonical_groups.clone(),
+                mv.populated_coverage,
+                mv.deleted_groups.clone(),
                 seen_snap,
             )
         };
@@ -9483,6 +9671,16 @@ impl MaterializedViewCatalog {
             Self::span_defs_reference_any_key(std::iter::once(&def_for_attrs), &[key.as_str()], true)
         };
         let has_array_join = !def.const_array_joins.is_empty();
+        let aj_combos = if has_array_join {
+            def.const_array_join_combinations()
+        } else {
+            Vec::new()
+        };
+        let expansion_count = if has_array_join {
+            aj_combos.len().max(1)
+        } else {
+            1
+        };
         let mut fresh = LoadedMv::new(def.clone());
         fresh.legacy_canonical_def = legacy_canonical_def;
         fresh.legacy_canonical_groups = legacy_canonical_groups;
@@ -9495,26 +9693,32 @@ impl MaterializedViewCatalog {
             &mut |batch| {
                 if let Some(ref store) = seen_snapshot {
                     let mut lookup_keys: Vec<Vec<u8>> = Vec::with_capacity(batch.len());
-                    let mut per_span_key: Vec<Option<Vec<u8>>> = Vec::with_capacity(batch.len());
+                    let mut per_span_base: Vec<Option<Vec<u8>>> = Vec::with_capacity(batch.len());
                     for sp in batch {
                         if sp.is_lww_deleted() {
-                            per_span_key.push(None);
+                            per_span_base.push(None);
                             continue;
                         }
                         let trackable =
                             sp.trace_id != TraceId::ZERO || sp.span_id != SpanId::ZERO;
                         if trackable {
-                            let mut k = encode_span_lww_key(sp);
+                            let base_key = encode_span_lww_key(sp);
                             if has_array_join {
-                                k.push(0xFE);
-                                k.extend_from_slice(&0u32.to_le_bytes());
+                                for idx in 0..expansion_count {
+                                    let mut k = Vec::with_capacity(base_key.len() + 5);
+                                    k.extend_from_slice(&base_key);
+                                    k.push(0xFE);
+                                    k.extend_from_slice(&(idx as u32).to_le_bytes());
+                                    if !store.mem.contains_key(&k) {
+                                        lookup_keys.push(k);
+                                    }
+                                }
+                            } else if !store.mem.contains_key(&base_key) {
+                                lookup_keys.push(base_key.clone());
                             }
-                            if !store.mem.contains_key(&k) {
-                                lookup_keys.push(k.clone());
-                            }
-                            per_span_key.push(Some(k));
+                            per_span_base.push(Some(base_key));
                         } else {
-                            per_span_key.push(None);
+                            per_span_base.push(None);
                         }
                     }
                     let disk_hits = if lookup_keys.is_empty() {
@@ -9522,29 +9726,82 @@ impl MaterializedViewCatalog {
                     } else {
                         store.lookup_keys(&lookup_keys).read(kr).map_err(|(_, e)| e)?
                     };
-                    for (sp, key_opt) in batch.iter().zip(per_span_key.iter()) {
+                    for (sp, base_opt) in batch.iter().zip(per_span_base.iter()) {
                         if sp.is_lww_deleted() {
                             continue;
                         }
-                        if let Some(k) = key_opt {
-                            let was_seen = store
-                                .mem
-                                .get(k)
-                                .or_else(|| disk_hits.get(k))
-                                .is_some();
-                            if !was_seen {
-                                continue;
+                        if has_array_join {
+                            let mut any_seen_live = false;
+                            let mut combo_target_deleted = vec![false; aj_combos.len()];
+                            if let Some(base_key) = base_opt {
+                                for (idx, td_slot) in combo_target_deleted.iter_mut().enumerate() {
+                                    let mut k = Vec::with_capacity(base_key.len() + 5);
+                                    k.extend_from_slice(base_key);
+                                    k.push(0xFE);
+                                    k.extend_from_slice(&(idx as u32).to_le_bytes());
+                                    if let Some(rec) =
+                                        store.mem.get(&k).or_else(|| disk_hits.get(&k))
+                                    {
+                                        if rec.target_deleted {
+                                            *td_slot = true;
+                                        } else {
+                                            any_seen_live = true;
+                                        }
+                                    }
+                                }
+                                if !populated_coverage && !any_seen_live {
+                                    continue;
+                                }
                             }
+                            let base_accessor = SpanAccessor(sp);
+                            for (idx, combo) in aj_combos.iter().enumerate() {
+                                if combo_target_deleted[idx] {
+                                    continue;
+                                }
+                                let refs: Vec<(&str, &str)> = combo
+                                    .iter()
+                                    .map(|(a, v)| (a.as_str(), v.as_str()))
+                                    .collect();
+                                let bound = BoundRowAccessor {
+                                    inner: &base_accessor,
+                                    bindings: &refs,
+                                };
+                                fresh.ingest_span_tracked_one(
+                                    sp,
+                                    &bound,
+                                    Some(idx as u32),
+                                    &empty,
+                                    &mut groups,
+                                    &mut seen,
+                                    canonical_mode,
+                                );
+                                groups.clear();
+                                seen.clear();
+                            }
+                        } else {
+                            if let Some(base_key) = base_opt {
+                                let rec_opt = store
+                                    .mem
+                                    .get(base_key)
+                                    .or_else(|| disk_hits.get(base_key));
+                                if let Some(rec) = rec_opt {
+                                    if rec.target_deleted {
+                                        continue;
+                                    }
+                                } else if !populated_coverage {
+                                    continue;
+                                }
+                            }
+                            fresh.ingest_span_tracked(
+                                sp,
+                                &empty,
+                                &mut groups,
+                                &mut seen,
+                                canonical_mode,
+                            );
+                            groups.clear();
+                            seen.clear();
                         }
-                        fresh.ingest_span_tracked(
-                            sp,
-                            &empty,
-                            &mut groups,
-                            &mut seen,
-                            canonical_mode,
-                        );
-                        groups.clear();
-                        seen.clear();
                     }
                 } else {
                     for sp in batch {
@@ -9566,6 +9823,9 @@ impl MaterializedViewCatalog {
             },
             &needs_attr,
         )?;
+        for dg in &deleted_groups {
+            fresh.groups.remove(dg);
+        }
         let mut rows = fresh.query_rows();
         if !is_admin
             && let Some(ct) = caller_tenant
@@ -9599,7 +9859,14 @@ impl MaterializedViewCatalog {
         kr: Option<&KeyRing>,
         scores: &[EvalScore],
     ) -> Result<Vec<MvRow>> {
-        let (def, legacy_canonical_def, legacy_canonical_groups, seen_snapshot) = {
+        let (
+            def,
+            legacy_canonical_def,
+            legacy_canonical_groups,
+            populated_coverage,
+            deleted_groups,
+            seen_snapshot,
+        ) = {
             let guard = self
                 .mvs
                 .read()
@@ -9623,18 +9890,21 @@ impl MaterializedViewCatalog {
                     mv.def.name
                 )));
             }
-            let seen_snap = if mv.coverage_valid {
-                None
-            } else {
+            let need_seen = !mv.populated_coverage || !mv.coverage_valid || !mv.deleted_groups.is_empty();
+            let seen_snap = if need_seen {
                 Some(SeenSpanStore {
                     mem: mv.seen_store.mem.clone(),
                     runs: mv.seen_store.runs.clone(),
                 })
+            } else {
+                None
             };
             (
                 mv.def.clone(),
                 mv.legacy_canonical_def,
                 mv.legacy_canonical_groups.clone(),
+                mv.populated_coverage,
+                mv.deleted_groups.clone(),
                 seen_snap,
             )
         };
@@ -9662,7 +9932,12 @@ impl MaterializedViewCatalog {
             };
             for sc in scores {
                 let k = sc.lsm_key().into_bytes();
-                if store.mem.get(&k).or_else(|| disk_hits.get(&k)).is_none() {
+                let rec_opt = store.mem.get(&k).or_else(|| disk_hits.get(&k));
+                if let Some(rec) = rec_opt {
+                    if rec.target_deleted {
+                        continue;
+                    }
+                } else if !populated_coverage {
                     continue;
                 }
                 fresh.ingest_score_tracked(sc, &empty, &mut groups, &mut seen, canonical_mode);
@@ -9675,6 +9950,9 @@ impl MaterializedViewCatalog {
                 groups.clear();
                 seen.clear();
             }
+        }
+        for dg in &deleted_groups {
+            fresh.groups.remove(dg);
         }
 
         let mut rows = fresh.query_rows();
@@ -9900,6 +10178,20 @@ impl MaterializedViewCatalog {
                 header.insert("def".into(), mv.def_to_catalog_json());
                 header.insert("has_retraction".into(), JsonValue::Bool(mv.has_retraction));
                 header.insert("coverage_valid".into(), JsonValue::Bool(mv.coverage_valid));
+                if mv.populated_coverage != mv.coverage_valid {
+                    header.insert(
+                        "populated_coverage".into(),
+                        JsonValue::Bool(mv.populated_coverage),
+                    );
+                }
+                if !mv.deleted_groups.is_empty() {
+                    let mut dg: Vec<String> = mv.deleted_groups.iter().cloned().collect();
+                    dg.sort();
+                    header.insert(
+                        "deleted_groups".into(),
+                        JsonValue::Array(dg.into_iter().map(JsonValue::String).collect()),
+                    );
+                }
                 if mv.state_corrupt {
                     header.insert("state_corrupt".into(), JsonValue::Bool(true));
                 }

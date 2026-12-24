@@ -22627,6 +22627,28 @@ impl TrajectDb {
                 .mv_catalog
                 .query_mv_rows_scoped(mv_name, caller_tenant, is_admin);
         }
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.query_mv_rows_exact_scoped_with_guard(&db, mv_name, caller_tenant, is_admin)
+    }
+
+    /// Recompute-aware MV read that reuses an already-held `DbInner` read guard so callers
+    /// executing inside `execute_select_leaf_inner` never re-acquire `self.inner.read()` on
+    /// the same thread (preventing writer-preferring `RwLock` deadlocks).
+    pub(crate) fn query_mv_rows_exact_scoped_with_guard(
+        &self,
+        db: &DbInner,
+        mv_name: &str,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+    ) -> Result<Vec<crate::storage::materialized_views::MvRow>> {
+        if !self.mv_catalog.needs_non_retractable_recompute(mv_name)? {
+            return self
+                .mv_catalog
+                .query_mv_rows_scoped(mv_name, caller_tenant, is_admin);
+        }
         let Some(def) = self.mv_catalog.get_mv_exact(mv_name)? else {
             return self
                 .mv_catalog
@@ -22634,16 +22656,12 @@ impl TrajectDb {
         };
         match def.source_table {
             crate::storage::materialized_views::MvSourceTable::Spans => {
-                let db = self
-                    .inner
-                    .read()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 if db.columnar.has_pending_cold() {
                     return Err(DbError::InvalidArgument(format!(
                         "materialized view '{mv_name}' has retracted non-invertible aggregates and cannot be recomputed while cold segments are detached"
                     )));
                 }
-                let kr = self.unlocked_keyring_for(&db)?;
+                let kr = self.unlocked_keyring_for(db)?;
                 self.mv_catalog.recompute_mv_rows_from_spans(
                     mv_name,
                     caller_tenant,
@@ -22660,7 +22678,7 @@ impl TrajectDb {
                         }
                         let merkle = db.merkle.read_handle();
                         let mut attrs: HashMap<String, bool> = HashMap::new();
-                        self.visit_local_span_winners(&db, kr.as_ref(), |batch| {
+                        self.visit_local_span_winners(db, kr.as_ref(), |batch| {
                             hydrate_view_attributes(batch, &merkle, &mut attrs, needs_attr)?;
                             emit(batch)
                         })
@@ -22668,11 +22686,7 @@ impl TrajectDb {
                 )
             }
             crate::storage::materialized_views::MvSourceTable::Scores => {
-                let db = self
-                    .inner
-                    .read()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                let kr = self.unlocked_keyring_for(&db)?;
+                let kr = self.unlocked_keyring_for(db)?;
                 let scores = db.eval_lsm.all_scores()?;
                 self.mv_catalog.recompute_mv_rows_from_scores(
                     mv_name,
@@ -37033,14 +37047,49 @@ impl TrajectDb {
             emitted += 1;
         }
 
-        // 2. Export media ACL grants (always emit on single-shard so revocations propagate).
+        // 2. Export media ACL grants in bounded chunks respecting `budget` (always emit an
+        // initial reset chunk on single-shard so revocations propagate even when empty).
         let acl_json = self.media_acl.export_snapshot_json()?;
-        let acl_non_empty = acl_json.as_object().is_some_and(|m| !m.is_empty());
-        if acl_non_empty || !shared_store {
-            let mut root = BTreeMap::new();
-            root.insert("media_acl".into(), acl_json);
-            emit(JsonValue::Object(root).to_canonical_string())?;
-            emitted += 1;
+        let acl_entries: Vec<(String, JsonValue)> = acl_json
+            .as_object()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        if acl_entries.is_empty() {
+            if !shared_store {
+                let mut root = BTreeMap::new();
+                root.insert("media_acl_reset".into(), JsonValue::Bool(true));
+                root.insert("media_acl".into(), JsonValue::Object(BTreeMap::new()));
+                emit(JsonValue::Object(root).to_canonical_string())?;
+                emitted += 1;
+            }
+        } else {
+            let mut first = true;
+            let mut acl_batch: BTreeMap<String, JsonValue> = BTreeMap::new();
+            let mut acl_bytes = 0usize;
+            for (k, v) in acl_entries {
+                let est = k.len().saturating_add(v.to_canonical_string().len()).saturating_add(8);
+                if !acl_batch.is_empty() && acl_bytes.saturating_add(est) > budget {
+                    let mut root = BTreeMap::new();
+                    root.insert("media_acl_reset".into(), JsonValue::Bool(first));
+                    first = false;
+                    root.insert(
+                        "media_acl".into(),
+                        JsonValue::Object(std::mem::take(&mut acl_batch)),
+                    );
+                    emit(JsonValue::Object(root).to_canonical_string())?;
+                    emitted += 1;
+                    acl_bytes = 0;
+                }
+                acl_batch.insert(k, v);
+                acl_bytes = acl_bytes.saturating_add(est);
+            }
+            if !acl_batch.is_empty() {
+                let mut root = BTreeMap::new();
+                root.insert("media_acl_reset".into(), JsonValue::Bool(first));
+                root.insert("media_acl".into(), JsonValue::Object(acl_batch));
+                emit(JsonValue::Object(root).to_canonical_string())?;
+                emitted += 1;
+            }
         }
 
         // 3. Export video GOP tracks in deterministic order in bounded chunks.
@@ -37217,17 +37266,22 @@ impl TrajectDb {
                         db.merkle.reference_payload(&h);
                     }
                 }
-                if db.config.wal_sync_mode == SyncMode::Always {
-                    db.merkle.sync()?;
-                }
+                // Unconditionally flush and fsync local Merkle packfiles before returning so
+                // snapshot-installed media bytes are durable prior to `applied_index.state` under
+                // every `SyncMode` without performing remote object-store I/O under the write lock.
+                db.merkle.sync_local_only()?;
                 db.merkle.invalidate_visibility();
                 db.data_generation.fetch_add(1, Ordering::Release);
             }
         }
 
         if let Some(acl_val) = obj.get("media_acl") {
+            let reset_acl = obj
+                .get("media_acl_reset")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
             self.media_acl
-                .import_snapshot_json_value(acl_val, replace_stores)?;
+                .import_snapshot_json_value(acl_val, replace_stores && reset_acl)?;
         }
 
         let reset_video = obj
@@ -37928,6 +37982,23 @@ impl TrajectDb {
             }
         }
         Ok(traces)
+    }
+
+    /// Return the set of distinct `TraceId`s that currently have at least one eval score stored
+    /// locally in `eval_lsm` so snapshot reconciliation can also purge score-only traces left
+    /// behind by an earlier interrupted snapshot install.
+    pub(crate) fn local_score_trace_ids(&self) -> Result<HashSet<TraceId>> {
+        let scores = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !db.eval_lsm.has_any_entries() {
+                return Ok(HashSet::new());
+            }
+            db.eval_lsm.all_scores()?
+        };
+        Ok(scores.into_iter().map(|sc| sc.trace_id).collect())
     }
     /// Role-scoped version-aware idempotent span import (`TRA-13`) enforcing server-stamped
     /// `__trajectdb_rls_scope` and existing-row RLS ownership verification.
