@@ -6968,8 +6968,19 @@ impl TrajectDb {
                                         new_del,
                                         1,
                                     ) {
+                                        if !read_only {
+                                            let loser_refs = crate::storage::merkle_dag::span_reclaim_owned_refs(existing);
+                                            if !loser_refs.is_empty() {
+                                                merkle.queue_reclaim_owned(loser_refs, entry.lsn)?;
+                                            }
+                                        }
                                         replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
                                         span_memtable[existing_idx] = Arc::new(sp);
+                                    } else if !read_only {
+                                        let loser_refs = crate::storage::merkle_dag::span_reclaim_owned_refs(&sp);
+                                        if !loser_refs.is_empty() {
+                                            merkle.queue_reclaim_owned(loser_refs, entry.lsn)?;
+                                        }
                                     }
                                 } else {
                                     let idx = span_memtable.len();
@@ -9107,8 +9118,10 @@ impl TrajectDb {
                                 branches_strong.is_segment_pinned(sid)
                             })?
                         {
+                            let wal_lsn = guard.wal.last_lsn();
                             if !superseded_refs.is_empty()
-                                && let Err(e) = guard.merkle.queue_reclaim_hashes(superseded_refs)
+                                && let Err(e) =
+                                    guard.merkle.queue_reclaim_owned(superseded_refs, wal_lsn)
                             {
                                 eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
                             }
@@ -24859,7 +24872,7 @@ impl TrajectDb {
     pub fn compact_stateless_if_needed(&self, threshold: usize) -> Result<()> {
         if let Some(engine) = self.stateless_s3()
             && !self.merges_paused()
-            && engine.list_active_segments()?.len() >= threshold.max(2)
+            && engine.unsealed_active_segment_count()? >= threshold.max(2)
         {
             self.ensure_writable()?;
             self.maintain_stateless_segments()?;
@@ -28874,6 +28887,22 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = Self::prepared_stmt_key(role, name);
         Ok(db.prepared_stmts.get(&key).map(|e| e.sql_template.clone()))
+    }
+
+    pub(crate) fn get_prepared_statement_with_dialect(
+        &self,
+        role: Option<&str>,
+        name: &str,
+    ) -> Result<Option<(String, crate::query::lexer::SqlDialect)>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let key = Self::prepared_stmt_key(role, name);
+        Ok(db
+            .prepared_stmts
+            .get(&key)
+            .map(|e| (e.sql_template.clone(), e.sql_dialect)))
     }
 
     pub fn execute_prepared(&self, name: &str, params: &[String]) -> Result<QueryResult> {
@@ -36132,8 +36161,9 @@ impl TrajectDb {
                 )?;
             (compacted, false, superseded_refs)
         };
+        let wal_lsn = db.wal.last_lsn();
         if !superseded_refs.is_empty()
-            && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
+            && let Err(e) = db.merkle.queue_reclaim_owned(superseded_refs, wal_lsn)
         {
             eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
         }
@@ -36253,8 +36283,9 @@ impl TrajectDb {
                 &barriers,
                 Some(&self.shutdown_cancel),
             )?;
+        let wal_lsn = db.wal.last_lsn();
         if !superseded_refs.is_empty()
-            && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
+            && let Err(e) = db.merkle.queue_reclaim_owned(superseded_refs, wal_lsn)
         {
             eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
         }
@@ -39548,7 +39579,7 @@ impl TrajectDb {
             max_ver_span: Option<Span>,
             local_seg_rows: Vec<(u64, u32)>,
             cold_seg_ids: HashSet<u64>,
-            existing_refs: Vec<(u64, Vec<Hash256>)>,
+            existing_refs: Vec<(u64, Vec<crate::storage::merkle_dag::ReclaimOwnedRef>)>,
             stored_stamp: Option<crate::cluster::geo_replication::LwwStamp>,
             /// Populated ONLY when the incoming winning span for this key carries an incomplete
             /// `PartialSpanMask`, carrying `(ver, is_deleted, chronological_rank, span)` across
@@ -39700,7 +39731,7 @@ impl TrajectDb {
                         None
                     };
                     let need_partial = batch_partial_keys.contains(&key);
-                    let refs = crate::storage::merkle_dag::span_merkle_refs(sp);
+                    let refs = crate::storage::merkle_dag::span_reclaim_owned_refs(sp);
                     match existing_state.entry(key) {
                         std::collections::hash_map::Entry::Occupied(mut occ) => {
                             let entry = occ.get_mut();
@@ -39865,7 +39896,7 @@ impl TrajectDb {
                 };
                 let need_partial = batch_partial_keys.contains(&key);
                 let refs = if !is_cold {
-                    crate::storage::merkle_dag::span_merkle_refs(&sp)
+                    crate::storage::merkle_dag::span_reclaim_owned_refs(&sp)
                 } else {
                     Vec::new()
                 };
@@ -39969,7 +40000,8 @@ impl TrajectDb {
         let mut local_tdv_deletes: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut cold_delete_keys: HashMap<u64, HashSet<SpanLwwKey>> = HashMap::new();
         let mut memtable_tombstone_keys: HashMap<SpanLwwKey, u64> = HashMap::new();
-        let mut superseded_merkle_refs: Vec<Hash256> = Vec::new();
+        let mut superseded_merkle_refs: Vec<crate::storage::merkle_dag::ReclaimOwnedRef> =
+            Vec::new();
         let mut applied_tombstone_count = 0usize;
         let allow_equal_ver_replace = crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE,
@@ -40156,9 +40188,9 @@ impl TrajectDb {
                         }
                         for (old_ver, refs) in &ex.existing_refs {
                             if *old_ver <= in_ver || force_override {
-                                for h in refs {
-                                    if !kept_refs.contains(h) {
-                                        superseded_merkle_refs.push(*h);
+                                for r in refs {
+                                    if !kept_refs.contains(&r.hash) {
+                                        superseded_merkle_refs.push(*r);
                                     }
                                 }
                             }
@@ -40353,7 +40385,9 @@ impl TrajectDb {
                                             .insert(lww_k);
                                     } else {
                                         superseded_merkle_refs.extend(
-                                            crate::storage::merkle_dag::span_merkle_refs(&sp),
+                                            crate::storage::merkle_dag::span_reclaim_owned_refs(
+                                                &sp,
+                                            ),
                                         );
                                         local_tdv_deletes
                                             .entry(seg_id)
@@ -40388,7 +40422,9 @@ impl TrajectDb {
                                                 .insert(lww_k);
                                         } else {
                                             superseded_merkle_refs.extend(
-                                                crate::storage::merkle_dag::span_merkle_refs(&sp),
+                                                crate::storage::merkle_dag::span_reclaim_owned_refs(
+                                                    &sp,
+                                                ),
                                             );
                                             local_tdv_deletes
                                                 .entry(seg_id)
@@ -40765,8 +40801,11 @@ impl TrajectDb {
                         .advance_floor_lsn(tomb_lsn, tomb_kr.as_ref())?;
                 }
             }
+            let wal_lsn = db.wal.last_lsn();
             if !superseded_merkle_refs.is_empty()
-                && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_merkle_refs)
+                && let Err(e) = db
+                    .merkle
+                    .queue_reclaim_owned(superseded_merkle_refs, wal_lsn)
             {
                 eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
             }

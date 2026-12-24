@@ -6312,6 +6312,10 @@ impl AppliedEntryError {
         }
         low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
             || low.contains("cannot shadow materialized view")
+            || (crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+            ) && low.starts_with("permission denied: table '")
+                && low.ends_with("' already exists"))
             || low.contains("without exposing row-level security column")
             || low.contains("cross-tenant ")
             || low.contains("belongs to another tenant")
@@ -12794,11 +12798,26 @@ impl ShardRaftGroup {
     /// to the Raft log so unauthorized callers (e.g. read-only keys calling
     /// `DELETE /api/v1/traces/<id>`, `/api/v1/datasets`, `/api/v1/query`, or admin routes)
     /// are rejected immediately without entering consensus.
+    #[cfg(test)]
     fn pre_authorize_local_http_write(
         &self,
         req: &HttpRequest,
         principal: &crate::engine::AuthenticatedPrincipal,
     ) -> Result<()> {
+        let level = self.effective_apply_level_snapshot();
+        self.pre_authorize_local_http_write_at_level(req, principal, level)
+            .map(|_| ())
+    }
+
+    /// Like `pre_authorize_local_http_write`, evaluated at a caller-pinned `apply_level`.
+    /// Returns `Ok(true)` when a `Statement::CreateCustomTable` DDL check was evaluated so the
+    /// caller pins `pre_check_apply_level = Some(apply_level)` against concurrent level adoption.
+    fn pre_authorize_local_http_write_at_level(
+        &self,
+        req: &HttpRequest,
+        principal: &crate::engine::AuthenticatedPrincipal,
+        apply_level: u32,
+    ) -> Result<bool> {
         let method = req.method.as_str();
         let path = req.path.trim_end_matches('/');
 
@@ -13080,7 +13099,7 @@ impl ShardRaftGroup {
                     )));
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         // Non-admin role REST endpoint RBAC gate (mirrors routes.rs).
@@ -13292,6 +13311,7 @@ impl ShardRaftGroup {
             } else {
                 None
             };
+            let mut checked_create_custom_table = false;
             let sql_to_parse = ch_prepared.as_deref().unwrap_or(trimmed_sql).trim();
             if !sql_to_parse.is_empty() {
                 let dialect = if is_clickhouse_sql
@@ -13320,10 +13340,17 @@ impl ShardRaftGroup {
                             ));
                         }
                     }
-                    crate::query::executor::pre_check_ddl_authorization(
+                    checked_create_custom_table = matches!(
+                        stmt,
+                        crate::query::ast::Statement::CreateCustomTable { .. }
+                            | crate::query::ast::Statement::ExecutePrepared { .. }
+                    );
+                    crate::query::executor::pre_check_ddl_authorization_at_level(
                         &self.db,
                         &stmt,
                         principal.resolved_role.as_deref(),
+                        apply_level,
+                        explicit_db.as_deref(),
                     )?;
                     let principal_tenant = principal
                         .tenant_scopes
@@ -13359,7 +13386,7 @@ impl ShardRaftGroup {
             if is_clickhouse_sql && method == "POST" && self.leader_ready_for_catalog_check()? {
                 crate::server::routes::precheck_clickhouse_http_insert_target(&self.db, req)?;
             }
-            return Ok(());
+            return Ok(checked_create_custom_table);
         }
 
         // MCP `trajectdb_query_sql` executes SQL through the local request handler; pre-check
@@ -13415,15 +13442,10 @@ impl ShardRaftGroup {
                 "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
             )
         {
-            let effective_level = self
-                .runtime
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                .effective_apply_level();
             self.pre_check_migration_dict_reads(
                 req,
                 principal.resolved_role.as_deref(),
-                effective_level,
+                apply_level,
             )?;
         }
 
@@ -13470,7 +13492,7 @@ impl ShardRaftGroup {
             ));
         }
 
-        Ok(())
+        Ok(false)
     }
 
     /// Wait up to `timeout` until this node is leader and has applied the no-op of its own term,
@@ -14614,10 +14636,15 @@ impl ShardRaftGroup {
                         "unknown caller_role '{role}' rejected for Multi-Raft ExecuteDdl"
                     )));
                 }
-                crate::query::executor::pre_check_ddl_authorization(
+                if matches!(stmt, crate::query::ast::Statement::CreateCustomTable { .. }) {
+                    pre_check_apply_level = Some(kms_level);
+                }
+                crate::query::executor::pre_check_ddl_authorization_at_level(
                     &self.db,
                     &stmt,
                     caller_role.as_deref(),
+                    kms_level,
+                    None,
                 )?;
                 crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
                 // Every replica runs this SQL itself at apply, so a volatile call that the rewrite
@@ -14987,12 +15014,18 @@ impl ShardRaftGroup {
                         };
                     }
                 };
-                self.pre_authorize_local_http_write(&auth_req, &verified)?;
                 let effective_level = self
                     .runtime
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?
                     .effective_apply_level();
+                if self.pre_authorize_local_http_write_at_level(
+                    &auth_req,
+                    &verified,
+                    effective_level,
+                )? {
+                    pre_check_apply_level = Some(effective_level);
+                }
                 if enable_http_idemp {
                     http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
                         &self.db,
@@ -56155,6 +56188,99 @@ mod tests {
         drop(follower);
         drop(db);
         drop(follower_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_authorize_local_http_write_at_level_pins_create_custom_table_and_honors_explicit_database()
+    {
+        let dir = temp_dir("http_create_custom_table_db_level");
+        let group = purge_test_group(&dir).unwrap();
+        group.db.query("CREATE DATABASE analytics").unwrap();
+        group
+            .db
+            .query(
+                "CREATE MATERIALIZED VIEW Spans_Inc_Mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+            )
+            .unwrap();
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        }
+        .into_principal();
+
+        let create_sql =
+            b"CREATE TABLE spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model";
+        let req_default = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: create_sql.to_vec(),
+        };
+        let l3 = crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
+        assert!(
+            group
+                .pre_authorize_local_http_write_at_level(&req_default, &admin, l3)
+                .is_err(),
+            "level-3 HTTP pre-check must reject default-database custom table shadowing incremental MV"
+        );
+        assert!(
+            group
+                .pre_authorize_local_http_write_at_level(&req_default, &admin, l3 - 1)
+                .expect("level-2 HTTP pre-check keeps rolling-upgrade compatibility"),
+            "CreateCustomTable must return true so caller pins pre_check_apply_level against level 2->3 race"
+        );
+
+        let req_query_db = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "database=analytics".into(),
+            headers: HashMap::new(),
+            body: create_sql.to_vec(),
+        };
+        assert!(
+            group
+                .pre_authorize_local_http_write_at_level(&req_query_db, &admin, l3)
+                .expect("?database=analytics must not collide with default-database incremental MV")
+        );
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("x-clickhouse-database".into(), "analytics".into());
+        let req_header_db = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: hdrs,
+            body: create_sql.to_vec(),
+        };
+        assert!(
+            group
+                .pre_authorize_local_http_write_at_level(&req_header_db, &admin, l3)
+                .expect("x-clickhouse-database: analytics must not collide with default-database incremental MV")
+        );
+
+        // Non-DDL write returns Ok(false).
+        let non_ddl = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: b"[]".to_vec(),
+        };
+        assert!(
+            !group
+                .pre_authorize_local_http_write_at_level(&non_ddl, &admin, l3)
+                .unwrap()
+        );
+
+        drop(group);
         let _ = fs::remove_dir_all(&dir);
     }
 

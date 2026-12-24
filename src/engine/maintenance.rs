@@ -121,8 +121,9 @@ impl TrajectDb {
                 .collect();
             let superseded_refs = std::mem::take(&mut output.superseded_refs);
             output.commit(&mut db.columnar)?;
+            let wal_lsn = db.wal.last_lsn();
             if !superseded_refs.is_empty()
-                && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
+                && let Err(e) = db.merkle.queue_reclaim_owned(superseded_refs, wal_lsn)
             {
                 eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
             }

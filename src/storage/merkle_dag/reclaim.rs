@@ -11,6 +11,7 @@ const REPACKED: &str = "repacked";
 /// Sibling journals stored next to `chunks/` (outside the Merkle directory, like
 /// `edge_chunk_owners.refs` and tape inventories) so earlier builds ignore them on rollback.
 const RECLAIM_PENDING: &str = "lww_reclaim.pending";
+const LWW_RECLAIM_OWNERS: &str = "lww_reclaim.owners";
 const LWW_REPACKED: &str = "lww_reclaim.repacked";
 const LWW_EPOCH: &str = "lww_reclaim.epoch";
 const LWW_SEAL: &str = "lww_reclaim.seal";
@@ -33,22 +34,90 @@ fn known_chunk_file(name: &str) -> bool {
             .is_some_and(|(id, ext)| id.parse::<u32>().is_ok() && matches!(ext, "pak" | "idx" | "idx.tmp"))
 }
 
-/// Extract all Merkle chunk, DAG head, and FastCDC attribute manifest root hashes referenced by `sp`.
-pub(crate) fn span_merkle_refs(sp: &crate::model::span::Span) -> Vec<Hash256> {
-    let mut out = Vec::new();
-    for h in [
-        sp.context_dag_head,
-        sp.output_blob_ref,
-        sp.tool_args_ref,
-        sp.tool_result_ref,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if h != Hash256::ZERO {
-            out.push(h);
+/// Root reference kind for owner-attributed superseded LWW span payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum ReclaimRefKind {
+    Chunk = 0,
+    Head = 1,
+    Manifest = 2,
+}
+
+impl ReclaimRefKind {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Chunk),
+            1 => Some(Self::Head),
+            2 => Some(Self::Manifest),
+            _ => None,
         }
     }
+}
+
+/// Owner-attributed Merkle root reference from a superseded LWW span revision so explicit
+/// `DELETE USER` and `PURGE TRACE` promote earlier versions' payloads into the erasure journal
+/// in O(superseded_entries) without scanning historical WAL segments or backups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ReclaimOwnedRef {
+    pub(crate) user_digest: [u8; 32],
+    pub(crate) trace_id: TraceId,
+    pub(crate) kind: ReclaimRefKind,
+    pub(crate) hash: Hash256,
+}
+
+/// Extract owner-attributed Merkle root references from `sp`.
+pub(crate) fn span_reclaim_owned_refs(sp: &crate::model::span::Span) -> Vec<ReclaimOwnedRef> {
+    let mut user_digests: Vec<[u8; 32]> = Vec::new();
+    if !sp.user_id.is_empty() {
+        user_digests.push(MerkleDagStore::reclaim_user_digest(&sp.user_id));
+    }
+    if let crate::model::span::SpanIdentity::Integer(id) =
+        crate::storage::columnar_seg::purge_identity(sp)
+    {
+        let dec = id.to_string();
+        let d = MerkleDagStore::reclaim_user_digest(&dec);
+        if !user_digests.contains(&d) {
+            user_digests.push(d);
+        }
+    }
+    if user_digests.is_empty() {
+        user_digests.push([0u8; 32]);
+    }
+    let mut typed_hashes: Vec<(ReclaimRefKind, Hash256)> = Vec::new();
+    if let Some(h) = sp.context_dag_head
+        && h != Hash256::ZERO
+    {
+        typed_hashes.push((ReclaimRefKind::Head, h));
+    }
+    for h in [sp.output_blob_ref, sp.tool_args_ref, sp.tool_result_ref]
+        .into_iter()
+        .flatten()
+    {
+        if h != Hash256::ZERO {
+            typed_hashes.push((ReclaimRefKind::Chunk, h));
+        }
+    }
+    for h in span_attr_manifest_hashes(sp) {
+        if h != Hash256::ZERO {
+            typed_hashes.push((ReclaimRefKind::Manifest, h));
+        }
+    }
+    let mut out = Vec::with_capacity(user_digests.len().saturating_mul(typed_hashes.len()));
+    for user_digest in user_digests {
+        for &(kind, hash) in &typed_hashes {
+            out.push(ReclaimOwnedRef {
+                user_digest,
+                trace_id: sp.trace_id,
+                kind,
+                hash,
+            });
+        }
+    }
+    out
+}
+
+fn span_attr_manifest_hashes(sp: &crate::model::span::Span) -> Vec<Hash256> {
+    let mut out = Vec::new();
     for value in sp.attributes.values() {
         let Some(s) = value.as_str() else { continue };
         let Some(hex) = s
@@ -66,6 +135,26 @@ pub(crate) fn span_merkle_refs(sp: &crate::model::span::Span) -> Vec<Hash256> {
     out
 }
 
+/// Extract all Merkle chunk, DAG head, and FastCDC attribute manifest root hashes referenced by `sp`.
+pub(crate) fn span_merkle_refs(sp: &crate::model::span::Span) -> Vec<Hash256> {
+    let mut out = Vec::new();
+    for h in [
+        sp.context_dag_head,
+        sp.output_blob_ref,
+        sp.tool_args_ref,
+        sp.tool_result_ref,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if h != Hash256::ZERO {
+            out.push(h);
+        }
+    }
+    out.extend(span_attr_manifest_hashes(sp));
+    out
+}
+
 #[derive(Default)]
 pub(super) struct ReclaimState {
     pending: Arc<HashSet<Hash256>>,
@@ -74,11 +163,20 @@ pub(super) struct ReclaimState {
     erased: HashSet<Hash256>,
     shared: Option<HashSet<Hash256>>,
     revision: u64,
+    read_only: bool,
     // Root hashes of superseded LWW span versions awaiting routine VACUUM reclamation.
     // Unlike `pending` / `erased`, these are NEVER hidden from reads or PITR/WAL-pull
     // while still referenced by retained WAL, `wal_archive`, `pitr_base`, backups, or ACLs.
     reclaim_pending: HashSet<Hash256>,
     new_reclaim_pending: Vec<u8>,
+    // Owner-attributed superseded LWW roots mapped to the latest WAL LSN at supersession.
+    reclaim_owners: HashMap<ReclaimOwnedRef, u64>,
+    new_reclaim_owners: Vec<u8>,
+    // Monotonic counter and per-hash latest mutation sequence for `reclaim_owners` so
+    // `publish_repack_with_extra` never prunes hashes whose owner attribution was newly queued
+    // after `prepare_repack_with_lww` snapshotted.
+    reclaim_owners_seq: u64,
+    reclaim_owners_hash_seq: HashMap<Hash256, u64>,
     // Exact candidate set dropped by an in-flight off-lock routine LWW repack. Installed
     // briefly between the off-lock delta scan and publication so concurrent writes that
     // reuse a dropped hash are rescued in O(1) without scanning eval-LSM under the write lock.
@@ -181,6 +279,77 @@ fn read_edge_refs(path: &Path, repair: bool) -> Result<HashMap<([u8; 32], Hash25
     Ok(refs)
 }
 
+/// Owner digest (32), trace_id (16), kind (1), reserved (3), hash (32), WAL LSN (8), CRC32C (4).
+const RECLAIM_OWNER_RECORD_LEN: usize = 96;
+
+fn reclaim_owner_record(entry: ReclaimOwnedRef, lsn: u64) -> [u8; RECLAIM_OWNER_RECORD_LEN] {
+    let mut rec = [0u8; RECLAIM_OWNER_RECORD_LEN];
+    rec[..32].copy_from_slice(&entry.user_digest);
+    rec[32..48].copy_from_slice(&entry.trace_id.0);
+    rec[48] = entry.kind as u8;
+    rec[52..84].copy_from_slice(&entry.hash.0);
+    rec[84..92].copy_from_slice(&lsn.to_le_bytes());
+    let crc = crc32c(&rec[..92]);
+    rec[92..].copy_from_slice(&crc.to_le_bytes());
+    rec
+}
+
+fn reclaim_owner_record_valid(rec: &[u8; RECLAIM_OWNER_RECORD_LEN]) -> bool {
+    crc32c(&rec[..92]).to_le_bytes() == rec[92..] && ReclaimRefKind::from_u8(rec[48]).is_some()
+}
+
+fn read_reclaim_owners(path: &Path, repair: bool) -> Result<HashMap<ReclaimOwnedRef, u64>> {
+    if !path.try_exists()? {
+        return Ok(HashMap::new());
+    }
+    let bytes = fs::read(path)?;
+    let (records, remainder) = bytes.as_chunks::<RECLAIM_OWNER_RECORD_LEN>();
+    let mut end = bytes.len() - remainder.len();
+    let mut complete = records.len();
+    if remainder.is_empty()
+        && records
+            .last()
+            .is_some_and(|last| !reclaim_owner_record_valid(last))
+    {
+        end -= RECLAIM_OWNER_RECORD_LEN;
+        complete -= 1;
+    }
+    let mut out: HashMap<ReclaimOwnedRef, u64> = HashMap::with_capacity(complete);
+    for rec in &records[..complete] {
+        if !reclaim_owner_record_valid(rec) {
+            return Err(DbError::Corruption(format!(
+                "bad reclaim owner checksum in {path:?}"
+            )));
+        }
+        let mut user_digest = [0u8; 32];
+        user_digest.copy_from_slice(&rec[..32]);
+        let mut tid = [0u8; 16];
+        tid.copy_from_slice(&rec[32..48]);
+        let kind = ReclaimRefKind::from_u8(rec[48]).ok_or_else(|| {
+            DbError::Corruption(format!("invalid reclaim owner kind in {path:?}"))
+        })?;
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&rec[52..84]);
+        let mut lsn = [0u8; 8];
+        lsn.copy_from_slice(&rec[84..92]);
+        let lsn = u64::from_le_bytes(lsn);
+        let key = ReclaimOwnedRef {
+            user_digest,
+            trace_id: TraceId(tid),
+            kind,
+            hash: Hash256(hash),
+        };
+        let kept = out.entry(key).or_insert(lsn);
+        *kept = (*kept).max(lsn);
+    }
+    if repair && end != bytes.len() {
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(end as u64)?;
+        file.sync_data()?;
+    }
+    Ok(out)
+}
+
 fn read_hashes(path: &Path) -> Result<HashSet<Hash256>> {
     if !path.try_exists()? {
         return Ok(HashSet::new());
@@ -250,9 +419,14 @@ impl ReclaimState {
             *edge_owned.entry(*hash).or_default() += 1;
         }
         Ok(Self {
+            read_only: !repair_pins,
             erased: pending.clone(),
             pending: Arc::new(pending),
             reclaim_pending: read_pins(&dir.with_file_name(RECLAIM_PENDING), repair_pins)?,
+            reclaim_owners: read_reclaim_owners(
+                &dir.with_file_name(LWW_RECLAIM_OWNERS),
+                repair_pins,
+            )?,
             erased_journal: read_pins(&dir.with_file_name(LWW_ERASED), repair_pins)?,
             legacy_uploads: read_pins(&dir.with_file_name(LEGACY_UPLOADS), repair_pins)?,
             standalone: read_pins(&dir.join(STANDALONE), repair_pins)?,
@@ -271,6 +445,11 @@ pub(crate) struct MerkleRoots {
 }
 
 impl MerkleRoots {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.heads.is_empty() && self.manifests.is_empty() && self.chunks.is_empty()
+    }
+
     fn compaction(&mut self, idx: &CompactionEdgeIndex, include: impl Fn(&str) -> bool) {
         for (trace, &head) in &idx.trace_heads {
             if include(trace) {
@@ -721,6 +900,16 @@ impl MerkleDagStore {
         Ok(())
     }
 
+    pub(crate) fn reclaim_user_digest(user_id: &str) -> [u8; 32] {
+        if user_id.is_empty() {
+            return [0u8; 32];
+        }
+        let mut h = Blake3Hasher::new();
+        h.update(b"trajectdb-lww-reclaim-user-v1\0");
+        h.update(user_id.as_bytes());
+        h.finalize()
+    }
+
     /// Record root hashes of superseded LWW span versions for routine VACUUM reclamation.
     /// Does not hide payloads from reads, PITR, or lagging WAL-pull followers.
     pub(crate) fn queue_reclaim_hashes(
@@ -743,11 +932,138 @@ impl MerkleDagStore {
         Ok(())
     }
 
+    /// Record owner-attributed superseded LWW span root hashes so explicit user/trace erasure
+    /// can promote them into `purge.pending` without scanning historical WAL or backups.
+    pub(crate) fn queue_reclaim_owned(
+        &mut self,
+        refs: impl IntoIterator<Item = ReclaimOwnedRef>,
+        lsn: u64,
+    ) -> Result<()> {
+        let mut appended = false;
+        for entry in refs {
+            if entry.hash == Hash256::ZERO {
+                continue;
+            }
+            if self.reclaim.reclaim_pending.insert(entry.hash) {
+                self.reclaim
+                    .new_reclaim_pending
+                    .extend_from_slice(&hash_record(entry.hash));
+            }
+            let prev = self.reclaim.reclaim_owners.get(&entry).copied();
+            if prev.is_none_or(|p| lsn > p) {
+                self.reclaim.reclaim_owners.insert(entry, lsn);
+                self.reclaim.reclaim_owners_seq =
+                    self.reclaim.reclaim_owners_seq.saturating_add(1);
+                let seq = self.reclaim.reclaim_owners_seq;
+                self.reclaim.reclaim_owners_hash_seq.insert(entry.hash, seq);
+                self.reclaim
+                    .new_reclaim_owners
+                    .extend_from_slice(&reclaim_owner_record(entry, lsn));
+                appended = true;
+            }
+        }
+        if appended || self.reclaim.new_reclaim_pending.len() >= 36 * 1024 {
+            self.flush_pins()?;
+        }
+        Ok(())
+    }
+
+    /// Promote owner-attributed superseded LWW roots matching `user_digest` or `trace_id` (and
+    /// recorded at or before `max_lsn`, when set) into `roots`, and collect all non-matching
+    /// entries from `lww_reclaim.owners` as `other_owned_roots`.
+    ///
+    /// Returns `(matched_owners, other_owned_roots)` so the caller can pass `other_owned_roots`
+    /// to [`Self::queue_purge_with_protected`] (which expands BOTH sets and subtracts the full
+    /// transitive Merkle DAG / FastCDC manifest closure of `other_owned_roots`, protecting shared
+    /// DAG prefixes and manifest chunks for other owners' WAL replication and PITR history) and
+    /// release `matched_owners` via [`Self::release_reclaim_owners`] AFTER `queue_purge_with_protected`
+    /// durably persists `chunks/purge.pending`.
+    pub(crate) fn promote_reclaim_owners_into(
+        &self,
+        user_digest: Option<[u8; 32]>,
+        trace_id: Option<TraceId>,
+        max_lsn: Option<u64>,
+        roots: &mut MerkleRoots,
+    ) -> (Vec<ReclaimOwnedRef>, MerkleRoots) {
+        let mut matched: Vec<ReclaimOwnedRef> = Vec::new();
+        let mut other_owned_roots = MerkleRoots::default();
+        let insert_ref = |dst: &mut MerkleRoots, entry: ReclaimOwnedRef| match entry.kind {
+            ReclaimRefKind::Chunk => {
+                dst.chunks.insert(entry.hash);
+            }
+            ReclaimRefKind::Head => {
+                dst.heads.insert(entry.hash);
+            }
+            ReclaimRefKind::Manifest => {
+                dst.manifests.insert(entry.hash);
+            }
+        };
+        for (&entry, &entry_lsn) in &self.reclaim.reclaim_owners {
+            let within_lsn = max_lsn.is_none_or(|cap| entry_lsn <= cap);
+            let is_target = within_lsn
+                && (user_digest
+                    .is_some_and(|ud| ud != [0u8; 32] && entry.user_digest == ud)
+                    || trace_id.is_some_and(|tid| !tid.is_zero() && entry.trace_id == tid));
+            if is_target {
+                matched.push(entry);
+            } else {
+                insert_ref(&mut other_owned_roots, entry);
+            }
+        }
+        for &entry in &matched {
+            insert_ref(roots, entry);
+        }
+        (matched, other_owned_roots)
+    }
+
+    /// Release matched `reclaim_owners` entries after an erasure has been queued, so if every
+    /// other owner of a shared superseded payload is later erased as well, the final erasure sees
+    /// zero remaining owners and promotes the hash for deletion.
+    pub(crate) fn release_reclaim_owners(&mut self, released: &[ReclaimOwnedRef]) -> Result<()> {
+        if released.is_empty() {
+            return Ok(());
+        }
+        let mut removed_any = false;
+        for entry in released {
+            if self.reclaim.reclaim_owners.remove(entry).is_some() {
+                removed_any = true;
+            }
+        }
+        if !removed_any || self.reclaim.read_only {
+            return Ok(());
+        }
+        self.reclaim.new_reclaim_owners.clear();
+        let owners_path = self.dir.with_file_name(LWW_RECLAIM_OWNERS);
+        if self.reclaim.reclaim_owners.is_empty() {
+            if owners_path.try_exists()? {
+                fs::remove_file(&owners_path)?;
+            }
+        } else {
+            let owner_bytes: Vec<u8> = self
+                .reclaim
+                .reclaim_owners
+                .iter()
+                .flat_map(|(&entry, &lsn)| reclaim_owner_record(entry, lsn))
+                .collect();
+            atomic_write_bytes(&owners_path, &owner_bytes)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn flush_pins(&mut self) -> Result<()> {
+        if self.reclaim.read_only {
+            return Ok(());
+        }
         let standalone_path = self.dir.join(STANDALONE);
-        Self::append_pin_records_path(&standalone_path, &mut self.reclaim.new_pins)?;
+        Self::append_record_chunks_path(&standalone_path, &mut self.reclaim.new_pins, 36)?;
         let reclaim_path = self.dir.with_file_name(RECLAIM_PENDING);
-        Self::append_pin_records_path(&reclaim_path, &mut self.reclaim.new_reclaim_pending)
+        Self::append_record_chunks_path(&reclaim_path, &mut self.reclaim.new_reclaim_pending, 36)?;
+        let owners_path = self.dir.with_file_name(LWW_RECLAIM_OWNERS);
+        Self::append_record_chunks_path(
+            &owners_path,
+            &mut self.reclaim.new_reclaim_owners,
+            RECLAIM_OWNER_RECORD_LEN as u64,
+        )
     }
 
     /// Queue a hash for pruning from `erased_journal` after actual chunk or DAG bytes have been
@@ -803,12 +1119,16 @@ impl MerkleDagStore {
     }
 
     fn append_pin_records_path(path: &Path, buf: &mut Vec<u8>) -> Result<()> {
+        Self::append_record_chunks_path(path, buf, 36)
+    }
+
+    fn append_record_chunks_path(path: &Path, buf: &mut Vec<u8>, rec_len: u64) -> Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
         let mut f = OpenOptions::new().create(true).append(true).open(path)?;
         let disk_len = f.metadata()?.len();
-        let len = disk_len - disk_len % 36;
+        let len = disk_len - disk_len % rec_len;
         if len != disk_len {
             f.set_len(len)?;
         }
@@ -1681,7 +2001,21 @@ impl MerkleDagStore {
     /// is idempotent, including when the candidate was already swept.
     pub(crate) fn queue_purge(
         &mut self,
+        roots: MerkleRoots,
+        traces: &HashSet<TraceId>,
+        deleted: HashMap<TraceId, HashSet<Hash256>>,
+        shared: HashMap<TraceId, HashSet<Hash256>>,
+    ) -> Result<()> {
+        self.queue_purge_with_protected(roots, MerkleRoots::default(), traces, deleted, shared)
+    }
+
+    /// Like [`Self::queue_purge`], expanding `protected_roots` (other owners' retained superseded
+    /// Merkle DAG heads, FastCDC manifests, and chunks) and subtracting their full transitive
+    /// closure from the expanded erasure set before updating `erased` or `chunks/purge.pending`.
+    pub(crate) fn queue_purge_with_protected(
+        &mut self,
         mut roots: MerkleRoots,
+        protected_roots: MerkleRoots,
         traces: &HashSet<TraceId>,
         mut deleted: HashMap<TraceId, HashSet<Hash256>>,
         shared: HashMap<TraceId, HashSet<Hash256>>,
@@ -1749,6 +2083,10 @@ impl MerkleDagStore {
         };
         let mut hashes = roots.expand(self)?;
         hashes.remove(&Hash256::ZERO);
+        if !protected_roots.is_empty() {
+            let protected = protected_roots.expand(self)?;
+            hashes.retain(|h| !protected.contains(h));
+        }
         // Deny newly captured addresses until the engine has applied the row
         // removals and marked surviving references, even on partial failure.
         self.invalidate_visibility();
@@ -1757,9 +2095,14 @@ impl MerkleDagStore {
         }));
         if !hashes.is_subset(&self.reclaim.pending) {
             hashes.extend(self.reclaim.pending.iter().copied());
-            let bytes: Vec<u8> = hashes.iter().copied().flat_map(hash_record).collect();
-            atomic_write_bytes(&self.dir.join(PENDING), &bytes)?;
+            if !self.reclaim.read_only {
+                let bytes: Vec<u8> = hashes.iter().copied().flat_map(hash_record).collect();
+                atomic_write_bytes(&self.dir.join(PENDING), &bytes)?;
+            }
             self.reclaim.pending = Arc::new(hashes);
+        }
+        if self.reclaim.read_only {
+            return Ok(());
         }
         let mut created_repacked = false;
         let mut seal_valid_before_repacked = false;
@@ -1887,6 +2230,7 @@ pub(crate) struct LocalRepack {
     active_kid: Option<u32>,
     candidates: HashSet<Hash256>,
     reclaim_roots: HashSet<Hash256>,
+    reclaim_owners_seq: u64,
     // GDPR purge hashes omitted during this sweep (triggers GDPR epoch rotation at publish).
     dropped_purge: HashSet<Hash256>,
     // Non-GDPR hashes omitted during routine LWW reclamation (disjoint from `candidates`).
@@ -2569,6 +2913,7 @@ impl MerkleDagStore {
             } else {
                 HashSet::new()
             },
+            reclaim_owners_seq: self.reclaim.reclaim_owners_seq,
             dropped_purge: HashSet::new(),
             dropped_reclaim: HashSet::new(),
             retained_reclaim: HashSet::new(),
@@ -2624,6 +2969,11 @@ impl MerkleDagStore {
                 .difference(&plan.reclaim_roots)
                 .copied(),
         );
+        for (&hash, &seq) in &self.reclaim.reclaim_owners_hash_seq {
+            if seq > plan.reclaim_owners_seq {
+                next_reclaim.insert(hash);
+            }
+        }
         drop(plan);
         // Record every physically omitted GDPR purge candidate (`dropped_purge`) in
         // `lww_reclaim.erased` before swapping in the new generation and removing
@@ -2670,13 +3020,31 @@ impl MerkleDagStore {
                 }
             }
             let reclaim_path = dir.with_file_name(RECLAIM_PENDING);
+            let owners_path = dir.with_file_name(LWW_RECLAIM_OWNERS);
             if next_reclaim.is_empty() {
                 if reclaim_path.try_exists()? {
                     fs::remove_file(&reclaim_path)?;
                 }
+                if owners_path.try_exists()? {
+                    fs::remove_file(&owners_path)?;
+                }
             } else {
+                let owner_bytes: Vec<u8> = self
+                    .reclaim
+                    .reclaim_owners
+                    .iter()
+                    .filter(|(entry, _)| next_reclaim.contains(&entry.hash))
+                    .flat_map(|(&entry, &lsn)| reclaim_owner_record(entry, lsn))
+                    .collect();
                 let bytes: Vec<u8> = next_reclaim.into_iter().flat_map(hash_record).collect();
                 atomic_write_bytes(&reclaim_path, &bytes)?;
+                if owner_bytes.is_empty() {
+                    if owners_path.try_exists()? {
+                        fs::remove_file(&owners_path)?;
+                    }
+                } else {
+                    atomic_write_bytes(&owners_path, &owner_bytes)?;
+                }
             }
             parent.sync_all()?;
             Ok(Self::open_with_max_ram_index_entries(
@@ -3160,6 +3528,277 @@ mod tests {
             MerkleDagStore::read_lww_erased_exclusions(&src).unwrap(),
             HashSet::from([h1])
         );
+
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_only_merkle_open_preserves_torn_tails_and_skips_disk_writes_on_reclaim_and_purge() {
+        let root = std::env::temp_dir().join(format!("ro_merkle_no_disk_{}", SpanId::new_random()));
+        let src = root.join("src");
+        let chunks_dir = src.join("chunks");
+
+        let (h1, h2) = {
+            let mut store = MerkleDagStore::open(&chunks_dir).unwrap();
+            let h1 = store.intern_blob(b"ro-payload-1").unwrap();
+            let h2 = store.intern_blob(b"ro-payload-2").unwrap();
+            store.pin_standalone(h1).unwrap();
+            store
+                .queue_reclaim_owned(
+                    [ReclaimOwnedRef {
+                        user_digest: MerkleDagStore::reclaim_user_digest("alice"),
+                        trace_id: TraceId::new_random(),
+                        kind: ReclaimRefKind::Chunk,
+                        hash: h2,
+                    }],
+                    10,
+                )
+                .unwrap();
+            store.flush_local_batch(true).unwrap();
+            (h1, h2)
+        };
+
+        // Append torn trailing bytes to standalone.refs, lww_reclaim.pending, and lww_reclaim.owners.
+        let standalone_path = chunks_dir.join(STANDALONE);
+        let pending_reclaim_path = src.join(RECLAIM_PENDING);
+        let owners_path = src.join(LWW_RECLAIM_OWNERS);
+        for p in [&standalone_path, &pending_reclaim_path, &owners_path] {
+            let mut f = OpenOptions::new().append(true).open(p).unwrap();
+            f.write_all(&[0xDE, 0xAD, 0xBE]).unwrap();
+        }
+        let standalone_before = fs::read(&standalone_path).unwrap();
+        let pending_reclaim_before = fs::read(&pending_reclaim_path).unwrap();
+        let owners_before = fs::read(&owners_path).unwrap();
+        let purge_pending_path = chunks_dir.join(PENDING);
+        assert!(!purge_pending_path.exists());
+
+        // Open read-only (`repair_pins = false`) and invoke queue_reclaim_owned, queue_purge, and
+        // flush_pins: NONE may truncate torn tails or create/mutate any file on disk!
+        let mut ro_store = MerkleDagStore::open_with_pin_recovery(
+            &chunks_dir,
+            None,
+            DEFAULT_MAX_RAM_INDEX_ENTRIES,
+            false,
+        )
+        .unwrap();
+        ro_store
+            .queue_reclaim_owned(
+                [ReclaimOwnedRef {
+                    user_digest: MerkleDagStore::reclaim_user_digest("bob"),
+                    trace_id: TraceId::new_random(),
+                    kind: ReclaimRefKind::Chunk,
+                    hash: h1,
+                }],
+                20,
+            )
+            .unwrap();
+        let mut purge_roots = MerkleRoots::default();
+        purge_roots.chunks.insert(h2);
+        ro_store
+            .queue_purge(
+                purge_roots,
+                &HashSet::from([TraceId::new_random()]),
+                HashMap::new(),
+                HashMap::new(),
+            )
+            .unwrap();
+        ro_store.flush_pins().unwrap();
+        drop(ro_store);
+
+        assert_eq!(
+            fs::read(&standalone_path).unwrap(),
+            standalone_before,
+            "read-only open must NOT truncate torn standalone.refs"
+        );
+        assert_eq!(
+            fs::read(&pending_reclaim_path).unwrap(),
+            pending_reclaim_before,
+            "read-only open must NOT mutate lww_reclaim.pending"
+        );
+        assert_eq!(
+            fs::read(&owners_path).unwrap(),
+            owners_before,
+            "read-only open must NOT mutate lww_reclaim.owners"
+        );
+        assert!(
+            !purge_pending_path.exists(),
+            "read-only open must NOT create chunks/purge.pending"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn publish_repack_preserves_reclaim_owner_queued_after_prepare_for_existing_hash() {
+        let root = std::env::temp_dir().join(format!("repack_new_owner_{}", SpanId::new_random()));
+        let src = root.join("src");
+        let chunks_dir = src.join("chunks");
+
+        let mut store = MerkleDagStore::open(&chunks_dir).unwrap();
+        let h_shared = store.intern_blob(b"shared-across-owners-payload").unwrap();
+        let h_dead = store.intern_blob(b"reclaimable-dead-payload").unwrap();
+        store.flush_local_batch(true).unwrap();
+
+        let alice_digest = MerkleDagStore::reclaim_user_digest("alice");
+        let charlie_digest = MerkleDagStore::reclaim_user_digest("charlie");
+        let tid_alice = TraceId::new_random();
+        let tid_charlie = TraceId::new_random();
+
+        // Owner 1 (`alice`) queues `h_shared` (still live for bob) and `h_dead` (dropped by repack)
+        // before `prepare_repack_with_lww`.
+        store
+            .queue_reclaim_owned(
+                [
+                    ReclaimOwnedRef {
+                        user_digest: alice_digest,
+                        trace_id: tid_alice,
+                        kind: ReclaimRefKind::Chunk,
+                        hash: h_shared,
+                    },
+                    ReclaimOwnedRef {
+                        user_digest: alice_digest,
+                        trace_id: tid_alice,
+                        kind: ReclaimRefKind::Chunk,
+                        hash: h_dead,
+                    },
+                ],
+                10,
+            )
+            .unwrap();
+
+        // Prepare repack while `h_shared` is STILL live (e.g. referenced by bob), so `h_shared`
+        // is in `plan.reclaim_roots` and NOT in `plan.retained_reclaim`.
+        let mut live_roots = MerkleRoots::default();
+        live_roots.chunks.insert(h_shared);
+        let mut plan = store.prepare_repack_with_lww(&mut live_roots, true).unwrap();
+        assert!(plan.reclaim_roots.contains(&h_shared));
+        assert!(plan.build(live_roots).unwrap());
+        assert!(!plan.retained_reclaim.contains(&h_shared));
+
+        // While repack ran off-lock, `charlie` superseded a span referencing the SAME `h_shared`!
+        let charlie_ref = ReclaimOwnedRef {
+            user_digest: charlie_digest,
+            trace_id: tid_charlie,
+            kind: ReclaimRefKind::Chunk,
+            hash: h_shared,
+        };
+        store.queue_reclaim_owned([charlie_ref], 25).unwrap();
+
+        let ro_flag = AtomicBool::new(false);
+        store.publish_repack_with_extra(plan, None, &ro_flag).unwrap();
+
+        // Both `h_shared` in `reclaim_pending` AND `charlie_ref` in `reclaim_owners` MUST survive!
+        assert!(
+            store.reclaim.reclaim_pending.contains(&h_shared),
+            "hash with new reclaim_owners entry after prepare_repack_with_lww must stay in reclaim_pending"
+        );
+        assert_eq!(
+            store.reclaim.reclaim_owners.get(&charlie_ref).copied(),
+            Some(25),
+            "new owner entry queued after prepare_repack_with_lww must survive publish_repack_with_extra"
+        );
+
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queue_purge_with_protected_preserves_shared_fastcdc_manifest_chunks() {
+        let root = std::env::temp_dir().join(format!(
+            "reclaim_shared_manifest_{}",
+            SpanId::new_random()
+        ));
+        let chunks_dir = root.join("chunks");
+
+        let mut store = MerkleDagStore::open(&chunks_dir).unwrap();
+        let c_shared = store.intern_blob(b"shared-fastcdc-subchunk-payload").unwrap();
+        let c_alice = store.intern_blob(b"alice-unique-fastcdc-subchunk").unwrap();
+        let c_bob = store.intern_blob(b"bob-unique-fastcdc-subchunk").unwrap();
+
+        let make_manifest = |chunks: &[Hash256]| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(16 + chunks.len() * 32);
+            raw.extend_from_slice(FASTCDC_MANIFEST_MAGIC);
+            raw.extend_from_slice(&128u64.to_le_bytes());
+            raw.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+            for h in chunks {
+                raw.extend_from_slice(&h.0);
+            }
+            raw
+        };
+        let m_alice = store.intern_blob(&make_manifest(&[c_shared, c_alice])).unwrap();
+        let m_bob = store.intern_blob(&make_manifest(&[c_shared, c_bob])).unwrap();
+        store.flush_local_batch(true).unwrap();
+
+        let alice_digest = MerkleDagStore::reclaim_user_digest("alice");
+        let bob_digest = MerkleDagStore::reclaim_user_digest("bob");
+        let tid_alice = TraceId::new_random();
+        let tid_bob = TraceId::new_random();
+        store
+            .queue_reclaim_owned(
+                [
+                    ReclaimOwnedRef {
+                        user_digest: alice_digest,
+                        trace_id: tid_alice,
+                        kind: ReclaimRefKind::Manifest,
+                        hash: m_alice,
+                    },
+                    ReclaimOwnedRef {
+                        user_digest: bob_digest,
+                        trace_id: tid_bob,
+                        kind: ReclaimRefKind::Manifest,
+                        hash: m_bob,
+                    },
+                ],
+                10,
+            )
+            .unwrap();
+
+        // 1. Erase Alice: m_alice + c_alice are queued/erased, while c_shared + m_bob + c_bob stay protected.
+        let mut alice_roots = MerkleRoots::default();
+        let (matched_alice, protected_for_bob) =
+            store.promote_reclaim_owners_into(Some(alice_digest), None, None, &mut alice_roots);
+        store
+            .queue_purge_with_protected(
+                alice_roots,
+                protected_for_bob,
+                &HashSet::new(),
+                HashMap::new(),
+                HashMap::new(),
+            )
+            .unwrap();
+        store.release_reclaim_owners(&matched_alice).unwrap();
+
+        assert!(store.reclaim.erased.contains(&m_alice));
+        assert!(store.reclaim.erased.contains(&c_alice));
+        assert!(
+            !store.reclaim.erased.contains(&c_shared),
+            "shared FastCDC manifest sub-chunk must stay readable while bob's manifest owns it"
+        );
+        assert!(!store.reclaim.pending.contains(&c_shared));
+        assert!(!store.reclaim.erased.contains(&m_bob));
+        assert!(!store.reclaim.erased.contains(&c_bob));
+
+        // 2. Erase Bob: no remaining owner -> m_bob, c_bob, and c_shared are all queued/erased.
+        let mut bob_roots = MerkleRoots::default();
+        let (matched_bob, protected_after_alice) =
+            store.promote_reclaim_owners_into(Some(bob_digest), None, None, &mut bob_roots);
+        assert!(protected_after_alice.is_empty());
+        store
+            .queue_purge_with_protected(
+                bob_roots,
+                protected_after_alice,
+                &HashSet::new(),
+                HashMap::new(),
+                HashMap::new(),
+            )
+            .unwrap();
+        store.release_reclaim_owners(&matched_bob).unwrap();
+
+        assert!(store.reclaim.erased.contains(&m_bob));
+        assert!(store.reclaim.erased.contains(&c_bob));
+        assert!(store.reclaim.erased.contains(&c_shared));
+        assert!(store.reclaim.pending.contains(&c_shared));
 
         drop(store);
         fs::remove_dir_all(root).unwrap();

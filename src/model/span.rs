@@ -610,15 +610,16 @@ impl SpanLwwMerger {
         }
     }
 
-    /// Like [`Self::push`], appending Merkle-DAG hashes of any immediately discarded rows to
-    /// `superseded_refs`. Pair with [`Self::finalize_with_superseded_refs`] for exact Merkle GC.
-    pub fn push_tracking_refs(
+    /// Like [`Self::push`], appending owner-attributed Merkle-DAG root refs of any immediately
+    /// discarded rows to `superseded_refs`. Pair with [`Self::finalize_with_superseded_refs`] for
+    /// exact Merkle GC and erasure promotion.
+    pub(crate) fn push_tracking_refs(
         &mut self,
         ver: u64,
         deleted: bool,
         rank: u128,
         span: Span,
-        superseded_refs: &mut Vec<Hash256>,
+        superseded_refs: &mut Vec<crate::storage::merkle_dag::ReclaimOwnedRef>,
     ) -> bool {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
@@ -630,9 +631,13 @@ impl SpanLwwMerger {
             if new_needs_backfill {
                 self.older.push(prev);
             } else {
-                superseded_refs.extend(crate::storage::merkle_dag::span_merkle_refs(&prev.4));
+                superseded_refs.extend(crate::storage::merkle_dag::span_reclaim_owned_refs(
+                    &prev.4,
+                ));
                 for (_, _, _, _, old_sp) in self.older.drain(..) {
-                    superseded_refs.extend(crate::storage::merkle_dag::span_merkle_refs(&old_sp));
+                    superseded_refs.extend(crate::storage::merkle_dag::span_reclaim_owned_refs(
+                        &old_sp,
+                    ));
                 }
             }
             true
@@ -640,7 +645,7 @@ impl SpanLwwMerger {
             if !self.best.1 && self.best.4.has_incomplete_partial_mask() {
                 self.older.push((ver, deleted, rank, seq, span));
             } else {
-                superseded_refs.extend(crate::storage::merkle_dag::span_merkle_refs(&span));
+                superseded_refs.extend(crate::storage::merkle_dag::span_reclaim_owned_refs(&span));
             }
             false
         }
@@ -671,15 +676,16 @@ impl SpanLwwMerger {
         (self.best.0, self.best.1, self.best.2, self.best.4)
     }
 
-    /// Like [`Self::finalize`], also returning all Merkle-DAG hashes referenced by any input row
-    /// that are NO LONGER referenced by the finalized live span (or all input hashes if deleted).
-    pub fn finalize_with_superseded_refs(
+    /// Like [`Self::finalize`], also returning all owner-attributed Merkle-DAG root refs
+    /// referenced by any input row that are NO LONGER referenced by the finalized live span
+    /// (or all input refs if deleted).
+    pub(crate) fn finalize_with_superseded_refs(
         self,
-        extra_refs: &mut Vec<Hash256>,
+        extra_refs: &mut Vec<crate::storage::merkle_dag::ReclaimOwnedRef>,
     ) -> (u64, bool, u128, Span) {
-        let mut all_input_refs = crate::storage::merkle_dag::span_merkle_refs(&self.best.4);
+        let mut all_input_refs = crate::storage::merkle_dag::span_reclaim_owned_refs(&self.best.4);
         for (_, _, _, _, sp) in &self.older {
-            all_input_refs.extend(crate::storage::merkle_dag::span_merkle_refs(sp));
+            all_input_refs.extend(crate::storage::merkle_dag::span_reclaim_owned_refs(sp));
         }
         let had_older = !self.older.is_empty();
         let res = self.finalize();
@@ -687,13 +693,111 @@ impl SpanLwwMerger {
             extra_refs.extend(all_input_refs);
         } else if had_older && !all_input_refs.is_empty() {
             let kept = crate::storage::merkle_dag::span_merkle_refs(&res.3);
-            for h in all_input_refs {
-                if !kept.contains(&h) {
-                    extra_refs.push(h);
+            for r in all_input_refs {
+                if !kept.contains(&r.hash) {
+                    extra_refs.push(r);
                 }
             }
         }
         res
+    }
+
+    /// Finalize for stateless-S3 compaction of a contiguous slice of manifest segments.
+    ///
+    /// - When `compacting_all` is `true`, all manifest segments are in the run: returns at most
+    ///   one merged live span (dropping winning tombstones and reporting `dropped_tombstone`).
+    /// - When `compacting_all` is `false` (uncompacted segments remain outside the run):
+    ///   - Winning tombstones and complete (non-partial) winners are emitted as a single row.
+    ///   - For an unversioned (`_version == 0`) partial winner, all in-run `_version == 0` rows
+    ///     are contiguous in rank order; folding stops at the first delete tombstone barrier and
+    ///     clears `ATTR_PARTIAL_MASK` when a barrier is hit so older uncompacted segments can
+    ///     never resurrect deleted fields.
+    ///   - For an explicitly versioned (`_version > 0`) partial winner with older in-run rows,
+    ///     an uncompacted segment outside the run may hold an intervening `_version` (live or
+    ///     tombstone). Emit at most one collapsed row per distinct `(version, is_deleted)` in
+    ///     descending order (stopping at the first complete row or tombstone barrier) so
+    ///     middle-run compaction never fills from the wrong older version and never drops a
+    ///     delete barrier, while ensuring `ColumnarSegment`'s `start_ns` sort cannot reorder ties.
+    pub(crate) fn finalize_for_partial_compaction(
+        mut self,
+        compacting_all: bool,
+    ) -> (Vec<Span>, bool) {
+        if compacting_all {
+            let (_, del, _, span) = self.finalize();
+            return if del {
+                (Vec::new(), true)
+            } else {
+                (vec![span], false)
+            };
+        }
+        if self.best.1 || self.older.is_empty() || !self.best.4.has_incomplete_partial_mask() {
+            return (vec![self.best.4], false);
+        }
+        self.older.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
+        });
+        if self.best.0 == 0 {
+            for (_, del, _, _, older_sp) in &self.older {
+                if *del {
+                    // Delete tombstone barrier: prevent older uncompacted segments from
+                    // backfilling fields that were deleted before this partial rewrite.
+                    self.best.4.set_partial_mask(None);
+                    break;
+                }
+                self.best.4.merge_partial_from(older_sp);
+                if !self.best.4.has_incomplete_partial_mask() {
+                    break;
+                }
+            }
+            return (vec![self.best.4], false);
+        }
+        // Versioned partial winner (`_version > 0`) with uncompacted segments outside the run:
+        // group by exact `_version` descending so equal-version duplicates fold safely while
+        // distinct older versions (and any tombstone barrier) stay separate for cross-segment LWW.
+        let mut all = Vec::with_capacity(self.older.len() + 1);
+        all.push(self.best);
+        all.extend(self.older);
+        let mut out: Vec<Span> = Vec::new();
+        let mut i = 0usize;
+        while i < all.len() {
+            let ver = all[i].0;
+            let mut j = i + 1;
+            while j < all.len() && all[j].0 == ver {
+                j += 1;
+            }
+            if all[i].1 {
+                // Highest-precedence row at `ver` is a tombstone: preserve this barrier and stop.
+                out.push(all[i].4.clone());
+                break;
+            }
+            let mut merged = all[i].4.clone();
+            let mut hit_barrier = false;
+            if merged.has_incomplete_partial_mask() {
+                for (_, del, _, _, older_sp) in &all[i + 1..j] {
+                    if *del {
+                        hit_barrier = true;
+                        break;
+                    }
+                    merged.merge_partial_from(older_sp);
+                    if !merged.has_incomplete_partial_mask() {
+                        break;
+                    }
+                }
+            }
+            if ver == 0 && hit_barrier {
+                merged.set_partial_mask(None);
+            }
+            let complete = !merged.has_incomplete_partial_mask();
+            out.push(merged);
+            if complete || hit_barrier {
+                break;
+            }
+            i = j;
+        }
+        (out, false)
     }
 }
 

@@ -30,7 +30,7 @@ pub(crate) struct HotMergeOutput {
     pub inputs: Vec<Arc<ColumnarSegment>>,
     pub segments: Vec<ColumnarSegment>,
     pub reclaimed_from: HashMap<u64, u64>,
-    pub superseded_refs: Vec<crate::model::ids::Hash256>,
+    pub superseded_refs: Vec<crate::storage::merkle_dag::ReclaimOwnedRef>,
     row_sources: Vec<Vec<(u64, u32)>>,
     pub dropped_tombstones: usize,
 }

@@ -53,12 +53,16 @@ fn known_finite_f64(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
-/// Returns `true` when Multi-Raft level-1 replicated apply must preserve legacy voice defaults
-/// (e.g., `speaker = AGENT`, `language = "en-US"`, `0.0` stage latencies) during a rolling
-/// upgrade. Direct calls and level-2+ replicated apply use `VoiceSpeaker::Unknown` and `NULL`.
+/// Returns `true` when Multi-Raft level-1 or level-2 replicated apply must preserve legacy
+/// `v1.13.2` voice defaults (`speaker = AGENT` when omitted, `USER` for unrecognized speaker
+/// text, `emotion = "neutral"`, `asr_confidence = 1.0`, `language = "en-US"`, `0.0` stage
+/// latencies) during a rolling upgrade. Direct calls and level-3+ replicated apply use
+/// `VoiceSpeaker::Unknown` and `NULL`.
 #[inline]
 pub(crate) fn legacy_voice_telemetry_defaults_active() -> bool {
-    crate::cluster::apply_level::replicated_apply_below(crate::cluster::apply_level::APPLY_LEVEL_MAX)
+    crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_VOICE_TELEMETRY_NULLS,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1055,7 +1059,7 @@ impl VoiceTurn {
                 .map(|s| {
                     let sp = VoiceSpeaker::from_str_loose(s);
                     if legacy && sp == VoiceSpeaker::Unknown {
-                        VoiceSpeaker::Agent
+                        VoiceSpeaker::User
                     } else {
                         sp
                     }
@@ -1806,22 +1810,48 @@ mod tests {
         assert_eq!(diag_empty_json.get("p50_v2v_ms"), Some(&JsonValue::Null));
         assert_eq!(diag_empty_json.get("avg_stt_ms"), Some(&JsonValue::Null));
 
-        // Level-1 replicated apply preserves legacy defaults during mixed-version rolling upgrades.
-        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
-            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
-                crate::cluster::apply_level::APPLY_LEVEL_MIN,
+        // Levels 1 and 2 replicated apply preserve exact v1.13.2 defaults during mixed-version
+        // rolling upgrades (`AGENT` when omitted, `USER` for unrecognized speaker text,
+        // `"neutral"`, `1.0`), while level 3 activates `UNKNOWN` and `NULL`.
+        for legacy_level in [
+            crate::cluster::apply_level::APPLY_LEVEL_MIN,
+            crate::cluster::apply_level::LEVEL_VOICE_TELEMETRY_NULLS - 1,
+        ] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77 + legacy_level as u64, || {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(legacy_level);
+                let legacy_turn = VoiceTurn::from_json(&json::parse("{}").unwrap()).unwrap();
+                assert_eq!(legacy_turn.speaker, VoiceSpeaker::Agent);
+                assert_eq!(legacy_turn.emotion, "neutral");
+                let legacy_unknown =
+                    VoiceTurn::from_json(&json::parse(r#"{"speaker":"narrator"}"#).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    legacy_unknown.speaker,
+                    VoiceSpeaker::User,
+                    "unrecognized speaker text must map to USER at apply level {legacy_level} for v1.13.2 parity"
+                );
+                let l_tj = legacy_turn.to_json();
+                assert_eq!(l_tj.get("speaker").and_then(|v| v.as_str()), Some("AGENT"));
+                assert_eq!(l_tj.get("asr_confidence").and_then(|v| v.as_f64()), Some(1.0));
+                assert_eq!(l_tj.get("stt_latency_ms").and_then(|v| v.as_f64()), Some(0.0));
+                let l_sess = VoiceSession::from_json(&json::parse("{}").unwrap()).unwrap();
+                let l_sj = l_sess.to_json();
+                assert_eq!(l_sj.get("language").and_then(|v| v.as_str()), Some("en-US"));
+                assert_eq!(l_sj.get("hangup_reason").and_then(|v| v.as_str()), Some("completed"));
+                assert_eq!(l_sj.get("snr_db").and_then(|v| v.as_f64()), Some(25.0));
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_VOICE_TELEMETRY_NULLS,
             );
-            let l1_turn = VoiceTurn::from_json(&json::parse("{}").unwrap()).unwrap();
-            assert_eq!(l1_turn.speaker, VoiceSpeaker::Agent);
-            let l1_tj = l1_turn.to_json();
-            assert_eq!(l1_tj.get("speaker").and_then(|v| v.as_str()), Some("AGENT"));
-            assert_eq!(l1_tj.get("asr_confidence").and_then(|v| v.as_f64()), Some(1.0));
-            assert_eq!(l1_tj.get("stt_latency_ms").and_then(|v| v.as_f64()), Some(0.0));
-            let l1_sess = VoiceSession::from_json(&json::parse("{}").unwrap()).unwrap();
-            let l1_sj = l1_sess.to_json();
-            assert_eq!(l1_sj.get("language").and_then(|v| v.as_str()), Some("en-US"));
-            assert_eq!(l1_sj.get("hangup_reason").and_then(|v| v.as_str()), Some("completed"));
-            assert_eq!(l1_sj.get("snr_db").and_then(|v| v.as_f64()), Some(25.0));
+            let l3_turn = VoiceTurn::from_json(&json::parse("{}").unwrap()).unwrap();
+            assert_eq!(l3_turn.speaker, VoiceSpeaker::Unknown);
+            assert!(l3_turn.asr_confidence.is_nan());
+            assert!(l3_turn.emotion.is_empty());
+            let l3_unknown =
+                VoiceTurn::from_json(&json::parse(r#"{"speaker":"narrator"}"#).unwrap()).unwrap();
+            assert_eq!(l3_unknown.speaker, VoiceSpeaker::Unknown);
         });
 
         // SQL queries over voice_turns and voice_sessions must also return NULL for unknown fields.

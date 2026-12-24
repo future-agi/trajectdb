@@ -333,3 +333,406 @@ fn compactor_and_gc_honour_the_stateless_prefix_variable() {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
+#[test]
+fn stateless_compaction_size_tiered_bounds_rewrite_bytes_per_cycle() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use trajectdb::model::ids::Rng64;
+
+    struct CountingStore {
+        inner: InMemoryObjectStore,
+        get_bytes: AtomicU64,
+        put_bytes: AtomicU64,
+    }
+    impl CountingStore {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryObjectStore::default(),
+                get_bytes: AtomicU64::new(0),
+                put_bytes: AtomicU64::new(0),
+            }
+        }
+        fn reset_counts(&self) -> (u64, u64) {
+            (
+                self.get_bytes.swap(0, Ordering::SeqCst),
+                self.put_bytes.swap(0, Ordering::SeqCst),
+            )
+        }
+    }
+    impl ObjectStore for CountingStore {
+        fn put(&self, key: &str, data: &[u8]) -> trajectdb::Result<()> {
+            self.put_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> trajectdb::Result<bool> {
+            self.put_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> trajectdb::Result<Vec<u8>> {
+            let v = self.inner.get(key)?;
+            self.get_bytes.fetch_add(v.len() as u64, Ordering::Relaxed);
+            Ok(v)
+        }
+        fn head_size(&self, key: &str) -> trajectdb::Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> trajectdb::Result<Vec<u8>> {
+            let v = self.inner.get_range(key, start, end_inclusive)?;
+            self.get_bytes.fetch_add(v.len() as u64, Ordering::Relaxed);
+            Ok(v)
+        }
+        fn exists(&self, key: &str) -> trajectdb::Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> trajectdb::Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_stateless_tiered_compact_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let counting = Arc::new(CountingStore::new());
+    let store: Arc<dyn ObjectStore> = counting.clone();
+    let cfg = StatelessS3Config::new("tiered-lake", dir.join("cache"))
+        .with_manifest_poll_ttl_ms(0)
+        .with_snapshot_every(64);
+    let db = TrajectDb::open(
+        DbConfig::new(dir.join("data")).with_stateless_s3(store, cfg),
+    )
+    .unwrap();
+    let eng = db.stateless_s3().unwrap();
+
+    // Generate incompressible base64-like payloads (~32 KiB per span) via db.ingest_spans
+    // so each cycle's compacted segment exceeds the 16 MiB sealed target size.
+    let mut rng = Rng64::from_seed(0x57A7_E1E5_0001);
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut make_heavy_span = |idx: u64| -> Span {
+        let mut s = String::with_capacity(32_768);
+        for _ in 0..3_276 {
+            let mut v = rng.next_u64();
+            for _ in 0..10 {
+                s.push(ALPHABET[(v & 63) as usize] as char);
+                v >>= 6;
+            }
+        }
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            start_ns: idx + 1,
+            end_ns: idx + 2,
+            name: format!("heavy-{idx}"),
+            output_text: s,
+            ..Default::default()
+        }
+    };
+
+    let mut cycle_stats = Vec::new();
+    let mut next_idx = 0u64;
+    let batches_per_cycle = 16usize;
+    let spans_per_batch = 32usize; // 512 spans ~= 18+ MiB per cycle (< 32 MiB pass budget)
+    for _cycle in 0..3usize {
+        for _ in 0..batches_per_cycle {
+            let batch: Vec<Span> = (0..spans_per_batch)
+                .map(|_| {
+                    let sp = make_heavy_span(next_idx);
+                    next_idx += 1;
+                    sp
+                })
+                .collect();
+            db.ingest_spans(batch).unwrap();
+        }
+        let _ = counting.reset_counts();
+        db.compact_stateless_if_needed(8).unwrap();
+        let (get_b, put_b) = counting.reset_counts();
+        cycle_stats.push((get_b, put_b, eng.list_active_segments().unwrap().len()));
+    }
+
+    let (get1, put1, segs1) = cycle_stats[0];
+    let (get3, put3, segs3) = cycle_stats[2];
+
+    // Positive control: cycle 1 actually compacted the 16 micro-segments into 1 sealed segment.
+    assert!(
+        put1 > 16 * 1024 * 1024 && get1 > 16 * 1024 * 1024,
+        "cycle 1 must compact a >16 MiB segment: {cycle_stats:?}"
+    );
+    assert!(segs1 <= 2, "cycle 1 should compact into at most 2 segments: {cycle_stats:?}");
+    assert_eq!(
+        eng.read_all_spans(None, None).unwrap().len() as u64,
+        next_idx,
+        "all ingested spans must remain readable after tiered compaction"
+    );
+
+    // Cycle 3 must NOT re-read and re-write Cycles 1 & 2 (would be ~3x cycle 1!).
+    assert!(
+        put3 < put1.saturating_mul(2),
+        "cycle 3 compaction rewrote prior sealed segments (put1={put1}, put3={put3}, stats={cycle_stats:?})"
+    );
+    assert!(
+        get3 < get1.saturating_mul(2),
+        "cycle 3 compaction re-read prior sealed segments (get1={get1}, get3={get3}, stats={cycle_stats:?})"
+    );
+    assert!(
+        (3..=6).contains(&segs3),
+        "sealed segments must remain bounded across cycles: {cycle_stats:?}"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn partial_compaction_preserves_delete_barrier_over_older_segment() {
+    use trajectdb::codec::json::JsonValue as J;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_compact_del_barrier_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let store = Arc::new(InMemoryObjectStore::new());
+    let cfg = StatelessS3Config {
+        prefix: "compact-del-barrier".into(),
+        local_cache_dir: dir.clone(),
+        manifest_poll_ttl_ms: 0,
+        ..StatelessS3Config::default()
+    };
+    let db = TrajectDb::open_stateless_s3(
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        cfg,
+        None,
+    )
+    .unwrap();
+    let eng = db.stateless_s3().unwrap();
+
+    let parse_span = |raw: &str| -> Span {
+        let j = trajectdb::codec::json::parse(raw).unwrap();
+        Span::from_json(&j).unwrap()
+    };
+
+    // Build a sealed Segment 0 (> 16 MiB) containing the initial live span for BOTH an
+    // unversioned key K_unver and a versioned key K_ver (`_version = 1`), with `user_id = "alice"`.
+    let tid_u = TraceId::new_random();
+    let sid_u = SpanId::new_random();
+    let tid_v = TraceId::new_random();
+    let sid_v = SpanId::new_random();
+
+    let base_u = parse_span(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","user_id":"alice","model":"gpt-old","name":"base","start_ns":1730000000000000000}}"#,
+        tid_u.to_hex(),
+        sid_u.to_hex()
+    ));
+    let mut base_v = parse_span(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","user_id":"alice","model":"gpt-old","name":"base","start_ns":1730000000000000000}}"#,
+        tid_v.to_hex(),
+        sid_v.to_hex()
+    ));
+    base_v.attributes.insert("_version".into(), J::Int(1));
+
+    // Pad Segment 0 with incompressible payloads so Segment 0 is sealed (>= 16 MiB) and excluded
+    // from the subsequent compaction run `1..3`!
+    let mut rng_state: u64 = 0xD31E_7E01;
+    let mut next_u64 = || {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        rng_state
+    };
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut seg0_batch = vec![base_u, base_v];
+    for idx in 0..550u64 {
+        let mut s = String::with_capacity(32_768);
+        for _ in 0..3_276 {
+            let mut v = next_u64();
+            for _ in 0..10 {
+                s.push(ALPHABET[(v & 63) as usize] as char);
+                v >>= 6;
+            }
+        }
+        seg0_batch.push(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            start_ns: 1_730_000_000_000_000_100 + idx,
+            end_ns: 1_730_000_000_000_000_200 + idx,
+            name: format!("pad-{idx}"),
+            output_text: s,
+            ..Default::default()
+        });
+    }
+    db.ingest_spans(seg0_batch).unwrap();
+    assert!(
+        eng.list_active_segments().unwrap()[0].file_size_bytes >= 16 * 1024 * 1024,
+        "segment 0 must be sealed so compaction runs on segments 1..3 only"
+    );
+
+    // Segment 1: delete tombstones for K_unver (ver=0) and K_ver (ver=2).
+    let mut tomb_u = Span {
+        trace_id: tid_u,
+        span_id: sid_u,
+        start_ns: 1_730_000_000_000_001_000,
+        ..Default::default()
+    };
+    tomb_u.attributes.insert("_peerdb_is_deleted".into(), J::Bool(true));
+    let mut tomb_v = Span {
+        trace_id: tid_v,
+        span_id: sid_v,
+        start_ns: 1_730_000_000_000_001_000,
+        ..Default::default()
+    };
+    tomb_v.attributes.insert("_version".into(), J::Int(2));
+    tomb_v.attributes.insert("_peerdb_is_deleted".into(), J::Bool(true));
+    db.ingest_spans(vec![tomb_u, tomb_v]).unwrap();
+
+    // Segment 2: partial re-writes omitting `user_id` and `model` for K_unver (ver=0) and K_ver (ver=3).
+    let partial_u = parse_span(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","output":"fresh-u"}}"#,
+        tid_u.to_hex(),
+        sid_u.to_hex()
+    ));
+    let mut partial_v = parse_span(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","output":"fresh-v"}}"#,
+        tid_v.to_hex(),
+        sid_v.to_hex()
+    ));
+    partial_v.attributes.insert("_version".into(), J::Int(3));
+    db.ingest_spans(vec![partial_u, partial_v]).unwrap();
+    assert_eq!(eng.list_active_segments().unwrap().len(), 3);
+
+    // Compact unsealed run `1..3` while sealed Segment 0 stays untouched!
+    let stats = eng.compact_all_segments().unwrap().expect("run 1..3 must compact");
+    assert_eq!(stats.input_segments, 2);
+    assert_eq!(eng.list_active_segments().unwrap().len(), 2);
+
+    // For K_unver (ver=0), `(0, deleted=true)` beats `(0, deleted=false)` in LWW ordering, so
+    // preserving the delete tombstone across partial compaction keeps the span deleted (neither
+    // Seg 0's `base_u` nor Seg 2's `partial_u` may resurrect).
+    let got_u = db.get_trace_spans(&tid_u).unwrap();
+    assert!(
+        got_u.is_empty(),
+        "unversioned partial compaction must preserve delete tombstone over older segment 0"
+    );
+
+    // For K_ver (ver=1 -> ver=2 del -> ver=3 partial), partial compaction must keep the ver=2
+    // delete barrier so ver=3 does not resurrect deleted `user_id`/`model` from older segment 0.
+    let got_v = db.get_trace_spans(&tid_v).unwrap();
+    assert_eq!(got_v.len(), 1);
+    assert_eq!(got_v[0].output_text, "fresh-v");
+    assert_eq!(
+        got_v[0].user_id, "",
+        "versioned partial compaction must preserve delete barrier over older segment 0"
+    );
+    assert_eq!(got_v[0].model, "");
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn middle_run_compaction_does_not_fill_partial_update_from_wrong_older_version() {
+    use trajectdb::codec::json::JsonValue as J;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_compact_mid_ver_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let store = Arc::new(InMemoryObjectStore::new());
+    let cfg = StatelessS3Config {
+        prefix: "compact-mid-ver".into(),
+        local_cache_dir: dir.clone(),
+        manifest_poll_ttl_ms: 0,
+        ..StatelessS3Config::default()
+    };
+    let db = TrajectDb::open_stateless_s3(
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        cfg,
+        None,
+    )
+    .unwrap();
+    let eng = db.stateless_s3().unwrap();
+
+    let parse_span = |raw: &str| -> Span {
+        let j = trajectdb::codec::json::parse(raw).unwrap();
+        Span::from_json(&j).unwrap()
+    };
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+
+    // Sealed Segment 0 holds `_version = 2` with `user_id = "v2_correct"`.
+    let mut v2_seg0 = parse_span(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","user_id":"v2_correct","model":"model-v2","name":"chat","start_ns":1730000000000000000}}"#,
+        tid.to_hex(),
+        sid.to_hex()
+    ));
+    v2_seg0.attributes.insert("_version".into(), J::Int(2));
+    let mut rng_state: u64 = 0xB1DD_1E02;
+    let mut next_u64 = || {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        rng_state
+    };
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut seg0_batch = vec![v2_seg0];
+    for idx in 0..550u64 {
+        let mut s = String::with_capacity(32_768);
+        for _ in 0..3_276 {
+            let mut v = next_u64();
+            for _ in 0..10 {
+                s.push(ALPHABET[(v & 63) as usize] as char);
+                v >>= 6;
+            }
+        }
+        seg0_batch.push(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            start_ns: 1_730_000_000_000_000_100 + idx,
+            end_ns: 1_730_000_000_000_000_200 + idx,
+            name: format!("pad-{idx}"),
+            output_text: s,
+            ..Default::default()
+        });
+    }
+    db.ingest_spans(seg0_batch).unwrap();
+    assert!(eng.list_active_segments().unwrap()[0].file_size_bytes >= 16 * 1024 * 1024);
+
+    // Unsealed Segment 1 arrives out-of-order with `_version = 1`, `user_id = "v1_stale"`.
+    let mut v1_seg1 = parse_span(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","user_id":"v1_stale","model":"model-v1","name":"chat","start_ns":1730000000000000000}}"#,
+        tid.to_hex(),
+        sid.to_hex()
+    ));
+    v1_seg1.attributes.insert("_version".into(), J::Int(1));
+    db.ingest_spans(vec![v1_seg1]).unwrap();
+
+    // Unsealed Segment 2 holds `_version = 3` partial update omitting `user_id` and `model`.
+    let mut v3_seg2 = parse_span(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","output":"v3_out"}}"#,
+        tid.to_hex(),
+        sid.to_hex()
+    ));
+    v3_seg2.attributes.insert("_version".into(), J::Int(3));
+    db.ingest_spans(vec![v3_seg2]).unwrap();
+
+    // Compact unsealed run `1..3`: MUST NOT fold `_version = 1` into `_version = 3` over Seg 0's `_version = 2`!
+    let stats = eng.compact_all_segments().unwrap().expect("run 1..3 must compact");
+    assert_eq!(stats.input_segments, 2);
+
+    let got = db.get_trace_spans(&tid).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].output_text, "v3_out");
+    assert_eq!(
+        got[0].user_id, "v2_correct",
+        "middle-run compaction must not fill partial v3 from stale v1 instead of v2 in uncompacted segment 0"
+    );
+    assert_eq!(got[0].model, "model-v2");
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

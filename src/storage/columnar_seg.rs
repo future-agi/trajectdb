@@ -6486,6 +6486,26 @@ impl ColumnarSegment {
         Ok(out)
     }
 
+    fn decode_span_block_with_deleted_status(
+        raw: &[u8],
+        base_row: usize,
+        dv: Option<&DeletionVector>,
+    ) -> Result<Vec<(Span, bool)>> {
+        let mut pos = 0usize;
+        let count = varint::decode_u64(raw, &mut pos)? as usize;
+        let mut out = Vec::with_capacity(count.min(raw.len() / 8 + 1));
+        Self::visit_span_rows(raw, pos, count, base_row, None, |global_row, row| {
+            let deleted = match (dv, u32::try_from(global_row)) {
+                (Some(d), Ok(r)) => d.contains(r),
+                _ => false,
+            };
+            out.push((Span::decode_bin(row)?, deleted));
+            Ok(())
+        })?;
+        record_decoded_span_rows(out.len());
+        Ok(out)
+    }
+
     #[inline]
     fn visit_span_rows(
         raw: &[u8],
@@ -6856,6 +6876,30 @@ impl ColumnarSegment {
         }
         let raw = decompress_section(&self.read_section("rows")?)?;
         Self::decode_span_block_filtered(&raw, 0, self.deletion_vec.as_deref())
+    }
+
+    /// Read every physical span in this segment in a single decompression pass along with whether
+    /// each row is soft-deleted in `<seg_path>.tdv`.
+    pub fn read_all_spans_with_deleted_status(&self) -> Result<Vec<(Span, bool)>> {
+        if self.has_row_groups() {
+            let dir = self.read_row_group_dir()?;
+            let dir_rows: usize = dir
+                .iter()
+                .fold(0usize, |acc, rg| acc.saturating_add(rg.row_count as usize));
+            let mut out = Vec::with_capacity(dir_rows.min(65_536));
+            for rg in dir {
+                let sec = format!("rg_{}", rg.rg_idx);
+                let raw = decompress_section(&self.read_section_cow(&sec)?)?;
+                out.extend(Self::decode_span_block_with_deleted_status(
+                    &raw,
+                    rg.start_row as usize,
+                    self.deletion_vec.as_deref(),
+                )?);
+            }
+            return Ok(out);
+        }
+        let raw = decompress_section(&self.read_section("rows")?)?;
+        Self::decode_span_block_with_deleted_status(&raw, 0, self.deletion_vec.as_deref())
     }
 
     /// Read an exact contiguous row slice `[start_row..end_row)` from this segment using
@@ -9949,7 +9993,7 @@ impl ColumnarStore {
         &mut self,
         target_rows: usize,
         watermark_barriers: &[u64],
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+    ) -> Result<(HotCompactionReport, Vec<crate::storage::merkle_dag::ReclaimOwnedRef>)> {
         self.compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
             target_rows,
             watermark_barriers,
@@ -9962,7 +10006,7 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+    ) -> Result<(HotCompactionReport, Vec<crate::storage::merkle_dag::ReclaimOwnedRef>)> {
         if !watermark_barriers.is_empty() {
             return self.compact_tenant_partitioned_by_watermark_buckets(
                 target_rows,
@@ -9985,7 +10029,7 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+    ) -> Result<(HotCompactionReport, Vec<crate::storage::merkle_dag::ReclaimOwnedRef>)> {
         let mut by_bucket: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
         for s in &self.segments {
             if s.is_cold_remote() {
@@ -10047,7 +10091,7 @@ impl ColumnarStore {
         mut hot_indices: Vec<usize>,
         force_retain_tombstones: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+    ) -> Result<(HotCompactionReport, Vec<crate::storage::merkle_dag::ReclaimOwnedRef>)> {
         let check_shutdown = || -> Result<()> {
             if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(DbError::unavailable(
@@ -10261,7 +10305,7 @@ impl ColumnarStore {
         let mut scope_group: HashMap<String, usize> = HashMap::new();
         let mut scope_split_across_groups = false;
 
-        let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
+        let mut superseded_refs: Vec<crate::storage::merkle_dag::ReclaimOwnedRef> = Vec::new();
         let build_res: Result<()> = (|| {
             for (group_idx, group_pids) in groups.iter().enumerate() {
                 check_shutdown()?;

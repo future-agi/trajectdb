@@ -68,8 +68,134 @@ const MAX_REMOTE_HANDLE_CACHE_ENTRIES: usize = 1_024;
 const COALESCE_FULL_SEGMENT_THRESHOLD_BYTES: u64 = 512 * 1024;
 /// Upper bound on unique trace capacity sized into inline manifest TraceId Bloom filters (~2 KiB max).
 const MAX_INLINE_TRACE_BLOOM_ITEMS: usize = 1_600;
-/// Maximum input segments merged in a single `compact_segments()` call to bound peak RAM.
+/// Maximum input segments merged in a single `compact_segments()` pass.
 const MAX_COMPACT_INPUT_SEGMENTS: usize = 256;
+/// Compressed `.tseg` size (`16 MiB`) at or above which a compacted stateless segment is treated
+/// as sealed and left untouched by subsequent compaction cycles.
+const COMPACT_TARGET_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
+/// Row count (`65,536`) at or above which a compacted stateless segment is treated as sealed and
+/// left untouched by subsequent compaction cycles.
+const COMPACT_TARGET_SEGMENT_ROWS: u64 = 65_536;
+/// Per-pass compressed input byte budget (`32 MiB`) for stateless compaction.
+const COMPACT_MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+/// Per-pass input row budget (`131,072`) for stateless compaction.
+const COMPACT_MAX_INPUT_ROWS: u64 = 131_072;
+/// Size-tier ratio threshold used to avoid repeatedly rewriting a much larger unsealed segment
+/// into newly arrived smaller micro-segments when a smaller contiguous run can be merged first.
+const COMPACT_SIZE_TIER_RATIO: u64 = 4;
+
+#[inline]
+fn is_stateless_segment_sealed(seg: &StatelessManifestSegment) -> bool {
+    seg.file_size_bytes >= COMPACT_TARGET_SEGMENT_BYTES
+        || seg.row_count >= COMPACT_TARGET_SEGMENT_ROWS
+}
+
+/// Given all revisions `(ver, is_deleted, rank, Span)` collected for a `SpanLwwKey` that has at
+/// least one live row with an incomplete partial mask, resolve each incomplete live revision by
+/// backfilling omitted fields from strictly older revisions in descending `(ver, is_deleted, rank)`
+/// order (stopping at any delete tombstone barrier or once the merged mask becomes complete).
+/// Keyed by `(seg_idx, row_idx)` encoded as `rank`.
+fn resolve_partial_revisions_by_rank(mut revs: Vec<(u64, bool, u128, Span)>) -> HashMap<u128, Span> {
+    revs.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut resolved = HashMap::new();
+    for idx in 0..revs.len() {
+        let (_, del, rank, ref sp) = revs[idx];
+        if del || !sp.has_incomplete_partial_mask() {
+            continue;
+        }
+        let mut merged = sp.clone();
+        for (_, older_del, _, older_sp) in revs[..idx].iter().rev() {
+            if *older_del {
+                break;
+            }
+            merged.merge_partial_from(older_sp);
+            if !merged.has_incomplete_partial_mask() {
+                break;
+            }
+        }
+        resolved.insert(rank, merged);
+    }
+    resolved
+}
+
+/// Select the next contiguous slice `start..end` of unsealed segments to compact while preserving
+/// manifest LWW ordering and bounding decoded input bytes and rows per pass.
+fn select_stateless_compaction_run(
+    segments: &[StatelessManifestSegment],
+    threshold: usize,
+) -> Option<std::ops::Range<usize>> {
+    let min_segs = threshold.max(2);
+    let unsealed_count = segments
+        .iter()
+        .filter(|s| !is_stateless_segment_sealed(s))
+        .count();
+    if unsealed_count < min_segs {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < segments.len() {
+        if is_stateless_segment_sealed(&segments[i]) {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < segments.len() && !is_stateless_segment_sealed(&segments[i]) {
+            i += 1;
+        }
+        let run_end = i;
+        if run_end - run_start < 2 {
+            continue;
+        }
+
+        // Skip leading segments that are much larger than the trailing run so smaller
+        // micro-segments are coalesced into the same size tier before merging upward.
+        let mut start = run_start;
+        while start + 2 < run_end {
+            let cur = &segments[start];
+            let next = &segments[start + 1];
+            let cur_rows = cur.row_count.max(1);
+            let next_rows = next.row_count.max(1);
+            let cur_bytes = cur.file_size_bytes.max(1);
+            let next_bytes = next.file_size_bytes.max(1);
+            let is_substantial = cur_rows >= COMPACT_TARGET_SEGMENT_ROWS / 4
+                || cur_bytes >= COMPACT_TARGET_SEGMENT_BYTES / 4;
+            if is_substantial
+                && (cur_rows >= next_rows.saturating_mul(COMPACT_SIZE_TIER_RATIO)
+                    || cur_bytes >= next_bytes.saturating_mul(COMPACT_SIZE_TIER_RATIO))
+            {
+                start += 1;
+            } else {
+                break;
+            }
+        }
+
+        let max_end = run_end.min(start + MAX_COMPACT_INPUT_SEGMENTS);
+        let mut end = start;
+        let mut acc_bytes = 0u64;
+        let mut acc_rows = 0u64;
+        while end < max_end {
+            let seg = &segments[end];
+            let next_bytes = acc_bytes.saturating_add(seg.file_size_bytes);
+            let next_rows = acc_rows.saturating_add(seg.row_count);
+            if end - start >= 2
+                && (next_bytes > COMPACT_MAX_INPUT_BYTES || next_rows > COMPACT_MAX_INPUT_ROWS)
+            {
+                break;
+            }
+            acc_bytes = next_bytes;
+            acc_rows = next_rows;
+            end += 1;
+        }
+        if end - start >= 2 {
+            return Some(start..end);
+        }
+    }
+    None
+}
 
 /// Write durability mode for stateless S3-direct ingest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2080,20 +2206,26 @@ struct IngestBuffer {
     /// Ticket of the next batch drained for a flush. Tickets increase with every drain, so a
     /// smaller ticket was drained earlier.
     next_drain_ticket: u64,
-    /// Drained batches whose flush has not finished, plus failed ones that an oversized request
-    /// is still waiting for.
+    /// Drained batches whose flush has not finished, plus failed ones that waiters are still
+    /// watching.
     drains: BTreeMap<u64, DrainWatch>,
+    /// Recent committed flush receipts for buffered drains keyed by drain ticket, so a caller
+    /// whose buffered spans were drained by another thread can return the real commit receipt.
+    completed_receipts: BTreeMap<u64, StatelessFlushReceipt>,
 }
 
-/// Flush state of a drained batch, as seen by oversized requests that wait for it.
+/// Flush state of a drained batch, as seen by callers that wait for it.
 struct DrainWatch {
     /// The flush failed and put the batch back in the buffer (or dropped it on a cap error).
     failed: bool,
-    /// Oversized requests waiting for this batch.
+    /// True for an unbuffered upload (such as an oversized batch) that only serializes active
+    /// drains; its failure never invalidates buffered batches.
+    unbuffered: bool,
+    /// Callers waiting for this batch.
     waiters: usize,
 }
 
-/// What the drained batches an oversized request waits for have done so far.
+/// What the drained batches a caller waits for have done so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchedDrains {
     Committed,
@@ -2110,6 +2242,7 @@ impl IngestBuffer {
             oldest_insert: None,
             next_drain_ticket: 0,
             drains: BTreeMap::new(),
+            completed_receipts: BTreeMap::new(),
         }
     }
 
@@ -2179,6 +2312,10 @@ impl IngestBuffer {
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(cfg.flush_interval_ms))
     }
 
+    fn has_active_drain(&self) -> bool {
+        self.drains.values().any(|w| !w.failed)
+    }
+
     /// Take every buffered span for one flush. Returns the spans, their estimated bytes (now
     /// counted as in flight) and the drain ticket. A non-empty batch stays recorded until
     /// [`Self::finish_drain`] reports how its flush ended.
@@ -2195,6 +2332,7 @@ impl IngestBuffer {
                 ticket,
                 DrainWatch {
                     failed: false,
+                    unbuffered: false,
                     waiters: 0,
                 },
             );
@@ -2202,18 +2340,58 @@ impl IngestBuffer {
         (spans, bytes, ticket)
     }
 
-    /// Record the end of the flush of the batch drained with `ticket`. A failed batch stays
-    /// recorded while oversized requests wait for it, so they see the failure.
-    fn finish_drain(&mut self, bytes: usize, ticket: u64, committed: bool) {
+    /// Reserve an active drain ticket for an unbuffered upload (such as an oversized batch) so
+    /// concurrent flushes serialize behind it until [`Self::finish_drain`] completes.
+    fn begin_unbuffered_drain(&mut self) -> u64 {
+        let ticket = self.next_drain_ticket;
+        self.next_drain_ticket += 1;
+        self.drains.insert(
+            ticket,
+            DrainWatch {
+                failed: false,
+                unbuffered: true,
+                waiters: 0,
+            },
+        );
+        ticket
+    }
+
+    /// Record the end of the flush of the batch drained with `ticket`. A failed buffered batch
+    /// stays recorded while callers wait for it, so they see the failure. An unbuffered drain
+    /// always removes its ticket on completion so unrelated callers resume cleanly.
+    fn finish_drain(
+        &mut self,
+        bytes: usize,
+        ticket: u64,
+        receipt: Option<StatelessFlushReceipt>,
+    ) {
         self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
+        let committed = receipt.is_some();
+        let mut is_unbuffered = false;
         if let std::collections::btree_map::Entry::Occupied(mut entry) = self.drains.entry(ticket)
         {
-            if committed || entry.get().waiters == 0 {
+            is_unbuffered = entry.get().unbuffered;
+            if is_unbuffered || committed || entry.get().waiters == 0 {
                 entry.remove();
             } else {
                 entry.get_mut().failed = true;
             }
         }
+        if !is_unbuffered
+            && let Some(receipt) = receipt
+        {
+            self.completed_receipts.insert(ticket, receipt);
+            while self.completed_receipts.len() > 256 {
+                let _ = self.completed_receipts.pop_first();
+            }
+        }
+    }
+
+    fn completed_receipt_since(&self, min_ticket: u64) -> Option<StatelessFlushReceipt> {
+        self.completed_receipts
+            .range(min_ticket..)
+            .next()
+            .map(|(_, receipt)| receipt.clone())
     }
 
     /// Register an oversized request as a waiter on every drained batch whose flush has not
@@ -2293,7 +2471,7 @@ impl Drop for InFlightBytesGuard<'_> {
         if self.armed
             && let Ok(mut g) = self.core.buffer.lock()
         {
-            g.finish_drain(self.bytes, self.ticket, false);
+            g.finish_drain(self.bytes, self.ticket, None);
             self.core.drain_done.notify_all();
         }
     }
@@ -2696,13 +2874,29 @@ impl StatelessIngestorCore {
         batch_bytes: usize,
         ticket: u64,
     ) -> Result<StatelessFlushReceipt> {
+        self.flush_batch_with_handoff(batch, batch_bytes, ticket, false)
+            .map(|(receipt, _)| receipt)
+    }
+
+    fn flush_batch_with_handoff(
+        &self,
+        batch: Vec<Span>,
+        batch_bytes: usize,
+        ticket: u64,
+        begin_unbuffered_on_ok: bool,
+    ) -> Result<(StatelessFlushReceipt, Option<u64>)> {
         let mut in_flight = InFlightBytesGuard::new(self, batch_bytes, ticket);
         let res = self.flush_batch_inner(&batch);
+        let mut handed_off = None;
         if let Ok(mut guard) = self.buffer.lock() {
             in_flight.disarm();
             // Under the same lock that puts a failed batch back, so a waiter that sees the
-            // failure also finds the spans buffered again.
-            guard.finish_drain(batch_bytes, ticket, res.is_ok());
+            // failure also finds the spans buffered again, and a handoff to an unbuffered drain
+            // leaves zero gap for a concurrent drain to interleave.
+            guard.finish_drain(batch_bytes, ticket, res.as_ref().ok().cloned());
+            if begin_unbuffered_on_ok && res.is_ok() {
+                handed_off = Some(guard.begin_unbuffered_drain());
+            }
             self.drain_done.notify_all();
             if res.is_err()
                 && let Err(cap_err) = guard.prepend_on_error(batch, self.config.max_retry_bytes)
@@ -2711,22 +2905,27 @@ impl StatelessIngestorCore {
                 return Err(cap_err);
             }
         }
-        res
+        res.map(|receipt| (receipt, handed_off))
     }
 
     fn flush_if_due(&self) {
-        let batch_to_flush = {
-            let Ok(mut guard) = self.buffer.lock() else {
-                return;
+        loop {
+            let batch_to_flush = {
+                let Ok(mut guard) = self.buffer.lock() else {
+                    return;
+                };
+                if guard.should_flush(&self.config) && !guard.has_active_drain() {
+                    Some(guard.drain_for_flush())
+                } else {
+                    None
+                }
             };
-            if guard.should_flush(&self.config) {
-                Some(guard.drain_for_flush())
-            } else {
-                None
+            let Some((batch, batch_bytes, ticket)) = batch_to_flush else {
+                break;
+            };
+            if self.flush_batch(batch, batch_bytes, ticket).is_err() {
+                break;
             }
-        };
-        if let Some((batch, batch_bytes, ticket)) = batch_to_flush {
-            let _ = self.flush_batch(batch, batch_bytes, ticket);
         }
     }
 
@@ -3088,6 +3287,237 @@ impl StatelessIngestorCore {
             false,
             retire_mode,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_manifest_multi_replace_cas(
+        &self,
+        replacements: &[(u64, Option<StatelessManifestSegment>)],
+        cas_started: Option<Instant>,
+    ) -> Result<Option<(u64, u32)>> {
+        if replacements.is_empty() {
+            return Ok(None);
+        }
+        let mut known_min = self.last_manifest_version.load(Ordering::Acquire);
+        let mut retry_base: Option<ResolvedManifestState> = None;
+        let mut confirmed_losses_only = true;
+        let mut conflicts = 0u32;
+        let mut rng = Rng64::from_entropy();
+        let replace_map: HashMap<u64, Option<&StatelessManifestSegment>> = replacements
+            .iter()
+            .map(|(old_id, new_opt)| (*old_id, new_opt.as_ref()))
+            .collect();
+        let uploaded_segs: Vec<&StatelessManifestSegment> = replacements
+            .iter()
+            .filter_map(|(_, new_opt)| new_opt.as_ref())
+            .collect();
+
+        for attempt in 0..self.config.max_cas_retries.max(1) {
+            ensure_stateless_not_rollback_pinned(self.store.as_ref(), &self.config.prefix)?;
+            let base_state = if let Some(base) = retry_base.take() {
+                let tail = probe_manifest_tail(
+                    self.store.as_ref(),
+                    &self.config.prefix,
+                    base.manifest.version,
+                )
+                .map_err(|e| self.manifest_load_error(e))?;
+                if tail == base.manifest.version {
+                    base
+                } else {
+                    resolve_manifest_version(
+                        self.store.as_ref(),
+                        &self.config.prefix,
+                        tail,
+                        Some(&base),
+                    )
+                    .map_err(|e| self.manifest_load_error(e))?
+                }
+            } else {
+                let cached = self.cached_manifest.read().ok().and_then(|g| g.clone());
+                load_latest_stateless_manifest_incremental(
+                    self.store.as_ref(),
+                    &self.config.prefix,
+                    cached.as_ref(),
+                    known_min,
+                )
+                .map_err(|e| self.manifest_load_error(e))?
+                .unwrap_or_else(|| ResolvedManifestState {
+                    manifest: StatelessManifest::empty(&self.pod_id),
+                    last_full_version: 0,
+                    retired_queue: None,
+                })
+            };
+            self.clear_manifest_fault();
+
+            // Verify every newly uploaded replacement object is still live within commit deadline.
+            for seg in &uploaded_segs {
+                if let Err(reason) =
+                    self.verify_segment_live_within_deadline(seg, cas_started, None)?
+                {
+                    return Err(DbError::Storage(format!(
+                        "{reason}; aborting atomic rewrite CAS without ACK"
+                    )));
+                }
+            }
+
+            // Abort cleanly if ANY segment in the rewrite plan was already retired/replaced
+            // concurrently so we never partially apply or duplicate rows.
+            let active_ids: HashSet<u64> = base_state
+                .manifest
+                .segments
+                .iter()
+                .map(|s| s.segment_id)
+                .collect();
+            if !replace_map.keys().all(|id| active_ids.contains(id)) {
+                return Ok(None);
+            }
+
+            let next_version = base_state.manifest.version.checked_add(1).ok_or_else(|| {
+                DbError::Storage("stateless manifest version overflow".into())
+            })?;
+            let commit_nonce = SpanId::new_random().to_hex();
+            let created_ns = now_unix_nanos();
+
+            // Replace each target segment IN PLACE at its exact manifest rank (or omit when None),
+            // preserving untouched segments and any concurrently appended tail segments.
+            let mut merged_segments: Vec<StatelessManifestSegment> =
+                Vec::with_capacity(base_state.manifest.segments.len());
+            for seg in &base_state.manifest.segments {
+                match replace_map.get(&seg.segment_id) {
+                    Some(Some(new_seg)) => merged_segments.push((*new_seg).clone()),
+                    Some(None) => {}
+                    None => merged_segments.push(seg.clone()),
+                }
+            }
+
+            let candidate = StatelessManifestEntry {
+                version: next_version,
+                parent_version: base_state.manifest.version,
+                created_ns,
+                writer_pod_id: self.pod_id.clone(),
+                commit_nonce: commit_nonce.clone(),
+                format: ManifestFormat::Full {
+                    segments: merged_segments.clone(),
+                },
+            };
+
+            let commit_queue: Option<Arc<RetiredSegmentQueue>> =
+                base_state.retired_queue.as_ref().map(|base_queue| {
+                    let grace = self.config.effective_gc_grace_secs();
+                    let live: HashSet<u64> = merged_segments.iter().map(|s| s.segment_id).collect();
+                    let entries: Vec<RetiredSegmentEntry> = base_queue
+                        .entries
+                        .iter()
+                        .filter(|e| !live.contains(&e.segment.segment_id))
+                        .cloned()
+                        .collect();
+                    Arc::new(RetiredSegmentQueue {
+                        gc_grace_secs: base_queue.gc_grace_secs.max(grace),
+                        entries,
+                    })
+                });
+
+            let target_key = stateless_manifest_key(&self.config.prefix, next_version);
+            let payload = candidate.to_json_bytes_with_queue(commit_queue.as_deref());
+
+            enum CasOutcome {
+                Committed,
+                Competing(StatelessManifestEntry, Option<RetiredSegmentQueue>),
+                AmbiguousRetry,
+            }
+            let outcome = match self.store.put_if_absent(&target_key, &payload) {
+                Ok(true) => CasOutcome::Committed,
+                Ok(false) => match read_manifest_entry_with_queue(
+                    self.store.as_ref(),
+                    &self.config.prefix,
+                    next_version,
+                ) {
+                    Ok((entry, _)) if entry.commit_nonce == candidate.commit_nonce => {
+                        CasOutcome::Committed
+                    }
+                    Ok((entry, queue)) => CasOutcome::Competing(entry, queue),
+                    Err(_) => {
+                        confirmed_losses_only = false;
+                        CasOutcome::AmbiguousRetry
+                    }
+                },
+                Err(put_err) => match read_manifest_entry_with_queue(
+                    self.store.as_ref(),
+                    &self.config.prefix,
+                    next_version,
+                ) {
+                    Ok((entry, _)) if entry.commit_nonce == candidate.commit_nonce => {
+                        CasOutcome::Committed
+                    }
+                    Ok((entry, queue)) => CasOutcome::Competing(entry, queue),
+                    Err(_) => return Err(put_err),
+                },
+            };
+
+            match outcome {
+                CasOutcome::Committed => {
+                    let committed = ResolvedManifestState {
+                        manifest: StatelessManifest {
+                            version: next_version,
+                            parent_version: base_state.manifest.version,
+                            created_ns,
+                            writer_pod_id: self.pod_id.clone(),
+                            commit_nonce,
+                            segments: merged_segments,
+                        },
+                        last_full_version: next_version,
+                        retired_queue: commit_queue,
+                    };
+                    self.full_snapshot_commits.fetch_add(1, Ordering::Relaxed);
+                    self.last_manifest_version
+                        .fetch_max(next_version, Ordering::AcqRel);
+                    if let Ok(mut w) = self.cached_manifest.write()
+                        && w.as_ref().is_none_or(|c| next_version >= c.manifest.version)
+                    {
+                        *w = Some(committed);
+                    }
+                    let _ = self.store.put(
+                        &stateless_current_key(&self.config.prefix),
+                        next_version.to_string().as_bytes(),
+                    );
+                    return Ok(Some((next_version, conflicts)));
+                }
+                CasOutcome::Competing(competing, competing_queue) => {
+                    conflicts = conflicts.saturating_add(1);
+                    self.cas_conflicts.fetch_add(1, Ordering::Relaxed);
+                    known_min = known_min.max(next_version);
+                    let mut next_base = base_state;
+                    apply_manifest_entry(&mut next_base, competing, competing_queue);
+                    retry_base = Some(next_base);
+                    let exp = (attempt as u32).min(6);
+                    let base_ms = 2u64 << exp;
+                    let jitter = rng.next_u64() % (base_ms + 1);
+                    thread::sleep(Duration::from_millis(base_ms + jitter));
+                }
+                CasOutcome::AmbiguousRetry => {
+                    conflicts = conflicts.saturating_add(1);
+                    self.cas_conflicts.fetch_add(1, Ordering::Relaxed);
+                    known_min = known_min.max(next_version);
+                    let exp = (attempt as u32).min(6);
+                    let base_ms = 2u64 << exp;
+                    let jitter = rng.next_u64() % (base_ms + 1);
+                    thread::sleep(Duration::from_millis(base_ms + jitter));
+                }
+            }
+        }
+
+        if confirmed_losses_only {
+            for seg in &uploaded_segs {
+                let _ = self.store.delete(&seg.object_key);
+                if let Some(key) = &seg.tidx_object_key {
+                    let _ = self.store.delete(key);
+                }
+            }
+        }
+        Err(DbError::Storage(format!(
+            "stateless manifest atomic rewrite CAS exceeded {} retries under pod contention",
+            self.config.max_cas_retries.max(1)
+        )))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3674,9 +4104,9 @@ impl StatelessS3Ingestor {
         }
     }
 
-    fn ensure_bg_flusher_started(&self) {
+    fn ensure_bg_flusher_started(&self, allow_zero_interval: bool) {
         if self.core.config.durability != StatelessDurability::Async
-            || self.core.config.flush_interval_ms == 0
+            || (!allow_zero_interval && self.core.config.flush_interval_ms == 0)
         {
             return;
         }
@@ -3871,7 +4301,7 @@ impl StatelessS3Ingestor {
         if incoming_bytes > self.core.config.max_retry_bytes {
             return self.ingest_oversized_async(spans);
         }
-        let (batch_to_flush, prior_accepted_count) = {
+        let (batch_to_flush, prior_accepted_count, deferred_due) = {
             let mut guard = self
                 .core
                 .buffer
@@ -3888,14 +4318,16 @@ impl StatelessS3Ingestor {
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(e);
             }
-            if guard.should_flush(&self.core.config) {
-                (Some(guard.drain_for_flush()), prior_len)
+            if guard.should_flush(&self.core.config) && !guard.has_active_drain() {
+                (Some(guard.drain_for_flush()), prior_len, false)
             } else {
-                // Spans are safely retained in the retry buffer; count accepted now.
+                // Spans are safely retained in the retry buffer (or queued behind an active
+                // in-flight drain to preserve commit ordering); count accepted now.
+                let deferred_due = guard.should_flush(&self.core.config);
                 self.core
                     .spans_ingested_total
                     .fetch_add(accepted as u64, Ordering::Relaxed);
-                (None, prior_len)
+                (None, prior_len, deferred_due)
             }
         };
 
@@ -3904,10 +4336,16 @@ impl StatelessS3Ingestor {
             let flush_res = self.core.flush_batch_inner(&batch);
             match flush_res {
                 Ok(mut receipt) => {
-                    if let Ok(mut guard) = self.core.buffer.lock() {
+                    let needs_followup = if let Ok(mut guard) = self.core.buffer.lock() {
                         in_flight.disarm();
-                        guard.finish_drain(batch_bytes, ticket, true);
+                        guard.finish_drain(batch_bytes, ticket, Some(receipt.clone()));
                         self.core.drain_done.notify_all();
+                        !guard.spans.is_empty()
+                    } else {
+                        false
+                    };
+                    if needs_followup {
+                        self.ensure_bg_flusher_started(true);
                     }
                     self.core
                         .spans_ingested_total
@@ -3923,7 +4361,7 @@ impl StatelessS3Ingestor {
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     in_flight.disarm();
                     // Recorded under the lock that also puts the earlier spans back.
-                    guard.finish_drain(batch_bytes, ticket, false);
+                    guard.finish_drain(batch_bytes, ticket, None);
                     self.core.drain_done.notify_all();
                     if guard.approx_bytes.saturating_add(batch_bytes)
                         <= self.core.config.max_retry_bytes
@@ -3939,7 +4377,7 @@ impl StatelessS3Ingestor {
                         eprintln!(
                             "[trajectdb] stateless async flush failed (retained in retry buffer, returning 200 to prevent duplicate OTLP retries): {flush_err}"
                         );
-                        self.ensure_bg_flusher_started();
+                        self.ensure_bg_flusher_started(true);
                         Ok(StatelessFlushReceipt {
                             flushed: false,
                             spans_accepted: accepted,
@@ -3979,7 +4417,7 @@ impl StatelessS3Ingestor {
                 }
             }
         } else {
-            self.ensure_bg_flusher_started();
+            self.ensure_bg_flusher_started(deferred_due);
             Ok(StatelessFlushReceipt {
                 flushed: false,
                 spans_accepted: accepted,
@@ -4019,41 +4457,28 @@ impl StatelessS3Ingestor {
         let in_apply = crate::engine::in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         let deadline = (!in_apply).then(|| Instant::now() + Duration::from_secs(wait_secs));
-        // The only drain round: the spans buffered now, plus a registration on every batch that
-        // other threads drained earlier and are still flushing.
-        let (own_drain, mut waiter) = {
-            let mut guard = self
-                .core
-                .buffer
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let tickets = guard.watch_drains_in_flight();
-            let own_drain = if guard.spans.is_empty() {
-                None
-            } else {
-                Some(guard.drain_for_flush())
-            };
-            let waiter = DrainWaiter {
-                buffer: &self.core.buffer,
-                tickets,
-            };
-            (own_drain, waiter)
-        };
-        if let Some((batch, batch_bytes, ticket)) = own_drain {
-            // On failure `flush_batch` puts the earlier spans back in the buffer.
-            if let Err(e) = self.core.flush_batch(batch, batch_bytes, ticket) {
-                if matches!(e, DbError::Unavailable { .. }) {
-                    return Err(e);
+        // Wait for every active drain to finish before draining buffered spans or starting the
+        // unbuffered upload so at most one drain runs at a time and manifest commit order always
+        // matches drain order.
+        let (own_drain, direct_unbuf_ticket) = loop {
+            let mut waiter = {
+                let mut guard = self
+                    .core
+                    .buffer
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let tickets = guard.watch_drains_in_flight();
+                if tickets.is_empty() {
+                    if !guard.spans.is_empty() {
+                        break (Some(guard.drain_for_flush()), None);
+                    }
+                    break (None, Some(guard.begin_unbuffered_drain()));
                 }
-                self.core
-                    .backpressure_rejections
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(DbError::ResourceExhausted(format!(
-                    "stateless ingest batch larger than max_retry_bytes={max_retry_bytes}B was not written because the spans buffered before it could not be flushed: {e}"
-                )));
-            }
-        }
-        {
+                DrainWaiter {
+                    buffer: &self.core.buffer,
+                    tickets,
+                }
+            };
             let mut guard = self
                 .core
                 .buffer
@@ -4092,8 +4517,62 @@ impl StatelessS3Ingestor {
                 )));
             }
             waiter.release(&mut guard);
+            if guard.has_active_drain() {
+                continue;
+            }
+            if !guard.spans.is_empty() {
+                break (Some(guard.drain_for_flush()), None);
+            }
+            break (None, Some(guard.begin_unbuffered_drain()));
+        };
+
+        let unbuf_ticket = if let Some((batch, batch_bytes, ticket)) = own_drain {
+            // On failure `flush_batch_with_handoff` puts the earlier spans back in the buffer.
+            // On success it atomically reserves the next unbuffered drain ticket under the same
+            // buffer lock so no other drain can interleave before our upload starts.
+            match self
+                .core
+                .flush_batch_with_handoff(batch, batch_bytes, ticket, true)
+            {
+                Ok((_, Some(next_ticket))) => next_ticket,
+                Ok((_, None)) => {
+                    let mut guard = self
+                        .core
+                        .buffer
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    guard.begin_unbuffered_drain()
+                }
+                Err(e) => {
+                    if matches!(e, DbError::Unavailable { .. }) {
+                        return Err(e);
+                    }
+                    self.core
+                        .backpressure_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(DbError::ResourceExhausted(format!(
+                        "stateless ingest batch larger than max_retry_bytes={max_retry_bytes}B was not written because the spans buffered before it could not be flushed: {e}"
+                    )));
+                }
+            }
+        } else {
+            direct_unbuf_ticket.expect("unbuffered ticket reserved when buffer is empty")
+        };
+
+        let mut unbuf_guard = InFlightBytesGuard::new(&self.core, 0, unbuf_ticket);
+        let upload_res = self.core.flush_batch_inner(&spans);
+        let needs_followup = if let Ok(mut guard) = self.core.buffer.lock() {
+            unbuf_guard.disarm();
+            guard.finish_drain(0, unbuf_ticket, None);
+            self.core.drain_done.notify_all();
+            !guard.spans.is_empty()
+        } else {
+            false
+        };
+        if needs_followup {
+            self.ensure_bg_flusher_started(true);
         }
-        match self.core.flush_batch_inner(&spans) {
+        match upload_res {
             Ok(mut receipt) => {
                 self.core
                     .spans_ingested_total
@@ -4157,8 +4636,7 @@ impl StatelessS3Ingestor {
         if incoming_bytes > self.core.config.max_retry_bytes {
             return self.ingest_oversized_async(spans);
         }
-        // An empty drain records no batch, so the early return below leaves nothing in flight.
-        let (batch, batch_bytes, ticket) = {
+        let (own_drain, min_ticket) = {
             let mut guard = self
                 .core
                 .buffer
@@ -4179,42 +4657,125 @@ impl StatelessS3Ingestor {
                     .spans_ingested_total
                     .fetch_add(accepted as u64, Ordering::Relaxed);
             }
-            guard.drain_for_flush()
+            let min_ticket = guard.next_drain_ticket;
+            if !guard.has_active_drain() && !guard.spans.is_empty() {
+                (Some(guard.drain_for_flush()), min_ticket)
+            } else {
+                (None, min_ticket)
+            }
         };
-        if batch.is_empty() {
-            return Ok(StatelessFlushReceipt {
-                flushed: false,
-                spans_accepted: 0,
-                spans_flushed: 0,
-                manifest_version: self.core.last_manifest_version.load(Ordering::Acquire),
-                segment_key: None,
-                tidx_key: None,
-                segment_id: None,
-                segment_bytes: 0,
-                cas_retries: 0,
-            });
+        if let Some((batch, batch_bytes, ticket)) = own_drain {
+            let mut receipt = self.core.flush_batch(batch, batch_bytes, ticket)?;
+            receipt.spans_accepted = accepted;
+            return Ok(receipt);
         }
-        let mut receipt = self.core.flush_batch(batch, batch_bytes, ticket)?;
-        receipt.spans_accepted = accepted;
-        Ok(receipt)
+        if let Some(mut receipt) =
+            self.flush_now_since((accepted > 0).then_some(min_ticket))?
+        {
+            receipt.spans_accepted = accepted;
+            return Ok(receipt);
+        }
+        Ok(StatelessFlushReceipt {
+            flushed: false,
+            spans_accepted: accepted,
+            spans_flushed: 0,
+            manifest_version: self.core.last_manifest_version.load(Ordering::Acquire),
+            segment_key: None,
+            tidx_key: None,
+            segment_id: None,
+            segment_bytes: 0,
+            cas_retries: 0,
+        })
     }
 
-    /// Force an immediate flush of any currently buffered spans to S3 and commit via optimistic CAS.
+    /// Force an immediate flush of any currently buffered spans to S3 and commit via optimistic CAS,
+    /// waiting for any already-drained in-flight batches to commit first.
     pub fn flush_now(&self) -> Result<Option<StatelessFlushReceipt>> {
-        let (batch, batch_bytes, ticket) = {
+        self.flush_now_since(None)
+    }
+
+    fn flush_now_since(&self, min_ticket: Option<u64>) -> Result<Option<StatelessFlushReceipt>> {
+        let wait_secs = self.core.config.commit_deadline_secs();
+        let in_apply = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let deadline = (!in_apply).then(|| Instant::now() + Duration::from_secs(wait_secs));
+
+        loop {
+            let mut waiter = {
+                let mut guard = self
+                    .core
+                    .buffer
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let tickets = guard.watch_drains_in_flight();
+                if tickets.is_empty() {
+                    if guard.spans.is_empty() {
+                        return Ok(min_ticket.and_then(|t| guard.completed_receipt_since(t)));
+                    }
+                    let (batch, batch_bytes, ticket) = guard.drain_for_flush();
+                    drop(guard);
+                    let mut receipt = self.core.flush_batch(batch, batch_bytes, ticket)?;
+                    receipt.spans_accepted = receipt.spans_flushed;
+                    return Ok(Some(receipt));
+                }
+                DrainWaiter {
+                    buffer: &self.core.buffer,
+                    tickets,
+                }
+            };
+
             let mut guard = self
                 .core
                 .buffer
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if guard.spans.is_empty() {
-                return Ok(None);
+            loop {
+                match guard.watched_drains(&waiter.tickets) {
+                    WatchedDrains::Committed => break,
+                    WatchedDrains::Failed => {
+                        waiter.release(&mut guard);
+                        return Err(DbError::Storage(
+                            "stateless flush failed while waiting for in-flight batch to commit"
+                                .into(),
+                        ));
+                    }
+                    WatchedDrains::InFlight => {
+                        let remaining = deadline
+                            .and_then(|d| d.checked_duration_since(Instant::now()))
+                            .filter(|r| !r.is_zero());
+                        match remaining {
+                            Some(rem) => {
+                                guard = self
+                                    .core
+                                    .drain_done
+                                    .wait_timeout(guard, rem)
+                                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                                    .0;
+                            }
+                            None => {
+                                waiter.release(&mut guard);
+                                return Err(DbError::ResourceExhausted(
+                                    "timed out waiting for in-flight stateless flush batch to commit"
+                                        .into(),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
-            guard.drain_for_flush()
-        };
-        let mut receipt = self.core.flush_batch(batch, batch_bytes, ticket)?;
-        receipt.spans_accepted = receipt.spans_flushed;
-        Ok(Some(receipt))
+            waiter.release(&mut guard);
+            if guard.has_active_drain() {
+                continue;
+            }
+            if !guard.spans.is_empty() {
+                let (batch, batch_bytes, ticket) = guard.drain_for_flush();
+                drop(guard);
+                let mut receipt = self.core.flush_batch(batch, batch_bytes, ticket)?;
+                receipt.spans_accepted = receipt.spans_flushed;
+                return Ok(Some(receipt));
+            }
+            return Ok(min_ticket.and_then(|t| guard.completed_receipt_since(t)));
+        }
     }
 
     /// Merge old micro-segments into a single compacted `.tseg` + `.tidx` (applying cross-segment
@@ -4243,18 +4804,22 @@ impl StatelessS3Ingestor {
         };
 
         let total_segs = resolved.manifest.segments.len();
-        if total_segs < threshold {
+        let Some(run) = select_stateless_compaction_run(&resolved.manifest.segments, threshold)
+        else {
             return Ok(None);
-        }
+        };
 
-        let take_n = total_segs.min(MAX_COMPACT_INPUT_SEGMENTS);
-        let compacting_all = take_n == total_segs;
-        let candidates = &resolved.manifest.segments[..take_n];
+        let take_n = run.len();
+        let compacting_all = run.start == 0 && run.end == total_segs;
+        let candidates = &resolved.manifest.segments[run];
         let retired_ids: Vec<u64> = candidates.iter().map(|s| s.segment_id).collect();
 
-        let mut ranked_spans: Vec<(usize, Span)> = Vec::new();
+        // Stream input segments into the LWW merger one segment at a time so superseded rows are
+        // collapsed incrementally instead of holding every decoded input segment in RAM together.
+        let mut winners: HashMap<SpanLwwKey, SpanLwwMerger> = HashMap::new();
+        let mut key_order: Vec<SpanLwwKey> = Vec::new();
         let mut input_rows = 0usize;
-        let mut next_rank = 0usize;
+        let mut next_rank = 0u128;
         for seg_meta in candidates {
             let placeholder = remote_segment_placeholder(seg_meta.segment_id);
             let remote_seg = ColumnarSegment::open_remote_with_keyring(
@@ -4267,18 +4832,49 @@ impl StatelessS3Ingestor {
             let spans = remote_seg.read_all_spans()?;
             input_rows = input_rows.saturating_add(spans.len());
             for sp in spans {
-                ranked_spans.push((next_rank, sp));
+                let key = sp.lww_key();
+                let ver = sp.lww_version();
+                let del = sp.is_lww_deleted();
+                match winners.get_mut(&key) {
+                    Some(merger) => {
+                        merger.push(ver, del, next_rank, sp);
+                    }
+                    None => {
+                        key_order.push(key.clone());
+                        winners.insert(key, SpanLwwMerger::new(ver, del, next_rank, sp));
+                    }
+                }
                 next_rank = next_rank.saturating_add(1);
             }
         }
 
-        // Drop winning tombstones ONLY when compacting every active segment; retain winning
-        // tombstones during partial compaction so uncompacted segments never resurrect deleted rows!
-        let retain_tombstones = !compacting_all;
-        let (output_spans, tombstones_retained) = dedup_lww_spans(ranked_spans, retain_tombstones);
+        // Drop winning tombstones ONLY when compacting every active segment; during partial
+        // compaction preserve winning tombstones, clear partial masks on unversioned delete
+        // barriers, and keep distinct older versions separate under versioned partial winners so
+        // uncompacted segments never resurrect deleted fields or supply the wrong older version.
+        let mut output_spans = Vec::with_capacity(winners.len());
+        let mut tombstones_retained = 0usize;
+        let mut tombstones_dropped = 0usize;
+        for key in key_order {
+            if let Some(merger) = winners.remove(&key) {
+                let (rows, dropped) = merger.finalize_for_partial_compaction(compacting_all);
+                if dropped {
+                    tombstones_dropped += 1;
+                }
+                for span in rows {
+                    if span.is_lww_deleted() {
+                        tombstones_retained += 1;
+                    }
+                    output_spans.push(span);
+                }
+            }
+        }
         let output_rows = output_spans.len();
 
-        let required_base_version = compacting_all.then_some(resolved.manifest.version);
+        // Only require an unchanged manifest version when this pass actually dropped tombstones;
+        // otherwise concurrent append commits preserve manifest LWW rank without wasting the pass.
+        let required_base_version =
+            (compacting_all && tombstones_dropped > 0).then_some(resolved.manifest.version);
         let Some((manifest_version, new_segment)) = self.commit_replacement(
             candidates,
             &output_spans,
@@ -4356,6 +4952,78 @@ impl StatelessS3Ingestor {
         }
 
         Ok(Some((manifest_version, new_seg_opt)))
+    }
+
+    /// Atomically replace or retire multiple segments in one `ManifestFormat::Full` CAS commit,
+    /// preserving each replaced segment's exact manifest rank. Used by `DELETE` / `DELETE USER`
+    /// so partial-span base losers and winners are never split across crashable manifest commits.
+    fn commit_multi_replacement(
+        &self,
+        plan: &[(u64, Vec<Span>)],
+    ) -> Result<Option<u64>> {
+        let mut uploaded: Vec<(u64, Option<StatelessManifestSegment>)> =
+            Vec::with_capacity(plan.len());
+        let mut total_uploaded_bytes = 0u64;
+        let mut earliest_cas_started: Option<Instant> = None;
+        for (old_id, spans) in plan {
+            if spans.is_empty() {
+                uploaded.push((*old_id, None));
+            } else {
+                match self.core.encode_and_upload_segment(spans) {
+                    Ok((seg_entry, _, up_bytes, started)) => {
+                        total_uploaded_bytes = total_uploaded_bytes.saturating_add(up_bytes);
+                        earliest_cas_started = Some(match earliest_cas_started {
+                            Some(prev) => prev.min(started),
+                            None => started,
+                        });
+                        uploaded.push((*old_id, Some(seg_entry)));
+                    }
+                    Err(e) => {
+                        self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+                        for (_, seg_opt) in &uploaded {
+                            if let Some(orphan) = seg_opt {
+                                let _ = self.core.store.delete(&orphan.object_key);
+                                if let Some(ref tk) = orphan.tidx_object_key {
+                                    let _ = self.core.store.delete(tk);
+                                }
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let cas_res = self
+            .core
+            .commit_manifest_multi_replace_cas(&uploaded, earliest_cas_started);
+        let Some((manifest_version, _)) = cas_res.inspect_err(|_| {
+            self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+        })?
+        else {
+            for (_, seg_opt) in &uploaded {
+                if let Some(orphan) = seg_opt {
+                    let _ = self.core.store.delete(&orphan.object_key);
+                    if let Some(ref tk) = orphan.tidx_object_key {
+                        let _ = self.core.store.delete(tk);
+                    }
+                }
+            }
+            return Ok(None);
+        };
+        let new_count = uploaded.iter().filter(|(_, s)| s.is_some()).count() as u64;
+        self.core
+            .bytes_uploaded
+            .fetch_add(total_uploaded_bytes, Ordering::Relaxed);
+        self.core.cas_commits.fetch_add(1, Ordering::Relaxed);
+        self.core
+            .last_manifest_version
+            .fetch_max(manifest_version, Ordering::AcqRel);
+        if new_count > 0 {
+            self.core
+                .segments_flushed
+                .fetch_add(new_count, Ordering::Relaxed);
+        }
+        Ok(Some(manifest_version))
     }
 
     /// Count the inputs actually committed, including any intermediate
@@ -6733,6 +7401,15 @@ impl StatelessS3ServerEngine {
             .unwrap_or_default())
     }
 
+    /// Count active segments currently below the compaction target size and row thresholds.
+    pub fn unsealed_active_segment_count(&self) -> Result<usize> {
+        Ok(self
+            .list_active_segments()?
+            .iter()
+            .filter(|s| !is_stateless_segment_sealed(s))
+            .count())
+    }
+
     /// Force an immediate manifest refresh from S3 regardless of `manifest_poll_ttl_ms`.
     pub fn refresh_manifest(&self) -> Result<Option<StatelessManifest>> {
         self.reader.refresh_manifest()
@@ -6965,6 +7642,64 @@ impl StatelessS3ServerEngine {
         mut visit: impl FnMut(&mut [Span]) -> Result<()>,
     ) -> Result<()> {
         let losers = self.superseded_rows(segments)?;
+        let mut merged_winners: HashMap<SpanLwwKey, Span> = HashMap::new();
+        // A JSON-ingested single-revision span carries `ATTR_PARTIAL_MASK` without having any
+        // older version. Only keys that actually have at least one superseded row in `losers`
+        // can ever inherit fields from an older revision.
+        if losers.iter().any(|b| !b.is_empty()) {
+            let mut multi_rev_keys: HashSet<SpanLwwKey> = HashSet::new();
+            for (seg, skip) in segments.iter().zip(&losers) {
+                if skip.is_empty() {
+                    continue;
+                }
+                for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                    if skip.contains(row as u32) {
+                        multi_rev_keys.insert(sp.lww_key());
+                    }
+                }
+            }
+            let mut partial_winner_keys: HashSet<SpanLwwKey> = HashSet::new();
+            for (seg, skip) in segments.iter().zip(&losers) {
+                for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                    if !skip.contains(row as u32)
+                        && !sp.is_lww_deleted()
+                        && sp.has_incomplete_partial_mask()
+                    {
+                        let key = sp.lww_key();
+                        if multi_rev_keys.contains(&key) {
+                            partial_winner_keys.insert(key);
+                        }
+                    }
+                }
+            }
+            if !partial_winner_keys.is_empty() {
+                let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+                    HashMap::with_capacity(partial_winner_keys.len());
+                for (seg_idx, seg) in segments.iter().enumerate() {
+                    for (row_idx, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                        let key = sp.lww_key();
+                        if !partial_winner_keys.contains(&key) {
+                            continue;
+                        }
+                        let rank = ((seg_idx as u128) << 64) | (row_idx as u128);
+                        let ver = sp.lww_version();
+                        let del = sp.is_lww_deleted();
+                        match mergers.get_mut(&key) {
+                            Some(m) => {
+                                m.push(ver, del, rank, sp);
+                            }
+                            None => {
+                                mergers.insert(key, SpanLwwMerger::new(ver, del, rank, sp));
+                            }
+                        }
+                    }
+                }
+                for (key, merger) in mergers {
+                    let (_, _, _, merged) = merger.finalize();
+                    merged_winners.insert(key, merged);
+                }
+            }
+        }
         for (seg, skip) in segments.iter().zip(losers) {
             let mut spans = self.read_spans(seg, None)?;
             let mut row = 0;
@@ -6973,29 +7708,29 @@ impl StatelessS3ServerEngine {
                 row += 1;
                 keep
             });
+            if !merged_winners.is_empty() {
+                for sp in &mut spans {
+                    if !sp.is_lww_deleted()
+                        && let Some(merged) = merged_winners.get(&sp.lww_key())
+                    {
+                        *sp = merged.clone();
+                    }
+                }
+            }
             visit(&mut spans)?;
         }
         Ok(())
     }
 
-    // Rewrite one immutable input with surviving rows, or retire a batch of
-    // inputs that keep no rows, in one Full commit. The CAS checks that every
-    // input is still live, but concurrent append-only commits do not invalidate
-    // the plan. A replacement keeps the rank of its input.
-    fn commit_filtered_segments(
-        &self,
-        retired: &[StatelessSegmentMeta],
-        spans: &[Span],
-    ) -> Result<Option<StatelessSegmentMeta>> {
-        // Inputs of a delete or erasure rewrite hold the deleted rows, so they are not queued:
-        // orphan GC reclaims them by object age, as before the queued format.
-        let result = self
-            .ingestor
-            .commit_replacement(retired, spans, None, RetireMode::Drop);
+    // Rewrite or retire every affected segment of a delete or erasure in one
+    // atomic `ManifestFormat::Full` CAS commit, preserving each segment's rank.
+    fn commit_filtered_multi(&self, plan: &[(u64, Vec<Span>)]) -> Result<()> {
+        let result = self.ingestor.commit_multi_replacement(plan);
         self.reader.invalidate_poll_ttl();
-        result?.map(|(_, replacement)| replacement).ok_or_else(|| {
+        result?.ok_or_else(|| {
             DbError::Storage("stateless delete input was concurrently replaced; retry".into())
-        })
+        })?;
+        Ok(())
     }
 
     /// Ordinary deletion predicates run only on live rows. In particular a
@@ -7022,6 +7757,9 @@ impl StatelessS3ServerEngine {
 
     /// Read-only scan of all spans (including hidden/superseded rows) across buffered spans and
     /// flushed stateless segments without publishing buffered spans or mutating remote state.
+    /// Each partial update revision (winning or superseded) is visited with omitted fields
+    /// backfilled from strictly older revisions before the last delete tombstone, preserving that
+    /// revision's own payload while resolving inherited ownership fields such as `user_id`.
     /// Falls back to flushing only if an async drain is already in flight.
     pub(crate) fn scan_all_spans_read_only(
         &self,
@@ -7040,22 +7778,128 @@ impl StatelessS3ServerEngine {
                 None
             }
         };
-        match buffered {
-            Some(spans) => {
-                for span in &spans {
-                    visit(span)?;
-                }
-            }
+        let buffered_spans = match buffered {
+            Some(spans) => spans,
             None => {
                 self.flush()?;
+                Vec::new()
+            }
+        };
+        let segments = self
+            .refresh_manifest()?
+            .map(|m| m.segments)
+            .unwrap_or_default();
+
+        // Detect keys that ACTUALLY have >= 2 revisions AND at least one incomplete partial row.
+        // Single-revision JSON spans carry `ATTR_PARTIAL_MASK` without any older revision and must
+        // NEVER be collected into RAM.
+        let hash_key = |k: &SpanLwwKey| -> u64 {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            k.hash(&mut hasher);
+            hasher.finish()
+        };
+        let mut seen_hashes: HashSet<u64> = HashSet::new();
+        let mut dup_hashes: HashSet<u64> = HashSet::new();
+        for sp in &buffered_spans {
+            let h = hash_key(&sp.lww_key());
+            if !seen_hashes.insert(h) {
+                dup_hashes.insert(h);
             }
         }
-        let Some(manifest) = self.refresh_manifest()? else {
-            return Ok(());
-        };
-        for seg in &manifest.segments {
-            for span in self.read_spans(seg, None)? {
-                visit(&span)?;
+        for seg in &segments {
+            for sp in self.read_spans(seg, None)? {
+                let h = hash_key(&sp.lww_key());
+                if !seen_hashes.insert(h) {
+                    dup_hashes.insert(h);
+                }
+            }
+        }
+        drop(seen_hashes);
+
+        let mut resolved_by_rank: HashMap<u128, Span> = HashMap::new();
+        if !dup_hashes.is_empty() {
+            let mut key_counts: HashMap<SpanLwwKey, (u32, bool)> = HashMap::new();
+            for sp in &buffered_spans {
+                let key = sp.lww_key();
+                if !dup_hashes.contains(&hash_key(&key)) {
+                    continue;
+                }
+                let entry = key_counts.entry(key).or_insert((0, false));
+                entry.0 = entry.0.saturating_add(1);
+                if !sp.is_lww_deleted() && sp.has_incomplete_partial_mask() {
+                    entry.1 = true;
+                }
+            }
+            for seg in &segments {
+                for sp in self.read_spans(seg, None)? {
+                    let key = sp.lww_key();
+                    if !dup_hashes.contains(&hash_key(&key)) {
+                        continue;
+                    }
+                    let entry = key_counts.entry(key).or_insert((0, false));
+                    entry.0 = entry.0.saturating_add(1);
+                    if !sp.is_lww_deleted() && sp.has_incomplete_partial_mask() {
+                        entry.1 = true;
+                    }
+                }
+            }
+            let partial_keys: HashSet<SpanLwwKey> = key_counts
+                .into_iter()
+                .filter_map(|(k, (cnt, has_partial))| (cnt >= 2 && has_partial).then_some(k))
+                .collect();
+            if !partial_keys.is_empty() {
+                let mut per_key: HashMap<SpanLwwKey, Vec<(u64, bool, u128, Span)>> =
+                    HashMap::with_capacity(partial_keys.len());
+                for (seg_idx, seg) in segments.iter().enumerate() {
+                    for (row_idx, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                        let key = sp.lww_key();
+                        if !partial_keys.contains(&key) {
+                            continue;
+                        }
+                        let rank = ((seg_idx as u128) << 64) | (row_idx as u128);
+                        let ver = sp.lww_version();
+                        let del = sp.is_lww_deleted();
+                        per_key.entry(key).or_default().push((ver, del, rank, sp));
+                    }
+                }
+                let buf_seg_idx = segments.len() as u128;
+                for (row_idx, sp) in buffered_spans.iter().enumerate() {
+                    let key = sp.lww_key();
+                    if !partial_keys.contains(&key) {
+                        continue;
+                    }
+                    let rank = (buf_seg_idx << 64) | (row_idx as u128);
+                    let ver = sp.lww_version();
+                    let del = sp.is_lww_deleted();
+                    per_key
+                        .entry(key)
+                        .or_default()
+                        .push((ver, del, rank, sp.clone()));
+                }
+                for (_, revs) in per_key {
+                    resolved_by_rank.extend(resolve_partial_revisions_by_rank(revs));
+                }
+            }
+        }
+
+        let buf_seg_idx = segments.len() as u128;
+        for (row_idx, sp) in buffered_spans.iter().enumerate() {
+            let rank = (buf_seg_idx << 64) | (row_idx as u128);
+            if let Some(resolved) = resolved_by_rank.get(&rank) {
+                visit(resolved)?;
+            } else {
+                visit(sp)?;
+            }
+        }
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            for (row_idx, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                let rank = ((seg_idx as u128) << 64) | (row_idx as u128);
+                if let Some(resolved) = resolved_by_rank.get(&rank) {
+                    visit(resolved)?;
+                } else {
+                    visit(&sp)?;
+                }
             }
         }
         Ok(())
@@ -7071,9 +7915,63 @@ impl StatelessS3ServerEngine {
         let Some(manifest) = self.refresh_manifest()? else {
             return Ok(0);
         };
-        let mut segments = manifest.segments;
+        let segments = manifest.segments;
         let losers = self.superseded_rows(&segments)?;
+
+        // Only keys that actually have at least one superseded row in `losers` can inherit fields
+        // from an older revision; single-revision JSON spans carry `ATTR_PARTIAL_MASK` without
+        // having any older version and must NOT be buffered into RAM.
+        let mut resolved_by_rank: HashMap<u128, Span> = HashMap::new();
+        if losers.iter().any(|b| !b.is_empty()) {
+            let mut multi_rev_keys: HashSet<SpanLwwKey> = HashSet::new();
+            for (i, seg) in segments.iter().enumerate() {
+                if losers[i].is_empty() {
+                    continue;
+                }
+                for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                    if losers[i].contains(row as u32) {
+                        multi_rev_keys.insert(sp.lww_key());
+                    }
+                }
+            }
+            let mut partial_keys: HashSet<SpanLwwKey> = HashSet::new();
+            for (i, seg) in segments.iter().enumerate() {
+                for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                    let loser = losers[i].contains(row as u32);
+                    if (include_hidden || !loser)
+                        && !sp.is_lww_deleted()
+                        && sp.has_incomplete_partial_mask()
+                    {
+                        let key = sp.lww_key();
+                        if multi_rev_keys.contains(&key) {
+                            partial_keys.insert(key);
+                        }
+                    }
+                }
+            }
+            if !partial_keys.is_empty() {
+                let mut per_key: HashMap<SpanLwwKey, Vec<(u64, bool, u128, Span)>> =
+                    HashMap::with_capacity(partial_keys.len());
+                for (i, seg) in segments.iter().enumerate() {
+                    for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                        let key = sp.lww_key();
+                        if !partial_keys.contains(&key) {
+                            continue;
+                        }
+                        let rank = ((i as u128) << 64) | (row as u128);
+                        let ver = sp.lww_version();
+                        let del = sp.is_lww_deleted();
+                        per_key.entry(key).or_default().push((ver, del, rank, sp));
+                    }
+                }
+                for (_, revs) in per_key {
+                    resolved_by_rank.extend(resolve_partial_revisions_by_rank(revs));
+                }
+            }
+        }
+
         let mut selected = vec![RoaringBitmap32::new(); segments.len()];
+        let mut drop_loser_keys: HashSet<SpanLwwKey> = HashSet::new();
         let mut removed = 0;
         let mut matched = false;
         for (i, seg) in segments.iter().enumerate() {
@@ -7083,10 +7981,18 @@ impl StatelessS3ServerEngine {
                 if !include_hidden && (loser || tombstone) {
                     continue;
                 }
+                let key = span.lww_key();
+                let rank = ((i as u128) << 64) | (row as u128);
+                if !tombstone
+                    && let Some(resolved) = resolved_by_rank.get(&rank)
+                {
+                    span = resolved.clone();
+                }
                 if matches(&mut span)? {
                     matched = true;
-                    // The first rewrite pass drops losers. Only remap actual
-                    // winners by key or a matching loser could delete a survivor.
+                    drop_loser_keys.insert(key);
+                    // Only select actual winners for deletion/watermarking so a matching loser of
+                    // a full rewrite never deletes a surviving successor.
                     if !loser {
                         selected[i].insert(row as u32);
                         removed += usize::from(!tombstone);
@@ -7098,79 +8004,44 @@ impl StatelessS3ServerEngine {
             return Ok(0);
         }
         before_commit()?;
-        // Inputs left with no rows are retired together, one commit per pass.
-        let mut retired: Vec<StatelessSegmentMeta> = Vec::new();
-        // Retire superseded versions before deleting any winners. Even a crash
-        // between commits must not expose an older copy in another segment.
-        for (i, skip) in losers.into_iter().enumerate() {
-            if skip.is_empty() {
-                continue;
-            }
-            let mut spans = self.read_spans(&segments[i], None)?;
-            let mut keys = HashSet::new();
-            let mut row = 0;
-            spans.retain(|sp| {
-                if selected[i].contains(row) {
-                    keys.insert(sp.lww_key());
-                }
-                let keep = !skip.contains(row);
-                row += 1;
-                keep
-            });
-            if spans.is_empty() {
-                // Only superseded rows, so no selected winner needs remapping.
-                retired.push(segments[i].clone());
-                continue;
-            }
-            let replacement =
-                self.commit_filtered_segments(std::slice::from_ref(&segments[i]), &spans)?;
-            if !keys.is_empty() {
-                // Segment encoding sorts rows; remap the already evaluated
-                // predicate rather than evaluating it again after a mutation.
-                segments[i] = replacement.ok_or_else(|| {
-                    DbError::Storage("missing stateless delete winners".into())
-                })?;
-                selected[i] = RoaringBitmap32::new();
-                for (row, sp) in self.read_spans(&segments[i], None)?.into_iter().enumerate() {
-                    if keys.remove(&sp.lww_key()) {
-                        selected[i].insert(row as u32);
-                    }
-                }
-                if !keys.is_empty() {
-                    return Err(DbError::Storage("lost stateless delete winners".into()));
-                }
-            }
-        }
-        // Still before deleting any winner.
-        if !retired.is_empty() {
-            let _ = self.commit_filtered_segments(&retired, &[])?;
-            retired.clear();
-        }
-        for (seg, delete) in segments.iter().zip(selected) {
-            if delete.is_empty() {
+        // Build the complete per-segment rewrite/retirement plan (dropping losers of matched keys
+        // and deleting or payload-stripping selected winners) and commit EVERY touched segment
+        // atomically in ONE `ManifestFormat::Full` CAS commit so a crash or S3 error can never
+        // drop a partial span's base row while leaving the partial winner orphaned without user_id.
+        let mut rewrite_plan: Vec<(u64, Vec<Span>)> = Vec::new();
+        for (i, seg) in segments.iter().enumerate() {
+            let skip = &losers[i];
+            let delete = &selected[i];
+            if skip.is_empty() && delete.is_empty() {
                 continue;
             }
             let mut spans = self.read_spans(seg, None)?;
-            let mut row = 0;
+            let mut modified = false;
+            let mut row = 0u32;
             spans.retain_mut(|span| {
-                let erase = delete.contains(row);
+                let r = row;
                 row += 1;
-                if erase && span.is_lww_deleted() {
-                    // Retain the winning watermark until ordinary compaction
-                    // can retire it. Removing it here would allow stale resends.
-                    *span = erased_tombstone(span);
-                    return true;
+                if skip.contains(r) && drop_loser_keys.contains(&span.lww_key()) {
+                    modified = true;
+                    return false;
                 }
-                !erase
+                if delete.contains(r) {
+                    modified = true;
+                    if span.is_lww_deleted() {
+                        // Retain the winning watermark until ordinary compaction can retire it.
+                        *span = erased_tombstone(span);
+                        return true;
+                    }
+                    return false;
+                }
+                true
             });
-            if spans.is_empty() {
-                retired.push(seg.clone());
-            } else {
-                let _ = self.commit_filtered_segments(std::slice::from_ref(seg), &spans)?;
+            if modified {
+                rewrite_plan.push((seg.segment_id, spans));
             }
         }
-        if !retired.is_empty() {
-            let _ = self.commit_filtered_segments(&retired, &[])?;
+        if !rewrite_plan.is_empty() {
+            self.commit_filtered_multi(&rewrite_plan)?;
         }
         // Refresh at once so this writer serves the new manifest and evicts the retired segments
         // from its RAM, disk, NVMe and block caches (`TRA-203`). The delete has already
@@ -7454,8 +8325,27 @@ impl StatelessS3ServerEngine {
         let result = self.ingestor.compact_until_idle();
         // Earlier passes may have committed even if the last one failed.
         self.reader.invalidate_poll_ttl();
-        self.reader.refresh_manifest()?;
+        let manifest = self.reader.refresh_manifest()?;
         let (merged, _) = result?;
+        // Size-tiered compaction intentionally skips sealed segments (`>= COMPACT_TARGET_*`).
+        // Probe every listed sealed segment's footer BEFORE orphan GC can delete retired input
+        // segments so a corrupt or unreadable large segment fails closed instead of letting GC
+        // delete the only readable input files.
+        if let Some(ref m) = manifest {
+            let kr = self.key_ring.as_deref().cloned();
+            for seg in &m.segments {
+                if is_stateless_segment_sealed(seg) {
+                    let placeholder = remote_segment_placeholder(seg.segment_id);
+                    let _ = ColumnarSegment::open_remote_with_keyring(
+                        placeholder,
+                        seg.object_key.clone(),
+                        seg.file_size_bytes,
+                        Arc::clone(&self.uncached_store),
+                        kr.clone(),
+                    )?;
+                }
+            }
+        }
         Ok((merged, self.gc_orphans_configured()?))
     }
 
@@ -8807,9 +9697,20 @@ mod tests {
         let watched = buffer.watch_drains_in_flight();
         assert_eq!(watched, vec![ticket0, ticket1]);
         assert_eq!(buffer.watched_drains(&watched), WatchedDrains::InFlight);
-        buffer.finish_drain(bytes0, ticket0, true);
+        let dummy_receipt = StatelessFlushReceipt {
+            flushed: true,
+            spans_accepted: 1,
+            spans_flushed: 1,
+            manifest_version: 1,
+            segment_key: Some("seg_0.tseg".into()),
+            tidx_key: None,
+            segment_id: Some(1),
+            segment_bytes: 128,
+            cas_retries: 0,
+        };
+        buffer.finish_drain(bytes0, ticket0, Some(dummy_receipt));
         assert_eq!(buffer.watched_drains(&watched), WatchedDrains::InFlight);
-        buffer.finish_drain(bytes1, ticket1, false);
+        buffer.finish_drain(bytes1, ticket1, None);
         assert_eq!(buffer.watched_drains(&watched), WatchedDrains::Failed);
         assert!(
             buffer.watch_drains_in_flight().is_empty(),
@@ -8821,7 +9722,7 @@ mod tests {
 
         buffer.push_all_bounded(vec![span], bytes, 1 << 20).unwrap();
         let (_, bytes2, ticket2) = buffer.drain_for_flush();
-        buffer.finish_drain(bytes2, ticket2, false);
+        buffer.finish_drain(bytes2, ticket2, None);
         assert!(buffer.drains.is_empty());
         assert_eq!(buffer.reserved_bytes(), 0);
     }
@@ -9288,6 +10189,600 @@ mod tests {
         let all = reader.scan_all().unwrap();
         assert_eq!(all.len(), 2);
 
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_flush_now_waits_for_in_flight_background_drain() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        for fail_first in [false, true] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let mut release_guard = ReleaseOnDrop(Some(release_tx));
+            let store = Arc::new(FirstSegmentPutBlocks {
+                inner: InMemoryObjectStore::new(),
+                segment_puts: AtomicU64::new(0),
+                entered: Mutex::new(entered_tx),
+                release: Mutex::new(release_rx),
+                fail_first,
+            });
+            let cache_dir = std::env::temp_dir().join(format!(
+                "tdb_flush_now_inflight_{fail_first}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let cfg = StatelessS3Config {
+                durability: StatelessDurability::Async,
+                max_batch_spans: 100,
+                max_batch_bytes: 1024 * 1024,
+                max_retry_bytes: 4 * 1024 * 1024,
+                flush_interval_ms: 20,
+                local_cache_dir: cache_dir.clone(),
+                max_cache_bytes: 1024 * 1024,
+                prefix: "flush-inflight".into(),
+                ..StatelessS3Config::default()
+            };
+            let ingestor =
+                StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+            let mut sp = make_span(1_000, "gpt-5");
+            sp.user_id = "alice".into();
+            let r = ingestor.ingest_spans(vec![sp]).unwrap();
+            assert!(!r.flushed);
+
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("background flusher must drain and enter first segment PUT");
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            thread::scope(|s| {
+                let ing_ref = &ingestor;
+                s.spawn(move || {
+                    let res = ing_ref.flush_now();
+                    let _ = done_tx.send(res);
+                });
+                // While the background drain is still blocked in S3 PUT, flush_now must wait!
+                assert!(
+                    done_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+                    "flush_now returned early while background drain was still in flight (fail_first={fail_first})"
+                );
+                release_guard.0.take().unwrap().send(()).unwrap();
+                let flush_res = done_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("flush_now must complete after in-flight PUT unblocks");
+                if fail_first {
+                    assert!(
+                        flush_res.is_err(),
+                        "flush_now must report an error when the in-flight background drain fails, got {flush_res:?}"
+                    );
+                } else {
+                    flush_res.expect("flush_now must succeed once in-flight drain commits");
+                    assert_eq!(ing_ref.current_manifest_version().unwrap(), 1);
+                }
+            });
+
+            // Positive control: once idle with nothing buffered or in-flight, flush_now returns Ok(None).
+            if !fail_first {
+                assert!(ingestor.flush_now().unwrap().is_none());
+            }
+            drop(ingestor);
+            let _ = fs::remove_dir_all(&cache_dir);
+        }
+    }
+
+    #[test]
+    fn test_async_stateless_ingest_preserves_batch_commit_order_and_retry_order() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        for fail_first in [false, true] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let mut release_guard = ReleaseOnDrop(Some(release_tx));
+            let store = Arc::new(FirstSegmentPutBlocks {
+                inner: InMemoryObjectStore::new(),
+                segment_puts: AtomicU64::new(0),
+                entered: Mutex::new(entered_tx),
+                release: Mutex::new(release_rx),
+                fail_first,
+            });
+            let cache_dir = std::env::temp_dir().join(format!(
+                "tdb_async_order_{fail_first}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let cfg = StatelessS3Config {
+                durability: StatelessDurability::Async,
+                max_batch_spans: 2,
+                max_batch_bytes: 1024 * 1024,
+                max_retry_bytes: 4 * 1024 * 1024,
+                flush_interval_ms: 20,
+                local_cache_dir: cache_dir.clone(),
+                max_cache_bytes: 1024 * 1024,
+                prefix: "async-order".into(),
+                ..StatelessS3Config::default()
+            };
+            let ingestor =
+                StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let mut v_old = make_span(1_000, "gpt-5");
+            v_old.trace_id = tid;
+            v_old.span_id = sid;
+            v_old.name = "running".into();
+
+            let mut v_new = v_old.clone();
+            v_new.name = "final".into();
+            let other = make_span(2_000, "gpt-5");
+
+            // 1. Ingest older version ("running"); wait until background timer drains it and blocks in PUT.
+            let r1 = ingestor.ingest_spans(vec![v_old]).unwrap();
+            assert!(!r1.flushed);
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("first batch must reach segment PUT");
+
+            // 2. While first batch is blocked in PUT, ingest newer version ("final") in a batch
+            //    that hits max_batch_spans == 2.
+            let r2 = ingestor.ingest_spans(vec![v_new, other]).unwrap();
+            assert_eq!(r2.spans_accepted, 2);
+
+            // 3. Unblock first PUT (commits when fail_first=false, errors when fail_first=true).
+            release_guard.0.take().unwrap().send(()).unwrap();
+
+            // Wait for the background flusher to settle and flush any remaining spans.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match ingestor.flush_now() {
+                    Ok(_) => {
+                        let st = ingestor.stats();
+                        if st.spans_buffered == 0 && st.cas_commits >= 1 {
+                            break;
+                        }
+                    }
+                    Err(_) if Instant::now() < deadline => {}
+                    Err(e) => {
+                        panic!("flush_now failed after unblocking PUT (fail_first={fail_first}): {e}")
+                    }
+                }
+                assert!(Instant::now() < deadline, "timed out draining async ingestor");
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // 4. Read S before and after compaction: newer acknowledged version ("final") must win!
+            let reader =
+                StatelessS3Reader::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone())
+                    .unwrap();
+            let found: Vec<Span> = reader
+                .scan_all()
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.trace_id == tid && s.span_id == sid)
+                .collect();
+            assert_eq!(
+                found.len(),
+                1,
+                "expected 1 merged span for S (fail_first={fail_first})"
+            );
+            assert_eq!(
+                found[0].name, "final",
+                "newer acknowledged version must win over older version (fail_first={fail_first})"
+            );
+
+            let _ = ingestor.compact_segments(2).unwrap();
+            let reader2 =
+                StatelessS3Reader::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg).unwrap();
+            let after_compact: Vec<Span> = reader2
+                .scan_all()
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.trace_id == tid && s.span_id == sid)
+                .collect();
+            assert_eq!(after_compact.len(), 1);
+            assert_eq!(
+                after_compact[0].name, "final",
+                "newer acknowledged version must remain winner after compaction (fail_first={fail_first})"
+            );
+
+            drop(ingestor);
+            let _ = fs::remove_dir_all(&cache_dir);
+        }
+    }
+
+    #[test]
+    fn test_concurrent_flush_now_and_oversized_serialize_drains() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ConcurrencyTrackingStore {
+            inner: InMemoryObjectStore,
+            delay: Duration,
+            in_flight_puts: AtomicUsize,
+            max_concurrent_puts: AtomicUsize,
+            total_puts: AtomicUsize,
+        }
+        impl ObjectStore for ConcurrencyTrackingStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                if key.ends_with(".tseg") {
+                    let cur = self.in_flight_puts.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_concurrent_puts.fetch_max(cur, Ordering::SeqCst);
+                    self.total_puts.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(self.delay);
+                    let res = self.inner.put(key, data);
+                    self.in_flight_puts.fetch_sub(1, Ordering::SeqCst);
+                    return res;
+                }
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn head_size(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.head_size(key)
+            }
+            fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.last_modified_secs(key)
+            }
+            fn get_bounded(&self, key: &str, max_bytes: u64) -> Result<Vec<u8>> {
+                self.inner.get_bounded(key, max_bytes)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let store = Arc::new(ConcurrencyTrackingStore {
+            inner: InMemoryObjectStore::new(),
+            delay: Duration::from_millis(35),
+            in_flight_puts: AtomicUsize::new(0),
+            max_concurrent_puts: AtomicUsize::new(0),
+            total_puts: AtomicUsize::new(0),
+        });
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_flush_serialize_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_batch_spans: 1000,
+            max_batch_bytes: 1024 * 1024,
+            max_retry_bytes: 16 * 1024,
+            flush_interval_ms: 60_000,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 1024 * 1024,
+            prefix: "serialize".into(),
+            ..StatelessS3Config::default()
+        };
+        let ingestor =
+            StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+
+        // Seed initial buffered span and launch concurrent flush_now + ingest_and_flush + oversized callers.
+        ingestor
+            .ingest_spans(vec![make_span(1_000, "gpt-5")])
+            .unwrap();
+        thread::scope(|s| {
+            let ing = &ingestor;
+            let h1 = s.spawn(move || ing.flush_now().unwrap());
+            let h2 = s.spawn(move || {
+                thread::sleep(Duration::from_millis(5));
+                ing.ingest_and_flush(vec![make_span(2_000, "gpt-5")])
+                    .unwrap()
+            });
+            let h3 = s.spawn(move || {
+                thread::sleep(Duration::from_millis(10));
+                ing.ingest_and_flush(vec![make_span(3_000, "gpt-5")])
+                    .unwrap()
+            });
+            let h4 = s.spawn(move || {
+                thread::sleep(Duration::from_millis(15));
+                let mut big = make_span(4_000, "gpt-5");
+                big.output_text = "x".repeat(32 * 1024);
+                ing.ingest_spans(vec![big]).unwrap()
+            });
+            let _ = h1.join().unwrap();
+            let r2 = h2.join().unwrap();
+            let r3 = h3.join().unwrap();
+            let r4 = h4.join().unwrap();
+            for r in [&r2, &r3, &r4] {
+                assert!(r.flushed, "receipt must report flushed: {r:?}");
+                assert!(r.segment_key.is_some(), "receipt must carry real segment_key: {r:?}");
+                assert!(r.segment_id.is_some(), "receipt must carry real segment_id: {r:?}");
+                assert!(r.segment_bytes > 0, "receipt must carry real segment_bytes: {r:?}");
+            }
+        });
+
+        assert_eq!(
+            store.max_concurrent_puts.load(Ordering::SeqCst),
+            1,
+            "concurrent flush_now / ingest_and_flush / oversized callers must serialize drains (at most 1 segment PUT in flight)"
+        );
+        assert!(store.total_puts.load(Ordering::SeqCst) >= 2);
+        let reader =
+            StatelessS3Reader::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg).unwrap();
+        assert_eq!(reader.scan_all().unwrap().len(), 4);
+        drop(ingestor);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_ingest_and_flush_returns_real_receipt_when_drained_by_other_caller() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut release_guard = ReleaseOnDrop(Some(release_tx));
+        let store = Arc::new(FirstSegmentPutBlocks {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            fail_first: false,
+        });
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_real_receipt_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_batch_spans: 100,
+            max_batch_bytes: 1024 * 1024,
+            max_retry_bytes: 4 * 1024 * 1024,
+            flush_interval_ms: 20,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 1024 * 1024,
+            prefix: "real-receipt".into(),
+            ..StatelessS3Config::default()
+        };
+        let ingestor =
+            StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+
+        // Start drain #1 in the background flusher and block it in PUT.
+        ingestor
+            .ingest_spans(vec![make_span(1_000, "gpt-5")])
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first drain must enter PUT");
+
+        // While drain #1 is blocked, two concurrent `ingest_and_flush` callers push into the buffer.
+        // Only one of them (or the background flusher) drains both spans, yet BOTH callers must
+        // receive a real commit receipt with non-empty segment_key, segment_id, and segment_bytes.
+        let (r_a, r_b) = thread::scope(|s| {
+            let ing = &ingestor;
+            let ha = s.spawn(move || ing.ingest_and_flush(vec![make_span(2_000, "gpt-5")]).unwrap());
+            let hb = s.spawn(move || ing.ingest_and_flush(vec![make_span(3_000, "gpt-5")]).unwrap());
+            // Wait until both spans are sitting in the buffer before releasing drain #1.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ing.stats().spans_buffered < 2 {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            release_guard.0.take().unwrap().send(()).unwrap();
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+
+        for r in [&r_a, &r_b] {
+            assert!(r.flushed, "receipt must report flushed=true: {r:?}");
+            assert_eq!(r.spans_accepted, 1);
+            assert!(r.segment_key.is_some(), "segment_key must be populated: {r:?}");
+            assert!(r.segment_id.is_some(), "segment_id must be populated: {r:?}");
+            assert!(r.segment_bytes > 0, "segment_bytes must be > 0: {r:?}");
+            assert!(r.manifest_version >= 2, "manifest_version must include second drain: {r:?}");
+        }
+        drop(ingestor);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_select_stateless_compaction_run_gates_on_unsealed_segment_count() {
+        let mk = |id: u64, bytes: u64, rows: u64| StatelessManifestSegment {
+            segment_id: id,
+            object_key: format!("p/segments/seg_{id:016x}.tseg"),
+            tidx_object_key: None,
+            file_size_bytes: bytes,
+            row_count: rows,
+            min_ts: id,
+            max_ts: id + 1,
+            pod_id: "pod-1".into(),
+            created_ns: 1,
+            models: vec![],
+            providers: vec![],
+            agents: vec![],
+            tools: vec![],
+            experiments: vec![],
+            min_duration_ns: 0,
+            max_duration_ns: 1,
+            trace_bloom_b64: None,
+            has_tombstones: false,
+            has_lww: false,
+        };
+        let mut segs: Vec<StatelessManifestSegment> = (0..512u64)
+            .map(|i| mk(i, COMPACT_TARGET_SEGMENT_BYTES, 1_000))
+            .collect();
+        // Append 2 tiny unsealed segments: total is 514 >= 512, but unsealed count is only 2 < 512!
+        segs.push(mk(512, 4_096, 10));
+        segs.push(mk(513, 4_096, 10));
+        assert!(
+            select_stateless_compaction_run(&segs, 512).is_none(),
+            "buckets with >= 512 sealed segments must not compact 2 tiny unsealed segments at threshold 512"
+        );
+        // At threshold 2, the 2 unsealed segments ARE selected (and sealed segments are skipped).
+        assert_eq!(select_stateless_compaction_run(&segs, 2), Some(512..514));
+    }
+
+    #[test]
+    fn test_async_flush_interval_zero_drains_queued_batch_without_next_request() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut release_guard = ReleaseOnDrop(Some(release_tx));
+        let store = Arc::new(FirstSegmentPutBlocks {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            fail_first: false,
+        });
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_flush_interval_zero_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_batch_spans: 100,
+            max_batch_bytes: 1024 * 1024,
+            max_retry_bytes: 4 * 1024 * 1024,
+            flush_interval_ms: 0,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 1024 * 1024,
+            prefix: "flush-zero".into(),
+            ..StatelessS3Config::default()
+        };
+        let ingestor =
+            StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+
+        // Request 1 starts draining immediately (flush_interval_ms == 0) and blocks in PUT.
+        thread::scope(|s| {
+            let ing = &ingestor;
+            let h1 = s.spawn(move || ing.ingest_spans(vec![make_span(1_000, "gpt-5")]).unwrap());
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("request 1 must enter PUT");
+
+            // Request 2 arrives while Request 1 is draining: must queue behind active drain.
+            let r2 = ing.ingest_spans(vec![make_span(2_000, "gpt-5")]).unwrap();
+            assert!(!r2.flushed);
+            assert_eq!(r2.spans_accepted, 1);
+
+            // Unblock Request 1: Request 2's spans must drain automatically WITHOUT a 3rd request!
+            release_guard.0.take().unwrap().send(()).unwrap();
+            let r1 = h1.join().unwrap();
+            assert!(r1.flushed);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ing.stats().spans_buffered > 0 || ing.current_manifest_version().unwrap() < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "with flush_interval_ms == 0, queued spans must flush automatically without waiting for another request"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let reader =
+            StatelessS3Reader::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg).unwrap();
+        assert_eq!(reader.scan_all().unwrap().len(), 2);
+        drop(ingestor);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_compact_and_gc_refuses_gc_when_sealed_segment_is_unreadable() {
+        let store = Arc::new(InMemoryObjectStore::new());
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_sealed_unreadable_gc_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            prefix: "sealed-unreadable".into(),
+            local_cache_dir: cache_dir.clone(),
+            manifest_poll_ttl_ms: 0,
+            ..StatelessS3Config::default()
+        };
+        let engine = StatelessS3ServerEngine::new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            cfg.clone(),
+            None,
+        )
+        .unwrap();
+
+        // Seed a manifest listing one unreadable "sealed" segment (`file_size_bytes >= 16 MiB`)
+        // alongside an old orphan `.tseg` object that GC would otherwise delete.
+        let sealed_key = stateless_segment_key_with_ts(&cfg.prefix, 1_700_000_000, 1);
+        store.put(&sealed_key, b"corrupt-not-a-valid-tseg").unwrap();
+        let old_input_key = stateless_segment_key_with_ts(&cfg.prefix, 1_600_000_000, 2);
+        store.put(&old_input_key, b"readable-older-input").unwrap();
+
+        let manifest = StatelessManifestEntry {
+            version: 1,
+            parent_version: 0,
+            created_ns: 1_700_000_000_000_000_000,
+            writer_pod_id: "pod-1".into(),
+            commit_nonce: "nonce-1".into(),
+            format: ManifestFormat::Full {
+                segments: vec![StatelessManifestSegment {
+                    segment_id: 1,
+                    object_key: sealed_key.clone(),
+                    tidx_object_key: None,
+                    file_size_bytes: COMPACT_TARGET_SEGMENT_BYTES,
+                    row_count: 100,
+                    min_ts: 1,
+                    max_ts: 100,
+                    pod_id: "pod-1".into(),
+                    created_ns: 1_700_000_000_000_000_000,
+                    models: vec![],
+                    providers: vec![],
+                    agents: vec![],
+                    tools: vec![],
+                    experiments: vec![],
+                    min_duration_ns: 0,
+                    max_duration_ns: 1,
+                    trace_bloom_b64: None,
+                    has_tombstones: false,
+                    has_lww: false,
+                }],
+            },
+        };
+        store
+            .put(
+                &stateless_manifest_key(&cfg.prefix, 1),
+                &manifest.to_json_bytes(),
+            )
+            .unwrap();
+
+        assert!(
+            engine.compact_and_gc().is_err(),
+            "compact_and_gc must fail closed when a listed sealed segment is unreadable"
+        );
+        assert!(
+            store.exists(&old_input_key).unwrap(),
+            "unreadable sealed segment must prevent orphan GC from deleting older readable input files"
+        );
+        drop(engine);
         let _ = fs::remove_dir_all(&cache_dir);
     }
 }
