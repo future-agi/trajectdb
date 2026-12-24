@@ -347,3 +347,312 @@ fn pgwire_catalog_simple_query_smoke() {
     drop(stream);
     drop(pg);
 }
+
+
+#[test]
+fn asof_join_window_condition_order_invariant_and_ambiguous_rejected() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let dir = TempDir::new("asof_order_invariance");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    db.query("CREATE TABLE cam (ep String, ts Int64) ENGINE = MergeTree ORDER BY (ep, ts)")
+        .unwrap();
+    db.query(
+        "CREATE TABLE joints (ep String, ts Int64, v Float64) ENGINE = MergeTree ORDER BY (ep, ts)",
+    )
+    .unwrap();
+    db.query("INSERT INTO cam (ep, ts) VALUES ('e1', 1000)")
+        .unwrap();
+    db.query(
+        "INSERT INTO joints (ep, ts, v) VALUES \
+         ('e1', 975, 1.0), ('e1', 990, 2.0), ('e1', 998, 3.0), ('e1', 1012, 4.0), ('e1', 1025, 5.0)",
+    )
+    .unwrap();
+
+    // Backward window: newest sample <= c.ts within 30 units -> must return j.ts=998 (v=3.0)
+    // regardless of whether the tolerance bound or the anchor inequality is written first.
+    let q_limit_first = "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+        ON c.ep = j.ep AND j.ts >= c.ts - 30 AND j.ts <= c.ts";
+    let q_anchor_first = "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+        ON c.ep = j.ep AND j.ts <= c.ts AND j.ts >= c.ts - 30";
+    let r_anchor = db.query(q_anchor_first).unwrap().rows;
+    let r_limit = db.query(q_limit_first).unwrap().rows;
+    let expected_back = vec![vec![
+        JsonValue::Int(1000),
+        JsonValue::Int(998),
+        JsonValue::Float(3.0),
+    ]];
+    assert_eq!(r_anchor, expected_back, "anchor-first backward ASOF control");
+    assert_eq!(
+        r_limit, expected_back,
+        "limit-first backward ASOF must match anchor-first (998, not oldest 975)"
+    );
+
+    // Forward window: earliest sample >= c.ts within +30 units -> must return j.ts=1012 (v=4.0)
+    // regardless of condition order.
+    let q_fwd_anchor = "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+        ON c.ep = j.ep AND j.ts >= c.ts AND j.ts <= c.ts + 30";
+    let q_fwd_limit = "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+        ON c.ep = j.ep AND j.ts <= c.ts + 30 AND j.ts >= c.ts";
+    let expected_fwd = vec![vec![
+        JsonValue::Int(1000),
+        JsonValue::Int(1012),
+        JsonValue::Float(4.0),
+    ]];
+    assert_eq!(db.query(q_fwd_anchor).unwrap().rows, expected_fwd);
+    assert_eq!(
+        db.query(q_fwd_limit).unwrap().rows,
+        expected_fwd,
+        "limit-first forward ASOF must match anchor-first"
+    );
+
+    // Ambiguous multi-inequality ON clauses must be rejected cleanly with InvalidArgument.
+    let amb = db.query(
+        "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+         ON c.ep = j.ep AND j.ts >= c.ts - 30 AND j.ts <= c.ts + 30",
+    );
+    assert!(
+        matches!(amb, Err(trajectdb::error::DbError::InvalidArgument(_))),
+        "ambiguous two-offset ASOF ON clause must return InvalidArgument, got {amb:?}"
+    );
+
+    // Two unshifted inequalities are also ambiguous and must be rejected.
+    let amb2 = db.query(
+        "SELECT c.ts, j.ts, j.v FROM cam c ASOF JOIN joints j \
+         ON c.ep = j.ep AND j.ts >= c.ts AND j.ts <= c.ts",
+    );
+    assert!(
+        matches!(amb2, Err(trajectdb::error::DbError::InvalidArgument(_))),
+        "two unshifted ASOF inequalities must return InvalidArgument, got {amb2:?}"
+    );
+
+    // Qualified vs unqualified column references on the same side share the same normalized column set.
+    db.query("CREATE TABLE cam_u (ep String, c_ts Int64) ENGINE = MergeTree ORDER BY (ep, c_ts)")
+        .unwrap();
+    db.query("CREATE TABLE joints_u (ep String, j_ts Int64, v Float64) ENGINE = MergeTree ORDER BY (ep, j_ts)")
+        .unwrap();
+    db.query("INSERT INTO cam_u VALUES ('e1', 1000)").unwrap();
+    db.query("INSERT INTO joints_u VALUES ('e1', 975, 1.0), ('e1', 998, 3.0), ('e1', 1012, 4.0)")
+        .unwrap();
+    let q_mixed_qual = "SELECT cam_u.c_ts, joints_u.j_ts, joints_u.v FROM cam_u ASOF JOIN joints_u \
+         ON cam_u.ep = joints_u.ep AND j_ts >= cam_u.c_ts - 30 AND joints_u.j_ts <= c_ts";
+    assert_eq!(
+        db.query(q_mixed_qual).unwrap().rows,
+        expected_back,
+        "mixed qualified/unqualified column references on the same side must share the same column set"
+    );
+
+    // Unrelated cross-table inequality paired with an offset bound on a different column must
+    // be rejected rather than adopting the unrelated column as the ASOF match key.
+    db.query("CREATE TABLE cam_sz (ep String, ts Int64, sz Int64) ENGINE = MergeTree ORDER BY (ep, ts)")
+        .unwrap();
+    db.query("CREATE TABLE joints_sz (ep String, ts Int64, sz Int64, v Float64) ENGINE = MergeTree ORDER BY (ep, ts)")
+        .unwrap();
+    db.query("INSERT INTO cam_sz VALUES ('e1', 1000, 10)").unwrap();
+    db.query("INSERT INTO joints_sz VALUES ('e1', 980, 12, 1.0), ('e1', 995, 15, 2.0)").unwrap();
+    let unrelated = db.query(
+        "SELECT c.ts, j.ts, j.v FROM cam_sz c ASOF JOIN joints_sz j \
+         ON c.ep = j.ep AND j.sz >= c.sz AND j.ts >= c.ts - 30",
+    );
+    assert!(
+        matches!(unrelated, Err(trajectdb::error::DbError::InvalidArgument(_))),
+        "unrelated inequality paired with offset bound must return InvalidArgument, got {unrelated:?}"
+    );
+
+    // Rolling-upgrade parity: apply level 2 preserves legacy first-inequality order (975)
+    // and written residual evaluation order.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let l2 = db.query(q_limit_first).unwrap().rows;
+        assert_eq!(
+            l2,
+            vec![vec![
+                JsonValue::Int(1000),
+                JsonValue::Int(975),
+                JsonValue::Float(1.0),
+            ]]
+        );
+        let l2_unrel = db
+            .query(
+                "SELECT c.ts, j.ts, j.v FROM cam_sz c ASOF JOIN joints_sz j \
+                 ON c.ep = j.ep AND j.sz >= c.sz AND j.ts >= c.ts - 30",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l2_unrel,
+            vec![vec![
+                JsonValue::Int(1000),
+                JsonValue::Int(980),
+                JsonValue::Float(1.0),
+            ]],
+            "apply level 2 must preserve legacy first-inequality evaluation order"
+        );
+    }
+}
+
+#[test]
+fn asof_join_window_dateadd_unit_keyword_quarters_and_unit_named_columns() {
+    let tmp = TempDir::new("asof_dateadd_quarters_unit_cols");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    // Left table has columns literally named `second` and `day` (and right table also has `second`):
+    // `dateAdd(second, -30, c.ts)` and `dateAdd(day, -1, c.ts)` must treat the unquoted unit
+    // keyword as a calendar unit rather than a table column and match the anchor cleanly!
+    db.query(
+        "CREATE TABLE calls_unit (id Int64, k String, ts DateTime64(9), second Int64, day Int64) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE jobs_unit (k String, ts DateTime64(9), second Int64, tag String) \
+         ENGINE = MergeTree ORDER BY ts",
+    )
+    .unwrap();
+    db.query("INSERT INTO calls_unit VALUES (1, 'a', '2026-06-01 12:01:00', 999, 777)")
+        .unwrap();
+    db.query(
+        "INSERT INTO jobs_unit VALUES
+         ('a', '2026-01-15 00:00:00', 1, 'too_old_quarter'),
+         ('a', '2026-04-15 00:00:00', 2, 'in_quarter'),
+         ('a', '2026-05-31 18:00:00', 3, 'in_day'),
+         ('a', '2026-06-01 12:00:10', 4, 'too_old_sec'),
+         ('a', '2026-06-01 12:00:35', 5, 'in_sec_window_early'),
+         ('a', '2026-06-01 12:00:45', 6, 'in_sec_window'),
+         ('a', '2026-06-01 12:01:20', 7, 'after_call')",
+    )
+    .unwrap();
+
+    // 1a. `dateAdd(second, -30, c.ts)` with left & right tables BOTH having a `second` column:
+    // two rows lie inside the 30s window, and level 3 must anchor on `j.ts <= c.ts` (picking the
+    // latest row `in_sec_window` at 12:00:45).
+    let res_sec = db
+        .query(
+            "SELECT c.id, j.tag FROM calls_unit c ASOF JOIN jobs_unit j \
+             ON c.k = j.k AND j.ts >= dateAdd(second, -30, c.ts) AND j.ts <= c.ts \
+             ORDER BY c.id",
+        )
+        .expect("ASOF JOIN with dateAdd(second, -30, c.ts) must succeed even with `second` columns");
+    assert_eq!(
+        res_sec.rows,
+        vec![vec![JsonValue::Int(1), JsonValue::String("in_sec_window".into())]]
+    );
+
+    // 1b. Direct exercise of `skip_first_unit` in `collect_asof_expr_cols`: a single-inequality
+    // `ASOF JOIN` using `dateAdd(second, -30, c.ts)` when BOTH sides have a `second` column
+    // succeeds at level 3 (because `second` is recognized as the unit keyword rather than a
+    // both-sides column, returning the earliest row >= 12:00:30 = `in_sec_window_early`).
+    let res_single_sec = db
+        .query(
+            "SELECT c.id, j.tag FROM calls_unit c ASOF JOIN jobs_unit j \
+             ON c.k = j.k AND j.ts >= dateAdd(second, -30, c.ts) \
+             ORDER BY c.id",
+        )
+        .expect("single-inequality ASOF JOIN with dateAdd(second, -30, c.ts) must succeed at level 3");
+    assert_eq!(
+        res_single_sec.rows,
+        vec![vec![
+            JsonValue::Int(1),
+            JsonValue::String("in_sec_window_early".into())
+        ]]
+    );
+
+    // 1c. Level-2 parity (`v1.13.2` semantics): under apply level 2, `collect_asof_expr_cols` does
+    // not skip unit-named columns (so the single-inequality query with `second` on both sides is
+    // rejected as lacking a cross-table inequality, matching v1.13.2), and a multi-inequality
+    // window with `dateAdd('second', -30, c.ts)` written first picks the first inequality as the
+    // ASOF match key (returning `in_sec_window_early` instead of `in_sec_window`).
+    {
+        let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let err_l2_single = db
+            .query(
+                "SELECT c.id, j.tag FROM calls_unit c ASOF JOIN jobs_unit j \
+                 ON c.k = j.k AND j.ts >= dateAdd(second, -30, c.ts) \
+                 ORDER BY c.id",
+            )
+            .expect_err("at level 2, bare `second` column on both sides must keep v1.13.2 behavior");
+        assert!(
+            matches!(err_l2_single, trajectdb::error::DbError::QueryParse(_)),
+            "expected QueryParse at level 2, got {err_l2_single:?}"
+        );
+
+        let res_l2_win = db
+            .query(
+                "SELECT c.id, j.tag FROM calls_unit c ASOF JOIN jobs_unit j \
+                 ON c.k = j.k AND j.ts >= dateAdd('second', -30, c.ts) AND j.ts <= c.ts \
+                 ORDER BY c.id",
+            )
+            .expect("level-2 window query with quoted unit must succeed");
+        assert_eq!(
+            res_l2_win.rows,
+            vec![vec![
+                JsonValue::Int(1),
+                JsonValue::String("in_sec_window_early".into())
+            ]],
+            "at level 2, first inequality `j.ts >= dateAdd(...)` must win as ASOF key (v1.13.2 parity)"
+        );
+    }
+
+    // 2. `dateAdd(day, -1, c.ts)` with left table having a `day` column.
+    let res_day = db
+        .query(
+            "SELECT c.id, j.tag FROM calls_unit c ASOF JOIN jobs_unit j \
+             ON c.k = j.k AND j.ts >= dateAdd(day, -1, c.ts) AND j.ts <= c.ts \
+             ORDER BY c.id",
+        )
+        .expect("ASOF JOIN with dateAdd(day, -1, c.ts) must succeed even with `day` column");
+    assert_eq!(
+        res_day.rows,
+        vec![vec![JsonValue::Int(1), JsonValue::String("in_sec_window".into())]]
+    );
+
+    // 3. `addQuarters(c.ts, -1)` and `subtractQuarters(c.ts, 1)` backward windows.
+    db.query("CREATE TABLE calls_q (id Int64, k String, ts DateTime64(9)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE jobs_q (k String, ts DateTime64(9), tag String) ENGINE = MergeTree ORDER BY ts")
+        .unwrap();
+    db.query("INSERT INTO calls_q VALUES (1, 'a', '2026-06-01 00:00:00')")
+        .unwrap();
+    db.query(
+        "INSERT INTO jobs_q VALUES
+         ('a', '2026-01-15 00:00:00', 'older_than_1q'),
+         ('a', '2026-04-01 00:00:00', 'within_1q_early'),
+         ('a', '2026-05-20 00:00:00', 'within_1q_latest'),
+         ('a', '2026-07-10 00:00:00', 'future_within_1q')",
+    )
+    .unwrap();
+
+    let res_add_q = db
+        .query(
+            "SELECT c.id, j.tag FROM calls_q c ASOF JOIN jobs_q j \
+             ON c.k = j.k AND j.ts >= addQuarters(c.ts, -1) AND j.ts <= c.ts",
+        )
+        .expect("ASOF JOIN with addQuarters(c.ts, -1) must succeed");
+    assert_eq!(
+        res_add_q.rows,
+        vec![vec![JsonValue::Int(1), JsonValue::String("within_1q_latest".into())]]
+    );
+
+    let res_sub_q = db
+        .query(
+            "SELECT c.id, j.tag FROM calls_q c ASOF JOIN jobs_q j \
+             ON c.k = j.k AND j.ts >= subtractQuarters(c.ts, 1) AND j.ts <= c.ts",
+        )
+        .expect("ASOF JOIN with subtractQuarters(c.ts, 1) must succeed");
+    assert_eq!(
+        res_sub_q.rows,
+        vec![vec![JsonValue::Int(1), JsonValue::String("within_1q_latest".into())]]
+    );
+
+    let res_fwd_q = db
+        .query(
+            "SELECT c.id, j.tag FROM calls_q c ASOF JOIN jobs_q j \
+             ON c.k = j.k AND j.ts <= addQuarters(c.ts, 1) AND j.ts >= c.ts",
+        )
+        .expect("forward ASOF JOIN with addQuarters(c.ts, 1) must succeed");
+    assert_eq!(
+        res_fwd_q.rows,
+        vec![vec![JsonValue::Int(1), JsonValue::String("future_within_1q".into())]]
+    );
+}
