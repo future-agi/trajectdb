@@ -350,7 +350,9 @@ impl MaterializedViewCatalog {
     ) -> Result<Option<Population<'a>>> {
         Self::validate_definition(&def)?;
         #[cfg(test)]
-        before_serial_lock_hook();
+        if let Some(hook) = BEFORE_SERIAL_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook(self);
+        }
         let serial = self
             .populations
             .serial
@@ -806,23 +808,20 @@ type FoldHook = Box<dyn FnOnce(usize)>;
 type PublishHook = Box<dyn FnOnce()>;
 
 #[cfg(test)]
+type SerialLockHook = Box<dyn FnOnce(&MaterializedViewCatalog)>;
+
+#[cfg(test)]
 thread_local! {
     static FOLD_HOOK: std::cell::RefCell<Option<FoldHook>> = const { std::cell::RefCell::new(None) };
     static PUBLISH_HOOK: std::cell::RefCell<Option<PublishHook>> = const { std::cell::RefCell::new(None) };
-    static BEFORE_SERIAL_LOCK_HOOK: std::cell::RefCell<Option<PublishHook>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_SERIAL_LOCK_HOOK: std::cell::RefCell<Option<SerialLockHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 fn fold_hook(ctx: &QueryExecutionContext) {
     if let Some(hook) = FOLD_HOOK.with(|slot| slot.borrow_mut().take()) {
         hook(ctx.used_bytes.load(AtomicOrdering::Relaxed));
-    }
-}
-
-#[cfg(test)]
-fn before_serial_lock_hook() {
-    if let Some(hook) = BEFORE_SERIAL_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
-        hook();
     }
 }
 
@@ -1968,9 +1967,15 @@ mod tests {
         let (paused_tx, paused_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let (b_at_lock_tx, b_at_lock_rx) = mpsc::channel::<()>();
+        let (b_done_tx, b_done_rx) = mpsc::channel::<()>();
+        let a_released = AtomicBool::new(false);
+        let b_reached_serial_lock = Arc::new(AtomicBool::new(false));
 
-        let b_res = thread::scope(|scope| {
+        let (b_res, b_saw_a_released) = thread::scope(|scope| {
             let db_ref = &db;
+            let a_released_ref = &a_released;
+            let b_reached_for_hook = Arc::clone(&b_reached_serial_lock);
+
             let worker_a = scope.spawn(move || {
                 FOLD_HOOK.with(|slot| {
                     slot.replace(Some(Box::new(move |_| {
@@ -1984,35 +1989,47 @@ mod tests {
             paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(db_ref.mv_catalog().get_mv("m").unwrap().is_none());
 
-            // Deterministically verify that `role_b` has ALREADY passed the upfront SQL owner
-            // check (while `m` still does not exist) and entered `begin_population_at_step`
-            // right before blocking on `populations.serial`. Without the post-lock owner check
-            // inside `begin_population_at_step`, `worker_b` would unconditionally replace `m`!
             let worker_b = scope.spawn(move || {
                 BEFORE_SERIAL_LOCK_HOOK.with(|slot| {
-                    slot.replace(Some(Box::new(move || {
+                    slot.replace(Some(Box::new(move |catalog: &MaterializedViewCatalog| {
+                        assert!(
+                            catalog.get_mv("m").unwrap().is_none(),
+                            "view must not exist yet when role_b enters begin_population_at_step"
+                        );
+                        assert!(
+                            catalog.populations.serial.try_lock().is_err(),
+                            "role_a must still hold populations.serial when role_b arrives"
+                        );
+                        b_reached_for_hook.store(true, AtomicOrdering::Release);
                         b_at_lock_tx.send(()).unwrap();
                     })))
                 });
-                db_ref.query_as_role(sql_b, Some("role_b"))
+                let res = db_ref.query_as_role(sql_b, Some("role_b"));
+                let saw_release = a_released_ref.load(AtomicOrdering::Acquire);
+                let _ = b_done_tx.send(());
+                (res, saw_release)
             });
-            b_at_lock_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("role_b must reach begin_population_at_step before role_a finishes");
+
+            b_at_lock_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(
-                db_ref.mv_catalog().get_mv("m").unwrap().is_none(),
-                "m must still not exist when role_b enters begin_population_at_step"
-            );
-            assert!(
-                db_ref.mv_catalog().populations.serial.try_lock().is_err(),
-                "role_a must still hold populations.serial while role_b waits"
+                b_done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "role_b must remain blocked on populations.serial while role_a holds it"
             );
 
+            a_released.store(true, AtomicOrdering::Release);
             release_tx.send(()).unwrap();
             worker_a.join().unwrap().unwrap();
             worker_b.join().unwrap()
         });
 
+        assert!(
+            b_reached_serial_lock.load(AtomicOrdering::Acquire),
+            "role_b must have entered begin_population_at_step before role_a published"
+        );
+        assert!(
+            b_saw_a_released,
+            "role_b must have waited until role_a released populations.serial"
+        );
         assert!(
             matches!(b_res, Err(DbError::PermissionDenied(_))),
             "role_b's CREATE OR REPLACE POPULATE waiting on serial lock must be denied, got {b_res:?}"

@@ -13584,6 +13584,71 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn test_solid_block_reingest_repairs_quarantined_chunk_with_stale_index_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_solid_reingest_repair_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let payload = b"solid-block repairable payload for bit-rot recovery test 0123456789".repeat(8);
+        // 1. Store the chunk in a solid-block-enabled store (Balanced profile) and seal it.
+        let hash = {
+            let mut store = MerkleDagStore::open(&dir).unwrap();
+            assert!(store.use_solid_blocks(), "test requires solid-block mode");
+            let stored = store.intern_blob(&payload).unwrap();
+            store.sync().unwrap();
+            stored
+        };
+
+        // 2. Flip a byte inside the solid-block payload on disk so the frame CRC fails on reopen.
+        let p1 = pack_path(&dir, 1);
+        let mut raw = fs::read(&p1).unwrap();
+        let last_idx = raw.len() - 1;
+        raw[last_idx] ^= 0xFF;
+        fs::write(&p1, &raw).unwrap();
+
+        // 3. Reopen: the chunk is quarantined. Also verify repair succeeds even when `idx.chunks`
+        //    retains a stale ChunkLocation alongside `idx.corrupted_chunks` (as occurs when an
+        //    earlier indexed frame was bit-rotted or loaded from an index sidecar).
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        assert!(matches!(
+            store.read_handle().read_blob(hash),
+            Err(DbError::Corruption(_))
+        ));
+        {
+            let mut idx = store.index.write().unwrap();
+            assert!(
+                idx.corrupted_chunks.contains_key(&hash),
+                "bit-rotted solid chunk must be quarantined on open"
+            );
+            idx.chunks.insert(
+                hash,
+                ChunkLocation {
+                    pack_id: SOLID_PACK_BIT,
+                    offset: 0,
+                    compressed_len: 0,
+                    raw_len: payload.len() as u32,
+                },
+            );
+        }
+
+        // 4. Re-ingest the exact payload through solid-block staging (`stage_chunk_for_solid`).
+        let repaired = store.intern_blob(&payload).unwrap();
+        assert_eq!(repaired, hash);
+        store.sync().unwrap();
+
+        // Immediate read must succeed with intact bytes.
+        assert_eq!(store.read_handle().read_blob(hash).unwrap(), payload);
+        drop(store);
+
+        // 5. Reopen from disk and confirm the repaired solid copy remains readable durably.
+        let reopened = MerkleDagStore::open(&dir).unwrap();
+        assert_eq!(reopened.read_handle().read_blob(hash).unwrap(), payload);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     struct FaultableObjectStore {
         inner: crate::storage::object_store::InMemoryObjectStore,
         fail_get_once_suffix: Mutex<Option<String>>,
@@ -14135,71 +14200,6 @@ mod tests {
         assert!(helper_checked_l2.load(Ordering::SeqCst));
 
         drop(store);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_solid_block_reingest_repairs_quarantined_chunk_with_stale_index_entry() {
-        let dir = std::env::temp_dir().join(format!(
-            "tdb_solid_reingest_repair_{}",
-            SpanId::new_random().to_hex()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let payload = b"solid-block repairable payload for bit-rot recovery test 0123456789".repeat(8);
-        // 1. Store the chunk in a solid-block-enabled store (Balanced profile) and seal it.
-        let hash = {
-            let mut store = MerkleDagStore::open(&dir).unwrap();
-            assert!(store.use_solid_blocks(), "test requires solid-block mode");
-            let stored = store.intern_blob(&payload).unwrap();
-            store.sync().unwrap();
-            stored
-        };
-
-        // 2. Flip a byte inside the solid-block payload on disk so the frame CRC fails on reopen.
-        let p1 = pack_path(&dir, 1);
-        let mut raw = fs::read(&p1).unwrap();
-        let last_idx = raw.len() - 1;
-        raw[last_idx] ^= 0xFF;
-        fs::write(&p1, &raw).unwrap();
-
-        // 3. Reopen: the chunk is quarantined. Also verify repair succeeds even when `idx.chunks`
-        //    retains a stale ChunkLocation alongside `idx.corrupted_chunks` (as occurs when an
-        //    earlier indexed frame was bit-rotted or loaded from an index sidecar).
-        let mut store = MerkleDagStore::open(&dir).unwrap();
-        assert!(matches!(
-            store.read_handle().read_blob(hash),
-            Err(DbError::Corruption(_))
-        ));
-        {
-            let mut idx = store.index.write().unwrap();
-            assert!(
-                idx.corrupted_chunks.contains_key(&hash),
-                "bit-rotted solid chunk must be quarantined on open"
-            );
-            idx.chunks.insert(
-                hash,
-                ChunkLocation {
-                    pack_id: SOLID_PACK_BIT,
-                    offset: 0,
-                    compressed_len: 0,
-                    raw_len: payload.len() as u32,
-                },
-            );
-        }
-
-        // 4. Re-ingest the exact payload through solid-block staging (`stage_chunk_for_solid`).
-        let repaired = store.intern_blob(&payload).unwrap();
-        assert_eq!(repaired, hash);
-        store.sync().unwrap();
-
-        // Immediate read must succeed with intact bytes.
-        assert_eq!(store.read_handle().read_blob(hash).unwrap(), payload);
-        drop(store);
-
-        // 5. Reopen from disk and confirm the repaired solid copy remains readable durably.
-        let reopened = MerkleDagStore::open(&dir).unwrap();
-        assert_eq!(reopened.read_handle().read_blob(hash).unwrap(), payload);
-        drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
 
