@@ -10021,4 +10021,67 @@ mod branch_clause_quoted_name_tests {
         assert_eq!(branch_of("SELECT * FROM spans BRANCH feature").as_deref(), Some("feature"));
         assert_eq!(branch_of("SELECT * FROM spans").as_deref(), None);
     }
+
+    #[test]
+    fn second_names_match_parser() {
+        let pairs: &[(&str, &str)] = &[
+            ("observations", "spans"),
+            ("tracer_observation_span", "spans"),
+            ("tracer_observation_span_v2", "spans"),
+            ("tracer_trace", "traces"),
+            ("sessions", "conversations"),
+            ("trace_sessions", "conversations"),
+            ("end_users", "users"),
+            ("eval_results", "scores"),
+            ("annotations", "scores"),
+            ("tracer_eval_logger", "scores"),
+            ("tracer_eval_logger_v2", "scores"),
+            ("model_hub_score", "scores"),
+            ("dataset", "datasets"),
+            ("dataset_runs", "experiments"),
+            ("experiment", "experiments"),
+            ("observed_attribute_keys", "attribute_catalog"),
+            ("property_definition_catalog", "attribute_catalog"),
+            ("media", "media_assets"),
+            ("computer_use", "computer_actions"),
+            ("calls", "voice_sessions"),
+            ("streams", "media_tracks"),
+            ("tiers", "storage_tiers"),
+            ("pg_stats", "table_stats"),
+            ("system.query_log", "query_log"),
+        ];
+        for (second, own) in pairs {
+            assert_eq!(
+                crate::engine::own_table_name(second),
+                Some(*own),
+                "own_table_name({second:?}) must map to {own:?}"
+            );
+            assert_eq!(
+                crate::engine::own_table_name(own),
+                None,
+                "own_table_name({own:?}) must be None for own names"
+            );
+            let parsed_second = match parse_query(&format!("SELECT * FROM {second}")).unwrap() {
+                Statement::Select(sel) => sel.from,
+                other => panic!("{second}: expected SELECT, got {other:?}"),
+            };
+            let parsed_own = match parse_query(&format!("SELECT * FROM {own}")).unwrap() {
+                Statement::Select(sel) => sel.from,
+                other => panic!("{own}: expected SELECT, got {other:?}"),
+            };
+            if *second == "system.query_log" {
+                assert_eq!(
+                    parsed_second,
+                    TableRef::MaterializedView("system.query_log".into()),
+                    "system.query_log parses through the system.* qualifier path"
+                );
+                assert_eq!(parsed_own, TableRef::QueryLog);
+            } else {
+                assert_eq!(
+                    parsed_second, parsed_own,
+                    "parser TableRef for {second:?} must match {own:?}"
+                );
+            }
+        }
+    }
 }

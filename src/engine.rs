@@ -15133,7 +15133,7 @@ impl TrajectDb {
                         rdef.role_name
                     )));
                 }
-                for p in inner.eval_lsm.all_policies()? {
+                for p in with_own_names(inner.eval_lsm.all_policies()?) {
                     if p.role_name.eq_ignore_ascii_case(rn)
                         && (p.table_name == "spans" || p.table_name == "*")
                     {
@@ -29274,7 +29274,7 @@ impl TrajectDb {
                 info.can_admin,
                 caller_tenant,
                 info.grants,
-                info.rls_policies,
+                with_own_names(info.rls_policies),
                 Some(Arc::clone(&self.custom_tables)),
             ),
         )))
@@ -33810,7 +33810,7 @@ impl TrajectDb {
                             )));
                         }
                     }
-                    for p in db.eval_lsm.all_policies()? {
+                    for p in with_own_names(db.eval_lsm.all_policies()?) {
                         if p.role_name.eq_ignore_ascii_case(rn) {
                             if p.table_name == "spans" || p.table_name == "*" {
                                 span_pols.push(p.clone());
@@ -34260,7 +34260,7 @@ impl TrajectDb {
                             rdef.role_name
                         )));
                     }
-                    for p in db.eval_lsm.all_policies()? {
+                    for p in with_own_names(db.eval_lsm.all_policies()?) {
                         if p.role_name.eq_ignore_ascii_case(rn)
                             && (p.table_name == "spans" || p.table_name == "*")
                         {
@@ -65066,6 +65066,55 @@ fn select_uses_v111_external_or_rollup(
         }
     }
     false
+}
+
+/// Return the built-in table's own name when `low` (already lower-cased) is one of its second
+/// names accepted by the SQL parser. Returns `None` for own names and unknown names.
+pub(crate) fn own_table_name(low: &str) -> Option<&'static str> {
+    match low {
+        "observations" | "tracer_observation_span" | "tracer_observation_span_v2" => Some("spans"),
+        "tracer_trace" => Some("traces"),
+        "sessions" | "trace_sessions" => Some("conversations"),
+        "end_users" => Some("users"),
+        "eval_results"
+        | "annotations"
+        | "tracer_eval_logger"
+        | "tracer_eval_logger_v2"
+        | "model_hub_score" => Some("scores"),
+        "dataset" => Some("datasets"),
+        "dataset_runs" | "experiment" => Some("experiments"),
+        "observed_attribute_keys" | "property_definition_catalog" => Some("attribute_catalog"),
+        "media" => Some("media_assets"),
+        "computer_use" => Some("computer_actions"),
+        "calls" => Some("voice_sessions"),
+        "streams" => Some("media_tracks"),
+        "tiers" => Some("storage_tiers"),
+        "pg_stats" => Some("table_stats"),
+        "system.query_log" => Some("query_log"),
+        _ => None,
+    }
+}
+
+/// Expand any policy stored under a built-in table's second name with an in-memory copy under
+/// that table's own name, keeping the original policy intact so a custom table sharing that name
+/// remains covered as well. Returns the input unchanged below [`LEVEL_SECOND_NAME_POLICIES`].
+pub(crate) fn with_own_names(mut policies: Vec<RlsPolicy>) -> Vec<RlsPolicy> {
+    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES,
+    ) {
+        return policies;
+    }
+    let extra: Vec<RlsPolicy> = policies
+        .iter()
+        .filter_map(|p| {
+            let own = own_table_name(&p.table_name.to_ascii_lowercase())?;
+            let mut copy = p.clone();
+            copy.table_name = own.to_string();
+            Some(copy)
+        })
+        .collect();
+    policies.extend(extra);
+    policies
 }
 
 pub(crate) fn is_builtin_table_name(low: &str) -> bool {

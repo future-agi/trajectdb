@@ -1509,3 +1509,464 @@ fn replicated_apply_dml_and_mv_match_at_levels_1_and_2() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn second_name_policy_filters_reads() -> trajectdb::Result<()> {
+    use std::collections::BTreeMap;
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+    use trajectdb::model::ids::SpanId;
+    use trajectdb::model::span::Span;
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_second_name_policy_reads_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir))?;
+    let now = trajectdb::model::ids::now_unix_nanos();
+
+    let tid_a = TraceId::new_random();
+    let tid_b = TraceId::new_random();
+    let mut attrs_a = BTreeMap::new();
+    attrs_a.insert("project_id".into(), JsonValue::String("a".into()));
+    let mut attrs_b = BTreeMap::new();
+    attrs_b.insert("project_id".into(), JsonValue::String("b".into()));
+    db.ingest_spans(vec![
+        Span {
+            trace_id: tid_a,
+            span_id: SpanId::new_random(),
+            name: "span_a".into(),
+            start_ns: now,
+            end_ns: now + 10,
+            attributes: attrs_a,
+            ..Span::default()
+        },
+        Span {
+            trace_id: tid_b,
+            span_id: SpanId::new_random(),
+            name: "span_b".into(),
+            start_ns: now,
+            end_ns: now + 10,
+            attributes: attrs_b,
+            ..Span::default()
+        },
+    ])?;
+    db.put_score(EvalScore {
+        score_id: "sc_a".into(),
+        trace_id: tid_a,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.9),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Api,
+        evaluator_version: "1".into(),
+        rationale: r#"{"project_id":"a"}"#.into(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now,
+        version_ns: now,
+    })?;
+    db.put_score(EvalScore {
+        score_id: "sc_b".into(),
+        trace_id: tid_b,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.2),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Api,
+        evaluator_version: "1".into(),
+        rationale: r#"{"project_id":"b"}"#.into(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now,
+        version_ns: now,
+    })?;
+
+    db.query("CREATE ROLE r_obs")?;
+    db.query("GRANT SELECT ON spans TO r_obs")?;
+    db.query("CREATE POLICY p_obs ON observations FOR r_obs USING (project_id = 'a')")?;
+
+    let obs_rows = db
+        .query_as_role(
+            "SELECT project_id, count(*) FROM observations GROUP BY project_id",
+            Some("r_obs"),
+        )?
+        .rows;
+    assert_eq!(
+        obs_rows,
+        vec![vec![JsonValue::String("a".into()), JsonValue::Int(1)]],
+        "policy on observations must filter SELECT FROM observations"
+    );
+    let span_rows = db
+        .query_as_role(
+            "SELECT project_id, count(*) FROM spans GROUP BY project_id",
+            Some("r_obs"),
+        )?
+        .rows;
+    assert_eq!(
+        span_rows,
+        vec![vec![JsonValue::String("a".into()), JsonValue::Int(1)]],
+        "policy on observations must filter SELECT FROM spans"
+    );
+
+    db.query("CREATE ROLE r_ann")?;
+    db.query("GRANT SELECT ON scores TO r_ann")?;
+    db.query("CREATE POLICY p_ann ON annotations FOR r_ann USING (project_id = 'a')")?;
+    let score_rows = db
+        .query_as_role("SELECT score_id FROM scores ORDER BY score_id", Some("r_ann"))?
+        .rows;
+    assert_eq!(
+        score_rows,
+        vec![vec![JsonValue::String("sc_a".into())]],
+        "policy on annotations must filter SELECT FROM scores"
+    );
+    let ann_rows = db
+        .query_as_role(
+            "SELECT score_id FROM annotations ORDER BY score_id",
+            Some("r_ann"),
+        )?
+        .rows;
+    assert_eq!(
+        ann_rows,
+        vec![vec![JsonValue::String("sc_a".into())]],
+        "policy on annotations must filter SELECT FROM annotations"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn second_names_match_own_names() -> trajectdb::Result<()> {
+    use std::collections::BTreeMap;
+    use trajectdb::model::eval::{DatasetSnapshot, EvalScore, Experiment, ScoreSource};
+    use trajectdb::model::ids::{SpanId, now_unix_nanos};
+    use trajectdb::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
+    use trajectdb::query::dag_algebra::FactorizedMerkleDag;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_second_names_match_own_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let now = now_unix_nanos();
+
+    let tid_a = TraceId::new_random();
+    let tid_b = TraceId::new_random();
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir))?;
+
+        let mut attrs_a = BTreeMap::new();
+        attrs_a.insert("project_id".into(), JsonValue::String("a".into()));
+        attrs_a.insert("user_id".into(), JsonValue::String("user_a".into()));
+        attrs_a.insert("session_id".into(), JsonValue::String("sess_a".into()));
+        attrs_a.insert("env".into(), JsonValue::String("prod_a".into()));
+
+        let mut attrs_b = BTreeMap::new();
+        attrs_b.insert("project_id".into(), JsonValue::String("b".into()));
+        attrs_b.insert("user_id".into(), JsonValue::String("user_b".into()));
+        attrs_b.insert("session_id".into(), JsonValue::String("sess_b".into()));
+        attrs_b.insert("env".into(), JsonValue::String("prod_b".into()));
+
+        db.query(
+            "CREATE MATERIALIZED VIEW inc_spans_proj ENGINE = SummingMergeTree ORDER BY (project_id) AS SELECT project_id, count() AS cnt FROM spans GROUP BY project_id",
+        )?;
+
+        db.ingest_spans(vec![
+            Span {
+                trace_id: tid_a,
+                span_id: SpanId::new_random(),
+                name: "span_a".into(),
+                session_id: "sess_a".into(),
+                conversation_id: "sess_a".into(),
+                user_id: "user_a".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Error,
+                start_ns: now,
+                end_ns: now + 100,
+                model: "gpt-4".into(),
+                output_text: "timeout connecting to upstream service a".into(),
+                input_messages: vec![ChatMessage::new("user", "prompt alpha")],
+                attributes: attrs_a,
+                ..Span::default()
+            },
+            Span {
+                trace_id: tid_b,
+                span_id: SpanId::new_random(),
+                name: "span_b".into(),
+                session_id: "sess_b".into(),
+                conversation_id: "sess_b".into(),
+                user_id: "user_b".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Error,
+                start_ns: now + 200,
+                end_ns: now + 300,
+                model: "gpt-4".into(),
+                output_text: "memory limit exceeded in worker b".into(),
+                input_messages: vec![ChatMessage::new("user", "prompt beta")],
+                attributes: attrs_b,
+                ..Span::default()
+            },
+        ])?;
+
+        for (sid, tid, proj) in [("sc_a", tid_a, "a"), ("sc_b", tid_b, "b")] {
+            db.put_score(EvalScore {
+                score_id: sid.into(),
+                trace_id: tid,
+                span_id: None,
+                name: "quality".into(),
+                value_num: Some(0.9),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Api,
+                evaluator_version: "1".into(),
+                rationale: format!(r#"{{"project_id":"{proj}"}}"#),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: now,
+                version_ns: now,
+            })?;
+        }
+
+        for ds_name in ["ds_a", "ds_b"] {
+            db.put_dataset(DatasetSnapshot {
+                name: ds_name.into(),
+                version: 0,
+                parent_version: None,
+                description: format!("dataset {ds_name}"),
+                created_ns: now,
+                items: Vec::new(),
+            })?;
+        }
+
+        for (eid, ename, ds) in [("exp_a", "run_a", "ds_a"), ("exp_b", "run_b", "ds_b")] {
+            db.put_experiment(Experiment {
+                experiment_id: eid.into(),
+                name: ename.into(),
+                dataset_name: ds.into(),
+                dataset_version: 1,
+                agent_name: "agent".into(),
+                agent_version: "1".into(),
+                model: "gpt-4".into(),
+                prompt_hash: "h1".into(),
+                config: BTreeMap::new(),
+                created_ns: now,
+            })?;
+        }
+
+        // Snapshot MV and live view over spans (incremental MV was created before ingest).
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_spans_proj AS SELECT project_id, count(*) AS cnt FROM spans GROUP BY project_id",
+        )?;
+        db.query("CREATE VIEW lv_spans_proj AS SELECT project_id, name FROM spans")?;
+
+        // Every (second_name, own_name, filter_col, filter_val, select_cols, expect_nonempty).
+        let pairs: &[(&str, &str, &str, &str, &str, bool)] = &[
+            ("observations", "spans", "project_id", "a", "project_id, name", true),
+            ("tracer_observation_span", "spans", "project_id", "a", "project_id, name", true),
+            ("tracer_observation_span_v2", "spans", "project_id", "a", "project_id, name", true),
+            ("tracer_trace", "traces", "project_id", "a", "project_id", true),
+            ("sessions", "conversations", "session_id", "sess_a", "session_id", true),
+            ("trace_sessions", "conversations", "session_id", "sess_a", "session_id", true),
+            ("end_users", "users", "user_id", "user_a", "user_id", true),
+            ("eval_results", "scores", "project_id", "a", "score_id", true),
+            ("annotations", "scores", "project_id", "a", "score_id", true),
+            ("tracer_eval_logger", "scores", "project_id", "a", "score_id", true),
+            ("tracer_eval_logger_v2", "scores", "project_id", "a", "score_id", true),
+            ("model_hub_score", "scores", "project_id", "a", "score_id", true),
+            ("dataset", "datasets", "name", "ds_a", "name", true),
+            ("dataset_runs", "experiments", "experiment_id", "exp_a", "experiment_id", true),
+            ("experiment", "experiments", "experiment_id", "exp_a", "experiment_id", true),
+            ("observed_attribute_keys", "attribute_catalog", "key", "project_id", "key", false),
+            ("property_definition_catalog", "attribute_catalog", "key", "project_id", "key", false),
+            ("media", "media_assets", "mime_type", "image/png", "asset_id", false),
+            ("computer_use", "computer_actions", "action_type", "click", "action_id", false),
+            ("calls", "voice_sessions", "session_id", "sess_a", "session_id", false),
+            ("streams", "media_tracks", "track_id", "t_a", "track_id", false),
+            ("tiers", "storage_tiers", "tier", "hot", "tier", false),
+            ("pg_stats", "table_stats", "table_name", "spans", "table_name", false),
+            ("system.query_log", "query_log", "status", "ok", "status", false),
+        ];
+
+        for (idx, (second, own, col, val, cols, expect_nonempty)) in pairs.iter().enumerate() {
+            let r_own = format!("r_own_{idx}");
+            let r_sec = format!("r_sec_{idx}");
+            for r in [&r_own, &r_sec] {
+                db.query(&format!("CREATE ROLE {r}"))?;
+                db.query(&format!("GRANT SELECT ON {own} TO {r}"))?;
+                if *own == "spans" {
+                    db.query(&format!("GRANT SELECT ON mv_spans_proj TO {r}"))?;
+                    db.query(&format!("GRANT SELECT ON inc_spans_proj TO {r}"))?;
+                    db.query(&format!("GRANT SELECT ON lv_spans_proj TO {r}"))?;
+                }
+                if *own == "conversations" {
+                    db.query(&format!("GRANT SELECT ON spans TO {r}"))?;
+                }
+
+            }
+            db.query(&format!(
+                "CREATE POLICY p_own_{idx} ON {own} FOR {r_own} USING ({col} = '{val}')"
+            ))?;
+            if *second == "system.query_log" {
+                db.create_policy(trajectdb::security::RlsPolicy {
+                    policy_name: format!("p_sec_{idx}"),
+                    table_name: (*second).to_string(),
+                    role_name: r_sec.clone(),
+                    filter_column: (*col).to_string(),
+                    filter_value: (*val).to_string(),
+                    created_ns: now,
+                })?;
+            } else {
+                db.query(&format!(
+                    "CREATE POLICY p_sec_{idx} ON {second} FOR {r_sec} USING ({col} = '{val}')"
+                ))?;
+            }
+
+            // 1. Rows from own name and second name match identically.
+            let q_own = format!("SELECT {cols} FROM {own} ORDER BY 1");
+            let q_sec = format!("SELECT {cols} FROM {second} ORDER BY 1");
+            let rows_own_a = db.query_as_role(&q_own, Some(&r_own))?.rows;
+            let rows_sec_a = db.query_as_role(&q_own, Some(&r_sec))?.rows;
+            assert_eq!(
+                rows_sec_a, rows_own_a,
+                "SELECT FROM {own} must match for policy on {second} vs {own}"
+            );
+            if *second != "system.query_log" {
+                let rows_own_b = db.query_as_role(&q_sec, Some(&r_own))?.rows;
+                let rows_sec_b = db.query_as_role(&q_sec, Some(&r_sec))?.rows;
+                assert_eq!(
+                    rows_sec_b, rows_own_b,
+                    "SELECT FROM {second} must match for policy on {second} vs {own}"
+                );
+            }
+            if *expect_nonempty {
+                assert_eq!(
+                    rows_sec_a.len(),
+                    1,
+                    "expected 1 filtered row for ({second} -> {own}), got {rows_sec_a:?}"
+                );
+            }
+
+            // 2. EXPLAIN matches identically.
+            let exp_sql = format!("EXPLAIN SELECT {cols} FROM {own}");
+            let exp_own = db.query_as_role(&exp_sql, Some(&r_own))?.rows;
+            let exp_sec = db.query_as_role(&exp_sql, Some(&r_sec))?.rows;
+            assert_eq!(
+                exp_sec, exp_own,
+                "EXPLAIN on {own} must match for policy on {second} vs {own}"
+            );
+
+            // 3. Views, autocomplete, clustering, and Merkle DAG for spans pairs.
+            if *own == "spans" {
+                for vq in [
+                    "SELECT project_id, cnt FROM mv_spans_proj ORDER BY project_id",
+                    "SELECT project_id, cnt FROM inc_spans_proj ORDER BY project_id",
+                    "SELECT project_id, name FROM lv_spans_proj ORDER BY name",
+                ] {
+                    let v_own = db.query_as_role(vq, Some(&r_own))?.rows;
+                    let v_sec = db.query_as_role(vq, Some(&r_sec))?.rows;
+                    assert_eq!(
+                        v_sec, v_own,
+                        "view query `{vq}` must match for policy on {second} vs {own}"
+                    );
+                    assert_eq!(v_sec.len(), 1, "view query `{vq}` must filter to 1 project");
+                }
+
+                let ac_own = db.autocomplete_attribute_values("project_id", "", 10, Some(&r_own))?;
+                let ac_sec = db.autocomplete_attribute_values("project_id", "", 10, Some(&r_sec))?;
+                assert_eq!(ac_sec, ac_own, "autocomplete must match for {second} vs {own}");
+                assert_eq!(ac_sec, vec!["a".to_string()]);
+
+                let cl_own = db.cluster_entities("spans", 2, None, None, Some(&r_own))?;
+                let cl_sec = db.cluster_entities("spans", 2, None, None, Some(&r_sec))?;
+                let cnt_own: usize = cl_own.iter().map(|c| c.count).sum();
+                let cnt_sec: usize = cl_sec.iter().map(|c| c.count).sum();
+                assert_eq!(cnt_sec, cnt_own, "clustering span count must match for {second}");
+                assert_eq!(cnt_sec, 1, "clustering must see only project a for {second}");
+
+                let dag_own = FactorizedMerkleDag::from_db_with_role(&db, None, Some(&r_own))?;
+                let dag_sec = FactorizedMerkleDag::from_db_with_role(&db, None, Some(&r_sec))?;
+                assert_eq!(
+                    dag_sec.trajectory_count(),
+                    dag_own.trajectory_count(),
+                    "Merkle trajectory count must match for {second}"
+                );
+                assert_eq!(
+                    dag_sec.node_count(),
+                    dag_own.node_count(),
+                    "Merkle node count must match for {second}"
+                );
+                assert_eq!(dag_sec.trajectory_count(), 1);
+            }
+
+            if *own == "conversations" {
+                let cl_own = db.cluster_entities("conversations", 2, None, None, Some(&r_own))?;
+                let cl_sec = db.cluster_entities("conversations", 2, None, None, Some(&r_sec))?;
+                let cnt_own: usize = cl_own.iter().map(|c| c.count).sum();
+                let cnt_sec: usize = cl_sec.iter().map(|c| c.count).sum();
+                assert_eq!(cnt_sec, cnt_own, "conversation clustering must match for {second}");
+                assert_eq!(cnt_sec, 1);
+            }
+        }
+
+        // Guard: creating a custom table named `eval_results` never lifts the `eval_results`
+        // policy from built-in `scores`, and the policy covers both tables.
+        db.query(
+            "CREATE TABLE eval_results (id UInt64, project_id String) ENGINE = MergeTree() ORDER BY id",
+        )?;
+        db.query("INSERT INTO eval_results VALUES (1, 'a'), (2, 'b')")?;
+        db.query("GRANT SELECT ON eval_results TO r_sec_7")?;
+        let scores_after_custom = db
+            .query_as_role("SELECT score_id FROM scores ORDER BY score_id", Some("r_sec_7"))?
+            .rows;
+        assert_eq!(
+            scores_after_custom,
+            vec![vec![JsonValue::String("sc_a".into())]],
+            "custom table `eval_results` must not lift policy from built-in `scores`"
+        );
+        let custom_rows = db
+            .query_as_role("SELECT id FROM eval_results ORDER BY id", Some("r_sec_7"))?
+            .rows;
+        assert_eq!(
+            custom_rows,
+            vec![vec![JsonValue::Int(1)]],
+            "policy on `eval_results` must also filter custom table `eval_results`"
+        );
+    }
+
+    // Reopen from disk and verify stored second-name policies keep matching own-name policies.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir))?;
+        for (idx, own, col_expr) in [
+            (0usize, "spans", "project_id, name"),
+            (3usize, "traces", "project_id"),
+            (5usize, "conversations", "session_id"),
+            (6usize, "users", "user_id"),
+            (8usize, "scores", "score_id"),
+        ] {
+            let r_own = format!("r_own_{idx}");
+            let r_sec = format!("r_sec_{idx}");
+            let q = format!("SELECT {col_expr} FROM {own} ORDER BY 1");
+            let a = db.query_as_role(&q, Some(&r_own))?.rows;
+            let b = db.query_as_role(&q, Some(&r_sec))?.rows;
+            assert_eq!(b, a, "reopened SELECT on {own} must match for {r_sec} vs {r_own}");
+            assert_eq!(b.len(), 1);
+            let exp = format!("EXPLAIN SELECT {col_expr} FROM {own}");
+            assert_eq!(
+                db.query_as_role(&exp, Some(&r_sec))?.rows,
+                db.query_as_role(&exp, Some(&r_own))?.rows,
+                "reopened EXPLAIN on {own} must match"
+            );
+        }
+        assert_eq!(
+            db.query_as_role("SELECT score_id FROM scores ORDER BY score_id", Some("r_sec_7"))?.rows,
+            vec![vec![JsonValue::String("sc_a".into())]],
+            "reopened scores must stay filtered with custom `eval_results` present"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

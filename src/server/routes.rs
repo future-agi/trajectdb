@@ -7448,9 +7448,11 @@ fn principal_media_rls_scoped(
         return Err((500, "database lock poisoned".into()));
     };
     // The same policy set the SQL scan reads: stored policies and session-only ones.
-    let policies = guard
-        .policies_for_role_effective(role_name)
-        .map_err(|e| (e.http_status(), e.to_string()))?;
+    let policies = crate::engine::with_own_names(
+        guard
+            .policies_for_role_effective(role_name)
+            .map_err(|e| (e.http_status(), e.to_string()))?,
+    );
     Ok(policies
         .iter()
         .any(|p| crate::query::executor::policy_scopes_media_track_stats(p, role_name)))
