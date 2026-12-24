@@ -1049,24 +1049,26 @@ impl Snapshot {
 
         let count = k.saturating_mul(8).max(64).min(ivf.len() as usize);
         qctx.reserve_memory(count.saturating_mul(128))?;
-        let (mut hits, _) = ivf.search_with_prefilter_stats(
+        let (mut hits, _) = ivf.search_with_prefilter_stats_budgeted(
             qvec,
             count,
             0,
             tenant_eq,
             allowed_ids.as_ref(),
             4,
+            Some(qctx),
         )?;
         // If `.tivf` was built with empty or differently-keyed tenant tags while `allowed_ids`
         // already enforces the predicate/RLS filter, retry without the inline tenant hash.
         if hits.len() < k && tenant_eq.is_some() && allowed_ids.is_some() {
-            let (retry_hits, _) = ivf.search_with_prefilter_stats(
+            let (retry_hits, _) = ivf.search_with_prefilter_stats_budgeted(
                 qvec,
                 count,
                 0,
                 None,
                 allowed_ids.as_ref(),
                 4,
+                Some(qctx),
             )?;
             if retry_hits.len() > hits.len() {
                 hits = retry_hits;
@@ -1257,10 +1259,21 @@ impl Snapshot {
                     ok
                 };
                 if visible {
-                    let old = acc.prefix_dfs.len();
-                    accumulate(p, acc, &sp);
-                    acc.matches.clear();
-                    qctx.reserve_memory((acc.prefix_dfs.len() - old) * 96)?;
+                    let retained = if let Some(col) = &column {
+                        let text = span_bm25_column_text(&sp, col, extensions);
+                        p.accumulate_document_stats(acc, &[text.as_ref()], &[])
+                    } else {
+                        accumulate_span_bm25_stats(
+                            p,
+                            acc,
+                            &sp,
+                            linked_map.get(&(sp.trace_id, sp.span_id)),
+                            &mut Vec::new(),
+                        )
+                    };
+                    if retained > 0 {
+                        qctx.reserve_memory(retained)?;
+                    }
                 }
                 qctx.release_memory(bytes);
                 Ok(())

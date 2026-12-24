@@ -1323,6 +1323,13 @@ pub struct CoordinatorState {
     /// concurrent queries wait for one lookup instead of each probing the replicas.
     reader_commit_index_probes: Mutex<HashMap<u32, Arc<Mutex<()>>>>,
     broadcast_dimension_tables: HashSet<String>,
+    /// Bounded TTL cache of registered lake external table names refreshed from healthy shards
+    /// and invalidated/updated on lake external-table registration/removal.
+    external_lake_tables_cache: Mutex<Option<(HashSet<String>, Instant)>>,
+    /// Locally observed lake external table names registered through this coordinator so
+    /// RBAC-scoped readers always resolve them as single-shard reference sources even if they
+    /// lack permission on `GET /api/v1/lake/external-tables`.
+    known_external_lake_tables: RwLock<HashSet<String>>,
     rebalancer_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     automatic_split: Option<Arc<AutomaticSplit>>,
     oidc_settings_apply: Option<CoordinatorOidcApply>,
@@ -1505,6 +1512,9 @@ impl CoordinatorState {
         self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut c) = self.query_cache.write() {
             c.clear();
+        }
+        if let Ok(mut lc) = self.external_lake_tables_cache.lock() {
+            *lc = None;
         }
     }
 
@@ -3681,6 +3691,8 @@ pub fn spawn_coordinator_with_config(
         reader_commit_index_cache: Mutex::new(HashMap::new()),
         reader_commit_index_probes: Mutex::new(HashMap::new()),
         broadcast_dimension_tables: cfg.broadcast_dimension_tables,
+        external_lake_tables_cache: Mutex::new(None),
+        known_external_lake_tables: RwLock::new(HashSet::new()),
         rebalancer_metrics: cfg.rebalancer_metrics,
         automatic_split: cfg.automatic_split,
         oidc_settings_apply: cfg.oidc_settings_apply,
@@ -5016,6 +5028,243 @@ struct ShardReadRoutePolicy {
     use_readers: bool,
     allow_writer_fallback: bool,
     reader_staleness_bound_ms: u64,
+}
+
+fn select_mentions_named_table(sel: &crate::query::ast::SelectStmt, depth: usize) -> bool {
+    use crate::query::ast::TableRef;
+    if depth > 16 {
+        return false;
+    }
+    let check_ref = |tref: &TableRef| -> bool {
+        match tref {
+            TableRef::MaterializedView(n) => {
+                let low = n.to_ascii_lowercase();
+                low != "__dual__" && !low.starts_with("system.")
+            }
+            TableRef::Subquery(sub) => select_mentions_named_table(sub, depth + 1),
+            _ => false,
+        }
+    };
+    if check_ref(&sel.from) {
+        return true;
+    }
+    if sel.joins.iter().any(|j| check_ref(&j.table)) {
+        return true;
+    }
+    if sel
+        .ctes
+        .iter()
+        .any(|c| select_mentions_named_table(&c.query, depth + 1))
+    {
+        return true;
+    }
+    sel.set_ops
+        .iter()
+        .any(|(_, s)| select_mentions_named_table(s, depth + 1))
+}
+
+const EXTERNAL_LAKE_TABLES_CACHE_TTL: Duration = Duration::from_secs(5);
+
+fn note_external_lake_table_mutation(
+    state: &CoordinatorState,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) {
+    let norm = path.trim_end_matches('/');
+    if method.eq_ignore_ascii_case("POST") && norm == "/api/v1/lake/external-tables" {
+        if let Ok(s) = std::str::from_utf8(body)
+            && let Ok(v) = json::parse(s)
+            && let Some(name) = v.get("name").and_then(|n| n.as_str())
+        {
+            let low = name.trim().to_ascii_lowercase();
+            if !low.is_empty()
+                && let Ok(mut g) = state.known_external_lake_tables.write()
+            {
+                g.insert(low);
+            }
+        }
+        if let Ok(mut c) = state.external_lake_tables_cache.lock() {
+            *c = None;
+        }
+    } else if method.eq_ignore_ascii_case("DELETE")
+        && let Some(raw_name) = norm.strip_prefix("/api/v1/lake/external-tables/")
+    {
+        let low = crate::server::routes::url_decode_path_segment(raw_name)
+            .trim()
+            .to_ascii_lowercase();
+        if !low.is_empty()
+            && let Ok(mut g) = state.known_external_lake_tables.write()
+        {
+            g.remove(&low);
+        }
+        if let Ok(mut c) = state.external_lake_tables_cache.lock() {
+            *c = None;
+        }
+    }
+}
+
+fn fetch_registered_lake_external_tables(
+    state: &CoordinatorState,
+    shards: &[(u32, Vec<String>)],
+    fwd_hdrs: &[(String, String)],
+    route_policy: ShardReadRoutePolicy,
+) -> HashSet<String> {
+    let mut out: HashSet<String> = state
+        .known_external_lake_tables
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    if let Ok(guard) = state.external_lake_tables_cache.lock()
+        && let Some((ref cached, fetched_at)) = *guard
+        && fetched_at.elapsed() < EXTERNAL_LAKE_TABLES_CACHE_TTL
+    {
+        out.extend(cached.iter().cloned());
+        return out;
+    }
+
+    // Probe healthy shards in order so a down shard 0 or caller 403 does not drop known tables.
+    let mut fetched_set: Option<HashSet<String>> = None;
+    for (shard_id, shard_eps) in shards {
+        if let Ok((200, resp_bytes)) = dispatch_shard_read_with_policy(
+            state,
+            *shard_id,
+            shard_eps,
+            "GET",
+            "/api/v1/lake/external-tables",
+            &[],
+            fwd_hdrs,
+            "lake_external_tables",
+            route_policy.use_readers,
+            route_policy.allow_writer_fallback,
+            route_policy.reader_staleness_bound_ms,
+            1024 * 1024,
+            None,
+            None,
+            None,
+        ) && let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
+            && let Ok(v) = json::parse(resp_str)
+            && let Some(arr) = v.get("tables").and_then(|t| t.as_array())
+        {
+            let mut set = HashSet::with_capacity(arr.len());
+            for item in arr {
+                if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+                    let low = name.trim().to_ascii_lowercase();
+                    if !low.is_empty() {
+                        set.insert(low);
+                    }
+                }
+            }
+            fetched_set = Some(set);
+            break;
+        }
+    }
+
+    if let Some(fresh) = fetched_set {
+        if let Ok(mut g) = state.known_external_lake_tables.write() {
+            g.extend(fresh.iter().cloned());
+        }
+        out.extend(fresh.iter().cloned());
+        if let Ok(mut guard) = state.external_lake_tables_cache.lock() {
+            *guard = Some((fresh, Instant::now()));
+        }
+    }
+    out
+}
+
+fn select_reads_only_reference_sources(
+    sel: &crate::query::ast::SelectStmt,
+    broadcast_dims: &HashSet<String>,
+    external_lake_tables: &HashSet<String>,
+    outer_ctes: &HashSet<String>,
+    depth: usize,
+) -> bool {
+    use crate::query::ast::TableRef;
+    if depth > 16 || select_has_any_subquery(sel) {
+        return false;
+    }
+    let mut ctes = outer_ctes.clone();
+    for cte in &sel.ctes {
+        if !select_reads_only_reference_sources(
+            &cte.query,
+            broadcast_dims,
+            external_lake_tables,
+            &ctes,
+            depth + 1,
+        ) {
+            return false;
+        }
+        ctes.insert(cte.name.to_ascii_lowercase());
+    }
+    let is_ref_source = |tref: &TableRef, raw_name: Option<&str>| -> bool {
+        let bare_raw = raw_name.map(|raw| {
+            raw.rsplit('.')
+                .next()
+                .unwrap_or(raw)
+                .trim_matches(|c| c == '`' || c == '"')
+                .trim()
+                .to_ascii_lowercase()
+        });
+        match tref {
+            TableRef::Experiments
+            | TableRef::ExperimentNamed { .. }
+            | TableRef::Generations
+            | TableRef::ExternalParquet { .. }
+            | TableRef::ExternalIceberg { .. } => true,
+            TableRef::Subquery(sub) => select_reads_only_reference_sources(
+                sub,
+                broadcast_dims,
+                external_lake_tables,
+                &ctes,
+                depth + 1,
+            ),
+            TableRef::MaterializedView(n) => {
+                let bare = n
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(n)
+                    .trim_matches(|c| c == '`' || c == '"')
+                    .trim()
+                    .to_ascii_lowercase();
+                // Do NOT treat `__dual__` or `system.*` as reference tables here; tableless and
+                // `system.*` queries (including CTEs over `system.*`) are governed exclusively by
+                // `is_single_shard_metadata_sql` and the node-metadata refusal guard.
+                if bare == "__dual__" || n.to_ascii_lowercase().starts_with("system.") {
+                    return false;
+                }
+                ctes.contains(&bare)
+                    || broadcast_dims.contains(&bare)
+                    || external_lake_tables.contains(&bare)
+                    || bare_raw
+                        .as_deref()
+                        .is_some_and(|b| broadcast_dims.contains(b) || external_lake_tables.contains(b))
+            }
+            _ => bare_raw
+                .as_deref()
+                .is_some_and(|b| broadcast_dims.contains(b)),
+        }
+    };
+    if !is_ref_source(&sel.from, sel.from_raw_name.as_deref()) {
+        return false;
+    }
+    for j in &sel.joins {
+        if !is_ref_source(&j.table, j.table_raw_name.as_deref()) {
+            return false;
+        }
+    }
+    for (_, rhs) in &sel.set_ops {
+        if !select_reads_only_reference_sources(
+            rhs,
+            broadcast_dims,
+            external_lake_tables,
+            &ctes,
+            depth + 1,
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 fn shard_has_physical_custom_table(
@@ -12471,6 +12720,7 @@ fn broadcast_write_all_shards(
         }
     }
     state.routed_writes.fetch_add(1, Ordering::Relaxed);
+    note_external_lake_table_mutation(state, &req.method, &req.path, &req.body);
     if let Some((status, resp_body)) = first_ok {
         HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body)
     } else {
@@ -15327,11 +15577,15 @@ fn select_is_tableless_source(sel: &crate::query::ast::SelectStmt) -> bool {
         && sel.set_ops.is_empty()
 }
 
-/// A SELECT that reads a node-local `system.*` table.
+/// A SELECT that reads a node-local `system.*` table (directly or inside a CTE).
 fn select_is_system_table_source(sel: &crate::query::ast::SelectStmt) -> bool {
     sel.from_raw_name
         .as_deref()
         .is_some_and(|raw| raw.to_ascii_lowercase().starts_with("system."))
+        || sel
+            .ctes
+            .iter()
+            .any(|cte| select_is_system_table_source(&cte.query))
 }
 
 /// A subquery that reads only node-local metadata: the tableless `__dual__` row, or one
@@ -15477,6 +15731,7 @@ fn expr_subqueries_read_only_metadata(e: &crate::query::ast::Expr) -> bool {
                 })
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -16484,6 +16739,7 @@ fn cast_target_in_expr(e: &crate::query::ast::Expr, depth: usize) -> Option<Stri
                     .and_then(|x| cast_target_in_expr(x, next))
             }),
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -17235,43 +17491,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         })
         .unwrap_or_else(|| "all".to_string());
 
-    // Direct `SELECT` against a broadcast-replicated dimension table (e.g. `end_users`,
-    // `trace_sessions`) with no JOINs reads from a single shard so rows are NEVER duplicated N×!
-    let is_broadcast_dim_single_read = parsed_select.as_ref().is_some_and(|sel| {
-        if !sel.joins.is_empty() || state.broadcast_dimension_tables.is_empty() {
-            return false;
-        }
-        let raw_match = sel.from_raw_name.as_deref().is_some_and(|raw| {
-            let bare = raw
-                .rsplit('.')
-                .next()
-                .unwrap_or(raw)
-                .trim_matches(|c| c == '`' || c == '"')
-                .to_ascii_lowercase();
-            state.broadcast_dimension_tables.contains(&bare)
-        });
-        let mv_match = match &sel.from {
-            crate::query::ast::TableRef::MaterializedView(n) => {
-                let bare = n
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(n)
-                    .trim_matches(|c| c == '`' || c == '"')
-                    .to_ascii_lowercase();
-                state.broadcast_dimension_tables.contains(&bare)
-            }
-            _ => false,
-        };
-        raw_match || mv_match
-    });
-
     let (_read_guard, mut shards, exclude_by_shard) =
         state.enter_read_ring_and_exclusions(ast_pinned_tid.as_deref())?;
     if shards.is_empty() {
         return Err((503, "coordinator has no shards configured".into()));
-    }
-    if (single_shard_meta || is_broadcast_dim_single_read) && shards.len() > 1 {
-        shards.truncate(1);
     }
     let (use_readers, allow_writer_fallback) =
         resolve_read_split_mode(state, is_read_only_select, fwd_hdrs);
@@ -17291,6 +17514,38 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         allow_writer_fallback,
         reader_staleness_bound_ms,
     };
+
+    // Resolve registered lake external tables from shard 0 only when the query names a non-built-in
+    // table across multiple shards, so lake external tables are treated as single-shard reference sources.
+    let external_lake_tables = if shards.len() > 1
+        && !single_shard_meta
+        && parsed_select
+            .as_ref()
+            .is_some_and(|sel| select_mentions_named_table(sel, 0))
+    {
+        fetch_registered_lake_external_tables(state, &shards, fwd_hdrs, route_policy)
+    } else {
+        HashSet::new()
+    };
+
+    // Single-shard read when every table referenced by the SELECT is held in full on every shard:
+    // broadcast dimension tables, built-in reference tables (`experiments`, `generations`),
+    // external lake table functions (`parquet()`, `iceberg()`), and registered lake external tables.
+    let is_reference_single_read = parsed_select.as_ref().is_some_and(|sel| {
+        !select_is_tableless_source(sel)
+            && !select_is_system_table_source(sel)
+            && select_reads_only_reference_sources(
+                sel,
+                &state.broadcast_dimension_tables,
+                &external_lake_tables,
+                &HashSet::new(),
+                0,
+            )
+    });
+
+    if (single_shard_meta || is_reference_single_read) && shards.len() > 1 {
+        shards.truncate(1);
+    }
 
     if shards.len() > 1 {
         // A routable `SHOW TREE` was already pinned to one shard above; anything left here
@@ -17398,13 +17653,15 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                                 .min(state.max_fanin_bytes)
                                 .max(16 * 1024)
                         });
+                let mut shuffle_broadcast_dims = state.broadcast_dimension_tables.clone();
+                shuffle_broadcast_dims.extend(external_lake_tables.iter().cloned());
                 let exchange = ShuffleExchange::new(shard_eps)
                     .with_mtls_client(state.effective_client_tls().cloned())
                     .with_max_fanin_bytes(state.max_fanin_bytes)
                     .with_spill_dir(Some(spill_dir))
                     .with_spill_budget_bytes(spill_budget)
                     .with_spill_key_ring(state.spill_key_ring.clone())
-                    .with_broadcast_dimension_tables(state.broadcast_dimension_tables.clone())
+                    .with_broadcast_dimension_tables(shuffle_broadcast_dims)
                     .with_per_shard_exclude_headers(per_shard_exclude)
                     .with_fwd_headers(fwd_hdrs.to_vec());
                 let shuffle_fetcher = |shard_idx: usize,
@@ -17603,10 +17860,9 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         let mut extras: Vec<String> = Vec::new();
         let mut extra_expr_aliases: Vec<(String, String)> = Vec::new();
         for (ob_idx, ob) in sel.order_by.iter().enumerate() {
-            if let Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(ord))) =
-                &ob.expr
+            if let Some(crate::query::ast::Expr::Ordinal(ord)) = &ob.expr
                 && *ord >= 1
-                && (*ord as usize) <= sel.projections.len()
+                && *ord <= sel.projections.len()
             {
                 continue;
             }
@@ -22060,6 +22316,36 @@ fn scatter_gather_clickhouse(
                     ch_col_types,
                 )
                 .unwrap_or_else(|| HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new()))
+            } else if canon_fmt == "Native" {
+                match crate::server::clickhouse_tcp::try_encode_http_native_block_rows_with_hints_and_rev(
+                    &merged.columns,
+                    &rows_pos,
+                    &ch_col_types,
+                    native_rev,
+                ) {
+                    Ok(mut body) => {
+                        if native_compress {
+                            let method =
+                                parse_query_param(&req.query, "network_compression_method")
+                                    .or_else(|| parse_query_param(&req.query, "compression"))
+                                    .unwrap_or_else(|| "lz4".into());
+                            body =
+                                crate::server::clickhouse_tcp::encode_http_native_compressed_frames(
+                                    &body, &method,
+                                );
+                        }
+                        HttpResponse::bytes(200, "application/octet-stream", body)
+                    }
+                    Err(e) => {
+                        return HttpResponse::bytes(
+                            500,
+                            "text/plain; charset=utf-8",
+                            format!("Code: 36. DB::Exception: {e}\n").into_bytes(),
+                        )
+                        .with_header("X-ClickHouse-Exception-Code", "36")
+                        .with_header("X-ClickHouse-Format", "TabSeparated");
+                    }
+                }
             } else if let Some((ct, mut body)) =
                 crate::server::ch_http_format::encode_positional_rows_with_options_and_native_rev(
                     canon_fmt,
@@ -27042,7 +27328,7 @@ fn is_trace_colocated_group_by_topk(sel: &crate::query::ast::SelectStmt) -> bool
             .filter_map(projection_output_name)
             .collect();
         for ob in &sel.order_by {
-            let ok_ord = matches!(&ob.expr, Some(Expr::Literal(crate::query::ast::Literal::Int(ord))) if *ord >= 1 && (*ord as usize) <= sel.projections.len());
+            let ok_ord = matches!(&ob.expr, Some(Expr::Ordinal(ord)) if *ord >= 1 && *ord <= sel.projections.len());
             let ok_name = proj_names.iter().any(|c| c.eq_ignore_ascii_case(&ob.column));
             if !ok_ord && !ok_name {
                 return false;
@@ -27115,10 +27401,9 @@ fn select_has_unmergeable_cross_shard_ops_ex(
         && sel.group_by_exprs.is_empty();
     if !has_star && !sel.order_by.is_empty() {
         for ob in &sel.order_by {
-            if let Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(ord))) =
-                &ob.expr
+            if let Some(crate::query::ast::Expr::Ordinal(ord)) = &ob.expr
                 && *ord >= 1
-                && (*ord as usize) <= sel.projections.len()
+                && *ord <= sel.projections.len()
             {
                 continue;
             }
@@ -29150,6 +29435,7 @@ fn format_expr_with_mode(
     };
     match e {
         Expr::Column(c) => Some(fmt_col(c)),
+        Expr::Ordinal(ord) => Some(ord.to_string()),
         Expr::Literal(lit) => Some(match lit {
             Literal::Null => "NULL".into(),
             Literal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
@@ -31747,8 +32033,8 @@ fn detect_late_payload_plan(
         return None;
     }
     let resolved_gb: Expr = match &raw_gbs[0] {
-        Expr::Literal(crate::query::ast::Literal::Int(ord)) if *ord >= 1 => {
-            match sel.projections.get((*ord - 1) as usize) {
+        Expr::Ordinal(ord) if *ord >= 1 => {
+            match sel.projections.get(*ord - 1) {
                 Some(SelectItem::Expr { expr, .. }) if !expr_contains_any_agg(expr) => expr.clone(),
                 _ => return None,
             }
@@ -31811,9 +32097,9 @@ fn detect_late_payload_plan(
         return None;
     }
     for ob in &sel.order_by {
-        if let Some(Expr::Literal(crate::query::ast::Literal::Int(ord))) = &ob.expr
+        if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && deferred_indices.contains(&((*ord - 1) as usize))
+            && deferred_indices.contains(&(*ord - 1))
         {
             return None;
         }
@@ -31892,9 +32178,7 @@ fn build_dremel_plan_with_dialect_full(
             sel.group_by.iter().map(|g| Expr::Column(g.clone())).collect()
         };
         raw_gbs.iter().any(|ge| match ge {
-            Expr::Literal(crate::query::ast::Literal::Int(ord)) if *ord >= 1 => {
-                (*ord as usize) > sel.projections.len()
-            }
+            Expr::Ordinal(ord) if *ord >= 1 => *ord > sel.projections.len(),
             Expr::Column(name) => {
                 let low = name.to_ascii_lowercase();
                 !proj_names.contains(&low) && !proj_exprs.contains(&low)
@@ -32027,14 +32311,12 @@ fn build_dremel_plan_with_dialect_full(
     };
     for ge in &raw_gb_exprs {
         let resolved: Expr = match ge {
-            Expr::Literal(crate::query::ast::Literal::Int(ord)) if *ord >= 1 => {
-                match sel.projections.get((*ord - 1) as usize) {
-                    Some(SelectItem::Expr { expr, .. }) if !expr_contains_any_agg(expr) => {
-                        expr.clone()
-                    }
-                    _ => return None,
+            Expr::Ordinal(ord) if *ord >= 1 => match sel.projections.get(*ord - 1) {
+                Some(SelectItem::Expr { expr, .. }) if !expr_contains_any_agg(expr) => {
+                    expr.clone()
                 }
-            }
+                _ => return None,
+            },
             Expr::Column(name) => {
                 let mut found = None;
                 for p in &sel.projections {
@@ -32066,7 +32348,14 @@ fn build_dremel_plan_with_dialect_full(
             }
             projected_gb_sqls.push(gb_low);
         }
-        gb_sql_items.push(gb_sql);
+        // Parenthesize positive integer literal GROUP BY expressions so shards re-parse them as
+        // constant literals rather than positional GROUP BY ordinals.
+        let gb_clause_sql = match &resolved {
+            Expr::Literal(crate::query::ast::Literal::Int(i)) if *i >= 1 => format!("({i})"),
+            Expr::Literal(crate::query::ast::Literal::UInt(u)) if *u >= 1 => format!("({u})"),
+            _ => gb_sql,
+        };
+        gb_sql_items.push(gb_clause_sql);
     }
 
     if let Some(ref hav) = sel.having {
@@ -33725,11 +34014,10 @@ fn resolve_select_order_by_specs(
         .iter()
         .enumerate()
         .filter_map(|(ob_idx, ob)| {
-            if let Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(ord))) =
-                &ob.expr
+            if let Some(crate::query::ast::Expr::Ordinal(ord)) = &ob.expr
                 && *ord >= 1
             {
-                let idx = (*ord - 1) as usize;
+                let idx = *ord - 1;
                 if idx < columns.len() {
                     return Some((idx, ob.desc, ob.nulls_first));
                 }
@@ -36047,6 +36335,7 @@ fn json_val_is_truthy(v: &JsonValue) -> bool {
     match v {
         JsonValue::Bool(b) => *b,
         JsonValue::Int(i) => *i != 0,
+        JsonValue::UInt(u) => *u != 0,
         JsonValue::Float(f) => *f != 0.0 && !f.is_nan(),
         _ => false,
     }
@@ -36729,20 +37018,7 @@ fn eval_having_val_guarded(
                     JsonValue::Bool(res)
                 }
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                    if let Some(wrapped) = wrapping_int64_arith(*op, &lv, &rv) {
-                        return wrapped;
-                    }
-                    let (Some(a), Some(b)) = (lv.as_f64(), rv.as_f64()) else {
-                        return JsonValue::Null;
-                    };
-                    match op {
-                        BinOp::Add => JsonValue::Float(a + b),
-                        BinOp::Sub => JsonValue::Float(a - b),
-                        BinOp::Mul => JsonValue::Float(a * b),
-                        BinOp::Div if b != 0.0 => JsonValue::Float(a / b),
-                        BinOp::Mod if b != 0.0 => JsonValue::Float(a % b),
-                        _ => JsonValue::Null,
-                    }
+                    crate::query::executor::eval_arithmetic(&lv, *op, &rv)
                 }
                 BinOp::Concat => {
                     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
@@ -37104,11 +37380,10 @@ fn execute_distributed_set_op(
             .order_by
             .iter()
             .filter_map(|ob| {
-                if let Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(ord))) =
-                    &ob.expr
+                if let Some(crate::query::ast::Expr::Ordinal(ord)) = &ob.expr
                     && *ord >= 1
                 {
-                    let idx = (*ord - 1) as usize;
+                    let idx = *ord - 1;
                     if idx < columns.len() {
                         return Some((idx, ob.desc, ob.nulls_first));
                     }
@@ -37497,26 +37772,6 @@ fn like_escape_for_dialect(dialect: crate::query::lexer::SqlDialect) -> Option<c
     }
 }
 
-/// Int64 `+`, `-` and `*` over two Int64 values wrap on overflow, as on a single node
-/// (`TRA-164`). `None` for any other operator or operand type, which the caller computes in
-/// Float64.
-fn wrapping_int64_arith(
-    op: crate::query::ast::BinOp,
-    lv: &JsonValue,
-    rv: &JsonValue,
-) -> Option<JsonValue> {
-    use crate::query::ast::BinOp;
-    let (JsonValue::Int(a), JsonValue::Int(b)) = (lv, rv) else {
-        return None;
-    };
-    match op {
-        BinOp::Add => Some(JsonValue::Int(a.wrapping_add(*b))),
-        BinOp::Sub => Some(JsonValue::Int(a.wrapping_sub(*b))),
-        BinOp::Mul => Some(JsonValue::Int(a.wrapping_mul(*b))),
-        _ => None,
-    }
-}
-
 fn eval_derived_binop(
     op: crate::query::ast::BinOp,
     lv: JsonValue,
@@ -37569,20 +37824,7 @@ fn eval_derived_binop(
             JsonValue::Bool(if neg { !matched } else { matched })
         }
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-            if let Some(wrapped) = wrapping_int64_arith(op, &lv, &rv) {
-                return wrapped;
-            }
-            let (Some(a), Some(b)) = (lv.as_f64(), rv.as_f64()) else {
-                return JsonValue::Null;
-            };
-            match op {
-                BinOp::Add => JsonValue::Float(a + b),
-                BinOp::Sub => JsonValue::Float(a - b),
-                BinOp::Mul => JsonValue::Float(a * b),
-                BinOp::Div if b != 0.0 => JsonValue::Float(a / b),
-                BinOp::Mod if b != 0.0 => JsonValue::Float(a % b),
-                _ => JsonValue::Null,
-            }
+            crate::query::executor::eval_arithmetic(&lv, op, &rv)
         }
         BinOp::Concat => {
             if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
@@ -39223,7 +39465,7 @@ fn eval_select_over_derived_table_with_dialect(
     in_rows: &[Vec<JsonValue>],
     sql_dialect: crate::query::lexer::SqlDialect,
 ) -> DerivedTableResult {
-    use crate::query::ast::{Expr, Literal, SelectItem};
+    use crate::query::ast::{Expr, SelectItem};
     validate_derived_outer_aggs(sel)?;
     let from_alias = sel.from_alias.as_deref();
 
@@ -39296,11 +39538,11 @@ fn eval_select_over_derived_table_with_dialect(
                 .order_by
                 .iter()
                 .map(|ob| {
-                    if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                    if let Some(Expr::Ordinal(ord)) = &ob.expr
                         && *ord >= 1
-                        && (*ord as usize) <= vals.len()
+                        && *ord <= vals.len()
                     {
-                        return vals[(*ord - 1) as usize].clone();
+                        return vals[*ord - 1].clone();
                     }
                     if let Some(idx) = out_cols
                         .iter()
@@ -39343,12 +39585,10 @@ fn eval_select_over_derived_table_with_dialect(
         let mut resolved_gbs: Vec<Expr> = Vec::with_capacity(raw_gbs.len());
         for ge in &raw_gbs {
             let resolved = match ge {
-                Expr::Literal(Literal::Int(ord)) if *ord >= 1 => {
-                    match sel.projections.get((*ord - 1) as usize) {
-                        Some(SelectItem::Expr { expr, .. }) => expr.clone(),
-                        _ => ge.clone(),
-                    }
-                }
+                Expr::Ordinal(ord) if *ord >= 1 => match sel.projections.get(*ord - 1) {
+                    Some(SelectItem::Expr { expr, .. }) => expr.clone(),
+                    _ => ge.clone(),
+                },
                 Expr::Column(name) => outer_projs
                     .iter()
                     .find(|(n, pe)| n.eq_ignore_ascii_case(name) && !expr_contains_any_agg(pe))
@@ -39403,11 +39643,11 @@ fn eval_select_over_derived_table_with_dialect(
             }
             let mut sort_keys: Vec<JsonValue> = Vec::with_capacity(sel.order_by.len());
             for ob in &sel.order_by {
-                let key = if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                let key = if let Some(Expr::Ordinal(ord)) = &ob.expr
                     && *ord >= 1
-                    && (*ord as usize) <= vals.len()
+                    && *ord <= vals.len()
                 {
-                    vals[(*ord - 1) as usize].clone()
+                    vals[*ord - 1].clone()
                 } else if let Some(idx) = out_cols
                     .iter()
                     .position(|c| c.eq_ignore_ascii_case(&ob.column))
@@ -54347,6 +54587,104 @@ mod route_fence_cutover_tests {
         assert_eq!(
             effective_http_host_header("10.244.0.15:4318", Some("bad\r\nhost")),
             "10.244.0.15:4318"
+        );
+    }
+
+    #[test]
+    fn coordinator_modulo_exact_int64_and_overflow_parity() {
+        let cols = vec!["x".to_string()];
+        let evaluate = |rows: &[Vec<JsonValue>], projection: &str| {
+            let sql = format!("SELECT {projection} FROM (SELECT x FROM t) AS s");
+            let crate::query::ast::Statement::Select(sel) =
+                crate::query::parser::parse_query(&sql).expect("parse derived select")
+            else {
+                panic!("expected select");
+            };
+            let (_, out) = eval_select_over_derived_table(&sel, &cols, rows)
+                .expect("evaluate derived select");
+            assert_eq!(out.len(), 1, "one row: {projection}");
+            out[0].clone()
+        };
+
+        // Above 2^53: 9007199254740993 % 10 must be exact Int(3), not Float(2.0).
+        let big_row = vec![vec![JsonValue::Int(9_007_199_254_740_993)]];
+        assert_eq!(
+            evaluate(&big_row, "x % 10 AS m, x % 0 AS z"),
+            vec![JsonValue::Int(3), JsonValue::Null]
+        );
+        assert_eq!(
+            evaluate(&big_row, "max(x) % 10 AS m, sum(x) % 10 AS s"),
+            vec![JsonValue::Int(3), JsonValue::Int(3)]
+        );
+        // Multi-row sum across 2^53 + 1 must remain exact Int(3).
+        let split_rows = vec![
+            vec![JsonValue::Int(9_007_199_254_740_992)],
+            vec![JsonValue::Int(1)],
+        ];
+        assert_eq!(
+            evaluate(&split_rows, "sum(x) % 10 AS s"),
+            vec![JsonValue::Int(3)]
+        );
+        // HAVING filter over exact Int64 modulo above 2^53.
+        let hav_sql = "SELECT max(x) % 2 AS rem FROM (SELECT x FROM t) AS s HAVING max(x) % 2 = 1";
+        let crate::query::ast::Statement::Select(hav_sel) =
+            crate::query::parser::parse_query(hav_sql).unwrap()
+        else {
+            panic!("expected select");
+        };
+        let (_, hav_out) = eval_select_over_derived_table(&hav_sel, &cols, &big_row).unwrap();
+        assert_eq!(hav_out, vec![vec![JsonValue::Int(1)]]);
+
+        // i64::MIN % -1 must return NULL (matching single-node checked_rem).
+        assert_eq!(
+            evaluate(&[vec![JsonValue::Int(i64::MIN)]], "x % -1 AS m"),
+            vec![JsonValue::Null]
+        );
+        // Positive control: small integer modulo stays Int, not Float.
+        assert_eq!(
+            evaluate(&[vec![JsonValue::Int(25)]], "x % 10 AS m"),
+            vec![JsonValue::Int(5)]
+        );
+        // Finite float overflow returns NULL on coordinator as on a single node.
+        assert_eq!(
+            evaluate(&[vec![JsonValue::Float(1e308)]], "x * 10.0 AS ov"),
+            vec![JsonValue::Null]
+        );
+    }
+
+    #[test]
+    fn coordinator_uint64_truthiness_above_i64_max() {
+        assert!(json_val_is_truthy(&JsonValue::UInt(
+            9_223_372_036_854_775_808
+        )));
+        assert!(json_val_is_truthy(&JsonValue::UInt(u64::MAX)));
+        assert!(!json_val_is_truthy(&JsonValue::UInt(0)));
+    }
+
+    #[test]
+    fn coordinator_dremel_group_by_constant_integer_preserves_literal_across_reparse() {
+        use crate::query::ast::{Expr, Literal, Statement};
+
+        let sql = "SELECT count(*) AS c FROM spans GROUP BY (1)";
+        let Statement::Select(sel) = crate::query::parser::parse_query(sql).expect("parse query")
+        else {
+            panic!("expected select");
+        };
+        let plan = build_dremel_plan(sql, &sel).expect("dremel plan");
+        assert!(
+            plan.map_sql.contains("GROUP BY (1)"),
+            "expected parenthesized literal in Dremel map_sql, got: {}",
+            plan.map_sql
+        );
+        let Statement::Select(reparsed) =
+            crate::query::parser::parse_query(&plan.map_sql).expect("reparse map_sql")
+        else {
+            panic!("expected reparsed select");
+        };
+        assert_eq!(
+            reparsed.group_by_exprs,
+            vec![Expr::Literal(Literal::Int(1))],
+            "shard re-parse of Dremel map_sql must preserve constant literal instead of ordinal"
         );
     }
 }

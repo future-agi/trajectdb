@@ -9105,6 +9105,17 @@ fn contains_ieee_float_col(ty: &CustomColType) -> bool {
 }
 
 #[inline]
+fn is_decimal_col(ty: &CustomColType) -> bool {
+    match ty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            is_decimal_col(inner)
+        }
+        CustomColType::Decimal { .. } => true,
+        _ => false,
+    }
+}
+
+#[inline]
 fn order_by_col_may_coerce_ieee_float(ty: &CustomColType) -> bool {
     match ty {
         CustomColType::Nullable(inner)
@@ -9319,6 +9330,105 @@ fn coerce_f64_with_specials(val: &JsonValue) -> JsonValue {
         }
     }
     coerce_f64(val)
+}
+
+fn validate_enum_value_for_type(
+    col_name: &str,
+    ty: &CustomColType,
+    val: &JsonValue,
+) -> Result<()> {
+    match ty {
+        CustomColType::Nullable(inner) => {
+            if matches!(val, JsonValue::Null) {
+                Ok(())
+            } else {
+                validate_enum_value_for_type(col_name, inner, val)
+            }
+        }
+        CustomColType::LowCardinality(inner) => validate_enum_value_for_type(col_name, inner, val),
+        CustomColType::Array(inner) => {
+            if let JsonValue::Array(items) = val {
+                for item in items {
+                    validate_enum_value_for_type(col_name, inner, item)?;
+                }
+            }
+            Ok(())
+        }
+        CustomColType::Tuple(elems) => {
+            if let JsonValue::Array(items) = val {
+                for (et, item) in elems.iter().zip(items.iter()) {
+                    validate_enum_value_for_type(col_name, et, item)?;
+                }
+            }
+            Ok(())
+        }
+        CustomColType::Map(kty, vty) => {
+            if let JsonValue::Object(map) = val {
+                for (k, item) in map {
+                    validate_enum_value_for_type(col_name, kty, &JsonValue::String(k.clone()))?;
+                    validate_enum_value_for_type(col_name, vty, item)?;
+                }
+            }
+            Ok(())
+        }
+        CustomColType::Enum8(entries) => {
+            if matches!(val, JsonValue::Null) {
+                return Ok(());
+            }
+            let valid = match val {
+                JsonValue::Int(i) => i8::try_from(*i)
+                    .ok()
+                    .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c)),
+                JsonValue::UInt(u) => i8::try_from(*u)
+                    .ok()
+                    .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c)),
+                JsonValue::String(s) => {
+                    entries.iter().any(|(k, _)| k == s)
+                        || s.trim()
+                            .parse::<i8>()
+                            .ok()
+                            .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c))
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(DbError::InvalidArgument(format!(
+                    "column '{col_name}' Enum8 does not declare value '{}'",
+                    val.to_canonical_string()
+                )));
+            }
+            Ok(())
+        }
+        CustomColType::Enum16(entries) => {
+            if matches!(val, JsonValue::Null) {
+                return Ok(());
+            }
+            let valid = match val {
+                JsonValue::Int(i) => i16::try_from(*i)
+                    .ok()
+                    .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c)),
+                JsonValue::UInt(u) => i16::try_from(*u)
+                    .ok()
+                    .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c)),
+                JsonValue::String(s) => {
+                    entries.iter().any(|(k, _)| k == s)
+                        || s.trim()
+                            .parse::<i16>()
+                            .ok()
+                            .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c))
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(DbError::InvalidArgument(format!(
+                    "column '{col_name}' Enum16 does not declare value '{}'",
+                    val.to_canonical_string()
+                )));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn coerce_enum_i8(val: &JsonValue, entries: &[(String, i8)]) -> JsonValue {
@@ -15555,7 +15665,7 @@ fn validate_ttl_where_expr_ast(
                 validate_ttl_where_expr_ast(e, schema, bound_params, out_cols)?;
             }
         }
-        Expr::Window { .. } => {
+        Expr::Ordinal(_) | Expr::Window { .. } => {
             return Err(DbError::InvalidArgument(
                 "TTL DELETE WHERE clause does not support window functions".into(),
             ));
@@ -22257,6 +22367,9 @@ impl CustomTableStore {
         let order_tkind = order_col_idx.map_or(CtTemporalKind::None, |idx| {
             CtTemporalKind::from_col_type(&state.schema.columns[idx].col_type)
         });
+        let order_wide = order_col_idx.map_or(CtWideIntKind::None, |idx| {
+            CtWideIntKind::from_col_type(&state.schema.columns[idx].col_type)
+        });
         let order_is_temporal = order_tkind.is_temporal();
         let order_canonical_name: String = order_col_idx
             .map(|idx| state.schema.columns[idx].name.clone())
@@ -22296,7 +22409,7 @@ impl CustomTableStore {
                     .get(&order_canonical_name)
                     .unwrap_or(&JsonValue::Null);
                 key_batch = key_batch.saturating_add(48 + estimate_json_val_bytes_depth(v, 0));
-                keyed.push((TopKKey::from_json(v, order_tkind), idx));
+                keyed.push((TopKKey::from_json(v, order_tkind, order_wide), idx));
             }
             if key_batch > 0 {
                 key_mem.reserve(key_batch)?;
@@ -22534,11 +22647,11 @@ impl CustomTableStore {
                 .get(&ord_def.col_id)
                 .is_some_and(|&cutoff| mr.write_seq < cutoff);
             let key = if cleared {
-                TopKKey::from_json(&ord_def.materialize_default(), order_tkind)
+                TopKKey::from_json(&ord_def.materialize_default(), order_tkind, order_wide)
             } else if let Some(v) = mr.data.get(&ord_def.name) {
-                TopKKey::from_json(v, order_tkind)
+                TopKKey::from_json(v, order_tkind, order_wide)
             } else {
-                TopKKey::from_json(&ord_def.materialize_default(), order_tkind)
+                TopKKey::from_json(&ord_def.materialize_default(), order_tkind, order_wide)
             };
             let loc = TopKLoc::Memtable(mem_idx);
             if can_beat_heap(&heap, &key, loc, desc) {
@@ -23189,7 +23302,7 @@ impl CustomTableStore {
                     }
                 }
                 if let Some(raw) = raw_cache.get(&ord_def.col_id) {
-                    if let Some(mut view) = CtBlockView::parse_cached(
+                    let parsed_view = CtBlockView::parse_cached(
                         raw,
                         row_count,
                         bc_ref,
@@ -23197,7 +23310,12 @@ impl CustomTableStore {
                         schema_ref,
                         ord_def.col_id,
                         kr_ref,
-                    )? {
+                    )?
+                    .filter(|v| {
+                        order_wide == CtWideIntKind::None
+                            || matches!(v, CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_))
+                    });
+                    if let Some(mut view) = parsed_view {
                         maybe_attach_tile_cache(
                             &mut view,
                             bc_ref,
@@ -24076,7 +24194,8 @@ impl CustomTableStore {
                                 if let Some(mut cur) = RawBlockCursor::parse(raw, row_count)? {
                                     let mut eval_row = |row_idx: usize| -> Result<()> {
                                         let val_opt = cur.val_at(row_idx)?;
-                                        let key = TopKKey::from_raw_opt(val_opt, order_tkind);
+                                        let key =
+                                            TopKKey::from_raw_opt(val_opt, order_tkind, order_wide);
                                         let loc = TopKLoc::Segment(seg_idx, row_idx);
                                         if can_beat_heap(target_heap, &key, loc, desc) {
                                             push_candidate(target_heap, key, loc, desc);
@@ -24100,6 +24219,7 @@ impl CustomTableStore {
                         for &row_idx in ord_surviving {
                             let val_opt = cur.val_at(row_idx)?;
                             if !order_is_temporal
+                                && order_wide == CtWideIntKind::None
                                 && target_heap.len() >= limit
                                 && let Some(RawScalarRef::Str(s)) = val_opt
                                 && let TopKKey::Str(ref wk) = target_heap.peek().unwrap().key
@@ -24113,7 +24233,7 @@ impl CustomTableStore {
                                     continue;
                                 }
                             }
-                            let key = TopKKey::from_raw_opt(val_opt, order_tkind);
+                            let key = TopKKey::from_raw_opt(val_opt, order_tkind, order_wide);
                             let loc = TopKLoc::Segment(seg_idx, row_idx);
                             if can_beat_heap(target_heap, &key, loc, desc) {
                                 push_candidate(target_heap, key, loc, desc);
@@ -24144,7 +24264,7 @@ impl CustomTableStore {
                 )?;
                 for ((_, row), &row_idx) in ord_rows.into_iter().zip(ord_surviving.iter()) {
                     let v = row.get(&ord_def.name).unwrap_or(&JsonValue::Null);
-                    let key = TopKKey::from_json(v, order_tkind);
+                    let key = TopKKey::from_json(v, order_tkind, order_wide);
                     let loc = TopKLoc::Segment(seg_idx, row_idx);
                     if can_beat_heap(target_heap, &key, loc, desc) {
                         push_candidate(target_heap, key, loc, desc);
@@ -24653,6 +24773,7 @@ impl CustomTableStore {
 
         let mut ord_col_indices: Vec<Option<usize>> = Vec::with_capacity(order_by.len());
         let mut ord_temporal_kinds: Vec<CtTemporalKind> = Vec::with_capacity(order_by.len());
+        let mut ord_wide_kinds: Vec<CtWideIntKind> = Vec::with_capacity(order_by.len());
         let mut ord_canonical_names: Vec<String> = Vec::with_capacity(order_by.len());
         let specs: Arc<[(bool, Option<bool>)]> = order_by
             .iter()
@@ -24663,6 +24784,9 @@ impl CustomTableStore {
             let idx = find_schema_col_index(&state.schema, col_name);
             ord_temporal_kinds.push(idx.map_or(CtTemporalKind::None, |i| {
                 CtTemporalKind::from_col_type(&state.schema.columns[i].col_type)
+            }));
+            ord_wide_kinds.push(idx.map_or(CtWideIntKind::None, |i| {
+                CtWideIntKind::from_col_type(&state.schema.columns[i].col_type)
             }));
             ord_canonical_names.push(
                 idx.map(|i| state.schema.columns[i].name.clone())
@@ -24705,10 +24829,11 @@ impl CustomTableStore {
                 let ks: Vec<TopKKey> = ord_canonical_names
                     .iter()
                     .zip(ord_temporal_kinds.iter())
-                    .map(|(cname, &tkind)| {
+                    .zip(ord_wide_kinds.iter())
+                    .map(|((cname, &tkind), &wide)| {
                         let v = r.get(cname).unwrap_or(&JsonValue::Null);
                         row_bytes = row_bytes.saturating_add(estimate_json_val_bytes_depth(v, 0));
-                        TopKKey::from_json(v, tkind)
+                        TopKKey::from_json(v, tkind, wide)
                     })
                     .collect();
                 key_batch = key_batch.saturating_add(row_bytes);
@@ -24964,8 +25089,12 @@ impl CustomTableStore {
                     mr.data.get(&od.name)
                 };
                 match val {
-                    Some(v) => TopKKey::from_json(v, ord_temporal_kinds[ci]),
-                    None => TopKKey::from_json(&od.materialize_default(), ord_temporal_kinds[ci]),
+                    Some(v) => TopKKey::from_json(v, ord_temporal_kinds[ci], ord_wide_kinds[ci]),
+                    None => TopKKey::from_json(
+                        &od.materialize_default(),
+                        ord_temporal_kinds[ci],
+                        ord_wide_kinds[ci],
+                    ),
                 }
             };
             let k0 = extract_mem_key(0);
@@ -24996,6 +25125,8 @@ impl CustomTableStore {
         let keep_p1_ref = &keep_for_phase1;
         let ord_defs_ref = ord_defs.as_slice();
         let ord_tkinds_ref = ord_temporal_kinds.as_slice();
+        let ord_wides_ref = ord_wide_kinds.as_slice();
+        let any_ord_wide = ord_wides_ref.iter().any(|&w| w != CtWideIntKind::None);
         let specs_ref = &specs;
         let kr_ref = kr.as_ref();
         let bc_ref = Some(self.block_cache.as_ref());
@@ -25139,7 +25270,8 @@ impl CustomTableStore {
                 }
 
                 let mut k0_cands: Vec<(usize, TopKKey)> = Vec::new();
-                if let Some(raw0) = raw_cache.get(&ord0_def.col_id)
+                if !any_ord_wide
+                    && let Some(raw0) = raw_cache.get(&ord0_def.col_id)
                     && let Some(mut view0) = CtBlockView::parse_cached(
                         raw0,
                         row_count,
@@ -25845,9 +25977,10 @@ impl CustomTableStore {
                     let keys: Vec<TopKKey> = ord_defs_ref
                         .iter()
                         .zip(ord_tkinds_ref.iter())
-                        .map(|(od, &tk)| {
+                        .zip(ord_wides_ref.iter())
+                        .map(|((od, &tk), &wk)| {
                             let v = row.get(&od.name).unwrap_or(&JsonValue::Null);
-                            TopKKey::from_json(v, tk)
+                            TopKKey::from_json(v, tk, wk)
                         })
                         .collect();
                     push_multi(
@@ -40847,6 +40980,7 @@ fn normalize_mutated_row(
             let changed = original.get(&col.name) != Some(existing);
             if strict && changed {
                 col.reject_undecodable_container_text(existing)?;
+                validate_enum_value_for_type(&col.name, &col.col_type, existing)?;
             }
             let normalized_temporal;
             let effective = if strict_temporal && changed {
@@ -60201,6 +60335,19 @@ impl<'a> CtBlockView<'a> {
                 .iter()
                 .find(|c| c.col_id == col_id)
                 .is_some_and(|c| contains_ieee_float_col(&c.col_type))
+        {
+            return Ok(None);
+        }
+        // Decline fast typed columnar views when a Decimal column block is stored in a string/JSON
+        // encoding (for example, >15-digit Decimal text preserved losslessly as JsonValue::String),
+        // so join, window, filter, and aggregate fast paths expecting Float64 views fall back to
+        // the exact row path instead of reading NULL from `f64_at`.
+        if raw_block_may_hold_string_values(raw)
+            && schema
+                .columns
+                .iter()
+                .find(|c| c.col_id == col_id)
+                .is_some_and(|c| is_decimal_col(&c.col_type))
         {
             return Ok(None);
         }
@@ -90338,13 +90485,17 @@ fn sort_stored_rows_by_order_by_cancellable(
     }
     // Layout sort is strictly context-free (never reads thread-local apply-level state) so
     // background flush/compaction and replicated apply threads produce identical segment order.
-    let key_defs: Vec<(String, bool)> = schema
+    let key_defs: Vec<(String, bool, CtWideIntKind)> = schema
         .order_by
         .iter()
         .filter_map(|ob| {
             let ci = find_schema_col_index(schema, ob)?;
             let col = &schema.columns[ci];
-            Some((col.name.clone(), col.col_type.is_temporal()))
+            Some((
+                col.name.clone(),
+                col.col_type.is_temporal(),
+                CtWideIntKind::from_col_type(&col.col_type),
+            ))
         })
         .collect();
     if key_defs.is_empty() {
@@ -90357,10 +90508,11 @@ fn sort_stored_rows_by_order_by_cancellable(
         }
         let ks = key_defs
             .iter()
-            .map(|(cn, is_temporal)| {
+            .map(|(cn, is_temporal, wide)| {
                 TopKKey::from_json_layout(
                     r.data.get(cn).unwrap_or(&JsonValue::Null),
                     *is_temporal,
+                    *wide,
                 )
             })
             .collect();
@@ -126449,12 +126601,37 @@ impl PartialEq for TemporalRawTie {
 
 impl Eq for TemporalRawTie {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CtWideIntKind {
+    None,
+    UInt64,
+    Int128,
+    UInt128,
+}
+
+impl CtWideIntKind {
+    #[inline]
+    fn from_col_type(ct: &CustomColType) -> Self {
+        match ct {
+            CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+                Self::from_col_type(inner)
+            }
+            CustomColType::UInt64 => Self::UInt64,
+            CustomColType::Int128 => Self::Int128,
+            CustomColType::UInt128 => Self::UInt128,
+            _ => Self::None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum TopKKey {
     Null,
     Bool(bool),
     Int(i64),
     UInt(u64),
+    Int128(i128),
+    UInt128(u128),
     Num(f64),
     TsNs(u64),
     /// Level-2 declared temporal sort key: signed nanosecond instant (including pre-1970 and
@@ -126470,13 +126647,63 @@ impl TopKKey {
         match self {
             TopKKey::Null => 0,
             TopKKey::Bool(_) => 1,
-            TopKKey::Int(_) | TopKKey::UInt(_) | TopKKey::Num(_) => 2,
+            TopKKey::Int(_)
+            | TopKKey::UInt(_)
+            | TopKKey::Int128(_)
+            | TopKKey::UInt128(_)
+            | TopKKey::Num(_) => 2,
             TopKKey::TsNs(_) | TopKKey::Temporal(_, _) => 3,
             TopKKey::Str(_) => 4,
         }
     }
 
-    fn from_raw_opt(opt: Option<RawScalarRef<'_>>, tkind: CtTemporalKind) -> Self {
+    #[inline]
+    fn from_u64_canon(v: u64) -> Self {
+        if v <= i64::MAX as u64 {
+            TopKKey::Int(v as i64)
+        } else {
+            TopKKey::UInt(v)
+        }
+    }
+
+    #[inline]
+    fn from_i128_canon(v: i128) -> Self {
+        if let Ok(i) = i64::try_from(v) {
+            TopKKey::Int(i)
+        } else if let Ok(u) = u64::try_from(v) {
+            TopKKey::UInt(u)
+        } else {
+            TopKKey::Int128(v)
+        }
+    }
+
+    #[inline]
+    fn from_u128_canon(v: u128) -> Self {
+        if v <= i64::MAX as u128 {
+            TopKKey::Int(v as i64)
+        } else if v <= u64::MAX as u128 {
+            TopKKey::UInt(v as u64)
+        } else {
+            TopKKey::UInt128(v)
+        }
+    }
+
+    #[inline]
+    fn from_wide_str(s: &str, wide: CtWideIntKind) -> Option<Self> {
+        let trimmed = s.trim();
+        match wide {
+            CtWideIntKind::None => None,
+            CtWideIntKind::UInt64 => trimmed.parse::<u64>().ok().map(Self::from_u64_canon),
+            CtWideIntKind::Int128 => trimmed.parse::<i128>().ok().map(Self::from_i128_canon),
+            CtWideIntKind::UInt128 => trimmed.parse::<u128>().ok().map(Self::from_u128_canon),
+        }
+    }
+
+    fn from_raw_opt(
+        opt: Option<RawScalarRef<'_>>,
+        tkind: CtTemporalKind,
+        wide: CtWideIntKind,
+    ) -> Self {
         if !legacy_ct_temporal_apply() && tkind.is_temporal() {
             return match opt {
                 None => TopKKey::Null,
@@ -126514,6 +126741,9 @@ impl TopKKey {
                 if let Some(ns) = tkind.str_to_ns_u64(s) {
                     return TopKKey::TsNs(ns);
                 }
+                if let Some(wk) = Self::from_wide_str(s, wide) {
+                    return wk;
+                }
                 TopKKey::Str(s.to_string())
             }
         }
@@ -126522,7 +126752,7 @@ impl TopKKey {
     /// Context-free key builder for on-disk segment layout sorting (`flush`, `compact`,
     /// `ingest_columnar_segment_no_wal`). Never reads thread-local apply-level state so
     /// background maintenance threads and replicated apply threads always sort identically.
-    fn from_json_layout(val: &JsonValue, is_temporal: bool) -> Self {
+    fn from_json_layout(val: &JsonValue, is_temporal: bool, wide: CtWideIntKind) -> Self {
         match val {
             JsonValue::Null => TopKKey::Null,
             JsonValue::Bool(b) => TopKKey::Bool(*b),
@@ -126538,11 +126768,7 @@ impl TopKKey {
                 {
                     return TopKKey::TsNs(lo);
                 }
-                if *v <= i64::MAX as u64 {
-                    TopKKey::Int(*v as i64)
-                } else {
-                    TopKKey::UInt(*v)
-                }
+                Self::from_u64_canon(*v)
             }
             JsonValue::Float(f) => {
                 if is_temporal && let Some(ns) = epoch_f64_to_ns(*f) {
@@ -126554,13 +126780,16 @@ impl TopKKey {
                 if is_temporal && let Some(ns) = parse_timestamp_str_to_ns(s) {
                     return TopKKey::TsNs(ns);
                 }
+                if !is_temporal && let Some(wk) = Self::from_wide_str(s, wide) {
+                    return wk;
+                }
                 TopKKey::Str(s.clone())
             }
             other => TopKKey::Str(other.to_canonical_string()),
         }
     }
 
-    fn from_json(val: &JsonValue, tkind: CtTemporalKind) -> Self {
+    fn from_json(val: &JsonValue, tkind: CtTemporalKind, wide: CtWideIntKind) -> Self {
         if !legacy_ct_temporal_apply() && tkind.is_temporal() {
             return match val {
                 JsonValue::Null => TopKKey::Null,
@@ -126579,6 +126808,14 @@ impl TopKKey {
                 }
                 TopKKey::Int(*v)
             }
+            JsonValue::UInt(v) => {
+                if tkind.is_temporal()
+                    && let Some((lo, _)) = temporal_uint_ns_bounds(*v, *v)
+                {
+                    return TopKKey::TsNs(lo);
+                }
+                Self::from_u64_canon(*v)
+            }
             JsonValue::Float(f) => {
                 if let Some(ns) = tkind.f64_to_ns_u64(*f) {
                     return TopKKey::TsNs(ns);
@@ -126588,6 +126825,9 @@ impl TopKKey {
             JsonValue::String(s) => {
                 if let Some(ns) = tkind.str_to_ns_u64(s) {
                     return TopKKey::TsNs(ns);
+                }
+                if let Some(wk) = Self::from_wide_str(s, wide) {
+                    return wk;
                 }
                 TopKKey::Str(s.clone())
             }
@@ -126705,6 +126945,50 @@ fn cmp_i128_f64_exact(a: i128, b: f64) -> Ordering {
     }
 }
 
+#[inline]
+fn cmp_i128_u128(a: i128, b: u128) -> Ordering {
+    if a < 0 {
+        Ordering::Less
+    } else {
+        (a as u128).cmp(&b)
+    }
+}
+
+#[inline]
+fn cmp_u128_f64_exact(a: u128, b: f64) -> Ordering {
+    if b.is_nan() {
+        return 0.0_f64.total_cmp(&b);
+    }
+    if b.is_infinite() {
+        return if b.is_sign_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if b < 0.0 {
+        return Ordering::Greater;
+    }
+    // 2^128 is representable exactly in IEEE-754 f64.
+    const TWO_POW_128: f64 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0;
+    if b >= TWO_POW_128 {
+        return Ordering::Less;
+    }
+    let bf = b.floor();
+    let bi = bf as u128;
+    match a.cmp(&bi) {
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
+        Ordering::Equal => {
+            if b > bf {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        }
+    }
+}
+
 impl Ord for TopKKey {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
@@ -126712,13 +126996,29 @@ impl Ord for TopKKey {
             (TopKKey::Bool(a), TopKKey::Bool(b)) => a.cmp(b),
             (TopKKey::Int(a), TopKKey::Int(b)) => a.cmp(b),
             (TopKKey::UInt(a), TopKKey::UInt(b)) => a.cmp(b),
+            (TopKKey::Int128(a), TopKKey::Int128(b)) => a.cmp(b),
+            (TopKKey::UInt128(a), TopKKey::UInt128(b)) => a.cmp(b),
             (TopKKey::Int(a), TopKKey::UInt(b)) => i128::from(*a).cmp(&i128::from(*b)),
             (TopKKey::UInt(a), TopKKey::Int(b)) => i128::from(*a).cmp(&i128::from(*b)),
+            (TopKKey::Int(a), TopKKey::Int128(b)) => i128::from(*a).cmp(b),
+            (TopKKey::Int128(a), TopKKey::Int(b)) => a.cmp(&i128::from(*b)),
+            (TopKKey::UInt(a), TopKKey::Int128(b)) => i128::from(*a).cmp(b),
+            (TopKKey::Int128(a), TopKKey::UInt(b)) => a.cmp(&i128::from(*b)),
+            (TopKKey::Int(a), TopKKey::UInt128(b)) => cmp_i128_u128(i128::from(*a), *b),
+            (TopKKey::UInt128(a), TopKKey::Int(b)) => cmp_i128_u128(i128::from(*b), *a).reverse(),
+            (TopKKey::UInt(a), TopKKey::UInt128(b)) => u128::from(*a).cmp(b),
+            (TopKKey::UInt128(a), TopKKey::UInt(b)) => a.cmp(&u128::from(*b)),
+            (TopKKey::Int128(a), TopKKey::UInt128(b)) => cmp_i128_u128(*a, *b),
+            (TopKKey::UInt128(a), TopKKey::Int128(b)) => cmp_i128_u128(*b, *a).reverse(),
             (TopKKey::Num(a), TopKKey::Num(b)) => a.total_cmp(b),
             (TopKKey::Int(a), TopKKey::Num(b)) => cmp_i128_f64_exact(i128::from(*a), *b),
             (TopKKey::Num(a), TopKKey::Int(b)) => cmp_i128_f64_exact(i128::from(*b), *a).reverse(),
             (TopKKey::UInt(a), TopKKey::Num(b)) => cmp_i128_f64_exact(i128::from(*a), *b),
             (TopKKey::Num(a), TopKKey::UInt(b)) => cmp_i128_f64_exact(i128::from(*b), *a).reverse(),
+            (TopKKey::Int128(a), TopKKey::Num(b)) => cmp_i128_f64_exact(*a, *b),
+            (TopKKey::Num(a), TopKKey::Int128(b)) => cmp_i128_f64_exact(*b, *a).reverse(),
+            (TopKKey::UInt128(a), TopKKey::Num(b)) => cmp_u128_f64_exact(*a, *b),
+            (TopKKey::Num(a), TopKKey::UInt128(b)) => cmp_u128_f64_exact(*b, *a).reverse(),
             (TopKKey::TsNs(a), TopKKey::TsNs(b)) => a.cmp(b),
             (TopKKey::Temporal(na, ra), TopKKey::Temporal(nb, rb)) => match (na, nb) {
                 (Some(x), Some(y)) => x.cmp(y),
@@ -132412,6 +132712,7 @@ fn coerce_custom_rows_for_schema(
             if let Some(existing) = row.get(&col.name) {
                 if check_container_text {
                     col.reject_undecodable_container_text(existing)?;
+                    validate_enum_value_for_type(&col.name, &col.col_type, existing)?;
                 }
                 let normalized_temporal;
                 let effective = if check_temporal_values {
@@ -146345,7 +146646,11 @@ mod tests {
                 .enumerate()
                 .map(|(i, r)| {
                     (
-                        TopKKey::from_json(r.get(order_col).unwrap_or(&JsonValue::Null), tkind),
+                        TopKKey::from_json(
+                            r.get(order_col).unwrap_or(&JsonValue::Null),
+                            tkind,
+                            CtWideIntKind::None,
+                        ),
                         i,
                     )
                 })
