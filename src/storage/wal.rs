@@ -1661,27 +1661,67 @@ pub(crate) fn visit_wal_segment_snapshot(
     data_dir: &Path,
     snapshot: &[(u64, bool, PathBuf, u64)],
     key_ring: Option<&KeyRing>,
-    mut visit: impl FnMut(Vec<WalEntry>) -> Result<()>,
+    visit: impl FnMut(Vec<WalEntry>) -> Result<()>,
 ) -> Result<()> {
+    let _ = visit_wal_segment_snapshot_inner(data_dir, snapshot, key_ring, false, visit)?;
+    Ok(())
+}
+
+/// Like [`visit_wal_segment_snapshot`], skipping unreadable or corrupted WAL segments instead of
+/// failing the entire scan. Returns `Ok(true)` when every present segment decoded cleanly and
+/// `Ok(false)` when one or more segments were skipped due to read or checksum errors.
+pub(crate) fn visit_wal_segment_snapshot_best_effort(
+    data_dir: &Path,
+    snapshot: &[(u64, bool, PathBuf, u64)],
+    key_ring: Option<&KeyRing>,
+    visit: impl FnMut(Vec<WalEntry>) -> Result<()>,
+) -> Result<bool> {
+    visit_wal_segment_snapshot_inner(data_dir, snapshot, key_ring, true, visit)
+}
+
+fn visit_wal_segment_snapshot_inner(
+    data_dir: &Path,
+    snapshot: &[(u64, bool, PathBuf, u64)],
+    key_ring: Option<&KeyRing>,
+    skip_errors: bool,
+    mut visit: impl FnMut(Vec<WalEntry>) -> Result<()>,
+) -> Result<bool> {
     let first_active = snapshot
         .iter()
         .find(|(_, is_archive, _, _)| !is_archive)
         .map(|(id, _, _, _)| *id);
     let mut saw_encrypted = false;
+    let mut all_clean = true;
     for &(id, is_archive, ref path, snap_len) in snapshot {
         if snap_len < FILE_HEADER_LEN as u64 {
             continue;
         }
-        let resolved = if path.try_exists()? {
-            path.clone()
-        } else if !is_archive
-            && let Some(fname) = path.file_name()
-            && data_dir.join("wal_archive").join(fname).try_exists()?
-        {
-            data_dir.join("wal_archive").join(fname)
-        } else {
-            // Segment was concurrently pruned from `wal_archive/`.
-            continue;
+        let resolved = match path.try_exists() {
+            Ok(true) => path.clone(),
+            Ok(false) => {
+                if !is_archive
+                    && let Some(fname) = path.file_name()
+                    && data_dir
+                        .join("wal_archive")
+                        .join(fname)
+                        .try_exists()
+                        .unwrap_or(false)
+                {
+                    data_dir.join("wal_archive").join(fname)
+                } else {
+                    // Segment was concurrently pruned from `wal_archive/`.
+                    continue;
+                }
+            }
+            Err(e) if skip_errors => {
+                eprintln!(
+                    "[trajectdb] skipping unreadable WAL segment {:?} during owner backfill: {e}",
+                    path
+                );
+                all_clean = false;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
         };
         let (_, encrypted) = scan_segment_max_lsn_and_encryption(&resolved);
         let after_encrypted = saw_encrypted;
@@ -1704,10 +1744,17 @@ pub(crate) fn visit_wal_segment_snapshot(
         ) {
             Ok((entries, _, _)) => visit(entries)?,
             Err(DbError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if skip_errors => {
+                eprintln!(
+                    "[trajectdb] skipping damaged WAL segment {:?} during owner backfill: {e}",
+                    resolved
+                );
+                all_clean = false;
+            }
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(all_clean)
 }
 
 /// A torn body can contain many overlapping candidate frame lengths. Once direct
