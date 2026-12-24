@@ -3930,3 +3930,193 @@ fn gdpr_erasure_shared_superseded_payload_preserves_other_user_wal_pull_until_bo
     );
     Ok(())
 }
+
+#[test]
+fn gdpr_erasure_shared_superseded_dag_prefix_protects_other_owner_until_both_erased() -> Result<()>
+{
+    let f = Fixture::new("merkle_lww_shared_superseded_dag_prefix");
+    let db = TrajectDb::open(f.fast_config())?;
+
+    let shared_sys_prompt = format!("shared-sys-prefix-{}", pseudo_payload(0x7777_1111, 24));
+    let alice_v1_msg = format!("alice-unique-turn-{}", pseudo_payload(0x7777_2222, 16));
+    let bob_v1_msg = format!("bob-unique-turn-{}", pseudo_payload(0x7777_3333, 16));
+    let alice_v2_out = format!("alice-v2-latest-{}", pseudo_payload(0x7777_4444, 16));
+    let bob_v2_out = format!("bob-v2-latest-{}", pseudo_payload(0x7777_5555, 16));
+
+    let tid_alice = TraceId::new_random();
+    let sid_alice = SpanId::new_random();
+    let tid_bob = TraceId::new_random();
+    let sid_bob = SpanId::new_random();
+
+    // Alice v1: [shared_sys_prompt, alice_v1_msg] -> H_alice -> H_sys (C_sys)
+    let mut alice_v1 = Span {
+        trace_id: tid_alice,
+        span_id: sid_alice,
+        user_id: "alice".into(),
+        name: "chat".into(),
+        input_messages: vec![
+            ChatMessage::new("system", shared_sys_prompt.clone()),
+            ChatMessage::new("user", alice_v1_msg.clone()),
+        ],
+        start_ns: 1_736_000_000_000_000_001,
+        end_ns: 1_736_000_000_000_000_002,
+        ..Span::default()
+    };
+    alice_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+    db.ingest_spans_lww(vec![alice_v1])?;
+    db.flush()?;
+    let h_alice = db.get_trace_spans(&tid_alice)?[0]
+        .context_dag_head
+        .expect("alice v1 context_dag_head");
+
+    // Supersede Alice v1 -> v2 so H_alice is only in lww_reclaim.owners + retained WAL.
+    let mut alice_v2 = Span {
+        trace_id: tid_alice,
+        span_id: sid_alice,
+        user_id: "alice".into(),
+        name: "chat".into(),
+        output_text: alice_v2_out.clone(),
+        start_ns: 1_736_000_000_000_000_003,
+        end_ns: 1_736_000_000_000_000_004,
+        ..Span::default()
+    };
+    alice_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+    db.ingest_spans_lww(vec![alice_v2])?;
+    db.flush()?;
+
+    // Bob v1: [shared_sys_prompt, bob_v1_msg] -> H_bob -> H_sys (C_sys)
+    let mut bob_v1 = Span {
+        trace_id: tid_bob,
+        span_id: sid_bob,
+        user_id: "bob".into(),
+        name: "chat".into(),
+        input_messages: vec![
+            ChatMessage::new("system", shared_sys_prompt.clone()),
+            ChatMessage::new("user", bob_v1_msg.clone()),
+        ],
+        start_ns: 1_736_000_000_000_000_005,
+        end_ns: 1_736_000_000_000_000_006,
+        ..Span::default()
+    };
+    bob_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+    db.ingest_spans_lww(vec![bob_v1])?;
+    db.flush()?;
+    let h_bob = db.get_trace_spans(&tid_bob)?[0]
+        .context_dag_head
+        .expect("bob v1 context_dag_head");
+    assert_ne!(
+        h_alice, h_bob,
+        "alice and bob v1 must have distinct top-level heads sharing a parent DAG prefix"
+    );
+
+    // Inspect exact DAG structure before erasure: H_alice and H_bob share parent H_sys -> C_sys.
+    let (h_sys, c_sys, c_alice, c_bob) = {
+        let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
+        let alice_node = merkle.get_dag_node(h_alice)?.expect("alice dag node");
+        let bob_node = merkle.get_dag_node(h_bob)?.expect("bob dag node");
+        assert_eq!(
+            alice_node.parent_hash, bob_node.parent_hash,
+            "alice and bob v1 must share the exact same parent system-prompt DAG node"
+        );
+        let h_sys = alice_node.parent_hash.expect("shared parent H_sys");
+        let sys_node = merkle.get_dag_node(h_sys)?.expect("shared sys dag node");
+        (h_sys, sys_node.chunk_hash, alice_node.chunk_hash, bob_node.chunk_hash)
+    };
+
+    // Supersede Bob v1 -> v2 so H_bob is also superseded (not live in any active span).
+    let mut bob_v2 = Span {
+        trace_id: tid_bob,
+        span_id: sid_bob,
+        user_id: "bob".into(),
+        name: "chat".into(),
+        output_text: bob_v2_out.clone(),
+        start_ns: 1_736_000_000_000_000_007,
+        end_ns: 1_736_000_000_000_000_008,
+        ..Span::default()
+    };
+    bob_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+    db.ingest_spans_lww(vec![bob_v2])?;
+    db.flush()?;
+
+    // 1. Erase ONLY Alice + VACUUM:
+    //    - Alice's unique suffix (H_alice, C_alice) MUST be redacted from WAL and physically deleted.
+    //    - Shared parent prefix (H_sys, C_sys) and Bob's head (H_bob, C_bob) MUST survive so Bob's
+    //      `wal_entries_since` succeeds without dangling DAG parents.
+    db.delete_user_data("alice")?;
+    let wal_after_alice = db
+        .wal_entries_since(0, 5000)
+        .expect("erasing alice must keep bob's shared-prefix superseded v1 WAL readable");
+    assert!(
+        wal_after_alice.iter().any(|e| {
+            let s = String::from_utf8_lossy(&e.payload);
+            s.contains(&shared_sys_prompt) && s.contains(&bob_v1_msg)
+        }),
+        "bob's superseded v1 WAL record must retain shared system prompt and bob message"
+    );
+    assert!(
+        wal_after_alice
+            .iter()
+            .all(|e| !String::from_utf8_lossy(&e.payload).contains(&alice_v1_msg)),
+        "alice's unique superseded message must be redacted from WAL immediately"
+    );
+
+    let vac1 = db.vacuum()?;
+    assert_eq!(
+        vac1.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+    let wal_after_vac1 = db
+        .wal_entries_since(0, 5000)
+        .expect("WAL replication pull must succeed after VACUUM while bob retains H_bob -> H_sys");
+    assert!(
+        wal_after_vac1.iter().any(|e| {
+            let s = String::from_utf8_lossy(&e.payload);
+            s.contains(&shared_sys_prompt) && s.contains(&bob_v1_msg)
+        })
+    );
+    {
+        let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
+        assert!(
+            merkle.get_dag_node(h_alice)?.is_none() && merkle.read_blob(c_alice).is_err(),
+            "alice's unique superseded DAG node and chunk must be physically deleted"
+        );
+        assert!(
+            merkle.get_dag_node(h_sys)?.is_some() && merkle.read_blob(c_sys).is_ok(),
+            "shared parent H_sys and C_sys must survive VACUUM while bob still owns H_bob"
+        );
+        let bob_msgs = merkle.reconstruct_messages(h_bob)?;
+        assert_eq!(bob_msgs.len(), 2);
+        assert_eq!(bob_msgs[0].content, shared_sys_prompt);
+        assert_eq!(bob_msgs[1].content, bob_v1_msg);
+    }
+
+    // 2. Now erase Bob + VACUUM: no other owner remains, so H_bob, C_bob, H_sys, and C_sys
+    //    MUST all be redacted from WAL and physically deleted from chunks/!
+    db.delete_user_data("bob")?;
+    let vac2 = db.vacuum()?;
+    assert_eq!(
+        vac2.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+    for entry in db.wal_entries_since(0, 5000)? {
+        let s = String::from_utf8_lossy(&entry.payload);
+        assert!(
+            !s.contains(&shared_sys_prompt),
+            "shared system prompt must be redacted from WAL once both owners are erased"
+        );
+        assert!(!s.contains(&bob_v1_msg));
+        assert!(!s.contains(&alice_v1_msg));
+    }
+    drop(db);
+
+    let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
+    assert!(
+        merkle.get_dag_node(h_bob)?.is_none() && merkle.read_blob(c_bob).is_err(),
+        "bob's DAG node and chunk must be physically deleted"
+    );
+    assert!(
+        merkle.get_dag_node(h_sys)?.is_none() && merkle.read_blob(c_sys).is_err(),
+        "shared parent H_sys and C_sys must be physically deleted once both alice and bob are erased"
+    );
+    Ok(())
+}

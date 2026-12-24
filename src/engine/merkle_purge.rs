@@ -950,37 +950,22 @@ impl MerklePurgeTarget<'_> {
             }
             None => PayloadPurge::default(),
         };
-        let (matched_reclaim_owners, other_reclaim_hashes) =
+        let (matched_reclaim_owners, other_reclaim_roots) =
             if matches!(key_filter, PurgeKeyFilter::All) && (recovery.is_none() || spans.is_some())
             {
                 let (ud, tid) = match self {
                     Self::User(uid) => (Some(MerkleDagStore::reclaim_user_digest(uid)), None),
                     Self::Trace(id) => (None, Some(id)),
                 };
-                let (matched, others) = merkle.promote_reclaim_owners_into(
+                merkle.promote_reclaim_owners_into(
                     ud,
                     tid,
                     recovery.map(|r| r.cursor),
                     &mut purge.roots,
-                );
-                (matched, others)
+                )
             } else {
-                (Vec::new(), HashSet::new())
+                (Vec::new(), MerkleRoots::default())
             };
-        if !other_reclaim_hashes.is_empty() {
-            purge
-                .roots
-                .chunks
-                .retain(|h| !other_reclaim_hashes.contains(h));
-            purge
-                .roots
-                .heads
-                .retain(|h| !other_reclaim_hashes.contains(h));
-            purge
-                .roots
-                .manifests
-                .retain(|h| !other_reclaim_hashes.contains(h));
-        }
         if let Some(extra) = extra_links {
             if let Some(traces) = extra.exclusive_traces {
                 purge.traces.extend(traces.iter().copied());
@@ -1171,8 +1156,9 @@ impl MerklePurgeTarget<'_> {
         if let Some(owner) = &edge_owner {
             purge.roots.chunks.extend(merkle.edge_owner_hashes(owner, edge_before));
         }
-        merkle.queue_purge(
+        merkle.queue_purge_with_protected(
             purge.roots,
+            other_reclaim_roots,
             &purge.traces,
             purge.deleted_heads,
             purge.shared_heads,
