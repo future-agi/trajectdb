@@ -244,3 +244,5 @@ mod e2e_vector_hnsw_ivf_lww_erasure;
 mod whole_row_lww_property;
 #[path = "mv_span_aliases_and_defaults.rs"]
 mod mv_span_aliases_and_defaults;
+#[path = "mv_shared_rls_scope_reads.rs"]
+mod mv_shared_rls_scope_reads;

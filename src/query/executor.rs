@@ -45905,10 +45905,14 @@ fn execute_select_leaf_inner(
                 for agg in &mv_def.aggregates {
                     cols.push(agg.alias.clone());
                 }
-                let mv_rows = db.mv_catalog().query_mv_rows_scoped(
+                let apply_name_filter = !(crate::cluster::apply_level::mv_shared_rls_read_filter_active()
+                    && !legacy_mv_rls
+                    && !mv_policy_filters.is_empty());
+                let mv_rows = db.mv_catalog().query_mv_rows_scoped_ex(
                     &mv_def.name,
                     caller_id.tenant_scope.as_deref(),
                     caller_id.is_admin,
+                    apply_name_filter,
                 )?;
                 let mut rows: Vec<RowMap> = mv_rows
                     .into_iter()

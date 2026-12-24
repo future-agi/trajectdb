@@ -87,6 +87,13 @@ pub const LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS: u32 = 3;
 /// apply preserves level-2 MV column lookup behavior.
 pub const LEVEL_SPAN_MV_ALIASES_AND_DEFAULTS: u32 = 3;
 
+/// First level at which Multi-Raft apply skips the legacy single-scope tenant-key name filter on
+/// shared materialized view reads once exact per-policy column filters are queued, and evaluates
+/// multi-key tenant matching across all tenant group keys rather than stopping on the first key in
+/// map order. Below level 3 (rolling upgrades from `v1.13.2`), replicated apply preserves level-2
+/// read filtering behavior.
+pub const LEVEL_MV_SHARED_RLS_READ_FILTER: u32 = 3;
+
 /// Level of a log entry or snapshot that carries no `apply_level` key, i.e. one written by a
 /// build that predates apply levels.
 pub const APPLY_LEVEL_UNSTAMPED: u32 = 1;
@@ -745,6 +752,7 @@ std::thread_local! {
     static WORKER_LEGACY_TUPLE_ELEMENT_OBJECT: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -833,6 +841,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_tuple_element_object: bool,
     legacy_iceberg_monotonic_timestamps: bool,
     legacy_span_mv_aliases_and_defaults: bool,
+    legacy_mv_shared_rls_read_filter: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -859,6 +868,7 @@ impl ApplyContextSnapshot {
             || self.legacy_tuple_element_object
             || self.legacy_iceberg_monotonic_timestamps
             || self.legacy_span_mv_aliases_and_defaults
+            || self.legacy_mv_shared_rls_read_filter
     }
 }
 
@@ -887,6 +897,19 @@ pub(crate) fn span_mv_aliases_and_defaults_active() -> bool {
 #[inline]
 pub(crate) fn legacy_span_mv_aliases_and_defaults_active() -> bool {
     !span_mv_aliases_and_defaults_active()
+}
+
+/// Returns `true` when shared MV reads defer row filtering to exact per-policy column filters
+/// (`apply_level >= 3` or standalone).
+#[inline]
+pub(crate) fn mv_shared_rls_read_filter_active() -> bool {
+    !replicated_apply_below(LEVEL_MV_SHARED_RLS_READ_FILTER)
+        && !WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_mv_shared_rls_read_filter_active() -> bool {
+    !mv_shared_rls_read_filter_active()
 }
 
 /// Returns `true` when `ORDER BY` window evaluation must use level-1 legacy rules on this thread
@@ -1108,6 +1131,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_tuple_element_object: legacy_tuple_element_object_active(),
         legacy_iceberg_monotonic_timestamps: legacy_iceberg_monotonic_timestamps_active(),
         legacy_span_mv_aliases_and_defaults: legacy_span_mv_aliases_and_defaults_active(),
+        legacy_mv_shared_rls_read_filter: legacy_mv_shared_rls_read_filter_active(),
     }
 }
 
@@ -1136,6 +1160,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_tuple_elem_obj: bool,
         prev_iceberg_ts: bool,
         prev_span_mv_aliases: bool,
+        prev_mv_shared_rls: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1163,6 +1188,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_TUPLE_ELEMENT_OBJECT.with(|c| c.set(self.prev_tuple_elem_obj));
             WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS.with(|c| c.set(self.prev_iceberg_ts));
             WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS.with(|c| c.set(self.prev_span_mv_aliases));
+            WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER.with(|c| c.set(self.prev_mv_shared_rls));
         }
     }
     let _restore = Restore {
@@ -1205,6 +1231,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_iceberg_monotonic_timestamps)),
         prev_span_mv_aliases: WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS
             .with(|c| c.replace(ctx.legacy_span_mv_aliases_and_defaults)),
+        prev_mv_shared_rls: WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER
+            .with(|c| c.replace(ctx.legacy_mv_shared_rls_read_filter)),
     };
     f()
 }
