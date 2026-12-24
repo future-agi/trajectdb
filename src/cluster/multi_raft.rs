@@ -8422,9 +8422,10 @@ impl ShardRaftGroup {
             .wrapping_add(now_unix_nanos() & 0xFFFF);
         // Entries already in the log may have been applied by an earlier process before its
         // applied watermark was persisted, so applying them again is not hashed.
+        let raft_snapshot_index = raft_node.snapshot_index;
         let apply_results_floor = raft_node
             .last_log_index()
-            .max(raft_node.snapshot_index)
+            .max(raft_snapshot_index)
             .max(persisted_applied);
         let pending_install_target =
             load_install_pending(&persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
@@ -8448,7 +8449,7 @@ impl ShardRaftGroup {
             apply_halted: install_pending,
             snapshot_install_pending: install_pending,
             halted_at_index: install_pending
-                .then_some(persisted_applied.max(raft_node.snapshot_index).max(1)),
+                .then_some(persisted_applied.max(raft_snapshot_index).max(1)),
             halted_last_log: None,
             apply_halted_since: install_pending.then_some(now),
             halted_handoff_at: None,
@@ -78864,7 +78865,7 @@ mod routed_replication_tests {
         //    - DROP VIEW does not materialize rows into physical target
         db.query("CREATE TABLE l2_tgt (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")?;
         {
-            let _rep = ReplicatedApplyGuard::enter();
+            let _rep = ReplicatedApplyGuard::enter(0);
             let _lvl2 = ApplyLevelScope::enter(2);
             db.query(
                 "CREATE MATERIALIZED VIEW mv_l2_ttl TO l2_tgt TTL start_ns + INTERVAL 1 DAY AS \
@@ -78968,7 +78969,7 @@ mod routed_replication_tests {
 
         db.query("CREATE TABLE l3_tgt (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")?;
         {
-            let _rep = ReplicatedApplyGuard::enter();
+            let _rep = ReplicatedApplyGuard::enter(0);
             let _lvl3 = ApplyLevelScope::enter(3);
             let ttl_err = db.query(
                 "CREATE MATERIALIZED VIEW mv_l3_ttl TO l3_tgt TTL start_ns + INTERVAL 1 DAY AS \
@@ -78997,9 +78998,8 @@ mod routed_replication_tests {
 
         // 6. Detached-cold recompute during level-3 replicated apply returns halting `DbError::Storage`
         //    (whereas direct query returns `DbError::InvalidArgument`).
-        let cold_dir = dir.join("cold_obj");
-        fs::create_dir_all(&cold_dir)?;
-        let cold = Arc::new(crate::storage::cold_store::LocalDirColdStore::new(&cold_dir)?);
+        let cold: Arc<dyn crate::storage::object_store::ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
         let cold_db_dir = dir.join("cold_recomp_db");
         let old_ns = 1_700_000_000_000_000_000u64;
         {
@@ -79007,43 +79007,32 @@ mod routed_replication_tests {
             ccfg.cold_store = Some(cold.clone());
             let cdb = TrajectDb::open(ccfg)?;
             cdb.query(
-                "CREATE MATERIALIZED VIEW mv_cold_min AS \
+                "CREATE TABLE cold_min_tgt (model String, min_c Float64) ENGINE = MergeTree ORDER BY model",
+            )?;
+            cdb.query(
+                "CREATE MATERIALIZED VIEW mv_cold_min TO cold_min_tgt AS \
                  SELECT model, min(cost_usd) AS min_c FROM spans GROUP BY model",
             )?;
             let tid = TraceId([94; 16]);
+            let mk_cold_span = |sid: u8, cost: f64, off_ns: u64, ver: i64| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId([sid; 8]),
+                    model: "m_cold".into(),
+                    cost_usd: cost,
+                    start_ns: old_ns + off_ns,
+                    end_ns: old_ns + off_ns + 1_000,
+                    ..Default::default()
+                };
+                sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+                sp
+            };
             cdb.ingest_spans_lww(vec![
-                Span {
-                    trace_id: tid,
-                    span_id: SpanId([1; 8]),
-                    model: "m_cold".into(),
-                    cost_usd: 10.0,
-                    start_ns: old_ns,
-                    end_ns: old_ns + 1_000,
-                    version_ns: 1,
-                    ..Default::default()
-                },
-                Span {
-                    trace_id: tid,
-                    span_id: SpanId([2; 8]),
-                    model: "m_cold".into(),
-                    cost_usd: 50.0,
-                    start_ns: old_ns + 10_000,
-                    end_ns: old_ns + 11_000,
-                    version_ns: 1,
-                    ..Default::default()
-                },
+                mk_cold_span(1, 10.0, 0, 1),
+                mk_cold_span(2, 50.0, 10_000, 1),
             ])?;
             // Retract span 1 to trigger non-invertible recompute flag.
-            cdb.ingest_spans_lww(vec![Span {
-                trace_id: tid,
-                span_id: SpanId([1; 8]),
-                model: "m_cold".into(),
-                cost_usd: 90.0,
-                start_ns: old_ns,
-                end_ns: old_ns + 1_000,
-                version_ns: 2,
-                ..Default::default()
-            }])?;
+            cdb.ingest_spans_lww(vec![mk_cold_span(1, 90.0, 0, 2)])?;
             cdb.flush()?;
             cdb.set_retention_policy(crate::storage::tiering::RetentionPolicy {
                 policy_id: "mv_cold_move".into(),
@@ -79068,7 +79057,7 @@ mod routed_replication_tests {
             "direct query should return InvalidArgument, got {direct_err:?}"
         );
         {
-            let _rep = ReplicatedApplyGuard::enter();
+            let _rep = ReplicatedApplyGuard::enter(0);
             let _lvl3 = ApplyLevelScope::enter(3);
             let rep_err = detached_db
                 .query("SELECT model, min_c FROM mv_cold_min")
@@ -79107,9 +79096,14 @@ mod routed_replication_tests {
             {
                 let mut rt = follower.runtime.lock().unwrap();
                 rt.persisted_applied_index = 10;
-                rt.node.snapshot_index = 25;
-                rt.node.snapshot_term = 2;
-                rt.node.save_snapshot_meta()?;
+                let snap_resp = rt.node.handle_install_snapshot(&InstallSnapshotReq {
+                    term: 2,
+                    leader_id: 1,
+                    last_included_index: 25,
+                    last_included_term: 2,
+                    data: Vec::new(),
+                })?;
+                assert!(snap_resp.success);
                 persist_install_pending(
                     &follower.persist_dir.join(INSTALL_PENDING_STATE_FILE),
                     25,

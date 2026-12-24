@@ -12894,7 +12894,7 @@ impl CustomTableSchema {
 
     // Direct storage callers pass None for a physical key. SQL always passes Some,
     // including for the implicit default database.
-    fn matches_database(&self, database: Option<&str>) -> bool {
+    pub(crate) fn matches_database(&self, database: Option<&str>) -> bool {
         database.is_none_or(|db| self.database_name().eq_ignore_ascii_case(db))
     }
 

@@ -5161,7 +5161,7 @@ pub(crate) fn pre_check_ddl_authorization(
             target_table,
             ..
         } => {
-            if let Some(ref tgt) = target_table {
+            if let Some(tgt) = target_table {
                 if let Some(actual_tgt) = resolve_custom_table_name(db, tgt) {
                     let _ = check_dml_table_and_rls(db, active_role, &actual_tgt)?;
                     let tgt_schema = db.custom_tables().describe_table(&actual_tgt)?;
@@ -149908,7 +149908,10 @@ mod tests {
         assert!((left_join.rows[0][1].as_f64().unwrap() - 160.0).abs() < 1e-6);
         assert!((left_join.rows[0][2].as_f64().unwrap() - 40.0).abs() < 1e-6);
         assert_eq!(left_join.rows[2][0], JsonValue::String("gamma".into()));
-        assert!(left_join.rows[2][1].is_null() || left_join.rows[2][1].as_f64() == Some(0.0));
+        assert!(
+            matches!(left_join.rows[2][1], JsonValue::Null)
+                || left_join.rows[2][1].as_f64() == Some(0.0)
+        );
 
         // Direct non-grouped right-side INNER JOIN must decode AggregateFunction columns into numeric values (not raw JSON strings!).
         let plain_join = db
@@ -149966,16 +149969,19 @@ mod tests {
 
             let tid = TraceId([72; 16]);
             // Initial spans: m1 has min 10.0 (with another span at 60.0), m2 has min 20.0.
-            let mk = |sid: u8, name: &str, model: &str, cost: f64, ver: u64| Span {
-                trace_id: tid,
-                span_id: SpanId([sid; 8]),
-                name: name.into(),
-                start_ns: base_ns,
-                end_ns: base_ns + 1_000,
-                model: model.into(),
-                cost_usd: cost,
-                version_ns: ver,
-                ..Default::default()
+            let mk = |sid: u8, name: &str, model: &str, cost: f64, ver: i64| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId([sid; 8]),
+                    name: name.into(),
+                    start_ns: base_ns,
+                    end_ns: base_ns + 1_000,
+                    model: model.into(),
+                    cost_usd: cost,
+                    ..Default::default()
+                };
+                sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+                sp
             };
             db.ingest_spans_lww(vec![
                 mk(1, "del_path", "m1", 10.0, 1),
@@ -150117,14 +150123,14 @@ mod tests {
         cfg.enable_query_cache = true;
         let db = TrajectDb::open(cfg).unwrap();
         db.query(
-            "CREATE TABLE ttl_cache_tgt (bucket DateTime, model String, cnt UInt64) \
+            "CREATE TABLE ttl_cache_tgt (bucket DateTime64(9), model String, cnt UInt64) \
              ENGINE = MergeTree ORDER BY (bucket, model) \
              TTL bucket + INTERVAL 1 SECOND DELETE",
         )
         .unwrap();
         db.query(
             "CREATE MATERIALIZED VIEW mv_ttl_cache TO ttl_cache_tgt AS \
-             SELECT toStartOfSecond(start_ns) AS bucket, model, count() AS cnt \
+             SELECT start_ns AS bucket, model, count() AS cnt \
              FROM spans GROUP BY bucket, model",
         )
         .unwrap();

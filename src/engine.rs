@@ -23191,8 +23191,8 @@ impl TrajectDb {
         caller_role: Option<&str>,
         is_admin: bool,
         caller_tenant: Option<&str>,
-    ) -> Result<HashMap<String, HashMap<String, BTreeMap<String, JsonValue>>>> {
-        let mut out: HashMap<String, HashMap<String, BTreeMap<String, JsonValue>>> = HashMap::new();
+    ) -> Result<RecomputedMvFlatRowsByView> {
+        let mut out: RecomputedMvFlatRowsByView = HashMap::new();
         let target_mvs = self.mv_catalog.get_mvs_for_target(target_name)?;
         if target_mvs.is_empty() {
             return Ok(out);
@@ -23236,8 +23236,6 @@ impl TrajectDb {
                     }
                     let rows = self.mv_catalog.recompute_mv_flat_rows_by_gkey_from_spans(
                         &def.name,
-                        caller_tenant,
-                        is_admin,
                         kr.as_ref(),
                         |emit, needs_attr| {
                             if let Some(s3) = self.stateless_s3() {
@@ -23262,8 +23260,6 @@ impl TrajectDb {
                     let scores = db.eval_lsm.all_scores()?;
                     let rows = self.mv_catalog.recompute_mv_flat_rows_by_gkey_from_scores(
                         &def.name,
-                        caller_tenant,
-                        is_admin,
                         kr.as_ref(),
                         &scores,
                     )?;
@@ -64608,6 +64604,11 @@ impl TrajectDb {
         crate::query::executor::statement_reads_ttl_mv_or_target(self, stmt)
     }
 }
+
+/// Finalized flat rows keyed by `(view_name -> group_key -> row)` used when evaluating target
+/// table deletes against recomputed retracted non-invertible materialized views.
+pub(crate) type RecomputedMvFlatRowsByView =
+    HashMap<String, HashMap<String, BTreeMap<String, JsonValue>>>;
 
 /// Merge body-named metadata fields from `incoming` into an existing stored `MediaTrack` header,
 /// preserving stored metadata (such as `attributes` and `user_id`) for any omitted fields.

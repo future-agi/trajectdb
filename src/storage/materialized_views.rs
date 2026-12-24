@@ -13862,45 +13862,36 @@ mod tests {
 
         let mk_def = |name: &str| {
             MaterializedViewDef::new(
-                name.into(),
-                Some("shared_del_tgt".into()),
+                name,
                 MvSourceTable::Spans,
-                vec![MvGroupByKey::Column("model".into())],
+                Some("shared_del_tgt".into()),
+                vec![MvGroupKey::Column("model".into())],
+                None,
                 vec![MvAggregateSpec {
                     func: MvAggregateFunc::Count,
-                    column: None,
-                    quantile: None,
-                    arg_column: None,
+                    expr: "*".into(),
                     alias: "cnt".into(),
-                    is_state: false,
+                    condition: None,
                 }],
             )
         };
-        cat.create_mv(mk_def("mv_atomic_a")).unwrap();
-        cat.create_mv(mk_def("mv_atomic_b")).unwrap();
+        cat.create_mv(mk_def("mv_atomic_a"), false).unwrap();
+        cat.create_mv(mk_def("mv_atomic_b"), false).unwrap();
 
         let tid = TraceId([81; 16]);
-        let s_del = Span {
-            trace_id: tid,
-            span_id: SpanId([1; 8]),
-            model: "g_del".into(),
-            version_ns: 1,
-            ..Default::default()
+        let mk_span = |sid: u8, model: &str, ver: i64| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: SpanId([sid; 8]),
+                model: model.into(),
+                ..Default::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+            sp
         };
-        let s_moved_v1 = Span {
-            trace_id: tid,
-            span_id: SpanId([2; 8]),
-            model: "g_del".into(),
-            version_ns: 1,
-            ..Default::default()
-        };
-        let s_moved_v2 = Span {
-            trace_id: tid,
-            span_id: SpanId([2; 8]),
-            model: "g_keep".into(),
-            version_ns: 2,
-            ..Default::default()
-        };
+        let s_del = mk_span(1, "g_del", 1);
+        let s_moved_v1 = mk_span(2, "g_del", 1);
+        let s_moved_v2 = mk_span(2, "g_keep", 2);
         cat.on_spans_ingested(&[s_del.clone(), s_moved_v1]).unwrap();
 
         // Spill run 1 to `.seen.*.sst` for both views so both keys exist in SST run 1.
@@ -13966,13 +13957,20 @@ mod tests {
         for name in ["mv_atomic_a", "mv_atomic_b"] {
             let mv = guard.views.get(name).unwrap();
             assert_eq!(mv.groups.len(), 1);
+            let disk = mv
+                .seen_store
+                .lookup_keys(&[k1.clone(), k2.clone()])
+                .read(None)
+                .unwrap();
+            let r1 = mv.seen_store.mem.get(&k1).or_else(|| disk.get(&k1));
+            let r2 = mv.seen_store.mem.get(&k2).or_else(|| disk.get(&k2));
             assert!(
-                mv.seen_store.mem.get(&k1).is_some_and(|r| r.target_deleted),
-                "{name}: key 1 whose winning SST entry was in g_del must be marked target_deleted"
+                r1.is_some_and(|r| r.target_deleted),
+                "{name}: key 1 whose winning SST entry was in g_del must be marked target_deleted (got {r1:?})"
             );
             assert!(
-                !mv.seen_store.mem.get(&k2).is_some_and(|r| r.target_deleted),
-                "{name}: key 2 whose winning SST entry moved to g_keep must NOT be marked target_deleted"
+                !r2.is_some_and(|r| r.target_deleted),
+                "{name}: key 2 whose winning SST entry moved to g_keep must NOT be marked target_deleted (got {r2:?})"
             );
         }
         drop(guard);
