@@ -25096,7 +25096,6 @@ impl CustomTableStore {
         let ord_defs_ref = ord_defs.as_slice();
         let ord_tkinds_ref = ord_temporal_kinds.as_slice();
         let ord_wides_ref = ord_wide_kinds.as_slice();
-        let any_ord_wide = ord_wides_ref.iter().any(|&w| w != CtWideIntKind::None);
         let specs_ref = &specs;
         let kr_ref = kr.as_ref();
         let bc_ref = Some(self.block_cache.as_ref());
@@ -25240,8 +25239,8 @@ impl CustomTableStore {
                 }
 
                 let mut k0_cands: Vec<(usize, TopKKey)> = Vec::new();
-                if !any_ord_wide
-                    && let Some(raw0) = raw_cache.get(&ord0_def.col_id)
+                let wide0 = ord_wides_ref[0];
+                if let Some(raw0) = raw_cache.get(&ord0_def.col_id)
                     && let Some(mut view0) = CtBlockView::parse_cached(
                         raw0,
                         row_count,
@@ -25251,6 +25250,10 @@ impl CustomTableStore {
                         ord0_def.col_id,
                         kr_ref,
                     )?
+                    .filter(|v| {
+                        wide0 == CtWideIntKind::None
+                            || matches!(v, CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_))
+                    })
                 {
                     maybe_attach_tile_cache(
                         &mut view0,
@@ -25690,9 +25693,11 @@ impl CustomTableStore {
                     let mut tie_views: Vec<TieColSource<'_>> =
                         Vec::with_capacity(ord_defs_ref.len() - 1);
                     let mut all_tie_views_ok = true;
-                    for od in &ord_defs_ref[1..] {
+                    for (ti, od) in ord_defs_ref[1..].iter().enumerate() {
+                        let wide_i = ord_wides_ref[ti + 1];
                         if let Some(raw) = raw_cache.get(&od.col_id) {
-                            if !k0_row_indices.is_empty()
+                            if wide_i == CtWideIntKind::None
+                                && !k0_row_indices.is_empty()
                                 && raw.first().copied() == Some(COL_ENC_DICT_STR_FDBP)
                                 && let Some(ids_only) =
                                     ParsedFdbpIdsOnly::parse(&raw[1..], row_count)?
@@ -25708,7 +25713,14 @@ impl CustomTableStore {
                                 schema_ref,
                                 od.col_id,
                                 kr_ref,
-                            )? {
+                            )?
+                            .filter(|v| {
+                                wide_i == CtWideIntKind::None
+                                    || matches!(
+                                        v,
+                                        CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_)
+                                    )
+                            }) {
                                 maybe_attach_tile_cache(
                                     &mut v,
                                     bc_ref,

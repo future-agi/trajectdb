@@ -30776,10 +30776,22 @@ fn substitute_expr_columns(
     }
 }
 
-fn col_has_subst_dot_prefix(low: &str, subst: &HashMap<String, Expr>) -> bool {
+fn col_has_unrewritable_subst_dot_prefix(low: &str, subst: &HashMap<String, Expr>) -> bool {
     for (idx, ch) in low.char_indices() {
-        if ch == '.' && subst.contains_key(&low[..idx]) {
-            return true;
+        if ch == '.' {
+            let prefix = &low[..idx];
+            if let Some(target) = subst.get(prefix) {
+                // Identity pass-through of a bare inner column (`SELECT id, payload FROM ev` with
+                // outer `payload.status`): the dotted reference remains valid directly over the
+                // inner table with no rewrite needed.
+                let is_same_bare_col = matches!(
+                    target,
+                    Expr::Column(rc) if !rc.contains('.') && rc.eq_ignore_ascii_case(prefix)
+                );
+                if !is_same_bare_col {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -30800,13 +30812,13 @@ fn col_name_has_unrewritable_derived_ref(
     if subst.contains_key(&low) {
         return false;
     }
-    c.contains('.') && col_has_subst_dot_prefix(&low, subst)
+    c.contains('.') && col_has_unrewritable_subst_dot_prefix(&low, subst)
 }
 
 /// Returns `true` when `expr` contains a JSON path extraction or dotted column access rooted at a
 /// derived-table projection that `substitute_expr_columns` cannot rewrite soundly into a flat
 /// expression over the inner table (for example `u->'name'` when `u` is `payload->'user'`, `CAST`,
-/// or `if()`, or `p.name` when `p` is a derived-table column).
+/// or `if()`, or `p.name` when `p` is a renamed/computed derived-table column).
 fn expr_has_unrewritable_derived_ref(
     expr: &Expr,
     subst: &HashMap<String, Expr>,
@@ -30825,7 +30837,7 @@ fn expr_has_unrewritable_derived_ref(
             match subst.get(&low) {
                 Some(Expr::Column(rc)) => rc.contains('.'),
                 Some(_) => true,
-                None => column.contains('.') && col_has_subst_dot_prefix(&low, subst),
+                None => column.contains('.') && col_has_unrewritable_subst_dot_prefix(&low, subst),
             }
         }
         Expr::Binary { left, right, .. } => {
