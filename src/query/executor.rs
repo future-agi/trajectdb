@@ -31792,6 +31792,21 @@ fn factor_common_or_conjuncts(expr: Expr) -> Expr {
 /// preserving already-qualified columns (`a.b`), wildcards (`*`), and (optionally) `skip_aliases`.
 /// When descending into nested subqueries, ONLY qualifies columns that do NOT belong to the inner
 /// subquery's own schema (turning correlated bare outer refs like `p_partkey` into `part.p_partkey`!).
+fn is_unit_first_date_fn(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "DATEADD"
+            | "DATE_ADD"
+            | "DATESUB"
+            | "DATE_SUB"
+            | "TIMESTAMPADD"
+            | "TIMESTAMP_ADD"
+            | "TIMESTAMPSUB"
+            | "TIMESTAMP_SUB"
+    )
+}
+
 fn qualify_expr_cols(
     db: &TrajectDb,
     expr: &mut Expr,
@@ -31841,8 +31856,20 @@ fn qualify_expr_cols(
             qualify_expr_cols(db, low, unique_owner, skip_aliases, ctes);
             qualify_expr_cols(db, high, unique_owner, skip_aliases, ctes);
         }
-        Expr::Function { args, .. } => {
-            for a in args {
+        Expr::Function { name, args } => {
+            // Preserve unquoted calendar unit keywords in unit-first date functions (such as
+            // `dateAdd(day, -1, c.ts)`) so qualification never rewrites a unit keyword into
+            // `table.day` when a joined table happens to define a column with that name.
+            let skip_first_unit = !crate::cluster::apply_level::legacy_asof_semantic_key_selection_active()
+                && is_unit_first_date_fn(name)
+                && args.len() >= 3
+                && matches!(
+                    args.first(),
+                    Some(Expr::Column(c))
+                        if !c.contains('.')
+                            && CalendarInterval::from_unit(1, c).is_some()
+                );
+            for a in args.iter_mut().skip(usize::from(skip_first_unit)) {
                 qualify_expr_cols(db, a, unique_owner, skip_aliases, ctes);
             }
         }
@@ -120707,18 +120734,59 @@ fn execute_join(
         if matches!(jc.kind, JoinKind::Asof | JoinKind::AsofLeft) {
             let mut asof_pred: Option<(Expr, BinOp, Expr)> = None;
             let mut other_residuals: Vec<Expr> = Vec::new();
+
             fn collect_asof_expr_cols(e: &Expr, out: &mut Vec<String>) {
                 match e {
                     Expr::Column(c) => out.push(c.clone()),
+                    Expr::JsonExtract { column, .. } => out.push(column.clone()),
                     Expr::Binary { left, right, .. } => {
                         collect_asof_expr_cols(left, out);
                         collect_asof_expr_cols(right, out);
                     }
                     Expr::Not(expr)
+                    | Expr::UnaryNeg(expr)
                     | Expr::Cast { expr, .. }
-                    | Expr::IsNull { expr, .. } => collect_asof_expr_cols(expr, out),
-                    Expr::Function { args, .. } => {
-                        for a in args {
+                    | Expr::IsNull { expr, .. }
+                    | Expr::CountDistinct(expr)
+                    | Expr::InList { expr, .. }
+                    | Expr::NotInList { expr, .. } => collect_asof_expr_cols(expr, out),
+                    Expr::Between {
+                        expr, low, high, ..
+                    } => {
+                        collect_asof_expr_cols(expr, out);
+                        collect_asof_expr_cols(low, out);
+                        collect_asof_expr_cols(high, out);
+                    }
+                    Expr::Case {
+                        operand,
+                        branches,
+                        else_expr,
+                    } => {
+                        if let Some(op) = operand {
+                            collect_asof_expr_cols(op, out);
+                        }
+                        for (w, t) in branches {
+                            collect_asof_expr_cols(w, out);
+                            collect_asof_expr_cols(t, out);
+                        }
+                        if let Some(el) = else_expr {
+                            collect_asof_expr_cols(el, out);
+                        }
+                    }
+                    Expr::Function { name, args } => {
+                        // In unit-first date functions such as `dateAdd(second, -30, c.ts)`, the
+                        // unquoted first argument is a calendar time-unit keyword (matching
+                        // `eval_expr`), never a table column even if a table defines a column with
+                        // the same name.
+                        let skip_first_unit = is_unit_first_date_fn(name)
+                            && args.len() >= 3
+                            && matches!(
+                                args.first(),
+                                Some(Expr::Column(c))
+                                    if !c.contains('.')
+                                        && CalendarInterval::from_unit(1, c).is_some()
+                            );
+                        for a in args.iter().skip(usize::from(skip_first_unit)) {
                             collect_asof_expr_cols(a, out);
                         }
                     }
@@ -120749,30 +120817,180 @@ fn execute_join(
                     other => other,
                 }
             };
-            for conj in residuals {
-                if asof_pred.is_none()
-                    && let Expr::Binary {
-                        left: ref l_expr,
+            fn expr_has_asof_offset(e: &Expr) -> bool {
+                match e {
+                    Expr::Binary { op, left, right } => {
+                        matches!(op, BinOp::Add | BinOp::Sub)
+                            || expr_has_asof_offset(left)
+                            || expr_has_asof_offset(right)
+                    }
+                    Expr::Function { name, args } => {
+                        let up = name.to_ascii_uppercase();
+                        matches!(
+                            up.as_str(),
+                            "DATE_ADD"
+                                | "DATEADD"
+                                | "DATE_SUB"
+                                | "DATESUB"
+                                | "ADDSECONDS"
+                                | "ADDMILLISECONDS"
+                                | "ADDMICROSECONDS"
+                                | "ADDNANOSECONDS"
+                                | "ADDMINUTES"
+                                | "ADDHOURS"
+                                | "ADDDAYS"
+                                | "ADDWEEKS"
+                                | "ADDMONTHS"
+                                | "ADDQUARTERS"
+                                | "ADDYEARS"
+                                | "SUBTRACTSECONDS"
+                                | "SUBTRACTMILLISECONDS"
+                                | "SUBTRACTMICROSECONDS"
+                                | "SUBTRACTNANOSECONDS"
+                                | "SUBTRACTMINUTES"
+                                | "SUBTRACTHOURS"
+                                | "SUBTRACTDAYS"
+                                | "SUBTRACTWEEKS"
+                                | "SUBTRACTMONTHS"
+                                | "SUBTRACTQUARTERS"
+                                | "SUBTRACTYEARS"
+                                | "TIMESTAMPADD"
+                                | "TIMESTAMP_ADD"
+                                | "TIMESTAMPSUB"
+                                | "TIMESTAMP_SUB"
+                                | "PLUS"
+                                | "MINUS"
+                        ) || args.iter().any(expr_has_asof_offset)
+                    }
+                    Expr::Cast { expr, .. } | Expr::Not(expr) | Expr::UnaryNeg(expr) => {
+                        expr_has_asof_offset(expr)
+                    }
+                    _ => false,
+                }
+            }
+            let semantic_asof =
+                !crate::cluster::apply_level::legacy_asof_semantic_key_selection_active();
+            if !semantic_asof {
+                for conj in residuals {
+                    if asof_pred.is_none()
+                        && let Expr::Binary {
+                            left: ref l_expr,
+                            op,
+                            right: ref r_expr,
+                        } = conj
+                        && matches!(op, BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt)
+                    {
+                        let (ll, lr) = expr_side(l_expr);
+                        let (rl, rr) = expr_side(r_expr);
+                        if ll && !lr && rr && !rl {
+                            asof_pred = Some((l_expr.as_ref().clone(), op, r_expr.as_ref().clone()));
+                            continue;
+                        } else if lr && !ll && rl && !rr {
+                            asof_pred = Some((
+                                r_expr.as_ref().clone(),
+                                flip_ineq(op),
+                                l_expr.as_ref().clone(),
+                            ));
+                            continue;
+                        }
+                    }
+                    other_residuals.push(conj);
+                }
+            } else {
+                let expr_col_set =
+                    |e: &Expr| -> std::collections::BTreeSet<(bool, bool, String)> {
+                        let mut cols = Vec::new();
+                        collect_asof_expr_cols(e, &mut cols);
+                        cols.into_iter()
+                            .filter_map(|c| {
+                                let (il, ir) = classify_side(&c);
+                                if il || ir {
+                                    let bare = c
+                                        .rsplit('.')
+                                        .next()
+                                        .unwrap_or(&c)
+                                        .to_ascii_lowercase();
+                                    Some((il, ir, bare))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    };
+                // Identify cross-table inequality candidates by their index in `residuals` so
+                // every non-chosen residual keeps its exact written evaluation order.
+                let mut candidates: Vec<(usize, Expr, BinOp, Expr)> = Vec::new();
+                for (idx, conj) in residuals.iter().enumerate() {
+                    if let Expr::Binary {
+                        left: l_expr,
                         op,
-                        right: ref r_expr,
+                        right: r_expr,
                     } = conj
-                    && matches!(op, BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt)
-                {
-                    let (ll, lr) = expr_side(l_expr);
-                    let (rl, rr) = expr_side(r_expr);
-                    if ll && !lr && rr && !rl {
-                        asof_pred = Some((l_expr.as_ref().clone(), op, r_expr.as_ref().clone()));
-                        continue;
-                    } else if lr && !ll && rl && !rr {
-                        asof_pred = Some((
-                            r_expr.as_ref().clone(),
-                            flip_ineq(op),
-                            l_expr.as_ref().clone(),
-                        ));
-                        continue;
+                        && matches!(op, BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt)
+                    {
+                        let (ll, lr) = expr_side(l_expr);
+                        let (rl, rr) = expr_side(r_expr);
+                        if ll && !lr && rr && !rl {
+                            candidates.push((
+                                idx,
+                                l_expr.as_ref().clone(),
+                                *op,
+                                r_expr.as_ref().clone(),
+                            ));
+                        } else if lr && !ll && rl && !rr {
+                            candidates.push((
+                                idx,
+                                r_expr.as_ref().clone(),
+                                flip_ineq(*op),
+                                l_expr.as_ref().clone(),
+                            ));
+                        }
                     }
                 }
-                other_residuals.push(conj);
+                let chosen_res_idx = if candidates.is_empty() {
+                    None
+                } else if candidates.len() == 1 {
+                    let (res_idx, l, op, r) = candidates.into_iter().next().unwrap();
+                    asof_pred = Some((l, op, r));
+                    Some(res_idx)
+                } else {
+                    let offset_free: Vec<usize> = candidates
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, l, _, r))| {
+                            !expr_has_asof_offset(l) && !expr_has_asof_offset(r)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    if offset_free.len() != 1 {
+                        return Err(DbError::InvalidArgument(
+                            "ambiguous ASOF JOIN ON clause: multiple cross-table inequalities must contain exactly one offset-free anchor inequality (such as `r.ts <= l.ts`) with any remaining inequalities expressing offset bounds on the same columns".into(),
+                        ));
+                    }
+                    let anchor_i = offset_free[0];
+                    let anchor_l_cols = expr_col_set(&candidates[anchor_i].1);
+                    let anchor_r_cols = expr_col_set(&candidates[anchor_i].3);
+                    let all_bounds_match_anchor =
+                        candidates.iter().enumerate().all(|(i, (_, l, _, r))| {
+                            i == anchor_i
+                                || ((expr_has_asof_offset(l) || expr_has_asof_offset(r))
+                                    && expr_col_set(l) == anchor_l_cols
+                                    && expr_col_set(r) == anchor_r_cols)
+                        });
+                    if !all_bounds_match_anchor {
+                        return Err(DbError::InvalidArgument(
+                            "ambiguous ASOF JOIN ON clause: multiple cross-table inequalities must compare the same left and right match columns (one offset-free anchor inequality plus offset window bounds)".into(),
+                        ));
+                    }
+                    let (res_idx, l, op, r) = candidates.swap_remove(anchor_i);
+                    asof_pred = Some((l, op, r));
+                    Some(res_idx)
+                };
+                for (idx, conj) in residuals.into_iter().enumerate() {
+                    if Some(idx) != chosen_res_idx {
+                        other_residuals.push(conj);
+                    }
+                }
             }
             let Some((l_asof_expr, asof_op, r_asof_expr)) = asof_pred else {
                 return Err(DbError::QueryParse(
