@@ -37485,6 +37485,88 @@ fn resolve_derived_col_idx(
     None
 }
 
+fn resolve_derived_json_nested_path(cell: &JsonValue, path: &str) -> Option<JsonValue> {
+    let clean = path.trim().trim_start_matches("$.");
+    if clean.is_empty() {
+        return Some(cell.clone());
+    }
+    let mut cur: JsonValue = match cell {
+        JsonValue::String(s) => json::parse(s).ok()?,
+        other => other.clone(),
+    };
+    if let JsonValue::Object(ref m) = cur
+        && let Some(v) = m.get(clean)
+    {
+        return Some(v.clone());
+    }
+    for seg in clean.split('.') {
+        cur = match cur {
+            JsonValue::Object(ref m) => m.get(seg)?.clone(),
+            JsonValue::Array(ref arr) => {
+                let idx = seg.parse::<usize>().ok()?;
+                arr.get(idx)?.clone()
+            }
+            JsonValue::String(ref s) => {
+                let parsed = json::parse(s).ok()?;
+                match parsed {
+                    JsonValue::Object(ref m) => m.get(seg)?.clone(),
+                    JsonValue::Array(ref arr) => {
+                        let idx = seg.parse::<usize>().ok()?;
+                        arr.get(idx)?.clone()
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn resolve_derived_dot_path(
+    col_name: &str,
+    row: &[JsonValue],
+    ctx: &DerivedEvalCtx<'_>,
+) -> Option<JsonValue> {
+    // Strip optional outer `from_alias.` qualifier first (`s.p.name` -> `p.name`).
+    let stripped = if let Some(al) = ctx.from_alias
+        && let Some((first, rest)) = col_name.split_once('.')
+        && first.eq_ignore_ascii_case(al)
+    {
+        if let Some(idx) = ctx.in_cols.iter().position(|c| c.eq_ignore_ascii_case(rest)) {
+            return row.get(idx).cloned();
+        }
+        Some(rest)
+    } else {
+        None
+    };
+
+    for candidate in stripped.into_iter().chain(std::iter::once(col_name)) {
+        // Try longest matching prefix column first so `p.name` resolves `.name` on derived
+        // column `p` rather than binding to an unrelated `name` column.
+        let mut dot_positions: Vec<usize> = candidate
+            .char_indices()
+            .filter_map(|(i, ch)| (ch == '.').then_some(i))
+            .collect();
+        dot_positions.reverse();
+        for pos in dot_positions {
+            let prefix = &candidate[..pos];
+            let remainder = &candidate[pos + 1..];
+            if let Some(idx) = ctx
+                .in_cols
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(prefix))
+                && let Some(cell) = row.get(idx)
+            {
+                return Some(
+                    resolve_derived_json_nested_path(cell, remainder).unwrap_or(JsonValue::Null),
+                );
+            }
+        }
+    }
+    None
+}
+
 fn eval_derived_row_expr(
     e: &crate::query::ast::Expr,
     row: &[JsonValue],
@@ -37498,26 +37580,70 @@ fn eval_derived_row_expr(
     }
     match e {
         Expr::Literal(lit) => eval_literal_json(lit),
-        Expr::Column(c) => resolve_derived_col_idx(c, ctx.from_alias, ctx.in_cols)
-            .and_then(|idx| row.get(idx).cloned())
-            .unwrap_or(JsonValue::Null),
+        Expr::Column(c) => {
+            if let Some(idx) = ctx.in_cols.iter().position(|col| col.eq_ignore_ascii_case(c)) {
+                return row.get(idx).cloned().unwrap_or(JsonValue::Null);
+            }
+            if c.contains('.')
+                && let Some(v) = resolve_derived_dot_path(c, row, ctx)
+            {
+                return v;
+            }
+            if let Some(idx) = resolve_derived_col_idx(c, ctx.from_alias, ctx.in_cols) {
+                return row.get(idx).cloned().unwrap_or(JsonValue::Null);
+            }
+            // Fall back to outer non-aggregate SELECT projection aliases (e.g. `WHERE uname LIKE ...`).
+            if !c.contains('.')
+                && let Some((_, proj_expr)) = ctx.outer_projs.iter().find(|(alias, pe)| {
+                    alias.eq_ignore_ascii_case(c)
+                        && !expr_contains_any_agg(pe)
+                        && !matches!(pe, Expr::Column(pc) if pc.eq_ignore_ascii_case(c))
+                })
+            {
+                return eval_derived_row_expr(proj_expr, row, ctx, depth + 1);
+            }
+            JsonValue::Null
+        }
         // A subscript reads the derived column it was written with when the input has one (a
         // custom table's own `Map` column), and the span `attributes` column otherwise.
         Expr::JsonExtract {
             column,
             path,
             source_column,
-        } => source_column
-            .written_column(column)
-            .and_then(|written| resolve_derived_col_idx(&written, ctx.from_alias, ctx.in_cols))
-            .or_else(|| resolve_derived_col_idx(column, ctx.from_alias, ctx.in_cols))
-            .and_then(|idx| row.get(idx))
-            .and_then(|cell| match cell {
-                JsonValue::Object(m) => m.get(path).cloned(),
-                JsonValue::String(s) => json::parse(s).ok().and_then(|v| v.get(path).cloned()),
-                _ => None,
-            })
-            .unwrap_or(JsonValue::Null),
+        } => {
+            let cell_opt: Option<JsonValue> = source_column
+                .written_column(column)
+                .and_then(|written| {
+                    resolve_derived_col_idx(&written, ctx.from_alias, ctx.in_cols)
+                        .and_then(|idx| row.get(idx).cloned())
+                        .or_else(|| resolve_derived_dot_path(&written, row, ctx))
+                })
+                .or_else(|| {
+                    resolve_derived_col_idx(column, ctx.from_alias, ctx.in_cols)
+                        .and_then(|idx| row.get(idx).cloned())
+                })
+                .or_else(|| {
+                    column
+                        .contains('.')
+                        .then(|| resolve_derived_dot_path(column, row, ctx))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!column.contains('.')).then(|| {
+                        ctx.outer_projs
+                            .iter()
+                            .find(|(alias, pe)| {
+                                alias.eq_ignore_ascii_case(column)
+                                    && !expr_contains_any_agg(pe)
+                                    && !matches!(pe, Expr::Column(pc) if pc.eq_ignore_ascii_case(column))
+                            })
+                            .map(|(_, pe)| eval_derived_row_expr(pe, row, ctx, depth + 1))
+                    })?
+                });
+            cell_opt
+                .and_then(|cell| resolve_derived_json_nested_path(&cell, path))
+                .unwrap_or(JsonValue::Null)
+        }
         Expr::Function { name, args } => {
             if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
                 let cond = eval_derived_row_expr(&args[0], row, ctx, depth + 1);

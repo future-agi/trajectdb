@@ -30869,19 +30869,42 @@ fn expr_has_unrewritable_derived_ref(
 ) -> bool {
     match expr {
         Expr::Column(c) => col_name_has_unrewritable_derived_ref(c, subst, skip_aliases),
-        Expr::JsonExtract { column, .. } => {
-            let low = column.to_ascii_lowercase();
-            if let Some(skip) = skip_aliases
-                && !column.contains('.')
-                && skip.contains(&low)
+        Expr::JsonExtract {
+            column,
+            source_column,
+            ..
+        } => {
+            let check_col = |target_col: &str, require_same_bare: bool| -> bool {
+                let low = target_col.to_ascii_lowercase();
+                if let Some(skip) = skip_aliases
+                    && !target_col.contains('.')
+                    && skip.contains(&low)
+                {
+                    return false;
+                }
+                match subst.get(&low) {
+                    Some(Expr::Column(rc)) => {
+                        if rc.contains('.') {
+                            true
+                        } else if require_same_bare {
+                            !rc.eq_ignore_ascii_case(target_col)
+                        } else {
+                            false
+                        }
+                    }
+                    Some(_) => true,
+                    None => {
+                        target_col.contains('.')
+                            && col_has_unrewritable_subst_dot_prefix(&low, subst)
+                    }
+                }
+            };
+            if let Some(written) = source_column.written_column(column)
+                && check_col(&written, true)
             {
-                return false;
+                return true;
             }
-            match subst.get(&low) {
-                Some(Expr::Column(rc)) => rc.contains('.'),
-                Some(_) => true,
-                None => column.contains('.') && col_has_unrewritable_subst_dot_prefix(&low, subst),
-            }
+            check_col(column, false)
         }
         Expr::Binary { left, right, .. } => {
             expr_has_unrewritable_derived_ref(left, subst, skip_aliases)
@@ -31226,8 +31249,9 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     {
         return false;
     }
-    // Check that outer WHERE / HAVING / projections do not contain subqueries that might reference
-    // derived table columns (substituting into nested subqueries requires inner-scope resolution).
+    // Check that outer WHERE / HAVING / LIMIT BY / projections do not contain subqueries that
+    // might reference derived table columns (substituting into nested subqueries requires
+    // inner-scope resolution).
     let outer_has_subquery = stmt
         .where_clause
         .as_ref()
@@ -31236,6 +31260,10 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
             .having
             .as_ref()
             .is_some_and(expr_contains_subquery_or_volatile)
+        || (!crate::cluster::apply_level::legacy_derived_json_no_merge_active()
+            && stmt.limit_by.as_ref().is_some_and(|(_, lb_exprs)| {
+                lb_exprs.iter().any(expr_contains_subquery_or_volatile)
+            }))
         || stmt.projections.iter().any(|p| {
             matches!(p, SelectItem::Expr { expr, .. } if expr_contains_subquery_or_volatile(expr))
         });
@@ -31329,6 +31357,11 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
                         &subst,
                         Some(&pre_outer_aliases),
                     ))
+            })
+            || stmt.limit_by.as_ref().is_some_and(|(_, lb_exprs)| {
+                lb_exprs.iter().any(|lbe| {
+                    expr_has_unrewritable_derived_ref(lbe, &subst, Some(&pre_outer_aliases))
+                })
             })
         {
             return false;
@@ -31478,6 +31511,13 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
                     ob.expr = Some(repl.clone());
                 }
             }
+        }
+    }
+    if !crate::cluster::apply_level::legacy_derived_json_no_merge_active()
+        && let Some((_, ref mut lb_exprs)) = stmt.limit_by
+    {
+        for lbe in lb_exprs {
+            *lbe = substitute_expr_columns(lbe, &subst, Some(&outer_select_aliases));
         }
     }
 
