@@ -34168,6 +34168,38 @@ impl TrajectDb {
         role: Option<&str>,
         exclude: Option<Arc<crate::query::executor::RebalanceExcludeFilter>>,
     ) -> Result<Vec<EvalScore>> {
+        let deadline = if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+            || crate::cluster::apply_level::is_in_replicated_apply_scope()
+        {
+            None
+        } else {
+            self.default_query_ctx(None).deadline
+        };
+        self.list_annotations_by_str_with_filter_until(
+            trace_id_str,
+            annotator,
+            limit,
+            role,
+            exclude,
+            deadline,
+        )
+    }
+
+    pub fn list_annotations_by_str_with_filter_until(
+        &self,
+        trace_id_str: Option<&str>,
+        annotator: Option<&str>,
+        limit: usize,
+        role: Option<&str>,
+        exclude: Option<Arc<crate::query::executor::RebalanceExcludeFilter>>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<EvalScore>> {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(DbError::Timeout(
+                "query exceeded max_query_ms deadline during execution".into(),
+            ));
+        }
         let cap = limit.clamp(1, 2000);
         let mut clauses = vec!["source = 'HUMAN'".to_string()];
         let parsed_tid = trace_id_str
@@ -34217,6 +34249,11 @@ impl TrajectDb {
         }
         let mut out: Vec<EvalScore> = Vec::new();
         for (tid, allowed_ids) in allowed_by_trace {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err(DbError::Timeout(
+                    "query exceeded max_query_ms deadline during execution".into(),
+                ));
+            }
             let db = self
                 .inner
                 .read()
@@ -34227,7 +34264,7 @@ impl TrajectDb {
                 annotator: annotator.map(|s| s.to_string()),
                 ..Default::default()
             };
-            let trace_scores = db.eval_lsm.query_scores_filtered(&filter)?;
+            let trace_scores = db.eval_lsm.query_scores_filtered_until(&filter, deadline)?;
             drop(db);
             for s in trace_scores {
                 if allowed_ids.contains(&s.score_id) {

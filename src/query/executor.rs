@@ -44661,6 +44661,11 @@ fn execute_select_leaf_inner(
                         stmt.joins.is_empty(),
                         !stmt.joins.is_empty(),
                     );
+                let score_deadline = if in_replicated_apply_context() {
+                    None
+                } else {
+                    qctx.deadline
+                };
                 // Zero-RowMap fast aggregation path over `EvalLsmStore::aggregate_scores_filtered`!
                 if !score_stat_empty
                     && non_main_branch.is_none()
@@ -44682,6 +44687,7 @@ fn execute_select_leaf_inner(
                         &ctx,
                         &plan,
                         start,
+                        score_deadline,
                     )?
                 {
                     if let Some(err) = ctx.take_eval_error() {
@@ -44721,7 +44727,9 @@ fn execute_select_leaf_inner(
                 let mut scores = if score_stat_empty {
                     Vec::new()
                 } else {
-                    guard.eval_lsm.query_scores_filtered(&eff_filter)?
+                    guard
+                        .eval_lsm
+                        .query_scores_filtered_until(&eff_filter, score_deadline)?
                 };
                 if let Some(ref br_name) = non_main_branch {
                     let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
@@ -74520,6 +74528,7 @@ fn try_eval_scores_fast_agg(
     ctx: &EvalContext,
     plan: &crate::query::planner::QueryPlan,
     start: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Option<QueryResult>> {
     use crate::storage::eval_lsm::{EvalScoreGroupAgg, EvalScoreGroupBy};
 
@@ -75025,7 +75034,8 @@ fn try_eval_scores_fast_agg(
         order_rewrites.push((ScoreOrdKey::Synth(rw), ob.desc, ob.nulls_first));
     }
 
-    let groups: Vec<EvalScoreGroupAgg> = eval_lsm.aggregate_scores_filtered(filter, group_by)?;
+    let groups: Vec<EvalScoreGroupAgg> =
+        eval_lsm.aggregate_scores_filtered_until(filter, group_by, deadline)?;
 
     let eval_leaf = |lf: ScoreLeaf, g: &EvalScoreGroupAgg| -> JsonValue {
         match lf {
