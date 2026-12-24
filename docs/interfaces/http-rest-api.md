@@ -760,7 +760,10 @@ retries and coordinator refresh. Fetches request `read_committed` (`isolation_le
 by default and filter aborted transactional batches using the broker's aborted-transaction
 list and `last_stable_offset`. When `partitions` is omitted, partitions are discovered from
 broker metadata (falling back to `[0]` if metadata is unavailable); multi-partition sources
-poll partitions concurrently. For JetStream, provision a durable pull consumer with
+poll partitions concurrently with a round-robin fairness cursor across poll rounds. Sources
+created on `v1.13.2` without `partitions` persisted `partitions: [0]`; re-`POST` the source
+with the same `source_id` and `partitions` omitted (or `[]`) to enable automatic discovery of
+all topic partitions. For JetStream, provision a durable pull consumer with
 explicit acknowledgements.
 
 Read `GET /api/v1/streaming/sources` to distinguish a stalled source from a
@@ -772,7 +775,7 @@ source that skipped malformed messages.
 | `skipped_count` | Persisted count of messages skipped for permanent decoding errors across the source. A multi-span message counts once. |
 | `last_error` | A current poll failure, otherwise the most recent persisted decode error, or `null`. |
 | `lag` | Aggregate Kafka consumer lag (`sum(max(high_watermark - next_offset, 0))`) across partitions once a high watermark has been observed. |
-| `partition_status` | Per-partition status with the same fields, plus `partition`, `next_offset`, `high_watermark`, `lag`, and `last_skipped_offset` when available. JetStream uses partition 0 and one-based stream sequences. |
+| `partition_status` | Per-partition status with the same fields, plus `partition`, `deferred` (`true` when the partition was not reached before the source poll time budget expired and will be polled first on the next round), `next_offset`, `high_watermark`, `lag`, and `last_skipped_offset` when available. JetStream uses partition 0 and one-based stream sequences. |
 
 For JSON, OTLP JSON, OTLP protobuf and auto-detected payloads, a decoding failure
 discards the whole malformed message. The consumer records the error class and
