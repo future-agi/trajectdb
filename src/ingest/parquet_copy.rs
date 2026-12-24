@@ -617,6 +617,16 @@ fn append_contiguous_utf8_i64(
     Ok(())
 }
 
+#[inline]
+fn downcast_arrow<'a, T: 'static>(arr: &'a dyn Array, col_name: &str) -> Result<&'a T> {
+    arr.as_any().downcast_ref::<T>().ok_or_else(|| {
+        DbError::Codec(format!(
+            "'{col_name}' {} downcast failed",
+            std::any::type_name::<T>()
+        ))
+    })
+}
+
 fn append_arrow_str_or_bin(
     data: &mut Vec<u8>,
     offsets: &mut Vec<u32>,
@@ -782,7 +792,7 @@ fn append_arrow_str_or_bin(
             }
         }
         DataType::Int8 => {
-            let a = arr.as_any().downcast_ref::<Int8Array>().unwrap();
+            let a = downcast_arrow::<Int8Array>(arr, col_name)?;
             for i in 0..n {
                 if a.is_null(i) {
                     push_arena_empty(data, offsets)?;
@@ -794,7 +804,7 @@ fn append_arrow_str_or_bin(
             }
         }
         DataType::Int16 => {
-            let a = arr.as_any().downcast_ref::<Int16Array>().unwrap();
+            let a = downcast_arrow::<Int16Array>(arr, col_name)?;
             for i in 0..n {
                 if a.is_null(i) {
                     push_arena_empty(data, offsets)?;
@@ -806,7 +816,7 @@ fn append_arrow_str_or_bin(
             }
         }
         DataType::Int32 => {
-            let a = arr.as_any().downcast_ref::<Int32Array>().unwrap();
+            let a = downcast_arrow::<Int32Array>(arr, col_name)?;
             for i in 0..n {
                 if a.is_null(i) {
                     push_arena_empty(data, offsets)?;
@@ -818,7 +828,7 @@ fn append_arrow_str_or_bin(
             }
         }
         DataType::Int64 => {
-            let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
+            let a = downcast_arrow::<Int64Array>(arr, col_name)?;
             for i in 0..n {
                 if a.is_null(i) {
                     push_arena_empty(data, offsets)?;
@@ -830,7 +840,7 @@ fn append_arrow_str_or_bin(
             }
         }
         DataType::UInt8 => {
-            let a = arr.as_any().downcast_ref::<UInt8Array>().unwrap();
+            let a = downcast_arrow::<UInt8Array>(arr, col_name)?;
             for i in 0..n {
                 if a.is_null(i) {
                     push_arena_empty(data, offsets)?;
@@ -842,7 +852,7 @@ fn append_arrow_str_or_bin(
             }
         }
         DataType::UInt16 => {
-            let a = arr.as_any().downcast_ref::<UInt16Array>().unwrap();
+            let a = downcast_arrow::<UInt16Array>(arr, col_name)?;
             for i in 0..n {
                 if a.is_null(i) {
                     push_arena_empty(data, offsets)?;
@@ -854,7 +864,7 @@ fn append_arrow_str_or_bin(
             }
         }
         DataType::UInt32 => {
-            let a = arr.as_any().downcast_ref::<UInt32Array>().unwrap();
+            let a = downcast_arrow::<UInt32Array>(arr, col_name)?;
             for i in 0..n {
                 if a.is_null(i) {
                     push_arena_empty(data, offsets)?;
@@ -866,7 +876,7 @@ fn append_arrow_str_or_bin(
             }
         }
         DataType::UInt64 => {
-            let a = arr.as_any().downcast_ref::<UInt64Array>().unwrap();
+            let a = downcast_arrow::<UInt64Array>(arr, col_name)?;
             for i in 0..n {
                 if a.is_null(i) {
                     push_arena_empty(data, offsets)?;
@@ -878,7 +888,7 @@ fn append_arrow_str_or_bin(
             }
         }
         DataType::Float32 => {
-            let a = arr.as_any().downcast_ref::<Float32Array>().unwrap();
+            let a = downcast_arrow::<Float32Array>(arr, col_name)?;
             for i in 0..n {
                 if a.is_null(i) {
                     push_arena_empty(data, offsets)?;
@@ -890,7 +900,7 @@ fn append_arrow_str_or_bin(
             }
         }
         DataType::Float64 => {
-            let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
+            let a = downcast_arrow::<Float64Array>(arr, col_name)?;
             for i in 0..n {
                 if a.is_null(i) {
                     push_arena_empty(data, offsets)?;
@@ -902,7 +912,7 @@ fn append_arrow_str_or_bin(
             }
         }
         DataType::Boolean => {
-            let a = arr.as_any().downcast_ref::<BooleanArray>().unwrap();
+            let a = downcast_arrow::<BooleanArray>(arr, col_name)?;
             for i in 0..n {
                 if a.is_null(i) {
                     push_arena_empty(data, offsets)?;
@@ -1077,7 +1087,7 @@ fn append_column_batch(
                 )?;
             }
             DataType::Timestamp(TimeUnit::Second, _) => {
-                let a = arr.as_any().downcast_ref::<TimestampSecondArray>().unwrap();
+                let a = downcast_arrow::<TimestampSecondArray>(arr, col_name)?;
                 append_date_days(
                     data,
                     offsets,
@@ -1090,7 +1100,7 @@ fn append_column_batch(
                 )?;
             }
             DataType::Timestamp(TimeUnit::Millisecond, _) => {
-                let a = arr.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap();
+                let a = downcast_arrow::<TimestampMillisecondArray>(arr, col_name)?;
                 append_date_days(
                     data,
                     offsets,
@@ -1103,7 +1113,7 @@ fn append_column_batch(
                 )?;
             }
             DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                let a = arr.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap();
+                let a = downcast_arrow::<TimestampMicrosecondArray>(arr, col_name)?;
                 append_date_days(
                     data,
                     offsets,
@@ -1116,7 +1126,7 @@ fn append_column_batch(
                 )?;
             }
             DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                let a = arr.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap();
+                let a = downcast_arrow::<TimestampNanosecondArray>(arr, col_name)?;
                 append_date_days(
                     data,
                     offsets,
@@ -1369,19 +1379,19 @@ fn append_column_batch(
             let bounds = plan.int_clamp;
             match arr.data_type() {
                 DataType::Int8 => {
-                    let a = arr.as_any().downcast_ref::<Int8Array>().unwrap();
+                    let a = downcast_arrow::<Int8Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::Int16 => {
-                    let a = arr.as_any().downcast_ref::<Int16Array>().unwrap();
+                    let a = downcast_arrow::<Int16Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::Int32 => {
-                    let a = arr.as_any().downcast_ref::<Int32Array>().unwrap();
+                    let a = downcast_arrow::<Int32Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::Int64 => {
-                    let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
+                    let a = downcast_arrow::<Int64Array>(arr, col_name)?;
                     if bounds.is_none() {
                         values.extend_from_slice(a.values());
                     } else {
@@ -1389,19 +1399,19 @@ fn append_column_batch(
                     }
                 }
                 DataType::UInt8 => {
-                    let a = arr.as_any().downcast_ref::<UInt8Array>().unwrap();
+                    let a = downcast_arrow::<UInt8Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::UInt16 => {
-                    let a = arr.as_any().downcast_ref::<UInt16Array>().unwrap();
+                    let a = downcast_arrow::<UInt16Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::UInt32 => {
-                    let a = arr.as_any().downcast_ref::<UInt32Array>().unwrap();
+                    let a = downcast_arrow::<UInt32Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::UInt64 => {
-                    let a = arr.as_any().downcast_ref::<UInt64Array>().unwrap();
+                    let a = downcast_arrow::<UInt64Array>(arr, col_name)?;
                     values.reserve(a.len());
                     for i in 0..a.len() {
                         if a.is_null(i) {
@@ -1429,47 +1439,47 @@ fn append_column_batch(
             mark_nulls(null_bm, base_row, arr);
             match arr.data_type() {
                 DataType::Float16 => {
-                    let a = arr.as_any().downcast_ref::<Float16Array>().unwrap();
+                    let a = downcast_arrow::<Float16Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| v.to_f64()));
                 }
                 DataType::Float32 => {
-                    let a = arr.as_any().downcast_ref::<Float32Array>().unwrap();
+                    let a = downcast_arrow::<Float32Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| v as f64));
                 }
                 DataType::Float64 => {
-                    let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
+                    let a = downcast_arrow::<Float64Array>(arr, col_name)?;
                     values.extend_from_slice(a.values());
                 }
                 DataType::Int8 => {
-                    let a = arr.as_any().downcast_ref::<Int8Array>().unwrap();
+                    let a = downcast_arrow::<Int8Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| v as f64));
                 }
                 DataType::Int16 => {
-                    let a = arr.as_any().downcast_ref::<Int16Array>().unwrap();
+                    let a = downcast_arrow::<Int16Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| v as f64));
                 }
                 DataType::Int32 => {
-                    let a = arr.as_any().downcast_ref::<Int32Array>().unwrap();
+                    let a = downcast_arrow::<Int32Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| v as f64));
                 }
                 DataType::Int64 => {
-                    let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
+                    let a = downcast_arrow::<Int64Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| v as f64));
                 }
                 DataType::UInt8 => {
-                    let a = arr.as_any().downcast_ref::<UInt8Array>().unwrap();
+                    let a = downcast_arrow::<UInt8Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| v as f64));
                 }
                 DataType::UInt16 => {
-                    let a = arr.as_any().downcast_ref::<UInt16Array>().unwrap();
+                    let a = downcast_arrow::<UInt16Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| v as f64));
                 }
                 DataType::UInt32 => {
-                    let a = arr.as_any().downcast_ref::<UInt32Array>().unwrap();
+                    let a = downcast_arrow::<UInt32Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| v as f64));
                 }
                 DataType::UInt64 => {
-                    let a = arr.as_any().downcast_ref::<UInt64Array>().unwrap();
+                    let a = downcast_arrow::<UInt64Array>(arr, col_name)?;
                     values.extend(a.values().iter().map(|&v| v as f64));
                 }
                 other => {
@@ -1484,7 +1494,7 @@ fn append_column_batch(
             mark_nulls(null_bm, base_row, arr);
             match arr.data_type() {
                 DataType::Boolean => {
-                    let a = arr.as_any().downcast_ref::<BooleanArray>().unwrap();
+                    let a = downcast_arrow::<BooleanArray>(arr, col_name)?;
                     if a.null_count() == 0 {
                         for i in 0..a.len() {
                             values.push(a.value(i));

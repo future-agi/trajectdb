@@ -54,19 +54,34 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 
 #[inline]
+fn read_u32_le(slice: &[u8]) -> Result<u32> {
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated u32 field in catalog_v3".into()))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_u64_le(slice: &[u8]) -> Result<u64> {
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated u64 field in catalog_v3".into()))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+#[inline]
 fn hash_bytes_pair(bytes: &[u8]) -> (u64, u64) {
     let mut h1 = 0xCBF2_9CE4_8422_2325u64 ^ (bytes.len() as u64);
     let mut h2 = 0x517C_C1B7_2722_0A95u64 ^ ((bytes.len() as u64).rotate_left(17));
-    let mut i = 0usize;
-    while i + 8 <= bytes.len() {
-        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
         h1 = splitmix64(h1 ^ w);
         h2 = splitmix64(h2.wrapping_add(w.rotate_left(23)));
-        i += 8;
     }
-    if i < bytes.len() {
+    if !rem.is_empty() {
         let mut tail = 0u64;
-        for (j, &b) in bytes[i..].iter().enumerate() {
+        for (j, &b) in rem.iter().enumerate() {
             tail |= (b as u64) << (j * 8);
         }
         h1 = splitmix64(h1 ^ tail);
@@ -1453,7 +1468,7 @@ impl CatalogV3 {
             return Err(DbError::Corruption("invalid or truncated CATV3 root manifest".into()));
         }
         let body_end = bytes.len() - 4;
-        let expected_crc = u32::from_le_bytes(bytes[body_end..].try_into().unwrap());
+        let expected_crc = read_u32_le(&bytes[body_end..])?;
         let actual_crc = crc32c(&bytes[..body_end]);
         if actual_crc != expected_crc {
             return Err(DbError::Corruption(format!(
@@ -1468,8 +1483,8 @@ impl CatalogV3 {
         if (flags & !CATV3_FLAG_ENCRYPTED) != 0 {
             return Err(DbError::Corruption(format!("unknown CATV3 flags {flags:#x}")));
         }
-        let hdr_epoch = u64::from_le_bytes(bytes[7..15].try_into().unwrap());
-        let raw_len = u32::from_le_bytes(bytes[15..19].try_into().unwrap()) as usize;
+        let hdr_epoch = read_u64_le(&bytes[7..15])?;
+        let raw_len = read_u32_le(&bytes[15..19])? as usize;
         if raw_len > MAX_ROOT_RAW_BYTES {
             return Err(DbError::Corruption("CATV3 root raw_len exceeds safety cap".into()));
         }
@@ -1498,15 +1513,15 @@ impl CatalogV3 {
             return Err(DbError::Corruption("CATV3 root decompressed size invalid".into()));
         }
 
-        let epoch = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let epoch = read_u64_le(&raw[0..8])?;
         if epoch != hdr_epoch {
             return Err(DbError::Corruption("CATV3 root header/body epoch mismatch".into()));
         }
-        let super_block_size = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-        let total_segments = u64::from_le_bytes(raw[12..20].try_into().unwrap());
-        let total_rows = u64::from_le_bytes(raw[20..28].try_into().unwrap());
-        let total_bytes = u64::from_le_bytes(raw[28..36].try_into().unwrap());
-        let num_sb = u32::from_le_bytes(raw[36..40].try_into().unwrap()) as usize;
+        let super_block_size = read_u32_le(&raw[8..12])?;
+        let total_segments = read_u64_le(&raw[12..20])?;
+        let total_rows = read_u64_le(&raw[20..28])?;
+        let total_bytes = read_u64_le(&raw[28..36])?;
+        let num_sb = read_u32_le(&raw[36..40])? as usize;
         if num_sb > MAX_SUPER_BLOCKS_CAP {
             return Err(DbError::Corruption("CATV3 super_block count exceeds cap".into()));
         }
@@ -1518,10 +1533,10 @@ impl CatalogV3 {
             if pos + 56 > raw.len() {
                 return Err(DbError::Corruption("CATV3 truncated super_block header".into()));
             }
-            let super_block_id = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
-            let first_segment_id = u64::from_le_bytes(raw[pos + 4..pos + 12].try_into().unwrap());
-            let last_segment_id = u64::from_le_bytes(raw[pos + 12..pos + 20].try_into().unwrap());
-            let segment_count = u32::from_le_bytes(raw[pos + 20..pos + 24].try_into().unwrap());
+            let super_block_id = read_u32_le(&raw[pos..pos + 4])?;
+            let first_segment_id = read_u64_le(&raw[pos + 4..pos + 12])?;
+            let last_segment_id = read_u64_le(&raw[pos + 12..pos + 20])?;
+            let segment_count = read_u32_le(&raw[pos + 20..pos + 24])?;
             if !seen_sb_ids.insert(super_block_id) {
                 return Err(DbError::Corruption(format!(
                     "CATV3 duplicate super_block_id {super_block_id}"
@@ -1532,10 +1547,10 @@ impl CatalogV3 {
                     "CATV3 super_block {super_block_id} segment_count {segment_count} exceeds SUPER_BLOCK_SEGMENTS ({SUPER_BLOCK_SEGMENTS})"
                 )));
             }
-            let min_start_ns = u64::from_le_bytes(raw[pos + 24..pos + 32].try_into().unwrap());
-            let max_start_ns = u64::from_le_bytes(raw[pos + 32..pos + 40].try_into().unwrap());
-            let sb_rows = u64::from_le_bytes(raw[pos + 40..pos + 48].try_into().unwrap());
-            let sb_bytes = u64::from_le_bytes(raw[pos + 48..pos + 56].try_into().unwrap());
+            let min_start_ns = read_u64_le(&raw[pos + 24..pos + 32])?;
+            let max_start_ns = read_u64_le(&raw[pos + 32..pos + 40])?;
+            let sb_rows = read_u64_le(&raw[pos + 40..pos + 48])?;
+            let sb_bytes = read_u64_le(&raw[pos + 48..pos + 56])?;
             pos += 56;
 
             let klen = varint::decode_u64(&raw, &mut pos)? as usize;
@@ -1550,7 +1565,7 @@ impl CatalogV3 {
             if pos + 4 > raw.len() {
                 return Err(DbError::Corruption("CATV3 truncated leaf_crc32c".into()));
             }
-            let leaf_crc32c = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+            let leaf_crc32c = read_u32_le(&raw[pos..pos + 4])?;
             pos += 4;
 
             let tenant_bloom = read_u64_arr::<8>(&raw, &mut pos)?;
@@ -1681,7 +1696,7 @@ impl CatalogV3 {
             return Err(DbError::Corruption("invalid or truncated CATL3 leaf block".into()));
         }
         let body_end = bytes.len() - 4;
-        let expected_crc = u32::from_le_bytes(bytes[body_end..].try_into().unwrap());
+        let expected_crc = read_u32_le(&bytes[body_end..])?;
         let actual_crc = crc32c(&bytes[..body_end]);
         if actual_crc != expected_crc {
             return Err(DbError::Corruption(format!(
@@ -1696,19 +1711,19 @@ impl CatalogV3 {
         if (flags & !CATV3_FLAG_ENCRYPTED) != 0 {
             return Err(DbError::Corruption(format!("unknown CATL3 flags {flags:#x}")));
         }
-        let sb_id = u32::from_le_bytes(bytes[7..11].try_into().unwrap());
+        let sb_id = read_u32_le(&bytes[7..11])?;
         if sb_id != expected_sb_id {
             return Err(DbError::Corruption(format!(
                 "CATL3 leaf sb_id {sb_id} != expected {expected_sb_id}"
             )));
         }
-        let num_segs = u32::from_le_bytes(bytes[11..15].try_into().unwrap()) as usize;
+        let num_segs = read_u32_le(&bytes[11..15])? as usize;
         if num_segs > SUPER_BLOCK_SEGMENTS {
             return Err(DbError::Corruption(
                 "CATL3 leaf num_segs exceeds SUPER_BLOCK_SEGMENTS".into(),
             ));
         }
-        let raw_len = u32::from_le_bytes(bytes[15..19].try_into().unwrap()) as usize;
+        let raw_len = read_u32_le(&bytes[15..19])? as usize;
         if raw_len > MAX_LEAF_RAW_BYTES {
             return Err(DbError::Corruption("CATL3 leaf raw_len exceeds safety cap".into()));
         }
@@ -1743,7 +1758,7 @@ impl CatalogV3 {
             if pos + 8 > raw.len() {
                 return Err(DbError::Corruption("CATL3 truncated segment_id".into()));
             }
-            let segment_id = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+            let segment_id = read_u64_le(&raw[pos..pos + 8])?;
             pos += 8;
             let klen = varint::decode_u64(&raw, &mut pos)? as usize;
             let kend = pos
@@ -1756,10 +1771,10 @@ impl CatalogV3 {
             if pos + 32 > raw.len() {
                 return Err(DbError::Corruption("CATL3 truncated segment stats".into()));
             }
-            let min_start_ns = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
-            let max_start_ns = u64::from_le_bytes(raw[pos + 8..pos + 16].try_into().unwrap());
-            let row_count = u64::from_le_bytes(raw[pos + 16..pos + 24].try_into().unwrap());
-            let byte_size = u64::from_le_bytes(raw[pos + 24..pos + 32].try_into().unwrap());
+            let min_start_ns = read_u64_le(&raw[pos..pos + 8])?;
+            let max_start_ns = read_u64_le(&raw[pos + 8..pos + 16])?;
+            let row_count = read_u64_le(&raw[pos + 16..pos + 24])?;
+            let byte_size = read_u64_le(&raw[pos + 24..pos + 32])?;
             pos += 32;
 
             let tenant_bloom = read_u64_arr::<8>(&raw, &mut pos)?;
@@ -1783,7 +1798,7 @@ impl CatalogV3 {
                     }
                     let mut hashes = Vec::with_capacity(cnt);
                     for _ in 0..cnt {
-                        hashes.push(u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()));
+                        hashes.push(read_u64_le(&raw[pos..pos + 8])?);
                         pos += 8;
                     }
                     if hashes.windows(2).any(|w| w[0] >= w[1]) {
@@ -1836,7 +1851,7 @@ fn read_u64_arr<const N: usize>(raw: &[u8], pos: &mut usize) -> Result<[u64; N]>
     }
     let mut out = [0u64; N];
     for slot in &mut out {
-        *slot = u64::from_le_bytes(raw[*pos..*pos + 8].try_into().unwrap());
+        *slot = read_u64_le(&raw[*pos..*pos + 8])?;
         *pos += 8;
     }
     Ok(out)

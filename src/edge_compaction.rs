@@ -1822,21 +1822,19 @@ impl EdgeCompactionLedger {
         if already_exists {
             return Ok(record);
         }
-        self.commit_compaction(record.clone());
+        self.commit_compaction(record.clone())?;
         Ok(record)
     }
 
-    pub(crate) fn commit_compaction(&mut self, record: EdgeCompactionRecord) {
+    pub(crate) fn commit_compaction(&mut self, record: EdgeCompactionRecord) -> Result<()> {
         let mut bytes = Vec::new();
-        // Avoid Result::expect on DbError so wasm32 does not pull in Debug for DbError/io::Error.
-        if record.encode_into(&mut bytes).is_err() {
-            panic!("validated compaction record");
-        }
+        record.encode_into(&mut bytes)?;
         self.payload_bytes += bytes.len() + self.trace_growth(&record.trace_id, &record.tenant_id, false);
         self.trace_owners
             .entry(record.trace_id.clone())
             .or_insert_with(|| record.tenant_id.clone());
         self.insert_edge_if_new(record);
+        Ok(())
     }
 
     /// Return ordered compaction edges for `trace_id` (fail-closed cross-tenant check).

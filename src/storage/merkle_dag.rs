@@ -43,6 +43,31 @@ use crate::storage::object_store::{
 mod reclaim;
 pub(crate) use reclaim::{span_merkle_refs, MerkleRoots};
 
+#[inline]
+fn read_u32_le_opt(slice: &[u8]) -> Option<u32> {
+    <[u8; 4]>::try_from(slice).ok().map(u32::from_le_bytes)
+}
+
+#[inline]
+fn le_u32(slice: &[u8]) -> Result<u32> {
+    read_u32_le_opt(slice)
+        .ok_or_else(|| DbError::Corruption("truncated u32 field in merkle_dag".into()))
+}
+
+#[inline]
+fn le_u64(slice: &[u8]) -> Result<u64> {
+    <[u8; 8]>::try_from(slice)
+        .map(u64::from_le_bytes)
+        .map_err(|_| DbError::Corruption("truncated u64 field in merkle_dag".into()))
+}
+
+#[inline]
+fn le_i64(slice: &[u8]) -> Result<i64> {
+    <[u8; 8]>::try_from(slice)
+        .map(i64::from_le_bytes)
+        .map_err(|_| DbError::Corruption("truncated i64 field in merkle_dag".into()))
+}
+
 pub const DEFAULT_MAX_RAM_INDEX_ENTRIES: usize = 262_144;
 const DEFAULT_DISK_INDEX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const CHUNK_LOC_VSIZE: usize = 20;
@@ -317,12 +342,12 @@ pub(crate) fn parse_seekable_dict_block_toc(payload: &[u8]) -> Result<Vec<(Hash2
     if payload.len() < ZDF2_HEADER_LEN || &payload[0..4] != ZDF2_MAGIC {
         return Err(DbError::Corruption("truncated or invalid ZDF2 header".into()));
     }
-    let toc_rel_off = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let toc_rel_off = le_u32(&payload[4..8])? as usize;
     if toc_rel_off < ZDF2_HEADER_LEN || toc_rel_off + 4 > payload.len() {
         return Err(DbError::Corruption("invalid ZDF2 toc_rel_off".into()));
     }
     let toc_slice = &payload[toc_rel_off..];
-    let toc_count = u32::from_le_bytes(toc_slice[0..4].try_into().unwrap()) as usize;
+    let toc_count = le_u32(&toc_slice[0..4])? as usize;
     let toc_bytes = toc_count
         .checked_mul(40)
         .and_then(|v| v.checked_add(4))
@@ -335,8 +360,8 @@ pub(crate) fn parse_seekable_dict_block_toc(payload: &[u8]) -> Result<Vec<(Hash2
         let base = 4 + i * 40;
         let mut ch = [0u8; 32];
         ch.copy_from_slice(&toc_slice[base..base + 32]);
-        let inner_off = u32::from_le_bytes(toc_slice[base + 32..base + 36].try_into().unwrap());
-        let clen = u32::from_le_bytes(toc_slice[base + 36..base + 40].try_into().unwrap());
+        let inner_off = le_u32(&toc_slice[base + 32..base + 36])?;
+        let clen = le_u32(&toc_slice[base + 36..base + 40])?;
         entries.push((Hash256(ch), inner_off, clen));
     }
     Ok(entries)
@@ -360,14 +385,14 @@ fn parse_seekable_dict_meta(
             "{label}: invalid or truncated ZDF2 header"
         )));
     }
-    let toc_rel_off = u32::from_le_bytes(payload_prefix[4..8].try_into().unwrap()) as usize;
-    let frames_rel_off = u32::from_le_bytes(payload_prefix[8..12].try_into().unwrap()) as usize;
-    let dict_raw_len = u32::from_le_bytes(payload_prefix[12..16].try_into().unwrap()) as usize;
-    let dict_comp_len = u32::from_le_bytes(payload_prefix[16..20].try_into().unwrap()) as usize;
-    let frame_count = u32::from_le_bytes(payload_prefix[20..24].try_into().unwrap()) as usize;
+    let toc_rel_off = le_u32(&payload_prefix[4..8])? as usize;
+    let frames_rel_off = le_u32(&payload_prefix[8..12])? as usize;
+    let dict_raw_len = le_u32(&payload_prefix[12..16])? as usize;
+    let dict_comp_len = le_u32(&payload_prefix[16..20])? as usize;
+    let frame_count = le_u32(&payload_prefix[20..24])? as usize;
     let mut aad_hash = [0u8; 32];
     aad_hash.copy_from_slice(&payload_prefix[24..56]);
-    let stored_meta_crc = u32::from_le_bytes(payload_prefix[56..60].try_into().unwrap());
+    let stored_meta_crc = le_u32(&payload_prefix[56..60])?;
 
     if frame_count == 0 || frame_count > MAX_SEEKABLE_FRAMES {
         return Err(DbError::Corruption(format!(
@@ -414,15 +439,15 @@ fn parse_seekable_dict_meta(
     for fi in 0..frame_count {
         let base = ZDF2_HEADER_LEN + fi * ZDF2_FRAME_ENTRY_LEN;
         let raw_start =
-            u32::from_le_bytes(payload_prefix[base..base + 4].try_into().unwrap());
+            le_u32(&payload_prefix[base..base + 4])?;
         let raw_len =
-            u32::from_le_bytes(payload_prefix[base + 4..base + 8].try_into().unwrap());
+            le_u32(&payload_prefix[base + 4..base + 8])?;
         let comp_off =
-            u32::from_le_bytes(payload_prefix[base + 8..base + 12].try_into().unwrap());
+            le_u32(&payload_prefix[base + 8..base + 12])?;
         let comp_len =
-            u32::from_le_bytes(payload_prefix[base + 12..base + 16].try_into().unwrap());
+            le_u32(&payload_prefix[base + 12..base + 16])?;
         let frame_crc32c =
-            u32::from_le_bytes(payload_prefix[base + 16..base + 20].try_into().unwrap());
+            le_u32(&payload_prefix[base + 16..base + 20])?;
         if raw_start != expected_raw_start {
             return Err(DbError::Corruption(format!(
                 "{label}: ZDF2 frame {fi} non-contiguous raw_start {raw_start} != {expected_raw_start}"
@@ -1582,10 +1607,12 @@ impl ChunkLocation {
     #[inline]
     fn decode_fixed(buf: &[u8; CHUNK_LOC_VSIZE]) -> Self {
         Self {
-            pack_id: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
-            offset: u64::from_le_bytes(buf[4..12].try_into().unwrap()),
-            compressed_len: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
-            raw_len: u32::from_le_bytes(buf[16..20].try_into().unwrap()),
+            pack_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            offset: u64::from_le_bytes([
+                buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+            ]),
+            compressed_len: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            raw_len: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
         }
     }
 }
@@ -1653,7 +1680,7 @@ impl DagNode {
 
     #[inline]
     fn decode_fixed(node_hash: Hash256, buf: &[u8; DAG_NODE_VSIZE]) -> Result<Self> {
-        let stored_crc = u32::from_le_bytes(buf[73..77].try_into().unwrap());
+        let stored_crc = le_u32(&buf[73..77])?;
         if crc32c(&buf[0..73]) != stored_crc {
             return Err(DbError::Corruption(format!(
                 "disk index DAG node {} CRC32C mismatch",
@@ -1676,8 +1703,8 @@ impl DagNode {
         };
         let mut ch = [0u8; 32];
         ch.copy_from_slice(&buf[33..65]);
-        let depth = u32::from_le_bytes(buf[65..69].try_into().unwrap());
-        let approx_tokens = u32::from_le_bytes(buf[69..73].try_into().unwrap());
+        let depth = le_u32(&buf[65..69])?;
+        let approx_tokens = le_u32(&buf[69..73])?;
         Ok(Self {
             node_hash,
             parent_hash,
@@ -2196,7 +2223,7 @@ fn read_u32_le(buf: &[u8], cur: &mut usize) -> Result<u32> {
     if cur.saturating_add(4) > buf.len() {
         return Err(DbError::Corruption("truncated compaction binary u32".into()));
     }
-    let v = u32::from_le_bytes(buf[*cur..*cur + 4].try_into().unwrap());
+    let v = le_u32(&buf[*cur..*cur + 4])?;
     *cur += 4;
     Ok(v)
 }
@@ -2206,7 +2233,7 @@ fn read_u64_le(buf: &[u8], cur: &mut usize) -> Result<u64> {
     if cur.saturating_add(8) > buf.len() {
         return Err(DbError::Corruption("truncated compaction binary u64".into()));
     }
-    let v = u64::from_le_bytes(buf[*cur..*cur + 8].try_into().unwrap());
+    let v = le_u64(&buf[*cur..*cur + 8])?;
     *cur += 8;
     Ok(v)
 }
@@ -2216,7 +2243,7 @@ fn read_i64_le(buf: &[u8], cur: &mut usize) -> Result<i64> {
     if cur.saturating_add(8) > buf.len() {
         return Err(DbError::Corruption("truncated compaction binary i64".into()));
     }
-    let v = i64::from_le_bytes(buf[*cur..*cur + 8].try_into().unwrap());
+    let v = le_i64(&buf[*cur..*cur + 8])?;
     *cur += 8;
     Ok(v)
 }
@@ -2840,8 +2867,8 @@ fn parse_compaction_edges_log_bytes(
                 "corrupt compaction_edges.log header magic at offset {pos}"
             )));
         }
-        let flags = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-        let payload_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+        let flags = le_u32(&hdr[4..8])?;
+        let payload_len = le_u32(&hdr[8..12])? as usize;
         if payload_len > MAX_COMPACTION_EDGE_RECORD_BYTES {
             return Err(DbError::Corruption(format!(
                 "corrupt compaction_edges.log payload_len {payload_len} exceeds cap {MAX_COMPACTION_EDGE_RECORD_BYTES} at offset {pos}"
@@ -2871,7 +2898,7 @@ fn parse_compaction_edges_log_bytes(
         }
         let mut aad_tag = [0u8; 32];
         aad_tag.copy_from_slice(&hdr[12..44]);
-        let stored_crc = u32::from_le_bytes(hdr[44..48].try_into().unwrap());
+        let stored_crc = le_u32(&hdr[44..48])?;
         let payload = &data[pos + COMPACTION_EDGE_HEADER_LEN..frame_end];
         let calc_crc = crc32c_append(crc32c(&hdr[0..44]), payload);
         if calc_crc != stored_crc {
@@ -3684,9 +3711,9 @@ impl MerkleReadHandle {
                 "{label}: invalid solid block sentinel"
             )));
         }
-        let block_raw_len = u32::from_le_bytes(buf[32..36].try_into().unwrap()) as usize;
-        let payload_len = u32::from_le_bytes(buf[36..40].try_into().unwrap()) as usize;
-        let stored_crc = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+        let block_raw_len = le_u32(&buf[32..36])? as usize;
+        let payload_len = le_u32(&buf[36..40])? as usize;
+        let stored_crc = le_u32(&buf[40..44])?;
         if block_raw_len > MAX_SOLID_BLOCK_RAW_BYTES {
             return Err(DbError::Corruption(format!(
                 "{label}: solid block raw_len {block_raw_len} exceeds safety cap {MAX_SOLID_BLOCK_RAW_BYTES}"
@@ -3703,7 +3730,7 @@ impl MerkleReadHandle {
         if crc32c(payload) != stored_crc {
             return Err(DbError::Corruption(format!("{label}: solid block CRC32C mismatch")));
         }
-        let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let toc_count = le_u32(&payload[0..4])? as usize;
         let toc_bytes = toc_count
             .checked_mul(40)
             .and_then(|v| v.checked_add(4))
@@ -3837,8 +3864,8 @@ impl MerkleReadHandle {
             f.seek(SeekFrom::Start(block_offset))?;
             let mut hdr = [0u8; 44];
             f.read_exact(&mut hdr)?;
-            let block_raw_len = u32::from_le_bytes(hdr[32..36].try_into().unwrap());
-            let payload_len = u32::from_le_bytes(hdr[36..40].try_into().unwrap()) as usize;
+            let block_raw_len = le_u32(&hdr[32..36])?;
+            let payload_len = le_u32(&hdr[36..40])? as usize;
             if payload_len > MAX_SOLID_BLOCK_RAW_BYTES.saturating_add(16 * 1024 * 1024) {
                 return Err(DbError::Corruption(format!(
                     "{label} solid block payload_len {payload_len} exceeds safety cap"
@@ -3852,7 +3879,7 @@ impl MerkleReadHandle {
                 }
                 let mut zhdr = [0u8; ZDF2_HEADER_LEN];
                 f.read_exact(&mut zhdr)?;
-                let frames_rel_off = u32::from_le_bytes(zhdr[8..12].try_into().unwrap()) as usize;
+                let frames_rel_off = le_u32(&zhdr[8..12])? as usize;
                 if frames_rel_off < ZDF2_HEADER_LEN || frames_rel_off > payload_len {
                     return Err(DbError::Corruption(format!(
                         "{label}: invalid ZDF2 frames_rel_off {frames_rel_off} (payload_len={payload_len})"
@@ -4057,7 +4084,7 @@ impl MerkleReadHandle {
                     "{label}: truncated remote ZDF2 header"
                 )));
             }
-            let frames_rel_off = u32::from_le_bytes(buf[44 + 8..44 + 12].try_into().unwrap()) as usize;
+            let frames_rel_off = le_u32(&buf[44 + 8..44 + 12])? as usize;
             let meta_end_in_rec = 44usize
                 .checked_add(frames_rel_off)
                 .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 frames_rel_off overflow")))?;
@@ -4080,7 +4107,7 @@ impl MerkleReadHandle {
             )?;
             if buf.len() as u64 == rec_len && rec_len <= REMOTE_COMPRESSED_CACHE_MAX_BYTES {
                 let toc_rel_off =
-                    u32::from_le_bytes(buf[44 + 4..44 + 8].try_into().unwrap()) as usize;
+                    le_u32(&buf[44 + 4..44 + 8])? as usize;
                 let frames_end = 44usize.saturating_add(toc_rel_off).min(buf.len());
                 if frames_end >= meta_end_in_rec {
                     meta_owned.compressed_frames =
@@ -4219,7 +4246,7 @@ impl MerkleReadHandle {
                 hash.to_hex()
             )));
         }
-        let rlen = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+        let rlen = le_u32(&buf[32..36])?;
         if let Some(limit) = max_bytes
             && (rlen as usize) > limit
         {
@@ -4230,8 +4257,8 @@ impl MerkleReadHandle {
                 limit
             )));
         }
-        let clen = u32::from_le_bytes(buf[36..40].try_into().unwrap()) as usize;
-        let scrc = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+        let clen = le_u32(&buf[36..40])? as usize;
+        let scrc = le_u32(&buf[40..44])?;
         if 44 + clen != buf.len() {
             return Err(DbError::Corruption(format!(
                 "remote Merkle chunk {} truncated",
@@ -4730,7 +4757,7 @@ impl MerkleReadHandle {
                 {
                     let label = format!("{tpak_key}@{off}");
                     if buf.len() >= 44 && buf[0..32] == SOLID_DICT_BLOCK_SENTINEL {
-                        let stored_crc = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+                        let stored_crc = le_u32(&buf[40..44])?;
                         let payload = &buf[44..];
                         if crc32c(payload) != stored_crc {
                             return Err(DbError::Corruption(format!(
@@ -4748,7 +4775,7 @@ impl MerkleReadHandle {
                             && payload.len() >= 16
                         {
                             let toc_rel_off =
-                                u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
+                                le_u32(&payload[12..16])? as usize;
                             let frames_end = toc_rel_off.min(payload.len());
                             if frames_end >= frames_base {
                                 meta_owned.compressed_frames =
@@ -5079,7 +5106,7 @@ impl MerkleReadHandle {
             f.seek(SeekFrom::Start(loc.offset + 40))?;
             let mut crc_and_comp = vec![0u8; 4 + loc.compressed_len as usize];
             f.read_exact(&mut crc_and_comp)?;
-            let scrc = u32::from_le_bytes(crc_and_comp[0..4].try_into().unwrap());
+            let scrc = le_u32(&crc_and_comp[0..4])?;
             self.decode_chunk_bytes(hash, loc.raw_len, scrc, &crc_and_comp[4..])?
         } else if let Some((ref store, ref prefix)) = self.remote_store {
             let mut packed_loc = self
@@ -5292,8 +5319,8 @@ impl MerkleReadHandle {
                 blob_hash.to_hex()
             )));
         }
-        let raw_len = u64::from_le_bytes(manifest[4..12].try_into().unwrap());
-        let chunk_count = u32::from_le_bytes(manifest[12..16].try_into().unwrap()) as usize;
+        let raw_len = le_u64(&manifest[4..12])?;
+        let chunk_count = le_u32(&manifest[12..16])? as usize;
         let expected_manifest_len = chunk_count
             .checked_mul(32)
             .and_then(|v| v.checked_add(16))
@@ -5423,8 +5450,8 @@ impl MerkleReadHandle {
                         "invalid FD01 chain_depth {chain_depth}"
                     )));
                 }
-                let width = u32::from_le_bytes(raw[37..41].try_into().unwrap());
-                let height = u32::from_le_bytes(raw[41..45].try_into().unwrap());
+                let width = le_u32(&raw[37..41])?;
+                let height = le_u32(&raw[41..45])?;
                 let fmt = PixelFormat::from_u8(raw[45]).ok_or_else(|| {
                     DbError::Codec(format!("unknown FD01 pixel format {}", raw[45]))
                 })?;
@@ -5689,7 +5716,7 @@ impl MerkleReadHandle {
             }
             return Ok(false);
         }
-        let chunk_count = u32::from_le_bytes(manifest[12..16].try_into().unwrap()) as usize;
+        let chunk_count = le_u32(&manifest[12..16])? as usize;
         let expected_len = chunk_count.saturating_mul(32).saturating_add(16);
         if manifest.len() != expected_len {
             if replicated {
@@ -5954,7 +5981,7 @@ impl MerkleReadHandle {
         if manifest.len() < 16 || &manifest[0..4] != FASTCDC_MANIFEST_MAGIC {
             return Ok(None);
         }
-        let raw_len = u64::from_le_bytes(manifest[4..12].try_into().unwrap());
+        let raw_len = le_u64(&manifest[4..12])?;
         Ok(Some(raw_len))
     }
 
@@ -6246,8 +6273,12 @@ impl PendingRemoteMerkleBatch {
                 cur_raw_dags = Vec::new();
             }
             let offset = cur_tpak.len() as u64;
-            let raw_len = u32::from_le_bytes(buf[32..36].try_into().unwrap());
-            let comp_len = u32::from_le_bytes(buf[36..40].try_into().unwrap());
+            let (Some(raw_len), Some(comp_len)) = (
+                read_u32_le_opt(&buf[32..36]),
+                read_u32_le_opt(&buf[36..40]),
+            ) else {
+                continue;
+            };
             cur_tpak.extend_from_slice(&buf);
             cur_chunk_locs.push((
                 h,
@@ -6328,7 +6359,7 @@ impl PendingRemoteMerkleBatch {
                     Err(e) => last_err = Some(e),
                 }
             }
-            Err(last_err.unwrap())
+            Err(last_err.unwrap_or_else(|| DbError::Storage("remote object put retry exhausted".into())))
         };
 
         // Upload `.tpak` payload FIRST, then `.tidx` pack directory (up to 8 packs in parallel over
@@ -6348,7 +6379,7 @@ impl PendingRemoteMerkleBatch {
             {
                 Ok(()) => uploaded_flags[0].store(true, Ordering::Release),
                 Err(e) => {
-                    *first_err.lock().unwrap() = Some(e);
+                    *first_err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
                 }
             }
         } else {
@@ -8469,7 +8500,9 @@ impl MerkleDagStore {
                         &mut chunks,
                     )?;
                 }
-                let last_pid = *window.last().unwrap();
+                let Some(&last_pid) = window.last() else {
+                    continue;
+                };
                 let (next_pub_pid, next_pub_off) = if last_pid >= self.active_pack_id {
                     (self.active_pack_id, self.active_pack_len)
                 } else {
@@ -8776,9 +8809,9 @@ impl MerkleDagStore {
         self.pack_dirty = true;
         if self.remote_store.is_some() && pre.record_bytes.len() >= 48 {
             let block_raw_len =
-                u32::from_le_bytes(pre.record_bytes[32..36].try_into().unwrap());
+                le_u32(&pre.record_bytes[32..36])?;
             let block_comp_len =
-                u32::from_le_bytes(pre.record_bytes[36..40].try_into().unwrap());
+                le_u32(&pre.record_bytes[36..40])?;
             self.pending_remote_solid_blocks.push(PendingRemoteSolidBlock {
                 record_bytes: pre.record_bytes.clone(),
                 block_raw_len,
@@ -8976,8 +9009,8 @@ fn write_pack_idx_from_packfile(dir: &Path, pack_id: u32) -> Result<()> {
         f.read_exact(&mut hdr)?;
         let mut h = [0u8; 32];
         h.copy_from_slice(&hdr[0..32]);
-        let raw_len = u32::from_le_bytes(hdr[32..36].try_into().unwrap());
-        let comp_len = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
+        let raw_len = le_u32(&hdr[32..36])?;
+        let comp_len = le_u32(&hdr[36..40])?;
         let Some(end) = pos.checked_add(44).and_then(|v| v.checked_add(comp_len as u64)) else {
             break;
         };
@@ -9002,8 +9035,8 @@ fn write_pack_idx_from_packfile(dir: &Path, pack_id: u32) -> Result<()> {
                 let base = i * 40;
                 let mut ch = [0u8; 32];
                 ch.copy_from_slice(&toc[base..base + 32]);
-                let inner_off = u32::from_le_bytes(toc[base + 32..base + 36].try_into().unwrap());
-                let chunk_raw = u32::from_le_bytes(toc[base + 36..base + 40].try_into().unwrap());
+                let inner_off = le_u32(&toc[base + 32..base + 36])?;
+                let chunk_raw = le_u32(&toc[base + 36..base + 40])?;
                 entries.push((
                     Hash256(ch),
                     ChunkLocation {
@@ -9023,7 +9056,7 @@ fn write_pack_idx_from_packfile(dir: &Path, pack_id: u32) -> Result<()> {
             if &zhdr[0..4] != ZDF2_MAGIC {
                 break;
             }
-            let toc_rel_off = u32::from_le_bytes(zhdr[4..8].try_into().unwrap()) as usize;
+            let toc_rel_off = le_u32(&zhdr[4..8])? as usize;
             if toc_rel_off < ZDF2_HEADER_LEN || toc_rel_off + 4 > comp_len as usize {
                 break;
             }
@@ -9042,8 +9075,8 @@ fn write_pack_idx_from_packfile(dir: &Path, pack_id: u32) -> Result<()> {
                 let base = i * 40;
                 let mut ch = [0u8; 32];
                 ch.copy_from_slice(&toc[base..base + 32]);
-                let inner_off = u32::from_le_bytes(toc[base + 32..base + 36].try_into().unwrap());
-                let chunk_raw = u32::from_le_bytes(toc[base + 36..base + 40].try_into().unwrap());
+                let inner_off = le_u32(&toc[base + 32..base + 36])?;
+                let chunk_raw = le_u32(&toc[base + 36..base + 40])?;
                 entries.push((
                     Hash256(ch),
                     ChunkLocation {
@@ -9121,7 +9154,7 @@ fn reencrypt_solid_block_v1_record(
             "{label}: truncated solid block header"
         )));
     }
-    let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let toc_count = le_u32(&payload[0..4])? as usize;
     let toc_bytes = toc_count
         .checked_mul(40)
         .and_then(|v| v.checked_add(4))
@@ -9136,8 +9169,8 @@ fn reencrypt_solid_block_v1_record(
         let base = 4 + i * 40;
         let mut ch = [0u8; 32];
         ch.copy_from_slice(&payload[base..base + 32]);
-        let inner_off = u32::from_le_bytes(payload[base + 32..base + 36].try_into().unwrap());
-        let chunk_raw = u32::from_le_bytes(payload[base + 36..base + 40].try_into().unwrap());
+        let inner_off = le_u32(&payload[base + 32..base + 36])?;
+        let chunk_raw = le_u32(&payload[base + 36..base + 40])?;
         toc_entries.push((Hash256(ch), inner_off, chunk_raw));
     }
     let aad = toc_entries
@@ -9191,14 +9224,14 @@ fn reencrypt_zdf2_block_record(
             "{label}: invalid or truncated ZDF2 header"
         )));
     }
-    let toc_rel_off = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-    let frames_rel_off = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
-    let dict_raw_len = u32::from_le_bytes(payload[12..16].try_into().unwrap());
-    let dict_comp_len = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
-    let frame_count = u32::from_le_bytes(payload[20..24].try_into().unwrap()) as usize;
+    let toc_rel_off = le_u32(&payload[4..8])? as usize;
+    let frames_rel_off = le_u32(&payload[8..12])? as usize;
+    let dict_raw_len = le_u32(&payload[12..16])?;
+    let dict_comp_len = le_u32(&payload[16..20])? as usize;
+    let frame_count = le_u32(&payload[20..24])? as usize;
     let mut aad_hash = [0u8; 32];
     aad_hash.copy_from_slice(&payload[24..56]);
-    let stored_meta_crc = u32::from_le_bytes(payload[56..60].try_into().unwrap());
+    let stored_meta_crc = le_u32(&payload[56..60])?;
 
     if frame_count == 0 || frame_count > MAX_SEEKABLE_FRAMES {
         return Err(DbError::Corruption(format!(
@@ -9266,11 +9299,11 @@ fn reencrypt_zdf2_block_record(
 
     for fi in 0..frame_count {
         let base = ZDF2_HEADER_LEN + fi * ZDF2_FRAME_ENTRY_LEN;
-        let raw_start = u32::from_le_bytes(payload[base..base + 4].try_into().unwrap());
-        let f_raw_len = u32::from_le_bytes(payload[base + 4..base + 8].try_into().unwrap());
-        let comp_off = u32::from_le_bytes(payload[base + 8..base + 12].try_into().unwrap()) as usize;
-        let f_comp_len = u32::from_le_bytes(payload[base + 12..base + 16].try_into().unwrap()) as usize;
-        let f_crc = u32::from_le_bytes(payload[base + 16..base + 20].try_into().unwrap());
+        let raw_start = le_u32(&payload[base..base + 4])?;
+        let f_raw_len = le_u32(&payload[base + 4..base + 8])?;
+        let comp_off = le_u32(&payload[base + 8..base + 12])? as usize;
+        let f_comp_len = le_u32(&payload[base + 12..base + 16])? as usize;
+        let f_crc = le_u32(&payload[base + 16..base + 20])?;
 
         if raw_start != expected_raw_start {
             return Err(DbError::Corruption(format!(
@@ -9397,9 +9430,9 @@ fn reencrypt_packfile_to_staged(
         }
         let mut h = [0u8; 32];
         h.copy_from_slice(&data[pos..pos + 32]);
-        let raw_len = u32::from_le_bytes(data[pos + 32..pos + 36].try_into().unwrap());
-        let comp_len = u32::from_le_bytes(data[pos + 36..pos + 40].try_into().unwrap());
-        let expected_crc = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
+        let raw_len = le_u32(&data[pos + 32..pos + 36])?;
+        let comp_len = le_u32(&data[pos + 36..pos + 40])?;
+        let expected_crc = le_u32(&data[pos + 40..pos + 44])?;
         let end = pos
             .checked_add(44)
             .and_then(|v| v.checked_add(comp_len as usize))
@@ -9510,8 +9543,8 @@ fn verify_pack_frame_crc_at(path: &Path, offset: u64) -> bool {
     if f.read_exact(&mut hdr).is_err() {
         return false;
     }
-    let comp_len = u32::from_le_bytes(hdr[36..40].try_into().unwrap()) as usize;
-    let expected_crc = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
+    let comp_len = u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]) as usize;
+    let expected_crc = u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]);
     let Some(end) = offset.checked_add(44).and_then(|v| v.checked_add(comp_len as u64)) else {
         return false;
     };
@@ -9542,11 +9575,11 @@ fn try_load_pack_idx(
         return Ok(false);
     }
     let is_v2 = &data[0..4] == b"TID2";
-    let stored_crc = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+    let stored_crc = le_u32(&data[data.len() - 4..])?;
     if crc32c(&data[..data.len() - 4]) != stored_crc {
         return Ok(false);
     }
-    let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let count = le_u32(&data[4..8])? as usize;
     let Some(expected_len) = count
         .checked_mul(48)
         .and_then(|v| v.checked_add(12))
@@ -9562,14 +9595,14 @@ fn try_load_pack_idx(
         let base = 8 + i * 48;
         let mut h = [0u8; 32];
         h.copy_from_slice(&data[base..base + 32]);
-        let enc_offset = u64::from_le_bytes(data[base + 32..base + 40].try_into().unwrap());
+        let enc_offset = le_u64(&data[base + 32..base + 40])?;
         let (eff_pack_id, offset) = if is_v2 && (enc_offset & IDX_SOLID_OFFSET_BIT) != 0 {
             (pack_id | SOLID_PACK_BIT, enc_offset & !IDX_SOLID_OFFSET_BIT)
         } else {
             (pack_id, enc_offset)
         };
-        let raw_len = u32::from_le_bytes(data[base + 40..base + 44].try_into().unwrap());
-        let compressed_len = u32::from_le_bytes(data[base + 44..base + 48].try_into().unwrap());
+        let raw_len = le_u32(&data[base + 40..base + 44])?;
+        let compressed_len = le_u32(&data[base + 44..base + 48])?;
         let h256 = Hash256(h);
         let is_quarantined = corrupted_chunks.contains_key(&h256);
         let cleared_quarantine = if is_quarantined {
@@ -9735,28 +9768,28 @@ fn decode_remote_pack_tidx(data: &[u8]) -> Result<DecodedRemotePack> {
     if data.len() < 24 || &data[0..4] != REMOTE_TIDX_MAGIC {
         return Err(DbError::Corruption("invalid remote Merkle .tidx magic".into()));
     }
-    let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    let ver = le_u32(&data[4..8])?;
     if ver != REMOTE_TIDX_VERSION && ver != REMOTE_TIDX_VERSION_V2 {
         return Err(DbError::Corruption(format!(
             "unsupported remote Merkle .tidx version {ver}"
         )));
     }
-    let stored_crc = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+    let stored_crc = le_u32(&data[data.len() - 4..])?;
     if crc32c(&data[..data.len() - 4]) != stored_crc {
         return Err(DbError::Corruption(
             "remote Merkle .tidx CRC32C mismatch".into(),
         ));
     }
-    let pack_id = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    let chunk_count = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-    let dag_count = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
+    let pack_id = le_u32(&data[8..12])?;
+    let chunk_count = le_u32(&data[12..16])? as usize;
+    let dag_count = le_u32(&data[16..20])? as usize;
     let (solid_block_count, solid_chunk_count, header_len) = if ver == REMOTE_TIDX_VERSION_V2 {
         if data.len() < 32 {
             return Err(DbError::Corruption("truncated remote Merkle .tidx v2 header".into()));
         }
         (
-            u32::from_le_bytes(data[20..24].try_into().unwrap()) as usize,
-            u32::from_le_bytes(data[24..28].try_into().unwrap()) as usize,
+            le_u32(&data[20..24])? as usize,
+            le_u32(&data[24..28])? as usize,
             28usize,
         )
     } else {
@@ -9783,9 +9816,9 @@ fn decode_remote_pack_tidx(data: &[u8]) -> Result<DecodedRemotePack> {
     for _ in 0..chunk_count {
         let mut h = [0u8; 32];
         h.copy_from_slice(&data[pos..pos + 32]);
-        let offset = u64::from_le_bytes(data[pos + 32..pos + 40].try_into().unwrap());
-        let raw_len = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
-        let comp_len = u32::from_le_bytes(data[pos + 44..pos + 48].try_into().unwrap());
+        let offset = le_u64(&data[pos + 32..pos + 40])?;
+        let raw_len = le_u32(&data[pos + 40..pos + 44])?;
+        let comp_len = le_u32(&data[pos + 44..pos + 48])?;
         pos += 48;
         chunks.push((
             Hash256(h),
@@ -9801,15 +9834,15 @@ fn decode_remote_pack_tidx(data: &[u8]) -> Result<DecodedRemotePack> {
     for _ in 0..dag_count {
         let mut h = [0u8; 32];
         h.copy_from_slice(&data[pos..pos + 32]);
-        let offset = u64::from_le_bytes(data[pos + 32..pos + 40].try_into().unwrap());
+        let offset = le_u64(&data[pos + 32..pos + 40])?;
         pos += 40;
         dags.push((Hash256(h), RemoteDagLoc { pack_id, offset }));
     }
     let mut solid_blocks = Vec::with_capacity(solid_block_count);
     for _ in 0..solid_block_count {
-        let offset = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
-        let block_raw_len = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
-        let block_comp_len = u32::from_le_bytes(data[pos + 12..pos + 16].try_into().unwrap());
+        let offset = le_u64(&data[pos..pos + 8])?;
+        let block_raw_len = le_u32(&data[pos + 8..pos + 12])?;
+        let block_comp_len = le_u32(&data[pos + 12..pos + 16])?;
         pos += 16;
         solid_blocks.push(RemoteSolidBlockLoc {
             offset,
@@ -9821,9 +9854,9 @@ fn decode_remote_pack_tidx(data: &[u8]) -> Result<DecodedRemotePack> {
     for _ in 0..solid_chunk_count {
         let mut h = [0u8; 32];
         h.copy_from_slice(&data[pos..pos + 32]);
-        let block_idx = u32::from_le_bytes(data[pos + 32..pos + 36].try_into().unwrap()) as usize;
-        let inner_off = u32::from_le_bytes(data[pos + 36..pos + 40].try_into().unwrap());
-        let raw_len = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
+        let block_idx = le_u32(&data[pos + 32..pos + 36])? as usize;
+        let inner_off = le_u32(&data[pos + 36..pos + 40])?;
+        let raw_len = le_u32(&data[pos + 40..pos + 44])?;
         pos += 44;
         let sb = solid_blocks.get(block_idx).ok_or_else(|| {
             DbError::Corruption(format!(
@@ -9859,7 +9892,7 @@ fn decode_remote_dag_record(expected_hash: Hash256, rec: &[u8]) -> Result<DagNod
             rec[32]
         )));
     }
-    let expected_crc = u32::from_le_bytes(rec[105..109].try_into().unwrap());
+    let expected_crc = le_u32(&rec[105..109])?;
     if crc32c(&rec[0..105]) != expected_crc {
         return Err(DbError::Corruption(format!(
             "remote DAG node {} CRC32C mismatch",
@@ -9896,8 +9929,8 @@ fn decode_remote_dag_record(expected_hash: Hash256, rec: &[u8]) -> Result<DagNod
             Hash256(computed).to_hex()
         )));
     }
-    let depth = u32::from_le_bytes(rec[97..101].try_into().unwrap());
-    let approx_tokens = u32::from_le_bytes(rec[101..105].try_into().unwrap());
+    let depth = le_u32(&rec[97..101])?;
+    let approx_tokens = le_u32(&rec[101..105])?;
     Ok(DagNode {
         node_hash: Hash256(nh),
         parent_hash,
@@ -10153,9 +10186,9 @@ fn read_raw_pack_records(
     while pos + 44 <= data.len() {
         let mut h = [0u8; 32];
         h.copy_from_slice(&data[pos..pos + 32]);
-        let raw_len = u32::from_le_bytes(data[pos + 32..pos + 36].try_into().unwrap()) as usize;
-        let comp_len = u32::from_le_bytes(data[pos + 36..pos + 40].try_into().unwrap()) as usize;
-        let expected_crc = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
+        let raw_len = le_u32(&data[pos + 32..pos + 36])? as usize;
+        let comp_len = le_u32(&data[pos + 36..pos + 40])? as usize;
+        let expected_crc = le_u32(&data[pos + 40..pos + 44])?;
         let Some(end) = pos.checked_add(44).and_then(|v| v.checked_add(comp_len)) else {
             break;
         };
@@ -10165,7 +10198,9 @@ fn read_raw_pack_records(
         if h == SOLID_BLOCK_SENTINEL {
             let payload = &data[pos + 44..end];
             if payload.len() >= 4 && raw_len <= MAX_SOLID_BLOCK_RAW_BYTES {
-                let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                let Some(toc_count) = read_u32_le_opt(&payload[0..4]).map(|v| v as usize) else {
+                continue;
+            };
                 let toc_bytes = toc_count.saturating_mul(40).saturating_add(4);
                 if toc_bytes <= payload.len() && toc_count > 0 {
                     let mut toc_entries = Vec::with_capacity(toc_count);
@@ -10174,9 +10209,9 @@ fn read_raw_pack_records(
                         let mut ch = [0u8; 32];
                         ch.copy_from_slice(&payload[base..base + 32]);
                         let inner_off =
-                            u32::from_le_bytes(payload[base + 32..base + 36].try_into().unwrap());
+                            le_u32(&payload[base + 32..base + 36])?;
                         let clen =
-                            u32::from_le_bytes(payload[base + 36..base + 40].try_into().unwrap());
+                            le_u32(&payload[base + 36..base + 40])?;
                         toc_entries.push((Hash256(ch), inner_off, clen));
                     }
                     out_solids.push(PendingRemoteSolidBlock {
@@ -10224,7 +10259,7 @@ fn read_raw_dags_from_log(
     let mut pos = 0usize;
     while pos + 109 <= data.len() {
         let rec_slice = &data[pos..pos + 109];
-        let expected = u32::from_le_bytes(rec_slice[105..109].try_into().unwrap());
+        let expected = le_u32(&rec_slice[105..109])?;
         if crc32c(&rec_slice[0..105]) != expected {
             break;
         }
@@ -10410,7 +10445,9 @@ pub(crate) fn find_next_valid_pack_frame(data: &[u8], search_from: usize) -> Opt
     let mut index: Option<PackTailCrcIndex> = None;
     let limit = data.len().saturating_sub(44);
     for cand in search_from..=limit {
-        let comp_len = u32::from_le_bytes(data[cand + 36..cand + 40].try_into().unwrap()) as usize;
+        let Some(comp_len) = read_u32_le_opt(&data[cand + 36..cand + 40]).map(|v| v as usize) else {
+            continue;
+        };
         if comp_len == 0 {
             continue;
         }
@@ -10422,13 +10459,17 @@ pub(crate) fn find_next_valid_pack_frame(data: &[u8], search_from: usize) -> Opt
         }
         let mut h = [0u8; 32];
         h.copy_from_slice(&data[cand..cand + 32]);
-        let raw_len = u32::from_le_bytes(data[cand + 32..cand + 36].try_into().unwrap()) as usize;
+        let Some(raw_len) = read_u32_le_opt(&data[cand + 32..cand + 36]).map(|v| v as usize) else {
+            continue;
+        };
         let payload = &data[cand + 44..end];
         if h == SOLID_BLOCK_SENTINEL {
             if raw_len > MAX_SOLID_BLOCK_RAW_BYTES || payload.len() < 4 {
                 continue;
             }
-            let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            let Some(toc_count) = read_u32_le_opt(&payload[0..4]).map(|v| v as usize) else {
+                continue;
+            };
             if toc_count.saturating_mul(40).saturating_add(4) > payload.len() {
                 continue;
             }
@@ -10439,7 +10480,9 @@ pub(crate) fn find_next_valid_pack_frame(data: &[u8], search_from: usize) -> Opt
         {
             continue;
         }
-        let expected_crc = u32::from_le_bytes(data[cand + 40..cand + 44].try_into().unwrap());
+        let Some(expected_crc) = read_u32_le_opt(&data[cand + 40..cand + 44]) else {
+            continue;
+        };
         let actual_crc = if comp_len <= PackTailCrcIndex::BLOCK || comp_len <= checksum_budget {
             checksum_budget = checksum_budget.saturating_sub(comp_len);
             crc32c(payload)
@@ -10500,11 +10543,15 @@ fn inspect_corrupted_zdf2_block(
     {
         return (Vec::new(), all_hashes());
     }
-    let toc_rel_off = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-    let frames_rel_off = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
-    let dict_comp_len = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
-    let frame_count = u32::from_le_bytes(payload[20..24].try_into().unwrap()) as usize;
-    let stored_meta_crc = u32::from_le_bytes(payload[56..60].try_into().unwrap());
+    let (Some(toc_rel_off), Some(frames_rel_off), Some(dict_comp_len), Some(frame_count), Some(stored_meta_crc)) = (
+        read_u32_le_opt(&payload[4..8]).map(|v| v as usize),
+        read_u32_le_opt(&payload[8..12]).map(|v| v as usize),
+        read_u32_le_opt(&payload[16..20]).map(|v| v as usize),
+        read_u32_le_opt(&payload[20..24]).map(|v| v as usize),
+        read_u32_le_opt(&payload[56..60]),
+    ) else {
+        return (Vec::new(), all_hashes());
+    };
     if frame_count == 0 || frame_count > MAX_SEEKABLE_FRAMES {
         return (Vec::new(), all_hashes());
     }
@@ -10536,11 +10583,15 @@ fn inspect_corrupted_zdf2_block(
     let mut expected_raw_start = 0u32;
     for fi in 0..frame_count {
         let base = ZDF2_HEADER_LEN + fi * ZDF2_FRAME_ENTRY_LEN;
-        let raw_start = u32::from_le_bytes(payload[base..base + 4].try_into().unwrap());
-        let raw_len = u32::from_le_bytes(payload[base + 4..base + 8].try_into().unwrap());
-        let comp_off = u32::from_le_bytes(payload[base + 8..base + 12].try_into().unwrap()) as usize;
-        let comp_len = u32::from_le_bytes(payload[base + 12..base + 16].try_into().unwrap()) as usize;
-        let frame_crc = u32::from_le_bytes(payload[base + 16..base + 20].try_into().unwrap());
+        let (Some(raw_start), Some(raw_len), Some(comp_off), Some(comp_len), Some(frame_crc)) = (
+            read_u32_le_opt(&payload[base..base + 4]),
+            read_u32_le_opt(&payload[base + 4..base + 8]),
+            read_u32_le_opt(&payload[base + 8..base + 12]).map(|v| v as usize),
+            read_u32_le_opt(&payload[base + 12..base + 16]).map(|v| v as usize),
+            read_u32_le_opt(&payload[base + 16..base + 20]),
+        ) else {
+            return (Vec::new(), all_hashes());
+        };
         if raw_start != expected_raw_start {
             return (Vec::new(), all_hashes());
         }
@@ -10606,7 +10657,9 @@ fn tail_ends_incomplete_pack(data: &[u8], start: usize) -> bool {
         if t + 44 > data.len() {
             return true;
         }
-        let clen = u32::from_le_bytes(data[t + 36..t + 40].try_into().unwrap()) as usize;
+        let Some(clen) = read_u32_le_opt(&data[t + 36..t + 40]).map(|v| v as usize) else {
+            return true;
+        };
         let Some(next) = t.checked_add(44).and_then(|v| v.checked_add(clen)) else {
             return true;
         };
@@ -10626,8 +10679,11 @@ fn tail_ends_incomplete_pack(data: &[u8], start: usize) -> bool {
                         .ok()
                         .filter(|entries| !entries.is_empty())
                         .is_some_and(|entries| {
-                            let toc_rel_off =
-                                u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                            let Some(toc_rel_off) =
+                                read_u32_le_opt(&payload[4..8]).map(|v| v as usize)
+                            else {
+                                return false;
+                            };
                             let toc_end = toc_rel_off
                                 .saturating_add(4)
                                 .saturating_add(entries.len().saturating_mul(40));
@@ -10638,7 +10694,9 @@ fn tail_ends_incomplete_pack(data: &[u8], start: usize) -> bool {
                                 })
                         });
                     if toc_intact_before_zeros {
-                        let raw_len = u32::from_le_bytes(data[t + 32..t + 36].try_into().unwrap());
+                        let Some(raw_len) = read_u32_le_opt(&data[t + 32..t + 36]) else {
+                            return true;
+                        };
                         if !inspect_corrupted_zdf2_block(payload, raw_len).0.is_empty() {
                             return false;
                         }
@@ -10756,9 +10814,9 @@ fn scan_packfile_from_offset(
 
         let mut h = [0u8; 32];
         h.copy_from_slice(&data[pos..pos + 32]);
-        let raw_len = u32::from_le_bytes(data[pos + 32..pos + 36].try_into().unwrap());
-        let comp_len = u32::from_le_bytes(data[pos + 36..pos + 40].try_into().unwrap());
-        let expected_crc = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
+        let raw_len = le_u32(&data[pos + 32..pos + 36])?;
+        let comp_len = le_u32(&data[pos + 36..pos + 40])?;
+        let expected_crc = le_u32(&data[pos + 40..pos + 44])?;
         let end_opt = pos
             .checked_add(44)
             .and_then(|v| v.checked_add(comp_len as usize));
@@ -10776,9 +10834,7 @@ fn scan_packfile_from_offset(
                     if next_pos > pos + 44 {
                         let recovered_payload = &data[pos + 44..next_pos];
                         if recovered_payload.len() >= 4 {
-                            let toc_count = u32::from_le_bytes(
-                                recovered_payload[0..4].try_into().unwrap(),
-                            ) as usize;
+                            let toc_count = le_u32(&recovered_payload[0..4])? as usize;
                             let toc_bytes = toc_count.saturating_mul(40).saturating_add(4);
                             if toc_bytes <= recovered_payload.len() {
                                 for i in 0..toc_count {
@@ -10839,7 +10895,9 @@ fn scan_packfile_from_offset(
             break;
         }
 
-        let end = end_opt.unwrap();
+        let Some(end) = end_opt else {
+            break;
+        };
         let payload = &data[pos + 44..end];
         if crc32c(payload) != expected_crc {
             // Check whether `data[pos..]` matches an EOF crash tail on the active pack: zero valid
@@ -10890,7 +10948,7 @@ fn scan_packfile_from_offset(
                 }
             } else if h == SOLID_BLOCK_SENTINEL {
                 if payload.len() >= 4 {
-                    let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                    let toc_count = le_u32(&payload[0..4])? as usize;
                     let toc_bytes = toc_count.saturating_mul(40).saturating_add(4);
                     if toc_bytes <= payload.len() {
                         for i in 0..toc_count {
@@ -10945,7 +11003,7 @@ fn scan_packfile_from_offset(
                 pos = end;
                 continue;
             }
-            let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            let toc_count = le_u32(&payload[0..4])? as usize;
             let toc_bytes = toc_count.saturating_mul(40).saturating_add(4);
             if toc_bytes > payload.len() {
                 corrupted_frames.push(CorruptedPackFrame {
@@ -10964,9 +11022,9 @@ fn scan_packfile_from_offset(
                 let mut ch = [0u8; 32];
                 ch.copy_from_slice(&payload[base..base + 32]);
                 let inner_off =
-                    u32::from_le_bytes(payload[base + 32..base + 36].try_into().unwrap());
+                    le_u32(&payload[base + 32..base + 36])?;
                 let chunk_raw =
-                    u32::from_le_bytes(payload[base + 36..base + 40].try_into().unwrap());
+                    le_u32(&payload[base + 36..base + 40])?;
                 let h256 = Hash256(ch);
                 let cleared = corrupted_chunks.remove(&h256).is_some();
                 if cleared || !chunk_disk_idx.contains(&ch)? {
@@ -11049,7 +11107,9 @@ fn is_valid_dag_record_at(data: &[u8], pos: usize) -> bool {
     if rec[32] > 1 {
         return false;
     }
-    let expected = u32::from_le_bytes(rec[105..109].try_into().unwrap());
+    let Some(expected) = read_u32_le_opt(&rec[105..109]) else {
+        return false;
+    };
     if crc32c(&rec[0..105]) != expected {
         return false;
     }
@@ -11137,7 +11197,7 @@ fn load_dag_nodes_from_offset(
             break;
         }
         let rec = &data[pos..pos + 109];
-        let expected = u32::from_le_bytes(rec[105..109].try_into().unwrap());
+        let expected = le_u32(&rec[105..109])?;
         if crc32c(&rec[0..105]) != expected {
             // Resync to the next valid CRC32C + BLAKE3-verified 109-byte DAG record (fast O(1)
             // check at `pos + 109` for aligned bit-flips, falling back to byte-granularity scan).
@@ -11197,8 +11257,8 @@ fn load_dag_nodes_from_offset(
         };
         let mut ch = [0u8; 32];
         ch.copy_from_slice(&rec[65..97]);
-        let depth = u32::from_le_bytes(rec[97..101].try_into().unwrap());
-        let approx_tokens = u32::from_le_bytes(rec[101..105].try_into().unwrap());
+        let depth = le_u32(&rec[97..101])?;
+        let approx_tokens = le_u32(&rec[101..105])?;
         if !node_disk_idx.contains(&nh)? {
             nodes.insert(
                 Hash256(nh),

@@ -30,6 +30,46 @@ use crate::crypto::crc32c::{crc32c, crc32c_append};
 use crate::error::{DbError, Result};
 use crate::model::ids::now_unix_nanos;
 
+#[inline]
+fn read_u32_le(slice: &[u8]) -> Result<u32> {
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated u32 field in spill frame".into()))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_u64_le(slice: &[u8]) -> Result<u64> {
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated u64 field in spill frame".into()))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_i64_le(slice: &[u8]) -> Result<i64> {
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated i64 field in spill frame".into()))?;
+    Ok(i64::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_i128_le(slice: &[u8]) -> Result<i128> {
+    let arr: [u8; 16] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated i128 field in spill frame".into()))?;
+    Ok(i128::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_u128_le(slice: &[u8]) -> Result<u128> {
+    let arr: [u8; 16] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated u128 field in spill frame".into()))?;
+    Ok(u128::from_le_bytes(arr))
+}
+
 const SPILL_FRAME_MAGIC: &[u8; 4] = b"SPL1";
 const TSGB_FRAME_MAGIC: &[u8; 6] = b"TSGB01";
 const TSMS_FRAME_MAGIC: &[u8; 6] = b"TSMS01";
@@ -616,7 +656,7 @@ fn decode_json_val(buf: &[u8], pos: &mut usize) -> Result<JsonValue> {
             if *pos + 8 > buf.len() {
                 return Err(DbError::Corruption("truncated spill Int".into()));
             }
-            let i = i64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+            let i = read_i64_le(&buf[*pos..*pos + 8])?;
             *pos += 8;
             Ok(JsonValue::Int(i))
         }
@@ -624,7 +664,7 @@ fn decode_json_val(buf: &[u8], pos: &mut usize) -> Result<JsonValue> {
             if *pos + 8 > buf.len() {
                 return Err(DbError::Corruption("truncated spill Float".into()));
             }
-            let bits = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+            let bits = read_u64_le(&buf[*pos..*pos + 8])?;
             *pos += 8;
             Ok(JsonValue::Float(f64::from_bits(bits)))
         }
@@ -658,7 +698,7 @@ fn decode_json_val(buf: &[u8], pos: &mut usize) -> Result<JsonValue> {
             if *pos + 8 > buf.len() {
                 return Err(DbError::Corruption("truncated spill UInt".into()));
             }
-            let u = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+            let u = read_u64_le(&buf[*pos..*pos + 8])?;
             *pos += 8;
             Ok(JsonValue::from_u64(u))
         }
@@ -732,13 +772,13 @@ pub(crate) fn read_spill_frame<R: Read>(
     if &hdr[0..4] != SPILL_FRAME_MAGIC {
         return Err(DbError::Corruption("invalid spill frame magic".into()));
     }
-    let clen = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+    let clen = read_u32_le(&hdr[4..8])? as usize;
     if clen == 0 || clen > MAX_SPILL_FRAME_BYTES {
         return Err(DbError::Corruption(format!(
             "invalid spill frame length {clen} (must be 1..={MAX_SPILL_FRAME_BYTES})"
         )));
     }
-    let stored_crc = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    let stored_crc = read_u32_le(&hdr[8..12])?;
     let mut stored = vec![0u8; clen];
     r.read_exact(&mut stored)?;
     if crc32c(&stored) != stored_crc {
@@ -1173,7 +1213,7 @@ impl SpillGroupKey {
                 if *pos + 8 > buf.len() {
                     return Err(DbError::Corruption("truncated SpillGroupKey::Int".into()));
                 }
-                let v = i64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+                let v = read_i64_le(&buf[*pos..*pos + 8])?;
                 *pos += 8;
                 Ok(Self::Int(v))
             }
@@ -1183,7 +1223,7 @@ impl SpillGroupKey {
                         "truncated SpillGroupKey::FloatBits".into(),
                     ));
                 }
-                let v = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+                let v = read_u64_le(&buf[*pos..*pos + 8])?;
                 *pos += 8;
                 Ok(Self::FloatBits(v))
             }
@@ -1204,7 +1244,7 @@ impl SpillGroupKey {
                 if *pos + 8 > buf.len() {
                     return Err(DbError::Corruption("truncated SpillGroupKey::UInt".into()));
                 }
-                let v = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+                let v = read_u64_le(&buf[*pos..*pos + 8])?;
                 *pos += 8;
                 Ok(Self::UInt(v))
             }
@@ -1639,7 +1679,7 @@ impl SpillAcc {
                 if *pos + 9 > buf.len() {
                     return Err(DbError::Corruption("truncated SpillAcc::Sum".into()));
                 }
-                let s = f64::from_bits(u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap()));
+                let s = f64::from_bits(read_u64_le(&buf[*pos..*pos + 8])?);
                 let any = buf[*pos + 8] != 0;
                 *pos += 9;
                 Ok(Self::Sum(s, any))
@@ -1648,7 +1688,7 @@ impl SpillAcc {
                 if *pos + 8 > buf.len() {
                     return Err(DbError::Corruption("truncated SpillAcc::Avg".into()));
                 }
-                let s = f64::from_bits(u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap()));
+                let s = f64::from_bits(read_u64_le(&buf[*pos..*pos + 8])?);
                 *pos += 8;
                 let c = varint::decode_u64(buf, pos)?;
                 Ok(Self::Avg(s, c))
@@ -1657,7 +1697,7 @@ impl SpillAcc {
                 if *pos + 8 > buf.len() {
                     return Err(DbError::Corruption("truncated SpillAcc::Min".into()));
                 }
-                let m = f64::from_bits(u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap()));
+                let m = f64::from_bits(read_u64_le(&buf[*pos..*pos + 8])?);
                 *pos += 8;
                 Ok(Self::Min(m))
             }
@@ -1665,7 +1705,7 @@ impl SpillAcc {
                 if *pos + 8 > buf.len() {
                     return Err(DbError::Corruption("truncated SpillAcc::Max".into()));
                 }
-                let m = f64::from_bits(u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap()));
+                let m = f64::from_bits(read_u64_le(&buf[*pos..*pos + 8])?);
                 *pos += 8;
                 Ok(Self::Max(m))
             }
@@ -1699,9 +1739,9 @@ impl SpillAcc {
                     return Err(DbError::Corruption("truncated SpillAcc::Welford".into()));
                 }
                 let mean =
-                    f64::from_bits(u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap()));
+                    f64::from_bits(read_u64_le(&buf[*pos..*pos + 8])?);
                 let m2 =
-                    f64::from_bits(u64::from_le_bytes(buf[*pos + 8..*pos + 16].try_into().unwrap()));
+                    f64::from_bits(read_u64_le(&buf[*pos + 8..*pos + 16])?);
                 *pos += 16;
                 Ok(Self::Welford { count, mean, m2 })
             }
@@ -1785,10 +1825,10 @@ impl SpillAcc {
                     return Err(DbError::Corruption("truncated SpillAcc::ExactSum".into()));
                 }
                 let flags = buf[*pos];
-                let int_sum = i128::from_le_bytes(buf[*pos + 1..*pos + 17].try_into().unwrap());
-                let uint_sum = u128::from_le_bytes(buf[*pos + 17..*pos + 33].try_into().unwrap());
+                let int_sum = read_i128_le(&buf[*pos + 1..*pos + 17])?;
+                let uint_sum = read_u128_le(&buf[*pos + 17..*pos + 33])?;
                 let float_sum =
-                    f64::from_bits(u64::from_le_bytes(buf[*pos + 33..*pos + 41].try_into().unwrap()));
+                    f64::from_bits(read_u64_le(&buf[*pos + 33..*pos + 41])?);
                 *pos += 41;
                 let count = varint::decode_u64(buf, pos)?;
                 Ok(Self::ExactSum(SpillExactSum {
@@ -2274,7 +2314,7 @@ impl JoinKeyAtom {
                 if *pos + 8 > buf.len() {
                     return Err(DbError::Corruption("truncated JoinKeyAtom::Int".into()));
                 }
-                let v = i64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+                let v = read_i64_le(&buf[*pos..*pos + 8])?;
                 *pos += 8;
                 Ok(Self::Int(v))
             }
@@ -2284,7 +2324,7 @@ impl JoinKeyAtom {
                         "truncated JoinKeyAtom::FloatBits".into(),
                     ));
                 }
-                let v = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+                let v = read_u64_le(&buf[*pos..*pos + 8])?;
                 *pos += 8;
                 Ok(Self::FloatBits(v))
             }
@@ -2365,7 +2405,7 @@ pub fn blake3_join_partition(key: &[JoinKeyAtom], num_partitions: usize) -> usiz
     let mut buf = Vec::with_capacity(key.len().saturating_mul(16) + 8);
     encode_join_key_bytes(key, &mut buf);
     let digest = crate::crypto::blake3::hash(&buf);
-    let h = u64::from_le_bytes(digest[0..8].try_into().unwrap());
+    let h = u64::from_le_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]);
     (h as usize) % p
 }
 
@@ -3575,13 +3615,13 @@ fn read_tagged_spill_frame<R: Read>(
         )));
     }
     let flags = hdr[6];
-    let stored_len = u32::from_le_bytes(hdr[7..11].try_into().unwrap()) as usize;
+    let stored_len = read_u32_le(&hdr[7..11])? as usize;
     if stored_len == 0 || stored_len > MAX_SPILL_FRAME_BYTES {
         return Err(DbError::Corruption(format!(
             "invalid tagged spill frame length {stored_len} (must be 1..={MAX_SPILL_FRAME_BYTES})"
         )));
     }
-    let stored_crc = u32::from_le_bytes(hdr[11..15].try_into().unwrap());
+    let stored_crc = read_u32_le(&hdr[11..15])?;
     let mut stored = vec![0u8; stored_len];
     r.read_exact(&mut stored).map_err(|e| {
         if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -4488,7 +4528,7 @@ impl CanonicalValue {
                 if *pos + 8 > buf.len() {
                     return Err(DbError::Corruption("truncated CanonicalValue::Int".into()));
                 }
-                let v = i64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+                let v = read_i64_le(&buf[*pos..*pos + 8])?;
                 *pos += 8;
                 Ok(Self::Int(v))
             }
@@ -4498,7 +4538,7 @@ impl CanonicalValue {
                         "truncated CanonicalValue::FloatBits".into(),
                     ));
                 }
-                let v = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+                let v = read_u64_le(&buf[*pos..*pos + 8])?;
                 *pos += 8;
                 Ok(Self::FloatBits(v))
             }
@@ -4556,7 +4596,7 @@ fn blake3_group_partition(key: &[CanonicalValue], num_partitions: usize) -> usiz
         k.encode(&mut buf);
     }
     let digest = crate::crypto::blake3::hash(&buf);
-    let h = u64::from_le_bytes(digest[0..8].try_into().unwrap());
+    let h = u64::from_le_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]);
     (h as usize) % p
 }
 
@@ -5122,11 +5162,11 @@ impl SpillGroupAcc {
                 if *pos + 33 > buf.len() {
                     return Err(DbError::Corruption("truncated SpillGroupAcc::Sum".into()));
                 }
-                let int_sum = i128::from_le_bytes(buf[*pos..*pos + 16].try_into().unwrap());
+                let int_sum = read_i128_le(&buf[*pos..*pos + 16])?;
                 let float_sum =
-                    f64::from_bits(u64::from_le_bytes(buf[*pos + 16..*pos + 24].try_into().unwrap()));
+                    f64::from_bits(read_u64_le(&buf[*pos + 16..*pos + 24])?);
                 let float_comp =
-                    f64::from_bits(u64::from_le_bytes(buf[*pos + 24..*pos + 32].try_into().unwrap()));
+                    f64::from_bits(read_u64_le(&buf[*pos + 24..*pos + 32])?);
                 let flags = buf[*pos + 32];
                 *pos += 33;
                 Ok(Self::Sum {
@@ -5160,11 +5200,11 @@ impl SpillGroupAcc {
                 if *pos + 32 > buf.len() {
                     return Err(DbError::Corruption("truncated SpillGroupAcc::Avg".into()));
                 }
-                let int_sum = i128::from_le_bytes(buf[*pos..*pos + 16].try_into().unwrap());
+                let int_sum = read_i128_le(&buf[*pos..*pos + 16])?;
                 let float_sum =
-                    f64::from_bits(u64::from_le_bytes(buf[*pos + 16..*pos + 24].try_into().unwrap()));
+                    f64::from_bits(read_u64_le(&buf[*pos + 16..*pos + 24])?);
                 let float_comp =
-                    f64::from_bits(u64::from_le_bytes(buf[*pos + 24..*pos + 32].try_into().unwrap()));
+                    f64::from_bits(read_u64_le(&buf[*pos + 24..*pos + 32])?);
                 *pos += 32;
                 let count = varint::decode_u64(buf, pos)?;
                 Ok(Self::Avg {
@@ -5848,7 +5888,7 @@ impl ExternalSpillGroupBy {
                 if cur_distinct_bytes >= distinct_cap {
                     break;
                 }
-                let next_item = heap.pop().unwrap();
+                let Some(next_item) = heap.pop() else { break; };
                 let nri = next_item.run_idx;
                 if let Some((k, a)) = readers[nri].next_entry()? {
                     heap.push(TsgbHeapItem {
@@ -6045,7 +6085,7 @@ impl ExternalSpillGroupBy {
                     if peek.key != cur_key {
                         break;
                     }
-                    let next_item = heap.pop().unwrap();
+                    let Some(next_item) = heap.pop() else { break; };
                     let nri = next_item.run_idx;
                     if let Some((k, a)) = readers[nri].next_entry()? {
                         heap.push(TsgbHeapItem {

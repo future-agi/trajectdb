@@ -9355,7 +9355,7 @@ impl TrajectEdgeDb {
         if log {
             self.append_wal_frame_no_checkpoint(WAL_OP_COMPACTION_EDGE, &p)?;
         }
-        self.compaction_ledger.commit_compaction(saved.clone());
+        self.compaction_ledger.commit_compaction(saved.clone())?;
         if log {
             self.maybe_auto_checkpoint();
         }
@@ -9608,7 +9608,7 @@ impl TrajectEdgeDb {
             }
             self.compaction_ledger.commit_turn(trace_id, tenant_id, turn);
             if !exists {
-                self.compaction_ledger.commit_compaction(validated_rec.clone());
+                self.compaction_ledger.commit_compaction(validated_rec.clone())?;
             }
             if log {
                 self.maybe_auto_checkpoint();
