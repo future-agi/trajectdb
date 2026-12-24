@@ -30,6 +30,8 @@ mod e2e_merkle_pack_rotation_fault;
 mod e2e_mv_wal_midfile_corruption;
 #[path = "e2e_mv_plaintext_checkpoint_quarantine.rs"]
 mod e2e_mv_plaintext_checkpoint_quarantine;
+#[path = "e2e_gc_retired_segments_delete_errors.rs"]
+mod e2e_gc_retired_segments_delete_errors;
 #[path = "e2e_non_finite_float_preservation.rs"]
 mod e2e_non_finite_float_preservation;
 #[path = "e2e_object_store_timed_publisher.rs"]
