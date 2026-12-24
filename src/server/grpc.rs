@@ -6233,6 +6233,7 @@ fn infer_prepared_schemas(
     } else {
         base_probe_sql
     };
+    let _tenant_guard = enter_flight_tenant_guard(db, resolved_role, tx_session);
     let res = super::with_query_permit(&probe_sql, || {
         db.query_flight_read(&probe_sql, resolved_role, tx_session)
     })?;
@@ -8714,12 +8715,26 @@ struct FlightExecResult {
     is_flight_sql: bool,
 }
 
+#[inline]
+fn enter_flight_tenant_guard(
+    db: &TrajectDb,
+    resolved_role: Option<&str>,
+    tx_session: Option<&str>,
+) -> super::QueryTenantGuard {
+    let flight_tenant = resolved_role
+        .map(|r| db.role_tenant_label(r))
+        .unwrap_or_else(|| "*".into());
+    super::QueryTenantGuard::enter(flight_tenant, tx_session.map(str::to_string))
+}
+
 fn execute_flight_sql(
     ctx: &FlightExecCtx<'_>,
     sql: String,
     is_flight_sql: bool,
     tx_session: Option<String>,
 ) -> Result<FlightExecResult> {
+    let _tenant_guard =
+        enter_flight_tenant_guard(ctx.db, ctx.resolved_role, tx_session.as_deref());
     let res = super::with_query_permit(&sql, || {
         ctx.db
             .query_flight_read(&sql, ctx.resolved_role, tx_session.as_deref())
@@ -9149,6 +9164,7 @@ fn execute_flight_command(
             if let Some(lim) = limit {
                 sql.push_str(&format!(" LIMIT {}", (*lim).min(MAX_FLIGHT_RESULT_ROWS)));
             }
+            let _tenant_guard = enter_flight_tenant_guard(ctx.db, ctx.resolved_role, None);
             let res = super::with_query_permit(&sql, || {
                 ctx.db.query_stateless_as_role(&sql, ctx.resolved_role)
             })?;
@@ -10928,6 +10944,11 @@ fn dispatch_grpc_stream(
                             None => None,
                         };
                         // A statement update can also carry read SQL.
+                        let _tenant_guard = enter_flight_tenant_guard(
+                            db,
+                            resolved_role.as_deref(),
+                            tx_session.as_deref(),
+                        );
                         let res = super::with_query_permit(sql, || match tx_session.as_deref() {
                             Some(sid) => db.query_in_session(sql, resolved_role.as_deref(), sid),
                             None => db.query_stateless_as_role(sql, resolved_role.as_deref()),
@@ -11090,6 +11111,11 @@ fn dispatch_grpc_stream(
                                     }
                                 }
                             };
+                            let _tenant_guard = enter_flight_tenant_guard(
+                                db,
+                                resolved_role.as_deref(),
+                                tx_session.as_deref(),
+                            );
                             let qr = super::with_query_permit(&bound_sql, || {
                                 match tx_session.as_deref() {
                                     Some(sid) => db.query_in_session(&bound_sql, resolved_role.as_deref(), sid),

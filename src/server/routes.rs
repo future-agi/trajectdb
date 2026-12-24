@@ -942,6 +942,14 @@ pub fn handle_request_with_principal(
     principal: AuthenticatedPrincipal,
 ) -> HttpResponse {
     let _audit_request = crate::engine::audit::AuditRequest::enter(&principal);
+    let run_id = req
+        .headers
+        .get("x-trajectdb-run-id")
+        .or_else(|| req.headers.get("x-trajectdb-session-id"))
+        .or_else(|| req.headers.get("mcp-session-id"))
+        .cloned()
+        .or_else(|| parse_query_param(&req.query, "session_id"));
+    let _tenant_guard = super::QueryTenantGuard::enter(principal.tenant_label(), run_id);
     let is_clickhouse_sql = req.path == "/"
         && (req.method == "POST"
             || (req.method == "GET" && parse_query_param(&req.query, "query").is_some()));
@@ -16162,11 +16170,6 @@ fn handle_vectors_search(
         }
     };
 
-    let Some(_permit) = global_query_governor()
-        .acquire_lane_timeout(QueryLane::Fast, DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
-    else {
-        return query_governor_busy_json();
-    };
     let exclude_migrated = req
         .headers
         .get("x-trajectdb-exclude-migrated-to")
@@ -16175,6 +16178,16 @@ fn handle_vectors_search(
         k.saturating_mul(4).clamp(k, 10_000)
     } else {
         k
+    };
+    let vector_lane = if fetch_k > 200 || nprobe > 64 {
+        QueryLane::Heavy
+    } else {
+        QueryLane::Fast
+    };
+    let Some(_permit) = global_query_governor()
+        .acquire_lane_timeout(vector_lane, DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
+    else {
+        return query_governor_busy_json();
     };
     // `search_vector_index` answers as `search_vector_ivf_reporting_index` does (delta-merged IVF
     // hits, counted HNSW fallbacks) and also refuses the HNSW fallback under `require_index`.

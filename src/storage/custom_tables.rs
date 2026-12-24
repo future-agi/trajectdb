@@ -4932,10 +4932,24 @@ fn ct_heavy_scan_min_rows() -> u64 {
     })
 }
 
-/// Detect total host physical RAM in bytes (best-effort; falls back to 4 GiB).
+/// Compute effective container/host RAM budget by capping host RAM at the cgroup memory limit
+/// when one is present (preventing pods on large hosts from oversizing analytical memory budgets).
+pub(crate) fn effective_pod_ram_bytes_with_cgroup(
+    host_ram: usize,
+    cgroup_limit: Option<u64>,
+) -> usize {
+    match cgroup_limit.and_then(|v| usize::try_from(v).ok()) {
+        Some(cg) if cg > 0 && cg < host_ram => cg,
+        _ => host_ram,
+    }
+}
+
+/// Detect effective pod/host physical RAM in bytes (respects cgroup v1/v2 limits on Linux;
+/// falls back to 4 GiB when unavailable).
 pub(crate) fn detect_host_ram_bytes() -> usize {
     static HOST_RAM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *HOST_RAM.get_or_init(|| {
+        let mut host_ram = 4 * 1024 * 1024 * 1024usize;
         #[cfg(target_os = "linux")]
         {
             if let Ok(text) = fs::read_to_string("/proc/meminfo") {
@@ -4947,13 +4961,17 @@ pub(crate) fn detect_host_ram_bytes() -> usize {
                             .and_then(|v| v.parse::<u64>().ok())
                             .unwrap_or(0);
                         if kb > 0 {
-                            return usize::try_from(kb.saturating_mul(1024)).unwrap_or(usize::MAX);
+                            host_ram = usize::try_from(kb.saturating_mul(1024)).unwrap_or(usize::MAX);
+                            break;
                         }
                     }
                 }
             }
         }
-        4 * 1024 * 1024 * 1024
+        effective_pod_ram_bytes_with_cgroup(
+            host_ram,
+            crate::server::http::detect_cgroup_memory_limit(),
+        )
     })
 }
 
@@ -4998,20 +5016,19 @@ struct HeavyScanGateState {
     peak_active: usize,
     total_admitted: u64,
     reserved_bytes: usize,
+    tenant_active: HashMap<String, usize>,
+    tenant_reserved_bytes: HashMap<String, usize>,
     next_ticket: u64,
-    wait_queue: VecDeque<u64>,
+    wait_queue: Vec<(u64, String, usize)>,
 }
 
-/// Strict-FIFO concurrency gate + global analytical memory governor for heavy multi-segment scans.
+/// Tenant-fair concurrency gate + pod-aware global analytical memory governor for heavy
+/// multi-segment scans.
 ///
-/// Under high concurrent analytical load, running every full scan simultaneously oversubscribes
-/// CPU cores, multiplies transient aggregation/radix memory by the connection count, and thrashes
-/// L3 cache. Bounding active heavy scans to `max_scans` (`2` on 16 vCPU) AND governing soft RAM
-/// reservations against `max_mem_bytes` (waiting cleanly in FIFO on `cv.wait_timeout` while
-/// respecting the query's `--max-query-ms` deadline rather than failing with `MemoryLimitExceeded`
-/// or OOMing) while scaling each active scan's worker budget to `base_workers / active_demand`
-/// preserves full single-stream parallelism (`demand == 1 -> no cap`) and keeps
-/// `concurrent_error_ratio` at `0.000`.
+/// Bounds active heavy scans to `max_scans` and governs soft RAM reservations against
+/// `max_mem_bytes` (derived from cgroup/pod RAM minus block cache, capped at `2x max_query_memory`),
+/// scheduling waiting queries fairly across tenants (fewest active scans and smallest reserved
+/// memory first, with FIFO tie-breaking) while remaining work-conserving for a lone tenant.
 struct CtHeavyScanGate {
     max_scans: usize,
     max_mem_bytes: AtomicUsize,
@@ -5023,6 +5040,7 @@ struct CtHeavyScanGuard<'a> {
     gate: &'a CtHeavyScanGate,
     active_slot: bool,
     reserved_bytes: usize,
+    tenant: Option<String>,
     worker_cap: Option<usize>,
 }
 
@@ -5122,35 +5140,64 @@ impl CtHeavyScanGate {
                 gate: self,
                 active_slot: false,
                 reserved_bytes: 0,
+                tenant: None,
                 worker_cap: None,
             });
         }
+        // Track unattributed callers in their own bucket rather than ranking them (0, 0) ahead of
+        // authenticated tenants.
+        let tenant = crate::server::current_query_tenant()
+            .unwrap_or_else(|| "\0unattributed".to_string());
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let can_admit = |st: &HeavyScanGateState, mem_budget: usize| -> bool {
+        let can_admit = |st: &HeavyScanGateState, mem_budget: usize, req_bytes: usize| -> bool {
             if st.active >= self.max_scans {
                 return false;
             }
             // Never deadlock a single query whose estimate exceeds the soft budget when idle.
-            if st.active == 0 || est_mem_bytes == 0 || mem_budget == 0 {
+            if st.active == 0 || req_bytes == 0 || mem_budget == 0 {
                 return true;
             }
-            st.reserved_bytes.saturating_add(est_mem_bytes) <= mem_budget
+            st.reserved_bytes.saturating_add(req_bytes) <= mem_budget
         };
+        let tenant_rank = |st: &HeavyScanGateState, tn: &str| -> (usize, usize) {
+            (
+                st.tenant_active.get(tn).copied().unwrap_or(0),
+                st.tenant_reserved_bytes.get(tn).copied().unwrap_or(0),
+            )
+        };
+        let is_fairest_waiter =
+            |st: &HeavyScanGateState, cur_budget: usize, my_ticket: u64, my_t: &str| -> bool {
+                let my_r = tenant_rank(st, my_t);
+                !st.wait_queue.iter().any(|(tk, t, req_b)| {
+                    *tk != my_ticket
+                        && can_admit(st, cur_budget, *req_b)
+                        && (tenant_rank(st, t.as_str()), *tk) < (my_r, my_ticket)
+                })
+            };
         let mem_budget = self.max_mem_bytes.load(AtomicOrdering::Acquire);
-        if !can_admit(&st, mem_budget) || !st.wait_queue.is_empty() {
+        let my_rank = tenant_rank(&st, tenant.as_str());
+        let fairer_waiter_exists = st.wait_queue.iter().any(|(_, t, req_b)| {
+            can_admit(&st, mem_budget, *req_b) && tenant_rank(&st, t.as_str()) <= my_rank
+        });
+        if !can_admit(&st, mem_budget, est_mem_bytes) || fairer_waiter_exists {
             let my_ticket = st.next_ticket;
             st.next_ticket = st.next_ticket.wrapping_add(1);
-            st.wait_queue.push_back(my_ticket);
+            st.wait_queue
+                .push((my_ticket, tenant.clone(), est_mem_bytes));
             loop {
                 let cur_budget = self.max_mem_bytes.load(AtomicOrdering::Acquire);
-                if st.wait_queue.front() == Some(&my_ticket) && can_admit(&st, cur_budget) {
-                    st.wait_queue.pop_front();
+                if can_admit(&st, cur_budget, est_mem_bytes)
+                    && is_fairest_waiter(&st, cur_budget, my_ticket, tenant.as_str())
+                {
+                    if let Some(pos) = st.wait_queue.iter().position(|(t, _, _)| *t == my_ticket) {
+                        st.wait_queue.remove(pos);
+                    }
                     break;
                 }
                 let wait_dur = if let Some(dl) = deadline {
                     let now = std::time::Instant::now();
                     if now >= dl {
-                        if let Some(pos) = st.wait_queue.iter().position(|&t| t == my_ticket) {
+                        if let Some(pos) = st.wait_queue.iter().position(|(t, _, _)| *t == my_ticket) {
                             st.wait_queue.remove(pos);
                         }
                         self.cv.notify_all();
@@ -5182,6 +5229,9 @@ impl CtHeavyScanGate {
         }
         st.total_admitted = st.total_admitted.saturating_add(1);
         st.reserved_bytes = st.reserved_bytes.saturating_add(est_mem_bytes);
+        *st.tenant_active.entry(tenant.clone()).or_insert(0) += 1;
+        let rb = st.tenant_reserved_bytes.entry(tenant.clone()).or_insert(0);
+        *rb = rb.saturating_add(est_mem_bytes);
         let demand = st
             .active
             .saturating_add(st.wait_queue.len())
@@ -5196,6 +5246,7 @@ impl CtHeavyScanGate {
             gate: self,
             active_slot: true,
             reserved_bytes: est_mem_bytes,
+            tenant: Some(tenant),
             worker_cap,
         })
     }
@@ -5210,6 +5261,20 @@ impl Drop for CtHeavyScanGuard<'_> {
         let mut st = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
         st.active = st.active.saturating_sub(1);
         st.reserved_bytes = st.reserved_bytes.saturating_sub(self.reserved_bytes);
+        if let Some(ref t) = self.tenant {
+            if let Some(cnt) = st.tenant_active.get_mut(t) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    st.tenant_active.remove(t);
+                }
+            }
+            if let Some(rb) = st.tenant_reserved_bytes.get_mut(t) {
+                *rb = rb.saturating_sub(self.reserved_bytes);
+                if *rb == 0 {
+                    st.tenant_reserved_bytes.remove(t);
+                }
+            }
+        }
         if !st.wait_queue.is_empty() {
             self.gate.cv.notify_all();
         }
