@@ -90820,7 +90820,6 @@ fn sort_stored_rows_by_order_by_cancellable(
                     r.data.get(cn).unwrap_or(&JsonValue::Null),
                     *is_temporal,
                     *wide,
-                    wide_int_numeric,
                 )
             })
             .collect();
@@ -127097,16 +127096,9 @@ impl TopKKey {
     }
 
     /// Context-free key builder for on-disk segment layout sorting (`flush`, `compact`,
-    /// `ingest_columnar_segment_no_wal`). Takes `wide_int_numeric` explicitly from the owning
-    /// table's apply level so background maintenance threads and replicated apply threads always
-    /// sort identically (at apply levels 1–2, `JsonValue::UInt` falls through to string order to
-    /// match `v1.13.2`).
-    fn from_json_layout(
-        val: &JsonValue,
-        is_temporal: bool,
-        wide: CtWideIntKind,
-        wide_int_numeric: bool,
-    ) -> Self {
+    /// `ingest_columnar_segment_no_wal`). Never reads thread-local apply-level state so
+    /// background maintenance threads and replicated apply threads always sort identically.
+    fn from_json_layout(val: &JsonValue, is_temporal: bool, wide: CtWideIntKind) -> Self {
         match val {
             JsonValue::Null => TopKKey::Null,
             JsonValue::Bool(b) => TopKKey::Bool(*b),
@@ -127116,7 +127108,7 @@ impl TopKKey {
                 }
                 TopKKey::Int(*v)
             }
-            JsonValue::UInt(v) if wide_int_numeric => {
+            JsonValue::UInt(v) => {
                 if is_temporal
                     && let Some((lo, _)) = temporal_uint_ns_bounds(*v, *v)
                 {
@@ -127213,12 +127205,6 @@ impl TopKKey {
                 }
             }
             ZoneMapRange::UInt { min, max } => {
-                if crate::cluster::apply_level::legacy_wide_int_topk_active() {
-                    // At apply levels 1–2, `TopKKey::from_json` maps `JsonValue::UInt` to
-                    // `TopKKey::Str` (matching `v1.13.2`), so skip numeric `ZoneMapRange::UInt`
-                    // pruning to avoid tag-rank mismatches across segments.
-                    return None;
-                }
                 let v = if desc { *max } else { *min };
                 if temporal_v2 {
                     let (lo, hi) = temporal_uint_ns_bounds_for_mode(*min, *max, tkind, zm_mode)?;

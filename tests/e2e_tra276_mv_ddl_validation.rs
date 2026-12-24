@@ -267,6 +267,11 @@ fn tra276_rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
             "attributes",
         ),
         (
+            "mv_bad_if_neq_attr",
+            "SELECT if(attributes['region'] != 'eu', 'other', 'europe') AS b, countState() AS c FROM spans GROUP BY b",
+            "!=",
+        ),
+        (
             "mv_if_and",
             "SELECT if(cost_usd > 1 AND model = 'gpt-4o', 'a', 'b') AS b, countState() AS c \
              FROM spans GROUP BY b",
@@ -528,6 +533,11 @@ fn migrations_dir_refuses_every_view_body_the_query_path_refuses() {
             "mv_arrow_json_path",
             "SELECT coalesce(attributes->'a'->'b', 'none') AS b, countState() AS c FROM spans GROUP BY b",
             "attributes",
+        ),
+        (
+            "mv_bad_if_neq_attr",
+            "SELECT if(attributes['region'] != 'eu', 'other', 'europe') AS b, countState() AS c FROM spans GROUP BY b",
+            "!=",
         ),
         (
             "mv_if_and",
@@ -997,11 +1007,23 @@ fn incremental_mv_rejects_unevaluable_where_and_if_conditions() {
         ),
         (
             "mv_bad_nested_attr_fn",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['score']) > 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_or_zero_lt_attr",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['score']) < 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_nested_attr_deep",
             "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['a']['b']) > 0.5 GROUP BY model",
         ),
         (
             "mv_bad_arrow_json_path",
             "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes->'a'->'b') > 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_if_neq_attr_where",
+            "SELECT if(attributes['region'] != 'eu', 'other', 'europe') AS r, countState() AS c FROM spans GROUP BY r",
         ),
         (
             "mv_bad_cast_attr",

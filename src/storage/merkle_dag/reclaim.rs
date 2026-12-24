@@ -2662,6 +2662,10 @@ impl MerkleDagStore {
             work_dir.sync_all()?;
             parent.sync_all()?;
             fs::rename(&next, &dir)?;
+            // Repack replaced `chunks/pack_*.pak` with newly numbered pack files; remove any
+            // pre-repack remote published watermark so future object-store syncs do not inherit
+            // stale `(pack_id, offset)` positions from the old files.
+            remove_remote_published_watermark(&dir);
             write_lww_epoch_and_seal(&dir, next_epoch)?;
             if clear_erased_after_seal {
                 let erased_path = dir.with_file_name(LWW_ERASED);

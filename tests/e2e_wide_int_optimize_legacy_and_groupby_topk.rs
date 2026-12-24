@@ -298,18 +298,23 @@ fn e2e_tde_encrypted_multi_col_topk_large_uint128_no_false_corruption() {
     db.query("CREATE TABLE t_tde_u128 (ts Int64, id UInt128) ENGINE = MergeTree ORDER BY ts")
         .expect("create t_tde_u128");
 
-    // Populate > 2 tiles (> 4,096 rows) in a single flushed TDE segment where ONLY the final tile
-    // holds the maximum `ts` (999_999) rows with large UInt128 `id` values (> u64::MAX).
-    // That makes Phase 2b load `id` with a partial `tie_active` tile mask before falling back to
-    // full-column row decoding on the non-Int64 UInt128 block.
-    for chunk in 0..10usize {
-        let mut vals = Vec::with_capacity(500);
-        for j in 0..500usize {
-            let idx = chunk * 500 + j;
-            let (ts, id_str) = if idx < 4_900 {
-                (idx as i64, format!("{}", 10_000_000_000_000_000_000u128 + idx as u128))
+    // Populate 70,000 rows (> 2 full `CT_TILE_ROWS = 32,768` tiles -> 3 tiles!) into a single
+    // flushed TDE segment where ONLY tile 2 holds the maximum `ts` (999_999) rows with large
+    // UInt128 `id` values (> u64::MAX). That forces Phase 2b to load `id` with a partial
+    // `tie_active = [false, false, true]` tile mask before falling back to full-column row
+    // decoding on the non-Int64 UInt128 block.
+    const TOTAL_ROWS: usize = 70_000;
+    const TOP_TIE_START: usize = TOTAL_ROWS - 100;
+    for base in (0..TOTAL_ROWS).step_by(5_000) {
+        let mut batch = Vec::with_capacity(5_000);
+        for idx in base..(base + 5_000).min(TOTAL_ROWS) {
+            let (ts, id_str) = if idx < TOP_TIE_START {
+                (
+                    idx as i64,
+                    format!("{}", 10_000_000_000_000_000_000u128 + idx as u128),
+                )
             } else {
-                let k = (idx - 4_900) as u128;
+                let k = (idx - TOP_TIE_START) as u128;
                 // Mix 20-digit and 21-digit UInt128 values to prove true numeric tie-break ordering.
                 let v = if k.is_multiple_of(2) {
                     100_000_000_000_000_000_000u128 + k
@@ -318,9 +323,13 @@ fn e2e_tde_encrypted_multi_col_topk_large_uint128_no_false_corruption() {
                 };
                 (999_999i64, v.to_string())
             };
-            vals.push(format!("({ts}, '{id_str}')"));
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("ts".into(), JsonValue::Int(ts));
+            row.insert("id".into(), JsonValue::String(id_str));
+            batch.push(row);
         }
-        db.query(&format!("INSERT INTO t_tde_u128 VALUES {}", vals.join(",")))
+        db.custom_tables()
+            .insert_rows("t_tde_u128", batch)
             .expect("insert tde batch");
     }
     db.flush().expect("flush single multi-tile TDE segment");
@@ -348,7 +357,7 @@ fn e2e_tde_encrypted_multi_col_topk_large_uint128_no_false_corruption() {
     let after = db
         .query("SELECT count() FROM t_tde_u128")
         .expect("count after delete");
-    assert_eq!(after.rows, vec![vec![JsonValue::Int(4_950)]]);
+    assert_eq!(after.rows, vec![vec![JsonValue::Int((TOTAL_ROWS - 50) as i64)]]);
 
     drop(db);
     let _ = fs::remove_dir_all(&dir);
@@ -437,7 +446,10 @@ fn e2e_wide_int_optimize_level2_preserves_v1132_sort_order() {
 
 #[test]
 fn e2e_uint64_above_i64_max_level2_zone_map_pruning_and_optimize_parity() {
-    for (tbl, eng) in [("u64_rmt", "ReplacingMergeTree"), ("u64_mt", "MergeTree")] {
+    for (tbl, eng, is_mt) in [
+        ("u64_rmt", "ReplacingMergeTree", false),
+        ("u64_mt", "MergeTree", true),
+    ] {
         let dir = make_temp_dir(&format!("u64_l2_zm_opt_{tbl}"));
         let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
 
@@ -451,29 +463,37 @@ fn e2e_uint64_above_i64_max_level2_zone_map_pruning_and_optimize_parity() {
             "INSERT INTO {tbl} VALUES (1, 10000000000000000000)"
         ))
         .expect("insert seg 1");
-        db.flush().expect("flush seg 1");
+        db.custom_tables()
+            .flush_table(tbl)
+            .expect("flush custom table seg 1");
         db.query(&format!(
             "INSERT INTO {tbl} VALUES (2, 9999999999999999999)"
         ))
         .expect("insert seg 2");
-        db.flush().expect("flush seg 2");
+        db.custom_tables()
+            .flush_table(tbl)
+            .expect("flush custom table seg 2");
 
-        // 1. Before OPTIMIZE: at apply level 2, `ORDER BY v DESC LIMIT 1` must NOT falsely prune
-        //    seg 2 via `ZoneMapRange::UInt` ("9999999999999999999" > "10000000000000000000" in
-        //    v1.13.2 string ordering!).
+        // 1. Before OPTIMIZE:
+        //    - On `MergeTree`, v1.13.2 `from_zone_map_bound` turned `ZoneMapRange::UInt` into
+        //      `TopKKey::UInt` (tag rank 2), while `from_json` turned `JsonValue::UInt` into
+        //      `TopKKey::Str` (tag rank 4). Visiting seg 1 first (`10000000000000000000`) sets a
+        //      tag-rank-4 threshold that prunes seg 2 (`9999999999999999999`), returning id=1.
+        //    - On `ReplacingMergeTree` (no MergeTree zone-map Top-K pruning), v1.13.2 compares
+        //      all rows via `from_json` string order ("9999..." > "1000..."), returning id=2.
         {
             let _l2 = ApplyLevelScope::enter(2);
             let l2_desc = db
                 .query(&format!("SELECT id, v FROM {tbl} ORDER BY v DESC LIMIT 1"))
                 .expect("l2 u64 desc");
+            let expected_l2_desc = if is_mt { 1 } else { 2 };
             assert_eq!(
                 l2_desc.rows[0][0],
-                JsonValue::Int(2),
-                "{tbl}: at apply level 2, 2-segment UInt64 DESC LIMIT 1 must return id=2 (9999999999999999999), got {:?}",
+                JsonValue::Int(expected_l2_desc),
+                "{tbl}: at apply level 2, 2-segment UInt64 DESC LIMIT 1 must match v1.13.2 (id={expected_l2_desc}), got {:?}",
                 l2_desc.rows
             );
         }
-        // Positive control at level 3: numeric max is id=1 (10000000000000000000).
         {
             let _l3 = ApplyLevelScope::enter(3);
             let l3_desc = db
@@ -487,35 +507,47 @@ fn e2e_uint64_above_i64_max_level2_zone_map_pruning_and_optimize_parity() {
             );
         }
 
-        // 2. Node-local OPTIMIZE on a level-2 shard must sort unquoted `JsonValue::UInt` in
-        //    string order (`"10000000000000000000"` < `"9999999999999999999"`), matching v1.13.2.
+        // 2. Node-local OPTIMIZE on a level-2 shard matching `v1.13.2`:
+        //    - On `ReplacingMergeTree` (row-based compaction), `from_json_layout` turns
+        //      `JsonValue::UInt` into `TopKKey::UInt`, sorting unquoted UInt64 numerically on disk
+        //      (`id=2` before `id=1`) and setting `clean_deduped = true`; level-2 `ASC LIMIT 1`
+        //      takes `sorted_tail_ok` -> `id=2`.
+        //    - On `MergeTree` (columnar compaction), `TAG_JSON_LINES` blocks above `i64::MAX`
+        //      leave `all_keys_supported = false` (`all_order_keys_sorted = false`), preserving
+        //      concatenation order (`id=1`, `id=2`); level-2 `ASC LIMIT 1` compares via `from_json`
+        //      string order ("1000..." < "9999...") -> `id=1`.
         db.custom_tables().set_multi_raft_member(true);
         db.custom_tables().set_shard_apply_level(0, 2);
         db.query(&format!("OPTIMIZE TABLE {tbl} FINAL"))
             .expect("level-2 OPTIMIZE u64");
+        let stored_order = db
+            .query(&format!("SELECT id FROM {tbl}"))
+            .expect("read stored order after level-2 optimize");
+        let expected_stored_order = if is_mt {
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+        } else {
+            vec![vec![JsonValue::Int(2)], vec![JsonValue::Int(1)]]
+        };
+        assert_eq!(
+            stored_order.rows, expected_stored_order,
+            "{tbl}: level-2 OPTIMIZE on-disk order must match v1.13.2"
+        );
         {
             let _l2 = ApplyLevelScope::enter(2);
             let l2_asc = db
                 .query(&format!("SELECT id, v FROM {tbl} ORDER BY v ASC LIMIT 1"))
                 .expect("l2 u64 asc after optimize");
+            let expected_l2_asc = if is_mt { 1 } else { 2 };
             assert_eq!(
                 l2_asc.rows[0][0],
-                JsonValue::Int(1),
-                "{tbl}: after level-2 OPTIMIZE, level-2 UInt64 ASC LIMIT 1 must return id=1 (10000000000000000000), got {:?}",
+                JsonValue::Int(expected_l2_asc),
+                "{tbl}: after level-2 OPTIMIZE on unquoted UInt64, level-2 ASC LIMIT 1 must match v1.13.2 (id={expected_l2_asc}), got {:?}",
                 l2_asc.rows
-            );
-            let l2_desc_after = db
-                .query(&format!("SELECT id, v FROM {tbl} ORDER BY v DESC LIMIT 1"))
-                .expect("l2 u64 desc after optimize");
-            assert_eq!(
-                l2_desc_after.rows[0][0],
-                JsonValue::Int(2),
-                "{tbl}: after level-2 OPTIMIZE, level-2 UInt64 DESC LIMIT 1 must return id=2 (9999999999999999999), got {:?}",
-                l2_desc_after.rows
             );
         }
 
-        // Positive control: once shard reaches level 3, OPTIMIZE + ASC LIMIT 1 returns numeric min id=2.
+        // Positive control at level 3: OPTIMIZE + ASC LIMIT 1 returns numeric min id=2 and
+        // DESC LIMIT 1 returns numeric max id=1 on BOTH engines.
         db.custom_tables().set_shard_apply_level(0, 3);
         db.query(&format!("OPTIMIZE TABLE {tbl} FINAL"))
             .expect("level-3 OPTIMIZE u64");
@@ -529,6 +561,15 @@ fn e2e_uint64_above_i64_max_level2_zone_map_pruning_and_optimize_parity() {
                 JsonValue::Int(2),
                 "{tbl}: after level-3 OPTIMIZE, level-3 UInt64 ASC LIMIT 1 must return numeric min id=2, got {:?}",
                 l3_asc.rows
+            );
+            let l3_desc = db
+                .query(&format!("SELECT id, v FROM {tbl} ORDER BY v DESC LIMIT 1"))
+                .expect("l3 u64 desc after optimize");
+            assert_eq!(
+                l3_desc.rows[0][0],
+                JsonValue::Int(1),
+                "{tbl}: after level-3 OPTIMIZE, level-3 UInt64 DESC LIMIT 1 must return numeric max id=1, got {:?}",
+                l3_desc.rows
             );
         }
 

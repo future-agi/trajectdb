@@ -1070,58 +1070,64 @@ pub(crate) fn legacy_relational_type_coercion_active() -> bool {
 
 /// Returns `true` when incremental materialized view custom-row `Map` subscript access must use
 /// v1.13.2 (level 1/2) behaviour on this thread or on a scoped worker executing on its behalf.
+/// Standalone statements (including single-server migrations outside Multi-Raft) always use level 3.
 #[inline]
 pub(crate) fn legacy_mv_map_custom_row_access_active() -> bool {
-    replicated_apply_below(LEVEL_MV_MAP_CUSTOM_ROW_ACCESS)
+    !apply_semantics_at_least(LEVEL_MV_MAP_CUSTOM_ROW_ACCESS)
         || WORKER_LEGACY_MV_MAP_CUSTOM_ROW_ACCESS.with(Cell::get)
 }
 
 /// Returns `true` when custom-table Top-K ordering must keep v1.13.2 (level 1/2) wide-integer
 /// keying on this thread or on a scoped worker executing on its behalf.
+/// Standalone statements (including single-server migrations outside Multi-Raft) always use level 3.
 #[inline]
 pub(crate) fn legacy_wide_int_topk_active() -> bool {
-    replicated_apply_below(LEVEL_WIDE_INT_TOPK) || WORKER_LEGACY_WIDE_INT_TOPK.with(Cell::get)
+    !apply_semantics_at_least(LEVEL_WIDE_INT_TOPK) || WORKER_LEGACY_WIDE_INT_TOPK.with(Cell::get)
 }
 
 /// Returns `true` when derived-subquery merging must keep v1.13.2 (level 1/2) behaviour for
 /// outer JSON path / dotted references on this thread or on a scoped worker executing on its
 /// behalf.
+/// Standalone statements (including single-server migrations outside Multi-Raft) always use level 3.
 #[inline]
 pub(crate) fn legacy_derived_json_no_merge_active() -> bool {
-    replicated_apply_below(LEVEL_DERIVED_JSON_NO_MERGE)
+    !apply_semantics_at_least(LEVEL_DERIVED_JSON_NO_MERGE)
         || WORKER_LEGACY_DERIVED_JSON_NO_MERGE.with(Cell::get)
 }
 
 /// Returns `true` when custom-table extra-column predicate pushdown must keep v1.13.2 (level 1/2)
 /// behaviour for `SELECT` projection aliases on this thread or on a scoped worker executing on its
 /// behalf.
+/// Standalone statements (including single-server migrations outside Multi-Raft) always use level 3.
 #[inline]
 pub(crate) fn legacy_select_alias_pred_pushdown_active() -> bool {
-    replicated_apply_below(LEVEL_SELECT_ALIAS_PRED_PUSHDOWN)
+    !apply_semantics_at_least(LEVEL_SELECT_ALIAS_PRED_PUSHDOWN)
         || WORKER_LEGACY_SELECT_ALIAS_PRED_PUSHDOWN.with(Cell::get)
 }
 
 /// Returns `true` when `expr_to_sql` must keep v1.13.2 (level 1/2) `=` rendering for `LIKE`/regex
 /// operators on this thread or on a scoped worker executing on its behalf.
+/// Standalone statements (including single-server migrations outside Multi-Raft) always use level 3.
 #[inline]
 pub(crate) fn legacy_expr_to_sql_like_regex_active() -> bool {
-    replicated_apply_below(LEVEL_EXPR_TO_SQL_LIKE_REGEX)
+    !apply_semantics_at_least(LEVEL_EXPR_TO_SQL_LIKE_REGEX)
         || WORKER_LEGACY_EXPR_TO_SQL_LIKE_REGEX.with(Cell::get)
 }
 
 /// Returns `true` when compaction edge / trace-head recording must keep the v1.13.2 (level 1/2)
-/// 65,536-byte identifier cap instead of the level-3 512-byte cap during replicated apply.
+/// 65,536-byte identifier cap instead of the level-3 512-byte cap during Multi-Raft apply.
 #[inline]
 pub(crate) fn legacy_compaction_id_cap_active() -> bool {
-    replicated_apply_below(LEVEL_COMPACTION_ID_CAP_512)
+    !apply_semantics_at_least(LEVEL_COMPACTION_ID_CAP_512)
 }
 
 /// Returns `true` when `TUPLEELEMENT(Object, Int)` must keep pre-level-3 behavior (returning
 /// `default_v` instead of looking up `_N`) on this thread or on a scoped worker executing on its
 /// behalf.
+/// Standalone statements (including single-server migrations outside Multi-Raft) always use level 3.
 #[inline]
 pub(crate) fn legacy_tuple_element_object_active() -> bool {
-    replicated_apply_below(LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT)
+    !apply_semantics_at_least(LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT)
         || WORKER_LEGACY_TUPLE_ELEMENT_OBJECT.with(Cell::get)
 }
 

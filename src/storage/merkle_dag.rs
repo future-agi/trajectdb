@@ -6462,7 +6462,7 @@ fn read_remote_published_watermark(dir: &Path, expected_prefix: &str) -> Option<
     Some((pack_id?, pack_offset?, dag_offset?, last_remote_pack_id?))
 }
 
-fn remove_remote_published_watermark(dir: &Path) {
+pub(crate) fn remove_remote_published_watermark(dir: &Path) {
     let path = remote_published_watermark_path(dir);
     if path.exists() {
         let _ = fs::remove_file(&path);
@@ -7060,6 +7060,32 @@ pub struct MerkleDagStore {
     /// data remains durable on local disk and will publish in bounded windows from the watermark.
     pending_remote_ram_spilled: bool,
     pub stats: MerkleDagStats,
+}
+
+/// Fixed local Merkle store end-position captured at the start of a flush so bounded
+/// remote-upload windowing terminates once every byte accepted before flush start has been
+/// published, even while concurrent ingest continues appending new local packs or DAG records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemotePublishEndBound {
+    pub pack_id: u32,
+    pub pack_offset: u64,
+    pub dag_offset: u64,
+}
+
+impl MerkleDagStore {
+    /// Snapshot the current local pack and DAG log end positions so a flush's remote upload loop
+    /// can advance strictly up to this fixed bound without chasing concurrent ingest.
+    pub fn snapshot_remote_publish_end_bound(&mut self) -> Result<RemotePublishEndBound> {
+        if !self.pending_dag_buf.is_empty() {
+            self.flush_local_batch(false)?;
+        }
+        let dag_offset = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(RemotePublishEndBound {
+            pack_id: self.active_pack_id,
+            pack_offset: self.active_pack_len,
+            dag_offset,
+        })
+    }
 }
 
 impl MerkleDagStore {
@@ -9075,6 +9101,15 @@ impl MerkleDagStore {
     /// `PendingRemoteMerkleBatch` under a brief lock so the caller can release the DB lock BEFORE
     /// reading local packs from disk and uploading `.tpak` + `.tidx` packfiles to `ObjectStore`!
     pub fn take_pending_remote_batch(&mut self) -> Result<Option<PendingRemoteMerkleBatch>> {
+        self.take_pending_remote_batch_bounded(None)
+    }
+
+    /// Same as [`Self::take_pending_remote_batch`], bounded at an optional `end_bound` captured
+    /// when a flush started so continuous concurrent ingest cannot make one flush loop forever.
+    pub fn take_pending_remote_batch_bounded(
+        &mut self,
+        end_bound: Option<RemotePublishEndBound>,
+    ) -> Result<Option<PendingRemoteMerkleBatch>> {
         let Some((store, prefix)) = self.remote_store.clone() else {
             return Ok(None);
         };
@@ -9082,12 +9117,35 @@ impl MerkleDagStore {
             self.flush_local_batch(false)?;
         }
         let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
-        let ram_start_pack = self.pending_ram_start_pack.take();
-        let ram_start_dag = self.pending_ram_start_dag.take();
-        let mut solid_blocks = std::mem::take(&mut self.pending_remote_solid_blocks);
-        let mut chunks = std::mem::take(&mut self.pending_remote_chunks);
-        let mut dags = std::mem::take(&mut self.pending_remote_dags);
-        self.pending_remote_ram_bytes = 0;
+        let tip_pack_pos = (self.active_pack_id, self.active_pack_len);
+        let target_pack_pos = end_bound.map_or(tip_pack_pos, |b| {
+            (b.pack_id, b.pack_offset).min(tip_pack_pos)
+        });
+        let target_dag_len = end_bound.map_or(dag_len, |b| b.dag_offset.min(dag_len));
+
+        // If concurrent ingest has already appended past `end_bound`, preserve the newer
+        // post-bound RAM buffers for the next flush and plan strictly up to `end_bound` from disk.
+        let preserve_post_bound_ram_pack = tip_pack_pos > target_pack_pos;
+        let preserve_post_bound_ram_dag = dag_len > target_dag_len;
+
+        let (ram_start_pack, mut solid_blocks, mut chunks) = if preserve_post_bound_ram_pack {
+            (None, Vec::new(), Vec::new())
+        } else {
+            let start = self.pending_ram_start_pack.take();
+            let sb = std::mem::take(&mut self.pending_remote_solid_blocks);
+            let ch = std::mem::take(&mut self.pending_remote_chunks);
+            (start, sb, ch)
+        };
+        let (ram_start_dag, mut dags) = if preserve_post_bound_ram_dag {
+            (None, Vec::new())
+        } else {
+            let start = self.pending_ram_start_dag.take();
+            let dg = std::mem::take(&mut self.pending_remote_dags);
+            (start, dg)
+        };
+        if !preserve_post_bound_ram_pack && !preserve_post_bound_ram_dag {
+            self.pending_remote_ram_bytes = 0;
+        }
 
         let wm_pack_pos = if self.remote_published_pack_id == 0 {
             (1u32, 0u64)
@@ -9097,25 +9155,28 @@ impl MerkleDagStore {
                 self.remote_published_pack_offset,
             )
         };
-        let tip_pack_pos = (self.active_pack_id, self.active_pack_len);
 
         // Close any disk gap between the persisted watermark and the earliest RAM-buffered record
         // (for example, a blob accepted before a crash or tape restore followed by a new span
         // before the first flush) or after spilling above the RAM cap: drop RAM copies and plan
         // bounded disk reads from the watermark so no accepted byte is ever skipped past the
         // watermark.
-        let need_disk_pack_window = if tip_pack_pos <= wm_pack_pos {
+        let need_disk_pack_window = if target_pack_pos <= wm_pack_pos {
             false
-        } else if self.pending_remote_ram_spilled
+        } else if preserve_post_bound_ram_pack
+            || self.pending_remote_ram_spilled
             || (solid_blocks.is_empty() && chunks.is_empty())
         {
             true
         } else {
             ram_start_pack.is_none_or(|start| start > wm_pack_pos)
         };
-        let need_disk_dag_window = if dag_len <= self.remote_published_dag_offset {
+        let need_disk_dag_window = if target_dag_len <= self.remote_published_dag_offset {
             false
-        } else if self.pending_remote_ram_spilled || dags.is_empty() {
+        } else if preserve_post_bound_ram_dag
+            || self.pending_remote_ram_spilled
+            || dags.is_empty()
+        {
             true
         } else {
             ram_start_dag.is_none_or(|start| start > self.remote_published_dag_offset)
@@ -9123,9 +9184,12 @@ impl MerkleDagStore {
 
         let mut local_pack_reads: Vec<(u32, u64, u64)> = Vec::new();
         let mut local_dag_read: Option<(u64, u64)> = None;
-        let mut pub_pack_id = self.active_pack_id;
-        let mut pub_pack_offset = self.active_pack_len;
-        let mut pub_dag_offset = dag_len;
+        let (mut pub_pack_id, mut pub_pack_offset) = if target_pack_pos <= wm_pack_pos {
+            wm_pack_pos
+        } else {
+            target_pack_pos
+        };
+        let mut pub_dag_offset = target_dag_len.max(self.remote_published_dag_offset);
         let mut more_pack_windows = false;
         let mut more_dag_windows = false;
 
@@ -9134,7 +9198,7 @@ impl MerkleDagStore {
             chunks.clear();
             let mut pack_ids: Vec<u32> = list_pack_ids(&self.dir)?
                 .into_iter()
-                .filter(|&pid| pid >= wm_pack_pos.0)
+                .filter(|&pid| pid >= wm_pack_pos.0 && pid <= target_pack_pos.0)
                 .collect();
             pack_ids.sort_unstable();
             let mut window_len = 0usize;
@@ -9145,7 +9209,9 @@ impl MerkleDagStore {
                 } else {
                     0
                 };
-                let end_off = if pid == self.active_pack_id {
+                let end_off = if pid == target_pack_pos.0 {
+                    target_pack_pos.1
+                } else if pid == self.active_pack_id {
                     self.active_pack_len
                 } else {
                     let p = pack_path(&self.dir, pid);
@@ -9166,9 +9232,9 @@ impl MerkleDagStore {
             more_pack_windows = pack_ids.len() > window_len;
             let window = &pack_ids[..window_len];
             if let Some(&last_pid) = window.last() {
-                if !more_pack_windows || last_pid >= self.active_pack_id {
-                    pub_pack_id = self.active_pack_id;
-                    pub_pack_offset = self.active_pack_len;
+                if !more_pack_windows || last_pid >= target_pack_pos.0 {
+                    pub_pack_id = target_pack_pos.0;
+                    pub_pack_offset = target_pack_pos.1;
                 } else {
                     pub_pack_id = last_pid.saturating_add(1);
                     pub_pack_offset = 0;
@@ -9182,8 +9248,8 @@ impl MerkleDagStore {
                 let max_end = self
                     .remote_published_dag_offset
                     .saturating_add(REMOTE_DAG_WINDOW_BYTES);
-                let end_off = dag_len.min(max_end);
-                more_dag_windows = dag_len > end_off;
+                let end_off = target_dag_len.min(max_end);
+                more_dag_windows = target_dag_len > end_off;
                 if end_off > self.remote_published_dag_offset {
                     local_dag_read = Some((self.remote_published_dag_offset, end_off));
                     pub_dag_offset = end_off;

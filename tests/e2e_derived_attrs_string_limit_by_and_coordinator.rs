@@ -181,6 +181,8 @@ fn e2e_coordinator_two_shards_derived_json_paths_and_alias_filters() {
             .expect("create ev on shard");
         db.query("CREATE TABLE ev_nested (id Int64, payload String, name String) ENGINE = MergeTree ORDER BY id")
             .expect("create ev_nested on shard");
+        db.query("CREATE TABLE ev_case (id Int64, name String) ENGINE = MergeTree ORDER BY id")
+            .expect("create ev_case on shard");
     }
     db0.query(
         r#"INSERT INTO ev VALUES (1, '{"name":"json_ann","status":"ok","user":{"name":"u_ann"}}', 'col_ann')"#,
@@ -198,6 +200,10 @@ fn e2e_coordinator_two_shards_derived_json_paths_and_alias_filters() {
         r#"INSERT INTO ev_nested VALUES (2, '{"name":{"first":"f_bob"}}', '{"first":"wrong_bob"}')"#,
     )
     .expect("insert ev_nested shard 1");
+    db0.query("INSERT INTO ev_case VALUES (1, 'A')")
+        .expect("insert ev_case shard 0");
+    db1.query("INSERT INTO ev_case VALUES (2, 'a')")
+        .expect("insert ev_case shard 1");
 
     let s0 = spawn_server(db0, "127.0.0.1:0", 4).expect("spawn shard 0");
     let s1 = spawn_server(db1, "127.0.0.1:0", 4).expect("spawn shard 1");
@@ -359,6 +365,65 @@ fn e2e_coordinator_two_shards_derived_json_paths_and_alias_filters() {
         ],
         "positive control: same-name alias over present inner column must resolve inner column"
     );
+
+    // 6. GROUP BY on an alias shadowing an inner column (`lower(name) AS name ... GROUP BY name`)
+    //    must merge 'A' and 'a' across shards into a single group ('a', 2), not two ('a', 1) rows!
+    let (st9, j9) = http_sql(
+        &coord.addr,
+        "SELECT lower(name) AS name, count(*) AS cnt FROM (SELECT name FROM ev_case) s GROUP BY name",
+    );
+    assert_eq!(st9, 200, "coord GROUP BY shadowing alias failed: {j9:?}");
+    let gb_rows = j9
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .expect("rows array");
+    assert_eq!(
+        gb_rows.len(),
+        1,
+        "GROUP BY lower(name) AS name over 'A' and 'a' must collapse to 1 group, got {gb_rows:?}"
+    );
+    let (gb_name, gb_cnt) = match &gb_rows[0] {
+        JsonValue::Array(arr) => (arr[0].clone(), arr[1].clone()),
+        JsonValue::Object(m) => (
+            m.get("name").cloned().unwrap_or(JsonValue::Null),
+            m.get("cnt").cloned().unwrap_or(JsonValue::Null),
+        ),
+        other => panic!("unexpected row shape: {other:?}"),
+    };
+    assert_eq!(gb_name, JsonValue::String("a".into()));
+    assert_eq!(gb_cnt, JsonValue::Int(2));
+
+    // 7. Diamond-chained aliases (18 levels -> 2^18 without memoization) must stay O(N) per row!
+    let mut chain_terms = vec!["id + 1 AS a1".to_string()];
+    for lvl in 2..=18usize {
+        let prev = lvl - 1;
+        chain_terms.push(format!("a{prev} + a{prev} AS a{lvl}"));
+    }
+    let diamond_sql = format!(
+        "SELECT id, {} FROM (SELECT id FROM ev) s ORDER BY id ASC",
+        chain_terms.join(", ")
+    );
+    let t_diamond = std::time::Instant::now();
+    let (st10, j10) = http_sql(&coord.addr, &diamond_sql);
+    assert!(
+        t_diamond.elapsed() < Duration::from_secs(2),
+        "memoized diamond alias chain must complete in O(N), took {:?}",
+        t_diamond.elapsed()
+    );
+    assert_eq!(st10, 200, "diamond alias query failed: {j10:?}");
+    let d_rows = j10
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .expect("diamond rows");
+    assert_eq!(d_rows.len(), 2);
+    let last_col = |row: &JsonValue| match row {
+        JsonValue::Array(arr) => arr.last().cloned().unwrap_or(JsonValue::Null),
+        JsonValue::Object(m) => m.get("a18").cloned().unwrap_or(JsonValue::Null),
+        other => panic!("unexpected diamond row: {other:?}"),
+    };
+    // For id=1: a1=2, a18 = 2 * 2^17 = 262144; for id=2: a1=3, a18 = 3 * 2^17 = 393216.
+    assert_eq!(last_col(&d_rows[0]), JsonValue::Int(262_144));
+    assert_eq!(last_col(&d_rows[1]), JsonValue::Int(393_216));
 
     drop(coord);
     drop(s0);

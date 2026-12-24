@@ -10,7 +10,7 @@ use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::error::Result;
 use trajectdb::model::ids::{SpanId, TraceId};
-use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
 use trajectdb::storage::merkle_dag::MerkleDagStore;
 use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 use trajectdb::storage::wal::SyncMode;
@@ -286,67 +286,249 @@ fn e2e_merkle_take_pending_remote_batch_windows_local_packs_off_lock() {
 
 #[test]
 fn e2e_merkle_watermark_outside_chunks_allows_vacuum_local_repack() {
-    let dir = make_temp_dir("watermark_vacuum_repack");
+    // Part 1: Verify `object_store_primary` persists `remote_published_watermark.meta` as a
+    // sibling beside `chunks/` and never inside `chunks/`.
+    let dir_osp = make_temp_dir("watermark_vacuum_repack_osp");
     let remote = Arc::new(CountingRemoteStore::new());
     let store: Arc<dyn ObjectStore> = remote.clone();
+    {
+        let mut cfg = DbConfig::new(&dir_osp);
+        cfg.object_store_primary = true;
+        cfg.wal_sync_mode = SyncMode::Always;
+        cfg.block_cache_bytes = 0;
+        let db = TrajectDb::open(cfg).expect("open osp db");
+        db.attach_cold_object_store(Arc::clone(&store))
+            .expect("attach remote store");
+        let sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            user_id: "u_osp".into(),
+            name: "osp-span".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_001_000_000_000,
+            input_messages: vec![ChatMessage::new("user", "osp-payload-data ".repeat(16))],
+            output_text: "osp-output-data ".repeat(16),
+            ..Default::default()
+        };
+        db.ingest_span(sp).expect("ingest osp span");
+        db.flush().expect("flush osp publish");
+        assert!(
+            dir_osp.join("remote_published_watermark.meta").exists(),
+            "watermark file must be persisted as sibling next to chunks/"
+        );
+        assert!(
+            !dir_osp
+                .join("chunks")
+                .join("remote_published_watermark.meta")
+                .exists(),
+            "watermark file must NOT be placed inside chunks/ (breaks LocalRepack / rollback)"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir_osp);
 
-    let mut cfg = DbConfig::new(&dir);
-    cfg.object_store_primary = true;
-    cfg.wal_sync_mode = SyncMode::Always;
-    cfg.block_cache_bytes = 0;
-    let db = TrajectDb::open(cfg).expect("open db");
-    db.attach_cold_object_store(Arc::clone(&store))
-        .expect("attach remote store");
+    // Part 2: On a local-segment store whose `chunks/` had a real `MerkleDagStore` remote
+    // published watermark persisted beside `chunks/`, GDPR `DELETE USER` + `VACUUM` must
+    // execute `LocalRepack` cleanly (`reclaimed_local`) AND remove the stale pre-repack
+    // `remote_published_watermark.meta` because repack rewrites `chunks/pack_*.pak`.
+    let dir = make_temp_dir("watermark_vacuum_repack");
+    {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.wal_sync_mode = SyncMode::Always;
+        cfg.block_cache_bytes = 0;
+        let db = TrajectDb::open(cfg).expect("open local db");
 
-    let trace_del = TraceId::new_random();
-    let trace_keep = TraceId::new_random();
-    let mut sp_del = Span {
-        trace_id: trace_del,
-        span_id: SpanId::new_random(),
-        name: "delete-me".into(),
-        kind: SpanKind::Llm,
-        status: SpanStatus::Ok,
-        start_ns: 1_700_000_000_000_000_000,
-        end_ns: 1_700_000_001_000_000_000,
-        output_text: "ephemeral-user-secret-payload-to-repack".into(),
-        ..Default::default()
-    };
-    sp_del
-        .attributes
-        .insert("user.id".into(), JsonValue::String("u_repack".into()));
-    let sp_keep = Span {
-        trace_id: trace_keep,
-        span_id: SpanId::new_random(),
-        name: "keep-me".into(),
-        kind: SpanKind::Llm,
-        status: SpanStatus::Ok,
-        start_ns: 1_700_000_002_000_000_000,
-        end_ns: 1_700_000_003_000_000_000,
-        output_text: "retained-span-payload-after-repack".into(),
-        ..Default::default()
-    };
-    db.ingest_span(sp_del).expect("ingest sp_del");
-    db.ingest_span(sp_keep).expect("ingest sp_keep");
-    db.flush().expect("flush initial publish");
+        let sp_del = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            user_id: "u_repack".into(),
+            name: "delete-me".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_001_000_000_000,
+            input_messages: vec![ChatMessage::new(
+                "user",
+                "ephemeral-user-secret-payload-to-repack ".repeat(16),
+            )],
+            output_text: "ephemeral-user-secret-output-to-repack ".repeat(16),
+            ..Default::default()
+        };
+        let sp_keep = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            user_id: "u_keep".into(),
+            name: "keep-me".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_002_000_000_000,
+            end_ns: 1_700_000_003_000_000_000,
+            input_messages: vec![ChatMessage::new(
+                "user",
+                "retained-span-payload-after-repack ".repeat(16),
+            )],
+            output_text: "retained-span-output-after-repack ".repeat(16),
+            ..Default::default()
+        };
+        db.ingest_span(sp_del).expect("ingest sp_del");
+        db.ingest_span(sp_keep).expect("ingest sp_keep");
+        db.flush().expect("flush local spans");
+    }
 
-    // Watermark must live as a sibling beside `chunks/`, NEVER inside `chunks/`.
+    // Persist a genuine remote Merkle published watermark beside `chunks/` via `MerkleDagStore`.
+    {
+        let mut m = MerkleDagStore::open(dir.join("chunks")).expect("open merkle for publish");
+        m.attach_remote_store(Arc::clone(&store), "repack_test/s0");
+        while let Some(batch) = m
+            .take_pending_remote_batch()
+            .expect("plan merkle publish batch")
+        {
+            let uploaded = batch.upload().map_err(|b| b.0).expect("upload merkle batch");
+            m.record_uploaded_remote_batch(uploaded);
+            if !m.has_pending_remote_writes() {
+                break;
+            }
+        }
+    }
     assert!(
         dir.join("remote_published_watermark.meta").exists(),
-        "watermark file must be persisted as sibling next to chunks/"
+        "watermark file must exist beside chunks/ before LocalRepack"
     );
     assert!(
         !dir.join("chunks")
             .join("remote_published_watermark.meta")
             .exists(),
-        "watermark file must NOT be placed inside chunks/ (breaks LocalRepack / rollback)"
+        "watermark file must never be written inside chunks/"
     );
 
-    // Trigger GDPR deletion + VACUUM (LocalRepack of `chunks/`): must succeed cleanly!
+    let mut local_cfg = DbConfig::new(&dir);
+    local_cfg.wal_sync_mode = SyncMode::Always;
+    local_cfg.block_cache_bytes = 0;
+    let db = TrajectDb::open(local_cfg).expect("reopen db locally for LocalRepack");
+
     db.query("DELETE USER 'u_repack'")
         .expect("DELETE USER before VACUUM");
-    db.query("VACUUM")
+    let vac = db
+        .vacuum()
         .expect("VACUUM / LocalRepack must succeed after remote watermark persistence");
+    assert_eq!(
+        vac.get("merkle_reclaim"),
+        Some(&JsonValue::String("reclaimed_local".into())),
+        "VACUUM must actually execute LocalRepack, got {vac:?}"
+    );
+    assert!(
+        !dir.join("remote_published_watermark.meta").exists(),
+        "LocalRepack must remove stale pre-repack remote_published_watermark.meta"
+    );
 
     drop(db);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_merkle_bounded_flush_terminates_at_snapshot_end_under_concurrent_ingest() {
+    let dir = make_temp_dir("bounded_flush_end");
+    let remote = Arc::new(CountingRemoteStore::new());
+    let store: Arc<dyn ObjectStore> = remote.clone();
+    let prefix = "shard_bounded_flush/s0";
+
+    // Create 10 local packs (> REMOTE_PUBLISH_PACK_WINDOW = 8) so a bounded flush needs 2 windows.
+    let mut pre_hashes = Vec::new();
+    {
+        let mut m = MerkleDagStore::open(&dir).expect("open initial merkle");
+        let payload = b"pre-bound-pack-0001".to_vec();
+        let h = m.intern_blob(&payload).expect("intern 1");
+        m.sync_local_only().expect("sync 1");
+        pre_hashes.push((h, payload));
+    }
+    for pid in 2..=10u32 {
+        let mut tmp = make_temp_dir(&format!("bf_pack_{pid}"));
+        {
+            let mut mt = MerkleDagStore::open(&tmp).expect("open tmp");
+            let payload = format!("pre-bound-pack-{pid:04}").into_bytes();
+            let h = mt.intern_blob(&payload).expect("intern tmp");
+            mt.sync_local_only().expect("sync tmp");
+            let bytes = fs::read(tmp.join("pack_000001.pak")).expect("read tmp pack");
+            fs::write(dir.join(format!("pack_{pid:06}.pak")), bytes).expect("write pack N");
+            pre_hashes.push((h, payload));
+        }
+        let _ = fs::remove_dir_all(&mut tmp);
+    }
+
+    let mut m = MerkleDagStore::open(&dir).expect("reopen 10 packs");
+    m.attach_remote_store(Arc::clone(&store), prefix);
+
+    // Snapshot end bound at flush start (covering packs 1..=10).
+    let end_bound = m
+        .snapshot_remote_publish_end_bound()
+        .expect("snapshot end bound");
+
+    // Take window 1 (packs 1..=8) bounded by `end_bound`.
+    let b1 = m
+        .take_pending_remote_batch_bounded(Some(end_bound))
+        .expect("take w1")
+        .expect("window 1 present");
+    assert!(b1.has_more_local_windows());
+
+    // Simulate concurrent ingest appending a NEW blob AFTER flush start while window 1 uploads!
+    let post_payload = b"concurrent-post-bound-payload-must-wait-for-next-flush".to_vec();
+    let post_hash = m.intern_blob(&post_payload).expect("intern concurrent blob");
+    m.sync_local_only().expect("sync concurrent blob");
+
+    let u1 = b1.upload().map_err(|b| b.0).expect("upload w1");
+    m.record_uploaded_remote_batch(u1);
+
+    // Take window 2 bounded by the SAME `end_bound`: MUST finish at `end_bound` (packs 9..=10)
+    // and set `has_more_local_windows() == false` WITHOUT chasing the new post-bound blob!
+    let b2 = m
+        .take_pending_remote_batch_bounded(Some(end_bound))
+        .expect("take w2")
+        .expect("window 2 present");
+    assert!(
+        !b2.has_more_local_windows(),
+        "bounded flush must terminate at end_bound instead of looping forever on concurrent writes"
+    );
+    let u2 = b2.upload().map_err(|b| b.0).expect("upload w2");
+    m.record_uploaded_remote_batch(u2);
+
+    // A third take with the same `end_bound` returns None (flush loop is strictly done!).
+    assert!(
+        m.take_pending_remote_batch_bounded(Some(end_bound))
+            .expect("take w3 bounded")
+            .is_none(),
+        "no more batches may be emitted for the same end_bound"
+    );
+
+    // Meanwhile, the concurrent post-bound write is STILL pending and lands cleanly on the NEXT flush!
+    assert!(
+        m.has_pending_remote_writes(),
+        "concurrent post-bound blob must remain pending for the next flush"
+    );
+    let next_bound = m
+        .snapshot_remote_publish_end_bound()
+        .expect("snapshot next bound");
+    let b_next = m
+        .take_pending_remote_batch_bounded(Some(next_bound))
+        .expect("take next flush batch")
+        .expect("post-bound blob must be yielded by next flush");
+    let u_next = b_next.upload().map_err(|b| b.0).expect("upload next");
+    m.record_uploaded_remote_batch(u_next);
+    assert!(!m.has_pending_remote_writes());
+    drop(m);
+
+    // Cold reader verifies every pre-bound AND post-bound blob landed cleanly in remote storage!
+    let reader_dir = make_temp_dir("bounded_flush_reader");
+    let mut reader = MerkleDagStore::open(&reader_dir).expect("open cold reader");
+    reader.attach_remote_store(Arc::clone(&store), prefix);
+    for (h, expected) in &pre_hashes {
+        assert_eq!(reader.read_blob(*h).expect("read pre-bound blob"), *expected);
+    }
+    assert_eq!(
+        reader.read_blob(post_hash).expect("read post-bound blob"),
+        post_payload
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&reader_dir);
 }

@@ -35585,6 +35585,7 @@ impl TrajectDb {
             key_ring: Option<KeyRing>,
             target_lsn: u64,
             lsm_flushed: bool,
+            merkle_end_bound: Option<crate::storage::merkle_dag::RemotePublishEndBound>,
             merkle_batch: Option<crate::storage::merkle_dag::PendingRemoteMerkleBatch>,
             columnar_plan: crate::storage::columnar_seg::OffLockColumnarPublishPlan,
             local_sst_uploads: Vec<(u64, u8, String, PathBuf)>,
@@ -35620,7 +35621,17 @@ impl TrajectDb {
                 let prefix = db.config.object_store_prefix.clone();
                 let writer_id = db.config.node_id.clone();
                 let key_ring = db.config.resolved_key_ring();
-                let merkle_batch = match db.merkle.take_pending_remote_batch() {
+                let merkle_end_bound = match db.merkle.snapshot_remote_publish_end_bound() {
+                    Ok(bound) => Some(bound),
+                    Err(e) => {
+                        db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                };
+                let merkle_batch = match db
+                    .merkle
+                    .take_pending_remote_batch_bounded(merkle_end_bound)
+                {
                     Ok(b) => b,
                     Err(e) => {
                         db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -35656,6 +35667,7 @@ impl TrajectDb {
                     key_ring,
                     target_lsn,
                     lsm_flushed,
+                    merkle_end_bound,
                     merkle_batch,
                     columnar_plan,
                     local_sst_uploads,
@@ -35722,7 +35734,10 @@ impl TrajectDb {
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     db.merkle.record_uploaded_remote_batch(u);
                     if more_windows {
-                        match db.merkle.take_pending_remote_batch() {
+                        match db
+                            .merkle
+                            .take_pending_remote_batch_bounded(ctx.merkle_end_bound)
+                        {
                             Ok(next_b) => next_merkle_batch = next_b,
                             Err(e) => {
                                 ctx.columnar_plan.cleanup_materialized();

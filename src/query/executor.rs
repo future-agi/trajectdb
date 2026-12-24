@@ -24498,7 +24498,7 @@ fn mv_body_eval_check_skipped() -> bool {
 }
 
 fn mv_filter_eval_check_skipped() -> bool {
-    crate::cluster::apply_level::replicated_apply_below(
+    !crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_MV_FILTER_OPERAND_CHECKS,
     )
 }
@@ -24528,9 +24528,18 @@ fn mv_value_unsupported(expr: &Expr, depth: usize) -> Option<String> {
         Expr::Column(c) if mv_is_plain_ident(c) => None,
         Expr::Column(c) => Some(format!("column name '{c}' inside an expression")),
         Expr::Function { name, args } => match name.to_ascii_lowercase().as_str() {
-            "toint64" | "toint32" | "toint64orzero" | "touint64" | "touint32"
-            | "touint64orzero" | "tofloat64" | "tofloat32" | "tofloat64orzero" | "tostring"
-            | "tostartofminute" | "tostartofhour" | "tostartofday" => match args.first() {
+            "toint64" | "toint32" | "touint64" | "touint32" | "tofloat64" | "tofloat32"
+            | "tostring" | "tostartofminute" | "tostartofhour" | "tostartofday" => {
+                match args.first() {
+                    Some(a) => mv_value_unsupported(a, depth + 1),
+                    None => Some(format!("function '{name}' without an argument")),
+                }
+            }
+            "toint64orzero" | "touint64orzero" | "tofloat64orzero" => match args.first() {
+                Some(a) if expr_contains_json_extract(a) => Some(format!(
+                    "map lookup inside '{}' (use a plain column or coalesce instead)",
+                    expr_to_sql(expr)
+                )),
                 Some(a) => mv_value_unsupported(a, depth + 1),
                 None => Some(format!("function '{name}' without an argument")),
             },
@@ -24598,6 +24607,46 @@ fn mv_value_unsupported(expr: &Expr, depth: usize) -> Option<String> {
     }
 }
 
+/// Returns `true` when `expr` contains any map/attribute lookup (`Expr::JsonExtract`).
+fn expr_contains_json_extract(expr: &Expr) -> bool {
+    match expr {
+        Expr::JsonExtract { .. } => true,
+        Expr::Function { args, .. } => args.iter().any(expr_contains_json_extract),
+        Expr::Binary { left, right, .. } => {
+            expr_contains_json_extract(left) || expr_contains_json_extract(right)
+        }
+        Expr::UnaryNeg(inner)
+        | Expr::Not(inner)
+        | Expr::CountDistinct(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::Lambda { body: inner, .. }
+        | Expr::InSubquery { expr: inner, .. }
+        | Expr::NotInSubquery { expr: inner, .. } => expr_contains_json_extract(inner),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_json_extract(expr)
+                || expr_contains_json_extract(low)
+                || expr_contains_json_extract(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_json_extract)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_contains_json_extract(c) || expr_contains_json_extract(v))
+                || else_expr.as_deref().is_some_and(expr_contains_json_extract)
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` when `Expr::JsonExtract` is a single-level bracket subscript (`col['key']`)
 /// that `split_mv_bracket_subscript` and `eval_mv_expr_outcome_depth` compute accurately per row.
 /// Rejects arrow JSON paths (`source_column.0.is_none()`), `mapContains(...)`, non-ASCII
@@ -24646,6 +24695,16 @@ fn mv_condition_unsupported(cond: &Expr, depth: usize) -> Option<String> {
             op: op @ (BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
             right,
         } => {
+            // In SQL `NULL != 'x'` is falsy while the per-row MV evaluator treats missing `!=` as
+            // true; refuse map lookups inside `if(... != ...)` so views never diverge from queries.
+            if *op == BinOp::Neq
+                && (expr_contains_json_extract(left) || expr_contains_json_extract(right))
+            {
+                return Some(format!(
+                    "if() condition '{}' (map lookup in '!=' is not supported)",
+                    expr_to_sql(cond)
+                ));
+            }
             // The evaluator orders numbers only, so `model > 'm'` would take the else branch
             // for every row. As in a view's WHERE, an ordering test needs a numeric literal.
             if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)

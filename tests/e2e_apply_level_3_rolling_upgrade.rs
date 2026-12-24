@@ -879,3 +879,67 @@ fn e2e_restart_view_catchup_honors_persisted_shard_apply_level_2() {
     let _ = fs::remove_dir_all(&span_dir);
     let _ = fs::remove_dir_all(&span_dir_l3);
 }
+
+#[test]
+fn e2e_standalone_migration_uses_level_3_rules() {
+    let dir = make_temp_dir("standalone_migrate_l3");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open standalone db");
+
+    // Pre-populate base table with Map(String, String) rows before running a standalone migration.
+    db.query(
+        "CREATE TABLE ev_mig (id Int64, metadata Map(String, String)) ENGINE = MergeTree ORDER BY id",
+    )
+    .expect("create ev_mig");
+    db.query(r#"INSERT INTO ev_mig VALUES (1, '{"region":"eu"}'), (2, '{"region":"us"}')"#)
+        .expect("insert ev_mig");
+
+    // `trajectdb migrate up` (`apply_migrations_dir`) runs inside replicated apply without a
+    // Multi-Raft shard apply level (`scoped_apply_level() == None`). Standalone migrations MUST
+    // execute under level 3 rules (NOT fall back to level-1/2 legacy rules)!
+    let mig_dir = dir.join("migrations");
+    fs::create_dir_all(&mig_dir).expect("create migrations dir");
+    fs::write(
+        mig_dir.join("0001_mv_pop_and_like.sql"),
+        "CREATE MATERIALIZED VIEW mv_mig_pop ENGINE = AggregatingMergeTree() ORDER BY r POPULATE AS \
+         SELECT metadata['region'] AS r, countState() AS c FROM ev_mig GROUP BY r;\n\
+         CREATE TABLE mig_like (id Int64, tag String, flag Int64 MATERIALIZED (tag LIKE 'a%')) ENGINE = MergeTree ORDER BY id;\n",
+    )
+    .expect("write migration file");
+    let applied = db
+        .apply_migrations_dir(&mig_dir, None)
+        .expect("standalone apply_migrations_dir must succeed");
+    assert_eq!(applied.len(), 1);
+
+    let qr = db
+        .query("SELECT r, countMerge(c) AS cnt FROM mv_mig_pop GROUP BY r ORDER BY r ASC")
+        .expect("query mv_mig_pop");
+    assert_eq!(
+        qr.rows,
+        vec![
+            vec![JsonValue::String("eu".into()), JsonValue::Int(1)],
+            vec![JsonValue::String("us".into()), JsonValue::Int(1)],
+        ],
+        "standalone migration POPULATE MV must group by actual map values ('eu'/'us'), not '' (level 1/2 legacy): got {:?}",
+        qr.rows
+    );
+
+    let like_schema = db
+        .custom_tables()
+        .describe_table("mig_like")
+        .expect("mig_like schema");
+    let flag_expr = like_schema
+        .columns
+        .iter()
+        .find(|c| c.name == "flag")
+        .unwrap()
+        .materialized_expr
+        .as_deref()
+        .unwrap_or("");
+    assert!(
+        flag_expr.contains("LIKE"),
+        "standalone migration must preserve LIKE in expr_to_sql, got '{flag_expr}'"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
