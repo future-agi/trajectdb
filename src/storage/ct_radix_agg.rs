@@ -4152,7 +4152,11 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
     let next_ft = AtomicUsize::new(0);
     let next_ft_ref = &next_ft;
 
-    let ts_scale = FastTsScale::from_col_type(&schema.columns[ts_col_idx].col_type, false);
+    let ts_scale = if crate::cluster::apply_level::legacy_columnar_temporal_precision_active() {
+        FastTsScale::Auto
+    } else {
+        FastTsScale::from_col_type(&schema.columns[ts_col_idx].col_type, false)
+    };
 
     #[inline(always)]
     fn fast_hour_slot(ts: i64, is_micro: bool, ts_scale: FastTsScale) -> usize {
@@ -9507,6 +9511,8 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
             let parsed_ref = parsed.as_slice();
             let ft_ref = flat_tiles.as_slice();
             let next_ft_ref = &next_ft;
+            let bypass_mem = CtAtomicMemGuard::current();
+            let bypass_mem_ref = &bypass_mem;
             let worker_maps: Vec<FlatMultiIntStrCountMap> = run_ct_workers(workers, |_| {
                 let mut map = FlatMultiIntStrCountMap::with_capacity(
                     (flat_work_rows / workers.max(1)).clamp(64, 4096),
@@ -9514,6 +9520,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                     n_ints,
                     1,
                 );
+                bypass_mem_ref.reserve(map.mem_bytes())?;
                 let mut mask_buf = Vec::new();
                 let mut sel_buf = Vec::new();
                 let mut scratch0 = Vec::new();
@@ -9637,7 +9644,15 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                                     s0_h,
                                     nulls,
                                 );
-                                if !map.try_add_key([v0, v1, 0], s0, &[], nulls, h, 1) {
+                                if !map.try_add_key_with_mem(
+                                    [v0, v1, 0],
+                                    s0,
+                                    &[],
+                                    nulls,
+                                    h,
+                                    1,
+                                    bypass_mem_ref,
+                                )? {
                                     fb_ref.store(true, AtomicOrdering::Relaxed);
                                 }
                                 Ok(())
@@ -9695,7 +9710,15 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                                     1,
                                     nulls,
                                 );
-                                if !map.try_add_key([ints[0], ints[1], 0], s0, &[], nulls, h, 1) {
+                                if !map.try_add_key_with_mem(
+                                    [ints[0], ints[1], 0],
+                                    s0,
+                                    &[],
+                                    nulls,
+                                    h,
+                                    1,
+                                    bypass_mem_ref,
+                                )? {
                                     fb_ref.store(true, AtomicOrdering::Relaxed);
                                 }
                                 Ok(())
@@ -9714,16 +9737,11 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                 return Ok(Some((Vec::new(), total_sk)));
             };
             for m in maps_iter {
-                for slot in &m.slots {
-                    if slot.hash == 0 {
-                        continue;
-                    }
-                    let s0 = m.s0_slice(slot).unwrap_or(&[]);
-                    if !merged.try_add_key(slot.ints, s0, &[], slot.nulls, slot.hash, slot.count) {
-                        return Ok(None);
-                    }
+                if !merged.try_merge_from_with_mem(m, &bypass_mem)? {
+                    return Ok(None);
                 }
             }
+            bypass_mem.check()?;
             let topk_spec = top_k.filter(|tk| {
                 tk.limit >= 1
                     && tk.limit <= 65_536

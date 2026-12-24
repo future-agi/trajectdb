@@ -255,7 +255,8 @@ fn group_by_attr_min_max_sum_avg_stay_within_memory_budget_and_preserve_types() 
         }
     }
 
-    // 6. Special float ordering matches row-path total_cmp (-Inf < finite < +Inf < NaN).
+    // 6. Special float ordering skips NaN at level 3+ (-Inf < finite < +Inf) while preserving
+    //    legacy NaN > +Inf total_cmp under apply level <= 2.
     let res_special = db
         .query(
             "SELECT model, min(attributes.special_f), max(attributes.special_f) \
@@ -266,9 +267,30 @@ fn group_by_attr_min_max_sum_avg_stay_within_memory_budget_and_preserve_types() 
     for (mi, row) in res_special.rows.iter().enumerate() {
         assert_eq!(row[0], JsonValue::String(models[mi].into()));
         assert_eq!(row[1], JsonValue::Float(f64::NEG_INFINITY));
-        match row[2] {
-            JsonValue::Float(v) => assert!(v.is_nan(), "expected NaN max, got {v}"),
-            ref other => panic!("expected Float(NaN) max, got {other:?}"),
+        assert_eq!(
+            row[2],
+            JsonValue::Float(f64::INFINITY),
+            "expected +Inf max when NaN is skipped at level 3+, got {:?}",
+            row[2]
+        );
+    }
+    // At apply level 2, replicated apply preserves prior-release NaN > +Inf ordering.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let res_special_l2 = db
+            .query(
+                "SELECT model, min(attributes.special_f), max(attributes.special_f) \
+                 FROM spans GROUP BY model ORDER BY model",
+            )
+            .expect("level-2 min/max(attributes.special_f) must succeed");
+        assert_eq!(res_special_l2.rows.len(), 4);
+        for (mi, row) in res_special_l2.rows.iter().enumerate() {
+            assert_eq!(row[0], JsonValue::String(models[mi].into()));
+            assert_eq!(row[1], JsonValue::Float(f64::NEG_INFINITY));
+            match row[2] {
+                JsonValue::Float(v) => assert!(v.is_nan(), "expected level-2 NaN max, got {v}"),
+                ref other => panic!("expected level-2 Float(NaN) max, got {other:?}"),
+            }
         }
     }
 
@@ -613,6 +635,125 @@ fn custom_table_k5_and_1str_group_by_enforces_query_memory_budget() {
     assert!(
         matches!(str1_err, trajectdb::error::DbError::ResourceExhausted(_)),
         "expected ResourceExhausted on 1StrArenaHash path, got {str1_err:?}"
+    );
+
+    // Large Top-K LIMIT (> 65,536) bypasses bounded heap selection and must reserve output bytes.
+    let large_lim_err = db
+        .query(
+            "SELECT toStartOfMinute(ts), key, count() FROM gb_mem \
+             GROUP BY toStartOfMinute(ts), key ORDER BY count() DESC LIMIT 100000",
+        )
+        .expect_err("large-LIMIT K5 GROUP BY must fail with memory budget error");
+    assert!(
+        matches!(large_lim_err, trajectdb::error::DbError::ResourceExhausted(_)),
+        "expected ResourceExhausted on large-LIMIT K5 path, got {large_lim_err:?}"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_table_multi_segment_dict_str_k5_enforces_query_memory_budget() {
+    let dir = temp_dir("ct_multi_seg_k5_budget");
+    let mut cfg = DbConfig::new(&dir);
+    // 2 MiB budget: ample for low-cardinality controls, far below 32,000 distinct 200-byte keys
+    // split across multiple flushed segments.
+    cfg.max_query_memory_bytes = 2 * 1024 * 1024;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query(
+        "CREATE TABLE gb_mem_ms (\
+            k1 Int64, \
+            ts DateTime, \
+            s1 LowCardinality(String), \
+            s2 LowCardinality(String)\
+        ) ENGINE = MergeTree ORDER BY k1",
+    )
+    .unwrap();
+
+    const SEGS: usize = 2;
+    const ROWS_PER_SEG: usize = 16_000;
+    let pad = "y".repeat(180);
+    for seg in 0..SEGS {
+        let mut k1_vals = Vec::with_capacity(ROWS_PER_SEG);
+        let mut ts_vals = Vec::with_capacity(ROWS_PER_SEG);
+        let mut s1_vals = Vec::with_capacity(ROWS_PER_SEG);
+        let mut s2_vals = Vec::with_capacity(ROWS_PER_SEG);
+        for i in 0..ROWS_PER_SEG {
+            let gid = seg * ROWS_PER_SEG + i;
+            k1_vals.push((gid % 1024) as i64);
+            ts_vals.push(1_704_067_200 + (gid as i64 % 5) * 60);
+            s1_vals.push(format!("s1_{gid:08}_{pad}"));
+            s2_vals.push(format!("s2_{:04}", gid % 16));
+        }
+        db.custom_tables()
+            .ingest_columnar_segment_no_wal(
+                "gb_mem_ms",
+                ROWS_PER_SEG,
+                vec![
+                    (
+                        "k1".to_string(),
+                        trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
+                            values: k1_vals,
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "ts".to_string(),
+                        trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
+                            values: ts_vals,
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "s1".to_string(),
+                        trajectdb::storage::custom_tables::BulkColumnInput::Str {
+                            values: s1_vals,
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "s2".to_string(),
+                        trajectdb::storage::custom_tables::BulkColumnInput::Str {
+                            values: s2_vals,
+                            null_bm: None,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+    }
+
+    // Positive control: low-cardinality multi-segment GROUP BY succeeds under 2 MiB budget.
+    let ctrl = db
+        .query("SELECT toStartOfMinute(ts), s2, count() FROM gb_mem_ms GROUP BY toStartOfMinute(ts), s2")
+        .expect("low-cardinality multi-segment GROUP BY control must succeed");
+    assert!(!ctrl.rows.is_empty());
+
+    // Multi-segment K5 with 2 Ints (including EXTRACT(MINUTE FROM ts)) + 2 DictStrs hits
+    // `execute_multi_seg_shape_d_multi_int_str` (FlatMultiIntStrCountMap + shard merges) directly!
+    let k5_ms_err = db
+        .query(
+            "SELECT k1, EXTRACT(MINUTE FROM ts), s1, s2, count() FROM gb_mem_ms \
+             GROUP BY k1, EXTRACT(MINUTE FROM ts), s1, s2 ORDER BY count() DESC LIMIT 10",
+        )
+        .expect_err("multi-segment DictStr+Int K5 GROUP BY must fail with memory budget error");
+    assert!(
+        matches!(k5_ms_err, trajectdb::error::DbError::ResourceExhausted(_)),
+        "expected ResourceExhausted on multi-segment K5 path, got {k5_ms_err:?}"
+    );
+
+    // Multi-segment K5 with 2 Ints + 1 DictStr (`fast_int_dict_spec` / radix path) and large LIMIT:
+    let k5_ms_1str_err = db
+        .query(
+            "SELECT k1, EXTRACT(MINUTE FROM ts), s1, count() FROM gb_mem_ms \
+             GROUP BY k1, EXTRACT(MINUTE FROM ts), s1 ORDER BY count() DESC LIMIT 100000",
+        )
+        .expect_err("multi-segment 2-Int + 1-DictStr K5 GROUP BY must fail with memory budget error");
+    assert!(
+        matches!(k5_ms_1str_err, trajectdb::error::DbError::ResourceExhausted(_)),
+        "expected ResourceExhausted on multi-segment 2-Int+1-DictStr K5 path, got {k5_ms_1str_err:?}"
     );
 
     drop(db);

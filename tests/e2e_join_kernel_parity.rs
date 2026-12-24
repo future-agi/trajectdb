@@ -776,6 +776,36 @@ fn left_join_count_right_low_cardinality_nullable_skips_nulls() {
         );
     }
 
+    // Level-2 vs level-3 determinism check on flushed segments:
+    // At level 2, prior-release behavior treated LowCardinality(Nullable(String)) as non-nullable
+    // inside `compute_ctseg_left_join_key_counts`; at level 3, NULLs are skipped.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2_lc = run(
+            &db,
+            "SELECT u_lc.id, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id ORDER BY u_lc.id",
+            None,
+        );
+        assert_rows(
+            &l2_lc,
+            &[vec![i(1), i(1)], vec![i(2), i(2)], vec![i(3), i(0)]],
+            "level-2 LEFT JOIN COUNT(LowCardinality(Nullable(String))) preserves v1.13.2",
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let l3_lc = run(
+            &db,
+            "SELECT u_lc.id, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id ORDER BY u_lc.id",
+            None,
+        );
+        assert_rows(
+            &l3_lc,
+            &[vec![i(1), i(0)], vec![i(2), i(1)], vec![i(3), i(0)]],
+            "level-3 LEFT JOIN COUNT(LowCardinality(Nullable(String))) skips NULLs",
+        );
+    }
+
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }

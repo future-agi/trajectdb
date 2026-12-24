@@ -1454,6 +1454,129 @@ fn custom_table_from_column_alias_where_projection_and_topk() {
         );
     }
 
+    // Type-swapped schema (`prepare_numeric_predicates`), JOIN column aliases, BM25 Top-K,
+    // and live SQL VIEW semi-join pushdown must all respect FROM/JOIN column aliases.
+    db.query("CREATE TABLE t_swp (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t_swp VALUES (1, 'alpha'), (2, 'beta')")
+        .unwrap();
+    db.query("CREATE TABLE t_rhs (k Int64, v Int64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO t_rhs VALUES (10, 100), (20, 200)")
+        .unwrap();
+    db.custom_tables().flush_table("t_swp").unwrap();
+    db.custom_tables().flush_table("t_rhs").unwrap();
+
+    // Swapping `(id Int64, label String)` to `(label, id)` must filter string `'alpha'` on alias
+    // `id` (physical `label`) and numeric `2` on alias `label` (physical `id`).
+    let swp_rows = db
+        .query("SELECT label, id FROM t_swp AS s(label, id) WHERE label = 2")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        swp_rows,
+        vec![vec![JsonValue::Int(2), JsonValue::String("beta".into())]]
+    );
+
+    // INNER JOIN + aggregation with swapped left column aliases and swapped right column aliases.
+    let ij_rows = db
+        .query(
+            "SELECT x.b, SUM(r.k) FROM t_alias AS x(b, a) \
+             INNER JOIN t_rhs AS r(v, k) ON x.b = r.v \
+             GROUP BY x.b ORDER BY x.b",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(ij_rows, vec![vec![JsonValue::Int(10), JsonValue::Int(100)]]);
+
+    // LEFT JOIN + COUNT with swapped right column aliases.
+    let lj_rows = db
+        .query(
+            "SELECT x.b, COUNT(r.k) FROM t_alias AS x(b, a) \
+             LEFT JOIN t_rhs AS r(v, k) ON x.b = r.v \
+             GROUP BY x.b ORDER BY x.b",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        lj_rows,
+        vec![
+            vec![JsonValue::Int(5), JsonValue::Int(0)],
+            vec![JsonValue::Int(10), JsonValue::Int(1)],
+        ]
+    );
+
+    // COUNT(DISTINCT ...) semi-join with swapped column aliases.
+    let dj_rows = db
+        .query(
+            "SELECT COUNT(DISTINCT x.b) FROM t_alias AS x(b, a) \
+             INNER JOIN t_rhs AS r(v, k) ON x.b = r.v",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(dj_rows, vec![vec![JsonValue::Int(1)]]);
+
+    // BM25 Top-K fast path with swapped `(id, label)` aliases must score aliased `id` (physical
+    // `label`), not physical `id`.
+    let bm25_rows = db
+        .query(
+            "SELECT label, id FROM t_swp AS s(label, id) \
+             ORDER BY BM25_SCORE(id, 'alpha') DESC LIMIT 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        bm25_rows,
+        vec![vec![JsonValue::Int(1), JsonValue::String("alpha".into())]]
+    );
+
+    // Live SQL VIEW semi-join pushdown must not push physical column `b` when FROM aliases swap
+    // `(a, b)` to `(b, a)`.
+    db.query("CREATE VIEW v_rhs_live AS SELECT k AS r_key, v AS r_val FROM t_rhs")
+        .unwrap();
+    let lv_rows = db
+        .query(
+            "SELECT x.b, x.a, v.r_val FROM t_alias AS x(b, a) \
+             INNER JOIN v_rhs_live AS v ON x.b = v.r_key \
+             WHERE v.r_val = 100",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        lv_rows,
+        vec![vec![
+            JsonValue::Int(10),
+            JsonValue::Int(20),
+            JsonValue::Int(100),
+        ]]
+    );
+
+    // Level-2 vs level-3 determinism check for FROM column aliases.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2_proj = db
+            .query("SELECT b FROM t_alias AS x(b, a) ORDER BY b")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l2_proj,
+            vec![vec![JsonValue::Null], vec![JsonValue::Null]],
+            "level-2 apply must preserve pre-level-3 projection behavior"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let l3_proj = db
+            .query("SELECT b FROM t_alias AS x(b, a) ORDER BY b")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l3_proj,
+            vec![vec![JsonValue::Int(5)], vec![JsonValue::Int(10)]],
+            "level-3 apply must match direct query for swapped FROM column aliases"
+        );
+    }
+
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1471,14 +1594,16 @@ fn variant_column_selects_exact_fit_member_before_first_kind() {
             y Variant(UInt64, Int64), \
             z Variant(Array(UInt8), Array(Int64)), \
             f Variant(Float32, Float64), \
-            s Variant(FixedString(4), String)\
+            s Variant(FixedString(4), String), \
+            m Variant(Map(Int64, UInt8), Map(Int64, Int64)), \
+            mb Variant(Map(Bool, UInt8), Map(Bool, Int64))\
         ) ENGINE = MergeTree ORDER BY id",
     )
     .unwrap();
     db.query(
         "INSERT INTO v_fit VALUES \
-         (1, 300, -5, [300], 1.1, 'hello world'), \
-         (2, 42, 7, [10], 1.5, 'ok')",
+         (1, 300, -5, [300], 1.1, 'hello world', map('1', 300), map('true', 300)), \
+         (2, 42, 7, [10], 1.5, 'ok', map('1', 10), map('false', 7))",
     )
     .unwrap();
 
@@ -1487,7 +1612,7 @@ fn variant_column_selects_exact_fit_member_before_first_kind() {
             db.custom_tables().flush_table("v_fit").unwrap();
         }
         let rows = db
-            .query("SELECT id, x, y, z, f, s FROM v_fit ORDER BY id")
+            .query("SELECT id, x, y, z, f, s, m, mb FROM v_fit ORDER BY id")
             .unwrap()
             .rows;
         assert_eq!(rows.len(), 2, "{phase}: row count");
@@ -1506,6 +1631,20 @@ fn variant_column_selects_exact_fit_member_before_first_kind() {
             JsonValue::String("hello world".into()),
             "{phase}: s Variant(FixedString(4), String)"
         );
+        let mut exp_m1 = std::collections::BTreeMap::new();
+        exp_m1.insert("1".to_string(), JsonValue::Int(300));
+        assert_eq!(
+            rows[0][6],
+            JsonValue::Object(exp_m1),
+            "{phase}: m Variant(Map(Int64, UInt8), Map(Int64, Int64))"
+        );
+        let mut exp_mb1 = std::collections::BTreeMap::new();
+        exp_mb1.insert("true".to_string(), JsonValue::Int(300));
+        assert_eq!(
+            rows[0][7],
+            JsonValue::Object(exp_mb1),
+            "{phase}: mb Variant(Map(Bool, UInt8), Map(Bool, Int64))"
+        );
 
         // Positive control: Row 2 fits the first member of every Variant cleanly.
         assert_eq!(rows[1][1], JsonValue::Int(42), "{phase}: control x");
@@ -1518,6 +1657,36 @@ fn variant_column_selects_exact_fit_member_before_first_kind() {
         assert_eq!(rows[1][4], JsonValue::Float(1.5), "{phase}: control f");
         assert_eq!(rows[1][5], JsonValue::String("ok".into()), "{phase}: control s");
     }
+
+    // Level-2 vs level-3 determinism check: level 2 keeps prior-release declared-order clamping,
+    // while level 3 selects exact-fit members losslessly.
+    db.query(
+        "CREATE TABLE v_fit_lvl (id Int64, x Variant(UInt8, Int64), y Variant(UInt64, Int64)) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        db.query("INSERT INTO v_fit_lvl VALUES (1, 300, -5)").unwrap();
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        db.query("INSERT INTO v_fit_lvl VALUES (2, 300, -5)").unwrap();
+    }
+    let lvl_rows = db
+        .query("SELECT id, x, y FROM v_fit_lvl ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        lvl_rows[0],
+        vec![JsonValue::Int(1), JsonValue::Int(255), JsonValue::Int(0)],
+        "level-2 apply must preserve prior-release declared-order clamping"
+    );
+    assert_eq!(
+        lvl_rows[1],
+        vec![JsonValue::Int(2), JsonValue::Int(300), JsonValue::Int(-5)],
+        "level-3 apply must preserve exact-fit Variant dispatch"
+    );
 
     drop(db);
     let _ = fs::remove_dir_all(&dir);

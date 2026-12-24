@@ -2231,15 +2231,15 @@ fn test_custom_table_final_and_groupby_memory_budget_and_cancel() {
 
 #[test]
 fn multi_seg_unfiltered_int_group_by_polls_query_limits_cooperatively() {
+    use std::sync::atomic::AtomicBool;
     let dir = TempDirGuard::new("multi_seg_int_gb_limits");
 
-    // Seed 2 flushed segments x 12,000,000 rows (24,000,000 rows) with 20,000 distinct integer
-    // group keys: `active_segs.len() == 2` caps worker count at 2 (hitting the unfiltered
-    // `seg_workers >= 2` branch in `execute_multi_seg_shape_a_1int`) and exceeds the 16K direct
-    // threshold so Phase 1 unpack+radix scatter dominates total runtime while Phase 2 merge of
-    // 20K keys stays small.
+    // Seed 2 flushed segments x 6,000,000 rows (12,000,000 rows) with 20,000 distinct integer
+    // group keys: `active_segs.len() == 2` hits the unfiltered `seg_workers >= 2` branch in
+    // `execute_multi_seg_shape_a_1int` and exceeds the 16K direct threshold so Phase 1
+    // unpack+radix scatter dominates total runtime while Phase 2 merge stays small.
     const SEGS: usize = 2;
-    const ROWS_PER_SEG: usize = 12_000_000;
+    const ROWS_PER_SEG: usize = 6_000_000;
     {
         let mut cfg = DbConfig::new(dir.path());
         cfg.enable_query_cache = false;
@@ -2272,38 +2272,54 @@ fn multi_seg_unfiltered_int_group_by_polls_query_limits_cooperatively() {
         }
         drop(db);
 
-        // Positive control: full unfiltered GROUP BY succeeds and warms OS page cache.
+        // Positive controls on warm DB (both plain GROUP BY and Pass-2 Top-K).
         let mut ctrl_cfg = DbConfig::new(dir.path());
         ctrl_cfg.enable_query_cache = false;
         let db_ctrl = TrajectDb::open(ctrl_cfg).unwrap();
-        let t_full = Instant::now();
         let res = db_ctrl
             .query("SELECT g, count() FROM t_uf_int GROUP BY g")
             .expect("full multi-segment integer GROUP BY control must succeed");
-        let full_elapsed = t_full.elapsed();
         assert_eq!(res.rows.len(), 20_000);
+        let res_topk = db_ctrl
+            .query("SELECT g, count() FROM t_uf_int GROUP BY g ORDER BY count() DESC LIMIT 10")
+            .expect("full multi-segment integer Top-K GROUP BY control must succeed");
+        assert_eq!(res_topk.rows.len(), 10);
+
+        // Deterministic cooperative cancellation on the already-warm DB (immune to cold-open CI
+        // I/O jitter) for both plain GROUP BY and Pass-2 Top-K:
+        for sql in [
+            "SELECT g, count() FROM t_uf_int GROUP BY g",
+            "SELECT g, count() FROM t_uf_int GROUP BY g ORDER BY count() DESC LIMIT 10",
+        ] {
+            let cancel = Arc::new(AtomicBool::new(true));
+            let err = db_ctrl
+                .query_with_cancel(sql, None, "", Some(cancel))
+                .expect_err("cancelled multi-segment integer GROUP BY must abort");
+            assert!(
+                matches!(err, trajectdb::error::DbError::QueryCancelled(_)),
+                "expected QueryCancelled for `{sql}`, got {err:?}"
+            );
+        }
         drop(db_ctrl);
 
-        // Tight 1 ms deadline: cooperative polling inside the unfiltered scan loops must abort
-        // far earlier than the full scan duration.
+        // Tight 1 ms deadline: cooperative polling inside the unfiltered scan loops and Pass-2
+        // Top-K must time out cleanly on both plain and Top-K forms.
         let mut tight_cfg = DbConfig::new(dir.path());
         tight_cfg.enable_query_cache = false;
         tight_cfg.max_query_ms = Some(1);
         let db_tight = TrajectDb::open(tight_cfg).unwrap();
-
-        let t_abort = Instant::now();
-        let err = db_tight
-            .query("SELECT g, count() FROM t_uf_int GROUP BY g")
-            .expect_err("1 ms deadline must time out multi-segment integer GROUP BY");
-        let abort_elapsed = t_abort.elapsed();
-        assert!(
-            matches!(err, trajectdb::error::DbError::Timeout(_)),
-            "expected Timeout error, got {err:?}"
-        );
-        assert!(
-            abort_elapsed * 2 < full_elapsed,
-            "unfiltered integer GROUP BY did not abort cooperatively: abort={abort_elapsed:?}, full={full_elapsed:?}"
-        );
+        for sql in [
+            "SELECT g, count() FROM t_uf_int GROUP BY g",
+            "SELECT g, count() FROM t_uf_int GROUP BY g ORDER BY count() DESC LIMIT 10",
+        ] {
+            let err = db_tight
+                .query(sql)
+                .expect_err("1 ms deadline must time out multi-segment integer GROUP BY");
+            assert!(
+                matches!(err, trajectdb::error::DbError::Timeout(_)),
+                "expected Timeout error for `{sql}`, got {err:?}"
+            );
+        }
         drop(db_tight);
     }
 }

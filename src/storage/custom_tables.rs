@@ -7426,6 +7426,7 @@ impl FlatMultiIntStrCountMap {
 
     /// Merge all groups from `other` into `self`, copying only newly inserted string slices.
     /// Returns `false` iff the 4 GiB per-partition arena offset guard would be exceeded.
+    #[cfg(test)]
     fn try_merge_from_ref(&mut self, other: &Self) -> bool {
         if self.n_ints != other.n_ints || self.n_strs != other.n_strs {
             return false;
@@ -7584,11 +7585,13 @@ impl FastTsScale {
         if force_raw_ns {
             return Self::RawNs;
         }
+        let legacy_col_prec =
+            crate::cluster::apply_level::legacy_columnar_temporal_precision_active();
         match CtTemporalKind::from_col_type_for_apply(ct) {
             CtTemporalKind::DateTimePrec(p) if p >= 7 => Self::RawNs,
             CtTemporalKind::DateTimePrec(p) => Self::Prec(p),
-            CtTemporalKind::DateDays => Self::DateDays,
-            CtTemporalKind::None => Self::Auto,
+            CtTemporalKind::DateDays if !legacy_col_prec => Self::DateDays,
+            CtTemporalKind::None | CtTemporalKind::DateDays => Self::Auto,
         }
     }
 
@@ -7734,6 +7737,8 @@ fn epoch_i64_to_hour_of_day(v: i64) -> i64 {
 
 #[inline]
 fn timestamp_bytes_to_hour_of_day(b: &[u8], scale: FastTsScale) -> Option<i64> {
+    let legacy_col_prec =
+        crate::cluster::apply_level::legacy_columnar_temporal_precision_active();
     if b.len() >= 19
         && b[4] == b'-'
         && b[7] == b'-'
@@ -7742,6 +7747,7 @@ fn timestamp_bytes_to_hour_of_day(b: &[u8], scale: FastTsScale) -> Option<i64> {
         && b[16] == b':'
         && b[11].is_ascii_digit()
         && b[12].is_ascii_digit()
+        && (legacy_col_prec || is_valid_utc_sec_tail(&b[17..]))
     {
         let h = ((b[11] - b'0') as i64) * 10 + ((b[12] - b'0') as i64);
         if (0..=23).contains(&h) {
@@ -7750,7 +7756,19 @@ fn timestamp_bytes_to_hour_of_day(b: &[u8], scale: FastTsScale) -> Option<i64> {
     }
     let s = std::str::from_utf8(b).ok()?.trim();
     if let Ok(iv) = s.parse::<i64>() {
-        return Some(scale.i64_to_hour_of_day(iv));
+        return Some(if legacy_col_prec {
+            epoch_i64_to_hour_of_day(iv)
+        } else {
+            scale.i64_to_hour_of_day(iv)
+        });
+    }
+    if !legacy_col_prec {
+        if let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(s) {
+            return Some(ns.div_euclid(1_000_000_000).rem_euclid(86_400) / 3_600);
+        }
+        if let Some(ns) = parse_timestamp_str_to_i64_ns(s) {
+            return Some(ns.div_euclid(1_000_000_000).rem_euclid(86_400) / 3_600);
+        }
     }
     None
 }
@@ -9184,37 +9202,40 @@ fn dt64_effective_tick_prec(prec: u8) -> u32 {
     if prec >= 7 { 9 } else { u32::from(prec) }
 }
 
-/// Convert a finite fractional Unix-seconds float (`f.fract() != 0.0`) into signed 64-bit
-/// `DateTime64(prec)` ticks (`10^-p` s for `prec <= 6`, `10^-9` s for `prec >= 7`).
-fn f64_fractional_unix_seconds_to_dt64_ticks(f: f64, prec: u8) -> Result<i64> {
+/// Convert a finite Unix-seconds float whose integer part satisfies `|whole| < 10_000_000_000`
+/// (covering both fractional values like `1704067200.5` and exact-second floats like
+/// `1704067200.0`, while leaving raw ms/us/ns tick floats like `1704067200500.0` untouched) into
+/// signed 64-bit `DateTime64(prec)` ticks (`10^-p` s for `prec <= 6`, `10^-9` s for `prec >= 7`),
+/// rounding half away from zero to match [`parse_decimal_unix_seconds_to_dt64_ticks`].
+fn f64_unix_seconds_to_dt64_ticks(f: f64, prec: u8) -> Option<Result<i64>> {
+    if !f.is_finite() {
+        return None;
+    }
+    let whole_f = f.trunc();
+    if whole_f.abs() >= 10_000_000_000.0 {
+        return None;
+    }
     let eff_prec = dt64_effective_tick_prec(prec);
     let ticks_per_sec = 10i128.pow(eff_prec);
-    let whole_f = f.trunc();
-    if whole_f < (i64::MIN as f64) || whole_f >= 9223372036854775808.0 {
-        return Err(DbError::InvalidArgument(format!(
-            "DateTime64({prec}) fractional seconds value is outside signed 64-bit range"
-        )));
-    }
     let whole = whole_f as i128;
     let frac = f - whole_f;
-    let frac_ticks = if eff_prec == 0 {
-        0i128
-    } else {
-        (frac * (ticks_per_sec as f64)).round() as i128
-    };
-    whole
-        .checked_mul(ticks_per_sec)
-        .and_then(|w| w.checked_add(frac_ticks))
-        .and_then(|t| i64::try_from(t).ok())
-        .ok_or_else(|| {
-            DbError::InvalidArgument(format!(
-                "DateTime64({prec}) fractional seconds value is outside signed 64-bit range"
-            ))
-        })
+    let frac_ticks = (frac * (ticks_per_sec as f64)).round() as i128;
+    Some(
+        whole
+            .checked_mul(ticks_per_sec)
+            .and_then(|w| w.checked_add(frac_ticks))
+            .and_then(|t| i64::try_from(t).ok())
+            .ok_or_else(|| {
+                DbError::InvalidArgument(format!(
+                    "DateTime64({prec}) fractional seconds value is outside signed 64-bit range"
+                ))
+            }),
+    )
 }
 
 /// Parse a signed decimal Unix-seconds string (e.g. `"1704067200.5"`, `"1704067200.0"`, `"-0.5"`)
-/// whose integer part has `|whole| < 10_000_000_000` into exact `DateTime64(prec)` ticks.
+/// whose integer part has `|whole| < 10_000_000_000` into exact `DateTime64(prec)` ticks,
+/// rounding half away from zero to match [`f64_unix_seconds_to_dt64_ticks`].
 /// Returns `None` if `s` is not a decimal Unix-seconds string (e.g. ISO string, pure integer,
 /// or millisecond/microsecond magnitude decimal string).
 fn parse_decimal_unix_seconds_to_dt64_ticks(s: &str, prec: u8) -> Option<Result<i64>> {
@@ -9252,9 +9273,13 @@ fn parse_decimal_unix_seconds_to_dt64_ticks(s: &str, prec: u8) -> Option<Result<
         };
         frac_ticks = frac_ticks * 10 + d;
     }
+    let round_up = frac_bytes
+        .get(eff_prec as usize)
+        .is_some_and(|&d| d >= b'5');
     let abs_ticks = (whole_abs as i128)
         .checked_mul(ticks_per_sec)
-        .and_then(|w| w.checked_add(frac_ticks));
+        .and_then(|w| w.checked_add(frac_ticks))
+        .and_then(|w| w.checked_add(i128::from(round_up)));
     let signed_ticks = abs_ticks.and_then(|v| if neg { v.checked_neg() } else { Some(v) });
     Some(
         signed_ticks
@@ -9325,13 +9350,11 @@ fn coerce_datetime_value(val: &JsonValue, prec: u8, is_dt64: bool) -> JsonValue 
         };
     }
     if is_dt64
-        && !crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_STRICT_DATETIME64_RANGE,
-        )
+        && !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
     {
         match val {
-            JsonValue::Float(f) if f.is_finite() && f.fract() != 0.0 => {
-                if let Ok(ticks) = f64_fractional_unix_seconds_to_dt64_ticks(*f, prec) {
+            JsonValue::Float(f) => {
+                if let Some(Ok(ticks)) = f64_unix_seconds_to_dt64_ticks(*f, prec) {
                     return JsonValue::Int(ticks);
                 }
             }
@@ -9525,8 +9548,7 @@ fn variant_member_fits_exact(ty: &CustomColType, val: &JsonValue) -> bool {
         CustomColType::Json => matches!(val, JsonValue::Object(_)),
         CustomColType::Map(kty, vty) => match val {
             JsonValue::Object(map) => map.iter().all(|(k, v)| {
-                variant_member_fits_exact(kty, &JsonValue::String(k.clone()))
-                    && variant_member_fits_exact(vty, v)
+                variant_map_key_fits_exact(kty, k) && variant_member_fits_exact(vty, v)
             }),
             _ => false,
         },
@@ -9534,20 +9556,89 @@ fn variant_member_fits_exact(ty: &CustomColType, val: &JsonValue) -> bool {
     }
 }
 
-/// Select the best `Variant` member for `val`: under apply level 2+, prefer the first
-/// kind-matching member that represents `val` losslessly (range, precision/scale, length, and
-/// nested element types) before falling back to declared order. Shared by write-side
-/// `coerce_value_inner` and read-side level-2 float-string coercion so `Variant` container
+fn variant_map_key_fits_exact(kty: &CustomColType, k: &str) -> bool {
+    match kty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            variant_map_key_fits_exact(inner, k)
+        }
+        CustomColType::Dynamic | CustomColType::String => true,
+        CustomColType::FixedString(max_bytes) => k.len() <= *max_bytes,
+        CustomColType::Bool => matches!(
+            k.trim().to_ascii_lowercase().as_str(),
+            "true" | "false" | "1" | "0"
+        ),
+        CustomColType::Int8 => k.trim().parse::<i8>().is_ok(),
+        CustomColType::Int16 => k.trim().parse::<i16>().is_ok(),
+        CustomColType::Int32 => k.trim().parse::<i32>().is_ok(),
+        CustomColType::Int64 => k.trim().parse::<i64>().is_ok(),
+        CustomColType::Int128 => k.trim().parse::<i128>().is_ok(),
+        CustomColType::UInt8 => k.trim().parse::<u8>().is_ok(),
+        CustomColType::UInt16 => k.trim().parse::<u16>().is_ok(),
+        CustomColType::UInt32 => k.trim().parse::<u32>().is_ok(),
+        CustomColType::UInt64 => k.trim().parse::<u64>().is_ok(),
+        CustomColType::UInt128 => k.trim().parse::<u128>().is_ok(),
+        CustomColType::Float32 => k
+            .trim()
+            .parse::<f64>()
+            .is_ok_and(|f| f.is_nan() || ((f as f32) as f64) == f),
+        CustomColType::Float64 => k.trim().parse::<f64>().is_ok(),
+        CustomColType::Decimal { precision, scale } => k.trim().parse::<f64>().is_ok_and(|f| {
+            variant_member_fits_exact(
+                &CustomColType::Decimal {
+                    precision: *precision,
+                    scale: *scale,
+                },
+                &JsonValue::Float(f),
+            )
+        }),
+        _ => false,
+    }
+}
+
+#[inline]
+fn variant_member_matches_kind_legacy(ty: &CustomColType, val: &JsonValue) -> bool {
+    matches!(
+        (ty, val),
+        (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
+            | (CustomColType::Bool, JsonValue::Bool(_))
+            | (
+                CustomColType::Int8
+                    | CustomColType::Int16
+                    | CustomColType::Int32
+                    | CustomColType::Int64
+                    | CustomColType::UInt8
+                    | CustomColType::UInt16
+                    | CustomColType::UInt32
+                    | CustomColType::UInt64,
+                JsonValue::Int(_),
+            )
+            | (
+                CustomColType::Float32
+                    | CustomColType::Float64
+                    | CustomColType::Decimal { .. },
+                JsonValue::Float(_),
+            )
+            | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
+            | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_))
+    )
+}
+
+/// Select the best `Variant` member for `val`: under apply level 3+, prefer the first
+/// kind-matching member that represents `val` losslessly (range, precision/scale, length,
+/// parseable map keys, and nested element types) before falling back to declared order. Shared by
+/// write-side `coerce_value_inner` and read-side float-string coercion so `Variant` container
 /// dispatch cannot diverge between memtables, predicates, and segments.
 #[inline]
 fn variant_matching_member<'a>(
     types: &'a [CustomColType],
     val: &JsonValue,
 ) -> Option<&'a CustomColType> {
-    if !crate::cluster::apply_level::legacy_relational_type_coercion_active()
-        && let Some(exact) = types
-            .iter()
-            .find(|ty| variant_member_matches_kind(ty, val) && variant_member_fits_exact(ty, val))
+    if crate::cluster::apply_level::legacy_variant_exact_fit_dispatch_active() {
+        return types.iter().find(|ty| variant_member_matches_kind_legacy(ty, val));
+    }
+    if let Some(exact) = types
+        .iter()
+        .find(|ty| variant_member_matches_kind(ty, val) && variant_member_fits_exact(ty, val))
     {
         return Some(exact);
     }
@@ -12498,9 +12589,7 @@ impl CustomColDef {
         }
         match ty {
             CustomColType::DateTime64(prec) | CustomColType::DateTime64Tz(prec, _) => {
-                if !crate::cluster::apply_level::replicated_apply_below(
-                    crate::cluster::apply_level::LEVEL_STRICT_DATETIME64_RANGE,
-                ) {
+                if !crate::cluster::apply_level::legacy_strict_datetime64_range_active() {
                     validate_datetime64_value(&self.name, *prec, value)?;
                 }
                 return Ok(self.col_type.coerce_write_value(value));
@@ -12594,8 +12683,10 @@ fn validate_datetime64_value(col_name: &str, prec: u8, value: &JsonValue) -> Res
                     "column '{col_name}' DateTime64({prec}) numeric value is outside signed 64-bit range"
                 )));
             }
-            if f.fract() != 0.0 {
-                f64_fractional_unix_seconds_to_dt64_ticks(*f, prec).map_err(|_| {
+            if !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+                && let Some(res) = f64_unix_seconds_to_dt64_ticks(*f, prec)
+            {
+                res.map_err(|_| {
                     DbError::InvalidArgument(format!(
                         "column '{col_name}' DateTime64({prec}) fractional seconds value is outside signed 64-bit range"
                     ))
@@ -12608,7 +12699,9 @@ fn validate_datetime64_value(col_name: &str, prec: u8, value: &JsonValue) -> Res
             if t.is_empty() {
                 return Ok(());
             }
-            if let Some(res) = parse_decimal_unix_seconds_to_dt64_ticks(t, prec) {
+            if !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+                && let Some(res) = parse_decimal_unix_seconds_to_dt64_ticks(t, prec)
+            {
                 res.map_err(|_| {
                     DbError::InvalidArgument(format!(
                         "column '{col_name}' DateTime64({prec}) value '{t}' exceeds signed 64-bit range"
@@ -61773,7 +61866,9 @@ impl CtTemporalKind {
         {
             return self.i64_to_ns_u64_exact(i);
         }
-        if let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(t) {
+        if !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+            && let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(t)
+        {
             return u64::try_from(ns).ok();
         }
         crate::query::executor::parse_iso_str_to_unix_ns_signed(t)
@@ -61824,7 +61919,9 @@ impl CtTemporalKind {
         {
             return self.i64_to_ns_signed(i);
         }
-        if let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(t) {
+        if !crate::cluster::apply_level::legacy_datetime64_fractional_seconds_active()
+            && let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(t)
+        {
             return Some(ns);
         }
         crate::query::executor::parse_iso_str_to_unix_ns_signed(t)
@@ -79665,14 +79762,12 @@ fn multi_int_str_to_canon_key(
     out
 }
 
-#[allow(clippy::type_complexity)]
-fn finalize_multi_int_str_maps(
-    merged_maps: &[FlatMultiIntStrCountMap],
-    key_order: &[(bool, u8)],
+#[inline]
+fn multi_int_str_uses_bounded_topk(
     top_k: Option<&CtAggTopK>,
-) -> Vec<(Vec<JsonValue>, Vec<JsonValue>)> {
-    type OwnedEntry = ([i64; 3], Option<Vec<u8>>, Option<Vec<u8>>, u8, u64);
-    let topk_spec = top_k.filter(|tk| {
+    key_order: &[(bool, u8)],
+) -> bool {
+    top_k.is_some_and(|tk| {
         tk.limit >= 1
             && tk.limit <= 65_536
             && !tk.order_by.is_empty()
@@ -79683,7 +79778,17 @@ fn finalize_multi_int_str_maps(
                     ok.index == 0
                 }
             })
-    });
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn finalize_multi_int_str_maps(
+    merged_maps: &[FlatMultiIntStrCountMap],
+    key_order: &[(bool, u8)],
+    top_k: Option<&CtAggTopK>,
+) -> Vec<(Vec<JsonValue>, Vec<JsonValue>)> {
+    type OwnedEntry = ([i64; 3], Option<Vec<u8>>, Option<Vec<u8>>, u8, u64);
+    let topk_spec = top_k.filter(|_| multi_int_str_uses_bounded_topk(top_k, key_order));
     if let Some(tk) = topk_spec {
         let k_lim = tk.limit;
         let order_by = &tk.order_by;
@@ -92523,7 +92628,11 @@ fn timestamp_bytes_to_minute_ns(
     let s = std::str::from_utf8(b).ok()?;
     let trimmed = s.trim();
     if let Ok(i) = trimmed.parse::<i64>() {
-        let ns = scale.i64_to_ns(i);
+        let ns = if crate::cluster::apply_level::legacy_columnar_temporal_precision_active() {
+            epoch_i64_to_i64_ns(i)
+        } else {
+            scale.i64_to_ns(i)
+        };
         return ns
             .div_euclid(NANOS_PER_MINUTE)
             .checked_mul(NANOS_PER_MINUTE);
@@ -95070,7 +95179,7 @@ fn execute_segment_time_bucket_agg(
 
             if !merge_ov.load(AtomicOrdering::Relaxed) {
                 if finalize_direct {
-                    if top_k.is_none() {
+                    if !multi_int_str_uses_bounded_topk(top_k, &key_order) {
                         let total_groups: usize = merged_maps.iter().map(|m| m.len).sum();
                         let total_arena: usize =
                             merged_maps.iter().map(|m| m.arena.len()).sum();
@@ -106219,6 +106328,7 @@ fn execute_multi_seg_shape_a_1int(
                 cmp_1int_topk(a, b, order_by)
             };
             loop {
+                crate::query::executor::check_active_query_limits()?;
                 let p = next_p_ref.fetch_add(1, AtomicOrdering::Relaxed);
                 if p >= num_parts {
                     break;
@@ -106230,7 +106340,10 @@ fn execute_multi_seg_shape_a_1int(
                 let part_items: usize = chunks.iter().map(IntRunChunk::len).sum();
                 map.reset_for_est(adaptive_part_est(part_items, seen_rows, seen_groups));
                 for chunk in chunks {
-                    for (&k, &c) in chunk.keys.iter().zip(chunk.cnts.iter()) {
+                    for (ci, (&k, &c)) in chunk.keys.iter().zip(chunk.cnts.iter()).enumerate() {
+                        if (ci & 1023) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
                         map.add(k, c as u64);
                     }
                 }
@@ -121896,6 +122009,13 @@ fn execute_multi_seg_shape_d_multi_int_str(
     let shards: Vec<Mutex<FlatMultiIntStrCountMap>> = (0..MULTI_SEG_SHARDS)
         .map(|_| Mutex::new(FlatMultiIntStrCountMap::with_capacity(2048, 32768, n_ints, n_strs)))
         .collect();
+    let multi_k5_mem = CtAtomicMemGuard::current();
+    let multi_k5_mem_ref = &multi_k5_mem;
+    let shards_init_bytes: usize = shards
+        .iter()
+        .map(|m| m.lock().unwrap().mem_bytes())
+        .sum();
+    multi_k5_mem.reserve(shards_init_bytes)?;
     let pgm_skipped = AtomicU64::new(0);
     let fallback = AtomicBool::new(false);
     let next_seg = AtomicUsize::new(0);
@@ -122089,15 +122209,13 @@ fn execute_multi_seg_shape_d_multi_int_str(
             let parsed_ref = parsed.as_slice();
             let ft_ref = flat_tiles.as_slice();
             let next_ft_ref = &next_ft;
-            let flat_k5_mem = CtAtomicMemGuard::current();
-            let flat_k5_mem_ref = &flat_k5_mem;
             let _ = run_ct_workers(workers, |wid| {
                 let mut local_maps: Vec<FlatMultiIntStrCountMap> = (0..MULTI_SEG_SHARDS)
                     .map(|_| FlatMultiIntStrCountMap::with_capacity(128, 4096, n_ints, n_strs))
                     .collect();
                 let init_bytes: usize =
                     local_maps.iter().map(FlatMultiIntStrCountMap::mem_bytes).sum();
-                flat_k5_mem_ref.reserve(init_bytes)?;
+                multi_k5_mem_ref.reserve(init_bytes)?;
                 let mut mask_buf = Vec::new();
                 let mut sel_buf = Vec::new();
                 let mut scratch0 = Vec::new();
@@ -122115,7 +122233,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
                 let mut last_seg: Option<usize> = None;
 
                 loop {
-                    if fb_ref.load(AtomicOrdering::Relaxed) {
+                    if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
                         return Ok(());
                     }
                     let pos = next_ft_ref.fetch_add(1, AtomicOrdering::Relaxed);
@@ -122156,6 +122274,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                             let no_int_nulls = nbm0.is_none() && nbm1.is_none();
                             let mut row = r_lo;
                             while row < r_hi {
+                                if multi_k5_mem_ref.is_failed() {
+                                    return Ok(());
+                                }
                                 let take = (r_hi - row).min(128);
                                 views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
                                 if let Some((iv1, _)) = i1_spec {
@@ -122188,9 +122309,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                             ints, n_ints, s0_h, nulls,
                                         );
                                         let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                        if !local_maps[p]
-                                            .try_add_key(ints, s0, &[], nulls, h, 1)
-                                        {
+                                        if !local_maps[p].try_add_key_with_mem(
+                                            ints,
+                                            s0,
+                                            &[],
+                                            nulls,
+                                            h,
+                                            1,
+                                            multi_k5_mem_ref,
+                                        )? {
                                             fb_ref.store(true, AtomicOrdering::Relaxed);
                                             return Ok(());
                                         }
@@ -122237,9 +122364,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                             ints, n_ints, s0_h, nulls,
                                         );
                                         let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                        if !local_maps[p]
-                                            .try_add_key(ints, s0, &[], nulls, h, 1)
-                                        {
+                                        if !local_maps[p].try_add_key_with_mem(
+                                            ints,
+                                            s0,
+                                            &[],
+                                            nulls,
+                                            h,
+                                            1,
+                                            multi_k5_mem_ref,
+                                        )? {
                                             fb_ref.store(true, AtomicOrdering::Relaxed);
                                             return Ok(());
                                         }
@@ -122261,7 +122394,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                             &mut sel_buf,
                             &mut str_cursors,
                             |row, _| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
+                                if fb_ref.load(AtomicOrdering::Relaxed)
+                                    || multi_k5_mem_ref.is_failed()
+                                {
                                     return Ok(());
                                 }
                                 let mut nulls = 0u8;
@@ -122302,7 +122437,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                     ints, n_ints, s0_h, nulls,
                                 );
                                 let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                if !local_maps[p].try_add_key(ints, s0, &[], nulls, h, 1) {
+                                if !local_maps[p].try_add_key_with_mem(
+                                    ints,
+                                    s0,
+                                    &[],
+                                    nulls,
+                                    h,
+                                    1,
+                                    multi_k5_mem_ref,
+                                )? {
                                     fb_ref.store(true, AtomicOrdering::Relaxed);
                                 }
                                 Ok(())
@@ -122326,7 +122469,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                         &mut sel_buf,
                         &mut str_cursors,
                         |row, curs| {
-                            if fb_ref.load(AtomicOrdering::Relaxed) {
+                            if fb_ref.load(AtomicOrdering::Relaxed)
+                                || multi_k5_mem_ref.is_failed()
+                            {
                                 return Ok(());
                             }
                             if !eval_multi_int_str_row_into_map(
@@ -122344,7 +122489,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                 &mut s0_buf,
                                 &mut local_maps,
                                 MULTI_SEG_SHARD_MASK,
-                                flat_k5_mem_ref,
+                                multi_k5_mem_ref,
                             )? {
                                 fb_ref.store(true, AtomicOrdering::Relaxed);
                             }
@@ -122352,24 +122497,32 @@ fn execute_multi_seg_shape_d_multi_int_str(
                         },
                     )?;
                 }
-                if fb_ref.load(AtomicOrdering::Relaxed) {
-                    return Ok(());
+                if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
+                    return multi_k5_mem_ref.check();
                 }
+                let mut local_maps_opt: Vec<Option<FlatMultiIntStrCountMap>> =
+                    local_maps.into_iter().map(Some).collect();
                 let off = (wid * 7) & MULTI_SEG_SHARD_MASK;
                 for k in 0..MULTI_SEG_SHARDS {
                     let p = (k + off) & MULTI_SEG_SHARD_MASK;
-                    if !local_maps[p].is_empty()
-                        && !shards_ref[p]
-                            .lock()
-                            .unwrap()
-                            .try_merge_from_ref(&local_maps[p])
+                    let m = local_maps_opt[p].take().unwrap();
+                    if m.is_empty() {
+                        let b = m.mem_bytes();
+                        drop(m);
+                        multi_k5_mem_ref.release(b);
+                    } else if !shards_ref[p]
+                        .lock()
+                        .unwrap()
+                        .try_merge_from_with_mem(m, multi_k5_mem_ref)?
                     {
                         fb_ref.store(true, AtomicOrdering::Relaxed);
                         return Ok(());
                     }
                 }
+                multi_k5_mem_ref.check()?;
                 Ok(())
             })?;
+            multi_k5_mem.check()?;
         }
     } else {
     if let Some(res) = try_execute_multi_seg_shape_d_dict_codes(
@@ -122393,10 +122546,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
         let mut worker_local_maps: Vec<FlatMultiIntStrCountMap> = (0..MULTI_SEG_SHARDS)
             .map(|_| FlatMultiIntStrCountMap::with_capacity(128, 4096, n_ints, n_strs))
             .collect();
+        let w_init_bytes: usize = worker_local_maps
+            .iter()
+            .map(FlatMultiIntStrCountMap::mem_bytes)
+            .sum();
+        multi_k5_mem_ref.reserve(w_init_bytes)?;
         let mut local_sk = 0u64;
         loop {
-            if fb_ref.load(AtomicOrdering::Relaxed) {
-                return Ok(());
+            if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
+                return multi_k5_mem_ref.check();
             }
             let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
             if idx >= active_segs.len() {
@@ -122528,7 +122686,6 @@ fn execute_multi_seg_shape_d_multi_int_str(
             };
             let dict_hashes_ref = dict_hashes.as_slice();
             let dense_unfiltered = sels_ref.is_none() && pred_ref.is_empty();
-            let seg_k5_mem = CtAtomicMemGuard::current();
 
             let scan_shape_d =
                 |local_maps: &mut [FlatMultiIntStrCountMap]| -> Result<()> {
@@ -122552,8 +122709,8 @@ fn execute_multi_seg_shape_d_multi_int_str(
                         .collect();
 
                     loop {
-                        if fb_ref.load(AtomicOrdering::Relaxed) {
-                            return Ok(());
+                        if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
+                            return multi_k5_mem_ref.check();
                         }
                         let t = next_t.fetch_add(1, AtomicOrdering::Relaxed);
                         if t >= tile_end {
@@ -122574,6 +122731,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                 let no_int_nulls = nbm0.is_none() && nbm1.is_none();
                                 let mut row = r_lo;
                                 while row < r_hi {
+                                    if multi_k5_mem_ref.is_failed() {
+                                        return multi_k5_mem_ref.check();
+                                    }
                                     let take = (r_hi - row).min(128);
                                     views_ref[iv0].unpack_i64_range(row, take, &mut i0_buf[..take]);
                                     if let Some((iv1, _)) = i1_spec {
@@ -122609,9 +122769,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                                 ints, n_ints, s0_h, nulls,
                                             );
                                             let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                            if !local_maps[p]
-                                                .try_add_key(ints, s0, &[], nulls, h, 1)
-                                            {
+                                            if !local_maps[p].try_add_key_with_mem(
+                                                ints,
+                                                s0,
+                                                &[],
+                                                nulls,
+                                                h,
+                                                1,
+                                                multi_k5_mem_ref,
+                                            )? {
                                                 fb_ref.store(true, AtomicOrdering::Relaxed);
                                                 return Ok(());
                                             }
@@ -122658,9 +122824,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                                 ints, n_ints, s0_h, nulls,
                                             );
                                             let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                            if !local_maps[p]
-                                                .try_add_key(ints, s0, &[], nulls, h, 1)
-                                            {
+                                            if !local_maps[p].try_add_key_with_mem(
+                                                ints,
+                                                s0,
+                                                &[],
+                                                nulls,
+                                                h,
+                                                1,
+                                                multi_k5_mem_ref,
+                                            )? {
                                                 fb_ref.store(true, AtomicOrdering::Relaxed);
                                                 return Ok(());
                                             }
@@ -122682,7 +122854,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                 &mut sel_buf,
                                 &mut str_cursors,
                                 |row, _| {
-                                    if fb_ref.load(AtomicOrdering::Relaxed) {
+                                    if fb_ref.load(AtomicOrdering::Relaxed)
+                                        || multi_k5_mem_ref.is_failed()
+                                    {
                                         return Ok(());
                                     }
                                     let mut nulls = 0u8;
@@ -122724,7 +122898,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                         ints, n_ints, s0_h, nulls,
                                     );
                                     let p = ((h >> 56) as usize) & MULTI_SEG_SHARD_MASK;
-                                    if !local_maps[p].try_add_key(ints, s0, &[], nulls, h, 1) {
+                                    if !local_maps[p].try_add_key_with_mem(
+                                        ints,
+                                        s0,
+                                        &[],
+                                        nulls,
+                                        h,
+                                        1,
+                                        multi_k5_mem_ref,
+                                    )? {
                                         fb_ref.store(true, AtomicOrdering::Relaxed);
                                     }
                                     Ok(())
@@ -122744,7 +122926,9 @@ fn execute_multi_seg_shape_d_multi_int_str(
                             &mut sel_buf,
                             &mut str_cursors,
                             |row, curs| {
-                                if fb_ref.load(AtomicOrdering::Relaxed) {
+                                if fb_ref.load(AtomicOrdering::Relaxed)
+                                    || multi_k5_mem_ref.is_failed()
+                                {
                                     return Ok(());
                                 }
                                 if !eval_multi_int_str_row_into_map(
@@ -122762,7 +122946,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                     &mut s0_buf,
                                     local_maps,
                                     MULTI_SEG_SHARD_MASK,
-                                    &seg_k5_mem,
+                                    multi_k5_mem_ref,
                                 )? {
                                     fb_ref.store(true, AtomicOrdering::Relaxed);
                                 }
@@ -122780,49 +122964,67 @@ fn execute_multi_seg_shape_d_multi_int_str(
                             FlatMultiIntStrCountMap::with_capacity(256, 8192, n_ints, n_strs)
                         })
                         .collect();
+                    let t_init_bytes: usize =
+                        t_maps.iter().map(FlatMultiIntStrCountMap::mem_bytes).sum();
+                    multi_k5_mem_ref.reserve(t_init_bytes)?;
                     scan_shape_d(&mut t_maps)?;
-                    if fb_ref.load(AtomicOrdering::Relaxed) {
-                        return Ok(());
+                    if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
+                        return multi_k5_mem_ref.check();
                     }
+                    let mut t_maps_opt: Vec<Option<FlatMultiIntStrCountMap>> =
+                        t_maps.into_iter().map(Some).collect();
                     let off = ((wid * 7).wrapping_add(tw_id * 5)) & MULTI_SEG_SHARD_MASK;
                     for k in 0..MULTI_SEG_SHARDS {
                         let p = (k + off) & MULTI_SEG_SHARD_MASK;
-                        if !t_maps[p].is_empty()
-                            && !shards_ref[p]
-                                .lock()
-                                .unwrap()
-                                .try_merge_from_ref(&t_maps[p])
+                        let m = t_maps_opt[p].take().unwrap();
+                        if m.is_empty() {
+                            let b = m.mem_bytes();
+                            drop(m);
+                            multi_k5_mem_ref.release(b);
+                        } else if !shards_ref[p]
+                            .lock()
+                            .unwrap()
+                            .try_merge_from_with_mem(m, multi_k5_mem_ref)?
                         {
                             fb_ref.store(true, AtomicOrdering::Relaxed);
                             return Ok(());
                         }
                     }
+                    multi_k5_mem_ref.check()?;
                     Ok(())
                 })?;
             } else {
                 scan_shape_d(&mut worker_local_maps)?;
             }
         }
-        if !fb_ref.load(AtomicOrdering::Relaxed) {
+        if !fb_ref.load(AtomicOrdering::Relaxed) && !multi_k5_mem_ref.is_failed() {
+            let mut w_maps_opt: Vec<Option<FlatMultiIntStrCountMap>> =
+                worker_local_maps.into_iter().map(Some).collect();
             let off = (wid * 7) & MULTI_SEG_SHARD_MASK;
             for k in 0..MULTI_SEG_SHARDS {
                 let p = (k + off) & MULTI_SEG_SHARD_MASK;
-                if !worker_local_maps[p].is_empty()
-                    && !shards_ref[p]
-                        .lock()
-                        .unwrap()
-                        .try_merge_from_ref(&worker_local_maps[p])
+                let m = w_maps_opt[p].take().unwrap();
+                if m.is_empty() {
+                    let b = m.mem_bytes();
+                    drop(m);
+                    multi_k5_mem_ref.release(b);
+                } else if !shards_ref[p]
+                    .lock()
+                    .unwrap()
+                    .try_merge_from_with_mem(m, multi_k5_mem_ref)?
                 {
                     fb_ref.store(true, AtomicOrdering::Relaxed);
                     return Ok(());
                 }
             }
         }
+        multi_k5_mem_ref.check()?;
         if local_sk > 0 {
             pgm_ref.fetch_add(local_sk, AtomicOrdering::Relaxed);
         }
         Ok(())
     })?;
+    multi_k5_mem.check()?;
     }
 
     if fallback.load(AtomicOrdering::Relaxed) {
@@ -122831,8 +123033,18 @@ fn execute_multi_seg_shape_d_multi_int_str(
 
     let merged_maps: Vec<FlatMultiIntStrCountMap> =
         shards.into_iter().map(|m| m.into_inner().unwrap()).collect();
+    if !multi_int_str_uses_bounded_topk(top_k, key_order) {
+        let total_groups: usize = merged_maps.iter().map(|m| m.len).sum();
+        let total_arena: usize = merged_maps.iter().map(|m| m.arena.len()).sum();
+        multi_k5_mem.reserve(
+            total_groups
+                .saturating_mul(key_order.len().saturating_mul(48).saturating_add(32))
+                .saturating_add(total_arena),
+        )?;
+    }
     let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
     let rows = finalize_multi_int_str_maps(&merged_maps, key_order, top_k);
+    drop(multi_k5_mem);
     Ok(Some((rows, total_sk)))
 }
 
@@ -152821,14 +153033,17 @@ mod scan_perf_tests {
     fn datetime64_numeric_string_partition_compaction_matches_dev() {
         use crate::cluster::apply_level::{
             ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+            LEVEL_DATETIME64_FRACTIONAL_SECONDS,
         };
 
         // Concrete case: partitioned `MergeTree` (`PARTITION BY toYYYYMM(part_ts)`, `ORDER BY ts`)
         // where `part_ts` is stored as a dotted numeric string `'1704067200.5'` (preserved as a
-        // string by `coerce_i64_or_preserve`, 2024-01-01 00:00:00.5 UTC) or mixed int+ISO string.
-        // `compute_zone_map` MUST keep dev's Int ns zone map (with `TemporalZmMode::Legacy`) so
-        // `compact_table` sees a single time bucket and takes the exact same columnar fast path
-        // and row order `[1, 3, 4, 2]` as dev on both background and level-1 apply threads.
+        // string under apply level <= 2, 2024-01-01 00:00:00.5 UTC) or mixed int+ISO string.
+        // At apply level <= 2, `compute_zone_map` MUST keep dev's Int ns zone map (with
+        // `TemporalZmMode::Legacy`) so `compact_table` sees a single time bucket and takes the
+        // exact same columnar fast path and row order `[1, 3, 4, 2]` on both level-2 background
+        // and level-1 apply threads. At apply level 3+, `'1704067200.5'` coerces to raw ms ticks
+        // `1_704_067_200_500` and compacts cleanly with `TemporalZmMode::RawTicks`.
         let make_row = |id: i64, part_val: JsonValue, dt: i64| -> CustomRow {
             let mut r = CustomRow::new();
             r.insert("id".into(), JsonValue::Int(id));
@@ -152862,18 +153077,23 @@ mod scan_perf_tests {
         let dir = tdir("dt64_num_str_part_compact");
         let store = Arc::new(CustomTableStore::open(&dir).unwrap());
         let p_num_str = || JsonValue::String("1704067200.5".into());
-        for tbl in ["num_bg", "num_apply"] {
-            store.create_table(make_schema(tbl), false).unwrap();
-            store
-                .insert_rows(
-                    tbl,
-                    vec![
-                        make_row(1, p_num_str(), 5_000_000_000),
-                        make_row(2, p_num_str(), 1_700_000_000_000),
-                        make_row(3, p_num_str(), 10_000_000_001),
-                    ],
-                )
-                .unwrap();
+        // Insert legacy numeric-string rows under apply level 2 so they remain preserved as
+        // strings (matching shipped v1.13.2).
+        {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DATETIME64_FRACTIONAL_SECONDS - 1);
+            for tbl in ["num_bg", "num_apply"] {
+                store.create_table(make_schema(tbl), false).unwrap();
+                store
+                    .insert_rows(
+                        tbl,
+                        vec![
+                            make_row(1, p_num_str(), 5_000_000_000),
+                            make_row(2, p_num_str(), 1_700_000_000_000),
+                            make_row(3, p_num_str(), 10_000_000_001),
+                        ],
+                    )
+                    .unwrap();
+            }
         }
         // Also verify mixed int + ISO string temporal partition column keeps dev's Int ns zone map
         // with `TemporalZmMode::Legacy` and takes the exact same columnar compaction path.
@@ -152891,6 +153111,7 @@ mod scan_perf_tests {
 
         let store_bg = Arc::clone(&store);
         std::thread::spawn(move || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DATETIME64_FRACTIONAL_SECONDS - 1);
             store_bg.flush_table("num_bg").unwrap();
             store_bg
                 .insert_rows("num_bg", vec![make_row(4, JsonValue::String("1704067200.5".into()), 20_000_000_000)])
@@ -152921,11 +153142,34 @@ mod scan_perf_tests {
             store.compact_table("mixed_apply").unwrap();
         });
 
-        // All three must take dev's columnar fast path -> exact row order `[1, 3, 4, 2]`.
+        // Level-3 compaction check: `'1704067200.5'` coerces to raw ms ticks `1_704_067_200_500`
+        // and compacts cleanly with `TemporalZmMode::RawTicks`.
+        store.create_table(make_schema("num_l3"), false).unwrap();
+        {
+            let _l3 = ApplyLevelScope::enter(LEVEL_DATETIME64_FRACTIONAL_SECONDS);
+            store
+                .insert_rows(
+                    "num_l3",
+                    vec![
+                        make_row(1, p_num_str(), 5_000_000_000),
+                        make_row(2, p_num_str(), 1_700_000_000_000),
+                        make_row(3, p_num_str(), 10_000_000_001),
+                    ],
+                )
+                .unwrap();
+            store.flush_table("num_l3").unwrap();
+            store
+                .insert_rows("num_l3", vec![make_row(4, p_num_str(), 20_000_000_000)])
+                .unwrap();
+            store.flush_table("num_l3").unwrap();
+            store.compact_table("num_l3").unwrap();
+        }
+
+        // All four must take the columnar fast path -> exact row order `[1, 3, 4, 2]`.
         assert_eq!(
             read_ids(&store, "num_bg"),
             vec![1, 3, 4, 2],
-            "background compaction with numeric-string partition col must match dev columnar path"
+            "level-2 compaction with numeric-string partition col must match dev columnar path"
         );
         assert_eq!(
             read_ids(&store, "num_apply"),
@@ -152937,14 +153181,20 @@ mod scan_perf_tests {
             vec![1, 3, 4, 2],
             "level-1 apply compaction with mixed int+string partition col must match dev columnar path"
         );
+        assert_eq!(
+            read_ids(&store, "num_l3"),
+            vec![1, 3, 4, 2],
+            "level-3 compaction with coerced decimal-string partition col must match columnar path"
+        );
 
-        // Verify `part_ts` carries dev's Int ns zone map AND `TemporalZmMode::Legacy` (never
-        // `CanonicalNs`, so level-2 query pruning stays sound on numeric-string and mixed blocks).
+        // Verify legacy tables carry dev's Int ns zone map AND `TemporalZmMode::Legacy`, while
+        // level-3 carries raw ms ticks AND `TemporalZmMode::RawTicks`.
         let tables = store.tables.read().unwrap();
-        for (tbl, expected_ns) in [
-            ("num_bg", 1_704_067_200_500_000_000i64),
-            ("num_apply", 1_704_067_200_500_000_000i64),
-            ("mixed_apply", 1_704_067_200_000_000_000i64),
+        for (tbl, expected_zm, expected_mode) in [
+            ("num_bg", 1_704_067_200_500_000_000i64, TemporalZmMode::Legacy),
+            ("num_apply", 1_704_067_200_500_000_000i64, TemporalZmMode::Legacy),
+            ("mixed_apply", 1_704_067_200_000_000_000i64, TemporalZmMode::Legacy),
+            ("num_l3", 1_704_067_200_500i64, TemporalZmMode::RawTicks),
         ] {
             let state = tables.get(tbl).unwrap();
             assert_eq!(state.segments.len(), 1);
@@ -152953,15 +153203,15 @@ mod scan_perf_tests {
             assert_eq!(
                 ent.zone_map,
                 Some(ZoneMapRange::Int {
-                    min: expected_ns,
-                    max: expected_ns,
+                    min: expected_zm,
+                    max: expected_zm,
                 }),
-                "{tbl} part_ts zone map must match dev"
+                "{tbl} part_ts zone map mismatch"
             );
             assert_eq!(
                 ent.temporal_zm_mode,
-                TemporalZmMode::Legacy,
-                "{tbl} numeric-string/mixed part_ts must stay TemporalZmMode::Legacy"
+                expected_mode,
+                "{tbl} part_ts temporal_zm_mode mismatch"
             );
         }
         drop(tables);

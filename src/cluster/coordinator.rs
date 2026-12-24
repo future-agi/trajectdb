@@ -32961,9 +32961,7 @@ fn merge_row_into_dremel_acc_cells(
             DremelAggKind::Min => {
                 let skip_in = matches!(incoming, JsonValue::Null)
                     || (matches!(incoming, JsonValue::Float(f) if f.is_nan())
-                        && !crate::cluster::apply_level::replicated_apply_below(
-                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
-                        ));
+                        && !crate::cluster::apply_level::legacy_minmax_skip_nan_active());
                 if matches!(acc[ci].as_cell(), JsonValue::Null) {
                     if !skip_in {
                         acc[ci] = DremelAcc::Cell(incoming.clone());
@@ -33004,9 +33002,7 @@ fn merge_row_into_dremel_acc_cells(
             DremelAggKind::Max => {
                 let skip_in = matches!(incoming, JsonValue::Null)
                     || (matches!(incoming, JsonValue::Float(f) if f.is_nan())
-                        && !crate::cluster::apply_level::replicated_apply_below(
-                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
-                        ));
+                        && !crate::cluster::apply_level::legacy_minmax_skip_nan_active());
                 if matches!(acc[ci].as_cell(), JsonValue::Null) {
                     if !skip_in {
                         acc[ci] = DremelAcc::Cell(incoming.clone());
@@ -33969,9 +33965,7 @@ impl<'a> InlineScalarAcc<'a> {
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Float(b)) => {
                     if !b.is_nan()
-                        || crate::cluster::apply_level::replicated_apply_below(
-                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
-                        )
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
                     {
                         *self = InlineScalarAcc::Float(b);
                     }
@@ -33994,7 +33988,11 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Int(a), RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float((a as f64).min(b));
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
+                    {
+                        *self = InlineScalarAcc::Float((a as f64).min(b));
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Float(a), RawCellRef::Int(b)) => {
@@ -34020,9 +34018,7 @@ impl<'a> InlineScalarAcc<'a> {
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Float(b)) => {
                     if !b.is_nan()
-                        || crate::cluster::apply_level::replicated_apply_below(
-                            crate::cluster::apply_level::LEVEL_IEEE_NAN_COMPARISONS,
-                        )
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
                     {
                         *self = InlineScalarAcc::Float(b);
                     }
@@ -34045,7 +34041,11 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Int(a), RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float((a as f64).max(b));
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
+                    {
+                        *self = InlineScalarAcc::Float((a as f64).max(b));
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Float(a), RawCellRef::Int(b)) => {

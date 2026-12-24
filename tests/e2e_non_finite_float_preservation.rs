@@ -1338,5 +1338,41 @@ fn custom_table_min_max_nan_parity_across_paths_and_rls() {
         );
     }
 
+    // Level-2 vs level-3 determinism check: level 2 keeps prior-release NaN ordering on row and
+    // window paths, while level 3 skips NaN across all paths.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2_cond = db
+            .query("SELECT maxIf(x, id >= 0), minIf(x, id >= 0) FROM nan_agg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert!(
+            matches!(l2_cond[0][0], JsonValue::Float(f) if f.is_nan()),
+            "level-2 maxIf must preserve prior-release NaN max, got {:?}",
+            l2_cond[0][0]
+        );
+        let l2_win = db
+            .query("SELECT max(x) OVER () FROM nan_agg_t WHERE grp = 1 LIMIT 1")
+            .unwrap()
+            .rows;
+        assert!(
+            matches!(l2_win[0][0], JsonValue::Float(f) if f.is_nan()),
+            "level-2 window MAX must preserve prior-release NaN max, got {:?}",
+            l2_win[0][0]
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let l3_cond = db
+            .query("SELECT maxIf(x, id >= 0), minIf(x, id >= 0) FROM nan_agg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l3_cond,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "level-3 maxIf/minIf must skip NaN"
+        );
+    }
+
     drop(db);
 }
