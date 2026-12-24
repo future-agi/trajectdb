@@ -681,6 +681,81 @@ fn prefilter(stmt: &SelectStmt, rows: &mut Vec<RowMap>, column: &str) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StampedPolicyVerdict {
+    Allow,
+    Deny,
+    FallbackToSpans,
+}
+
+fn table_supports_stamped_rls(from: &TableRef) -> bool {
+    matches!(
+        from,
+        TableRef::VoiceSessions
+            | TableRef::VoiceTurns
+            | TableRef::MediaTracks
+            | TableRef::MediaAssets
+            | TableRef::ComputerActions
+            | TableRef::SensorFrames
+            | TableRef::Plans
+    )
+}
+
+fn row_stamped_policy_value(row: &RowMap, col: &str) -> Option<String> {
+    let col_low = col.to_ascii_lowercase();
+    if matches!(col_low.as_str(), "user_id" | "agent_name")
+        && let Some(v) = row.get(&col_low).or_else(|| row.get(col))
+    {
+        match v {
+            JsonValue::Null => {}
+            JsonValue::String(s) if !s.is_empty() => return Some(s.clone()),
+            JsonValue::String(_) => {}
+            other => return Some(other.to_canonical_string()),
+        }
+    }
+    if let Some(JsonValue::Object(attrs)) = row.get("attributes") {
+        let val = attrs
+            .get(col)
+            .or_else(|| attrs.get(&col_low))
+            .or_else(|| {
+                attrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(col))
+                    .map(|(_, v)| v)
+            })
+            .cloned()
+            .or_else(|| JsonValue::Object(attrs.clone()).json_path(col).cloned());
+        if let Some(v) = val {
+            match v {
+                JsonValue::Null => {}
+                JsonValue::String(s) if !s.is_empty() => return Some(s),
+                JsonValue::String(_) => {}
+                other => return Some(other.to_canonical_string()),
+            }
+        }
+    }
+    None
+}
+
+fn eval_row_stamped_policies(row: &RowMap, policies: &[RlsPolicy]) -> StampedPolicyVerdict {
+    if policies.is_empty() {
+        return StampedPolicyVerdict::FallbackToSpans;
+    }
+    let mut all_present = true;
+    for pol in policies {
+        match row_stamped_policy_value(row, &pol.filter_column) {
+            Some(actual) if actual == pol.filter_value => {}
+            Some(_) => return StampedPolicyVerdict::Deny,
+            None => all_present = false,
+        }
+    }
+    if all_present {
+        StampedPolicyVerdict::Allow
+    } else {
+        StampedPolicyVerdict::FallbackToSpans
+    }
+}
+
 pub(super) fn retain_visible(
     db: &TrajectDb,
     stmt: &SelectStmt,
@@ -707,10 +782,20 @@ pub(super) fn retain_visible(
         let id = row.get(column)?.as_str().filter(|s| !s.is_empty())?;
         Some((id, row.get("span_id").and_then(JsonValue::as_str).unwrap_or("")))
     }
+
+    let check_stamped = table_supports_stamped_rls(&stmt.from)
+        && !crate::cluster::apply_level::legacy_linked_rls_stamped_rows_active();
+
     // Borrow the requested keys from the source. None means unseen; false for a
     // trace is sticky, whereas an exact span or experiment needs one visible hit.
     // The scratch reservation is released on every exit, including errors.
     let mut scratch = QueryScratch::new(qctx);
+    let mut verdicts = if check_stamped {
+        scratch.reserve(rows.len())?;
+        Vec::with_capacity(rows.len())
+    } else {
+        Vec::new()
+    };
     let mut links = HashMap::new();
     let mut states = Vec::<Option<bool>>::new();
     let mut traces = HashSet::new();
@@ -719,6 +804,13 @@ pub(super) fn retain_visible(
     for (i, row) in rows.iter().enumerate() {
         if i.is_multiple_of(1024) {
             qctx.check()?;
+        }
+        if check_stamped {
+            let v = eval_row_stamped_policies(row, policies);
+            verdicts.push(v);
+            if v != StampedPolicyVerdict::FallbackToSpans {
+                continue;
+            }
         }
         let Some((id, sid)) = link(row, column) else { continue };
         if let std::collections::hash_map::Entry::Vacant(e) = links.entry((id.as_bytes(), sid.as_bytes())) {
@@ -747,7 +839,12 @@ pub(super) fn retain_visible(
     if links.is_empty() {
         drop(links);
         drop(experiments);
-        rows.clear();
+        if check_stamped {
+            let mut v_iter = verdicts.into_iter();
+            rows.retain(|_| v_iter.next() == Some(StampedPolicyVerdict::Allow));
+        } else {
+            rows.clear();
+        }
         return Ok(());
     }
     let scope = if column == "experiment_id" {
@@ -808,9 +905,23 @@ pub(super) fn retain_visible(
         if n.is_multiple_of(1024) {
             qctx.check()?;
         }
-        keep.push(link(row, column).is_some_and(|(id, sid)| {
-            lookup(id.as_bytes(), sid.as_bytes()).is_some_and(|i| states[i] == Some(true))
-        }));
+        let visible_row = if check_stamped {
+            match verdicts[n] {
+                StampedPolicyVerdict::Allow => true,
+                StampedPolicyVerdict::Deny => false,
+                StampedPolicyVerdict::FallbackToSpans => {
+                    link(row, column).is_some_and(|(id, sid)| {
+                        lookup(id.as_bytes(), sid.as_bytes())
+                            .is_some_and(|i| states[i] == Some(true))
+                    })
+                }
+            }
+        } else {
+            link(row, column).is_some_and(|(id, sid)| {
+                lookup(id.as_bytes(), sid.as_bytes()).is_some_and(|i| states[i] == Some(true))
+            })
+        };
+        keep.push(visible_row);
     }
     drop(links);
     drop(experiments);

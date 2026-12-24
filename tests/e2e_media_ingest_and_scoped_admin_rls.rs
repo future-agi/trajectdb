@@ -222,10 +222,17 @@ fn media_ingest_enforces_table_acl_rls_trace_ownership_and_asset_overwrite() {
         201
     );
     let res_a = db
-        .query_as_role("SELECT asset_id FROM media_assets", Some("tenant_a"))
+        .query_as_role(
+            "SELECT asset_id FROM media_assets ORDER BY asset_id",
+            Some("tenant_a"),
+        )
         .unwrap();
-    assert_eq!(res_a.rows.len(), 1);
-    assert_eq!(res_a.rows[0][0].as_str(), Some("traced_a"));
+    let ids_a: Vec<&str> = res_a
+        .rows
+        .iter()
+        .filter_map(|r| r[0].as_str())
+        .collect();
+    assert_eq!(ids_a, vec!["shared_id", "traced_a"]);
     let res_b = db
         .query_as_role("SELECT asset_id FROM media_assets", Some("tenant_b"))
         .unwrap();
@@ -809,4 +816,176 @@ fn policy_bound_admin_role_is_scoped_across_http_engine_mv_and_clickhouse_tcp() 
         1,
         "policy-bound admin A can write its own proj_a rows into its dictionary via ClickHouse TCP"
     );
+}
+
+#[test]
+fn voice_and_media_api_only_rows_visible_to_owning_tenant_and_isolated() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let dir = TempDirGuard::new("voice_media_stamped_rls");
+    let su_key = "su-voice-rls-0123456789";
+    let acme_key = "acme-voice-rls-0123456789";
+    let globex_key = "globex-voice-rls-0123456789";
+
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.api_keys = vec![su_key.into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    create_role_with_project_policy(&db, "voice_acme", acme_key, false, "spans", "acme");
+    create_role_with_project_policy(&db, "voice_globex", globex_key, false, "spans", "globex");
+
+    // 1. Tenant acme writes a voice session, voice turn (explicit trace with no spans),
+    //    another voice turn (no trace_id at all), a media track, and a media asset.
+    let trace_no_spans = TraceId::new_random();
+    let r_sess = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/sessions",
+        "",
+        acme_key,
+        &[],
+        &format!(r#"{{"session_id":"vs_acme_1","trace_id":"{}"}}"#, trace_no_spans.to_hex()),
+    );
+    assert_eq!(r_sess.status, 201, "voice session failed: {}", String::from_utf8_lossy(&r_sess.body));
+
+    let r_turn1 = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/turns",
+        "",
+        acme_key,
+        &[],
+        &format!(
+            r#"{{"turn_id":"vt_acme_1","session_id":"vs_acme_1","trace_id":"{}","speaker":"user","spoken_text":"hello"}}"#,
+            trace_no_spans.to_hex()
+        ),
+    );
+    assert_eq!(r_turn1.status, 201, "voice turn 1 failed: {}", String::from_utf8_lossy(&r_turn1.body));
+
+    let r_turn2 = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/turns",
+        "",
+        acme_key,
+        &[],
+        r#"{"turn_id":"vt_acme_notrace","speaker":"agent","spoken_text":"hi there"}"#,
+    );
+    assert_eq!(r_turn2.status, 201, "voice turn 2 failed: {}", String::from_utf8_lossy(&r_turn2.body));
+
+    let r_track = http_call(
+        &db,
+        "POST",
+        "/api/v1/media/tracks",
+        "",
+        acme_key,
+        &[],
+        &format!(
+            r#"{{"track_id":"mt_acme_1","session_id":"vs_acme_1","trace_id":"{}","modality":"audio"}}"#,
+            trace_no_spans.to_hex()
+        ),
+    );
+    assert_eq!(r_track.status, 201, "media track failed: {}", String::from_utf8_lossy(&r_track.body));
+
+    let r_asset = http_call(
+        &db,
+        "POST",
+        "/api/v1/media",
+        "",
+        acme_key,
+        &[],
+        &format!(
+            r#"{{"asset_id":"ma_acme_1","trace_id":"{}","data_text":"audio-clip"}}"#,
+            trace_no_spans.to_hex()
+        ),
+    );
+    assert_eq!(r_asset.status, 201, "media asset failed: {}", String::from_utf8_lossy(&r_asset.body));
+
+    // Negative control 1: admin writes an UNSTAMPED voice turn on an empty trace -> must stay
+    // hidden from both acme and globex (no row becomes visible merely because a trace has no spans).
+    let r_unstamped = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/turns",
+        "",
+        su_key,
+        &[],
+        &format!(
+            r#"{{"turn_id":"vt_admin_unstamped","trace_id":"{}","speaker":"user","spoken_text":"secret"}}"#,
+            TraceId::new_random().to_hex()
+        ),
+    );
+    assert_eq!(r_unstamped.status, 201);
+
+    // Negative control 2 (cross-tenant stamp conflict): trace_shared has a globex span,
+    // and admin writes a turn stamped project_id='acme' on trace_shared -> globex must NOT see it!
+    let trace_shared = TraceId::new_random();
+    db.ingest_spans(vec![make_span(trace_shared, "globex", "g_span")]).unwrap();
+    let r_foreign_stamp = http_call(
+        &db,
+        "POST",
+        "/api/v1/voice/turns",
+        "",
+        su_key,
+        &[],
+        &format!(
+            r#"{{"turn_id":"vt_stamped_acme_on_globex_trace","trace_id":"{}","speaker":"user","attributes":{{"project_id":"acme"}}}}"#,
+            trace_shared.to_hex()
+        ),
+    );
+    assert_eq!(r_foreign_stamp.status, 201);
+
+    // Tenant acme MUST see its own API-only voice session, turns, track, and asset.
+    let sess_acme = db
+        .query_as_role("SELECT session_id FROM voice_sessions ORDER BY session_id", Some("voice_acme"))
+        .unwrap();
+    assert_eq!(
+        sess_acme.rows,
+        vec![vec![JsonValue::String("vs_acme_1".into())]],
+        "tenant acme must see its own voice session without spans"
+    );
+    let turns_acme = db
+        .query_as_role("SELECT turn_id FROM voice_turns ORDER BY turn_id", Some("voice_acme"))
+        .unwrap();
+    assert_eq!(
+        turns_acme.rows,
+        vec![
+            vec![JsonValue::String("vt_acme_1".into())],
+            vec![JsonValue::String("vt_acme_notrace".into())],
+            vec![JsonValue::String("vt_stamped_acme_on_globex_trace".into())],
+        ],
+        "tenant acme must see its stamped voice turns and never unstamped admin rows"
+    );
+    let tracks_acme = db
+        .query_as_role("SELECT track_id FROM media_tracks ORDER BY track_id", Some("voice_acme"))
+        .unwrap();
+    assert_eq!(tracks_acme.rows, vec![vec![JsonValue::String("mt_acme_1".into())]]);
+    let assets_acme = db
+        .query_as_role("SELECT asset_id FROM media_assets ORDER BY asset_id", Some("voice_acme"))
+        .unwrap();
+    assert_eq!(assets_acme.rows, vec![vec![JsonValue::String("ma_acme_1".into())]]);
+
+    // Tenant globex MUST see ZERO of acme's rows (including vt_stamped_acme_on_globex_trace!).
+    for sql in [
+        "SELECT session_id FROM voice_sessions",
+        "SELECT turn_id FROM voice_turns",
+        "SELECT track_id FROM media_tracks",
+        "SELECT asset_id FROM media_assets",
+    ] {
+        let rows = db.query_as_role(sql, Some("voice_globex")).unwrap().rows;
+        assert!(
+            rows.is_empty(),
+            "tenant globex must see 0 rows for `{sql}`, got {rows:?}"
+        );
+    }
+
+    // Rolling-upgrade parity: under apply level 2, linked RLS falls back to pure span visibility.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let l2_rows = db
+            .query_as_role("SELECT session_id FROM voice_sessions", Some("voice_acme"))
+            .unwrap()
+            .rows;
+        assert!(l2_rows.is_empty(), "level-2 parity must preserve pure span-linked RLS");
+    }
 }
