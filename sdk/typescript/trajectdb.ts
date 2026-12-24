@@ -1040,41 +1040,51 @@ export class BatchSpanProcessor {
     if (this.activeDrain) {
       return this.activeDrain;
     }
-    const run = (async () => {
-      while (this.queue.length > 0) {
-        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
-          break;
-        }
-        const batch = this.queue.splice(0, this.maxBatchSize);
-        const controller = new AbortController();
-        this.activeAbort = controller;
-        const remainingMs =
-          deadlineMs !== undefined ? Math.max(20, deadlineMs - Date.now()) : undefined;
-        try {
-          await this.client._ingestSpansInternal(batch, {
-            signal: controller.signal,
-            timeoutMs: remainingMs,
-          });
-          this.exportedSpans += batch.length;
-        } catch (err) {
-          this.failedSpans += batch.length;
-          this.notifyExportError(batch, err);
-          if (controller.signal.aborted) {
+    if (this.queue.length === 0) {
+      return Promise.resolve();
+    }
+    let finished = false;
+    let run: Promise<void> | undefined;
+    run = (async () => {
+      try {
+        while (this.queue.length > 0) {
+          if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
             break;
           }
-        } finally {
-          if (this.activeAbort === controller) {
-            this.activeAbort = undefined;
+          const batch = this.queue.splice(0, this.maxBatchSize);
+          const controller = new AbortController();
+          this.activeAbort = controller;
+          const remainingMs =
+            deadlineMs !== undefined ? Math.max(20, deadlineMs - Date.now()) : undefined;
+          try {
+            await this.client._ingestSpansInternal(batch, {
+              signal: controller.signal,
+              timeoutMs: remainingMs,
+            });
+            this.exportedSpans += batch.length;
+          } catch (err) {
+            this.failedSpans += batch.length;
+            this.notifyExportError(batch, err);
+            if (controller.signal.aborted) {
+              break;
+            }
+          } finally {
+            if (this.activeAbort === controller) {
+              this.activeAbort = undefined;
+            }
           }
+        }
+      } finally {
+        finished = true;
+        if (run !== undefined && this.activeDrain === run) {
+          this.activeDrain = undefined;
         }
       }
     })();
-    this.activeDrain = run.finally(() => {
-      if (this.activeDrain === run) {
-        this.activeDrain = undefined;
-      }
-    });
-    return this.activeDrain;
+    if (!finished) {
+      this.activeDrain = run;
+    }
+    return run;
   }
 
   async flush(timeoutMs = 10_000): Promise<void> {
