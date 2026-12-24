@@ -5156,9 +5156,29 @@ pub(crate) fn pre_check_ddl_authorization(
             }
         }
         Statement::CreateClickHouseMv {
-            name, or_replace, ..
+            name,
+            or_replace,
+            target_table,
+            ..
         } => {
-            if let Some(existing) = db.mv_catalog().get_mv(name)? {
+            if let Some(tgt) = target_table {
+                if let Some(actual_tgt) = resolve_custom_table_name(db, tgt) {
+                    let _ = check_dml_table_and_rls(db, active_role, &actual_tgt)?;
+                    let tgt_schema = db.custom_tables().describe_table(&actual_tgt)?;
+                    if !caller.is_admin
+                        && (tgt_schema.owner_role.is_some() || tgt_schema.tenant_scope.is_some())
+                    {
+                        tgt_schema.check_owner_access(
+                            caller.role_name.as_deref(),
+                            caller.is_admin,
+                            caller.tenant_scope.as_deref(),
+                        )?;
+                    }
+                } else {
+                    let _ = check_dml_table_and_rls(db, active_role, tgt)?;
+                }
+            }
+            if let Some(existing) = db.mv_catalog().get_mv_exact(name)? {
                 if *or_replace {
                     existing.check_owner_access(
                         caller.role_name.as_deref(),
@@ -10088,7 +10108,55 @@ fn execute_statement_inner_body(
                                     }
                                     Ok(hit)
                                 })?;
-                            affected += deleted;
+                            let mv_deleted = if crate::cluster::apply_level::mv_target_v3_semantics_active() {
+                                let all_role_policies = if !caller.is_admin
+                                    && let Some(role_name) = active_role
+                                {
+                                    let g = db
+                                        .inner
+                                        .read()
+                                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                    g.policies_for_role_effective(role_name)?
+                                } else {
+                                    Vec::new()
+                                };
+                                let recomputed_mv_rows = db.recompute_target_mv_flat_rows_for_delete(
+                                    &actual_name,
+                                    caller.role_name.as_deref(),
+                                    caller.is_admin,
+                                    caller.tenant_scope.as_deref(),
+                                )?;
+                                db.mv_catalog().delete_matching_groups_for_target(
+                                    &actual_name,
+                                    caller.role_name.as_deref(),
+                                    caller.is_admin,
+                                    caller.tenant_scope.as_deref(),
+                                    &recomputed_mv_rows,
+                                    |mv_def, row| {
+                                        if !rls_policies.is_empty()
+                                            && !row_satisfies_rls(row, &rls_policies)
+                                        {
+                                            return Ok(false);
+                                        }
+                                        if !mv_group_visible_to_caller_for_dml(
+                                            mv_def,
+                                            row,
+                                            &caller,
+                                            &all_role_policies,
+                                        ) {
+                                            return Ok(false);
+                                        }
+                                        let hit = eval_bool(&where_clause, row, &ctx);
+                                        if let Some(err) = ctx.take_eval_error() {
+                                            return Err(err);
+                                        }
+                                        Ok(hit)
+                                    },
+                                )?
+                            } else {
+                                0
+                            };
+                            affected += deleted.saturating_add(mv_deleted);
                         }
                     }
                     if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
@@ -10583,7 +10651,21 @@ fn execute_statement_inner_body(
             let database = database.as_deref().unwrap_or(active_db);
             db.custom_tables().ensure_not_unavailable(&name, "TRUNCATE TABLE")?;
             if let Some(actual_name) = resolve_custom_table_name(db, &name) {
-                db.custom_tables().truncate_table_in(
+                let v3_mv = crate::cluster::apply_level::mv_target_v3_semantics_active();
+                let target_in_db = db
+                    .custom_tables()
+                    .describe_table(&actual_name)
+                    .map(|s| s.matches_database(Some(database)))
+                    .unwrap_or(false);
+                if v3_mv && target_in_db {
+                    db.mv_catalog().check_target_views_owner_access(
+                        &actual_name,
+                        caller.role_name.as_deref(),
+                        caller.is_admin,
+                        caller.tenant_scope.as_deref(),
+                    )?;
+                }
+                let truncated = db.custom_tables().truncate_table_in(
                     &actual_name,
                     Some(database),
                     if_exists,
@@ -10591,6 +10673,14 @@ fn execute_statement_inner_body(
                     caller.is_admin,
                     caller.tenant_scope.as_deref(),
                 )?;
+                if v3_mv && truncated {
+                    let _ = db.mv_catalog().truncate_views_for_target(
+                        &actual_name,
+                        caller.role_name.as_deref(),
+                        caller.is_admin,
+                        caller.tenant_scope.as_deref(),
+                    )?;
+                }
                 db.bump_table_idempotency_generation(&actual_name);
                 if !name.eq_ignore_ascii_case(&actual_name) {
                     db.bump_table_idempotency_generation(&name);
@@ -11479,9 +11569,62 @@ fn execute_statement_inner_body(
                     }
                     Ok(hit)
                 })?;
+                let mv_deleted = if crate::cluster::apply_level::mv_target_v3_semantics_active() {
+                    let all_role_policies = if !caller.is_admin
+                        && let Some(role_name) = active_role
+                    {
+                        let g = db
+                            .inner
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        g.policies_for_role_effective(role_name)?
+                    } else {
+                        Vec::new()
+                    };
+                    let recomputed_mv_rows = db.recompute_target_mv_flat_rows_for_delete(
+                        &actual_name,
+                        caller.role_name.as_deref(),
+                        caller.is_admin,
+                        caller.tenant_scope.as_deref(),
+                    )?;
+                    db.mv_catalog().delete_matching_groups_for_target(
+                        &actual_name,
+                        caller.role_name.as_deref(),
+                        caller.is_admin,
+                        caller.tenant_scope.as_deref(),
+                        &recomputed_mv_rows,
+                        |mv_def, row| {
+                            if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
+                                return Ok(false);
+                            }
+                            if !mv_group_visible_to_caller_for_dml(
+                                mv_def,
+                                row,
+                                &caller,
+                                &all_role_policies,
+                            ) {
+                                return Ok(false);
+                            }
+                            let hit = where_clause
+                                .as_ref()
+                                .map(|w| eval_bool(w, row, &ctx))
+                                .unwrap_or(true);
+                            if let Some(err) = ctx.take_eval_error() {
+                                return Err(err);
+                            }
+                            Ok(hit)
+                        },
+                    )?
+                } else {
+                    0
+                };
                 db.bump_data_generation();
                 db.sync_catalog_to_stateless_s3()?;
-                return Ok(ok_status_res("DELETE", deleted as i64, start));
+                return Ok(ok_status_res(
+                    "DELETE",
+                    deleted.saturating_add(mv_deleted) as i64,
+                    start,
+                ));
             }
             let deleted = match db.delete_from_user_table_in(
                 session_id,
@@ -13854,7 +13997,25 @@ fn execute_statement_inner_body(
                     "cannot target reserved built-in table '{tgt}' from materialized view '{name}'"
                 )));
             }
+            let v3_mv = crate::cluster::apply_level::mv_target_v3_semantics_active();
             let caller = resolve_caller_identity(db, active_role)?;
+            if v3_mv && let Some(ref tgt) = target_table {
+                if let Some(actual_tgt) = resolve_custom_table_name(db, tgt) {
+                    let _ = check_dml_table_and_rls(db, active_role, &actual_tgt)?;
+                    let tgt_schema = db.custom_tables().describe_table(&actual_tgt)?;
+                    if !caller.is_admin
+                        && (tgt_schema.owner_role.is_some() || tgt_schema.tenant_scope.is_some())
+                    {
+                        tgt_schema.check_owner_access(
+                            caller.role_name.as_deref(),
+                            caller.is_admin,
+                            caller.tenant_scope.as_deref(),
+                        )?;
+                    }
+                } else {
+                    let _ = check_dml_table_and_rls(db, active_role, tgt)?;
+                }
+            }
             let mut def = build_mv_def_from_select(&name, target_table, &order_by, &select)?;
 
             // ALWAYS check table RBAC + RLS AND custom source-table ownership REGARDLESS of `populate`!
@@ -13936,15 +14097,33 @@ fn execute_statement_inner_body(
                     extra_json: None,
                 });
             }
-            if or_replace && let Some(previous) = db.mv_catalog().get_mv(&name)? {
+            let existing_for_replace = if v3_mv {
+                db.mv_catalog().get_mv_exact(&name)?
+            } else {
+                db.mv_catalog().get_mv(&name)?
+            };
+            if or_replace && let Some(previous) = existing_for_replace {
                 previous.check_owner_access(
                     caller.role_name.as_deref(),
                     caller.is_admin,
                     caller.tenant_scope.as_deref(),
                 )?;
                 if !populate {
-                    db.mv_catalog().drop_mv_checked(&name, caller.role_name.as_deref(),
-                        caller.is_admin, caller.tenant_scope.as_deref())?;
+                    if v3_mv {
+                        db.mv_catalog().drop_mv_exact_checked(
+                            &name,
+                            caller.role_name.as_deref(),
+                            caller.is_admin,
+                            caller.tenant_scope.as_deref(),
+                        )?;
+                    } else {
+                        db.mv_catalog().drop_mv_checked(
+                            &name,
+                            caller.role_name.as_deref(),
+                            caller.is_admin,
+                            caller.tenant_scope.as_deref(),
+                        )?;
+                    }
                 }
             }
             // Don't publish a pre-delete POPULATE snapshot after an erasure rebuild.
@@ -13956,7 +14135,12 @@ fn execute_statement_inner_body(
                 None
             };
             let already_exists = if if_not_exists && !or_replace {
-                if let Some(existing) = db.mv_catalog().get_mv(&name)? {
+                let existing_opt = if v3_mv {
+                    db.mv_catalog().get_mv_exact(&name)?
+                } else {
+                    db.mv_catalog().get_mv(&name)?
+                };
+                if let Some(existing) = existing_opt {
                     existing.check_owner_access(
                         caller.role_name.as_deref(),
                         caller.is_admin,
@@ -14231,40 +14415,115 @@ fn execute_statement_inner_body(
         }
         Statement::DropMaterializedView { name, if_exists } => {
             let caller = resolve_caller_identity(db, active_role)?;
-            if db.mv_catalog().get_mv(&name)?.is_some()
-                || db
-                    .mv_catalog()
-                    .get_mv(&name.to_ascii_lowercase())?
-                    .is_some()
-            {
-                let dropped = db.mv_catalog().drop_mv_checked(
-                    &name,
-                    caller.role_name.as_deref(),
-                    caller.is_admin,
-                    caller.tenant_scope.as_deref(),
-                )? || db.mv_catalog().drop_mv_checked(
-                    &name.to_ascii_lowercase(),
-                    caller.role_name.as_deref(),
-                    caller.is_admin,
-                    caller.tenant_scope.as_deref(),
-                )?;
-                if !dropped && !if_exists {
-                    return Err(DbError::NotFound(format!(
-                        "materialized view '{name}' not found"
-                    )));
+            if !crate::cluster::apply_level::mv_target_v3_semantics_active() {
+                if db.mv_catalog().get_mv(&name)?.is_some()
+                    || db
+                        .mv_catalog()
+                        .get_mv(&name.to_ascii_lowercase())?
+                        .is_some()
+                {
+                    let dropped = db.mv_catalog().drop_mv_checked(
+                        &name,
+                        caller.role_name.as_deref(),
+                        caller.is_admin,
+                        caller.tenant_scope.as_deref(),
+                    )? || db.mv_catalog().drop_mv_checked(
+                        &name.to_ascii_lowercase(),
+                        caller.role_name.as_deref(),
+                        caller.is_admin,
+                        caller.tenant_scope.as_deref(),
+                    )?;
+                    if !dropped && !if_exists {
+                        return Err(DbError::NotFound(format!(
+                            "materialized view '{name}' not found"
+                        )));
+                    }
+                    return Ok(QueryResult {
+                        columns: vec!["view_name".into(), "status".into()],
+                        rows: vec![vec![
+                            JsonValue::String(name),
+                            JsonValue::String("DROPPED".into()),
+                        ]],
+                        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        segments_scanned: 0,
+                        segments_pruned: 0,
+                        text_output: None,
+                        extra_json: None,
+                    });
                 }
-                return Ok(QueryResult {
-                    columns: vec!["view_name".into(), "status".into()],
-                    rows: vec![vec![
-                        JsonValue::String(name),
-                        JsonValue::String("DROPPED".into()),
-                    ]],
-                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    segments_scanned: 0,
-                    segments_pruned: 0,
-                    text_output: None,
-                    extra_json: None,
-                });
+            } else {
+                let exact_mv = db
+                    .mv_catalog()
+                    .get_mv_exact(&name)?
+                    .or_else(|| {
+                        db.mv_catalog()
+                            .get_mv_exact(&name.to_ascii_lowercase())
+                            .ok()
+                            .flatten()
+                    });
+                if let Some(mv_def) = exact_mv {
+                    mv_def.check_owner_access(
+                        caller.role_name.as_deref(),
+                        caller.is_admin,
+                        caller.tenant_scope.as_deref(),
+                    )?;
+                    if let Some(ref tgt) = mv_def.target_table
+                        && let Some(actual_tgt) = resolve_custom_table_name(db, tgt)
+                    {
+                        materialize_mv_into_physical_target(
+                            db,
+                            &mv_def,
+                            &actual_tgt,
+                            active_role,
+                            &caller,
+                        )?;
+                    }
+                    let dropped = db.mv_catalog().drop_mv_exact_checked(
+                        &mv_def.name,
+                        caller.role_name.as_deref(),
+                        caller.is_admin,
+                        caller.tenant_scope.as_deref(),
+                    )?;
+                    if !dropped && !if_exists {
+                        return Err(DbError::NotFound(format!(
+                            "materialized view '{name}' not found"
+                        )));
+                    }
+                    db.bump_data_generation();
+                    return Ok(QueryResult {
+                        columns: vec!["view_name".into(), "status".into()],
+                        rows: vec![vec![
+                            JsonValue::String(name),
+                            JsonValue::String("DROPPED".into()),
+                        ]],
+                        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        segments_scanned: 0,
+                        segments_pruned: 0,
+                        text_output: None,
+                        extra_json: None,
+                    });
+                }
+                if !db.mv_catalog().get_mvs_for_target(&name)?.is_empty()
+                    || resolve_custom_table_name(db, &name).is_some()
+                {
+                    if !if_exists {
+                        return Err(DbError::InvalidArgument(format!(
+                            "'{name}' is a target table, not a view; drop each materialized view by its own view name or use DROP TABLE"
+                        )));
+                    }
+                    return Ok(QueryResult {
+                        columns: vec!["view_name".into(), "status".into()],
+                        rows: vec![vec![
+                            JsonValue::String(name),
+                            JsonValue::String("NOT_FOUND".into()),
+                        ]],
+                        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        segments_scanned: 0,
+                        segments_pruned: 0,
+                        text_output: None,
+                        extra_json: None,
+                    });
+                }
             }
             match db.drop_materialized_view_as_role(&name, active_role) {
                 Ok(()) => {}
@@ -20743,6 +21002,905 @@ fn eval_dict_get_lookup(
         }
     }
     res
+}
+
+fn load_single_mv_rows_with_rls(
+    db: &TrajectDb,
+    guard: &crate::engine::DbInner,
+    mv_def: &MaterializedViewDef,
+    caller_id: &CallerIdentity,
+    caller_is_admin: bool,
+    active_role: Option<&str>,
+    span_rls_policies: &[RlsPolicy],
+) -> Result<(Vec<String>, Vec<RowMap>)> {
+    let legacy_mv_rls = crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_MV_SNAPSHOT_RLS,
+    );
+    let mut mv_policy_filters: Vec<(String, RlsPolicy)> = Vec::new();
+    let mv_scoped_to_caller = mv_def.tenant_scope.as_deref().is_some_and(|mt| {
+        caller_id
+            .tenant_scope
+            .as_deref()
+            .is_some_and(|ct| ct.eq_ignore_ascii_case(mt))
+    });
+    if legacy_mv_rls {
+        if !caller_id.is_admin
+            && !span_rls_policies.is_empty()
+            && mv_def.source_table == MvSourceTable::Spans
+            && !mv_scoped_to_caller
+        {
+            for pol in span_rls_policies {
+                let has_col = mv_def
+                    .group_by_keys
+                    .iter()
+                    .any(|gk| gk.output_name().eq_ignore_ascii_case(&pol.filter_column));
+                if !has_col {
+                    return Err(DbError::PermissionDenied(format!(
+                        "permission denied: materialized view '{}' aggregates spans without tenant RLS column '{}'",
+                        mv_def.name, pol.filter_column
+                    )));
+                }
+            }
+        }
+    } else if !caller_is_admin {
+        let mut required_mv_policies: Vec<RlsPolicy> = Vec::new();
+        match &mv_def.source_table {
+            MvSourceTable::Spans | MvSourceTable::Scores => {
+                required_mv_policies.extend(span_rls_policies.iter().cloned());
+                if mv_def.source_table == MvSourceTable::Scores
+                    && let Some(role_name) = active_role
+                {
+                    for p in guard.policies_for_role_effective(role_name)? {
+                        if p.table_name == "scores" {
+                            required_mv_policies.push(p);
+                        }
+                    }
+                }
+            }
+            MvSourceTable::Custom(src_tbl) => {
+                if let Some(role_name) = active_role {
+                    for p in guard.policies_for_role_effective(role_name)? {
+                        if p.table_name.eq_ignore_ascii_case(src_tbl) || p.table_name == "*" {
+                            required_mv_policies.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        for pol in required_mv_policies {
+            let is_tenant_scope_col = matches!(
+                pol.filter_column.to_ascii_lowercase().as_str(),
+                "project_id" | "tenant_id" | "org_id" | "workspace_id"
+            );
+            let enforced_by_scope = mv_scoped_to_caller
+                && is_tenant_scope_col
+                && matches!(
+                    mv_def.source_table,
+                    MvSourceTable::Spans | MvSourceTable::Scores
+                )
+                && mv_def
+                    .tenant_scope
+                    .as_deref()
+                    .is_some_and(|mt| mt.eq_ignore_ascii_case(&pol.filter_value));
+            let already_enforced = enforced_by_scope
+                || (!pol.filter_value.eq_ignore_ascii_case("NULL")
+                    && mv_def.rls_filters.iter().any(|(col, val)| {
+                        col.eq_ignore_ascii_case(&pol.filter_column) && val == &pol.filter_value
+                    }));
+            if already_enforced {
+                continue;
+            }
+            let matched_gk = mv_def.group_by_keys.iter().find(|gk| {
+                gk.direct_source_column()
+                    .is_some_and(|src| src.eq_ignore_ascii_case(&pol.filter_column))
+            });
+            let Some(gk) = matched_gk else {
+                return Err(DbError::PermissionDenied(format!(
+                    "permission denied: materialized view '{}' reads '{}' without exposing row-level security column '{}'",
+                    mv_def.name,
+                    mv_def.source_table.as_str(),
+                    pol.filter_column
+                )));
+            };
+            mv_policy_filters.push((gk.output_name().to_string(), pol));
+        }
+    }
+    let mut cols: Vec<String> = Vec::new();
+    for gk in &mv_def.group_by_keys {
+        cols.push(gk.output_name().to_string());
+    }
+    for agg in &mv_def.aggregates {
+        cols.push(agg.alias.clone());
+    }
+    let mv_rows = db.query_mv_rows_exact_scoped_with_guard(
+        guard,
+        &mv_def.name,
+        caller_id.tenant_scope.as_deref(),
+        caller_id.is_admin,
+    )?;
+    let mut rows: Vec<RowMap> = mv_rows
+        .into_iter()
+        .map(|mr| {
+            let mut r = mr.to_flat_row();
+            for (alias, st) in mr.states {
+                r.insert(format!("__mv_state__{alias}"), st.to_json());
+            }
+            r
+        })
+        .collect();
+    if legacy_mv_rls {
+        if !caller_id.is_admin
+            && !span_rls_policies.is_empty()
+            && mv_def.source_table == MvSourceTable::Spans
+            && !mv_scoped_to_caller
+        {
+            rows.retain(|row| {
+                span_rls_policies.iter().all(|pol| {
+                    row.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                        .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
+                })
+            });
+        }
+    } else if !mv_policy_filters.is_empty() {
+        rows.retain(|row| {
+            mv_policy_filters.iter().all(|(out_col, pol)| {
+                row.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(out_col))
+                    .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
+            })
+        });
+    }
+    Ok((cols, rows))
+}
+
+fn mv_group_visible_to_caller_for_dml(
+    mv_def: &MaterializedViewDef,
+    row: &RowMap,
+    caller: &CallerIdentity,
+    caller_policies: &[RlsPolicy],
+) -> bool {
+    if caller.is_admin {
+        return true;
+    }
+    let mv_scoped_to_caller = mv_def.tenant_scope.as_deref().is_some_and(|mt| {
+        caller
+            .tenant_scope
+            .as_deref()
+            .is_some_and(|ct| ct.eq_ignore_ascii_case(mt))
+    });
+    if let Some(ref mt) = mv_def.tenant_scope
+        && !caller
+            .tenant_scope
+            .as_deref()
+            .is_some_and(|ct| ct.eq_ignore_ascii_case(mt))
+    {
+        return false;
+    }
+    let mut required_policies: Vec<&RlsPolicy> = Vec::new();
+    match &mv_def.source_table {
+        MvSourceTable::Spans => {
+            for p in caller_policies {
+                if p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*" {
+                    required_policies.push(p);
+                }
+            }
+        }
+        MvSourceTable::Scores => {
+            for p in caller_policies {
+                if p.table_name.eq_ignore_ascii_case("scores")
+                    || p.table_name.eq_ignore_ascii_case("spans")
+                    || p.table_name == "*"
+                {
+                    required_policies.push(p);
+                }
+            }
+        }
+        MvSourceTable::Custom(src_tbl) => {
+            for p in caller_policies {
+                if p.table_name.eq_ignore_ascii_case(src_tbl) || p.table_name == "*" {
+                    required_policies.push(p);
+                }
+            }
+        }
+    }
+    for pol in required_policies {
+        let is_tenant_scope_col = matches!(
+            pol.filter_column.to_ascii_lowercase().as_str(),
+            "project_id" | "tenant_id" | "org_id" | "workspace_id"
+        );
+        let enforced_by_scope = mv_scoped_to_caller
+            && is_tenant_scope_col
+            && matches!(
+                mv_def.source_table,
+                MvSourceTable::Spans | MvSourceTable::Scores
+            )
+            && mv_def
+                .tenant_scope
+                .as_deref()
+                .is_some_and(|mt| mt.eq_ignore_ascii_case(&pol.filter_value));
+        let already_enforced = enforced_by_scope
+            || (!pol.filter_value.eq_ignore_ascii_case("NULL")
+                && mv_def.rls_filters.iter().any(|(col, val)| {
+                    col.eq_ignore_ascii_case(&pol.filter_column) && val == &pol.filter_value
+                }));
+        if already_enforced {
+            continue;
+        }
+        let Some(gk) = mv_def.group_by_keys.iter().find(|gk| {
+            gk.direct_source_column()
+                .is_some_and(|src| src.eq_ignore_ascii_case(&pol.filter_column))
+        }) else {
+            return false;
+        };
+        let matched = row
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(gk.output_name()))
+            .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value));
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn materialize_mv_into_physical_target(
+    db: &TrajectDb,
+    mv_def: &MaterializedViewDef,
+    actual_tgt: &str,
+    active_role: Option<&str>,
+    caller: &CallerIdentity,
+) -> Result<()> {
+    let _ = check_dml_table_and_rls(db, active_role, actual_tgt)?;
+    let schema = db.custom_tables().describe_table(actual_tgt)?;
+    if !caller.is_admin && (schema.owner_role.is_some() || schema.tenant_scope.is_some()) {
+        schema.check_owner_access(
+            caller.role_name.as_deref(),
+            caller.is_admin,
+            caller.tenant_scope.as_deref(),
+        )?;
+    }
+    let mv_rows = db.query_mv_rows_exact_scoped(
+        &mv_def.name,
+        caller.tenant_scope.as_deref(),
+        caller.is_admin,
+    )?;
+    if mv_rows.is_empty() {
+        return Ok(());
+    }
+    let mut custom_rows: Vec<CustomRow> = Vec::with_capacity(mv_rows.len());
+    for mr in mv_rows {
+        let flat = mr.to_flat_row();
+        let mut row: CustomRow = BTreeMap::new();
+        for col in &schema.columns {
+            if matches!(
+                unwrap_custom_col_type(&col.col_type),
+                CustomColType::AggregateFunction(_)
+            ) && let Some((_, st)) = mr
+                .states
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
+            {
+                row.insert(
+                    col.name.clone(),
+                    JsonValue::String(st.to_json().to_canonical_string()),
+                );
+                continue;
+            }
+            if let Some((_, val)) = flat.iter().find(|(k, _)| k.eq_ignore_ascii_case(&col.name)) {
+                row.insert(col.name.clone(), val.clone());
+            }
+        }
+        if !row.is_empty() {
+            custom_rows.push(row);
+        }
+    }
+    if !custom_rows.is_empty() {
+        let _ = db.insert_custom_rows_as_role_in(actual_tgt, None, custom_rows, active_role)?;
+    }
+    Ok(())
+}
+
+fn attach_physical_target_merge_states(
+    row: &mut RowMap,
+    schema: &CustomTableSchema,
+    target_mvs: &[MaterializedViewDef],
+) {
+    let mut extra_states: Vec<(String, JsonValue)> = Vec::new();
+    let mut flat_updates: Vec<(String, JsonValue)> = Vec::new();
+    for col in &schema.columns {
+        if matches!(
+            unwrap_custom_col_type(&col.col_type),
+            CustomColType::AggregateFunction(_)
+        ) && let Some(JsonValue::String(s)) = row.get(&col.name)
+            && let Ok(parsed) = crate::codec::json::parse(s)
+            && let Ok(st) = crate::storage::materialized_views::AggregateState::from_json(&parsed)
+        {
+            flat_updates.push((col.name.clone(), st.finalize()));
+            extra_states.push((format!("__mv_state__{}", col.name), parsed));
+        }
+    }
+    for (k, v) in flat_updates {
+        row.insert(k, v);
+    }
+    for (k, v) in extra_states {
+        row.insert(k, v);
+    }
+    // Synthesize partial AggregateState entries for plain backfilled numeric/count values so
+    // `*Merge` queries combine backfilled rows with live MV states seamlessly.
+    for mv in target_mvs {
+        for agg in &mv.aggregates {
+            let state_key = format!("__mv_state__{}", agg.alias);
+            if row.contains_key(&state_key) {
+                continue;
+            }
+            let Some((_, val)) = row
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&agg.alias))
+            else {
+                continue;
+            };
+            let state_opt = match agg.func {
+                MvAggregateFunc::Count => val.as_u64().map(|n| {
+                    let mut st = crate::storage::materialized_views::CountState::default();
+                    st.add(n);
+                    crate::storage::materialized_views::AggregateState::Count(st)
+                }),
+                MvAggregateFunc::Sum => val.as_f64().map(|f| {
+                    let mut st = crate::storage::materialized_views::SumState::default();
+                    st.add(f);
+                    crate::storage::materialized_views::AggregateState::Sum(st)
+                }),
+                MvAggregateFunc::Min => val.as_f64().map(|f| {
+                    let mut st = crate::storage::materialized_views::MinState::default();
+                    st.add(crate::storage::materialized_views::AggregateScalar::Float(f));
+                    crate::storage::materialized_views::AggregateState::Min(st)
+                }),
+                MvAggregateFunc::Max => val.as_f64().map(|f| {
+                    let mut st = crate::storage::materialized_views::MaxState::default();
+                    st.add(crate::storage::materialized_views::AggregateScalar::Float(f));
+                    crate::storage::materialized_views::AggregateState::Max(st)
+                }),
+                _ => None,
+            };
+            if let Some(st) = state_opt {
+                row.insert(state_key, st.to_json());
+            }
+        }
+    }
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut start = 0usize;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_dq => in_sq = !in_sq,
+            b'"' if !in_sq => in_dq = !in_dq,
+            b'(' if !in_sq && !in_dq => depth += 1,
+            b')' if !in_sq && !in_dq => depth = depth.saturating_sub(1),
+            b',' if !in_sq && !in_dq && depth == 0 => {
+                parts.push(&input[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn find_top_level_keyword(input: &str, keyword: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let kw = keyword.as_bytes();
+    let mut depth = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i + kw.len() <= bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_dq {
+            in_sq = !in_sq;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_sq {
+            in_dq = !in_dq;
+            i += 1;
+            continue;
+        }
+        if !in_sq && !in_dq {
+            if b == b'(' {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b')' {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            if depth == 0 && bytes[i..i + kw.len()].eq_ignore_ascii_case(kw) {
+                let before_ok = i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let after_idx = i + kw.len();
+                let after_ok = after_idx == bytes.len()
+                    || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+                if before_ok && after_ok {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rule_has_non_delete_ttl_action(rule_str: &str) -> bool {
+    // Check top-level action tokens outside quotes/parens for ClickHouse tiering, recompression,
+    // modify, or rollup rules so only DELETE (or bare default-DELETE) rules expire rows.
+    let mut tokens: Vec<String> = Vec::new();
+    let bytes = rule_str.as_bytes();
+    let mut depth = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_dq {
+            in_sq = !in_sq;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_sq {
+            in_dq = !in_dq;
+            i += 1;
+            continue;
+        }
+        if !in_sq && !in_dq {
+            if b == b'(' {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b')' {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push(rule_str[start..i].to_ascii_uppercase());
+                continue;
+            }
+        }
+        i += 1;
+    }
+    for idx in 0..tokens.len() {
+        match tokens[idx].as_str() {
+            "RECOMPRESS" | "MODIFY" => return true,
+            "TO" if matches!(
+                tokens.get(idx + 1).map(String::as_str),
+                Some("VOLUME" | "DISK")
+            ) =>
+            {
+                return true;
+            }
+            "GROUP" if tokens.get(idx + 1).map(String::as_str) == Some("BY") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn parse_ttl_base_expr(expr_part: &str) -> Option<(Option<String>, String, &str)> {
+    let trimmed = expr_part.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let first = bytes[0];
+    if first == b'`' || first == b'"' {
+        let end = bytes[1..].iter().position(|&b| b == first)? + 1;
+        let col = trimmed[1..end].trim().to_string();
+        let rest = trimmed[end + 1..].trim();
+        return (!col.is_empty()).then_some((None, col, rest));
+    }
+    let mut idx = 0usize;
+    while idx < bytes.len()
+        && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_' || bytes[idx] == b'.')
+    {
+        idx += 1;
+    }
+    if idx == 0 {
+        return None;
+    }
+    let head = trimmed[..idx].trim();
+    let after_head = trimmed[idx..].trim_start();
+    if let Some(inner_start) = after_head.strip_prefix('(') {
+        let mut depth = 1usize;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let ib = inner_start.as_bytes();
+        let mut close_pos = None;
+        for (j, &b) in ib.iter().enumerate() {
+            if b == b'\'' && !in_dq {
+                in_sq = !in_sq;
+            } else if b == b'"' && !in_sq {
+                in_dq = !in_dq;
+            } else if !in_sq && !in_dq {
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_pos = Some(j);
+                        break;
+                    }
+                }
+            }
+        }
+        let close = close_pos?;
+        let arg0 = inner_start[..close]
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c| c == '`' || c == '"' || c == ' ')
+            .to_string();
+        if arg0.is_empty() {
+            return None;
+        }
+        let rest = inner_start[close + 1..].trim();
+        Some((Some(head.to_ascii_lowercase()), arg0, rest))
+    } else {
+        Some((None, head.to_string(), after_head))
+    }
+}
+
+fn is_mv_row_expired_by_target_ttl(
+    ttl_expr: &str,
+    schema: &CustomTableSchema,
+    row: &RowMap,
+    now_ns: i64,
+) -> Result<bool> {
+    let mut s = ttl_expr.trim();
+    if s.len() >= 4 && s[..4].eq_ignore_ascii_case("TTL ") {
+        s = s[4..].trim();
+    }
+    for raw_rule in split_top_level_commas(s) {
+        let rule_str = raw_rule.trim();
+        if rule_str.is_empty() {
+            continue;
+        }
+        if rule_has_non_delete_ttl_action(rule_str) {
+            continue;
+        }
+        let del_pos = find_top_level_keyword(rule_str, "DELETE");
+        let where_pos = find_top_level_keyword(rule_str, "WHERE");
+        let expr_end = del_pos
+            .into_iter()
+            .chain(where_pos)
+            .min()
+            .unwrap_or(rule_str.len());
+        let expr_part = rule_str[..expr_end].trim();
+        let Some((fn_low, raw_col, rest)) = parse_ttl_base_expr(expr_part) else {
+            continue;
+        };
+        let truncate_to_day = fn_low.as_deref() == Some("todate");
+        let col_schema = schema
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&raw_col));
+        let is_date_days = col_schema.is_some_and(|c| {
+            matches!(
+                unwrap_custom_col_type(&c.col_type),
+                CustomColType::Date | CustomColType::Date32
+            )
+        });
+        let Some((_, val)) = row.iter().find(|(k, _)| k.eq_ignore_ascii_case(&raw_col)) else {
+            continue;
+        };
+        let mut ts_ns = match val {
+            JsonValue::String(st) => match crate::model::span::parse_timestamp_str_to_ns(st) {
+                Some(u) => i64::try_from(u).unwrap_or(i64::MAX),
+                None => continue,
+            },
+            JsonValue::Int(i) if is_date_days => i.saturating_mul(86_400_000_000_000),
+            JsonValue::Int(i) => {
+                let av = i.unsigned_abs();
+                if av < 100_000_000_000 {
+                    i.saturating_mul(1_000_000_000)
+                } else if av < 100_000_000_000_000 {
+                    i.saturating_mul(1_000_000)
+                } else if av < 100_000_000_000_000_000 {
+                    i.saturating_mul(1_000)
+                } else {
+                    *i
+                }
+            }
+            JsonValue::Float(f) if f.is_finite() => {
+                let i = *f as i64;
+                let av = i.unsigned_abs();
+                if av < 100_000_000_000 {
+                    i.saturating_mul(1_000_000_000)
+                } else if av < 100_000_000_000_000 {
+                    i.saturating_mul(1_000_000)
+                } else if av < 100_000_000_000_000_000 {
+                    i.saturating_mul(1_000)
+                } else {
+                    i
+                }
+            }
+            _ => continue,
+        };
+        if truncate_to_day {
+            const DAY: i64 = 86_400_000_000_000;
+            ts_ns = ts_ns.div_euclid(DAY).saturating_mul(DAY);
+        }
+        // Parse optional `+ INTERVAL N UNIT` or `- INTERVAL N UNIT` (tolerating missing space after +/-)
+        let mut delta_ns: i64 = 0;
+        let rest_trimmed = rest.trim();
+        let (sign_opt, after_sign) = if let Some(r) = rest_trimmed.strip_prefix('+') {
+            (Some(1i64), r.trim())
+        } else if let Some(r) = rest_trimmed.strip_prefix('-') {
+            (Some(-1i64), r.trim())
+        } else {
+            (None, "")
+        };
+        if let Some(sign) = sign_opt {
+            let interval_tokens: Vec<&str> = after_sign.split_whitespace().collect();
+            if interval_tokens.len() >= 3
+                && interval_tokens[0].eq_ignore_ascii_case("INTERVAL")
+                && let Ok(n) = interval_tokens[1].trim_matches('\'').parse::<i64>()
+            {
+                let unit = interval_tokens[2].to_ascii_uppercase();
+                let unit_ns: i64 = match unit.as_str() {
+                    "SECOND" | "SECONDS" | "SEC" => 1_000_000_000,
+                    "MINUTE" | "MINUTES" | "MIN" => 60 * 1_000_000_000,
+                    "HOUR" | "HOURS" => 3_600 * 1_000_000_000,
+                    "DAY" | "DAYS" => 86_400 * 1_000_000_000,
+                    "WEEK" | "WEEKS" => 7 * 86_400 * 1_000_000_000,
+                    "MONTH" | "MONTHS" => 30 * 86_400 * 1_000_000_000,
+                    "YEAR" | "YEARS" => 365 * 86_400 * 1_000_000_000,
+                    _ => 0,
+                };
+                delta_ns = sign.saturating_mul(n).saturating_mul(unit_ns);
+            }
+        }
+        if ts_ns.saturating_add(delta_ns) <= now_ns {
+            let cond_ok = if let Some(wp) = where_pos {
+                let w_sql = rule_str[wp + 5..].trim();
+                if w_sql.is_empty() {
+                    true
+                } else {
+                    let parsed = crate::query::parser::parse_query(&format!(
+                        "SELECT 1 FROM __dual__ WHERE {w_sql}"
+                    ))?;
+                    match parsed {
+                        Statement::Select(sel) => match sel.where_clause {
+                            Some(ref e) => eval_standalone_where_expr_checked(e, row)?,
+                            None => true,
+                        },
+                        _ => true,
+                    }
+                }
+            } else {
+                true
+            };
+            if cond_ok {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn target_row_ci_get<'a>(row: &'a RowMap, col: &str) -> Option<&'a JsonValue> {
+    row.get(col)
+        .or_else(|| row.iter().find(|(k, _)| k.eq_ignore_ascii_case(col)).map(|(_, v)| v))
+}
+
+fn target_row_order_key(
+    row: &RowMap,
+    order_by: &[String],
+    col_types: &HashMap<String, CustomColType>,
+) -> String {
+    let mut parts = Vec::with_capacity(order_by.len());
+    for k in order_by {
+        let val = target_row_ci_get(row, k)
+            .cloned()
+            .unwrap_or(JsonValue::Null);
+        let coerced = match col_types.get(k) {
+            Some(ct) => ct.coerce_value(&val),
+            None => val,
+        };
+        parts.push(coerced.to_canonical_string());
+    }
+    parts.join("\x1f")
+}
+
+fn merge_target_mv_and_physical_rows(rows: Vec<RowMap>, schema: &CustomTableSchema) -> Vec<RowMap> {
+    if rows.len() <= 1 || schema.order_by.is_empty() {
+        return rows;
+    }
+    let col_types: HashMap<String, CustomColType> = schema
+        .columns
+        .iter()
+        .map(|c| (c.name.clone(), c.col_type.clone()))
+        .collect();
+    match &schema.engine {
+        CustomTableEngine::SummingMergeTree { cols } => {
+            let order_set: HashSet<&str> = schema.order_by.iter().map(String::as_str).collect();
+            let declared_set: HashSet<&str> =
+                schema.columns.iter().map(|c| c.name.as_str()).collect();
+            let target_cols: Vec<String> = if !cols.is_empty() {
+                cols.iter()
+                    .filter(|c| declared_set.contains(c.as_str()))
+                    .cloned()
+                    .collect()
+            } else {
+                schema
+                    .columns
+                    .iter()
+                    .filter(|c| {
+                        !order_set.contains(c.name.as_str())
+                            && matches!(
+                                unwrap_custom_col_type(&c.col_type),
+                                CustomColType::Int8
+                                    | CustomColType::Int16
+                                    | CustomColType::Int32
+                                    | CustomColType::Int64
+                                    | CustomColType::UInt8
+                                    | CustomColType::UInt16
+                                    | CustomColType::UInt32
+                                    | CustomColType::UInt64
+                                    | CustomColType::Float32
+                                    | CustomColType::Float64
+                            )
+                    })
+                    .map(|c| c.name.clone())
+                    .collect()
+            };
+            let mut groups: BTreeMap<String, RowMap> = BTreeMap::new();
+            for row in rows {
+                let key = target_row_order_key(&row, &schema.order_by, &col_types);
+                match groups.get_mut(&key) {
+                    Some(acc) => {
+                        for col in &target_cols {
+                            let force_float = col_types.get(col).is_some_and(|ct| {
+                                matches!(
+                                    unwrap_custom_col_type(ct),
+                                    CustomColType::Float32 | CustomColType::Float64
+                                )
+                            });
+                            let lhs = target_row_ci_get(acc, col);
+                            let rhs = target_row_ci_get(&row, col);
+                            let summed = match (lhs, rhs) {
+                                (Some(JsonValue::Int(a)), Some(JsonValue::Int(b)))
+                                    if !force_float =>
+                                {
+                                    JsonValue::Int(a.saturating_add(*b))
+                                }
+                                (Some(a), Some(b)) => JsonValue::Float(
+                                    a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0),
+                                ),
+                                (Some(a), None) => a.clone(),
+                                (None, Some(b)) => b.clone(),
+                                (None, None) => JsonValue::Int(0),
+                            };
+                            let coerced = match col_types.get(col) {
+                                Some(ct) => ct.coerce_value(&summed),
+                                None => summed,
+                            };
+                            acc.insert(col.clone(), coerced);
+                            let stale_state_prefix = format!("__mv_state__{col}");
+                            let stale_keys: Vec<String> = acc
+                                .keys()
+                                .filter(|k| k.eq_ignore_ascii_case(&stale_state_prefix))
+                                .cloned()
+                                .collect();
+                            for sk in stale_keys {
+                                acc.remove(&sk);
+                            }
+                        }
+                    }
+                    None => {
+                        groups.insert(key, row);
+                    }
+                }
+            }
+            groups
+                .into_values()
+                .filter(|row| {
+                    target_cols.is_empty()
+                        || !target_cols.iter().all(|c| match target_row_ci_get(row, c) {
+                            None | Some(JsonValue::Null) => true,
+                            Some(JsonValue::Int(i)) => *i == 0,
+                            Some(JsonValue::Float(f)) => *f == 0.0,
+                            _ => false,
+                        })
+                })
+                .collect()
+        }
+        CustomTableEngine::ReplacingMergeTree {
+            version_col,
+            is_deleted_col,
+        } => {
+            let extract_ver = |row: &RowMap| -> (u8, i64, String) {
+                let v = if let Some(vc) = version_col.as_deref() {
+                    target_row_ci_get(row, vc)
+                } else {
+                    target_row_ci_get(row, "_version")
+                        .or_else(|| target_row_ci_get(row, "_peerdb_version"))
+                        .or_else(|| target_row_ci_get(row, "version"))
+                };
+                match v {
+                    None | Some(JsonValue::Null) => (0, 0, String::new()),
+                    Some(JsonValue::Int(i)) => (1, *i, String::new()),
+                    Some(JsonValue::Float(f)) if f.is_finite() => (1, *f as i64, String::new()),
+                    Some(JsonValue::String(s)) => {
+                        if let Ok(i) = s.parse::<i64>() {
+                            (1, i, String::new())
+                        } else {
+                            (2, 0, s.clone())
+                        }
+                    }
+                    Some(other) => (2, 0, other.to_canonical_string()),
+                }
+            };
+            let extract_del = |row: &RowMap| -> bool {
+                let v = if let Some(dc) = is_deleted_col.as_deref() {
+                    target_row_ci_get(row, dc)
+                } else {
+                    target_row_ci_get(row, "is_deleted")
+                        .or_else(|| target_row_ci_get(row, "_peerdb_is_deleted"))
+                };
+                match v {
+                    Some(JsonValue::Bool(b)) => *b,
+                    Some(JsonValue::Int(i)) => *i != 0,
+                    Some(JsonValue::Float(f)) => *f != 0.0,
+                    Some(JsonValue::String(s)) => {
+                        s == "1" || s.eq_ignore_ascii_case("true")
+                    }
+                    _ => false,
+                }
+            };
+            type ReplacingWinner = ((u8, i64, String), bool, usize, RowMap);
+            let mut winners: BTreeMap<String, ReplacingWinner> = BTreeMap::new();
+            for (seq, row) in rows.into_iter().enumerate() {
+                let key = target_row_order_key(&row, &schema.order_by, &col_types);
+                let ver = extract_ver(&row);
+                let del = extract_del(&row);
+                let replace = match winners.get(&key) {
+                    Some((cur_ver, cur_del, cur_seq, _)) => {
+                        ver.cmp(cur_ver)
+                            .then_with(|| del.cmp(cur_del))
+                            .then_with(|| seq.cmp(cur_seq))
+                            == std::cmp::Ordering::Greater
+                    }
+                    None => true,
+                };
+                if replace {
+                    winners.insert(key, (ver, del, seq, row));
+                }
+            }
+            winners
+                .into_values()
+                .filter_map(|(_, del, _, row)| (!del).then_some(row))
+                .collect()
+        }
+        _ => rows,
+    }
 }
 
 fn resolve_caller_identity(db: &TrajectDb, active_role: Option<&str>) -> Result<CallerIdentity> {
@@ -30592,6 +31750,235 @@ pub(crate) fn replicated_write_reads_masked_media_track_stats(
     Ok(caller_masks_media_track_stats(db, caller_role)? || refresh_runs_as_masked_owner(db, stmt)?)
 }
 
+/// Error returned when a replicated write statement reads a materialized view or target table
+/// with an active `TTL` whose row visibility depends on the current clock.
+pub(crate) const REPLICATED_TTL_MV_READ_MSG: &str = "replicated write reads a materialized view or target table with an active TTL whose expiration depends on the local clock; materialize the rows in a separate SELECT and pass explicit values instead";
+
+/// `true` when `stmt` reads any custom table (including an MV target table) or incremental
+/// materialized view whose target table declares an active `TTL` expression, directly or through
+/// subqueries, CTEs, joins, or live views. Used both to bypass query result caching across TTL
+/// boundaries and to refuse clock-dependent reads inside replicated writes.
+pub(crate) fn statement_reads_ttl_mv_or_target(db: &TrajectDb, stmt: &Statement) -> bool {
+    use crate::cluster::geo_replication::{
+        collect_referenced_tables_from_select, collect_tables_from_expr,
+    };
+    let no_ctes = HashSet::new();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    match stmt {
+        Statement::Select(sel) => collect_referenced_tables_from_select(sel, &no_ctes, &mut names),
+        Statement::SetOp { left, right, .. } => {
+            return statement_reads_ttl_mv_or_target(db, left)
+                || statement_reads_ttl_mv_or_target(db, right);
+        }
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => return statement_reads_ttl_mv_or_target(db, inner),
+        Statement::DeleteFrom { where_clause, .. }
+        | Statement::PromoteDataset { where_clause, .. } => {
+            if let Some(w) = where_clause {
+                collect_tables_from_expr(w, &no_ctes, &mut names);
+            }
+        }
+        Statement::UpdateTable {
+            assignments,
+            where_clause,
+            ..
+        } => {
+            for (_, e) in assignments {
+                collect_tables_from_expr(e, &no_ctes, &mut names);
+            }
+            if let Some(w) = where_clause {
+                collect_tables_from_expr(w, &no_ctes, &mut names);
+            }
+        }
+        Statement::InsertInto { values, .. } => {
+            for e in values.iter().flatten() {
+                collect_tables_from_expr(e, &no_ctes, &mut names);
+            }
+        }
+        Statement::CreateClickHouseMv {
+            populate, select, ..
+        } => {
+            if *populate {
+                collect_referenced_tables_from_select(select, &no_ctes, &mut names);
+            }
+        }
+        Statement::CreateMaterializedView { query_sql, .. } => {
+            collect_view_body_tables(query_sql, &mut names);
+        }
+        Statement::RefreshMaterializedView { name } => {
+            if let Some((query_sql, _)) = refreshed_view_query_and_owner(db, name) {
+                collect_view_body_tables(&query_sql, &mut names);
+            }
+        }
+        Statement::AlterTable { actions, .. } => {
+            for action in actions {
+                match action {
+                    AlterTableAction::Update {
+                        assignments,
+                        where_clause,
+                    } => {
+                        for (_, e) in assignments {
+                            collect_tables_from_expr(e, &no_ctes, &mut names);
+                        }
+                        collect_tables_from_expr(where_clause, &no_ctes, &mut names);
+                    }
+                    AlterTableAction::DeleteWhere { where_clause } => {
+                        collect_tables_from_expr(where_clause, &no_ctes, &mut names);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut pending: Vec<(String, usize)> = names.into_iter().map(|n| (n, 0)).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some((name, depth)) = pending.pop() {
+        if crate::engine::is_builtin_table_name(&name) {
+            continue;
+        }
+        if db.table_name_has_active_ttl(&name) {
+            return true;
+        }
+        if depth >= MAX_LIVE_VIEW_DEPTH || !seen.insert(name.clone()) {
+            continue;
+        }
+        let view_sql = db.inner.read().ok().and_then(|guard| {
+            guard
+                .eval_lsm
+                .get_materialized_view(&name)
+                .ok()
+                .flatten()
+                .and_then(|mv| mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX).map(str::to_string))
+        });
+        let Some(view_sql) = view_sql else {
+            continue;
+        };
+        let mut inner: BTreeSet<String> = BTreeSet::new();
+        collect_view_body_tables(&view_sql, &mut inner);
+        pending.extend(inner.into_iter().map(|n| (n, depth + 1)));
+    }
+    false
+}
+
+/// `true` when a mutating SQL statement reads a materialized view or target table with an active
+/// `TTL` expression, so a Multi-Raft leader can refuse it before the log.
+pub(crate) fn replicated_write_reads_ttl_mv_or_target(db: &TrajectDb, stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Select(_) | Statement::SetOp { .. } => false,
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => replicated_write_reads_ttl_mv_or_target(db, inner),
+        Statement::DeleteFrom { .. }
+        | Statement::PromoteDataset { .. }
+        | Statement::UpdateTable { .. }
+        | Statement::InsertInto { .. }
+        | Statement::CreateClickHouseMv { populate: true, .. }
+        | Statement::CreateMaterializedView { .. }
+        | Statement::RefreshMaterializedView { .. }
+        | Statement::AlterTable { .. } => statement_reads_ttl_mv_or_target(db, stmt),
+        _ => false,
+    }
+}
+
+fn custom_schema_has_aggregate_fn_cols(schema: &CustomTableSchema) -> bool {
+    crate::cluster::apply_level::mv_target_v3_semantics_active()
+        && schema.columns.iter().any(|c| {
+            matches!(
+                unwrap_custom_col_type(&c.col_type),
+                CustomColType::AggregateFunction(_)
+            )
+        })
+}
+
+fn any_joined_custom_table_has_aggregate_fn_cols(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    ctes: &CteMap,
+) -> bool {
+    if !crate::cluster::apply_level::mv_target_v3_semantics_active() {
+        return false;
+    }
+    stmt.joins.iter().any(|jc| {
+        let cand_opt = match &jc.table {
+            TableRef::MaterializedView(n) => jc.table_raw_name.as_deref().or(Some(n.as_str())),
+            _ => jc.table_raw_name.as_deref(),
+        };
+        let Some(cand) = cand_opt else {
+            return false;
+        };
+        let low = cand.to_ascii_lowercase();
+        if low == "__dual__" || is_virtual_catalog_table_lower(&low) || ctes.contains_key(&low) {
+            return false;
+        }
+        if db.mv_catalog().has_mv(cand) || db.mv_catalog().has_mv(&low) {
+            return false;
+        }
+        resolve_custom_table_name(db, cand)
+            .and_then(|actual| db.custom_tables().describe_table(&actual).ok())
+            .is_some_and(|schema| custom_schema_has_aggregate_fn_cols(&schema))
+    })
+}
+
+fn collect_right_join_mv_state_cols(
+    db: &TrajectDb,
+    cand: &str,
+) -> Vec<String> {
+    if !crate::cluster::apply_level::mv_target_v3_semantics_active() {
+        return Vec::new();
+    }
+    let low = cand.to_ascii_lowercase();
+    let mut state_cols: Vec<String> = Vec::new();
+    let mut push_unique = |name: &str| {
+        if !state_cols.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            state_cols.push(name.to_string());
+        }
+    };
+    if let Ok(Some(mv_def)) = db
+        .mv_catalog()
+        .get_mv_exact(cand)
+        .map(|o| o.or_else(|| db.mv_catalog().get_mv_exact(&low).ok().flatten()))
+    {
+        for agg in &mv_def.aggregates {
+            push_unique(&agg.alias);
+        }
+    } else if let Ok(target_mvs) = db.mv_catalog().get_mvs_for_target(cand)
+        && !target_mvs.is_empty()
+    {
+        for mv_def in &target_mvs {
+            for agg in &mv_def.aggregates {
+                push_unique(&agg.alias);
+            }
+        }
+        if let Some(actual) = resolve_custom_table_name(db, cand)
+            && let Ok(schema) = db.custom_tables().describe_table(&actual)
+        {
+            for col in &schema.columns {
+                if matches!(
+                    unwrap_custom_col_type(&col.col_type),
+                    CustomColType::AggregateFunction(_)
+                ) {
+                    push_unique(&col.name);
+                }
+            }
+        }
+    } else if let Some(actual) = resolve_custom_table_name(db, cand)
+        && let Ok(schema) = db.custom_tables().describe_table(&actual)
+        && custom_schema_has_aggregate_fn_cols(&schema)
+    {
+        for col in &schema.columns {
+            if matches!(
+                unwrap_custom_col_type(&col.col_type),
+                CustomColType::AggregateFunction(_)
+            ) {
+                push_unique(&col.name);
+            }
+        }
+    }
+    state_cols
+}
+
 fn expr_contains_subquery_or_volatile(expr: &Expr) -> bool {
     match expr {
         Expr::InSubquery { .. }
@@ -32457,6 +33844,7 @@ fn build_outer_scope_info(
                 && !db.mv_catalog().has_mv(&low)
                 && let Some(actual) = resolve_custom_table_name(db, c_name)
                 && let Ok(schema) = db.custom_tables().describe_table(&actual)
+                && !custom_schema_has_aggregate_fn_cols(&schema)
             {
                 let apply_final = fin
                     || matches!(
@@ -33757,6 +35145,9 @@ fn try_execute_copart_exists_agg(
     let Ok(inner_schema) = db.custom_tables().describe_table(&inner_actual) else {
         return Ok(None);
     };
+    if custom_schema_has_aggregate_fn_cols(&inner_schema) {
+        return Ok(None);
+    }
     let inner_apply_final = sub.final_modifier
         || matches!(inner_schema.engine, CustomTableEngine::ReplacingMergeTree { .. });
     let (ref inner_k_raw, ref outer_k_raw) = corr_eqs[0];
@@ -36511,6 +37902,9 @@ fn decorrelate_where_subqueries(
             let Ok(inner_schema) = db.custom_tables().describe_table(&inner_actual) else {
                 continue;
             };
+            if custom_schema_has_aggregate_fn_cols(&inner_schema) {
+                continue;
+            }
             let inner_apply_final = sub.final_modifier
                 || matches!(
                     inner_schema.engine,
@@ -37385,6 +38779,9 @@ fn decorrelate_where_subqueries(
                 }
                 let actual = resolve_custom_table_name(db, cand)?;
                 let schema = db.custom_tables().describe_table(&actual).ok()?;
+                if custom_schema_has_aggregate_fn_cols(&schema) {
+                    return None;
+                }
                 let apply_final = sub.final_modifier
                     || matches!(
                         schema.engine,
@@ -45782,6 +47179,7 @@ fn execute_select_leaf_inner(
         }
         TableRef::MaterializedView(view_name) => {
             let low = view_name.to_ascii_lowercase();
+            let v3_mv = crate::cluster::apply_level::mv_target_v3_semantics_active();
             if low == "__dual__" {
                 (Vec::new(), vec![BTreeMap::new()])
             } else if let Some((cols, rows, col_types, already_ns, sort_types)) = ctes.get(&low) {
@@ -45793,159 +47191,174 @@ fn execute_select_leaf_inner(
                     ctx.bind_wide_sort_types_map(sort_types, Some(qual));
                 }
                 (cols.clone(), rows.clone())
-            } else if let Some(mv_def) = db
-                .mv_catalog()
-                .get_mv(view_name)?
-                .or_else(|| db.mv_catalog().get_mv(&low).ok().flatten())
+            } else if !v3_mv
+                && let Some(mv_def) = db
+                    .mv_catalog()
+                    .get_mv(view_name)?
+                    .or_else(|| db.mv_catalog().get_mv(&low).ok().flatten())
             {
-                let legacy_mv_rls = crate::cluster::apply_level::replicated_apply_below(
-                    crate::cluster::apply_level::LEVEL_MV_SNAPSHOT_RLS,
-                );
-                let mut mv_policy_filters: Vec<(String, RlsPolicy)> = Vec::new();
-                let mv_scoped_to_caller = mv_def
-                    .tenant_scope
-                    .as_deref()
-                    .is_some_and(|mt| {
-                        caller_id
+                load_single_mv_rows_with_rls(
+                    db,
+                    guard,
+                    &mv_def,
+                    &caller_id,
+                    caller_is_admin,
+                    active_role,
+                    &span_rls_policies,
+                )?
+            } else if v3_mv
+                && let Some(mv_def) = db
+                    .mv_catalog()
+                    .get_mv_exact(view_name)?
+                    .or_else(|| db.mv_catalog().get_mv_exact(&low).ok().flatten())
+            {
+                let (cols, mut rows) = load_single_mv_rows_with_rls(
+                    db,
+                    guard,
+                    &mv_def,
+                    &caller_id,
+                    caller_is_admin,
+                    active_role,
+                    &span_rls_policies,
+                )?;
+                if let Some(ref tgt) = mv_def.target_table
+                    && let Some(actual_tgt) = resolve_custom_table_name(db, tgt)
+                    && let Ok(schema) = db.custom_tables().describe_table(&actual_tgt)
+                    && let Some(ref ttl_expr) = schema.ttl
+                {
+                    let now_ns = i64::try_from(crate::engine::replicated_apply_or_local_ns())
+                        .unwrap_or(i64::MAX);
+                    let mut kept = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        if !is_mv_row_expired_by_target_ttl(ttl_expr, &schema, &row, now_ns)? {
+                            kept.push(row);
+                        }
+                    }
+                    rows = kept;
+                }
+                (cols, rows)
+            } else if v3_mv
+                && let target_mvs = db.mv_catalog().get_mvs_for_target(view_name)?
+                && !target_mvs.is_empty()
+            {
+                let mut cols: Vec<String> = Vec::new();
+                let mut all_rows: Vec<RowMap> = Vec::new();
+                let physical_target = resolve_custom_table_name(db, view_name);
+                let physical_schema = if let Some(ref actual_name) = physical_target {
+                    let schema = db.custom_tables().describe_table(actual_name)?;
+                    if !caller_id.is_admin
+                        && (schema.owner_role.is_some() || schema.tenant_scope.is_some())
+                    {
+                        schema.check_owner_access(
+                            caller_id.role_name.as_deref(),
+                            caller_id.is_admin,
+                            caller_id.tenant_scope.as_deref(),
+                        )?;
+                    }
+                    for c in &schema.columns {
+                        cols.push(c.name.clone());
+                    }
+                    Some((actual_name.clone(), schema))
+                } else {
+                    None
+                };
+
+                let now_ns = i64::try_from(crate::engine::replicated_apply_or_local_ns())
+                    .unwrap_or(i64::MAX);
+
+                let mut apply_final_target = stmt.final_modifier;
+                if let Some((ref actual_name, ref schema)) = physical_schema {
+                    apply_final_target = stmt.final_modifier
+                        || matches!(
+                            schema.engine,
+                            CustomTableEngine::ReplacingMergeTree { .. }
+                                | CustomTableEngine::SummingMergeTree { .. }
+                        );
+                    let mut table_rls: Vec<RlsPolicy> = Vec::new();
+                    if !caller_is_admin
+                        && let Some(role_name) = active_role
+                    {
+                        for p in guard.policies_for_role_effective(role_name)? {
+                            if p.table_name.eq_ignore_ascii_case(actual_name)
+                                || p.table_name == "*"
+                            {
+                                table_rls.push(p);
+                            }
+                        }
+                    }
+                    let phys_rows = db.custom_tables().scan_rows(actual_name, apply_final_target)?;
+                    for mut prow in phys_rows {
+                        if !table_rls.is_empty() && !row_satisfies_rls(&prow, &table_rls) {
+                            continue;
+                        }
+                        attach_physical_target_merge_states(&mut prow, schema, &target_mvs);
+                        all_rows.push(prow);
+                    }
+                }
+
+                let mut accessible_mvs = 0usize;
+                let mut first_denied_mv: Option<String> = None;
+                for mv_def in &target_mvs {
+                    if !caller_id.is_admin
+                        && let Some(ref mt) = mv_def.tenant_scope
+                        && !caller_id
                             .tenant_scope
                             .as_deref()
                             .is_some_and(|ct| ct.eq_ignore_ascii_case(mt))
-                    });
-                if legacy_mv_rls {
-                    if !caller_id.is_admin
-                        && !span_rls_policies.is_empty()
-                        && mv_def.source_table == MvSourceTable::Spans
-                        && !mv_scoped_to_caller
                     {
-                        for pol in &span_rls_policies {
-                            let has_col = mv_def
-                                .group_by_keys
-                                .iter()
-                                .any(|gk| gk.output_name().eq_ignore_ascii_case(&pol.filter_column));
-                            if !has_col {
-                                return Err(DbError::PermissionDenied(format!(
-                                    "permission denied: materialized view '{}' aggregates spans without tenant RLS column '{}'",
-                                    mv_def.name, pol.filter_column
-                                )));
-                            }
+                        if first_denied_mv.is_none() {
+                            first_denied_mv = Some(mv_def.name.clone());
+                        }
+                        continue;
+                    }
+                    accessible_mvs += 1;
+                    let (mv_cols, mut mv_rows) = load_single_mv_rows_with_rls(
+                        db,
+                        guard,
+                        mv_def,
+                        &caller_id,
+                        caller_is_admin,
+                        active_role,
+                        &span_rls_policies,
+                    )?;
+                    for c in mv_cols {
+                        if !cols.iter().any(|existing| existing.eq_ignore_ascii_case(&c)) {
+                            cols.push(c);
                         }
                     }
-                } else if !caller_is_admin {
-                    // Enforce source-table row-level security policies on non-superuser readers of
-                    // incremental MVs sourced from `spans`, `scores`, or policy-protected tables.
-                    let mut required_mv_policies: Vec<RlsPolicy> = Vec::new();
-                    match &mv_def.source_table {
-                        MvSourceTable::Spans | MvSourceTable::Scores => {
-                            required_mv_policies.extend(span_rls_policies.iter().cloned());
-                            if mv_def.source_table == MvSourceTable::Scores
-                                && let Some(role_name) = active_role
-                            {
-                                for p in guard.policies_for_role_effective(role_name)? {
-                                    if p.table_name == "scores" {
-                                        required_mv_policies.push(p);
-                                    }
-                                }
-                            }
-                        }
-                        MvSourceTable::Custom(src_tbl) => {
-                            if let Some(role_name) = active_role {
-                                for p in guard.policies_for_role_effective(role_name)? {
-                                    if p.table_name.eq_ignore_ascii_case(src_tbl)
-                                        || p.table_name == "*"
-                                    {
-                                        required_mv_policies.push(p);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for pol in required_mv_policies {
-                        let is_tenant_scope_col = matches!(
-                            pol.filter_column.to_ascii_lowercase().as_str(),
-                            "project_id" | "tenant_id" | "org_id" | "workspace_id"
-                        );
-                        let enforced_by_scope = mv_scoped_to_caller
-                            && is_tenant_scope_col
-                            && matches!(
-                                mv_def.source_table,
-                                MvSourceTable::Spans | MvSourceTable::Scores
-                            )
-                            && mv_def
-                                .tenant_scope
-                                .as_deref()
-                                .is_some_and(|mt| mt.eq_ignore_ascii_case(&pol.filter_value));
-                        let already_enforced = enforced_by_scope
-                            || (!pol.filter_value.eq_ignore_ascii_case("NULL")
-                                && mv_def.rls_filters.iter().any(|(col, val)| {
-                                    col.eq_ignore_ascii_case(&pol.filter_column)
-                                        && val == &pol.filter_value
-                                }));
-                        if already_enforced {
-                            continue;
-                        }
-                        let matched_gk = mv_def.group_by_keys.iter().find(|gk| {
-                            gk.direct_source_column()
-                                .is_some_and(|src| src.eq_ignore_ascii_case(&pol.filter_column))
-                        });
-                        let Some(gk) = matched_gk else {
-                            return Err(DbError::PermissionDenied(format!(
-                                "permission denied: materialized view '{}' reads '{}' without exposing row-level security column '{}'",
-                                mv_def.name,
-                                mv_def.source_table.as_str(),
-                                pol.filter_column
-                            )));
-                        };
-                        mv_policy_filters.push((gk.output_name().to_string(), pol));
-                    }
-                }
-                let mut cols: Vec<String> = Vec::new();
-                for gk in &mv_def.group_by_keys {
-                    cols.push(gk.output_name().to_string());
-                }
-                for agg in &mv_def.aggregates {
-                    cols.push(agg.alias.clone());
-                }
-                let mv_rows = db.mv_catalog().query_mv_rows_scoped(
-                    &mv_def.name,
-                    caller_id.tenant_scope.as_deref(),
-                    caller_id.is_admin,
-                )?;
-                let mut rows: Vec<RowMap> = mv_rows
-                    .into_iter()
-                    .map(|mr| {
-                        let mut r = mr.to_flat_row();
-                        // Attach partial AggregateStates under hidden internal keys so `*Merge`
-                        // combinators perform exact state merges across MV buckets!
-                        for (alias, st) in mr.states {
-                            r.insert(format!("__mv_state__{alias}"), st.to_json());
-                        }
-                        r
-                    })
-                    .collect();
-                if legacy_mv_rls {
-                    if !caller_id.is_admin
-                        && !span_rls_policies.is_empty()
-                        && mv_def.source_table == MvSourceTable::Spans
-                        && !mv_scoped_to_caller
+                    if let Some((_, ref schema)) = physical_schema
+                        && let Some(ref ttl_expr) = schema.ttl
                     {
-                        rows.retain(|row| {
-                            span_rls_policies.iter().all(|pol| {
-                                row.iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
-                                    .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
-                            })
-                        });
+                        let mut kept = Vec::with_capacity(mv_rows.len());
+                        for row in mv_rows {
+                            if !is_mv_row_expired_by_target_ttl(ttl_expr, schema, &row, now_ns)? {
+                                kept.push(row);
+                            }
+                        }
+                        mv_rows = kept;
                     }
-                } else if !mv_policy_filters.is_empty() {
-                    rows.retain(|row| {
-                        mv_policy_filters.iter().all(|(out_col, pol)| {
-                            row.iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(out_col))
-                                .is_some_and(|(_, v)| rls_value_matches(v, &pol.filter_value))
-                        })
-                    });
+                    all_rows.extend(mv_rows);
                 }
-                (cols, rows)
+                if physical_schema.is_none()
+                    && accessible_mvs == 0
+                    && let Some(denied_name) = first_denied_mv
+                {
+                    return Err(DbError::PermissionDenied(format!(
+                        "cross-tenant read denied for materialized view '{denied_name}'"
+                    )));
+                }
+
+                if apply_final_target
+                    && let Some((_, ref schema)) = physical_schema
+                    && matches!(
+                        schema.engine,
+                        CustomTableEngine::SummingMergeTree { .. }
+                            | CustomTableEngine::ReplacingMergeTree { .. }
+                    )
+                {
+                    all_rows = merge_target_mv_and_physical_rows(all_rows, schema);
+                }
+                (cols, all_rows)
             } else if let Some(actual_name) = resolve_custom_table_name(db, view_name) {
                 let schema = db.custom_tables().describe_table(&actual_name)?;
                 if !caller_id.is_admin
@@ -45981,14 +47394,21 @@ fn execute_select_leaf_inner(
                 }
                 let apply_final = stmt.final_modifier
                     || matches!(schema.engine, CustomTableEngine::ReplacingMergeTree { .. });
+                let has_aggregate_fn_cols = custom_schema_has_aggregate_fn_cols(&schema);
+                let has_any_agg_fn_cols = has_aggregate_fn_cols
+                    || any_joined_custom_table_has_aggregate_fn_cols(db, &stmt, ctes);
 
                 // Extract zero-RowMap `.ctseg` columnar pushdown predicates (`CtColPred`) up front!
                 // For join queries (all INNER/LEFT), extract necessary single-alias filters
                 // (including disjunctive OR branches) while keeping `all_where_pushed = false`
-                // so full post-join `WHERE` still evaluates afterward.
+                // so full post-join `WHERE` still evaluates afterward. Skip columnar pushdown
+                // when the table declares `AggregateFunction(...)` state columns so predicates
+                // evaluate on decoded/finalized values after `attach_physical_target_merge_states`.
                 let select_aliases = collect_select_alias_names(&stmt.projections);
                 let select_aliases_opt = (!select_aliases.is_empty()).then_some(&select_aliases);
-                let (mut ct_preds, all_where_pushed) = if stmt.joins.is_empty() {
+                let (mut ct_preds, all_where_pushed) = if has_aggregate_fn_cols {
+                    (Vec::new(), false)
+                } else if stmt.joins.is_empty() {
                     extract_custom_ct_predicates_with_extras_and_aliases(
                         stmt.where_clause.as_ref(),
                         stmt.from_alias.as_deref(),
@@ -46019,7 +47439,8 @@ fn execute_select_leaf_inner(
                 // (e.g. TPC-H Q15 `supplier JOIN revenue0 WHERE s_suppkey = supplier_no AND
                 // total_revenue = <max>` -> pushes `s_suppkey = 8449` into `supplier` BEFORE
                 // decoding 10,000 supplier rows!).
-                if stmt.joins.len() == 1
+                if !has_aggregate_fn_cols
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Inner)
                     && stmt.joins[0].using_cols.is_empty()
                     && !stmt.joins[0].any_strictness
@@ -46180,7 +47601,8 @@ fn execute_select_leaf_inner(
                                 cols.iter()
                                     .any(|c| c.eq_ignore_ascii_case(&p.filter_column))
                             })));
-                if !rls_applies_to_custom
+                if !has_aggregate_fn_cols
+                    && !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46242,7 +47664,8 @@ fn execute_select_leaf_inner(
                         }
                     }
                 }
-                if !rls_applies_to_custom
+                if !has_aggregate_fn_cols
+                    && !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46280,7 +47703,8 @@ fn execute_select_leaf_inner(
                     !crate::cluster::apply_level::replicated_apply_below(
                         crate::cluster::apply_level::LEVEL_STREAMING_EXPORT_BUDGET,
                     );
-                if !rls_applies_to_custom
+                if !has_aggregate_fn_cols
+                    && !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && stmt.group_by.is_empty()
@@ -46617,7 +48041,8 @@ fn execute_select_leaf_inner(
 
                 // Zero-RowMap exact corpus-wide Okapi BM25 Top-K fast path for custom tables
                 // (`ORDER BY BM25_SCORE(col, 'query') DESC LIMIT k`, SearchBench Q33–Q53!).
-                if !rls_applies_to_custom
+                if !has_aggregate_fn_cols
+                    && !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
                     && !select_has_row_multiplying_func(&stmt)
@@ -46647,7 +48072,8 @@ fn execute_select_leaf_inner(
                 // Vectorized `.ctidx`-driven `COUNT(DISTINCT a.key)` semi-join (`Q84–Q92`):
                 // builds compact `u128` hex32 key set on the smaller/non-text side and probes
                 // the `.ctidx`-filtered side with 0 bytes of `Body` read!
-                if stmt.joins.len() == 1
+                if !has_any_agg_fn_cols
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Inner)
                     && !stmt.joins[0].any_strictness
                     && stmt.joins[0].using_cols.is_empty()
@@ -46691,7 +48117,8 @@ fn execute_select_leaf_inner(
                 // Zero-`RowMap` pipelined vectorized columnar multi-way INNER JOIN + aggregation
                 // engine (Yannakakis+ acyclic semi-join reduction + BloomInt pushdown +
                 // pre-materialized dimension-to-group-slot folding + parallel probe!).
-                if !stmt.joins.is_empty()
+                if !has_any_agg_fn_cols
+                    && !stmt.joins.is_empty()
                     && stmt.joins.iter().all(|j| {
                         matches!(j.kind, JoinKind::Inner)
                             && !j.any_strictness
@@ -46748,7 +48175,8 @@ fn execute_select_leaf_inner(
                 }
 
                 // Zero-`RowMap` vectorized `.ctseg` standalone `LEFT OUTER JOIN + GROUP BY left.k + COUNT(right.c)`!
-                if stmt.joins.len() == 1
+                if !has_any_agg_fn_cols
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Left)
                     && !stmt.joins[0].any_strictness
                     && stmt.joins[0].using_cols.is_empty()
@@ -46779,7 +48207,8 @@ fn execute_select_leaf_inner(
 
                 // Zero-`RowMap` vectorized streaming `.ctseg` 2-table `LEFT OUTER JOIN` aggregation
                 // (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, ungrouped or grouped, unique or duplicate right keys)!
-                if stmt.joins.len() == 1
+                if !has_any_agg_fn_cols
+                    && stmt.joins.len() == 1
                     && matches!(stmt.joins[0].kind, JoinKind::Left)
                     && !stmt.joins[0].any_strictness
                     && stmt.joins[0].using_cols.is_empty()
@@ -47256,7 +48685,8 @@ fn execute_select_leaf_inner(
                     None
                 };
                 type TopkColSpec = (String, bool, Option<bool>);
-                let push_topk: Option<(Vec<TopkColSpec>, usize)> = if all_where_pushed
+                let push_topk: Option<(Vec<TopkColSpec>, usize)> = if !has_aggregate_fn_cols
+                    && all_where_pushed
                     && !rls_applies_to_custom
                     && stmt.joins.is_empty()
                     && stmt.array_joins.is_empty()
@@ -47427,6 +48857,11 @@ fn execute_select_leaf_inner(
                     )?
                 };
                 scan_scratch.absorb(ct_charged);
+                if has_aggregate_fn_cols {
+                    for row in &mut rows {
+                        attach_physical_target_merge_states(row, &schema, &[]);
+                    }
+                }
                 if all_where_pushed && stmt.joins.is_empty() && stmt.array_joins.is_empty() {
                     streamed_where_applied = true;
                 }
@@ -48322,7 +49757,15 @@ fn execute_select_leaf_inner(
                 if db.mv_catalog().has_mv(cand) || db.mv_catalog().has_mv(&low) {
                     return None;
                 }
-                resolve_custom_table_name(db, cand)
+                let actual = resolve_custom_table_name(db, cand)?;
+                if db
+                    .custom_tables()
+                    .describe_table(&actual)
+                    .is_ok_and(|s| custom_schema_has_aggregate_fn_cols(&s))
+                {
+                    return None;
+                }
+                Some(actual)
             })
         } else {
             None
@@ -48923,7 +50366,7 @@ fn execute_select_leaf_inner(
         }
 
         // 1. Projection pushdown: request ONLY columns referenced on `jc.alias` instead of `*`!
-        let pushed_projections: Vec<SelectItem> = if !jc.using_cols.is_empty() {
+        let mut pushed_projections: Vec<SelectItem> = if !jc.using_cols.is_empty() {
             vec![SelectItem::Wildcard]
         } else {
             jc.alias
@@ -48940,6 +50383,24 @@ fn execute_select_leaf_inner(
                 })
                 .unwrap_or_else(|| vec![SelectItem::Wildcard])
         };
+        if jc.column_aliases.is_empty()
+            && let TableRef::MaterializedView(ref n) = jc.table
+        {
+            let cand = join_raw_name.as_deref().unwrap_or(n.as_str());
+            let low = cand.to_ascii_lowercase();
+            if low != "__dual__"
+                && !is_virtual_catalog_table_lower(&low)
+                && !ctes.contains_key(&low)
+            {
+                for scol in collect_right_join_mv_state_cols(db, cand) {
+                    let hidden = format!("__mv_state__{scol}");
+                    pushed_projections.push(SelectItem::Expr {
+                        expr: Expr::Column(hidden.clone()),
+                        alias: Some(hidden),
+                    });
+                }
+            }
+        }
 
         // 2. Right-side WHERE predicate pushdown (INNER JOIN) + Trace/ID Semi-Join pushdown!
         let mut right_where_conjuncts: Vec<Expr> = Vec::new();
@@ -49190,6 +50651,11 @@ fn execute_select_leaf_inner(
             ctx.bind_wide_sort_types_map(&right_sort_types, r_qualifier.as_deref());
         }
         let r_cols = r_res.columns;
+        let visible_r_cols: Vec<String> = r_cols
+            .iter()
+            .filter(|c| !c.starts_with("__mv_state__"))
+            .cloned()
+            .collect();
         let r_rows: Vec<RowMap> = r_res
             .rows
             .into_iter()
@@ -49202,7 +50668,7 @@ fn execute_select_leaf_inner(
             })
             .collect();
         let l_pad_cols = default_cols.clone();
-        merge_join_default_cols(&mut default_cols, &r_cols, jc);
+        merge_join_default_cols(&mut default_cols, &visible_r_cols, jc);
         source_rows = execute_join(
             source_rows,
             r_rows,
@@ -49211,7 +50677,7 @@ fn execute_select_leaf_inner(
             Some(qctx),
             &l_pad_cols,
             effective_from_alias.as_deref(),
-            &r_cols,
+            &visible_r_cols,
         )?;
     }
 
@@ -71459,16 +72925,38 @@ fn eval_agg_expr(
                 if group.is_empty() {
                     return Ok(JsonValue::Null);
                 }
-                let state_col_name = match col_arg {
-                    Expr::Column(c) => Some(c.rsplit('.').next().unwrap_or(c).to_string()),
+                let state_col_ref = match col_arg {
+                    Expr::Column(c) => match c.rsplit_once('.') {
+                        Some((q, col)) => Some((Some(q.to_string()), col.to_string())),
+                        None => Some((None, c.clone())),
+                    },
                     _ => None,
                 };
                 // 1. Incremental MV target table partial states (`__mv_state__<col>`).
-                if let Some(ref cname) = state_col_name {
+                if let Some((ref qual_opt, ref cname)) = state_col_ref {
+                    let qual_key = qual_opt
+                        .as_ref()
+                        .map(|q| format!("{q}.__mv_state__{cname}"));
                     let state_key = format!("__mv_state__{cname}");
                     let mut states: Vec<AggregateState> = Vec::new();
                     for r in group {
-                        if let Some(sv) = r.get(&state_key)
+                        let sv_opt = qual_key
+                            .as_ref()
+                            .and_then(|qk| {
+                                r.get(qk).or_else(|| {
+                                    r.iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(qk))
+                                        .map(|(_, v)| v)
+                                })
+                            })
+                            .or_else(|| {
+                                r.get(&state_key).or_else(|| {
+                                    r.iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(&state_key))
+                                        .map(|(_, v)| v)
+                                })
+                            });
+                        if let Some(sv) = sv_opt
                             && let Ok(st) = AggregateState::from_json(sv)
                         {
                             states.push(st);
@@ -71745,17 +73233,39 @@ fn eval_agg_expr(
                 } else {
                     eff_args.first()
                 };
-                let state_col_name = col_arg.and_then(|e| match e {
-                    Expr::Column(c) => Some(c.rsplit('.').next().unwrap_or(c).to_string()),
+                let state_col_ref = col_arg.and_then(|e| match e {
+                    Expr::Column(c) => match c.rsplit_once('.') {
+                        Some((q, col)) => Some((Some(q.to_string()), col.to_string())),
+                        None => Some((None, c.clone())),
+                    },
                     _ => None,
                 });
 
                 // 1. True partial-state merge path when rows carry `__mv_state__<col>` from `MaterializedViewCatalog`!
-                if let Some(ref cname) = state_col_name {
+                if let Some((ref qual_opt, ref cname)) = state_col_ref {
+                    let qual_key = qual_opt
+                        .as_ref()
+                        .map(|q| format!("{q}.__mv_state__{cname}"));
                     let state_key = format!("__mv_state__{cname}");
                     let mut states: Vec<AggregateState> = Vec::new();
                     for r in group {
-                        if let Some(sv) = r.get(&state_key)
+                        let sv_opt = qual_key
+                            .as_ref()
+                            .and_then(|qk| {
+                                r.get(qk).or_else(|| {
+                                    r.iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(qk))
+                                        .map(|(_, v)| v)
+                                })
+                            })
+                            .or_else(|| {
+                                r.get(&state_key).or_else(|| {
+                                    r.iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(&state_key))
+                                        .map(|(_, v)| v)
+                                })
+                            });
+                        if let Some(sv) = sv_opt
                             && let Ok(st) = AggregateState::from_json(sv)
                         {
                             states.push(st);
@@ -88212,6 +89722,13 @@ fn try_execute_ctseg_distinct_join_count(
     let Some(b_actual) = resolve_custom_table_name(db, b_cand) else {
         return Ok(None);
     };
+    if db
+        .custom_tables()
+        .describe_table(&b_actual)
+        .is_ok_and(|s| custom_schema_has_aggregate_fn_cols(&s))
+    {
+        return Ok(None);
+    }
 
     // Match `ON <a_alias>.<a_col> = <b_alias>.<b_col>` (or flipped).
     let Some(Expr::Binary {
@@ -146413,6 +147930,176 @@ mod tests {
     }
 
     #[test]
+    fn mv_to_target_merges_physical_rows_dml_ttl_multiple_views_and_preserves_data_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_to_target_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+
+        db.query(
+            "CREATE TABLE target_rollup (project_id String, cnt UInt64, total_cost Float64) \
+             ENGINE = SummingMergeTree((cnt, total_cost)) ORDER BY project_id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_one TO target_rollup AS \
+             SELECT project_id, count() AS cnt, sum(cost_usd) AS total_cost \
+             FROM spans WHERE name = 'v1' GROUP BY project_id",
+        )
+        .unwrap();
+
+        let make_span = |proj: &str, name: &str, cost: f64, ts_ns: u64| {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("project_id".into(), JsonValue::String(proj.into()));
+            Span {
+                trace_id: crate::model::ids::TraceId::new_random(),
+                span_id: crate::model::ids::SpanId::new_random(),
+                name: name.into(),
+                cost_usd: cost,
+                start_ns: ts_ns,
+                end_ns: ts_ns + 1_000_000,
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+
+        db.ingest_spans_lww(vec![make_span("p1", "v1", 10.0, now_ns)])
+            .unwrap();
+        // Positive control: first view's row is readable from target_rollup.
+        let r0 = db
+            .query("SELECT project_id, cnt, total_cost FROM target_rollup ORDER BY project_id")
+            .unwrap();
+        assert_eq!(r0.rows.len(), 1);
+        assert_eq!(r0.rows[0][0].as_str(), Some("p1"));
+
+        // 1. Direct backfill INSERT into target_rollup MUST be visible on SELECT.
+        db.query(
+            "INSERT INTO target_rollup (project_id, cnt, total_cost) VALUES ('hist', 5, 50.0)",
+        )
+        .unwrap();
+        let r1 = db
+            .query("SELECT project_id, cnt, total_cost FROM target_rollup ORDER BY project_id")
+            .unwrap();
+        let projs1: Vec<&str> = r1.rows.iter().filter_map(|r| r[0].as_str()).collect();
+        assert_eq!(
+            projs1,
+            vec!["hist", "p1"],
+            "backfilled physical row inserted into target_rollup must appear in SELECT"
+        );
+
+        // 2. A second MV targeting the same target_rollup MUST also contribute its rows.
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_two TO target_rollup AS \
+             SELECT project_id, count() AS cnt, sum(cost_usd) AS total_cost \
+             FROM spans WHERE name = 'v2' GROUP BY project_id",
+        )
+        .unwrap();
+        db.ingest_spans_lww(vec![make_span("p2", "v2", 20.0, now_ns)])
+            .unwrap();
+        let r2 = db
+            .query("SELECT project_id, cnt, total_cost FROM target_rollup ORDER BY project_id")
+            .unwrap();
+        let projs2: Vec<&str> = r2.rows.iter().filter_map(|r| r[0].as_str()).collect();
+        assert_eq!(
+            projs2,
+            vec!["hist", "p1", "p2"],
+            "second MV targeting target_rollup must contribute its groups to SELECT"
+        );
+
+        // 3. ALTER TABLE target_rollup DELETE WHERE must delete matching MV groups too.
+        db.query("ALTER TABLE target_rollup DELETE WHERE project_id = 'p1'")
+            .unwrap();
+        let r3 = db
+            .query("SELECT project_id FROM target_rollup ORDER BY project_id")
+            .unwrap();
+        let projs3: Vec<&str> = r3.rows.iter().filter_map(|r| r[0].as_str()).collect();
+        assert_eq!(
+            projs3,
+            vec!["hist", "p2"],
+            "ALTER TABLE DELETE on target_rollup must remove matching MV rows"
+        );
+
+        // 4. DROP VIEW target_rollup (by target table name) must NOT drop mv_one or mv_two.
+        assert!(
+            db.query("DROP VIEW target_rollup").is_err(),
+            "DROP VIEW by target table name must not drop an MV targeting that table"
+        );
+        assert!(db.mv_catalog().get_mv_exact("mv_one").unwrap().is_some());
+        assert!(db.mv_catalog().get_mv_exact("mv_two").unwrap().is_some());
+
+        // 5. Dropping mv_two must preserve its already-aggregated data in target_rollup.
+        db.query("DROP MATERIALIZED VIEW mv_two").unwrap();
+        let r4 = db
+            .query("SELECT project_id FROM target_rollup ORDER BY project_id")
+            .unwrap();
+        let projs4: Vec<&str> = r4.rows.iter().filter_map(|r| r[0].as_str()).collect();
+        assert_eq!(
+            projs4,
+            vec!["hist", "p2"],
+            "dropping mv_two must keep previously materialized rows in target_rollup"
+        );
+
+        // 6. TRUNCATE TABLE target_rollup must clear both physical and MV rows.
+        db.ingest_spans_lww(vec![make_span("p3", "v1", 30.0, now_ns)])
+            .unwrap();
+        db.query("TRUNCATE TABLE target_rollup").unwrap();
+        let r5 = db.query("SELECT project_id FROM target_rollup").unwrap();
+        assert!(
+            r5.rows.is_empty(),
+            "TRUNCATE TABLE target_rollup must clear all rows including view state, got {:?}",
+            r5.rows
+        );
+
+        // 7. Target table TTL must expire old view groups on reads.
+        db.query(
+            "CREATE TABLE target_ttl (hour DateTime('UTC'), project_id String, cnt UInt64) \
+             ENGINE = SummingMergeTree((cnt)) ORDER BY (hour, project_id) \
+             TTL hour + INTERVAL 1 DAY DELETE",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_ttl TO target_ttl AS \
+             SELECT toStartOfHour(start_ns) AS hour, project_id, count() AS cnt \
+             FROM spans WHERE name = 'ttl_span' GROUP BY hour, project_id",
+        )
+        .unwrap();
+        let ten_days_ns: u64 = 10 * 86_400 * 1_000_000_000;
+        db.ingest_spans_lww(vec![
+            make_span("old_proj", "ttl_span", 1.0, now_ns - ten_days_ns),
+            make_span("new_proj", "ttl_span", 1.0, now_ns),
+        ])
+        .unwrap();
+        let r_ttl = db
+            .query("SELECT project_id FROM target_ttl ORDER BY project_id")
+            .unwrap();
+        let ttl_projs: Vec<&str> = r_ttl.rows.iter().filter_map(|r| r[0].as_str()).collect();
+        assert_eq!(
+            ttl_projs,
+            vec!["new_proj"],
+            "target table TTL must exclude expired MV groups"
+        );
+
+        // 8. TTL directly on CREATE MATERIALIZED VIEW must be rejected instead of silently ignored.
+        assert!(
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_bad_ttl ENGINE = SummingMergeTree() ORDER BY project_id \
+                 TTL start_ns + INTERVAL 1 DAY DELETE AS \
+                 SELECT project_id, count() AS cnt FROM spans GROUP BY project_id"
+            )
+            .is_err(),
+            "TTL directly on CREATE MATERIALIZED VIEW must return an error"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn window_partition_by_volatile_skips_cache_and_triggers_replicated_guard() {
         for volatile_sql in [
             "DELETE FROM audit WHERE id IN (SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY ts >= now()) AS n FROM audit) s WHERE n = 1)",
@@ -146564,6 +148251,231 @@ mod tests {
         );
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_direct_read_returns_exact_min_max_uniq_argmin_argmax_and_quantiles_after_update() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_update_aggs_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        let now_ns = 1_700_000_000_000_000_000u64;
+
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_agg_upd ENGINE = AggregatingMergeTree() ORDER BY model AS \
+             SELECT model, \
+                    count() AS cnt, \
+                    sum(cost_usd) AS sum_cost, \
+                    min(cost_usd) AS min_cost, \
+                    max(cost_usd) AS max_cost, \
+                    uniq(user_id) AS uniq_u, \
+                    quantile(0.5)(cost_usd) AS p50_cost, \
+                    argMin(name, cost_usd) AS min_name, \
+                    argMax(name, cost_usd) AS max_name \
+             FROM spans WHERE model = 'gpt-4' GROUP BY model",
+        )
+        .unwrap();
+
+        let tid = crate::model::ids::TraceId::new_random();
+        let s1 = crate::model::ids::SpanId::new_random();
+        let s2 = crate::model::ids::SpanId::new_random();
+        let s3 = crate::model::ids::SpanId::new_random();
+        let make = |sid: crate::model::ids::SpanId,
+                    name: &str,
+                    user: &str,
+                    cost: f64,
+                    ver_ns: u64| Span {
+            trace_id: tid,
+            span_id: sid,
+            model: "gpt-4".into(),
+            name: name.into(),
+            user_id: user.into(),
+            cost_usd: cost,
+            start_ns: now_ns,
+            end_ns: now_ns + ver_ns,
+            ..Span::default()
+        };
+
+        db.ingest_spans_lww(vec![
+            make(s1, "cheap", "u1", 10.0, 100),
+            make(s2, "mid", "u2", 100.0, 100),
+            make(s3, "expensive", "u3", 1000.0, 100),
+        ])
+        .unwrap();
+
+        // Positive control BEFORE any update.
+        let before = db
+            .query(
+                "SELECT cnt, sum_cost, min_cost, max_cost, uniq_u, p50_cost, min_name, max_name \
+                 FROM mv_agg_upd",
+            )
+            .unwrap();
+        assert_eq!(before.rows.len(), 1);
+        assert_eq!(before.rows[0][0].as_i64(), Some(3));
+        assert!((before.rows[0][2].as_f64().unwrap() - 10.0).abs() < 1e-9);
+        assert!((before.rows[0][3].as_f64().unwrap() - 1000.0).abs() < 1e-9);
+        assert_eq!(before.rows[0][4].as_i64(), Some(3));
+        assert_eq!(before.rows[0][6].as_str(), Some("cheap"));
+        assert_eq!(before.rows[0][7].as_str(), Some("expensive"));
+
+        // Update s1 (10 -> 50, u1 -> u2, cheap -> updated_low) and s3 (1000 -> 200, u3 -> u2, expensive -> updated_high).
+        db.ingest_spans_lww(vec![
+            make(s1, "updated_low", "u2", 50.0, 200),
+            make(s3, "updated_high", "u2", 200.0, 200),
+        ])
+        .unwrap();
+
+        let check_updated = |label: &str, qdb: &TrajectDb| {
+            let after = qdb
+                .query(
+                    "SELECT cnt, sum_cost, min_cost, max_cost, uniq_u, p50_cost, min_name, max_name \
+                     FROM mv_agg_upd",
+                )
+                .unwrap();
+            assert_eq!(after.rows.len(), 1, "{label}");
+            assert_eq!(after.rows[0][0].as_i64(), Some(3), "{label}: cnt");
+            assert!(
+                (after.rows[0][1].as_f64().unwrap() - 350.0).abs() < 1e-9,
+                "{label}: sum_cost"
+            );
+            assert!(
+                (after.rows[0][2].as_f64().unwrap() - 50.0).abs() < 1e-9,
+                "{label}: min_cost must be 50.0 after update, got {:?}",
+                after.rows[0][2]
+            );
+            assert!(
+                (after.rows[0][3].as_f64().unwrap() - 200.0).abs() < 1e-9,
+                "{label}: max_cost must be 200.0 after update, got {:?}",
+                after.rows[0][3]
+            );
+            assert_eq!(
+                after.rows[0][4].as_i64(),
+                Some(1),
+                "{label}: uniq_u must be 1 after update, got {:?}",
+                after.rows[0][4]
+            );
+            let p50 = after.rows[0][5].as_f64().unwrap();
+            assert!(
+                (p50 - 100.0).abs() < 25.0,
+                "{label}: p50_cost must reflect [50, 100, 200], got {p50}"
+            );
+            assert_eq!(
+                after.rows[0][6].as_str(),
+                Some("updated_low"),
+                "{label}: argMin must update after span change"
+            );
+            assert_eq!(
+                after.rows[0][7].as_str(),
+                Some("updated_high"),
+                "{label}: argMax must update after span change"
+            );
+        };
+
+        check_updated("before_restart", &db);
+
+        // Also test `*Merge` combinator reads on the updated view!
+        let merge_res = db
+            .query(
+                "SELECT minMerge(min_cost), maxMerge(max_cost), uniqMerge(uniq_u) FROM mv_agg_upd",
+            )
+            .unwrap();
+        assert_eq!(merge_res.rows.len(), 1);
+        assert!((merge_res.rows[0][0].as_f64().unwrap() - 50.0).abs() < 1e-9);
+        assert!((merge_res.rows[0][1].as_f64().unwrap() - 200.0).abs() < 1e-9);
+        assert_eq!(merge_res.rows[0][2].as_i64(), Some(1));
+
+        // Also test non-POPULATE view isolation: a pre-existing span ingested before CREATE must
+        // not appear in recomputed min/max after a later span update!
+        let mut pre_span = make(
+            crate::model::ids::SpanId::new_random(),
+            "pre_existing_tiny",
+            "u_pre",
+            0.01,
+            50,
+        );
+        pre_span.model = "gpt-4-nopop".into();
+        db.ingest_spans_lww(vec![pre_span]).unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_nopop_upd ENGINE = AggregatingMergeTree() ORDER BY model AS \
+             SELECT model, min(cost_usd) AS min_c, max(cost_usd) AS max_c \
+             FROM spans WHERE model = 'gpt-4-nopop' GROUP BY model",
+        )
+        .unwrap();
+        let np1 = crate::model::ids::SpanId::new_random();
+        let np2 = crate::model::ids::SpanId::new_random();
+        let mut sp_np1 = make(np1, "np_a", "u1", 20.0, 300);
+        sp_np1.model = "gpt-4-nopop".into();
+        let mut sp_np2 = make(np2, "np_b", "u2", 80.0, 300);
+        sp_np2.model = "gpt-4-nopop".into();
+        db.ingest_spans_lww(vec![sp_np1, sp_np2]).unwrap();
+        let mut sp_np1_upd = make(np1, "np_a_upd", "u1", 40.0, 400);
+        sp_np1_upd.model = "gpt-4-nopop".into();
+        db.ingest_spans_lww(vec![sp_np1_upd]).unwrap();
+        let np_after = db.query("SELECT min_c, max_c FROM mv_nopop_upd").unwrap();
+        assert!(
+            (np_after.rows[0][0].as_f64().unwrap() - 40.0).abs() < 1e-9,
+            "non-POPULATE view must not pull pre-creation span 0.01 into recomputed min, got {:?}",
+            np_after.rows[0][0]
+        );
+        assert!(
+            (np_after.rows[0][1].as_f64().unwrap() - 80.0).abs() < 1e-9,
+            "non-POPULATE view max must be 80.0, got {:?}",
+            np_after.rows[0][1]
+        );
+
+        // Also test a scores-sourced incremental MV after a score re-grade!
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_score_upd ENGINE = AggregatingMergeTree() ORDER BY name AS \
+             SELECT name, min(value_num) AS min_v, max(value_num) AS max_v \
+             FROM scores GROUP BY name",
+        )
+        .unwrap();
+        let make_score = |sid: &str, val: f64, ver: u64| crate::model::eval::EvalScore {
+            score_id: sid.into(),
+            trace_id: tid,
+            span_id: Some(s1),
+            name: "accuracy".into(),
+            value_num: Some(val),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Human,
+            evaluator_version: String::new(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: now_ns,
+            version_ns: ver,
+        };
+        db.put_scores(vec![
+            make_score("sc1", 0.1, 100),
+            make_score("sc2", 0.9, 100),
+        ])
+        .unwrap();
+        db.put_scores(vec![
+            make_score("sc1", 0.4, 200),
+            make_score("sc2", 0.6, 200),
+        ])
+        .unwrap();
+        let sc_after = db.query("SELECT min_v, max_v FROM mv_score_upd").unwrap();
+        assert!(
+            (sc_after.rows[0][0].as_f64().unwrap() - 0.4).abs() < 1e-9,
+            "score MV min_v must be 0.4 after re-grade, got {:?}",
+            sc_after.rows[0][0]
+        );
+        assert!(
+            (sc_after.rows[0][1].as_f64().unwrap() - 0.6).abs() < 1e-9,
+            "score MV max_v must be 0.6 after re-grade, got {:?}",
+            sc_after.rows[0][1]
+        );
+
+        // Restart DB and verify exact values still returned!
+        drop(db);
+        let db2 = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        check_updated("after_restart", &db2);
+
+        drop(db2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -147014,6 +148926,1254 @@ mod tests {
                 "unexpected error for `{ts_sql}`: {scoped_ts_err:?}"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_non_invertible_recompute_under_concurrent_inner_write_does_not_deadlock() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_recompute_conc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = std::sync::Arc::new(TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap());
+
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_conc_recompute ENGINE = AggregatingMergeTree() ORDER BY model AS \
+             SELECT model, min(cost_usd) AS min_cost, max(cost_usd) AS max_cost, uniq(name) AS uniq_names \
+             FROM spans GROUP BY model",
+        )
+        .unwrap();
+
+        let tid = TraceId([0x61; 16]);
+        let s1 = SpanId([0x01; 8]);
+        let s2 = SpanId([0x02; 8]);
+        let now_ns = 1_760_000_000_000_000_000u64;
+        let mk_span = |sid: SpanId, name: &str, cost: f64, ver: u64| Span {
+            trace_id: tid,
+            span_id: sid,
+            name: name.into(),
+            start_ns: now_ns,
+            end_ns: now_ns + ver,
+            model: "gpt-4".into(),
+            cost_usd: cost,
+            ..Default::default()
+        };
+
+        // Ingest then retract so `needs_non_retractable_recompute` stays true.
+        db.ingest_spans_lww(vec![
+            mk_span(s1, "op_a", 10.0, 100),
+            mk_span(s2, "op_b", 50.0, 100),
+        ])
+        .unwrap();
+        db.ingest_spans_lww(vec![mk_span(s1, "op_a", 25.0, 200)])
+            .unwrap();
+
+        let db_writer = std::sync::Arc::clone(&db);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = std::sync::Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            for i in 0..40u64 {
+                if stop_w.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let sid = SpanId([(i as u8).wrapping_add(10); 8]);
+                let sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: format!("bg_{i}"),
+                    start_ns: now_ns + i,
+                    end_ns: now_ns + 300 + i,
+                    model: "gpt-4-bg".into(),
+                    cost_usd: 1.0 + i as f64,
+                    ..Default::default()
+                };
+                db_writer.ingest_spans_lww(vec![sp]).unwrap();
+                if i % 5 == 0 {
+                    // `flush()` acquires `db.inner.write()`, which would permanently deadlock
+                    // any reader attempting recursive `db.inner.read()`.
+                    db_writer.flush().unwrap();
+                }
+            }
+        });
+
+        for _ in 0..40 {
+            let r = db
+                .query("SELECT min_cost, max_cost, uniq_names FROM mv_conc_recompute WHERE model = 'gpt-4'")
+                .unwrap();
+            assert_eq!(r.rows.len(), 1);
+            assert!((r.rows[0][0].as_f64().unwrap() - 25.0).abs() < 1e-9);
+            assert!((r.rows[0][1].as_f64().unwrap() - 50.0).abs() < 1e-9);
+            assert_eq!(r.rows[0][2].as_u64(), Some(2));
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        writer.join().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_drop_sole_mv_on_aggregating_merge_tree_preserves_select_and_merge_combinators() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_drop_sole_agg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+
+        db.query(
+            "CREATE TABLE agg_sole_tgt ( \
+                model String, \
+                sum_cost AggregateFunction(sum, Float64), \
+                avg_cost AggregateFunction(avg, Float64), \
+                uniq_names AggregateFunction(uniq, String), \
+                p50_cost AggregateFunction(quantile(0.5), Float64) \
+             ) ENGINE = AggregatingMergeTree() ORDER BY (model)",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_sole_agg TO agg_sole_tgt AS \
+             SELECT model, \
+                    sum(cost_usd) AS sum_cost, \
+                    avg(cost_usd) AS avg_cost, \
+                    uniq(name) AS uniq_names, \
+                    quantile(0.5)(cost_usd) AS p50_cost \
+             FROM spans GROUP BY model",
+        )
+        .unwrap();
+
+        let tid = TraceId([0x62; 16]);
+        let now_ns = 1_760_000_000_000_000_000u64;
+        let mk = |b: u8, model: &str, name: &str, cost: f64| Span {
+            trace_id: tid,
+            span_id: SpanId([b; 8]),
+            name: name.into(),
+            start_ns: now_ns,
+            end_ns: now_ns + 1_000,
+            model: model.into(),
+            cost_usd: cost,
+            ..Default::default()
+        };
+        db.ingest_spans_lww(vec![
+            mk(1, "m1", "n1", 10.0),
+            mk(2, "m1", "n2", 20.0),
+            mk(3, "m1", "n1", 30.0),
+            mk(4, "m2", "n3", 40.0),
+        ])
+        .unwrap();
+
+        // Drop the sole MV: its AggregateState rows are materialized into `agg_sole_tgt`.
+        db.query("DROP MATERIALIZED VIEW mv_sole_agg").unwrap();
+
+        // Direct SELECT on `agg_sole_tgt` (with ZERO attached MVs) must decode finalized values!
+        let direct = db
+            .query("SELECT model, sum_cost, avg_cost, uniq_names, p50_cost FROM agg_sole_tgt ORDER BY model")
+            .unwrap();
+        assert_eq!(direct.rows.len(), 2);
+        assert_eq!(direct.rows[0][0], JsonValue::String("m1".into()));
+        assert!((direct.rows[0][1].as_f64().unwrap() - 60.0).abs() < 1e-9);
+        assert!((direct.rows[0][2].as_f64().unwrap() - 20.0).abs() < 1e-9);
+        assert_eq!(direct.rows[0][3].as_u64(), Some(2));
+        assert!((direct.rows[0][4].as_f64().unwrap() - 20.0).abs() < 1e-6);
+
+        // Filtered SELECT on decoded `AggregateFunction` columns must evaluate post-decode!
+        let filtered = db
+            .query("SELECT model, sum_cost FROM agg_sole_tgt WHERE sum_cost > 50")
+            .unwrap();
+        assert_eq!(filtered.rows.len(), 1);
+        assert_eq!(filtered.rows[0][0], JsonValue::String("m1".into()));
+        assert!((filtered.rows[0][1].as_f64().unwrap() - 60.0).abs() < 1e-9);
+
+        // `*Merge` combinators across all rows must merge the persisted AggregateStates!
+        let merged = db
+            .query(
+                "SELECT sumMerge(sum_cost), avgMerge(avg_cost), uniqMerge(uniq_names), quantileMerge(0.5)(p50_cost) \
+                 FROM agg_sole_tgt",
+            )
+            .unwrap();
+        assert_eq!(merged.rows.len(), 1);
+        assert!(
+            (merged.rows[0][0].as_f64().unwrap() - 100.0).abs() < 1e-9,
+            "sumMerge must be 100.0, got {:?}",
+            merged.rows[0][0]
+        );
+        assert!(
+            (merged.rows[0][1].as_f64().unwrap() - 25.0).abs() < 1e-9,
+            "avgMerge must be 25.0, got {:?}",
+            merged.rows[0][1]
+        );
+        assert_eq!(
+            merged.rows[0][2].as_u64(),
+            Some(3),
+            "uniqMerge must be 3, got {:?}",
+            merged.rows[0][2]
+        );
+        let q50 = merged.rows[0][3].as_f64().unwrap();
+        assert!(
+            (20.0..=30.0).contains(&q50),
+            "quantileMerge(0.5) must be in [20, 30], got {q50}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_target_delete_and_truncate_preserve_recompute_semantics_and_array_join_membership() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_del_recompute_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+
+        let tid = TraceId([0x63; 16]);
+        let now_ns = 1_760_000_000_000_000_000u64;
+        let mk = |b: u8, model: &str, cost: f64, ver: u64| Span {
+            trace_id: tid,
+            span_id: SpanId([b; 8]),
+            name: format!("s_{b}"),
+            start_ns: now_ns,
+            end_ns: now_ns + ver,
+            model: model.into(),
+            cost_usd: cost,
+            ..Default::default()
+        };
+
+        // Pre-existing spans before POPULATE MV creation.
+        db.ingest_spans_lww(vec![
+            mk(1, "del_me", 5.0, 100),
+            mk(2, "keep_me", 10.0, 100),
+            mk(3, "keep_me", 50.0, 100),
+            mk(5, "del_alter", 7.0, 100),
+        ])
+        .unwrap();
+
+        db.query(
+            "CREATE TABLE tgt_del_recomp (model String, min_cost Float64, max_cost Float64) \
+             ENGINE = MergeTree() ORDER BY (model)",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_del_recomp TO tgt_del_recomp POPULATE AS \
+             SELECT model, min(cost_usd) AS min_cost, max(cost_usd) AS max_cost \
+             FROM spans GROUP BY model",
+        )
+        .unwrap();
+
+        // Delete 'del_me' via DELETE FROM and 'del_alter' via ALTER TABLE ... DELETE WHERE,
+        // then trigger a retraction in 'keep_me'.
+        db.query("DELETE FROM tgt_del_recomp WHERE model = 'del_me'")
+            .unwrap();
+        db.query("ALTER TABLE tgt_del_recomp DELETE WHERE model = 'del_alter'")
+            .unwrap();
+        db.ingest_spans_lww(vec![mk(2, "keep_me", 30.0, 200)])
+            .unwrap();
+
+        let check_after_del = |label: &str, inst: &TrajectDb| {
+            let r = inst
+                .query("SELECT model, min_cost, max_cost FROM tgt_del_recomp ORDER BY model")
+                .unwrap();
+            assert_eq!(
+                r.rows.len(),
+                1,
+                "{label}: deleted group must not resurrect and POPULATE group must survive, got {:?}",
+                r.rows
+            );
+            assert_eq!(r.rows[0][0], JsonValue::String("keep_me".into()));
+            assert!((r.rows[0][1].as_f64().unwrap() - 30.0).abs() < 1e-9);
+            assert!((r.rows[0][2].as_f64().unwrap() - 50.0).abs() < 1e-9);
+        };
+        check_after_del("before_restart", &db);
+
+        // Restart and re-verify deleted group stays excluded and POPULATE group stays accurate.
+        drop(db);
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        check_after_del("after_restart", &db);
+
+        // Ingest a brand-new span for 'del_me' AFTER target delete: only the new span should appear!
+        db.ingest_spans_lww(vec![mk(4, "del_me", 99.0, 300)])
+            .unwrap();
+        let after_new = db
+            .query("SELECT min_cost, max_cost FROM tgt_del_recomp WHERE model = 'del_me'")
+            .unwrap();
+        assert_eq!(after_new.rows.len(), 1);
+        assert!(
+            (after_new.rows[0][0].as_f64().unwrap() - 99.0).abs() < 1e-9,
+            "old pre-delete span (cost=5.0) must not resurrect; expected min_cost=99.0, got {:?}",
+            after_new.rows[0][0]
+        );
+
+        // TRUNCATE TABLE must clean up orphaned `.seen.*.sst` files on disk.
+        let mv_states_dir = dir.join("mv_states");
+        let before_ssts: Vec<_> = std::fs::read_dir(&mv_states_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("mv_del_recomp.seen.") && n.ends_with(".sst")
+            })
+            .collect();
+        assert!(
+            !before_ssts.is_empty(),
+            "expected at least one .seen.*.sst file before TRUNCATE TABLE"
+        );
+        db.query("TRUNCATE TABLE tgt_del_recomp").unwrap();
+        let leftover_ssts: Vec<_> = std::fs::read_dir(&mv_states_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("mv_del_recomp.seen.") && n.ends_with(".sst")
+            })
+            .collect();
+        assert!(
+            leftover_ssts.is_empty(),
+            "TRUNCATE TABLE must remove orphaned .seen.*.sst files, found {leftover_ssts:?}"
+        );
+
+        // Non-POPULATE ARRAY JOIN view where combo index 0 is filtered out by WHERE (only combo 1 is seen).
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_aj_nopop ENGINE = AggregatingMergeTree() ORDER BY tag AS \
+             SELECT tag, min(cost_usd) AS min_cost, max(cost_usd) AS max_cost \
+             FROM spans ARRAY JOIN ['skip_zero', 'keep_one'] AS tag \
+             WHERE tag = 'keep_one' GROUP BY tag",
+        )
+        .unwrap();
+        db.ingest_spans_lww(vec![
+            mk(20, "aj_m", 10.0, 100),
+            mk(21, "aj_m", 40.0, 100),
+        ])
+        .unwrap();
+        db.ingest_spans_lww(vec![mk(20, "aj_m", 25.0, 200)])
+            .unwrap();
+        let aj_res = db
+            .query("SELECT tag, min_cost, max_cost FROM mv_aj_nopop")
+            .unwrap();
+        assert_eq!(
+            aj_res.rows.len(),
+            1,
+            "ARRAY JOIN non-POPULATE recompute must find combo index 1 in seen_store, got {:?}",
+            aj_res.rows
+        );
+        assert_eq!(aj_res.rows[0][0], JsonValue::String("keep_one".into()));
+        assert!((aj_res.rows[0][1].as_f64().unwrap() - 25.0).abs() < 1e-9);
+        assert!((aj_res.rows[0][2].as_f64().unwrap() - 40.0).abs() < 1e-9);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_to_target_enforces_multitenant_rbac_on_create_delete_truncate_and_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_rbac_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+
+        // Admin creates shared target table + three roles: role_a (tenant_a), role_b (tenant_b), role_ro (read-only).
+        db.query(
+            "CREATE TABLE shared_mv_tgt (project_id String, model String, cnt UInt64) \
+             ENGINE = MergeTree() ORDER BY (project_id, model)",
+        )
+        .unwrap();
+        db.query("CREATE ROLE role_a").unwrap();
+        db.query("CREATE ROLE role_b").unwrap();
+        db.query("CREATE ROLE role_ro").unwrap();
+        db.query("GRANT WRITE ON * TO role_a").unwrap();
+        db.query("GRANT SELECT ON spans TO role_a").unwrap();
+        db.query("GRANT SELECT, INSERT, DELETE ON shared_mv_tgt TO role_a")
+            .unwrap();
+        db.query("GRANT WRITE ON * TO role_b").unwrap();
+        db.query("GRANT SELECT ON spans TO role_b").unwrap();
+        db.query("GRANT SELECT, INSERT, DELETE ON shared_mv_tgt TO role_b")
+            .unwrap();
+        db.query("GRANT WRITE ON * TO role_ro").unwrap();
+        db.query("GRANT SELECT ON spans TO role_ro").unwrap();
+        db.query("GRANT SELECT ON shared_mv_tgt TO role_ro")
+            .unwrap();
+        db.query("REVOKE WRITE ON shared_mv_tgt FROM role_ro")
+            .unwrap();
+        db.query(
+            "CREATE POLICY pol_a_spans ON spans FOR role_a USING project_id = 'tenant_a'",
+        )
+        .unwrap();
+        db.query(
+            "CREATE POLICY pol_a_tgt ON shared_mv_tgt FOR role_a USING project_id = 'tenant_a'",
+        )
+        .unwrap();
+        db.query(
+            "CREATE POLICY pol_b_spans ON spans FOR role_b USING project_id = 'tenant_b'",
+        )
+        .unwrap();
+        db.query(
+            "CREATE POLICY pol_b_tgt ON shared_mv_tgt FOR role_b USING project_id = 'tenant_b'",
+        )
+        .unwrap();
+        db.query(
+            "CREATE POLICY pol_ro_spans ON spans FOR role_ro USING project_id = 'tenant_a'",
+        )
+        .unwrap();
+
+        // 1. Read-only role cannot CREATE MATERIALIZED VIEW ... TO shared_mv_tgt (lacks WRITE privilege).
+        let ro_create = db.query_as_role(
+            "CREATE MATERIALIZED VIEW mv_ro TO shared_mv_tgt AS \
+             SELECT project_id, model, count() AS cnt FROM spans GROUP BY project_id, model",
+            Some("role_ro"),
+        );
+        assert!(
+            ro_create.is_err(),
+            "role without WRITE privilege on target must be denied CREATE MV TO target"
+        );
+
+        // 2. Tenant A and Tenant B each attach their own MV to shared_mv_tgt.
+        db.query_as_role(
+            "CREATE MATERIALIZED VIEW mv_tenant_a TO shared_mv_tgt AS \
+             SELECT project_id, model, count() AS cnt FROM spans GROUP BY project_id, model",
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE MATERIALIZED VIEW mv_tenant_b TO shared_mv_tgt AS \
+             SELECT project_id, model, count() AS cnt FROM spans GROUP BY project_id, model",
+            Some("role_b"),
+        )
+        .unwrap();
+
+        let tid = TraceId([0x64; 16]);
+        let now_ns = 1_760_000_000_000_000_000u64;
+        let mut sp_a = Span {
+            trace_id: tid,
+            span_id: SpanId([1; 8]),
+            name: "sa".into(),
+            start_ns: now_ns,
+            end_ns: now_ns + 1_000,
+            model: "gpt-4".into(),
+            ..Default::default()
+        };
+        sp_a.attributes
+            .insert("project_id".into(), JsonValue::String("tenant_a".into()));
+        let mut sp_b = Span {
+            trace_id: tid,
+            span_id: SpanId([2; 8]),
+            name: "sb".into(),
+            start_ns: now_ns,
+            end_ns: now_ns + 1_000,
+            model: "gpt-4".into(),
+            ..Default::default()
+        };
+        sp_b.attributes
+            .insert("project_id".into(), JsonValue::String("tenant_b".into()));
+        db.ingest_spans_lww(vec![sp_a, sp_b]).unwrap();
+
+        // 3. Shared target SELECT isolates each tenant's attached MV without cross-tenant error or cross-tenant row visibility.
+        let sel_a = db
+            .query_as_role("SELECT project_id, cnt FROM shared_mv_tgt", Some("role_a"))
+            .unwrap();
+        assert_eq!(sel_a.rows.len(), 1);
+        assert_eq!(sel_a.rows[0][0], JsonValue::String("tenant_a".into()));
+        assert_eq!(sel_a.rows[0][1].as_u64(), Some(1));
+
+        let sel_b = db
+            .query_as_role("SELECT project_id, cnt FROM shared_mv_tgt", Some("role_b"))
+            .unwrap();
+        assert_eq!(sel_b.rows.len(), 1);
+        assert_eq!(sel_b.rows[0][0], JsonValue::String("tenant_b".into()));
+        assert_eq!(sel_b.rows[0][1].as_u64(), Some(1));
+
+        // 3b. Tenant A cannot TRUNCATE shared_mv_tgt because Tenant B's MV targets it.
+        let trunc_err = db.query_as_role("TRUNCATE TABLE shared_mv_tgt", Some("role_a"));
+        assert!(
+            trunc_err.is_err(),
+            "non-admin role_a must be denied TRUNCATE TABLE on target with another tenant's MV"
+        );
+        let b_after_trunc = db
+            .query_as_role("SELECT project_id, cnt FROM mv_tenant_b", Some("role_b"))
+            .unwrap();
+        assert_eq!(b_after_trunc.rows.len(), 1);
+        assert_eq!(b_after_trunc.rows[0][0], JsonValue::String("tenant_b".into()));
+
+        // 3c. Non-admin Tenant A cannot DELETE FROM admin-owned shared_mv_tgt, leaving Tenant B intact.
+        let del_unowned_err = db.query_as_role(
+            "DELETE FROM shared_mv_tgt WHERE model = 'gpt-4'",
+            Some("role_a"),
+        );
+        assert!(
+            del_unowned_err.is_err(),
+            "non-admin role_a must be denied DELETE FROM unowned shared_mv_tgt"
+        );
+        let b_after_del = db
+            .query_as_role("SELECT project_id, cnt FROM mv_tenant_b", Some("role_b"))
+            .unwrap();
+        assert_eq!(b_after_del.rows.len(), 1);
+        assert_eq!(b_after_del.rows[0][0], JsonValue::String("tenant_b".into()));
+
+        // 4. Revoking WRITE on shared_mv_tgt must block DROP MATERIALIZED VIEW materialization
+        //    so target write privileges are always enforced.
+        db.query("REVOKE WRITE ON shared_mv_tgt FROM role_a")
+            .unwrap();
+        let drop_denied =
+            db.query_as_role("DROP MATERIALIZED VIEW mv_tenant_a", Some("role_a"));
+        assert!(
+            drop_denied.is_err(),
+            "DROP MV must enforce target write privileges when materializing rows"
+        );
+
+        // Re-grant WRITE on shared_mv_tgt: DROP MATERIALIZED VIEW now succeeds and preserves tenant_a's row!
+        db.query("GRANT WRITE ON shared_mv_tgt TO role_a").unwrap();
+        db.query_as_role("DROP MATERIALIZED VIEW mv_tenant_a", Some("role_a"))
+            .unwrap();
+        let a_after_drop = db
+            .query_as_role("SELECT project_id, cnt FROM shared_mv_tgt", Some("role_a"))
+            .unwrap();
+        assert_eq!(a_after_drop.rows.len(), 1);
+        assert_eq!(a_after_drop.rows[0][0], JsonValue::String("tenant_a".into()));
+
+        // 5. Tenant A creates its own table + MV; Tenant B must be blocked from targeting it
+        //    even if granted SELECT on the name, and Tenant A's DELETE works cleanly on its own
+        //    table while leaving Tenant B untouched.
+        db.query("GRANT SELECT, WRITE ON a_owned_tgt TO role_a")
+            .unwrap();
+        db.query("GRANT SELECT ON a_owned_tgt TO role_b").unwrap();
+        db.query_as_role(
+            "CREATE TABLE a_owned_tgt (project_id String, model String, cnt UInt64) \
+             ENGINE = MergeTree() ORDER BY (project_id, model)",
+            Some("role_a"),
+        )
+        .unwrap();
+        let cross_create = db.query_as_role(
+            "CREATE MATERIALIZED VIEW mv_cross TO a_owned_tgt AS \
+             SELECT project_id, model, count() AS cnt FROM spans GROUP BY project_id, model",
+            Some("role_b"),
+        );
+        assert!(
+            cross_create.is_err(),
+            "tenant_b must be denied creating an MV targeting tenant_a's owned table"
+        );
+        db.query_as_role(
+            "CREATE MATERIALIZED VIEW mv_a_own TO a_owned_tgt POPULATE AS \
+             SELECT project_id, model, count() AS cnt FROM spans GROUP BY project_id, model",
+            Some("role_a"),
+        )
+        .unwrap();
+        // Admin attaches a separate view to `a_owned_tgt`: Tenant A's DELETE must clear ONLY
+        // Tenant A's own MV and never touch the admin-owned MV, and TRUNCATE must be denied.
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_admin_on_a TO a_owned_tgt POPULATE AS \
+             SELECT project_id, model, count() AS cnt FROM spans GROUP BY project_id, model",
+        )
+        .unwrap();
+        let trunc_owned_err = db.query_as_role("TRUNCATE TABLE a_owned_tgt", Some("role_a"));
+        assert!(
+            trunc_owned_err.is_err(),
+            "TRUNCATE on owned target with an admin-owned attached MV must be denied"
+        );
+        db.query_as_role(
+            "DELETE FROM a_owned_tgt WHERE model = 'gpt-4'",
+            Some("role_a"),
+        )
+        .unwrap();
+        let a_mv_after = db
+            .query_as_role("SELECT * FROM mv_a_own", Some("role_a"))
+            .unwrap();
+        assert!(
+            a_mv_after.rows.is_empty(),
+            "Tenant A's own MV row must be deleted by DELETE FROM a_owned_tgt"
+        );
+        let admin_mv_after = db
+            .query("SELECT project_id, cnt FROM mv_admin_on_a ORDER BY project_id")
+            .unwrap();
+        assert_eq!(
+            admin_mv_after.rows.len(),
+            2,
+            "admin-owned MV targeting a_owned_tgt must NOT be modified by role_a's DELETE, got {:?}",
+            admin_mv_after.rows
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_target_ttl_tiering_whitespace_direct_read_and_engine_final_merges() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_ttl_merge_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+
+        // 1. Unit-verify `is_mv_row_expired_by_target_ttl` skips TO VOLUME / TO DISK / RECOMPRESS
+        //    and parses `toDateTime( hour ) + INTERVAL 1 DAY DELETE` with interior whitespace.
+        db.query(
+            "CREATE TABLE ttl_ws_tgt (hour DateTime('UTC'), model String, cnt UInt64) \
+             ENGINE = MergeTree() ORDER BY (hour, model) \
+             TTL toDateTime( hour ) + INTERVAL 1 DAY DELETE",
+        )
+        .unwrap();
+        let ttl_schema = db.custom_tables().describe_table("ttl_ws_tgt").unwrap();
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        let old_sec = (now_ns / 1_000_000_000) - 3 * 86_400;
+        let recent_sec = (now_ns / 1_000_000_000) - 600;
+        let mut old_row: RowMap = BTreeMap::new();
+        old_row.insert("hour".into(), JsonValue::Int(old_sec));
+        let mut recent_row: RowMap = BTreeMap::new();
+        recent_row.insert("hour".into(), JsonValue::Int(recent_sec));
+
+        assert!(
+            !is_mv_row_expired_by_target_ttl(
+                "toDateTime( hour ) + INTERVAL 1 SECOND TO VOLUME 'cold'",
+                &ttl_schema,
+                &old_row,
+                now_ns,
+            )
+            .unwrap(),
+            "TO VOLUME tiering rule must NOT be treated as DELETE"
+        );
+        assert!(
+            !is_mv_row_expired_by_target_ttl(
+                "toDateTime( hour ) + INTERVAL 1 SECOND TO DISK 'archive', toDateTime( hour ) + INTERVAL 1 SECOND RECOMPRESS CODEC(ZSTD), toDateTime( hour ) + INTERVAL 1 SECOND MODIFY SETTING merge_with_ttl_timeout = 3600",
+                &ttl_schema,
+                &old_row,
+                now_ns,
+            )
+            .unwrap(),
+            "TO DISK / RECOMPRESS / MODIFY rules must NOT be treated as DELETE"
+        );
+        assert!(
+            is_mv_row_expired_by_target_ttl(
+                "toDateTime( hour ) + INTERVAL 1 SECOND TO VOLUME 'cold', toDateTime( hour ) + INTERVAL 1 DAY DELETE",
+                &ttl_schema,
+                &old_row,
+                now_ns,
+            )
+            .unwrap(),
+            "DELETE rule with interior whitespace in toDateTime( hour ) must expire old row"
+        );
+        assert!(
+            !is_mv_row_expired_by_target_ttl(
+                "toDateTime( hour ) + INTERVAL 1 SECOND TO VOLUME 'cold', toDateTime( hour ) + INTERVAL 1 DAY DELETE",
+                &ttl_schema,
+                &recent_row,
+                now_ns,
+            )
+            .unwrap(),
+            "recent row must NOT expire under + INTERVAL 1 DAY DELETE"
+        );
+
+        // 2. E2E check: reading directly by `<mv_name>` ALSO enforces target table TTL!
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_ttl_ws TO ttl_ws_tgt AS \
+             SELECT toStartOfHour(start_ns) AS hour, model, count() AS cnt \
+             FROM spans GROUP BY toStartOfHour(start_ns), model",
+        )
+        .unwrap();
+        let tid = TraceId([0x65; 16]);
+        let sp_old = Span {
+            trace_id: tid,
+            span_id: SpanId([1; 8]),
+            name: "old".into(),
+            start_ns: (old_sec as u64) * 1_000_000_000,
+            end_ns: (old_sec as u64) * 1_000_000_000 + 1_000,
+            model: "old_m".into(),
+            ..Default::default()
+        };
+        let sp_new = Span {
+            trace_id: tid,
+            span_id: SpanId([2; 8]),
+            name: "new".into(),
+            start_ns: (recent_sec as u64) * 1_000_000_000,
+            end_ns: (recent_sec as u64) * 1_000_000_000 + 1_000,
+            model: "new_m".into(),
+            ..Default::default()
+        };
+        db.ingest_spans_lww(vec![sp_old, sp_new]).unwrap();
+
+        let by_tgt = db.query("SELECT model FROM ttl_ws_tgt").unwrap();
+        let by_mv = db.query("SELECT model FROM mv_ttl_ws").unwrap();
+        assert_eq!(by_tgt.rows, vec![vec![JsonValue::String("new_m".into())]]);
+        assert_eq!(
+            by_mv.rows,
+            vec![vec![JsonValue::String("new_m".into())]],
+            "direct read by MV name must also enforce target table TTL"
+        );
+
+        // 3. SummingMergeTree overlapping-key merge across physical backfill + 2 MVs!
+        db.query(
+            "CREATE TABLE sum_overlap_tgt (model String, cnt UInt64, total_cost Float64) \
+             ENGINE = SummingMergeTree((cnt, total_cost)) ORDER BY (model)",
+        )
+        .unwrap();
+        db.query("INSERT INTO sum_overlap_tgt VALUES ('gpt-4', 10, 5.0)")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_sum_a TO sum_overlap_tgt AS \
+             SELECT model, count() AS cnt, sum(cost_usd) AS total_cost \
+             FROM spans WHERE name = 'a' GROUP BY model",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_sum_b TO sum_overlap_tgt AS \
+             SELECT model, count() AS cnt, sum(cost_usd) AS total_cost \
+             FROM spans WHERE name = 'b' GROUP BY model",
+        )
+        .unwrap();
+        let sp1 = Span {
+            trace_id: tid,
+            span_id: SpanId([11; 8]),
+            name: "a".into(),
+            start_ns: (recent_sec as u64) * 1_000_000_000,
+            end_ns: (recent_sec as u64) * 1_000_000_000 + 1_000,
+            model: "gpt-4".into(),
+            cost_usd: 3.0,
+            ..Default::default()
+        };
+        let sp2 = Span {
+            trace_id: tid,
+            span_id: SpanId([12; 8]),
+            name: "b".into(),
+            start_ns: (recent_sec as u64) * 1_000_000_000,
+            end_ns: (recent_sec as u64) * 1_000_000_000 + 1_000,
+            model: "gpt-4".into(),
+            cost_usd: 2.0,
+            ..Default::default()
+        };
+        db.ingest_spans_lww(vec![sp1, sp2]).unwrap();
+
+        let sum_res = db
+            .query("SELECT model, cnt, total_cost FROM sum_overlap_tgt")
+            .unwrap();
+        assert_eq!(
+            sum_res.rows.len(),
+            1,
+            "SummingMergeTree must collapse overlapping keys across backfill + multiple MVs, got {:?}",
+            sum_res.rows
+        );
+        assert_eq!(sum_res.rows[0][0], JsonValue::String("gpt-4".into()));
+        assert_eq!(sum_res.rows[0][1].as_u64(), Some(12));
+        assert!((sum_res.rows[0][2].as_f64().unwrap() - 10.0).abs() < 1e-9);
+
+        // 4. ReplacingMergeTree overlapping-key LWW merge across physical backfill + MV!
+        db.query(
+            "CREATE TABLE repl_overlap_tgt (model String, max_cost Float64, _version UInt64, is_deleted UInt8) \
+             ENGINE = ReplacingMergeTree(_version, is_deleted) ORDER BY (model)",
+        )
+        .unwrap();
+        db.query("INSERT INTO repl_overlap_tgt VALUES ('gpt-4', 10.0, 1, 0)")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_repl_a TO repl_overlap_tgt AS \
+             SELECT model, max(cost_usd) AS max_cost, max(input_tokens) AS _version \
+             FROM spans WHERE name = 'repl' GROUP BY model",
+        )
+        .unwrap();
+        let sp_r = Span {
+            trace_id: tid,
+            span_id: SpanId([21; 8]),
+            name: "repl".into(),
+            start_ns: (recent_sec as u64) * 1_000_000_000,
+            end_ns: (recent_sec as u64) * 1_000_000_000 + 1_000,
+            model: "gpt-4".into(),
+            cost_usd: 99.0,
+            input_tokens: 5,
+            ..Default::default()
+        };
+        db.ingest_spans_lww(vec![sp_r]).unwrap();
+
+        let repl_res = db
+            .query("SELECT model, max_cost, _version FROM repl_overlap_tgt")
+            .unwrap();
+        assert_eq!(
+            repl_res.rows.len(),
+            1,
+            "ReplacingMergeTree must deduplicate overlapping keys across backfill + MV, got {:?}",
+            repl_res.rows
+        );
+        assert_eq!(repl_res.rows[0][0], JsonValue::String("gpt-4".into()));
+        assert!((repl_res.rows[0][1].as_f64().unwrap() - 99.0).abs() < 1e-9);
+        assert_eq!(repl_res.rows[0][2].as_u64(), Some(5));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_target_right_join_agg_after_sole_drop_and_mixed_case_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_right_join_agg_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE dims_tbl (grp String, label String) ENGINE = MergeTree ORDER BY grp",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO dims_tbl VALUES ('gpt-4', 'alpha'), ('claude', 'beta'), ('unmatched', 'gamma')",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE agg_join_tgt (\
+                grp String, \
+                total_cost AggregateFunction(sum, Float64), \
+                avg_cost AggregateFunction(avg, Float64), \
+                u_users AggregateFunction(uniq, String), \
+                p50 AggregateFunction(quantile(0.5), Float64)\
+            ) ENGINE = AggregatingMergeTree ORDER BY (grp)",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_agg_join_1 TO agg_join_tgt AS \
+             SELECT model AS grp, \
+                    sumState(cost_usd) AS total_cost, \
+                    avgState(cost_usd) AS avg_cost, \
+                    uniqState(user_id) AS u_users, \
+                    quantileState(0.5)(cost_usd) AS p50 \
+             FROM spans WHERE name = 'batch1' GROUP BY model",
+        )
+        .unwrap();
+
+        let tid = TraceId([71; 16]);
+        let base_ns = 1_700_000_000_000_000_000u64;
+        // Batch 1: gpt-4 has 1 span (cost 10.0, user u1); claude has 2 spans (20.0, 40.0, u2, u3).
+        db.ingest_spans_lww(vec![
+            Span {
+                trace_id: tid,
+                span_id: SpanId([1; 8]),
+                name: "batch1".into(),
+                start_ns: base_ns,
+                end_ns: base_ns + 1_000,
+                model: "gpt-4".into(),
+                user_id: "u1".into(),
+                cost_usd: 10.0,
+                ..Default::default()
+            },
+            Span {
+                trace_id: tid,
+                span_id: SpanId([2; 8]),
+                name: "batch1".into(),
+                start_ns: base_ns + 10_000,
+                end_ns: base_ns + 11_000,
+                model: "claude".into(),
+                user_id: "u2".into(),
+                cost_usd: 20.0,
+                ..Default::default()
+            },
+            Span {
+                trace_id: tid,
+                span_id: SpanId([3; 8]),
+                name: "batch1".into(),
+                start_ns: base_ns + 20_000,
+                end_ns: base_ns + 21_000,
+                model: "claude".into(),
+                user_id: "u3".into(),
+                cost_usd: 40.0,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+
+        // 1. Mixed-case target name on right side of JOIN while MV is active must NOT bypass MV target loading.
+        let active_join = db
+            .query(
+                "SELECT d.label, t.total_cost, t.avg_cost \
+                 FROM dims_tbl d JOIN AGG_JOIN_TGT t ON d.grp = t.grp \
+                 ORDER BY d.label",
+            )
+            .unwrap();
+        assert_eq!(active_join.rows.len(), 2, "got {:?}", active_join.rows);
+        assert_eq!(active_join.rows[0][0], JsonValue::String("alpha".into()));
+        assert!((active_join.rows[0][1].as_f64().unwrap() - 10.0).abs() < 1e-9);
+        assert_eq!(active_join.rows[1][0], JsonValue::String("beta".into()));
+        assert!((active_join.rows[1][1].as_f64().unwrap() - 60.0).abs() < 1e-9);
+
+        // 2. Drop first MV (materializing into agg_join_tgt), create and drop a second MV so
+        //    agg_join_tgt has TWO physical AggregateFunction state rows for 'gpt-4' with NO active MVs!
+        db.query("DROP VIEW mv_agg_join_1").unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_agg_join_2 TO agg_join_tgt AS \
+             SELECT model AS grp, \
+                    sumState(cost_usd) AS total_cost, \
+                    avgState(cost_usd) AS avg_cost, \
+                    uniqState(user_id) AS u_users, \
+                    quantileState(0.5)(cost_usd) AS p50 \
+             FROM spans WHERE name = 'batch2' GROUP BY model",
+        )
+        .unwrap();
+        // Batch 2: gpt-4 has 3 spans (cost 50, 50, 50 -> sum 150, avg 50; users u1, u4, u5).
+        // Combined weighted avg for gpt-4 = (10 + 50 + 50 + 50) / 4 = 40.0 (unweighted avg of 10 and 50 would be 30.0!).
+        // Combined uniq users for gpt-4 = {u1, u4, u5} = 3 (u1 deduplicated!).
+        db.ingest_spans_lww(vec![
+            Span {
+                trace_id: tid,
+                span_id: SpanId([4; 8]),
+                name: "batch2".into(),
+                start_ns: base_ns + 30_000,
+                end_ns: base_ns + 31_000,
+                model: "gpt-4".into(),
+                user_id: "u1".into(),
+                cost_usd: 50.0,
+                ..Default::default()
+            },
+            Span {
+                trace_id: tid,
+                span_id: SpanId([5; 8]),
+                name: "batch2".into(),
+                start_ns: base_ns + 40_000,
+                end_ns: base_ns + 41_000,
+                model: "gpt-4".into(),
+                user_id: "u4".into(),
+                cost_usd: 50.0,
+                ..Default::default()
+            },
+            Span {
+                trace_id: tid,
+                span_id: SpanId([6; 8]),
+                name: "batch2".into(),
+                start_ns: base_ns + 50_000,
+                end_ns: base_ns + 51_000,
+                model: "gpt-4".into(),
+                user_id: "u5".into(),
+                cost_usd: 50.0,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+        db.query("DROP VIEW mv_agg_join_2").unwrap();
+
+        // Right-side INNER JOIN + *Merge after sole/all MVs dropped must decode & merge partial states!
+        let inner_merge = db
+            .query(
+                "SELECT d.label, sumMerge(t.total_cost), avgMerge(t.avg_cost), uniqMerge(t.u_users), quantileMerge(0.5)(t.p50) \
+                 FROM dims_tbl d JOIN agg_join_tgt t ON d.grp = t.grp \
+                 GROUP BY d.label ORDER BY d.label",
+            )
+            .unwrap();
+        assert_eq!(inner_merge.rows.len(), 2, "got {:?}", inner_merge.rows);
+        assert_eq!(inner_merge.rows[0][0], JsonValue::String("alpha".into()));
+        assert!((inner_merge.rows[0][1].as_f64().unwrap() - 160.0).abs() < 1e-6);
+        assert!(
+            (inner_merge.rows[0][2].as_f64().unwrap() - 40.0).abs() < 1e-6,
+            "weighted avgMerge must be 40.0, got {:?}",
+            inner_merge.rows[0][2]
+        );
+        assert_eq!(inner_merge.rows[0][3].as_u64(), Some(3));
+        assert!(inner_merge.rows[0][4].as_f64().unwrap() > 10.0);
+        assert_eq!(inner_merge.rows[1][0], JsonValue::String("beta".into()));
+        assert!((inner_merge.rows[1][1].as_f64().unwrap() - 60.0).abs() < 1e-6);
+        assert!((inner_merge.rows[1][2].as_f64().unwrap() - 30.0).abs() < 1e-6);
+        assert_eq!(inner_merge.rows[1][3].as_u64(), Some(2));
+
+        // Right-side LEFT JOIN (mixed-case target name) must decode finalized values and preserve unmatched rows!
+        let left_join = db
+            .query(
+                "SELECT d.label, sumMerge(t.total_cost), avgMerge(t.avg_cost) \
+                 FROM dims_tbl d LEFT JOIN AGG_JOIN_TGT t ON d.grp = t.grp \
+                 GROUP BY d.label ORDER BY d.label",
+            )
+            .unwrap();
+        assert_eq!(left_join.rows.len(), 3, "got {:?}", left_join.rows);
+        assert_eq!(left_join.rows[0][0], JsonValue::String("alpha".into()));
+        assert!((left_join.rows[0][1].as_f64().unwrap() - 160.0).abs() < 1e-6);
+        assert!((left_join.rows[0][2].as_f64().unwrap() - 40.0).abs() < 1e-6);
+        assert_eq!(left_join.rows[2][0], JsonValue::String("gamma".into()));
+        assert!(
+            matches!(left_join.rows[2][1], JsonValue::Null)
+                || left_join.rows[2][1].as_f64() == Some(0.0)
+        );
+
+        // Direct non-grouped right-side INNER JOIN must decode AggregateFunction columns into numeric values (not raw JSON strings!).
+        let plain_join = db
+            .query(
+                "SELECT d.label, t.total_cost \
+                 FROM dims_tbl d JOIN agg_join_tgt t ON d.grp = t.grp \
+                 WHERE d.grp = 'claude'",
+            )
+            .unwrap();
+        assert_eq!(plain_join.rows.len(), 1, "got {:?}", plain_join.rows);
+        assert!(
+            (plain_join.rows[0][1].as_f64().unwrap() - 60.0).abs() < 1e-6,
+            "joined AggregateFunction column must decode to 60.0, got {:?}",
+            plain_join.rows[0][1]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_target_delete_retracted_non_invertible_uses_recomputed_values() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_delete_retracted_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let base_ns = 1_700_000_000_000_000_000u64;
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query(
+                "CREATE TABLE min_cost_tgt (model String, min_cost Float64, cnt UInt64) \
+                 ENGINE = MergeTree ORDER BY model",
+            )
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_min_cost TO min_cost_tgt AS \
+                 SELECT model, min(cost_usd) AS min_cost, count() AS cnt \
+                 FROM spans WHERE name = 'del_path' GROUP BY model",
+            )
+            .unwrap();
+            db.query(
+                "CREATE TABLE min_cost_alt_tgt (model String, min_cost Float64, cnt UInt64) \
+                 ENGINE = MergeTree ORDER BY model",
+            )
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_min_cost_alt TO min_cost_alt_tgt AS \
+                 SELECT model, min(cost_usd) AS min_cost, count() AS cnt \
+                 FROM spans WHERE name = 'alt_path' GROUP BY model",
+            )
+            .unwrap();
+
+            let tid = TraceId([72; 16]);
+            // Initial spans: m1 has min 10.0 (with another span at 60.0), m2 has min 20.0.
+            let mk = |sid: u8, name: &str, model: &str, cost: f64, ver: i64| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId([sid; 8]),
+                    name: name.into(),
+                    start_ns: base_ns,
+                    end_ns: base_ns + 1_000,
+                    model: model.into(),
+                    cost_usd: cost,
+                    ..Default::default()
+                };
+                sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+                sp
+            };
+            db.ingest_spans_lww(vec![
+                mk(1, "del_path", "m1", 10.0, 1),
+                mk(2, "del_path", "m1", 60.0, 1),
+                mk(3, "del_path", "m2", 20.0, 1),
+                mk(4, "alt_path", "m1", 10.0, 1),
+                mk(5, "alt_path", "m1", 60.0, 1),
+                mk(6, "alt_path", "m2", 20.0, 1),
+            ])
+            .unwrap();
+
+            // LWW-replace the 10.0 span with 80.0 -> incremental min sketch stays stale at 10.0,
+            // while true recomputed min_cost for m1 becomes 60.0 (>= 50)!
+            db.ingest_spans_lww(vec![
+                mk(1, "del_path", "m1", 80.0, 2),
+                mk(4, "alt_path", "m1", 80.0, 2),
+            ])
+            .unwrap();
+
+            // DELETE FROM ... WHERE min_cost >= 50 must evaluate against recomputed min_cost=60.0 and delete m1!
+            db.query("DELETE FROM min_cost_tgt WHERE min_cost >= 50")
+                .unwrap();
+            let res_del = db
+                .query("SELECT model, min_cost FROM min_cost_tgt ORDER BY model")
+                .unwrap();
+            assert_eq!(res_del.rows.len(), 1, "m1 must be deleted via recomputed min_cost, got {:?}", res_del.rows);
+            assert_eq!(res_del.rows[0][0], JsonValue::String("m2".into()));
+
+            // ALTER TABLE ... DELETE WHERE min_cost >= 50 must likewise delete m1!
+            db.query("ALTER TABLE min_cost_alt_tgt DELETE WHERE min_cost >= 50")
+                .unwrap();
+            let res_alt = db
+                .query("SELECT model, min_cost FROM min_cost_alt_tgt ORDER BY model")
+                .unwrap();
+            assert_eq!(res_alt.rows.len(), 1, "m1 must be deleted via ALTER DELETE, got {:?}", res_alt.rows);
+            assert_eq!(res_alt.rows[0][0], JsonValue::String("m2".into()));
+            db.flush().unwrap();
+        }
+
+        // Reopen from disk and confirm m1 remains deleted (no resurrection on recompute).
+        let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let after_del = reopened
+            .query("SELECT model FROM min_cost_tgt ORDER BY model")
+            .unwrap();
+        assert_eq!(after_del.rows, vec![vec![JsonValue::String("m2".into())]]);
+        let after_alt = reopened
+            .query("SELECT model FROM min_cost_alt_tgt ORDER BY model")
+            .unwrap();
+        assert_eq!(after_alt.rows, vec![vec![JsonValue::String("m2".into())]]);
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_target_truncate_if_exists_other_database_is_noop() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_trunc_other_db_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE DATABASE other_db").unwrap();
+        db.query(
+            "CREATE TABLE trunc_scope_tgt (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
+        )
+        .unwrap();
+        db.query("INSERT INTO trunc_scope_tgt VALUES ('backfill', 5)")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_trunc_scope TO trunc_scope_tgt AS \
+             SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+        let tid = TraceId([73; 16]);
+        db.ingest_spans_lww(vec![Span {
+            trace_id: tid,
+            span_id: SpanId([1; 8]),
+            name: "s1".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            model: "live".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+
+        // 1. Wrong-database TRUNCATE TABLE IF EXISTS must be a no-op for both physical and MV rows!
+        db.query("TRUNCATE TABLE IF EXISTS other_db.trunc_scope_tgt")
+            .unwrap();
+        let rows_after_noop = db
+            .query("SELECT model, cnt FROM trunc_scope_tgt ORDER BY model")
+            .unwrap();
+        assert_eq!(
+            rows_after_noop.rows.len(),
+            2,
+            "IF EXISTS truncate on wrong database must not wipe target or MV rows, got {:?}",
+            rows_after_noop.rows
+        );
+
+        // 2. Wrong-database TRUNCATE TABLE without IF EXISTS returns NotFound and leaves MV intact.
+        let err = db.query("TRUNCATE TABLE other_db.trunc_scope_tgt");
+        assert!(err.is_err(), "wrong-database TRUNCATE without IF EXISTS must error");
+        let rows_after_err = db
+            .query("SELECT model, cnt FROM mv_trunc_scope")
+            .unwrap();
+        assert_eq!(rows_after_err.rows.len(), 1);
+
+        // 3. Correct-database TRUNCATE TABLE clears both physical target and attached MV.
+        db.query("TRUNCATE TABLE default.trunc_scope_tgt").unwrap();
+        assert!(
+            db.query("SELECT model FROM trunc_scope_tgt")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert!(
+            db.query("SELECT model FROM mv_trunc_scope")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_target_query_cache_bypassed_for_active_ttl() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_ttl_qcache_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = true;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE ttl_cache_tgt (bucket DateTime64(9), model String, cnt UInt64) \
+             ENGINE = MergeTree ORDER BY (bucket, model) \
+             TTL bucket + INTERVAL 1 SECOND DELETE",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_ttl_cache TO ttl_cache_tgt AS \
+             SELECT start_ns AS bucket, model, count() AS cnt \
+             FROM spans GROUP BY bucket, model",
+        )
+        .unwrap();
+
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Stamp at `now_sec + 1` so the first read is well within the 1s TTL window even on slow CI,
+        // then expire cleanly after sleeping across the boundary.
+        let stamp_ns = (now_sec + 1) * 1_000_000_000;
+        db.ingest_spans_lww(vec![Span {
+            trace_id: TraceId([74; 16]),
+            span_id: SpanId([1; 8]),
+            name: "ttl_s".into(),
+            start_ns: stamp_ns,
+            end_ns: stamp_ns + 1_000,
+            model: "gpt-4".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+
+        // Warm read on both target and MV name (would populate query cache if TTL bypass were missing).
+        let before_tgt = db.query("SELECT model, cnt FROM ttl_cache_tgt").unwrap();
+        let before_mv = db.query("SELECT model, cnt FROM mv_ttl_cache").unwrap();
+        assert_eq!(before_tgt.rows.len(), 1, "expected live row before TTL expiry");
+        assert_eq!(before_mv.rows.len(), 1, "expected live MV row before TTL expiry");
+
+        // Wait past `bucket + 1 SECOND` with zero writes (data_generation unchanged!).
+        std::thread::sleep(std::time::Duration::from_millis(2600));
+
+        let after_tgt = db.query("SELECT model, cnt FROM ttl_cache_tgt").unwrap();
+        let after_mv = db.query("SELECT model, cnt FROM mv_ttl_cache").unwrap();
+        assert!(
+            after_tgt.rows.is_empty(),
+            "expired row must not be served from query cache on target SELECT: {:?}",
+            after_tgt.rows
+        );
+        assert!(
+            after_mv.rows.is_empty(),
+            "expired row must not be served from query cache on MV SELECT: {:?}",
+            after_mv.rows
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

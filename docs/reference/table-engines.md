@@ -88,7 +88,7 @@ OPTIMIZE TABLE session_versions FINAL;
 
 ### 3. `AggregatingMergeTree`
 
-Designed as the target table for incremental `CREATE MATERIALIZED VIEW ... TO <target>` rollups storing `AggregateFunction(...)` and `SimpleAggregateFunction(...)` states:
+Designed as the target table for one or more incremental `CREATE MATERIALIZED VIEW ... TO <target>` rollups storing `AggregateFunction(...)` and `SimpleAggregateFunction(...)` states. `SELECT` against `<target>` combines physical target rows (including backfilled `INSERT`s and rows materialized before `DROP MATERIALIZED VIEW`) with all attached views' incremental states, decodes `AggregateFunction(...)` states for direct reads and `*Merge` combinators even after all views are dropped, and enforces the target table's `TTL`. `DELETE`, `ALTER TABLE ... DELETE WHERE`, and `TRUNCATE TABLE` apply to both the physical target and caller-authorized attached views. When a view computes non-invertible aggregates (`min`, `max`, `uniq`, `argMin`, `argMax`, `quantile*`) and has recorded a span/score retraction, direct SQL reads recompute exact aggregate states from surviving base rows.
 
 <!-- test -->
 ```sql

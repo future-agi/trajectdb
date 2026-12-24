@@ -23078,6 +23078,199 @@ impl TrajectDb {
     // `settled` means every erasure WAL record so far is reflected in the base
     // rows being scanned, so reopen may skip them. A rebuild inherited from an
     // earlier failed operation cannot claim that and keeps the older position.
+    /// Return exact tenant-scoped rows for incremental materialized view `mv_name`.
+    /// When the view has recorded a retraction and computes non-invertible aggregates (`min`,
+    /// `max`, `uniq`, `quantile*`, `argMin`, `argMax`), recomputes exact states from surviving
+    /// base rows rather than returning stale incremental sketches. Fails closed if cold segments
+    /// are detached and base spans cannot be scanned.
+    pub(crate) fn query_mv_rows_exact_scoped(
+        &self,
+        mv_name: &str,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+    ) -> Result<Vec<crate::storage::materialized_views::MvRow>> {
+        if !crate::cluster::apply_level::mv_target_v3_semantics_active()
+            || !self.mv_catalog.needs_non_retractable_recompute(mv_name)?
+        {
+            return self
+                .mv_catalog
+                .query_mv_rows_scoped(mv_name, caller_tenant, is_admin);
+        }
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.query_mv_rows_exact_scoped_with_guard(&db, mv_name, caller_tenant, is_admin)
+    }
+
+    /// Recompute-aware MV read that reuses an already-held `DbInner` read guard so callers
+    /// executing inside `execute_select_leaf_inner` never re-acquire `self.inner.read()` on
+    /// the same thread (preventing writer-preferring `RwLock` deadlocks).
+    pub(crate) fn query_mv_rows_exact_scoped_with_guard(
+        &self,
+        db: &DbInner,
+        mv_name: &str,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+    ) -> Result<Vec<crate::storage::materialized_views::MvRow>> {
+        if !crate::cluster::apply_level::mv_target_v3_semantics_active()
+            || !self.mv_catalog.needs_non_retractable_recompute(mv_name)?
+        {
+            return self
+                .mv_catalog
+                .query_mv_rows_scoped(mv_name, caller_tenant, is_admin);
+        }
+        let Some(def) = self.mv_catalog.get_mv_exact(mv_name)? else {
+            return self
+                .mv_catalog
+                .query_mv_rows_scoped(mv_name, caller_tenant, is_admin);
+        };
+        match def.source_table {
+            crate::storage::materialized_views::MvSourceTable::Spans => {
+                if db.columnar.has_pending_cold() {
+                    let msg = format!(
+                        "materialized view '{mv_name}' has retracted non-invertible aggregates and cannot be recomputed while cold segments are detached"
+                    );
+                    return Err(
+                        if crate::cluster::apply_level::replicated_node_local_halt_active() {
+                            DbError::Storage(msg)
+                        } else {
+                            DbError::InvalidArgument(msg)
+                        },
+                    );
+                }
+                let kr = self.unlocked_keyring_for(db)?;
+                self.mv_catalog.recompute_mv_rows_from_spans(
+                    mv_name,
+                    caller_tenant,
+                    is_admin,
+                    kr.as_ref(),
+                    |emit, needs_attr| {
+                        if let Some(s3) = self.stateless_s3() {
+                            return s3.visit_span_winners(|batch| {
+                                for sp in batch.iter_mut() {
+                                    restore_stateless_inline_payloads(sp);
+                                }
+                                emit(batch)
+                            });
+                        }
+                        let merkle = db.merkle.read_handle();
+                        let mut attrs: HashMap<String, bool> = HashMap::new();
+                        self.visit_local_span_winners(db, kr.as_ref(), |batch| {
+                            hydrate_view_attributes(batch, &merkle, &mut attrs, needs_attr)?;
+                            emit(batch)
+                        })
+                    },
+                )
+            }
+            crate::storage::materialized_views::MvSourceTable::Scores => {
+                let kr = self.unlocked_keyring_for(db)?;
+                let scores = db.eval_lsm.all_scores()?;
+                self.mv_catalog.recompute_mv_rows_from_scores(
+                    mv_name,
+                    caller_tenant,
+                    is_admin,
+                    kr.as_ref(),
+                    &scores,
+                )
+            }
+            crate::storage::materialized_views::MvSourceTable::Custom(_) => {
+                self.mv_catalog
+                    .query_mv_rows_scoped(mv_name, caller_tenant, is_admin)
+            }
+        }
+    }
+
+    /// Recompute exact visible finalized rows keyed by `group_key` for every caller-authorized
+    /// materialized view attached to `target_name` that has pending non-invertible retractions,
+    /// so `DELETE FROM <target>` / `ALTER TABLE <target> DELETE WHERE` evaluates predicates
+    /// against live recomputed aggregate values rather than stale incremental sketches.
+    pub(crate) fn recompute_target_mv_flat_rows_for_delete(
+        &self,
+        target_name: &str,
+        caller_role: Option<&str>,
+        is_admin: bool,
+        caller_tenant: Option<&str>,
+    ) -> Result<RecomputedMvFlatRowsByView> {
+        let mut out: RecomputedMvFlatRowsByView = HashMap::new();
+        let target_mvs = self.mv_catalog.get_mvs_for_target(target_name)?;
+        if target_mvs.is_empty() {
+            return Ok(out);
+        }
+        let mut need_recompute = Vec::new();
+        for def in target_mvs {
+            if !is_admin
+                && def
+                    .check_owner_access(caller_role, is_admin, caller_tenant)
+                    .is_err()
+            {
+                continue;
+            }
+            if self.mv_catalog.needs_non_retractable_recompute(&def.name)? {
+                need_recompute.push(def);
+            }
+        }
+        if need_recompute.is_empty() {
+            return Ok(out);
+        }
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let kr = self.unlocked_keyring_for(&db)?;
+        for def in need_recompute {
+            match def.source_table {
+                crate::storage::materialized_views::MvSourceTable::Spans => {
+                    if db.columnar.has_pending_cold() {
+                        let msg = format!(
+                            "materialized view '{}' has retracted non-invertible aggregates and cannot be recomputed while cold segments are detached",
+                            def.name
+                        );
+                        return Err(
+                            if crate::cluster::apply_level::replicated_node_local_halt_active() {
+                                DbError::Storage(msg)
+                            } else {
+                                DbError::InvalidArgument(msg)
+                            },
+                        );
+                    }
+                    let rows = self.mv_catalog.recompute_mv_flat_rows_by_gkey_from_spans(
+                        &def.name,
+                        kr.as_ref(),
+                        |emit, needs_attr| {
+                            if let Some(s3) = self.stateless_s3() {
+                                return s3.visit_span_winners(|batch| {
+                                    for sp in batch.iter_mut() {
+                                        restore_stateless_inline_payloads(sp);
+                                    }
+                                    emit(batch)
+                                });
+                            }
+                            let merkle = db.merkle.read_handle();
+                            let mut attrs: HashMap<String, bool> = HashMap::new();
+                            self.visit_local_span_winners(&db, kr.as_ref(), |batch| {
+                                hydrate_view_attributes(batch, &merkle, &mut attrs, needs_attr)?;
+                                emit(batch)
+                            })
+                        },
+                    )?;
+                    out.insert(def.name, rows);
+                }
+                crate::storage::materialized_views::MvSourceTable::Scores => {
+                    let scores = db.eval_lsm.all_scores()?;
+                    let rows = self.mv_catalog.recompute_mv_flat_rows_by_gkey_from_scores(
+                        &def.name,
+                        kr.as_ref(),
+                        &scores,
+                    )?;
+                    out.insert(def.name, rows);
+                }
+                crate::storage::materialized_views::MvSourceTable::Custom(_) => {}
+            }
+        }
+        Ok(out)
+    }
+
     fn try_finish_span_view_rebuild(&self, db: &DbInner, settled: bool) -> Result<()> {
         if self.read_only || !self.mv_catalog.span_rebuild_pending() {
             return Ok(());
@@ -37531,6 +37724,527 @@ impl TrajectDb {
         Ok(outcome)
     }
 
+    /// Stream media blobs (raw blobs, FastCDC manifests + child chunks, and lossless image delta
+    /// chains), media ACL grants, video GOP tracks, and spatial 4D indexes in bounded JSON chunks
+    /// for Multi-Raft snapshot transfer.
+    pub(crate) fn stream_snapshot_media_state_chunks_for_shard<F>(
+        &self,
+        _shard_id: u32,
+        target_chunk_bytes: usize,
+        mut emit: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(String) -> Result<()>,
+    {
+        let budget = target_chunk_bytes.max(64 * 1024);
+        let shared_store = self.is_shared_raft_store()?;
+        let mut emitted = 0usize;
+
+        // 1. Collect all live referenced Merkle media hashes and expand FM01/FD01 dependencies.
+        let (read_handle, seed_hashes, direct_hashes, row_backed_hashes) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut row_backed: HashSet<Hash256> = HashSet::new();
+            for asset in db.eval_lsm.all_media_assets()? {
+                if asset.blob_hash != Hash256::ZERO {
+                    row_backed.insert(asset.blob_hash);
+                }
+            }
+            for track in db.eval_lsm.all_media_tracks()? {
+                if let Some(kh) = track.last_keyframe_hash
+                    && kh != Hash256::ZERO
+                {
+                    row_backed.insert(kh);
+                }
+                for ch in &track.chunks {
+                    if ch.blob_hash != Hash256::ZERO {
+                        row_backed.insert(ch.blob_hash);
+                    }
+                    if let Some(kh) = ch.keyframe_hash
+                        && kh != Hash256::ZERO
+                    {
+                        row_backed.insert(kh);
+                    }
+                }
+            }
+            for frame in db.eval_lsm.all_sensor_frames()? {
+                for &h in frame.modal_blob_refs.values() {
+                    if h != Hash256::ZERO {
+                        row_backed.insert(h);
+                    }
+                }
+            }
+            let acl_hashes = self.media_acl.all_registered_hashes()?;
+            let direct_hashes = self.media_acl.direct_registered_hashes()?;
+            let mut seeds: Vec<Hash256> = row_backed
+                .iter()
+                .copied()
+                .chain(acl_hashes.iter().copied())
+                .filter(|h| *h != Hash256::ZERO && !db.merkle.payload_erased(h))
+                .collect();
+            seeds.sort();
+            seeds.dedup();
+            (db.merkle.read_handle(), seeds, direct_hashes, row_backed)
+        };
+
+        let mut queue: std::collections::VecDeque<Hash256> = seed_hashes.into_iter().collect();
+        let mut visited: HashSet<Hash256> = HashSet::with_capacity(queue.len());
+        let mut blob_batch: Vec<JsonValue> = Vec::new();
+        let mut batch_bytes = 0usize;
+
+        while let Some(h) = queue.pop_front() {
+            if h == Hash256::ZERO || !visited.insert(h) {
+                continue;
+            }
+            let erased = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                db.merkle.payload_erased(&h)
+            };
+            if erased {
+                continue;
+            }
+            let Some(raw) = read_handle.read_blob_optional(h)? else {
+                continue;
+            };
+            // Expand FastCDC `FM01` manifests to include every referenced child chunk.
+            if raw.len() >= 16 && &raw[..4] == b"FM01" {
+                let chunk_count = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+                if raw.len() == 16usize.saturating_add(chunk_count.saturating_mul(32)) {
+                    for i in 0..chunk_count {
+                        let base = 16 + i * 32;
+                        let mut ch = [0u8; 32];
+                        ch.copy_from_slice(&raw[base..base + 32]);
+                        let child = Hash256(ch);
+                        if child != Hash256::ZERO && !visited.contains(&child) {
+                            queue.push_back(child);
+                        }
+                    }
+                }
+            } else if raw.len() >= 36 && &raw[..4] == b"FD01" {
+                // Expand lossless image temporal delta chain (`FD01` -> `prev_frame_hash`).
+                let mut prev = [0u8; 32];
+                prev.copy_from_slice(&raw[4..36]);
+                let prev_hash = Hash256(prev);
+                if prev_hash != Hash256::ZERO && !visited.contains(&prev_hash) {
+                    queue.push_back(prev_hash);
+                }
+            }
+
+            let standalone = direct_hashes.contains(&h) || !row_backed_hashes.contains(&h);
+            let b64 = crate::codec::base64::base64_encode(&raw);
+            let est = b64.len().saturating_add(96);
+            if !blob_batch.is_empty() && batch_bytes.saturating_add(est) > budget {
+                let mut root = BTreeMap::new();
+                root.insert(
+                    "media_blobs".into(),
+                    JsonValue::Array(std::mem::take(&mut blob_batch)),
+                );
+                emit(JsonValue::Object(root).to_canonical_string())?;
+                emitted += 1;
+                batch_bytes = 0;
+            }
+            let mut item = BTreeMap::new();
+            item.insert("h".into(), JsonValue::String(h.to_hex()));
+            item.insert("b".into(), JsonValue::String(b64));
+            if standalone {
+                item.insert("p".into(), JsonValue::Bool(true));
+            }
+            blob_batch.push(JsonValue::Object(item));
+            batch_bytes = batch_bytes.saturating_add(est);
+        }
+        if !blob_batch.is_empty() {
+            let mut root = BTreeMap::new();
+            root.insert("media_blobs".into(), JsonValue::Array(blob_batch));
+            emit(JsonValue::Object(root).to_canonical_string())?;
+            emitted += 1;
+        }
+
+        // 2. Export media ACL grants in bounded chunks respecting `budget` (always emit an
+        // initial reset chunk on single-shard so revocations propagate even when empty).
+        let acl_json = self.media_acl.export_snapshot_json()?;
+        let acl_entries: Vec<(String, JsonValue)> = acl_json
+            .as_object()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        if acl_entries.is_empty() {
+            if !shared_store {
+                let mut root = BTreeMap::new();
+                root.insert("media_acl_reset".into(), JsonValue::Bool(true));
+                root.insert("media_acl".into(), JsonValue::Object(BTreeMap::new()));
+                emit(JsonValue::Object(root).to_canonical_string())?;
+                emitted += 1;
+            }
+        } else {
+            let mut first = true;
+            let mut acl_batch: BTreeMap<String, JsonValue> = BTreeMap::new();
+            let mut acl_bytes = 0usize;
+            for (k, v) in acl_entries {
+                let est = k.len().saturating_add(v.to_canonical_string().len()).saturating_add(8);
+                if !acl_batch.is_empty() && acl_bytes.saturating_add(est) > budget {
+                    let mut root = BTreeMap::new();
+                    root.insert("media_acl_reset".into(), JsonValue::Bool(first));
+                    first = false;
+                    root.insert(
+                        "media_acl".into(),
+                        JsonValue::Object(std::mem::take(&mut acl_batch)),
+                    );
+                    emit(JsonValue::Object(root).to_canonical_string())?;
+                    emitted += 1;
+                    acl_bytes = 0;
+                }
+                acl_batch.insert(k, v);
+                acl_bytes = acl_bytes.saturating_add(est);
+            }
+            if !acl_batch.is_empty() {
+                let mut root = BTreeMap::new();
+                root.insert("media_acl_reset".into(), JsonValue::Bool(first));
+                root.insert("media_acl".into(), JsonValue::Object(acl_batch));
+                emit(JsonValue::Object(root).to_canonical_string())?;
+                emitted += 1;
+            }
+        }
+
+        // 3. Export video GOP tracks in deterministic order in bounded chunks.
+        let encoded_tracks: Vec<Vec<u8>> = {
+            let stores = self
+                .video_gop_stores
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut ordered: Vec<(&str, &StoredVideoTrack)> = Vec::new();
+            for (tenant_id, store) in stores.iter() {
+                for track in store.tracks.values() {
+                    ordered.push((tenant_id.as_str(), track));
+                }
+            }
+            ordered.sort_by(|(ta, a), (tb, b)| {
+                ta.cmp(tb)
+                    .then_with(|| a.updated_ns.cmp(&b.updated_ns))
+                    .then_with(|| a.track_id.cmp(&b.track_id))
+            });
+            let mut out = Vec::with_capacity(ordered.len());
+            for (tenant_id, track) in ordered {
+                out.push(encode_video_track_record(tenant_id, track)?);
+            }
+            out
+        };
+        if encoded_tracks.is_empty() {
+            if !shared_store {
+                let mut root = BTreeMap::new();
+                root.insert("video_gop_reset".into(), JsonValue::Bool(true));
+                emit(JsonValue::Object(root).to_canonical_string())?;
+                emitted += 1;
+            }
+        } else {
+            let mut first = true;
+            let mut v_batch: Vec<JsonValue> = Vec::new();
+            let mut v_bytes = 0usize;
+            for rec in encoded_tracks {
+                let b64 = crate::codec::base64::base64_encode(&rec);
+                let est = b64.len().saturating_add(16);
+                if !v_batch.is_empty() && v_bytes.saturating_add(est) > budget {
+                    let mut root = BTreeMap::new();
+                    if first {
+                        root.insert("video_gop_reset".into(), JsonValue::Bool(true));
+                        first = false;
+                    }
+                    root.insert(
+                        "video_gop".into(),
+                        JsonValue::Array(std::mem::take(&mut v_batch)),
+                    );
+                    emit(JsonValue::Object(root).to_canonical_string())?;
+                    emitted += 1;
+                    v_bytes = 0;
+                }
+                v_batch.push(JsonValue::String(b64));
+                v_bytes = v_bytes.saturating_add(est);
+            }
+            if !v_batch.is_empty() {
+                let mut root = BTreeMap::new();
+                if first {
+                    root.insert("video_gop_reset".into(), JsonValue::Bool(true));
+                }
+                root.insert("video_gop".into(), JsonValue::Array(v_batch));
+                emit(JsonValue::Object(root).to_canonical_string())?;
+                emitted += 1;
+            }
+        }
+
+        // 4. Export spatial 4D indexes in deterministic tenant order in bounded chunks.
+        let encoded_spatial: Vec<Vec<u8>> = {
+            let stores = self
+                .spatial_4d_stores
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut out = Vec::with_capacity(stores.len());
+            for (tenant_id, idx) in stores.iter() {
+                out.push(encode_spatial_4d_file(tenant_id, idx)?);
+            }
+            out
+        };
+        if encoded_spatial.is_empty() {
+            if !shared_store {
+                let mut root = BTreeMap::new();
+                root.insert("spatial_4d_reset".into(), JsonValue::Bool(true));
+                emit(JsonValue::Object(root).to_canonical_string())?;
+                emitted += 1;
+            }
+        } else {
+            let mut first = true;
+            let mut s_batch: Vec<JsonValue> = Vec::new();
+            let mut s_bytes = 0usize;
+            for rec in encoded_spatial {
+                let b64 = crate::codec::base64::base64_encode(&rec);
+                let est = b64.len().saturating_add(16);
+                if !s_batch.is_empty() && s_bytes.saturating_add(est) > budget {
+                    let mut root = BTreeMap::new();
+                    if first {
+                        root.insert("spatial_4d_reset".into(), JsonValue::Bool(true));
+                        first = false;
+                    }
+                    root.insert(
+                        "spatial_4d".into(),
+                        JsonValue::Array(std::mem::take(&mut s_batch)),
+                    );
+                    emit(JsonValue::Object(root).to_canonical_string())?;
+                    emitted += 1;
+                    s_bytes = 0;
+                }
+                s_batch.push(JsonValue::String(b64));
+                s_bytes = s_bytes.saturating_add(est);
+            }
+            if !s_batch.is_empty() {
+                let mut root = BTreeMap::new();
+                if first {
+                    root.insert("spatial_4d_reset".into(), JsonValue::Bool(true));
+                }
+                root.insert("spatial_4d".into(), JsonValue::Array(s_batch));
+                emit(JsonValue::Object(root).to_canonical_string())?;
+                emitted += 1;
+            }
+        }
+
+        Ok(emitted)
+    }
+
+    /// Import one media/ACL/video/spatial snapshot chunk emitted by
+    /// [`Self::stream_snapshot_media_state_chunks_for_shard`].
+    pub(crate) fn import_snapshot_media_state_json(
+        &self,
+        raw: &str,
+        replace_stores: bool,
+    ) -> Result<()> {
+        let v = crate::codec::json::parse(raw)?;
+        let obj = v.as_object().ok_or_else(|| {
+            DbError::Corruption("snapshot media_state payload must be a JSON object".into())
+        })?;
+
+        if let Some(blobs_val) = obj.get("media_blobs") {
+            let arr = blobs_val.as_array().ok_or_else(|| {
+                DbError::Corruption("snapshot media_blobs field must be an array".into())
+            })?;
+            let mut chunks: Vec<(Hash256, Vec<u8>)> = Vec::with_capacity(arr.len());
+            let mut pins: Vec<(Hash256, bool)> = Vec::with_capacity(arr.len());
+            for item in arr {
+                let h_hex = item
+                    .get("h")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        DbError::Corruption("snapshot media_blobs entry missing hash 'h'".into())
+                    })?;
+                let h = Hash256::from_hex(h_hex).map_err(|_| {
+                    DbError::Corruption("snapshot media_blobs entry has invalid hash 'h'".into())
+                })?;
+                let b64 = item
+                    .get("b")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        DbError::Corruption("snapshot media_blobs entry missing bytes 'b'".into())
+                    })?;
+                let bytes = crate::codec::base64::base64_decode(b64)?;
+                let standalone = item
+                    .get("p")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                chunks.push((h, bytes));
+                pins.push((h, standalone));
+            }
+            if !chunks.is_empty() {
+                let mut db = self.merkle_write_lock()?;
+                db.merkle.commit_passthrough_chunks(chunks)?;
+                for (h, standalone) in pins {
+                    if standalone {
+                        db.merkle.pin_standalone(h)?;
+                    } else {
+                        db.merkle.reference_payload(&h);
+                    }
+                }
+                // Unconditionally flush and fsync local Merkle packfiles before returning so
+                // snapshot-installed media bytes are durable prior to `applied_index.state` under
+                // every `SyncMode` without performing remote object-store I/O under the write lock.
+                db.merkle.sync_local_only()?;
+                db.merkle.invalidate_visibility();
+                db.data_generation.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        if let Some(acl_val) = obj.get("media_acl") {
+            let reset_acl = obj
+                .get("media_acl_reset")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            self.media_acl
+                .import_snapshot_json_value(acl_val, replace_stores && reset_acl)?;
+        }
+
+        let reset_video = obj
+            .get("video_gop_reset")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let video_arr = obj.get("video_gop");
+        if (reset_video && replace_stores) || video_arr.is_some() {
+            let _tde_guard = self
+                .tde_transition_lock
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let kr = self.require_unlocked_tde_keyring()?;
+            let tde_req = self.tde_required.load(Ordering::Acquire);
+            let mut stores = self
+                .video_gop_stores
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if reset_video && replace_stores {
+                let dir = self.storage_root.join("video_gop");
+                if dir.exists() {
+                    for entry in fs::read_dir(&dir)?.flatten() {
+                        let path = entry.path();
+                        if let Some(fname) = path.file_name().and_then(|n| n.to_str())
+                            && (fname.ends_with(".vgop") || fname.ends_with(".mcrg"))
+                        {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                    let _ = crate::storage::kernel_io::sync_dir(&dir);
+                }
+                stores.clear();
+            }
+            if let Some(v_val) = video_arr {
+                let arr = v_val.as_array().ok_or_else(|| {
+                    DbError::Corruption("snapshot video_gop field must be an array".into())
+                })?;
+                for item in arr {
+                    let b64 = item.as_str().ok_or_else(|| {
+                        DbError::Corruption("snapshot video_gop item must be a base64 string".into())
+                    })?;
+                    let plain = crate::codec::base64::base64_decode(b64)?;
+                    let (tenant_id, track) = decode_video_track_record(&plain)?;
+                    let rig_candidate: Option<(String, MultiCamRigIndex)> =
+                        if let Some(ref rid) = track.rig_id {
+                            let mut rig_copy = stores
+                                .get(&tenant_id)
+                                .and_then(|s| s.rigs.get(rid))
+                                .cloned()
+                                .unwrap_or_default();
+                            rig_copy.add_camera(track.index.clone())?;
+                            Some((rid.clone(), rig_copy))
+                        } else {
+                            None
+                        };
+                    persist_video_track_file(
+                        &self.storage_root,
+                        kr.as_ref(),
+                        tde_req,
+                        &tenant_id,
+                        &track,
+                    )?;
+                    if let Some((ref rid, ref rig_idx)) = rig_candidate {
+                        persist_video_rig_file(
+                            &self.storage_root,
+                            kr.as_ref(),
+                            tde_req,
+                            &tenant_id,
+                            rid,
+                            rig_idx,
+                        )?;
+                    }
+                    let store = stores.entry(tenant_id).or_default();
+                    if let Some((rid, rig_idx)) = rig_candidate {
+                        store.rigs.insert(rid.clone(), rig_idx);
+                        store
+                            .rig_cameras
+                            .entry(rid)
+                            .or_default()
+                            .insert(track.camera_name.clone(), track.track_id.clone());
+                    }
+                    store.tracks.insert(track.track_id.clone(), track);
+                }
+            }
+            self.bump_data_generation();
+        }
+
+        let reset_spatial = obj
+            .get("spatial_4d_reset")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let spatial_arr = obj.get("spatial_4d");
+        if (reset_spatial && replace_stores) || spatial_arr.is_some() {
+            let _tde_guard = self
+                .tde_transition_lock
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let kr = self.require_unlocked_tde_keyring()?;
+            let tde_req = self.tde_required.load(Ordering::Acquire);
+            let mut stores = self
+                .spatial_4d_stores
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if reset_spatial && replace_stores {
+                let dir = self.storage_root.join("spatial_4d");
+                if dir.exists() {
+                    for entry in fs::read_dir(&dir)?.flatten() {
+                        let path = entry.path();
+                        if let Some(fname) = path.file_name().and_then(|n| n.to_str())
+                            && fname.ends_with(".s4dx")
+                        {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                    let _ = crate::storage::kernel_io::sync_dir(&dir);
+                }
+                stores.clear();
+            }
+            if let Some(s_val) = spatial_arr {
+                let arr = s_val.as_array().ok_or_else(|| {
+                    DbError::Corruption("snapshot spatial_4d field must be an array".into())
+                })?;
+                for item in arr {
+                    let b64 = item.as_str().ok_or_else(|| {
+                        DbError::Corruption(
+                            "snapshot spatial_4d item must be a base64 string".into(),
+                        )
+                    })?;
+                    let plain = crate::codec::base64::base64_decode(b64)?;
+                    let (tenant_id, index) = decode_spatial_4d_file(&plain)?;
+                    persist_spatial_4d_file(
+                        &self.storage_root,
+                        kr.as_ref(),
+                        tde_req,
+                        &tenant_id,
+                        &index,
+                    )?;
+                    stores.insert(tenant_id, index);
+                }
+            }
+            self.bump_data_generation();
+        }
+
+        Ok(())
+    }
+
     /// Concurrent-safe paginated hydrated span export isolated under `export_key`.
     pub fn export_hydrated_spans_page_for_key(
         &self,
@@ -38085,6 +38799,23 @@ impl TrajectDb {
             }
         }
         Ok(traces)
+    }
+
+    /// Return the set of distinct `TraceId`s that currently have at least one eval score stored
+    /// locally in `eval_lsm` so snapshot reconciliation can also purge score-only traces left
+    /// behind by an earlier interrupted snapshot install.
+    pub(crate) fn local_score_trace_ids(&self) -> Result<HashSet<TraceId>> {
+        let scores = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if !db.eval_lsm.has_any_entries() {
+                return Ok(HashSet::new());
+            }
+            db.eval_lsm.all_scores()?
+        };
+        Ok(scores.into_iter().map(|sc| sc.trace_id).collect())
     }
     /// Role-scoped version-aware idempotent span import (`TRA-13`) enforcing server-stamped
     /// `__trajectdb_rls_scope` and existing-row RLS ownership verification.
@@ -63829,6 +64560,37 @@ impl TrajectDb {
         Ok(())
     }
 
+    /// `true` when `name` resolves to either a custom table (including an MV target table) with
+    /// an active `TTL` expression or an incremental materialized view whose target table has an
+    /// active `TTL` expression.
+    pub(crate) fn table_name_has_active_ttl(&self, name: &str) -> bool {
+        if let Some(actual) = self.custom_tables.sql_table_name(name)
+            && self
+                .custom_tables
+                .describe_table(&actual)
+                .is_ok_and(|schema| schema.ttl.is_some())
+        {
+            return true;
+        }
+        if self.mv_catalog.has_mvs()
+            && let Ok(mvs) = self.mv_catalog.list_mvs()
+        {
+            for def in mvs {
+                if def.name.eq_ignore_ascii_case(name)
+                    && let Some(ref tgt) = def.target_table
+                    && let Some(actual) = self.custom_tables.sql_table_name(tgt)
+                    && self
+                        .custom_tables
+                        .describe_table(&actual)
+                        .is_ok_and(|schema| schema.ttl.is_some())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn stmt_bypasses_query_cache(&self, stmt: &crate::query::ast::Statement) -> bool {
         if stmt_uses_branch(stmt)
             || stmt_uses_time_travel_or_external_table(stmt, &self.external_tables)
@@ -63836,9 +64598,17 @@ impl TrajectDb {
             return true;
         }
         let lake_cat = self.external_lake_catalog.read().ok().map(|g| Arc::clone(&*g));
-        stmt_uses_v111_external_or_rollup(stmt, lake_cat.as_deref())
+        if stmt_uses_v111_external_or_rollup(stmt, lake_cat.as_deref()) {
+            return true;
+        }
+        crate::query::executor::statement_reads_ttl_mv_or_target(self, stmt)
     }
 }
+
+/// Finalized flat rows keyed by `(view_name -> group_key -> row)` used when evaluating target
+/// table deletes against recomputed retracted non-invertible materialized views.
+pub(crate) type RecomputedMvFlatRowsByView =
+    HashMap<String, HashMap<String, BTreeMap<String, JsonValue>>>;
 
 /// Merge body-named metadata fields from `incoming` into an existing stored `MediaTrack` header,
 /// preserving stored metadata (such as `attributes` and `user_id`) for any omitted fields.

@@ -11430,6 +11430,90 @@ impl MediaAclStore {
         Ok(out)
     }
 
+    /// Return all 32-byte BLAKE3 hashes with an explicit standalone `direct:` ACL grant.
+    pub(crate) fn direct_registered_hashes(&self) -> Result<HashSet<crate::model::ids::Hash256>> {
+        let g = self
+            .acls
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out = HashSet::new();
+        for key in g.owners.keys() {
+            if let Some(rest) = key.strip_prefix("direct:")
+                && rest.len() == 64
+                && let Ok(h) = crate::model::ids::Hash256::from_hex(rest)
+            {
+                out.insert(h);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Export all active media ACL entries as a canonical JSON object for snapshot transfer.
+    pub(crate) fn export_snapshot_json(&self) -> Result<JsonValue> {
+        let g = self
+            .acls
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut root = BTreeMap::new();
+        for (k, owners) in &g.owners {
+            let mut sorted: Vec<String> = owners.iter().cloned().collect();
+            sorted.sort();
+            root.insert(
+                k.clone(),
+                JsonValue::Array(sorted.into_iter().map(JsonValue::String).collect()),
+            );
+        }
+        Ok(JsonValue::Object(root))
+    }
+
+    /// Atomically replace (`replace == true`) or merge (`replace == false`) media ACL entries
+    /// from a snapshot JSON object and persist with a fresh journal epoch.
+    pub(crate) fn import_snapshot_json_value(&self, val: &JsonValue, replace: bool) -> Result<()> {
+        let obj = val.as_object().ok_or_else(|| {
+            DbError::Corruption("snapshot media_acl field must be a JSON object".into())
+        })?;
+        let mut incoming: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        for (k, v) in obj {
+            let arr = v.as_array().ok_or_else(|| {
+                DbError::Corruption("snapshot media_acl entry value must be an array".into())
+            })?;
+            let set: HashSet<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if !set.is_empty() {
+                incoming.insert(k.to_ascii_lowercase(), set);
+            }
+        }
+        let mut g = self
+            .acls
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let next = if replace {
+            incoming
+        } else {
+            let mut merged = g.owners.clone();
+            for (k, set) in incoming {
+                merged.entry(k).or_default().extend(set);
+            }
+            merged
+        };
+        if next != g.owners || replace {
+            let epoch = SpanId::new_random().to_hex();
+            let journal = self.path.with_extension(format!("grants.{epoch}"));
+            persist_media_acls_atomic(&self.path, &next, epoch)?;
+            let _ = fs::remove_file(&g.journal);
+            *g = MediaAclState {
+                owners: next,
+                journal,
+                ..MediaAclState::default()
+            };
+            self.generation.fetch_add(1, AtomicOrdering::Release);
+        }
+        Ok(())
+    }
+
     /// Fail-closed authorization check for a single `tenant_scope`.
     pub fn can_read(&self, media_hash: &str, tenant_scope: &str, is_superuser: bool) -> bool {
         if is_superuser {
