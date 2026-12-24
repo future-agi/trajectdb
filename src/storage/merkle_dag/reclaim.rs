@@ -743,7 +743,7 @@ impl MerkleDagStore {
         Ok(())
     }
 
-    pub(super) fn flush_pins(&mut self) -> Result<()> {
+    pub(crate) fn flush_pins(&mut self) -> Result<()> {
         let standalone_path = self.dir.join(STANDALONE);
         Self::append_pin_records_path(&standalone_path, &mut self.reclaim.new_pins)?;
         let reclaim_path = self.dir.with_file_name(RECLAIM_PENDING);

@@ -2098,6 +2098,76 @@ struct CachedUserTable {
     dirty: bool,
 }
 
+/// Lazily hydrated source-trace secondary index for namespaces whose primary LSM keys are not
+/// prefixed by `trace_id` (`Memory`, `SensorFrame`, `MediaTrack`), eliminating full-store scans
+/// during `PURGE TRACE`.
+#[derive(Default)]
+struct TraceAuxIndex {
+    memories_by_trace: HashMap<TraceId, HashSet<String>>,
+    memory_trace: HashMap<String, TraceId>,
+    frames_by_trace: HashMap<TraceId, HashSet<String>>,
+    frame_trace: HashMap<String, TraceId>,
+    tracks_by_trace: HashMap<TraceId, HashSet<String>>,
+    track_trace: HashMap<String, TraceId>,
+}
+
+impl TraceAuxIndex {
+    fn set_key(
+        by_trace: &mut HashMap<TraceId, HashSet<String>>,
+        rev: &mut HashMap<String, TraceId>,
+        key: &str,
+        trace_id: Option<TraceId>,
+    ) {
+        if let Some(prev_tid) = rev.remove(key)
+            && let Some(set) = by_trace.get_mut(&prev_tid)
+        {
+            set.remove(key);
+            if set.is_empty() {
+                by_trace.remove(&prev_tid);
+            }
+        }
+        if let Some(tid) = trace_id {
+            by_trace.entry(tid).or_default().insert(key.to_string());
+            rev.insert(key.to_string(), tid);
+        }
+    }
+
+    fn update_put(&mut self, ns: LsmNamespace, key: &str, payload: &[u8]) {
+        match ns {
+            LsmNamespace::Memory => {
+                let tid = MemoryRecord::decode_bin(payload)
+                    .ok()
+                    .and_then(|m| m.source_trace_id);
+                Self::set_key(&mut self.memories_by_trace, &mut self.memory_trace, key, tid);
+            }
+            LsmNamespace::SensorFrame => {
+                let tid = SensorFrame::decode_bin(payload).ok().map(|f| f.trace_id);
+                Self::set_key(&mut self.frames_by_trace, &mut self.frame_trace, key, tid);
+            }
+            LsmNamespace::MediaTrack => {
+                let tid = MediaTrack::decode_bin(payload).ok().map(|t| t.trace_id);
+                Self::set_key(&mut self.tracks_by_trace, &mut self.track_trace, key, tid);
+            }
+            _ => {}
+        }
+    }
+
+    fn update_delete(&mut self, ns: LsmNamespace, key: &str) {
+        match ns {
+            LsmNamespace::Memory => {
+                Self::set_key(&mut self.memories_by_trace, &mut self.memory_trace, key, None);
+            }
+            LsmNamespace::SensorFrame => {
+                Self::set_key(&mut self.frames_by_trace, &mut self.frame_trace, key, None);
+            }
+            LsmNamespace::MediaTrack => {
+                Self::set_key(&mut self.tracks_by_trace, &mut self.track_trace, key, None);
+            }
+            _ => {}
+        }
+    }
+}
+
 static POLICY_DECODE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Total calls to `RlsPolicy::decode_bin` performed by `EvalLsmStore` policy scans.
@@ -2226,6 +2296,8 @@ pub struct EvalLsmStore {
     pending_remote_deletes: Vec<String>,
     /// Lazily-populated bounded hot score index shared across concurrent readers via `Arc`.
     hot_score_cache: RwLock<Option<Arc<ScoreHotIndex>>>,
+    /// Lazily-populated source-trace secondary index for non-trace-prefixed aux namespaces.
+    trace_aux_index: RwLock<Option<TraceAuxIndex>>,
     /// Lazily-populated per-role RLS policy index for O(1) policy lookup per tenant query.
     policy_index: RwLock<Option<PolicyRoleIndex>>,
     /// Lazily-populated O(1) secondary index mapping `session_id -> { "{trace_hex}:{session_id}" }`
@@ -2362,6 +2434,7 @@ impl EvalLsmStore {
             held_remote_deletes,
             pending_remote_deletes,
             hot_score_cache: RwLock::new(None),
+            trace_aux_index: RwLock::new(None),
             policy_index: RwLock::new(None),
             voice_session_index: RwLock::new(None),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
@@ -2477,6 +2550,13 @@ impl EvalLsmStore {
     }
 
     #[inline]
+    fn invalidate_trace_aux_index(&mut self) {
+        if let Ok(slot) = self.trace_aux_index.get_mut() {
+            *slot = None;
+        }
+    }
+
+    #[inline]
     fn invalidate_policy_index(&mut self) {
         if let Ok(slot) = self.policy_index.get_mut() {
             *slot = None;
@@ -2485,6 +2565,7 @@ impl EvalLsmStore {
 
     #[inline]
     pub(crate) fn invalidate_inventory_cache(&mut self) {
+        self.invalidate_trace_aux_index();
         self.invalidate_policy_index();
         self.inventory_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inventory_cache.write() {
@@ -3085,6 +3166,18 @@ impl EvalLsmStore {
             } else if ns == LsmNamespace::VoiceSession {
                 self.update_voice_session_index_on_write(key, false);
             }
+            if matches!(
+                ns,
+                LsmNamespace::Memory | LsmNamespace::SensorFrame | LsmNamespace::MediaTrack
+            ) {
+                if self.key_may_exist_in_ssts(&ck) {
+                    // An SSTable may hold a newer revision than this write; drop the cached
+                    // index so the next lookup resolves the effective LWW winner across SSTs.
+                    self.invalidate_trace_aux_index();
+                } else if let Ok(Some(idx)) = self.trace_aux_index.get_mut().map(Option::as_mut) {
+                    idx.update_put(ns, key, &payload);
+                }
+            }
             if ns == LsmNamespace::RlsPolicy
                 && let Ok(slot) = self.policy_index.get_mut()
                 && let Some(idx) = slot.as_mut()
@@ -3146,8 +3239,8 @@ impl EvalLsmStore {
             if ck.starts_with(SCORE_NS_PREFIX) {
                 self.invalidate_score_cache();
             }
-            if let Some((p, raw_key)) = ck.split_once(':')
-                && let Some(ns) = p.parse::<u8>().ok().and_then(LsmNamespace::from_u8)
+            if let Some((prefix, raw_key)) = ck.split_once(':')
+                && let Some(ns) = prefix.parse::<u8>().ok().and_then(LsmNamespace::from_u8)
             {
                 if ns == LsmNamespace::RlsPolicy
                     && let Ok(slot) = self.policy_index.get_mut()
@@ -3157,6 +3250,19 @@ impl EvalLsmStore {
                 }
                 if ns == LsmNamespace::VoiceSession {
                     self.update_voice_session_index_on_write(raw_key, true);
+                } else if matches!(
+                    ns,
+                    LsmNamespace::Memory | LsmNamespace::SensorFrame | LsmNamespace::MediaTrack
+                ) {
+                    if self.key_may_exist_in_ssts(&ck) {
+                        // An SSTable may hold a newer revision than this tombstone; drop the
+                        // cached index so the next lookup resolves the effective LWW winner.
+                        self.invalidate_trace_aux_index();
+                    } else if let Ok(Some(idx)) =
+                        self.trace_aux_index.get_mut().map(Option::as_mut)
+                    {
+                        idx.update_delete(ns, raw_key);
+                    }
                 }
                 self.update_inventory_on_write(ns, &ck, true);
             } else {
@@ -6138,6 +6244,97 @@ impl EvalLsmStore {
             .collect()
     }
 
+    pub fn rl_signals_for_trace(&self, trace_id: &TraceId) -> Result<Vec<RlSignal>> {
+        let rows = self.scan_prefix(LsmNamespace::RlSignal, &format!("{}:", trace_id.to_hex()))?;
+        rows.into_iter()
+            .map(|(_, b)| RlSignal::decode_bin(&b))
+            .collect()
+    }
+
+    fn ensure_trace_aux_index_hydrated(&self) -> Result<()> {
+        if let Ok(guard) = self.trace_aux_index.read()
+            && guard.is_some()
+        {
+            return Ok(());
+        }
+        let mut built = TraceAuxIndex::default();
+        for (k, b) in self.scan_prefix(LsmNamespace::Memory, "")? {
+            if let Ok(m) = MemoryRecord::decode_bin(&b)
+                && let Some(tid) = m.source_trace_id
+            {
+                TraceAuxIndex::set_key(
+                    &mut built.memories_by_trace,
+                    &mut built.memory_trace,
+                    &k,
+                    Some(tid),
+                );
+            }
+        }
+        for (k, b) in self.scan_prefix(LsmNamespace::SensorFrame, "")? {
+            if let Ok(f) = SensorFrame::decode_bin(&b) {
+                TraceAuxIndex::set_key(
+                    &mut built.frames_by_trace,
+                    &mut built.frame_trace,
+                    &k,
+                    Some(f.trace_id),
+                );
+            }
+        }
+        for (k, b) in self.scan_prefix(LsmNamespace::MediaTrack, "")? {
+            if let Ok(t) = MediaTrack::decode_bin(&b) {
+                TraceAuxIndex::set_key(
+                    &mut built.tracks_by_trace,
+                    &mut built.track_trace,
+                    &k,
+                    Some(t.trace_id),
+                );
+            }
+        }
+        if let Ok(mut guard) = self.trace_aux_index.write() {
+            *guard = Some(built);
+        }
+        Ok(())
+    }
+
+    pub fn memory_ids_for_trace(&self, trace_id: &TraceId) -> Result<Vec<String>> {
+        self.ensure_trace_aux_index_hydrated()?;
+        let guard = self
+            .trace_aux_index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(guard
+            .as_ref()
+            .and_then(|idx| idx.memories_by_trace.get(trace_id))
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    pub fn sensor_frame_keys_for_trace(&self, trace_id: &TraceId) -> Result<Vec<String>> {
+        self.ensure_trace_aux_index_hydrated()?;
+        let guard = self
+            .trace_aux_index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(guard
+            .as_ref()
+            .and_then(|idx| idx.frames_by_trace.get(trace_id))
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    pub fn media_track_ids_for_trace(&self, trace_id: &TraceId) -> Result<Vec<String>> {
+        self.ensure_trace_aux_index_hydrated()?;
+        let guard = self
+            .trace_aux_index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(guard
+            .as_ref()
+            .and_then(|idx| idx.tracks_by_trace.get(trace_id))
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default())
+    }
+
     pub fn put_memory(&mut self, mem: &MemoryRecord) -> Result<()> {
         self.put_raw(
             LsmNamespace::Memory,
@@ -6220,6 +6417,13 @@ impl EvalLsmStore {
             .collect()
     }
 
+    pub fn plans_for_trace(&self, trace_id: &TraceId) -> Result<Vec<PlanGraph>> {
+        let rows = self.scan_prefix(LsmNamespace::PlanGraph, &format!("{}:", trace_id.to_hex()))?;
+        rows.into_iter()
+            .map(|(_, b)| PlanGraph::decode_bin(&b))
+            .collect()
+    }
+
     pub fn put_media_asset(&mut self, asset: &MediaAsset) -> Result<()> {
         self.put_raw(
             LsmNamespace::MediaAsset,
@@ -6248,6 +6452,13 @@ impl EvalLsmStore {
             .collect()
     }
 
+    pub fn media_assets_for_trace(&self, trace_id: &TraceId) -> Result<Vec<MediaAsset>> {
+        let rows = self.scan_prefix(LsmNamespace::MediaAsset, &format!("{}:", trace_id.to_hex()))?;
+        rows.into_iter()
+            .map(|(_, b)| MediaAsset::decode_bin(&b))
+            .collect()
+    }
+
     pub fn delete_media_asset(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {
         self.delete_raw(LsmNamespace::MediaAsset, lsm_key, version_ns)
     }
@@ -6263,6 +6474,16 @@ impl EvalLsmStore {
 
     pub fn all_computer_actions(&self) -> Result<Vec<ComputerAction>> {
         let rows = self.scan_prefix(LsmNamespace::ComputerAction, "")?;
+        rows.into_iter()
+            .map(|(_, b)| ComputerAction::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn computer_actions_for_trace(&self, trace_id: &TraceId) -> Result<Vec<ComputerAction>> {
+        let rows = self.scan_prefix(
+            LsmNamespace::ComputerAction,
+            &format!("{}:", trace_id.to_hex()),
+        )?;
         rows.into_iter()
             .map(|(_, b)| ComputerAction::decode_bin(&b))
             .collect()
@@ -7159,6 +7380,14 @@ impl EvalLsmStore {
             .collect()
     }
 
+    pub fn voice_sessions_for_trace(&self, trace_id: &TraceId) -> Result<Vec<VoiceSession>> {
+        let rows =
+            self.scan_prefix(LsmNamespace::VoiceSession, &format!("{}:", trace_id.to_hex()))?;
+        rows.into_iter()
+            .map(|(_, b)| VoiceSession::decode_bin(&b))
+            .collect()
+    }
+
     /// O(1) indexed lookup of all live `VoiceSession` records matching `session_id`.
     /// Builds the `session_id -> lsm_keys` key-only map once lazily (without decoding payloads)
     /// and maintains it incrementally on `VoiceSession` puts and deletes.
@@ -7222,6 +7451,13 @@ impl EvalLsmStore {
 
     pub fn all_voice_turns(&self) -> Result<Vec<VoiceTurn>> {
         let rows = self.scan_prefix(LsmNamespace::VoiceTurn, "")?;
+        rows.into_iter()
+            .map(|(_, b)| VoiceTurn::decode_bin(&b))
+            .collect()
+    }
+
+    pub fn voice_turns_for_trace(&self, trace_id: &TraceId) -> Result<Vec<VoiceTurn>> {
+        let rows = self.scan_prefix(LsmNamespace::VoiceTurn, &format!("{}:", trace_id.to_hex()))?;
         rows.into_iter()
             .map(|(_, b)| VoiceTurn::decode_bin(&b))
             .collect()

@@ -357,6 +357,7 @@ pub struct QueryExecutionContext {
 pub struct QueryExecStats {
     agg_spill_flushes: Arc<std::sync::atomic::AtomicU64>,
     vector_topk_routes: std::sync::atomic::AtomicU64,
+    vector_topk_ivf_uses: std::sync::atomic::AtomicU64,
     rrf_window_answers: std::sync::atomic::AtomicU64,
     cbo_hybrid_routes: std::sync::atomic::AtomicU64,
     vectorized_span_aggs: std::sync::atomic::AtomicU64,
@@ -420,6 +421,11 @@ impl QueryExecStats {
         self.vector_topk_routes.load(AtomicOrdering::Relaxed)
     }
 
+    /// `spans` vector top-k queries that used the attached `.tivf` index on covered segments.
+    pub fn vector_topk_ivf_uses(&self) -> u64 {
+        self.vector_topk_ivf_uses.load(AtomicOrdering::Relaxed)
+    }
+
     /// `RRF(...)` top-k reads on the SQL vector top-k route answered from the per-leg windows
     /// (`vector_topk::RrfWindows`) instead of by fusing every filtered row.
     pub fn rrf_window_answers(&self) -> u64 {
@@ -444,6 +450,11 @@ impl QueryExecStats {
 
     fn note_vector_topk_route(&self) {
         self.vector_topk_routes.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn note_vector_topk_ivf_use(&self) {
+        self.vector_topk_ivf_uses
+            .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     fn note_rrf_window_answer(&self) {
@@ -30592,7 +30603,7 @@ pub(crate) fn replicated_write_reads_masked_media_track_stats(
     Ok(caller_masks_media_track_stats(db, caller_role)? || refresh_runs_as_masked_owner(db, stmt)?)
 }
 
-fn expr_contains_subquery_or_volatile(expr: &Expr) -> bool {
+pub(crate) fn expr_contains_subquery_or_volatile(expr: &Expr) -> bool {
     match expr {
         Expr::InSubquery { .. }
         | Expr::NotInSubquery { .. }
