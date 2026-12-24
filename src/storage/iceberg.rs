@@ -2150,31 +2150,19 @@ fn build_incremental_metadata(
         .get("current-snapshot-id")
         .and_then(|v| v.as_i64())
         .filter(|&id| id > 0);
-    if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+    let monotonic_ts = crate::cluster::apply_level::iceberg_monotonic_timestamps_active();
+    if monotonic_ts {
         crate::storage::iceberg_catalog::repair_unsorted_iceberg_logs(&mut meta);
     }
     let prev_updated_ms = meta
         .get("last-updated-ms")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    let effective_ts_ms = if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
+    let main_ts_ms = if monotonic_ts {
         let base_ts_ms = crate::engine::replicated_apply_floor_ns()
             .map(|ns| (ns / 1_000_000) as i64)
             .unwrap_or(ts_ms);
-        let max_log_ts = |key: &str| {
-            meta.get(key)
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|e| e.get("timestamp-ms").and_then(|v| v.as_i64()))
-                        .fold(i64::MIN, i64::max)
-                })
-                .unwrap_or(i64::MIN)
-        };
-        base_ts_ms
-            .max(prev_updated_ms)
-            .max(max_log_ts("snapshot-log"))
-            .max(max_log_ts("metadata-log"))
+        crate::storage::iceberg_catalog::main_snapshot_timestamp_ms(&meta, base_ts_ms)
     } else {
         ts_ms
     };
@@ -2189,7 +2177,7 @@ fn build_incremental_metadata(
     if let Some(pid) = prev_snap_id {
         snap.insert("parent-snapshot-id".into(), JsonValue::Int(pid));
     }
-    snap.insert("timestamp-ms".into(), JsonValue::Int(effective_ts_ms));
+    snap.insert("timestamp-ms".into(), JsonValue::Int(main_ts_ms));
     snap.insert("summary".into(), JsonValue::Object(summary));
     snap.insert("manifest-list".into(), JsonValue::String(manifest_list_uri));
     snap.insert("schema-id".into(), JsonValue::Int(cur_schema_id));
@@ -2208,7 +2196,7 @@ fn build_incremental_metadata(
         .map(<[JsonValue]>::to_vec)
         .unwrap_or_default();
     let mut log_entry = BTreeMap::new();
-    log_entry.insert("timestamp-ms".into(), JsonValue::Int(effective_ts_ms));
+    log_entry.insert("timestamp-ms".into(), JsonValue::Int(main_ts_ms));
     log_entry.insert("snapshot-id".into(), JsonValue::Int(new_snapshot_id));
     snap_log.push(JsonValue::Object(log_entry));
     meta.insert("snapshot-log".into(), JsonValue::Array(snap_log));
@@ -2238,9 +2226,21 @@ fn build_incremental_metadata(
     refs.insert("main".into(), JsonValue::Object(main_ref));
     meta.insert("refs".into(), JsonValue::Object(refs));
 
+    if monotonic_ts {
+        crate::storage::iceberg_catalog::repair_unsorted_iceberg_logs(&mut meta);
+    }
+    let final_updated_ms = if monotonic_ts {
+        crate::storage::iceberg_catalog::monotonic_last_updated_ms(
+            &meta,
+            main_ts_ms,
+            prev_updated_ms,
+        )
+    } else {
+        main_ts_ms
+    };
     meta.insert("format-version".into(), JsonValue::Int(2));
     meta.insert("last-sequence-number".into(), JsonValue::Int(new_seq));
-    meta.insert("last-updated-ms".into(), JsonValue::Int(effective_ts_ms));
+    meta.insert("last-updated-ms".into(), JsonValue::Int(final_updated_ms));
     meta.insert("current-snapshot-id".into(), JsonValue::Int(new_snapshot_id));
 
     Ok(JsonValue::Object(meta).to_canonical_string())
