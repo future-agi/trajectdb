@@ -247,7 +247,7 @@ LIMIT 20;
 | Statement | Purpose |
 | :--- | :--- |
 | **`DIFF EXPERIMENTS '<exp_a>' VS '<exp_b>' [METRIC '<m>'];`** | Statistical comparison (Welch's t-test, McNemar test, 2,000-iteration bootstrap CI, `pass_rate`, `pass_pow_3`, mean cost, P95 latency). Default metric: `'correctness'`. |
-| **`PROMOTE TO DATASET '<name>' FROM TRACES [WHERE <pred>];`** | Zero-copy snapshot of matching traces into a versioned evaluation dataset (queryable via `SELECT * FROM dataset('<name>' [, version])`). |
+| **`PROMOTE TO DATASET '<name>' FROM TRACES [WHERE <pred>];`** | Zero-copy snapshot of matching traces into a versioned evaluation dataset (queryable via `SELECT * FROM dataset('<name>' [, version])`). Roles with `spans` row policies may append only to new/empty datasets or datasets whose items match their span row policies unless granted explicit `GRANT WRITE ON datasets`; returned `detail.items` includes only fully visible items. |
 | **`SELECT * FROM experiment('<exp_id>');`** | Scoped trace view for a registered experiment. |
 
 <!-- test -->

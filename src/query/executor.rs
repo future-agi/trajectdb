@@ -6115,6 +6115,155 @@ pub(crate) fn parse_view_sql_with_dialect(sql: &str) -> Result<(Statement, bool)
     ))
 }
 
+pub(crate) struct PromoteTargetCheck {
+    pub(crate) policies: Vec<RlsPolicy>,
+    pub(crate) version: Option<u32>,
+    pub(crate) used_grant: bool,
+}
+
+pub(crate) fn role_span_rls_policies(
+    db: &TrajectDb,
+    active_role: Option<&str>,
+) -> Result<Vec<RlsPolicy>> {
+    let Some(role_name) = active_role else {
+        return Ok(Vec::new());
+    };
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let Some(role) = guard.get_role_effective(role_name)? else {
+        return Ok(Vec::new());
+    };
+    if role.is_superuser {
+        return Ok(Vec::new());
+    }
+    Ok(guard
+        .policies_for_role_effective(role_name)?
+        .into_iter()
+        .filter(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*")
+        .collect())
+}
+
+pub(crate) fn check_promote_target(
+    db: &TrajectDb,
+    name: &str,
+    active_role: Option<&str>,
+    grant_ok: bool,
+    qctx: &QueryExecutionContext,
+) -> Result<PromoteTargetCheck> {
+    let Some(role_name) = active_role else {
+        return Ok(PromoteTargetCheck {
+            policies: Vec::new(),
+            version: None,
+            used_grant: false,
+        });
+    };
+    let (policies, has_explicit_datasets_write, prev) = {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(role) = guard.get_role_effective(role_name)? else {
+            return Err(DbError::PermissionDenied(format!(
+                "permission denied: unknown role '{role_name}'"
+            )));
+        };
+        if role.is_superuser {
+            return Ok(PromoteTargetCheck {
+                policies: Vec::new(),
+                version: None,
+                used_grant: false,
+            });
+        }
+        let policies: Vec<RlsPolicy> = guard
+            .policies_for_role_effective(role_name)?
+            .into_iter()
+            .filter(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*")
+            .collect();
+        if policies.is_empty() {
+            return Ok(PromoteTargetCheck {
+                policies,
+                version: None,
+                used_grant: false,
+            });
+        }
+        let has_explicit_datasets_write = role
+            .definition
+            .allowed_tables
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("datasets"))
+            && role.allows_write("datasets");
+        let prev = guard.eval_lsm.get_dataset(name, None)?;
+        (policies, has_explicit_datasets_write, prev)
+    };
+    let Some(snap) = prev else {
+        return Ok(PromoteTargetCheck {
+            policies,
+            version: None,
+            used_grant: false,
+        });
+    };
+    if snap.items.is_empty() {
+        return Ok(PromoteTargetCheck {
+            policies,
+            version: Some(snap.version),
+            used_grant: false,
+        });
+    }
+    let states = linked_rls::dataset_item_states(db, &snap.items, &policies, qctx)?;
+    let has_foreign = states.contains(&linked_rls::DatasetItemState::Foreign);
+    let has_own = states.iter().any(|s| {
+        matches!(
+            s,
+            linked_rls::DatasetItemState::Visible | linked_rls::DatasetItemState::Shared
+        )
+    });
+    if !has_foreign && has_own {
+        return Ok(PromoteTargetCheck {
+            policies,
+            version: Some(snap.version),
+            used_grant: false,
+        });
+    }
+    if grant_ok && has_explicit_datasets_write {
+        return Ok(PromoteTargetCheck {
+            policies,
+            version: Some(snap.version),
+            used_grant: true,
+        });
+    }
+    Err(DbError::PermissionDenied(
+        "this dataset holds items outside your row policies; a superuser can GRANT WRITE ON datasets".into(),
+    ))
+}
+
+pub(crate) fn trim_promoted_snapshot_for_reply(
+    db: &TrajectDb,
+    snap: &mut crate::model::eval::DatasetSnapshot,
+    policies: &[RlsPolicy],
+    qctx: &QueryExecutionContext,
+) {
+    if policies.is_empty()
+        || snap.items.is_empty()
+        || !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY,
+        )
+    {
+        return;
+    }
+    match linked_rls::dataset_item_states(db, &snap.items, policies, qctx) {
+        Ok(states) => {
+            let mut it = states.into_iter();
+            snap.items
+                .retain(|_| it.next() == Some(linked_rls::DatasetItemState::Visible));
+        }
+        Err(_) => {
+            snap.items.clear();
+        }
+    }
+}
+
 /// True when executing inside replicated log apply where node-local deadlines must not fire.
 fn in_replicated_apply_context() -> bool {
     crate::engine::in_replicated_apply()
@@ -16880,20 +17029,45 @@ fn execute_statement_inner_body(
                 set_ops: Vec::new(),
             };
             let res = execute_select(db, sel, start, active_role, session_id, qctx)?;
-            let tids = res.rows.iter()
+            let tids: Vec<(TraceId, Option<String>)> = res
+                .rows
+                .iter()
                 .filter_map(|row| row.first()?.as_str())
-                .map(TraceId::parse_lossless);
-            let snap = db.promote_dataset_with_ids(
-                &dataset_name,
-                tids,
-                "Promoted via ATQL zero-copy query",
-            )?;
+                .map(TraceId::parse_lossless)
+                .collect();
+            let (mut snap, policies) = if !in_replicated_apply_context() {
+                loop {
+                    let chk = check_promote_target(db, &dataset_name, active_role, true, qctx)?;
+                    let expected_ver = (!chk.policies.is_empty()).then_some(chk.version);
+                    match db.promote_dataset_with_ids_if_version(
+                        &dataset_name,
+                        tids.iter().cloned(),
+                        "Promoted via ATQL zero-copy query",
+                        expected_ver,
+                    )? {
+                        Some(snap) => break (snap, chk.policies),
+                        None => {
+                            qctx.check()?;
+                        }
+                    }
+                }
+            } else {
+                let snap = db.promote_dataset_with_ids(
+                    &dataset_name,
+                    tids,
+                    "Promoted via ATQL zero-copy query",
+                )?;
+                let policies = role_span_rls_policies(db, active_role).unwrap_or_default();
+                (snap, policies)
+            };
+            let total_items = snap.items.len();
+            trim_promoted_snapshot_for_reply(db, &mut snap, &policies, qctx);
             Ok(QueryResult {
                 columns: vec!["dataset".into(), "version".into(), "items".into()],
                 rows: vec![vec![
                     JsonValue::String(snap.name.clone()),
                     JsonValue::Int(snap.version as i64),
-                    JsonValue::Int(snap.items.len() as i64),
+                    JsonValue::Int(total_items as i64),
                 ]],
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 segments_scanned: res.segments_scanned,
