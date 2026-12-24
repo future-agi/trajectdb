@@ -24,6 +24,7 @@ NODE_ONLY_TESTS = (
     "test_studio_int64_precision.mjs",
     "test_studio_duplicate_columns_json.mjs",
     "test_studio_catalog_refresh_active_db.mjs",
+    "test_studio_bigint_marker_strings.mjs",
 )
 
 
