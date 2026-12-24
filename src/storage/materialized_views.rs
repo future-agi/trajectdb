@@ -4627,6 +4627,28 @@ impl LoadedMv {
         val
     }
 
+    /// Compute the state fingerprint from the exact catalog representation written to disk and
+    /// reloaded on restart. At apply level 1 (`legacy_canonical_def` / canonical non-finite mode),
+    /// non-finite filter thresholds serialize as JSON `null` and reload as `0.0`, so hashing the
+    /// catalog-round-tripped definition guarantees restart verification always matches.
+    pub(crate) fn persisted_state_fingerprint(&self, canonical_mode: bool) -> String {
+        let catalog_val = self.def_to_catalog_json();
+        let stored_text = if canonical_mode
+            || self.legacy_canonical_def
+            || crate::cluster::apply_level::canonicalize_non_finite_floats_active()
+        {
+            catalog_val.to_canonical_string()
+        } else {
+            catalog_val.to_tagged_internal_string()
+        };
+        if let Ok(parsed) = json::parse_tagged_internal(&stored_text)
+            && let Ok(reloaded) = MaterializedViewDef::from_json(&parsed)
+        {
+            return reloaded.state_fingerprint();
+        }
+        self.def.state_fingerprint()
+    }
+
     fn group_to_persisted_json(
         &self,
         key: &str,
@@ -5774,7 +5796,7 @@ impl LoadedMv {
             root.insert("mv".into(), JsonValue::String(self.def.name.clone()));
             root.insert(
                 "def_fingerprint".into(),
-                JsonValue::String(self.def.state_fingerprint()),
+                JsonValue::String(self.persisted_state_fingerprint(canonical_mode)),
             );
             root.insert(
                 "checkpoint_wal_seq".into(),
@@ -5916,7 +5938,7 @@ impl LoadedMv {
             push_key(&mut payload_str, "coverage_valid");
             payload_str.push_str(if self.coverage_valid { "true" } else { "false" });
             push_key(&mut payload_str, "def_fingerprint");
-            crate::codec::json::write_escaped_str(&self.def.state_fingerprint(), &mut payload_str);
+            crate::codec::json::write_escaped_str(&self.persisted_state_fingerprint(canonical_mode), &mut payload_str);
             if self.def.source_table == MvSourceTable::Spans {
                 push_key(&mut payload_str, "erasure_aware");
                 payload_str.push_str("true");
@@ -9592,22 +9614,108 @@ impl MaterializedViewCatalog {
                 .map(|(name, mv)| (name.clone(), mv.wal_seq.max(mv.seen_store.sst_seq())))
                 .collect()
         };
-        // Write every imported checkpoint, its seen run included, before replacing the
-        // registry. Old runs stay on disk until no registered view references them.
-        for (name, mv) in &mut fresh {
-            // Never reuse a sequence referenced by an existing checkpoint.
-            mv.wal_seq = old.get(name).copied().unwrap_or(0).saturating_add(1);
-            mv.checkpoint_wal_seq = mv.wal_seq;
-            mv.seen_store
-                .spill(&self.states_dir, name, mv.wal_seq, kr.as_ref())?;
-            self.write_mv_state_file_with_kr(
-                name,
-                &mv.encode_state_bin(canonical_mode),
-                kr.as_ref(),
+        fs::create_dir_all(&self.states_dir)?;
+        let stage_dir = self
+            .states_dir
+            .join(format!(".import-{}.tmp", SpanId::new_random().to_hex()));
+        fs::create_dir_all(&stage_dir)?;
+
+        let mut fresh_names: Vec<String> = fresh.keys().cloned().collect();
+        fresh_names.sort();
+        let mut backups: Vec<(String, bool, bool)> = Vec::with_capacity(fresh_names.len());
+        let mut intent_views: Vec<JsonValue> = Vec::with_capacity(fresh_names.len());
+        let prep_res = (|| -> Result<()> {
+            for name in &fresh_names {
+                let mv = fresh.get_mut(name).expect("fresh view exists");
+                mv.legacy_canonical_def |= canonical_mode;
+                let state_p = self.state_path(name);
+                let wal_p = self.wal_path(name);
+                let had_state = state_p.try_exists()?;
+                let had_wal = wal_p.try_exists()?;
+                if had_state {
+                    fs::hard_link(&state_p, stage_dir.join(format!("{name}.bin")))?;
+                }
+                if had_wal {
+                    fs::hard_link(&wal_p, stage_dir.join(format!("{name}.wal")))?;
+                }
+                backups.push((name.clone(), had_state, had_wal));
+                let mut entry = BTreeMap::new();
+                entry.insert("mv".into(), JsonValue::String(name.clone()));
+                entry.insert(
+                    "new_def_fp".into(),
+                    JsonValue::String(mv.persisted_state_fingerprint(canonical_mode)),
+                );
+                entry.insert(
+                    "new_created_ns".into(),
+                    JsonValue::Int(mv.def.created_ns as i64),
+                );
+                entry.insert("had_state".into(), JsonValue::Bool(had_state));
+                entry.insert("had_wal".into(), JsonValue::Bool(had_wal));
+                intent_views.push(JsonValue::Object(entry));
+            }
+            // Record crash-recovery publish intent in the staging dir BEFORE touching live `.bin`/`.wal`.
+            let mut intent = BTreeMap::new();
+            intent.insert("kind".into(), JsonValue::String("import".into()));
+            intent.insert("views".into(), JsonValue::Array(intent_views));
+            atomic_write_bytes(
+                &stage_dir.join("publish.intent"),
+                JsonValue::Object(intent)
+                    .to_tagged_internal_string()
+                    .as_bytes(),
             )?;
-            self.reset_wal(name)?;
+            crate::storage::kernel_io::sync_dir(&stage_dir)?;
+            crate::storage::kernel_io::sync_dir(&self.states_dir)?;
+            Ok(())
+        })();
+        if let Err(e) = prep_res {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e);
         }
-        self.persist_catalog_locked(&fresh)?;
+
+        // Write every imported checkpoint, its seen run included, before committing the
+        // catalog and replacing the registry. Old runs stay on disk until no registered view
+        // references them. On failure, roll back live `.bin`/`.wal` from `stage_dir`.
+        let publish_res = (|| -> Result<()> {
+            for name in &fresh_names {
+                let mv = fresh.get_mut(name).expect("fresh view exists");
+                // Never reuse a sequence referenced by an existing checkpoint.
+                mv.wal_seq = old.get(name).copied().unwrap_or(0).saturating_add(1);
+                mv.checkpoint_wal_seq = mv.wal_seq;
+                mv.seen_store
+                    .spill(&self.states_dir, name, mv.wal_seq, kr.as_ref())?;
+                self.write_mv_state_file_with_kr(
+                    name,
+                    &mv.encode_state_bin(canonical_mode),
+                    kr.as_ref(),
+                )?;
+                self.reset_wal(name)?;
+            }
+            #[cfg(test)]
+            import_before_catalog_hook(&self.data_dir);
+            self.persist_catalog_locked(&fresh)
+        })();
+        if let Err(e) = publish_res {
+            for (name, had_state, had_wal) in &backups {
+                let live_bin = self.state_path(name);
+                let saved_bin = stage_dir.join(format!("{name}.bin"));
+                if *had_state && saved_bin.try_exists().unwrap_or(false) {
+                    let _ = fs::rename(&saved_bin, &live_bin);
+                } else if !*had_state {
+                    let _ = remove_file_if_exists(&live_bin);
+                }
+                let live_wal = self.wal_path(name);
+                let saved_wal = stage_dir.join(format!("{name}.wal"));
+                if *had_wal && saved_wal.try_exists().unwrap_or(false) {
+                    let _ = fs::rename(&saved_wal, &live_wal);
+                } else if !*had_wal {
+                    let _ = remove_file_if_exists(&live_wal);
+                }
+            }
+            let _ = crate::storage::kernel_io::sync_dir(&self.states_dir);
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e);
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
         let mut guard = self
             .mvs
             .write()
@@ -9830,7 +9938,9 @@ fn recover_interrupted_populate_dirs(
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if fname.starts_with(".populate-") && fname.ends_with(".tmp") {
+        if (fname.starts_with(".populate-") || fname.starts_with(".import-"))
+            && fname.ends_with(".tmp")
+        {
             dirs.push(path);
         }
     }
@@ -9843,39 +9953,95 @@ fn recover_interrupted_populate_dirs(
         if intent_path.try_exists()? {
             if let Ok(raw) = fs::read_to_string(&intent_path)
                 && let Ok(parsed) = json::parse_tagged_internal(&raw)
-                && let Some(mv_name) = parsed.get("mv").and_then(|x| x.as_str())
-                && validate_identifier(mv_name).is_ok()
             {
-                let new_fp = parsed.get("new_def_fp").and_then(|x| x.as_str());
-                let new_created_ns = parsed.get("new_created_ns").and_then(|x| x.as_u64());
-                let had_state = parsed
-                    .get("had_state")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
-                let had_wal = parsed
-                    .get("had_wal")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
-                let committed = defs_by_name.get(mv_name).is_some_and(|d| {
-                    new_fp.is_some_and(|fp| d.state_fingerprint() == fp)
-                        && new_created_ns.is_none_or(|cns| d.created_ns == cns)
-                });
-                if !committed {
-                    let live_bin = states_dir.join(format!("{mv_name}.bin"));
-                    let saved_bin = dir_path.join(format!("{mv_name}.bin"));
-                    if had_state && saved_bin.try_exists()? {
-                        fs::rename(&saved_bin, &live_bin)?;
-                    } else if !had_state {
-                        remove_file_if_exists(&live_bin)?;
+                if parsed.get("kind").and_then(|x| x.as_str()) == Some("import")
+                    && let Some(arr) = parsed.get("views").and_then(|x| x.as_array())
+                {
+                    let mut entries = Vec::with_capacity(arr.len());
+                    let mut valid = true;
+                    for item in arr {
+                        let Some(mv_name) = item.get("mv").and_then(|x| x.as_str()) else {
+                            valid = false;
+                            break;
+                        };
+                        if validate_identifier(mv_name).is_err() {
+                            valid = false;
+                            break;
+                        }
+                        let new_fp = item.get("new_def_fp").and_then(|x| x.as_str());
+                        let new_created_ns = item.get("new_created_ns").and_then(|x| x.as_u64());
+                        let had_state = item
+                            .get("had_state")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        let had_wal = item
+                            .get("had_wal")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        entries.push((mv_name, new_fp, new_created_ns, had_state, had_wal));
                     }
-                    let live_wal = states_dir.join(format!("{mv_name}.wal"));
-                    let saved_wal = dir_path.join(format!("{mv_name}.wal"));
-                    if had_wal && saved_wal.try_exists()? {
-                        fs::rename(&saved_wal, &live_wal)?;
-                    } else if !had_wal {
-                        remove_file_if_exists(&live_wal)?;
+                    if valid {
+                        let committed = defs_by_name.len() == entries.len()
+                            && entries.iter().all(|(mv_name, new_fp, new_created_ns, _, _)| {
+                                defs_by_name.get(mv_name).is_some_and(|d| {
+                                    new_fp.is_some_and(|fp| d.state_fingerprint() == fp)
+                                        && new_created_ns.is_none_or(|cns| d.created_ns == cns)
+                                })
+                            });
+                        if !committed {
+                            for (mv_name, _, _, had_state, had_wal) in &entries {
+                                let live_bin = states_dir.join(format!("{mv_name}.bin"));
+                                let saved_bin = dir_path.join(format!("{mv_name}.bin"));
+                                if *had_state && saved_bin.try_exists()? {
+                                    fs::rename(&saved_bin, &live_bin)?;
+                                } else if !*had_state {
+                                    remove_file_if_exists(&live_bin)?;
+                                }
+                                let live_wal = states_dir.join(format!("{mv_name}.wal"));
+                                let saved_wal = dir_path.join(format!("{mv_name}.wal"));
+                                if *had_wal && saved_wal.try_exists()? {
+                                    fs::rename(&saved_wal, &live_wal)?;
+                                } else if !*had_wal {
+                                    remove_file_if_exists(&live_wal)?;
+                                }
+                                restored_any = true;
+                            }
+                        }
                     }
-                    restored_any = true;
+                } else if let Some(mv_name) = parsed.get("mv").and_then(|x| x.as_str())
+                    && validate_identifier(mv_name).is_ok()
+                {
+                    let new_fp = parsed.get("new_def_fp").and_then(|x| x.as_str());
+                    let new_created_ns = parsed.get("new_created_ns").and_then(|x| x.as_u64());
+                    let had_state = parsed
+                        .get("had_state")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    let had_wal = parsed
+                        .get("had_wal")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    let committed = defs_by_name.get(mv_name).is_some_and(|d| {
+                        new_fp.is_some_and(|fp| d.state_fingerprint() == fp)
+                            && new_created_ns.is_none_or(|cns| d.created_ns == cns)
+                    });
+                    if !committed {
+                        let live_bin = states_dir.join(format!("{mv_name}.bin"));
+                        let saved_bin = dir_path.join(format!("{mv_name}.bin"));
+                        if had_state && saved_bin.try_exists()? {
+                            fs::rename(&saved_bin, &live_bin)?;
+                        } else if !had_state {
+                            remove_file_if_exists(&live_bin)?;
+                        }
+                        let live_wal = states_dir.join(format!("{mv_name}.wal"));
+                        let saved_wal = dir_path.join(format!("{mv_name}.wal"));
+                        if had_wal && saved_wal.try_exists()? {
+                            fs::rename(&saved_wal, &live_wal)?;
+                        } else if !had_wal {
+                            remove_file_if_exists(&live_wal)?;
+                        }
+                        restored_any = true;
+                    }
                 }
             }
         } else {
@@ -11271,7 +11437,7 @@ pub fn validate_ch_state_merge_combinator(state_kind: &str, merge_fn_upper: &str
 /// exactly `name`, not as a literal, a function call or `+`/`-`/`*`/`/` arithmetic. CREATE
 /// MATERIALIZED VIEW refuses other names in group keys and aggregate arguments (TRA-276).
 pub fn mv_expr_is_column_lookup(name: &str) -> bool {
-    if !crate::cluster::apply_level::replicated_apply_below(
+    if crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK,
     ) && let Some(attr_key) = name.strip_prefix("attr:")
     {
@@ -11771,6 +11937,22 @@ fn update_aggregate_state(
             }
             None
         }
+    }
+}
+
+#[cfg(test)]
+type ImportBeforeCatalogHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static IMPORT_BEFORE_CATALOG_HOOK: std::cell::RefCell<Option<ImportBeforeCatalogHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn import_before_catalog_hook(data_dir: &Path) {
+    if let Some(hook) = IMPORT_BEFORE_CATALOG_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook(data_dir);
     }
 }
 
@@ -13634,5 +13816,247 @@ mod tests {
 
         drop(cat);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_snapshot_import_crash_before_catalog_commit_recovers_via_publish_intent() {
+        fn copy_dir_recursive(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let sp = entry.path();
+                let dp = dst.join(entry.file_name());
+                if sp.is_dir() {
+                    copy_dir_recursive(&sp, &dp);
+                } else {
+                    fs::copy(&sp, &dp).unwrap();
+                }
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "mv_import_crash_kms_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let follower_dir = base.join("follower");
+        let leader_dir = base.join("leader");
+        let crash_pre_catalog_dir = base.join("crash_pre_catalog");
+        let crash_post_catalog_dir = base.join("crash_post_catalog");
+        let _ = fs::remove_dir_all(&base);
+
+        let kr = KeyRing::new(1, [0x4Du8; 32]);
+
+        // Seed encrypted follower with `mv_snap` (v1: grouped by model, countState).
+        let follower = MaterializedViewCatalog::open_with_keyring(&follower_dir, Some(kr.clone())).unwrap();
+        let mut def_v1 = MaterializedViewDef::new(
+            "mv_snap",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            None,
+            vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+        );
+        def_v1.created_ns = 10_000;
+        follower.create_mv(def_v1.clone(), false).unwrap();
+        follower
+            .on_spans_ingested(&[Span {
+                trace_id: TraceId([0xA1; 16]),
+                span_id: SpanId([0xA2; 8]),
+                model: "v1_follower_model".into(),
+                cost_usd: 1.0,
+                ..Default::default()
+            }])
+            .unwrap();
+        follower.flush().unwrap();
+
+        // Build leader snapshot with a DIFFERENT definition for `mv_snap` (v2: sumState(cost_usd))
+        // plus a brand-new view `mv_snap_added`.
+        let leader = MaterializedViewCatalog::open(&leader_dir).unwrap();
+        let mut def_v2 = MaterializedViewDef::new(
+            "mv_snap",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("provider".into())],
+            None,
+            vec![MvAggregateSpec::new("s", MvAggregateFunc::Sum, "cost_usd")],
+        );
+        def_v2.created_ns = 20_000;
+        let mut def_added = MaterializedViewDef::new(
+            "mv_snap_added",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            None,
+            vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+        );
+        def_added.created_ns = 20_001;
+        leader.create_mv(def_v2.clone(), false).unwrap();
+        leader.create_mv(def_added.clone(), false).unwrap();
+        leader
+            .on_spans_ingested(&[Span {
+                trace_id: TraceId([0xB1; 16]),
+                span_id: SpanId([0xB2; 8]),
+                provider: "openai".into(),
+                model: "v2_leader_model".into(),
+                cost_usd: 7.5,
+                ..Default::default()
+            }])
+            .unwrap();
+        let snap_bytes = leader.export_state_bytes().unwrap();
+
+        // Snapshot disk state inside `install_imported_views` AFTER all encrypted `.bin`/`.wal`
+        // files were overwritten with v2 and BEFORE `persist_catalog_locked` commits v2!
+        let crash_dst = crash_pre_catalog_dir.clone();
+        IMPORT_BEFORE_CATALOG_HOOK.with(|slot| {
+            slot.replace(Some(Box::new(move |data_dir| {
+                copy_dir_recursive(data_dir, &crash_dst);
+            })));
+        });
+        follower.import_state_bytes(&snap_bytes).unwrap();
+        drop(follower);
+
+        // Verify the captured pre-catalog crash directory actually contains `.import-*.tmp/publish.intent`
+        // AND the overwritten encrypted v2 `.bin` paired with the old v1 `mv_catalog.json`!
+        let crash_states = crash_pre_catalog_dir.join("mv_states");
+        let import_dirs: Vec<_> = fs::read_dir(&crash_states)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with(".import-") && n.ends_with(".tmp")
+            })
+            .collect();
+        assert_eq!(import_dirs.len(), 1, "expected .import-*.tmp staging dir before catalog commit");
+        assert!(import_dirs[0].path().join("publish.intent").exists());
+        assert!(crash_states.join("mv_snap_added.bin").exists());
+
+        // Case 1: Reopen encrypted DB from the pre-catalog crash directory -> MUST open cleanly
+        // (no FailClosed), roll back `mv_snap` to v1 intact, remove orphan `mv_snap_added.*`,
+        // and clean up `.import-*.tmp`.
+        let recovered = MaterializedViewCatalog::open_with_keyring(
+            &crash_pre_catalog_dir,
+            Some(kr.clone()),
+        )
+        .expect("encrypted DB interrupted mid-snapshot-import must reopen cleanly via publish.intent");
+        let r_rows = recovered.query_mv_rows("mv_snap").unwrap();
+        assert_eq!(r_rows.len(), 1);
+        assert_eq!(
+            r_rows[0].group_keys.get("model").and_then(|v| v.as_str()),
+            Some("v1_follower_model"),
+            "interrupted snapshot import must roll back live state to v1"
+        );
+        assert!(recovered.get_mv("mv_snap_added").unwrap().is_none());
+        assert!(!crash_states.join("mv_snap_added.bin").exists());
+        assert!(!crash_states.join("mv_snap_added.wal").exists());
+        assert!(
+            fs::read_dir(&crash_states)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().starts_with(".import-")),
+            ".import-*.tmp must be cleaned up on recovery"
+        );
+        drop(recovered);
+
+        // Case 2: Crash AFTER `persist_catalog_locked` committed v2 (stale `.import-*.tmp` still
+        // holds v1 backups, while `mv_catalog.json` already commits v2 + `mv_snap_added`).
+        // Reopening MUST keep v2 + `mv_snap_added` intact and clean up the stale staging dir!
+        copy_dir_recursive(&follower_dir, &crash_post_catalog_dir);
+        let stale_stage = crash_post_catalog_dir
+            .join("mv_states")
+            .join(".import-committed.tmp");
+        fs::create_dir_all(&stale_stage).unwrap();
+        fs::write(stale_stage.join("mv_snap.bin"), b"stale_v1_backup").unwrap();
+        let mut e1 = BTreeMap::new();
+        e1.insert("mv".into(), JsonValue::String("mv_snap".into()));
+        e1.insert("new_def_fp".into(), JsonValue::String(def_v2.state_fingerprint()));
+        e1.insert("new_created_ns".into(), JsonValue::Int(def_v2.created_ns as i64));
+        e1.insert("had_state".into(), JsonValue::Bool(true));
+        e1.insert("had_wal".into(), JsonValue::Bool(true));
+        let mut e2 = BTreeMap::new();
+        e2.insert("mv".into(), JsonValue::String("mv_snap_added".into()));
+        e2.insert("new_def_fp".into(), JsonValue::String(def_added.state_fingerprint()));
+        e2.insert("new_created_ns".into(), JsonValue::Int(def_added.created_ns as i64));
+        e2.insert("had_state".into(), JsonValue::Bool(false));
+        e2.insert("had_wal".into(), JsonValue::Bool(false));
+        let mut committed_intent = BTreeMap::new();
+        committed_intent.insert("kind".into(), JsonValue::String("import".into()));
+        committed_intent.insert("views".into(), JsonValue::Array(vec![JsonValue::Object(e1), JsonValue::Object(e2)]));
+        fs::write(
+            stale_stage.join("publish.intent"),
+            JsonValue::Object(committed_intent).to_tagged_internal_string(),
+        )
+        .unwrap();
+
+        let committed_reopen = MaterializedViewCatalog::open_with_keyring(
+            &crash_post_catalog_dir,
+            Some(kr),
+        )
+        .expect("committed snapshot import with leftover .import-*.tmp must reopen cleanly");
+        assert!(!stale_stage.exists());
+        let v2_rows = committed_reopen.query_mv_rows("mv_snap").unwrap();
+        assert_eq!(v2_rows.len(), 1);
+        assert_eq!(
+            v2_rows[0].group_keys.get("provider").and_then(|v| v.as_str()),
+            Some("openai")
+        );
+        assert_eq!(committed_reopen.query_mv_rows("mv_snap_added").unwrap().len(), 1);
+
+        drop(committed_reopen);
+        drop(leader);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn level1_non_finite_filter_mv_passes_fingerprint_check_after_restart() {
+        for use_kms in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "mv_l1_nf_filter_restart_{use_kms}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let kr = use_kms.then(|| KeyRing::new(1, [0x7Au8; 32]));
+
+            {
+                let cat = MaterializedViewCatalog::open_with_keyring(&dir, kr.clone()).unwrap();
+                cat.set_canonical_non_finite_encoding(true);
+                let _canon = crate::cluster::apply_level::CanonicalizeNonFiniteFloatsScope::enter(true);
+                let def = MaterializedViewDef::new(
+                    "mv_nf_filter",
+                    MvSourceTable::Spans,
+                    None,
+                    vec![MvGroupKey::Column("model".into())],
+                    Some(MvFilter::GreaterThan {
+                        field: "cost_usd".into(),
+                        value: f64::INFINITY,
+                    }),
+                    vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+                );
+                cat.create_mv(def, false).unwrap();
+                cat.on_spans_ingested(&[Span {
+                    trace_id: TraceId([0xC1; 16]),
+                    span_id: SpanId([0xC2; 8]),
+                    model: "gpt-4o".into(),
+                    cost_usd: 1.0,
+                    ..Default::default()
+                }])
+                .unwrap();
+                cat.flush().unwrap();
+            }
+
+            // Reopen after restart: catalog reloaded `Infinity` as `0.0` at apply level 1;
+            // stored `def_fingerprint` must match the reloaded catalog definition without error!
+            let reopened = MaterializedViewCatalog::open_with_keyring(&dir, kr)
+                .expect("level-1 MV with non-finite filter must reopen cleanly after restart");
+            let rows = reopened
+                .query_mv_rows("mv_nf_filter")
+                .expect("level-1 MV must pass fingerprint check and remain readable after restart");
+            assert!(rows.is_empty());
+            let guard = reopened.mvs.read().unwrap();
+            let mv = guard.views.get("mv_nf_filter").unwrap();
+            assert!(!mv.state_corrupt, "use_kms={use_kms}: state_corrupt must be false");
+            drop(guard);
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

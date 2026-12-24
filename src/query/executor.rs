@@ -23770,7 +23770,7 @@ fn is_mv_span_attributes_column(col: &str) -> bool {
 }
 
 fn mv_eval_col_name(expr: &Expr, source_table: &MvSourceTable) -> String {
-    if crate::cluster::apply_level::replicated_apply_below(
+    if !crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK,
     ) {
         return mv_expr_col_name(expr);
@@ -24647,7 +24647,7 @@ fn mv_operand_unsupported(expr: &Expr, source_table: &MvSourceTable) -> Option<S
         }
         Expr::JsonExtract { column, path, .. } => {
             let clean = path.trim().trim_start_matches("$.");
-            if crate::cluster::apply_level::replicated_apply_below(
+            if !crate::cluster::apply_level::apply_semantics_at_least(
                 crate::cluster::apply_level::LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK,
             ) {
                 if mv_expr_is_column_lookup(clean) {
@@ -24704,7 +24704,7 @@ fn mv_group_key_unsupported(expr: &Expr, source_table: &MvSourceTable) -> Option
             mv_operand_unsupported(&args[0], source_table)
         }
         Expr::JsonExtract { column, path, .. } => {
-            if crate::cluster::apply_level::replicated_apply_below(
+            if !crate::cluster::apply_level::apply_semantics_at_least(
                 crate::cluster::apply_level::LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK,
             ) {
                 None
@@ -24765,6 +24765,16 @@ fn mv_eval_error(part: &str, ctx: &str) -> DbError {
 /// builds the incremental view definition exactly as the apply path does, including the group
 /// key and aggregate argument check that apply skips, so such a body is refused before the log.
 pub(crate) fn pre_check_incremental_mv_create(stmt: &Statement) -> Result<()> {
+    pre_check_incremental_mv_create_at_level(stmt, crate::cluster::apply_level::current_apply_level())
+}
+
+/// Like [`pre_check_incremental_mv_create`], evaluating version-gated MV checks (such as
+/// `LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK`) against the exact `apply_level` at which the statement
+/// will be applied, while always running the MV body evaluator check (`eval_check = true`).
+pub(crate) fn pre_check_incremental_mv_create_at_level(
+    stmt: &Statement,
+    apply_level: u32,
+) -> Result<()> {
     if let Statement::CreateClickHouseMv {
         name,
         target_table,
@@ -24773,7 +24783,8 @@ pub(crate) fn pre_check_incremental_mv_create(stmt: &Statement) -> Result<()> {
         ..
     } = stmt
     {
-        build_mv_def_from_select(name, target_table.clone(), order_by, select)?;
+        let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+        build_mv_def_from_select_with_eval_check(name, target_table.clone(), order_by, select, true)?;
     }
     Ok(())
 }
@@ -24781,8 +24792,24 @@ pub(crate) fn pre_check_incremental_mv_create(stmt: &Statement) -> Result<()> {
 fn build_mv_def_from_select(
     name: &str,
     target_table: Option<String>,
+    order_by: &[String],
+    select: &SelectStmt,
+) -> Result<MaterializedViewDef> {
+    build_mv_def_from_select_with_eval_check(
+        name,
+        target_table,
+        order_by,
+        select,
+        !mv_body_eval_check_skipped(),
+    )
+}
+
+fn build_mv_def_from_select_with_eval_check(
+    name: &str,
+    target_table: Option<String>,
     _order_by: &[String],
     select: &SelectStmt,
+    eval_check: bool,
 ) -> Result<MaterializedViewDef> {
     if !select.joins.is_empty() {
         return Err(DbError::InvalidArgument(
@@ -24887,7 +24914,6 @@ fn build_mv_def_from_select(
         "scores" | "eval_scores" => MvSourceTable::Scores,
         _ => MvSourceTable::parse(&source_name),
     };
-    let eval_check = !mv_body_eval_check_skipped();
     let where_filter = match &select.where_clause {
         Some(w) => {
             validate_mv_select_expr(w, &allowed_qualifiers, "WHERE clause")?;
@@ -47368,7 +47394,49 @@ fn execute_select_leaf_inner(
                     let mut specs: Vec<(String, bool, Option<bool>)> =
                         Vec::with_capacity(stmt.order_by.len());
                     let mut all_ok = true;
+                    let legacy_limit =
+                        crate::cluster::apply_level::legacy_pre_projection_limit_active();
+                    let raw_tbl_name = stmt.from_raw_name.as_deref();
+                    let tbl_alias = stmt.from_alias.as_deref();
+                    let is_table_qualified_col = |raw: &str, col_name: &str| -> bool {
+                        if raw.eq_ignore_ascii_case(col_name) {
+                            return true;
+                        }
+                        raw.split_once('.').is_some_and(|(pfx, rest)| {
+                            !rest.contains('.')
+                                && rest.eq_ignore_ascii_case(col_name)
+                                && (pfx.eq_ignore_ascii_case(&actual_name)
+                                    || raw_tbl_name
+                                        .is_some_and(|rn| pfx.eq_ignore_ascii_case(rn))
+                                    || tbl_alias
+                                        .is_some_and(|ta| pfx.eq_ignore_ascii_case(ta)))
+                                && !schema
+                                    .columns
+                                    .iter()
+                                    .any(|c| c.name.eq_ignore_ascii_case(pfx))
+                        })
+                    };
+                    if !legacy_limit
+                        && stmt.projections.iter().any(|p| match p {
+                            SelectItem::Expr {
+                                expr: Expr::Column(c),
+                                alias: None,
+                            } if c.ends_with(".*") => true,
+                            SelectItem::Expr {
+                                expr: Expr::Function { name, args },
+                                alias: None,
+                            } if name == "__WILDCARD_EXCEPT__" => {
+                                !matches!(args.first(), Some(Expr::Column(c)) if c == "*")
+                            }
+                            _ => false,
+                        })
+                    {
+                        all_ok = false;
+                    }
                     for ob in &stmt.order_by {
+                        if !all_ok {
+                            break;
+                        }
                         let simple_ob = ob
                             .expr
                             .as_ref()
@@ -47378,15 +47446,37 @@ fn execute_select_leaf_inner(
                             break;
                         }
                         let bare = ob.column.rsplit('.').next().unwrap_or(&ob.column);
-                        let shadowed_by_alias = stmt.projections.iter().any(|p| match p {
-                            SelectItem::Expr {
-                                expr,
-                                alias: Some(al),
-                            } if al.eq_ignore_ascii_case(bare) => {
-                                !matches!(expr, Expr::Column(ec) if ec.rsplit('.').next().unwrap_or(ec).eq_ignore_ascii_case(bare))
-                            }
-                            _ => false,
-                        });
+                        if !legacy_limit && !is_table_qualified_col(&ob.column, bare) {
+                            all_ok = false;
+                            break;
+                        }
+                        let shadowed_by_alias = if legacy_limit {
+                            stmt.projections.iter().any(|p| match p {
+                                SelectItem::Expr {
+                                    expr,
+                                    alias: Some(al),
+                                } if al.eq_ignore_ascii_case(bare) => {
+                                    !matches!(expr, Expr::Column(ec) if ec.rsplit('.').next().unwrap_or(ec).eq_ignore_ascii_case(bare))
+                                }
+                                _ => false,
+                            })
+                        } else {
+                            stmt.projections.iter().any(|p| match p {
+                                SelectItem::Expr { expr, alias } => {
+                                    let out_name = alias
+                                        .clone()
+                                        .unwrap_or_else(|| default_expr_name(expr));
+                                    if !out_name.eq_ignore_ascii_case(bare) {
+                                        return false;
+                                    }
+                                    !matches!(
+                                        expr,
+                                        Expr::Column(ec) if is_table_qualified_col(ec, bare)
+                                    )
+                                }
+                                _ => false,
+                            })
+                        };
                         if shadowed_by_alias {
                             all_ok = false;
                             break;
@@ -50536,56 +50626,90 @@ fn finish_select_with_scratch(
 }
 
 /// Return `true` when every `ORDER BY` item in `stmt` can be evaluated directly against raw
-/// source rows without needing projected select-list aliases or 1-based positional ordinals.
+/// source rows without needing projected select-list aliases, qualified/wildcard expansions,
+/// dotted-path extractions, or 1-based positional ordinals.
 fn order_by_uses_only_source_columns(
     stmt: &SelectStmt,
     default_cols: &[String],
     rows: &[RowMap],
 ) -> bool {
+    // Joins can project right-table columns (via `r.col`, `r.*`, `r.* EXCEPT (...)`, etc.) under
+    // bare output names that shadow the left table's bare keys in raw source rows.
+    if !stmt.joins.is_empty() {
+        return false;
+    }
     let mut non_identity_aliases: HashSet<String> = HashSet::new();
     for item in &stmt.projections {
-        if let SelectItem::Expr { expr, alias } = item {
-            if let Some(al) = alias {
-                let is_identity = matches!(
-                    expr,
-                    Expr::Column(c) if if stmt.joins.is_empty() {
-                        c.rsplit('.').next().unwrap_or(c).eq_ignore_ascii_case(al)
-                    } else {
-                        c.eq_ignore_ascii_case(al)
-                    }
+        match item {
+            SelectItem::Wildcard => {}
+            SelectItem::Expr {
+                expr: Expr::Column(c),
+                alias: None,
+            } if c == "*" => {}
+            SelectItem::Expr {
+                expr: Expr::Column(c),
+                alias: None,
+            } if c.ends_with(".*") => {
+                // Qualified wildcards (`t.*`, `meta.*`) can introduce shadowed bare output names.
+                return false;
+            }
+            SelectItem::Expr {
+                expr: Expr::Function { name, args },
+                alias: None,
+            } if name == "__WILDCARD_EXCEPT__" => {
+                let is_plain_star = matches!(
+                    args.first(),
+                    Some(Expr::Column(c)) if c == "*"
                 );
-                if !is_identity {
-                    non_identity_aliases.insert(al.to_ascii_lowercase());
+                if !is_plain_star {
+                    return false;
                 }
-            } else if !stmt.joins.is_empty()
-                && let Expr::Column(c) = expr
-                && let Some((_, bare)) = c.rsplit_once('.')
-            {
-                non_identity_aliases.insert(bare.to_ascii_lowercase());
+            }
+            SelectItem::Expr { expr, alias } => {
+                let out_name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                // Only an unqualified plain source column projected under its own name is
+                // guaranteed to evaluate identically before and after projection. Any dotted path
+                // (`meta.id`, `t.id`), expression, or alias is recorded so an `ORDER BY` on its
+                // output name never sorts by an unprojected raw source column instead.
+                let is_plain_identity = matches!(
+                    expr,
+                    Expr::Column(c) if !c.contains('.') && c.eq_ignore_ascii_case(&out_name)
+                );
+                if !is_plain_identity {
+                    non_identity_aliases.insert(out_name.to_ascii_lowercase());
+                    if let Expr::Column(c) = expr {
+                        non_identity_aliases.insert(c.to_ascii_lowercase());
+                        if let Some((_, bare)) = c.rsplit_once('.') {
+                            non_identity_aliases.insert(bare.to_ascii_lowercase());
+                        }
+                    }
+                }
             }
         }
     }
-    let is_source_col = |name: &str| -> bool {
-        let name_low = name.to_ascii_lowercase();
-        let bare = name.rsplit('.').next().unwrap_or(name);
-        let low = bare.to_ascii_lowercase();
-        if non_identity_aliases.contains(&name_low)
-            || (!name.contains('.') && non_identity_aliases.contains(&low))
-        {
+    let is_plain_source_col = |name: &str| -> bool {
+        if name.is_empty() || name.contains('.') {
             return false;
         }
-        default_cols.iter().any(|c| c.eq_ignore_ascii_case(bare))
+        let low = name.to_ascii_lowercase();
+        if non_identity_aliases.contains(&low) {
+            return false;
+        }
+        default_cols.iter().any(|c| c.eq_ignore_ascii_case(name))
             || rows
                 .first()
-                .is_some_and(|r| r.contains_key(name) || r.contains_key(bare) || r.contains_key(&low))
+                .is_some_and(|r| r.contains_key(name) || r.keys().any(|k| k.eq_ignore_ascii_case(name)))
     };
     stmt.order_by.iter().all(|ob| {
         if ob.column.trim().parse::<usize>().is_ok() {
             return false;
         }
         match &ob.expr {
-            None => is_source_col(&ob.column),
-            Some(Expr::Column(c)) => is_source_col(c),
+            None => is_plain_source_col(&ob.column),
+            Some(Expr::Column(c)) => {
+                (ob.column.is_empty() || ob.column.eq_ignore_ascii_case(c))
+                    && is_plain_source_col(c)
+            }
             Some(_) => false,
         }
     })
@@ -147633,6 +147757,146 @@ mod tests {
                 matches!(res, Err(DbError::InvalidArgument(_))),
                 "level-3 replicated apply must reject mismatched inline *Merge, got {res:?}"
             );
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_order_by_limit_join_qualified_wildcard_and_single_table_dotted_path() {
+        let dir = test_temp_dir("order_by_limit_wildcard_dotted");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.query("CREATE TABLE ja (id Int64, val Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE jb (id Int64, val Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO ja VALUES (1, 100), (2, 10)").unwrap();
+        db.query("INSERT INTO jb VALUES (1, 5), (2, 50)").unwrap();
+
+        // `SELECT b.* ... ORDER BY val LIMIT 1` must sort by `b.val` (5 < 50), not `a.val` (10 < 100).
+        let r_star = db
+            .query("SELECT b.* FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY val LIMIT 1")
+            .unwrap();
+        assert_eq!(r_star.rows.len(), 1);
+        assert_eq!(r_star.rows[0][0].as_i64(), Some(1));
+        assert_eq!(r_star.rows[0][1].as_i64(), Some(5));
+
+        // Same for `SELECT b.* EXCEPT (id) ... ORDER BY val LIMIT 1`.
+        let r_except = db
+            .query("SELECT b.* EXCEPT (id) FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY val LIMIT 1")
+            .unwrap();
+        assert_eq!(r_except.rows.len(), 1);
+        assert_eq!(r_except.rows[0][0].as_i64(), Some(5));
+
+        // Single-table dotted path `SELECT meta.id FROM t ORDER BY id LIMIT 1` must sort by
+        // projected `meta.id` (5 < 100), not raw `t.id` (1 < 2).
+        db.query("CREATE TABLE td (id Int64, meta String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(r#"INSERT INTO td VALUES (1, '{"id": 100}'), (2, '{"id": 5}')"#)
+            .unwrap();
+        let r_dotted = db
+            .query("SELECT meta.id FROM td ORDER BY id LIMIT 1")
+            .unwrap();
+        assert_eq!(r_dotted.rows.len(), 1);
+        assert_eq!(r_dotted.rows[0][0].as_i64(), Some(5));
+
+        let r_dotted_alias = db
+            .query("SELECT meta.id AS id FROM td ORDER BY id LIMIT 1")
+            .unwrap();
+        assert_eq!(r_dotted_alias.rows.len(), 1);
+        assert_eq!(r_dotted_alias.rows[0][0].as_i64(), Some(5));
+
+        // Same with unpushable WHERE (skips `push_topk`, exercises `order_by_uses_only_source_columns`).
+        let r_dotted_unpushed = db
+            .query("SELECT meta.id FROM td WHERE id + 0 < 10 ORDER BY id LIMIT 1")
+            .unwrap();
+        assert_eq!(r_dotted_unpushed.rows.len(), 1);
+        assert_eq!(r_dotted_unpushed.rows[0][0].as_i64(), Some(5));
+
+        // Ordering explicitly by a dotted JSON path must also sort by `meta.id`, not raw `td.id`.
+        let r_order_dotted = db
+            .query("SELECT id FROM td ORDER BY meta.id LIMIT 1")
+            .unwrap();
+        assert_eq!(r_order_dotted.rows.len(), 1);
+        assert_eq!(r_order_dotted.rows[0][0].as_i64(), Some(2));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mv_attr_hyphen_migration_matches_level3_and_leader_precheck_respects_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK};
+
+        let dir = test_temp_dir("mv_migration_attr_hyphen");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let sql = "CREATE MATERIALIZED VIEW mv_mig_http ENGINE = AggregatingMergeTree() ORDER BY model AS                    SELECT model, countState() AS c FROM spans WHERE attributes['http-code'] = '502' GROUP BY model";
+        let parsed = crate::query::parser::parse_query(sql).unwrap();
+
+        // Pre-check at level 1 and level 2 must refuse `attributes['http-code']` (matching
+        // pre-level-3 execution), while level 3 and direct/migration pre-check accept it.
+        assert!(
+            pre_check_incremental_mv_create_at_level(&parsed, 1).is_err(),
+            "level-1 pre-check must refuse hyphenated span attribute key"
+        );
+        assert!(
+            pre_check_incremental_mv_create_at_level(&parsed, LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK - 1).is_err(),
+            "level-2 pre-check must refuse hyphenated span attribute key"
+        );
+        pre_check_incremental_mv_create_at_level(&parsed, LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK)
+            .expect("level-3 pre-check must accept hyphenated span attribute key");
+        pre_check_incremental_mv_create(&parsed)
+            .expect("standalone migration pre-check must accept hyphenated span attribute key");
+
+        // Standalone migration executes under `ReplicatedApplyGuard::enter(0)` without an
+        // enclosing `ApplyLevelScope`. It must encode `attr:http-code` so the view populates
+        // matching spans instead of staying empty.
+        db.query_as_role_replicated_apply(sql, None)
+            .expect("standalone migration must create view with attr:http-code");
+        let def = db
+            .mv_catalog()
+            .get_mv("mv_mig_http")
+            .unwrap()
+            .expect("mv_mig_http must be registered");
+        assert!(
+            matches!(
+                def.where_filter.as_ref(),
+                Some(crate::storage::materialized_views::MvFilter::Equals { field, value })
+                if field == "attr:http-code" && value == "502"
+            ),
+            "standalone migration MV must encode attr:http-code, got {:?}",
+            def.where_filter
+        );
+        let mut attrs = BTreeMap::new();
+        attrs.insert("http-code".into(), JsonValue::String("502".into()));
+        db.ingest_spans(vec![Span {
+            trace_id: TraceId([0x91; 16]),
+            span_id: SpanId([0x92; 8]),
+            model: "gpt-4o".into(),
+            attributes: attrs,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_100_000_000,
+            ..Default::default()
+        }])
+        .unwrap();
+        let rows = db
+            .query("SELECT model, countMerge(c) FROM mv_mig_http GROUP BY model")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1, "migration-created view must not stay empty: {rows:?}");
+        assert_eq!(rows[0][0], JsonValue::String("gpt-4o".into()));
+        assert_eq!(rows[0][1].as_u64(), Some(1));
+
+        // Inside an explicit Multi-Raft level-2 scope, pre-level-3 apply rules remain unchanged.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 71, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK - 1);
+            let err = db.query_as_role_replicated_apply(
+                "CREATE MATERIALIZED VIEW mv_l2_http ENGINE = AggregatingMergeTree() ORDER BY model AS                  SELECT model, countState() AS c FROM spans WHERE attributes['http-code'] = '502' GROUP BY model",
+                None,
+            );
+            assert!(err.is_err(), "level-2 replicated apply must still refuse hyphenated attribute key");
         });
 
         drop(db);

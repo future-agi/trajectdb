@@ -52,12 +52,8 @@ enum CanonKey {
     Attr(String),
 }
 
-fn canonical_col_name(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    let stripped = lower
-        .rsplit_once('.')
-        .map_or(lower.as_str(), |(_, col)| col);
-    match stripped {
+fn canonical_bare_col_name(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "cost" | "cost_usd" | "total_cost" => "cost_usd".to_string(),
         "latency_ms" | "duration_ms" => "duration_ms".to_string(),
         "duration_ns" => "duration_ns".to_string(),
@@ -83,6 +79,47 @@ fn canonical_col_name(raw: &str) -> String {
     }
 }
 
+fn is_spans_table_qualifier(qual: &str, from_alias: Option<&str>) -> bool {
+    let q = qual.trim();
+    if from_alias.is_some_and(|a| q.eq_ignore_ascii_case(a)) {
+        return true;
+    }
+    let bare = q.rsplit('.').next().unwrap_or(q);
+    matches!(
+        bare.to_ascii_lowercase().as_str(),
+        "spans" | "observations" | "tracer_observation_span" | "tracer_observation_span_v2"
+    )
+}
+
+fn canonical_attr_key(key: &str) -> CanonKey {
+    let clean = key.trim();
+    let low = clean.to_ascii_lowercase();
+    if is_promoted_tenant_key(&low) {
+        CanonKey::Col(low)
+    } else {
+        CanonKey::Attr(clean.to_string())
+    }
+}
+
+/// Canonicalize a field name stored inside a `MaterializedViewDef` (`group_by_keys`, `TimeBucket`,
+/// or `MvAggregateSpec::expr`). Mirrors `SpanAccessor::get_value`: explicit `attr:` / `attributes.`
+/// / `attrs.` references and dotted attribute names (such as `gen_ai.usage.cost`) always resolve as
+/// span attributes, never as built-in columns like `cost_usd`.
+fn canonical_mv_field_key(raw: &str) -> CanonKey {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("attr:")
+        .or_else(|| trimmed.strip_prefix("attributes."))
+        .or_else(|| trimmed.strip_prefix("attrs."))
+    {
+        return canonical_attr_key(rest);
+    }
+    if trimmed.contains('.') {
+        return CanonKey::Attr(trimmed.to_string());
+    }
+    CanonKey::Col(canonical_bare_col_name(trimmed))
+}
+
 fn is_promoted_tenant_key(k: &str) -> bool {
     // Keep `project_id` distinct between `CanonKey::Col("project_id")` (which `SpanAccessor`
     // coerces to `""` when absent) and `CanonKey::Attr("project_id")` (which preserves `NULL`),
@@ -93,21 +130,23 @@ fn is_promoted_tenant_key(k: &str) -> bool {
     )
 }
 
-fn canonical_expr_key(expr: &Expr) -> Option<CanonKey> {
+fn canonical_expr_key(expr: &Expr, from_alias: Option<&str>) -> Option<CanonKey> {
     match expr {
         Expr::Column(c) => {
-            if let Some(rest) = c
+            let trimmed = c.trim();
+            if let Some(rest) = trimmed
                 .strip_prefix("attributes.")
-                .or_else(|| c.strip_prefix("attrs."))
+                .or_else(|| trimmed.strip_prefix("attrs."))
             {
-                let clean = rest.trim().to_ascii_lowercase();
-                if is_promoted_tenant_key(&clean) {
-                    Some(CanonKey::Col(clean))
+                Some(canonical_attr_key(rest))
+            } else if let Some((qual, col)) = trimmed.rsplit_once('.') {
+                if is_spans_table_qualifier(qual, from_alias) {
+                    Some(CanonKey::Col(canonical_bare_col_name(col)))
                 } else {
-                    Some(CanonKey::Attr(rest.trim().to_string()))
+                    Some(CanonKey::Attr(trimmed.to_string()))
                 }
             } else {
-                Some(CanonKey::Col(canonical_col_name(c)))
+                Some(CanonKey::Col(canonical_bare_col_name(trimmed)))
             }
         }
         Expr::JsonExtract { column, path, .. } => {
@@ -116,13 +155,8 @@ fn canonical_expr_key(expr: &Expr) -> Option<CanonKey> {
                 cl.as_str(),
                 "attributes" | "attrs" | "attrs_string" | "attrs_number" | "attrs_bool"
             ) {
-                let clean = path.trim().trim_start_matches("$.").to_string();
-                let low = clean.to_ascii_lowercase();
-                if is_promoted_tenant_key(&low) {
-                    Some(CanonKey::Col(low))
-                } else {
-                    Some(CanonKey::Attr(clean))
-                }
+                let clean = path.trim().trim_start_matches("$.");
+                Some(canonical_attr_key(clean))
             } else {
                 None
             }
@@ -138,33 +172,14 @@ fn canonical_mv_group_key(k: &MvGroupKey) -> Option<(CanonKey, Option<TimeBucket
             if low.contains('(') {
                 return None;
             }
-            if let Some(rest) = c
-                .strip_prefix("attributes.")
-                .or_else(|| c.strip_prefix("attrs."))
-            {
-                let rl = rest.trim().to_ascii_lowercase();
-                if is_promoted_tenant_key(&rl) {
-                    Some((CanonKey::Col(rl), None))
-                } else {
-                    Some((CanonKey::Attr(rest.trim().to_string()), None))
-                }
-            } else {
-                Some((CanonKey::Col(canonical_col_name(c)), None))
-            }
+            Some((canonical_mv_field_key(c), None))
         }
-        MvGroupKey::Attribute { key, .. } => {
-            let low = key.trim().to_ascii_lowercase();
-            if is_promoted_tenant_key(&low) {
-                Some((CanonKey::Col(low), None))
-            } else {
-                Some((CanonKey::Attr(key.trim().to_string()), None))
-            }
-        }
+        MvGroupKey::Attribute { key, .. } => Some((canonical_attr_key(key), None)),
         MvGroupKey::TimeBucket {
             column,
             granularity,
             ..
-        } => Some((CanonKey::Col(canonical_col_name(column)), Some(*granularity))),
+        } => Some((canonical_mv_field_key(column), Some(*granularity))),
         MvGroupKey::Expr { .. } => None,
     }
 }
@@ -197,20 +212,23 @@ fn can_rollup_granularity(finer: TimeBucketGranularity, coarser: TimeBucketGranu
     }
 }
 
-fn parse_time_bucket_expr(expr: &Expr) -> Option<(CanonKey, TimeBucketGranularity)> {
+fn parse_time_bucket_expr(
+    expr: &Expr,
+    from_alias: Option<&str>,
+) -> Option<(CanonKey, TimeBucketGranularity)> {
     let Expr::Function { name, args } = expr else {
         return None;
     };
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
         "TOSTARTOFMINUTE" if args.len() == 1 => {
-            Some((canonical_expr_key(&args[0])?, TimeBucketGranularity::Minute))
+            Some((canonical_expr_key(&args[0], from_alias)?, TimeBucketGranularity::Minute))
         }
         "TOSTARTOFHOUR" if args.len() == 1 => {
-            Some((canonical_expr_key(&args[0])?, TimeBucketGranularity::Hour))
+            Some((canonical_expr_key(&args[0], from_alias)?, TimeBucketGranularity::Hour))
         }
         "TOSTARTOFDAY" if args.len() == 1 => {
-            Some((canonical_expr_key(&args[0])?, TimeBucketGranularity::Day))
+            Some((canonical_expr_key(&args[0], from_alias)?, TimeBucketGranularity::Day))
         }
         "DATE_TRUNC" if args.len() == 2 => {
             let Expr::Literal(Literal::Str(unit)) = &args[0] else {
@@ -222,7 +240,7 @@ fn parse_time_bucket_expr(expr: &Expr) -> Option<(CanonKey, TimeBucketGranularit
                 "day" => TimeBucketGranularity::Day,
                 _ => return None,
             };
-            Some((canonical_expr_key(&args[1])?, gran))
+            Some((canonical_expr_key(&args[1], from_alias)?, gran))
         }
         _ => None,
     }
@@ -375,6 +393,7 @@ fn flatten_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 fn match_where_for_mv(
     where_clause: Option<&Expr>,
     def: &MaterializedViewDef,
+    from_alias: Option<&str>,
 ) -> Option<Vec<MvWherePred>> {
     let Some(w) = where_clause else {
         return Some(Vec::new());
@@ -411,7 +430,7 @@ fn match_where_for_mv(
                 if matches!(lit, Literal::Null) {
                     return None;
                 }
-                if let Some(ck) = canonical_expr_key(col_expr)
+                if let Some(ck) = canonical_expr_key(col_expr, from_alias)
                     && let Some(mv_k) = direct_keys.get(&ck)
                 {
                     preds.push(MvWherePred::Eq {
@@ -423,7 +442,7 @@ fn match_where_for_mv(
                 return None;
             }
             Expr::InList { expr, list } => {
-                let ck = canonical_expr_key(expr)?;
+                let ck = canonical_expr_key(expr, from_alias)?;
                 let mv_k = direct_keys.get(&ck)?;
                 // SQL 3-valued logic: drop `NULL` entries from `IN (...)` so NULL never matches NULL.
                 preds.push(MvWherePred::In {
@@ -452,7 +471,7 @@ fn match_where_for_mv(
                     }
                     _ => return None,
                 };
-                let ck = canonical_expr_key(col_expr)?;
+                let ck = canonical_expr_key(col_expr, from_alias)?;
                 let bound_ns = literal_to_timestamp_ns(lit)?;
                 // Only safe for `>=` and `<` when `bound_ns` lies strictly on a bucket boundary!
                 if !matches!(eff_op, BinOp::Ge | BinOp::Lt) {
@@ -483,6 +502,7 @@ fn is_non_null_core_numeric(canon: &str) -> bool {
 fn match_agg_for_mv(
     expr: &Expr,
     def: &MaterializedViewDef,
+    from_alias: Option<&str>,
 ) -> Option<QueryAggSpec> {
     let find_mv_agg = |func_match: &dyn Fn(&MvAggregateFunc) -> bool,
                        target_col: Option<&CanonKey>|
@@ -495,21 +515,7 @@ fn match_agg_for_mv(
                 continue;
             }
             if let Some(tc) = target_col {
-                let mv_col_canon = if let Some(rest) = a
-                    .expr
-                    .trim()
-                    .strip_prefix("attributes.")
-                    .or_else(|| a.expr.trim().strip_prefix("attrs."))
-                {
-                    let rl = rest.trim().to_ascii_lowercase();
-                    if is_promoted_tenant_key(&rl) {
-                        CanonKey::Col(rl)
-                    } else {
-                        CanonKey::Attr(rest.trim().to_string())
-                    }
-                } else {
-                    CanonKey::Col(canonical_col_name(&a.expr))
-                };
+                let mv_col_canon = canonical_mv_field_key(&a.expr);
                 if &mv_col_canon != tc {
                     continue;
                 }
@@ -546,7 +552,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "SUM" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = canonical_expr_key(&args[0], from_alias)?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Sum), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -554,7 +560,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "AVG" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = canonical_expr_key(&args[0], from_alias)?;
                     if let Some(mv_alias) =
                         find_mv_agg(&|f| matches!(f, MvAggregateFunc::Avg), Some(&ck))
                     {
@@ -579,7 +585,7 @@ fn match_agg_for_mv(
                     None
                 }
                 "MIN" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = canonical_expr_key(&args[0], from_alias)?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Min), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -587,7 +593,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "MAX" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = canonical_expr_key(&args[0], from_alias)?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Max), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -595,7 +601,7 @@ fn match_agg_for_mv(
                     })
                 }
                 "UNIQ" | "UNIQCOMBINED" | "UNIQHLL12" if args.len() == 1 => {
-                    let ck = canonical_expr_key(&args[0])?;
+                    let ck = canonical_expr_key(&args[0], from_alias)?;
                     let mv_alias = find_mv_agg(&|f| matches!(f, MvAggregateFunc::Uniq), Some(&ck))?;
                     Some(QueryAggSpec::DirectState {
                         mv_alias,
@@ -610,7 +616,7 @@ fn match_agg_for_mv(
                         (e, Expr::Literal(Literal::Float(f))) => (*f, e),
                         _ => return None,
                     };
-                    let ck = canonical_expr_key(col_expr)?;
+                    let ck = canonical_expr_key(col_expr, from_alias)?;
                     let mv_alias = find_mv_agg(
                         &|f| matches!(f, MvAggregateFunc::Quantile(_) | MvAggregateFunc::Quantiles(_)),
                         Some(&ck),
@@ -800,15 +806,16 @@ pub fn try_transparent_mv_rewrite(
             continue;
         }
 
+        let from_alias = stmt.from_alias.as_deref();
         // Match WHERE predicates against MV group keys
-        let Some(where_preds) = match_where_for_mv(stmt.where_clause.as_ref(), def) else {
+        let Some(where_preds) = match_where_for_mv(stmt.where_clause.as_ref(), def, from_alias) else {
             continue;
         };
 
         // Match GROUP BY expressions (exact OR coarser time-bucket roll-up!)
         let mut group_specs: Vec<(Expr, QueryGroupSpec)> = Vec::with_capacity(gb_exprs.len());
         for gbe in &gb_exprs {
-            if let Some((ck, q_gran)) = parse_time_bucket_expr(gbe) {
+            if let Some((ck, q_gran)) = parse_time_bucket_expr(gbe, from_alias) {
                 let mut found = None;
                 for gk in &def.group_by_keys {
                     if let Some((mck, Some(m_gran))) = canonical_mv_group_key(gk)
@@ -826,7 +833,7 @@ pub fn try_transparent_mv_rewrite(
                     continue 'cand;
                 };
                 group_specs.push((gbe.clone(), spec));
-            } else if let Some(ck) = canonical_expr_key(gbe) {
+            } else if let Some(ck) = canonical_expr_key(gbe, from_alias) {
                 let mut found = None;
                 for gk in &def.group_by_keys {
                     if let Some((mck, None)) = canonical_mv_group_key(gk)
@@ -862,7 +869,7 @@ pub fn try_transparent_mv_rewrite(
                 .unwrap_or_else(|| default_col_name_for_expr(expr, pidx));
             if let Some(gidx) = group_specs.iter().position(|(ge, _)| ge == expr) {
                 proj_plans.push((out_name, QueryProjPlan::GroupKey(gidx)));
-            } else if let Some(aspec) = match_agg_for_mv(expr, def) {
+            } else if let Some(aspec) = match_agg_for_mv(expr, def, from_alias) {
                 let aidx = agg_specs.len();
                 agg_specs.push(aspec);
                 has_any_agg = true;
@@ -1381,6 +1388,98 @@ mod tests {
             "absent project_id must return NULL, not empty string"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mv_rewrite_keeps_dotted_and_prefixed_cost_attribute_distinct_from_builtin_cost_usd() {
+        assert_eq!(
+            canonical_mv_field_key("gen_ai.usage.cost"),
+            CanonKey::Attr("gen_ai.usage.cost".into())
+        );
+        assert_eq!(
+            canonical_mv_field_key("attr:gen_ai.usage.cost"),
+            CanonKey::Attr("gen_ai.usage.cost".into())
+        );
+        assert_eq!(
+            canonical_mv_field_key("attr:cost"),
+            CanonKey::Attr("cost".into())
+        );
+        assert_eq!(
+            canonical_mv_field_key("cost_usd"),
+            CanonKey::Col("cost_usd".into())
+        );
+        assert_eq!(
+            canonical_expr_key(&Expr::Column("gen_ai.usage.cost".into()), None),
+            Some(CanonKey::Attr("gen_ai.usage.cost".into()))
+        );
+        assert_eq!(
+            canonical_expr_key(&Expr::Column("s.cost_usd".into()), Some("s")),
+            Some(CanonKey::Col("cost_usd".into()))
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_rewrite_dotted_cost_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let tid = TraceId::new_random();
+        let mut s1 = make_test_span(tid, SpanId::new_random(), "s1", SpanKind::Llm, 1_000_000, 2_000_000);
+        s1.model = "gpt-4o".into();
+        s1.cost_usd = 1.25;
+        s1.attributes.insert("gen_ai.usage.cost".into(), JsonValue::Float(99.0));
+        s1.attributes.insert("cost".into(), JsonValue::Float(77.0));
+        db.ingest_spans(vec![s1]).unwrap();
+        db.flush().unwrap();
+
+        // Both a level-3 MV (`attr:gen_ai.usage.cost`) and a legacy level-2 MV (`gen_ai.usage.cost`)
+        // aggregate the attribute (99.0), NEVER built-in `cost_usd` (1.25).
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_attr_usage_cost POPULATE AS              SELECT model, count() AS cnt, sum(attributes['gen_ai.usage.cost']) AS c              FROM spans GROUP BY model",
+        )
+        .unwrap();
+        let legacy_def = MaterializedViewDef::new(
+            "mv_legacy_usage_cost",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            None,
+            vec![
+                MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                MvAggregateSpec::new("c", MvAggregateFunc::Sum, "gen_ai.usage.cost"),
+            ],
+        );
+        db.mv_catalog().create_mv(legacy_def, false).unwrap();
+
+        // Querying built-in `sum(cost_usd)` must return 1.25 (NOT 99.0 from the attribute MV).
+        let r_builtin = db
+            .query("SELECT model, sum(cost_usd) FROM spans GROUP BY model")
+            .unwrap();
+        assert_eq!(r_builtin.rows.len(), 1);
+        assert!(
+            (r_builtin.rows[0][1].as_f64().unwrap() - 1.25).abs() < 1e-9,
+            "sum(cost_usd) must not be hijacked by gen_ai.usage.cost MV: {:?}",
+            r_builtin.rows
+        );
+        assert!(
+            r_builtin.segments_scanned > 0,
+            "sum(cost_usd) must fall back to base table when only attribute MVs exist"
+        );
+
+        // Querying `sum(attributes['gen_ai.usage.cost'])` still rewrites onto `mv_attr_usage_cost`!
+        let r_attr = db
+            .query("SELECT model, sum(attributes['gen_ai.usage.cost']) FROM spans GROUP BY model")
+            .unwrap();
+        assert_eq!(r_attr.rows.len(), 1);
+        assert!(
+            (r_attr.rows[0][1].as_f64().unwrap() - 99.0).abs() < 1e-9,
+            "sum(attributes['gen_ai.usage.cost']) must return 99.0: {:?}",
+            r_attr.rows
+        );
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

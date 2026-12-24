@@ -648,7 +648,8 @@ pub const LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT: u32 = 3;
 /// custom tables and non-attribute columns during `CREATE MATERIALIZED VIEW` apply. Below it,
 /// replicated apply preserves `v1.13.2` (level-2) `mv_eval_col_name`, `mv_operand_unsupported`,
 /// and `mv_group_key_unsupported` rules so mixed-version rolling upgrades stay deterministic,
-/// while direct statements and leader pre-checks always enforce the level-3 rules.
+/// while direct statements, standalone migrations, and level-3 leader pre-checks enforce level-3
+/// rules (and level-1/2 leader pre-checks enforce the matching pre-level-3 rules).
 pub const LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK: u32 = 3;
 
 /// First level at which Multi-Raft apply validates `*Merge` aggregate combinators against both

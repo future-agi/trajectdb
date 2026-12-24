@@ -22331,12 +22331,21 @@ impl EdgeSyncBlobRefs<'_> {
             return Ok(Some(b.len()));
         }
         if let Some(len_fn) = self.stored_blob_len {
-            if let Some(raw_len) = len_fn(h)? {
-                if raw_len > MAX_EDGE_SYNC_SDK_CHUNK_BYTES {
-                    self.large_single_chunk_blobs.insert(*h);
+            match len_fn(h) {
+                Ok(Some(raw_len)) => {
+                    if raw_len > MAX_EDGE_SYNC_SDK_CHUNK_BYTES {
+                        self.large_single_chunk_blobs.insert(*h);
+                    }
+                    self.verified_blob_lens.insert(*h, raw_len);
+                    return Ok(Some(raw_len));
                 }
-                self.verified_blob_lens.insert(*h, raw_len);
-                return Ok(Some(raw_len));
+                Ok(None) => {}
+                // If remote pack listing transiently failed during metadata probe, still fall
+                // through to `verify_utf8_blob` so legacy `.blk` blobs remain verifiable.
+                Err((code, _)) if code >= 500 => {
+                    return self.verify_utf8_blob(h);
+                }
+                Err(e) => return Err(e),
             }
             if let Some(read) = self.stored
                 && let Some(manifest) = read(&edge_blob_recipe_key(*h))?
@@ -22415,19 +22424,36 @@ impl EdgeSyncBlobRefs<'_> {
         // Fast path: if the node metadata is already stored and matches identically, verify caller
         // access & existence on `content_blob` via O(1) metadata probe without re-reading,
         // re-hashing, or charging already-stored ancestor content blobs against this push.
-        if let Some(read) = self.stored
-            && let Some(meta_bytes) = read(&edge_merkle_node_key(node_hash))?
-            && let Some((dh, dp, dcb, drole)) = decode_edge_merkle_node_meta(&meta_bytes)
-            && dh == node_hash
-            && dp == parent
-            && dcb == content_blob
-            && drole == role
-        {
-            let Some(len) = self.check_stored_blob_len_uncharged(&content_blob)? else {
-                return Ok(None);
-            };
-            self.verified_nodes.insert(node_hash);
-            return Ok(Some(len));
+        // Because this probe is strictly an optimization for already-stored nodes, a transient
+        // remote bucket-listing/storage error (5xx) must fall through to direct verification
+        // rather than failing an edge-sync push with a new node on a replica.
+        if let Some(read) = self.stored {
+            match read(&edge_merkle_node_key(node_hash)) {
+                Ok(Some(meta_bytes)) => {
+                    if let Some((dh, dp, dcb, drole)) = decode_edge_merkle_node_meta(&meta_bytes)
+                        && dh == node_hash
+                        && dp == parent
+                        && dcb == content_blob
+                        && drole == role
+                    {
+                        match self.check_stored_blob_len_uncharged(&content_blob) {
+                            Ok(Some(len)) => {
+                                self.verified_nodes.insert(node_hash);
+                                return Ok(Some(len));
+                            }
+                            Ok(None) => return Ok(None),
+                            Err((code, _))
+                                if code >= 500
+                                    && (self.chunks.contains_key(&content_blob)
+                                        || self.recipes.contains_key(&content_blob)) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err((code, _)) if code >= 500 => {}
+                Err(e) => return Err(e),
+            }
         }
 
         let known_before = self.verified_blob_lens.contains_key(&content_blob);
@@ -22646,7 +22672,18 @@ impl EdgeSyncBlobRefs<'_> {
                     "edge sync Merkle node chain has a cycle or exceeds depth limit".into(),
                 ));
             }
-            if let Some((role, content_blob, parent)) = self.load_node_meta(h)? {
+            let node_meta_opt = match self.load_node_meta(h) {
+                Ok(meta) => meta,
+                Err((code, _))
+                    if code >= 500
+                        && !is_merkle_chain
+                        && (self.chunks.contains_key(&h) || self.recipes.contains_key(&h)) =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some((role, content_blob, parent)) = node_meta_opt {
                 is_merkle_chain = true;
                 let Some(content_len) =
                     self.verify_merkle_node(h, parent, &role, content_blob)?
@@ -22729,7 +22766,18 @@ impl EdgeSyncBlobRefs<'_> {
                     "edge sync Merkle node chain has a cycle or exceeds depth limit".into(),
                 ));
             }
-            if let Some((role, content_blob, parent)) = self.load_node_meta(h)? {
+            let node_meta_opt = match self.load_node_meta(h) {
+                Ok(meta) => meta,
+                Err((code, _))
+                    if code >= 500
+                        && !is_merkle_chain
+                        && (self.chunks.contains_key(&h) || self.recipes.contains_key(&h)) =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some((role, content_blob, parent)) = node_meta_opt {
                 is_merkle_chain = true;
                 if chain.len() >= *remaining_turns {
                     return Err((
@@ -22956,15 +23004,23 @@ fn verify_edge_sync_blob_refs(
                         .or_else(|| refs.verified_blob_lens.get(content_blob).copied())
                         .or_else(|| refs.chunks.get(content_blob).map(|b| b.len()));
                     let Some(clen) = clen else { continue };
-                    if let Some(read) = refs.stored
-                        && let Some(meta_bytes) = read(&edge_merkle_node_key(*node_hash))?
-                        && let Some((dh, dp, dcb, drole)) = decode_edge_merkle_node_meta(&meta_bytes)
-                        && dh == *node_hash
-                        && dp == *parent
-                        && dcb == *content_blob
-                        && drole == *role
-                    {
-                        continue;
+                    if let Some(read) = refs.stored {
+                        match read(&edge_merkle_node_key(*node_hash)) {
+                            Ok(Some(meta_bytes))
+                                if decode_edge_merkle_node_meta(&meta_bytes)
+                                    .is_some_and(|(dh, dp, dcb, drole)| {
+                                        dh == *node_hash
+                                            && dp == *parent
+                                            && dcb == *content_blob
+                                            && drole == *role
+                                    }) =>
+                            {
+                                continue;
+                            }
+                            Ok(_) => {}
+                            Err((code, _)) if code >= 500 => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                     let bytes = role.len().saturating_add(clen);
                     exact_total = exact_total.saturating_add(bytes);
@@ -23433,7 +23489,12 @@ fn apply_deferred_span_refs_local(
                     "edge sync Merkle node chain has a cycle or exceeds depth limit".into(),
                 ));
             }
-            if let Some(meta) = reader.load_node_meta(h)? {
+            let meta_opt = match reader.load_node_meta(h) {
+                Ok(meta) => meta,
+                Err((code, _)) if code >= 500 && chain.is_empty() => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(meta) = meta_opt {
                 let parent = meta.2;
                 chain.push((h, meta));
                 cur = parent;
@@ -35812,6 +35873,122 @@ mod route_fence_http_tests {
         assert_eq!(msgs.len(), 101);
         assert_eq!(msgs[0].content, "turn-content-0000");
         assert_eq!(msgs[100].content, "turn-content-0100");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_edge_sync_push_new_node_succeeds_when_remote_bucket_listing_times_out() {
+        struct AlwaysFailListStore {
+            inner: crate::storage::object_store::InMemoryObjectStore,
+        }
+        impl crate::storage::object_store::ObjectStore for AlwaysFailListStore {
+            fn put(&self, key: &str, data: &[u8]) -> crate::error::Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> crate::error::Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> crate::error::Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> crate::error::Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> crate::error::Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> crate::error::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> crate::error::Result<Vec<String>> {
+                Err(crate::error::DbError::Storage(format!(
+                    "injected transient LIST timeout on {prefix}"
+                )))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_edge_sync_list_timeout_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        let failing_store: std::sync::Arc<dyn crate::storage::object_store::ObjectStore> =
+            std::sync::Arc::new(AlwaysFailListStore {
+                inner: crate::storage::object_store::InMemoryObjectStore::new(),
+            });
+        {
+            let mut guard = db.merkle_write_lock().unwrap();
+            guard
+                .merkle
+                .attach_remote_store(std::sync::Arc::clone(&failing_store), "edge_sync_fail/s0");
+        }
+
+        let content = b"hello from a brand-new edge-sync node";
+        let content_hash = Hash256(crate::crypto::blake3::hash(content));
+        let node_hash = Hash256(crate::edge::compute_merkle_node_hash(
+            None,
+            "user",
+            content,
+        ));
+        let content_b64 = base64::base64_encode(content);
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let sid_direct = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{}","data_b64":"{}"}}],"merkle_nodes":[{{"hash":"{}","role":"user","content_blob":"{}"}}],"spans":[{{"trace_id":"{}","span_id":"{}","name":"edge_new_node","model":"gpt-4o","prompt_head_hash":"{}","start_ns":1700000000000000000,"end_ns":1700000000100000000}},{{"trace_id":"{}","span_id":"{}","name":"edge_direct_blob","model":"gpt-4o","prompt_head_hash":"{}","start_ns":1700000000000000000,"end_ns":1700000000100000000}}]}}"#,
+            content_hash.to_hex(),
+            content_b64,
+            node_hash.to_hex(),
+            content_hash.to_hex(),
+            tid,
+            sid,
+            node_hash.to_hex(),
+            tid,
+            sid_direct,
+            content_hash.to_hex(),
+        );
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("content-type".into(), "application/json".into());
+        let req = crate::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/edge/sync".into(),
+            query: String::new(),
+            headers,
+            body: body.into_bytes(),
+        };
+        let principal = AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+
+        // Must succeed even inside replicated apply when the remote bucket listing times out!
+        let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+        let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+        let resp = handle_edge_sync(&db, &req, &principal);
+        assert_eq!(
+            resp.status,
+            200,
+            "edge-sync push with new node must not fail on transient bucket LIST timeout: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        drop(_lvl);
+        drop(_rep);
+
+        let rows = db
+            .query("SELECT name FROM spans WHERE name IN ('edge_new_node', 'edge_direct_blob')")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 2);
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

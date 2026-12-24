@@ -10152,6 +10152,42 @@ impl ShardRaftGroup {
                 // are NEVER touched!).
                 let mut prev_tomb_traces = rt.owned_traces.clone();
                 prev_tomb_traces.extend(rt.tombstone_traces.iter().copied());
+                // Two-phase crash/failure-safe trace ownership: durably union the incoming
+                // snapshot's traces into `owned_traces.state` / `tombstone_traces.state` and
+                // in-memory `rt.owned_traces` / `rt.tombstone_traces` BEFORE writing any spans
+                // into `self.db`. If a later post-import sidecar write fails or the node crashes,
+                // any trace written here remains owned by this shard and will be purged cleanly
+                // if the leader later deletes it and sends a newer snapshot.
+                let mut pre_union_traces = rt.owned_traces.clone();
+                for sp in &parsed.spans {
+                    pre_union_traces.insert(sp.trace_id);
+                }
+                for sc in &parsed.scores {
+                    pre_union_traces.insert(sc.trace_id);
+                }
+                let mut pre_union_tomb_traces = prev_tomb_traces.clone();
+                pre_union_tomb_traces.extend(pre_union_traces.iter().copied());
+                for (k, _) in &parsed.lww_tombstones {
+                    pre_union_tomb_traces.insert(k.trace_id);
+                }
+                if pre_union_traces.len() > rt.owned_traces.len() {
+                    persist_owned_traces(
+                        &self.persist_dir.join("owned_traces.state"),
+                        self.shard_id,
+                        &pre_union_traces,
+                        self.key_ring.as_ref(),
+                    )?;
+                    rt.owned_traces = pre_union_traces;
+                }
+                if pre_union_tomb_traces.len() > rt.tombstone_traces.len() {
+                    persist_owned_traces(
+                        &self.persist_dir.join("tombstone_traces.state"),
+                        self.shard_id,
+                        &pre_union_tomb_traces,
+                        self.key_ring.as_ref(),
+                    )?;
+                    rt.tombstone_traces = pre_union_tomb_traces;
+                }
                 let install_ownership =
                     self.install_snapshot_into_db_at_level_with_internal_floats(
                         &parsed,
@@ -10675,6 +10711,21 @@ impl ShardRaftGroup {
                         .clear_legacy_lww_tombstones_for_traces(&pre_tomb_traces)?;
                 }
 
+                // Two-phase failure-safe ownership: persist the union of previous and incoming
+                // trace ownership BEFORE importing spans/scores into `self.db`, so a failure in a
+                // later sidecar write never leaves an untracked trace behind if the leader purges it.
+                if seen_traces.iter().any(|tid| !rt.owned_traces.contains(tid)) {
+                    let mut pre_union_traces = rt.owned_traces.clone();
+                    pre_union_traces.extend(seen_traces.iter().copied());
+                    persist_owned_traces(
+                        &self.persist_dir.join("owned_traces.state"),
+                        self.shard_id,
+                        &pre_union_traces,
+                        self.key_ring.as_ref(),
+                    )?;
+                    rt.owned_traces = pre_union_traces;
+                }
+
                 // Spans and scores replay after the purge, so the surviving spans of a partially
                 // deleted trace come back with the rest of the snapshot. Keep snapshot replay on
                 // the cache-only trace-tenant lookup path (no node-local storage fallback).
@@ -10722,7 +10773,6 @@ impl ShardRaftGroup {
                         maybe_trim_snapshot_allocator();
                     }
                 }
-                let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
                 for (i, &seq) in session.data_chunks.iter().enumerate() {
                     let (part, _) =
                         self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
@@ -10732,6 +10782,26 @@ impl ShardRaftGroup {
                     for sc in &part.scores {
                         seen_traces.insert(sc.trace_id);
                     }
+                    drop(part);
+                    if (i + 1).is_multiple_of(32) {
+                        maybe_trim_snapshot_allocator();
+                    }
+                }
+                if seen_traces.iter().any(|tid| !rt.owned_traces.contains(tid)) {
+                    let mut pre_union_traces = rt.owned_traces.clone();
+                    pre_union_traces.extend(seen_traces.iter().copied());
+                    persist_owned_traces(
+                        &self.persist_dir.join("owned_traces.state"),
+                        self.shard_id,
+                        &pre_union_traces,
+                        self.key_ring.as_ref(),
+                    )?;
+                    rt.owned_traces = pre_union_traces;
+                }
+                let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
+                for (i, &seq) in session.data_chunks.iter().enumerate() {
+                    let (part, _) =
+                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
                     if !part.spans.is_empty() {
                         let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                             crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
@@ -10792,6 +10862,15 @@ impl ShardRaftGroup {
                 let mut tomb_traces: HashSet<TraceId> = rt.owned_traces.clone();
                 tomb_traces.extend(rt.tombstone_traces.iter().copied());
                 tomb_traces.extend(next_tomb_traces.iter().copied());
+                if tomb_traces.len() > rt.tombstone_traces.len() {
+                    persist_owned_traces(
+                        &self.persist_dir.join("tombstone_traces.state"),
+                        self.shard_id,
+                        &tomb_traces,
+                        self.key_ring.as_ref(),
+                    )?;
+                    rt.tombstone_traces = tomb_traces.clone();
+                }
                 self.db.replace_shard_lww_tombstones_from_snapshot(
                     &tomb_traces,
                     &snap_tombs,
@@ -14672,7 +14751,10 @@ impl ShardRaftGroup {
                     crate::query::executor::unverified_vector_assignment(&self.db, &stmt)?;
                 // TRA-276: refuse an incremental view body the view cannot compute per row here;
                 // apply skips that check so committed entries keep applying the same way.
-                crate::query::executor::pre_check_incremental_mv_create(&stmt)?;
+                crate::query::executor::pre_check_incremental_mv_create_at_level(
+                    &stmt,
+                    self.apply_level(),
+                )?;
                 // Unknown functions in `MATERIALIZED` / `ALIAS` column expressions are refused
                 // here; apply skips that check so committed entries keep applying the same way.
                 crate::query::executor::pre_check_computed_column_functions(&stmt)?;
@@ -25491,7 +25573,7 @@ fn pre_check_http_write_container_text(
             crate::query::executor::pre_check_container_text(db, &stmt)?;
             // TRA-276: an incremental view body sent over HTTP gets the same leader-side check
             // as `ExecuteDdl`; apply skips it so committed entries keep applying the same way.
-            crate::query::executor::pre_check_incremental_mv_create(&stmt)?;
+            crate::query::executor::pre_check_incremental_mv_create_at_level(&stmt, apply_level)?;
             // Likewise for function names in `MATERIALIZED` / `ALIAS` column expressions.
             crate::query::executor::pre_check_computed_column_functions(&stmt)
         }
@@ -25558,7 +25640,7 @@ fn pre_check_migration_container_text(
     // every statement gets it here. It reads only the statement, not the schema, so a view after
     // a `CREATE TABLE` in the same migration is checked too.
     for (idx, stmt) in stmts.iter().enumerate() {
-        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt) {
+        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create_at_level(stmt, apply_level) {
             return Err(DbError::InvalidArgument(format!(
                 "migration '{version}' statement {}/{} failed: {e}",
                 idx + 1,
@@ -25576,7 +25658,7 @@ fn pre_check_migration_container_text(
             let Ok(stmt) = crate::query::parser::parse_query(sql) else {
                 continue;
             };
-            if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(&stmt) {
+            if let Err(e) = crate::query::executor::pre_check_incremental_mv_create_at_level(&stmt, apply_level) {
                 return Err(DbError::InvalidArgument(format!(
                     "migration '{version}' 'down' entry {}/{} failed: {e}",
                     idx + 1,
@@ -77240,5 +77322,182 @@ mod routed_replication_tests {
 
         drop((grp_l2, grp_l3, db_l2, db_l3));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_purges_trace_after_earlier_failed_sidecar_write() {
+        for (streamed, fault_file, restart_before_purge) in [
+            (false, "owned_traces.tmp", false),
+            (false, "tombstone_traces.tmp", false),
+            (false, "tombstone_traces.tmp", true),
+            (true, "owned_traces.tmp", false),
+            (true, "tombstone_traces.tmp", false),
+            (true, "tombstone_traces.tmp", true),
+        ] {
+            let tag = format!("streamed={streamed}_fault={fault_file}_restart={restart_before_purge}");
+            let dir = temp_dir(&format!("sidecar_fail_purge_{streamed}_{restart_before_purge}"));
+            let db_dir = dir.join("db");
+            let raft_dir = dir.join("raft");
+
+            let tid_keep = TraceId([0x41; 16]);
+            let tid_purged = TraceId([0x42; 16]);
+            let span_keep = Span {
+                trace_id: tid_keep,
+                span_id: SpanId([1; 8]),
+                name: "keep_span".into(),
+                ..Span::default()
+            };
+            let span_purged = Span {
+                trace_id: tid_purged,
+                span_id: SpanId([2; 8]),
+                name: "purged_span".into(),
+                ..Span::default()
+            };
+
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir.clone(),
+                db.clone(),
+            ))
+            .unwrap();
+
+            // Install initial snapshot S1 containing `tid_keep`.
+            let snap1 = ShardSnapshotPayload {
+                snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                shard_id: 0,
+                applied_index: 5,
+                fencing_term: 1,
+                fencing_leader_id: 1,
+                spans: vec![span_keep.clone()],
+                scores: Vec::new(),
+                custom_tables_json: None,
+                keyed_tables_json: None,
+                builtin_schema_extensions_json: None,
+                databases_json: None,
+                mv_catalog_json: None,
+                dictionaries_json: None,
+                lww_tombstones: Vec::new(),
+            };
+            assert!(
+                group
+                    .handle_install_snapshot(&InstallSnapshotReq {
+                        term: 1,
+                        leader_id: 1,
+                        last_included_index: 5,
+                        last_included_term: 1,
+                        data: snap1.to_bytes(),
+                    })
+                    .unwrap()
+                    .success
+            );
+
+            // Inject sidecar write failure during snapshot S2 containing `[tid_keep, tid_purged]`.
+            let fault_path = group.persist_dir.join(fault_file);
+            fs::create_dir(&fault_path).unwrap();
+
+            let send_snap = |g: &ShardRaftGroup, idx: u64, term: u64, spans: Vec<Span>| {
+                if !streamed {
+                    let payload = ShardSnapshotPayload {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 0,
+                        applied_index: idx,
+                        fencing_term: term,
+                        fencing_leader_id: 1,
+                        spans,
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        lww_tombstones: Vec::new(),
+                    };
+                    g.handle_install_snapshot(&InstallSnapshotReq {
+                        term,
+                        leader_id: 1,
+                        last_included_index: idx,
+                        last_included_term: term,
+                        data: payload.to_bytes(),
+                    })
+                } else {
+                    let c0 = SnapshotStreamChunk {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 0,
+                        chunk_seq: 0,
+                        total_chunks: 1,
+                        applied_index: idx,
+                        fencing_term: term,
+                        fencing_leader_id: 1,
+                        spans,
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        custom_tables_chunk_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        active_features: BTreeMap::new(),
+                        catalog_part: None,
+                        lww_tombstones: Vec::new(),
+                    };
+                    g.handle_install_snapshot_chunk(
+                        &InstallSnapshotReq {
+                            term,
+                            leader_id: 1,
+                            last_included_index: idx,
+                            last_included_term: term,
+                            data: c0.to_bytes(),
+                        },
+                        0,
+                        1,
+                        true,
+                    )
+                }
+            };
+
+            let s2_res = send_snap(&group, 12, 2, vec![span_keep.clone(), span_purged.clone()]);
+            assert!(
+                s2_res.is_err(),
+                "[{tag}] S2 must fail when sidecar {fault_file} cannot be written"
+            );
+            fs::remove_dir(&fault_path).unwrap();
+
+            // Leader now purges `tid_purged` and sends snapshot S3 containing ONLY `[tid_keep]`.
+            let (group_active, db_active) = if restart_before_purge {
+                drop(group);
+                drop(db);
+                let db2 = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+                let g2 = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir.clone(),
+                    db2.clone(),
+                ))
+                .unwrap();
+                (g2, db2)
+            } else {
+                (group, db)
+            };
+
+            let s3_resp = send_snap(&group_active, 20, 3, vec![span_keep.clone()]).unwrap();
+            assert!(s3_resp.success, "[{tag}] S3 must succeed");
+            assert!(
+                db_active.get_trace_spans(&tid_purged).unwrap().is_empty(),
+                "[{tag}] trace purged on leader must NOT remain on replica after earlier failed sidecar write"
+            );
+            assert_eq!(db_active.get_trace_spans(&tid_keep).unwrap().len(), 1);
+
+            drop(group_active);
+            drop(db_active);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

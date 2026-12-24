@@ -349,6 +349,8 @@ impl MaterializedViewCatalog {
         caller_tenant_scope: Option<&str>,
     ) -> Result<Option<Population<'a>>> {
         Self::validate_definition(&def)?;
+        #[cfg(test)]
+        before_serial_lock_hook();
         let serial = self
             .populations
             .serial
@@ -729,7 +731,7 @@ impl<'a> Population<'a> {
         intent.insert("mv".into(), JsonValue::String(name.clone()));
         intent.insert(
             "new_def_fp".into(),
-            JsonValue::String(mv.def.state_fingerprint()),
+            JsonValue::String(mv.persisted_state_fingerprint(self.catalog.canonical_non_finite_mode())),
         );
         intent.insert(
             "new_created_ns".into(),
@@ -807,12 +809,20 @@ type PublishHook = Box<dyn FnOnce()>;
 thread_local! {
     static FOLD_HOOK: std::cell::RefCell<Option<FoldHook>> = const { std::cell::RefCell::new(None) };
     static PUBLISH_HOOK: std::cell::RefCell<Option<PublishHook>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_SERIAL_LOCK_HOOK: std::cell::RefCell<Option<PublishHook>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 fn fold_hook(ctx: &QueryExecutionContext) {
     if let Some(hook) = FOLD_HOOK.with(|slot| slot.borrow_mut().take()) {
         hook(ctx.used_bytes.load(AtomicOrdering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+fn before_serial_lock_hook() {
+    if let Some(hook) = BEFORE_SERIAL_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
     }
 }
 
@@ -1957,7 +1967,7 @@ mod tests {
 
         let (paused_tx, paused_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
-        let (b_started_tx, b_started_rx) = mpsc::channel::<()>();
+        let (b_at_lock_tx, b_at_lock_rx) = mpsc::channel::<()>();
 
         let b_res = thread::scope(|scope| {
             let db_ref = &db;
@@ -1974,12 +1984,29 @@ mod tests {
             paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(db_ref.mv_catalog().get_mv("m").unwrap().is_none());
 
+            // Deterministically verify that `role_b` has ALREADY passed the upfront SQL owner
+            // check (while `m` still does not exist) and entered `begin_population_at_step`
+            // right before blocking on `populations.serial`. Without the post-lock owner check
+            // inside `begin_population_at_step`, `worker_b` would unconditionally replace `m`!
             let worker_b = scope.spawn(move || {
-                b_started_tx.send(()).unwrap();
+                BEFORE_SERIAL_LOCK_HOOK.with(|slot| {
+                    slot.replace(Some(Box::new(move || {
+                        b_at_lock_tx.send(()).unwrap();
+                    })))
+                });
                 db_ref.query_as_role(sql_b, Some("role_b"))
             });
-            b_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            thread::sleep(Duration::from_millis(150));
+            b_at_lock_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("role_b must reach begin_population_at_step before role_a finishes");
+            assert!(
+                db_ref.mv_catalog().get_mv("m").unwrap().is_none(),
+                "m must still not exist when role_b enters begin_population_at_step"
+            );
+            assert!(
+                db_ref.mv_catalog().populations.serial.try_lock().is_err(),
+                "role_a must still hold populations.serial while role_b waits"
+            );
 
             release_tx.send(()).unwrap();
             worker_a.join().unwrap().unwrap();
