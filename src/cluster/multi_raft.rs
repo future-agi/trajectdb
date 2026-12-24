@@ -6312,6 +6312,10 @@ impl AppliedEntryError {
         }
         low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
             || low.contains("cannot shadow materialized view")
+            || (crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+            ) && low.starts_with("permission denied: table '")
+                && low.ends_with("' already exists"))
             || low.contains("without exposing row-level security column")
             || low.contains("cross-tenant ")
             || low.contains("belongs to another tenant")
@@ -13339,6 +13343,7 @@ impl ShardRaftGroup {
                     checked_create_custom_table = matches!(
                         stmt,
                         crate::query::ast::Statement::CreateCustomTable { .. }
+                            | crate::query::ast::Statement::ExecutePrepared { .. }
                     );
                     crate::query::executor::pre_check_ddl_authorization_at_level(
                         &self.db,

@@ -964,22 +964,36 @@ impl MerkleDagStore {
     }
 
     /// Promote owner-attributed superseded LWW roots matching `user_digest` or `trace_id` (and
-    /// recorded at or before `max_lsn`, when set) into `roots`.
+    /// recorded at or before `max_lsn`, when set) into `roots`, skipping any hash that another
+    /// non-matching owner still holds in `lww_reclaim.owners` so erasing one user never marks a
+    /// shared superseded payload erased for another user's WAL replication or PITR history.
+    ///
+    /// Returns `(matched_owners, other_owned_hashes)` so the caller can also exclude
+    /// `other_owned_hashes` from `capture()` roots and release `matched_owners` via
+    /// [`Self::release_reclaim_owners`] AFTER `queue_purge` durably persists `chunks/purge.pending`.
     pub(crate) fn promote_reclaim_owners_into(
         &self,
         user_digest: Option<[u8; 32]>,
         trace_id: Option<TraceId>,
         max_lsn: Option<u64>,
         roots: &mut MerkleRoots,
-    ) {
-        for (entry, &entry_lsn) in &self.reclaim.reclaim_owners {
-            if max_lsn.is_some_and(|cap| entry_lsn > cap) {
-                continue;
+    ) -> (Vec<ReclaimOwnedRef>, HashSet<Hash256>) {
+        let mut matched: Vec<ReclaimOwnedRef> = Vec::new();
+        let mut other_owned_hashes: HashSet<Hash256> = HashSet::new();
+        for (&entry, &entry_lsn) in &self.reclaim.reclaim_owners {
+            let within_lsn = max_lsn.is_none_or(|cap| entry_lsn <= cap);
+            let is_target = within_lsn
+                && (user_digest
+                    .is_some_and(|ud| ud != [0u8; 32] && entry.user_digest == ud)
+                    || trace_id.is_some_and(|tid| !tid.is_zero() && entry.trace_id == tid));
+            if is_target {
+                matched.push(entry);
+            } else {
+                other_owned_hashes.insert(entry.hash);
             }
-            let matched = user_digest
-                .is_some_and(|ud| ud != [0u8; 32] && entry.user_digest == ud)
-                || trace_id.is_some_and(|tid| !tid.is_zero() && entry.trace_id == tid);
-            if !matched {
+        }
+        for entry in &matched {
+            if other_owned_hashes.contains(&entry.hash) {
                 continue;
             }
             match entry.kind {
@@ -994,6 +1008,41 @@ impl MerkleDagStore {
                 }
             }
         }
+        (matched, other_owned_hashes)
+    }
+
+    /// Release matched `reclaim_owners` entries after an erasure has been queued, so if every
+    /// other owner of a shared superseded payload is later erased as well, the final erasure sees
+    /// zero remaining owners and promotes the hash for deletion.
+    pub(crate) fn release_reclaim_owners(&mut self, released: &[ReclaimOwnedRef]) -> Result<()> {
+        if released.is_empty() {
+            return Ok(());
+        }
+        let mut removed_any = false;
+        for entry in released {
+            if self.reclaim.reclaim_owners.remove(entry).is_some() {
+                removed_any = true;
+            }
+        }
+        if !removed_any || self.reclaim.read_only {
+            return Ok(());
+        }
+        self.reclaim.new_reclaim_owners.clear();
+        let owners_path = self.dir.with_file_name(LWW_RECLAIM_OWNERS);
+        if self.reclaim.reclaim_owners.is_empty() {
+            if owners_path.try_exists()? {
+                fs::remove_file(&owners_path)?;
+            }
+        } else {
+            let owner_bytes: Vec<u8> = self
+                .reclaim
+                .reclaim_owners
+                .iter()
+                .flat_map(|(&entry, &lsn)| reclaim_owner_record(entry, lsn))
+                .collect();
+            atomic_write_bytes(&owners_path, &owner_bytes)?;
+        }
+        Ok(())
     }
 
     pub(super) fn flush_pins(&mut self) -> Result<()> {

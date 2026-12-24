@@ -3777,3 +3777,156 @@ fn gdpr_erasure_reclaims_unflushed_wal_replayed_superseded_lww_span() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn gdpr_erasure_shared_superseded_payload_preserves_other_user_wal_pull_until_both_erased()
+-> Result<()> {
+    let f = Fixture::new("gdpr_shared_superseded_two_users");
+    let db = TrajectDb::open(f.config())?;
+
+    let shared_v1_out = format!("shared-superseded-v1-{}", pseudo_payload(0xAAAA_5555, 28));
+    let alice_v1_in = format!("alice-unique-v1-in-{}", pseudo_payload(0x1111_9999, 16));
+    let alice_v2_out = format!("alice-v2-latest-{}", pseudo_payload(0x2222_8888, 20));
+    let bob_v1_in = format!("bob-unique-v1-in-{}", pseudo_payload(0x3333_7777, 16));
+    let bob_v2_out = format!("bob-v2-latest-{}", pseudo_payload(0x4444_6666, 20));
+
+    let tid_alice = TraceId::new_random();
+    let sid_alice = SpanId::new_random();
+    let tid_bob = TraceId::new_random();
+    let sid_bob = SpanId::new_random();
+
+    // Both Alice and Bob write v1 with the EXACT same output text (deduped to one Merkle chunk),
+    // then both overwrite v1 with v2 so the shared chunk is NOT live in any active span.
+    let mut alice_v1 = Span {
+        trace_id: tid_alice,
+        span_id: sid_alice,
+        user_id: "alice".into(),
+        name: "chat".into(),
+        input_messages: vec![ChatMessage::new("user", alice_v1_in.clone())],
+        output_text: shared_v1_out.clone(),
+        start_ns: 1_735_000_000_000_000_001,
+        end_ns: 1_735_000_000_000_000_002,
+        ..Span::default()
+    };
+    alice_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+    db.ingest_spans_lww(vec![alice_v1])?;
+    db.flush()?;
+    let alice_stored_v1 = db.get_trace_spans(&tid_alice)?[0].clone();
+    let h_shared_out = alice_stored_v1.output_blob_ref.expect("shared output ref");
+    let h_alice_in = alice_stored_v1.context_dag_head.expect("alice input head");
+
+    let mut alice_v2 = Span {
+        trace_id: tid_alice,
+        span_id: sid_alice,
+        user_id: "alice".into(),
+        name: "chat".into(),
+        output_text: alice_v2_out.clone(),
+        start_ns: 1_735_000_000_000_000_003,
+        end_ns: 1_735_000_000_000_000_004,
+        ..Span::default()
+    };
+    alice_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+    db.ingest_spans_lww(vec![alice_v2])?;
+    db.flush()?;
+
+    let mut bob_v1 = Span {
+        trace_id: tid_bob,
+        span_id: sid_bob,
+        user_id: "bob".into(),
+        name: "chat".into(),
+        input_messages: vec![ChatMessage::new("user", bob_v1_in.clone())],
+        output_text: shared_v1_out.clone(),
+        start_ns: 1_735_000_000_000_000_005,
+        end_ns: 1_735_000_000_000_000_006,
+        ..Span::default()
+    };
+    bob_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+    db.ingest_spans_lww(vec![bob_v1])?;
+    db.flush()?;
+    let bob_stored_v1 = db.get_trace_spans(&tid_bob)?[0].clone();
+    assert_eq!(
+        bob_stored_v1.output_blob_ref,
+        Some(h_shared_out),
+        "bob v1 must share the exact same superseded output chunk as alice v1"
+    );
+
+    let mut bob_v2 = Span {
+        trace_id: tid_bob,
+        span_id: sid_bob,
+        user_id: "bob".into(),
+        name: "chat".into(),
+        output_text: bob_v2_out.clone(),
+        start_ns: 1_735_000_000_000_000_007,
+        end_ns: 1_735_000_000_000_000_008,
+        ..Span::default()
+    };
+    bob_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+    db.ingest_spans_lww(vec![bob_v2])?;
+    db.flush()?;
+
+    // 1. Erase ONLY Alice + VACUUM: WAL replication pull MUST succeed (no 500 on Bob's v1!),
+    //    Bob's superseded v1 shared text MUST remain intact in WAL & chunks/, while Alice's
+    //    unique superseded v1 input head IS physically deleted!
+    db.delete_user_data("alice")?;
+    let wal_after_alice = db
+        .wal_entries_since(0, 5000)
+        .expect("erasing alice must NOT break WAL replication pull for bob's shared superseded v1");
+    assert!(
+        wal_after_alice
+            .iter()
+            .any(|e| String::from_utf8_lossy(&e.payload).contains(&bob_v1_in)
+                && String::from_utf8_lossy(&e.payload).contains(&shared_v1_out)),
+        "bob's superseded v1 WAL record must remain readable with its shared payload"
+    );
+    let vac1 = db.vacuum()?;
+    assert_eq!(
+        vac1.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+    // WAL pull STILL succeeds after VACUUM!
+    let wal_after_vac1 = db
+        .wal_entries_since(0, 5000)
+        .expect("WAL replication pull must keep succeeding after VACUUM while bob retains shared v1");
+    assert!(
+        wal_after_vac1
+            .iter()
+            .any(|e| String::from_utf8_lossy(&e.payload).contains(&shared_v1_out))
+    );
+    {
+        let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
+        assert!(
+            merkle.reconstruct_messages(h_alice_in).is_err(),
+            "alice's unique superseded v1 input head must be physically deleted"
+        );
+        assert!(
+            merkle.read_blob(h_shared_out).is_ok(),
+            "shared superseded output chunk must survive while bob still owns it in retained history"
+        );
+    }
+
+    // 2. Now erase Bob + VACUUM: no other owner remains, so the shared superseded chunk MUST now
+    //    be promoted, redacted from WAL, and physically deleted from chunks/!
+    db.delete_user_data("bob")?;
+    let vac2 = db.vacuum()?;
+    assert_eq!(
+        vac2.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+    for entry in db.wal_entries_since(0, 5000)? {
+        let s = String::from_utf8_lossy(&entry.payload);
+        assert!(
+            !s.contains(&shared_v1_out),
+            "shared superseded text must be redacted from WAL once BOTH owners are erased"
+        );
+        assert!(!s.contains(&bob_v1_in));
+        assert!(!s.contains(&bob_v2_out));
+    }
+    drop(db);
+
+    let merkle = MerkleDagStore::open(f.0.join("chunks"))?;
+    assert!(
+        merkle.read_blob(h_shared_out).is_err(),
+        "shared superseded chunk must be physically deleted once both alice and bob are erased"
+    );
+    Ok(())
+}

@@ -950,17 +950,36 @@ impl MerklePurgeTarget<'_> {
             }
             None => PayloadPurge::default(),
         };
-        if matches!(key_filter, PurgeKeyFilter::All) && (recovery.is_none() || spans.is_some()) {
-            let (ud, tid) = match self {
-                Self::User(uid) => (Some(MerkleDagStore::reclaim_user_digest(uid)), None),
-                Self::Trace(id) => (None, Some(id)),
+        let (matched_reclaim_owners, other_reclaim_hashes) =
+            if matches!(key_filter, PurgeKeyFilter::All) && (recovery.is_none() || spans.is_some())
+            {
+                let (ud, tid) = match self {
+                    Self::User(uid) => (Some(MerkleDagStore::reclaim_user_digest(uid)), None),
+                    Self::Trace(id) => (None, Some(id)),
+                };
+                let (matched, others) = merkle.promote_reclaim_owners_into(
+                    ud,
+                    tid,
+                    recovery.map(|r| r.cursor),
+                    &mut purge.roots,
+                );
+                (matched, others)
+            } else {
+                (Vec::new(), HashSet::new())
             };
-            merkle.promote_reclaim_owners_into(
-                ud,
-                tid,
-                recovery.map(|r| r.cursor),
-                &mut purge.roots,
-            );
+        if !other_reclaim_hashes.is_empty() {
+            purge
+                .roots
+                .chunks
+                .retain(|h| !other_reclaim_hashes.contains(h));
+            purge
+                .roots
+                .heads
+                .retain(|h| !other_reclaim_hashes.contains(h));
+            purge
+                .roots
+                .manifests
+                .retain(|h| !other_reclaim_hashes.contains(h));
         }
         if let Some(extra) = extra_links {
             if let Some(traces) = extra.exclusive_traces {
@@ -1158,6 +1177,7 @@ impl MerklePurgeTarget<'_> {
             purge.deleted_heads,
             purge.shared_heads,
         )?;
+        merkle.release_reclaim_owners(&matched_reclaim_owners)?;
         if let Some(owner) = &edge_owner {
             merkle.release_edge_owner(owner, edge_before)?;
         }

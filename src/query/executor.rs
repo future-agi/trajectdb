@@ -5051,6 +5051,29 @@ pub(crate) fn pre_check_ddl_authorization_at_level(
     apply_level: u32,
     default_database: Option<&str>,
 ) -> Result<()> {
+    pre_check_ddl_authorization_at_level_inner(
+        db,
+        stmt,
+        active_role,
+        apply_level,
+        default_database,
+        0,
+    )
+}
+
+fn pre_check_ddl_authorization_at_level_inner(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    apply_level: u32,
+    default_database: Option<&str>,
+    depth: usize,
+) -> Result<()> {
+    if depth >= 8 {
+        return Err(DbError::InvalidArgument(
+            "prepared statement EXECUTE nesting depth exceeded".into(),
+        ));
+    }
     enforce_statement_privileges(db, stmt, active_role)?;
     let caller = resolve_caller_identity(db, active_role)?;
     let requested_role = if caller.is_admin {
@@ -5064,6 +5087,33 @@ pub(crate) fn pre_check_ddl_authorization_at_level(
         caller.tenant_scope.as_deref()
     };
     match stmt {
+        Statement::ExecutePrepared { name, params } => {
+            let Some((template, stored_dialect)) =
+                db.get_prepared_statement_with_dialect(active_role, name)?
+            else {
+                return Ok(());
+            };
+            let bound_sql = crate::security::bind_prepared_params(&template, params)?;
+            let dialect = if apply_level
+                < crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT
+            {
+                crate::query::lexer::SqlDialect::Standard
+            } else {
+                stored_dialect
+            };
+            if let Ok(inner_stmt) =
+                crate::query::parser::parse_query_with_dialect(&bound_sql, dialect)
+            {
+                pre_check_ddl_authorization_at_level_inner(
+                    db,
+                    &inner_stmt,
+                    active_role,
+                    apply_level,
+                    default_database,
+                    depth + 1,
+                )?;
+            }
+        }
         Statement::CreateCustomTable {
             database,
             name,
@@ -147382,6 +147432,38 @@ mod tests {
             assert!(
                 db.custom_tables().resolve_table_name("orders_l2").is_some(),
                 "level-2 replicated apply must preserve pre-level-3 behavior during rolling upgrades"
+            );
+        });
+
+        // Prepared EXECUTE must also run the leader DDL collision check at level 3 (matching
+        // direct statements for `PREPARE p AS CREATE TABLE IF NOT EXISTS ...; EXECUTE p`), and
+        // the level-3 refusal must be classified as a deterministic client error so followers
+        // never halt on it.
+        db.query_as_role(
+            "PREPARE p_shadow_orders AS CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            Some("agg_writer"),
+        )
+        .unwrap();
+        let exec_stmt = crate::query::parser::parse_query("EXECUTE p_shadow_orders").unwrap();
+        let exec_err = pre_check_ddl_authorization_at_level(
+            &db,
+            &exec_stmt,
+            Some("agg_writer"),
+            crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+            None,
+        )
+        .expect_err("leader pre-check at level 3 must reject non-admin EXECUTE shadowing relational table");
+        assert!(
+            matches!(exec_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied for EXECUTE shadowing relational table, got {exec_err:?}"
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 503, || {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+            );
+            assert!(
+                crate::cluster::multi_raft::is_recordable_apply_error_for_test(&exec_err, false),
+                "level-3 existing-table PermissionDenied refusal must be recorded as a normal deterministic client result on followers"
             );
         });
 
