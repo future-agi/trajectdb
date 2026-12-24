@@ -5905,21 +5905,6 @@ impl AsRef<MaybeTlsStream> for MaybeTlsStream {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn read_http_request_from_reader(
-    reader: &mut BufReader<MaybeTlsStream>,
-    first_line_timeout: Duration,
-    is_keepalive_idle: bool,
-) -> std::result::Result<Option<ParsedHttpRequest>, (u16, String)> {
-    let Some(mut parsed) =
-        read_http_request_from_reader_raw(reader, first_line_timeout, is_keepalive_idle)?
-    else {
-        return Ok(None);
-    };
-    parsed.req.decode_content_encoding()?;
-    Ok(Some(parsed))
-}
-
 pub(crate) const MAX_HTTP_REQUEST_LINE_BYTES: usize = 8192;
 
 /// After sending a `Connection: close` HTTP parse error (such as `414 URI Too Long` or `400 Bad

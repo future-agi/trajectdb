@@ -85,6 +85,11 @@ use crate::streaming::{
 };
 
 /// Hard cap on any single PostgreSQL wire message body (64 MiB) enforced before allocation.
+type LivePgColumnAttribute = (String, u32, Option<i32>, Option<i16>);
+#[cfg(test)]
+type RelationSchemaOutcome = (bool, Vec<(String, String)>, PgRelation, Vec<String>);
+type RelationSchemaInnerOutcome = (bool, Vec<(String, String)>, PgRelation, Vec<String>, bool);
+
 pub const MAX_PG_WIRE_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Hard cap on a single PostgreSQL `COPY ... TO STDOUT` row line (64 MiB).
 pub const MAX_PG_COPY_LINE_BYTES: usize = 64 * 1024 * 1024;
@@ -4595,7 +4600,6 @@ pub struct LocalTrajectDbSink {
 }
 
 impl LocalTrajectDbSink {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(db: Arc<TrajectDb>) -> Self {
         Self { db }
     }
@@ -6789,7 +6793,6 @@ impl InFlightTx {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push_op(
         &mut self,
         subxid: u32,
@@ -8164,7 +8167,6 @@ const MIN_REMOTE_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 const REMOTE_CHECKPOINT_RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 impl PgMirrorRunner {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(cfg: PgMirrorConfig, sink: Arc<dyn PgCdcSink>) -> Result<Self> {
         cfg.validate()?;
         sweep_orphan_spill_files(&cfg.checkpoint_path);
@@ -10642,7 +10644,6 @@ impl PgMirrorRunner {
         Ok((meta, meta_cols))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_initial_snapshot(
         &self,
         sql_conn: &mut PgWireClient,
@@ -14269,13 +14270,12 @@ impl PgMirrorRunner {
     /// Query live non-generated column metadata `(attname, atttypid, atttypmod, attnum)` from
     /// PostgreSQL `pg_attribute` on an existing SQL connection. Reading system catalogs does not
     /// take any lock on the user table.
-    #[allow(clippy::type_complexity)]
     fn fetch_live_pg_table_attributes_on_conn(
         &self,
         sql_conn: &mut PgWireClient,
         schema: &str,
         pg_table: &str,
-    ) -> Result<Vec<(String, u32, Option<i32>, Option<i16>)>> {
+    ) -> Result<Vec<LivePgColumnAttribute>> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
         let publishes_stored_generated = self.ensure_publishes_stored_generated_on_conn(sql_conn);
@@ -14868,7 +14868,7 @@ impl PgMirrorRunner {
     /// Ensure destination TrajectDB table exists and apply live schema evolution (`ADD COLUMN`,
     /// `DROP COLUMN`, `RENAME COLUMN` detected via `pg_attribute.attnum`, and re-snapshot on
     /// non-binary-coercible retypes) whenever PostgreSQL emits a `Relation ('R')` message.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn ensure_relation_schema(
         &self,
         rel: &PgRelation,
@@ -14899,8 +14899,7 @@ impl PgMirrorRunner {
     /// columns: the copy holds the final state of every transaction its snapshot sees, so no
     /// buffered value needs stripping, and spilled ops of those transactions are filtered when
     /// they are decoded again.
-    #[allow(clippy::type_complexity)]
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn ensure_relation_schema_with_shutdown(
         &self,
         rel: &PgRelation,
@@ -14908,7 +14907,7 @@ impl PgMirrorRunner {
         shutdown: &AtomicBool,
         repl_keepalive: Option<(&mut PgWireClient, u64)>,
         inflight_spill_holds_target: bool,
-    ) -> Result<(bool, Vec<(String, String)>, PgRelation, Vec<String>)> {
+    ) -> Result<RelationSchemaOutcome> {
         let (backfilled, renamed, eff_rel, cleared, _meta_relocated) = self
             .ensure_relation_schema_inner(
                 rel,
@@ -14920,7 +14919,6 @@ impl PgMirrorRunner {
         Ok((backfilled, renamed, eff_rel, cleared))
     }
 
-    #[allow(clippy::type_complexity)]
     fn ensure_relation_schema_inner(
         &self,
         rel: &PgRelation,
@@ -14928,7 +14926,7 @@ impl PgMirrorRunner {
         shutdown: &AtomicBool,
         mut repl_keepalive: Option<(&mut PgWireClient, u64)>,
         inflight_spill_holds_target: bool,
-    ) -> Result<(bool, Vec<(String, String)>, PgRelation, Vec<String>, bool)> {
+    ) -> Result<RelationSchemaInnerOutcome> {
         validate_pg_ident(&rel.namespace, "schema")?;
         validate_pg_ident(&rel.name, "table")?;
         let key = format!("{}.{}", rel.namespace, rel.name);

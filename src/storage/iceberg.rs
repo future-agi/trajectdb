@@ -1728,7 +1728,6 @@ fn resolve_store_artifact_key(uri: &str, table_prefix: &str, location: &str) -> 
     Ok(key)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_incremental_metadata(
     existing_meta: &JsonValue,
     prev_meta_location: &str,

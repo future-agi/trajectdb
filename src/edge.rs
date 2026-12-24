@@ -37,7 +37,6 @@ use std::collections::HashMap as PoolMap;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Hash32Set(HashMap<[u8; 32], usize>);
 
-#[allow(dead_code)]
 impl Hash32Set {
     #[inline]
     pub(crate) fn new() -> Self {

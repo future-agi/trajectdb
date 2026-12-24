@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use flate2::read::GzDecoder;
 
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Int32Builder, Int64Builder, ListBuilder,
+    BinaryBuilder, BooleanBuilder, Int32Builder, ListBuilder,
     StringBuilder, UInt32Builder,
 };
 use arrow_array::{
@@ -4549,8 +4549,6 @@ struct ParsedFlightDescriptor {
 struct ParsedFlightData {
     descriptor: Option<ParsedFlightDescriptor>,
     data_header: Vec<u8>,
-    #[allow(dead_code)]
-    app_metadata: Vec<u8>,
     data_body: Vec<u8>,
 }
 
@@ -4616,36 +4614,12 @@ enum FlightCommand {
         raw_proto: Vec<u8>,
     },
     GetExportedKeys {
-        #[allow(dead_code)]
-        catalog: Option<String>,
-        #[allow(dead_code)]
-        db_schema: Option<String>,
-        #[allow(dead_code)]
-        table: String,
         raw_proto: Vec<u8>,
     },
     GetImportedKeys {
-        #[allow(dead_code)]
-        catalog: Option<String>,
-        #[allow(dead_code)]
-        db_schema: Option<String>,
-        #[allow(dead_code)]
-        table: String,
         raw_proto: Vec<u8>,
     },
     GetCrossReference {
-        #[allow(dead_code)]
-        pk_catalog: Option<String>,
-        #[allow(dead_code)]
-        pk_db_schema: Option<String>,
-        #[allow(dead_code)]
-        pk_table: String,
-        #[allow(dead_code)]
-        fk_catalog: Option<String>,
-        #[allow(dead_code)]
-        fk_db_schema: Option<String>,
-        #[allow(dead_code)]
-        fk_table: String,
         raw_proto: Vec<u8>,
     },
     RlRolloutForest {
@@ -4831,7 +4805,6 @@ fn parse_flight_data(msg: &[u8]) -> Result<ParsedFlightData> {
     let mut r = ProtoReader::new(msg);
     let mut descriptor = None;
     let mut data_header = Vec::new();
-    let mut app_metadata = Vec::new();
     let mut data_body = Vec::new();
     while let Some((field, wire)) = r.read_tag()? {
         match (field, wire) {
@@ -4845,7 +4818,7 @@ fn parse_flight_data(msg: &[u8]) -> Result<ParsedFlightData> {
                 data_header = r.read_bytes()?.to_vec();
             }
             (3, WireType::LengthDelimited) => {
-                app_metadata = r.read_bytes()?.to_vec();
+                let _ = r.read_bytes()?;
             }
             // Flight.proto defines FlightData.data_body as field 1000.
             // Also accept legacy tag 4 on DoPut for backwards compatibility.
@@ -4858,7 +4831,6 @@ fn parse_flight_data(msg: &[u8]) -> Result<ParsedFlightData> {
     Ok(ParsedFlightData {
         descriptor,
         data_header,
-        app_metadata,
         data_body,
     })
 }
@@ -5556,42 +5528,17 @@ fn parse_cmd_table_keys(data: &[u8]) -> Result<(Option<String>, Option<String>, 
     Ok((catalog, db_schema, table))
 }
 
-struct ParsedCrossReference {
-    pk_catalog: Option<String>,
-    pk_db_schema: Option<String>,
-    pk_table: String,
-    fk_catalog: Option<String>,
-    fk_db_schema: Option<String>,
-    fk_table: String,
-}
-
-fn parse_cmd_get_cross_reference(data: &[u8]) -> Result<ParsedCrossReference> {
+fn parse_cmd_get_cross_reference(data: &[u8]) -> Result<()> {
     let mut r = ProtoReader::new(data);
-    let mut pk_catalog = None;
-    let mut pk_db_schema = None;
-    let mut pk_table = String::new();
-    let mut fk_catalog = None;
-    let mut fk_db_schema = None;
-    let mut fk_table = String::new();
     while let Some((field, wire)) = r.read_tag()? {
         match (field, wire) {
-            (1, WireType::LengthDelimited) => pk_catalog = Some(r.read_string()?),
-            (2, WireType::LengthDelimited) => pk_db_schema = Some(r.read_string()?),
-            (3, WireType::LengthDelimited) => pk_table = r.read_string()?,
-            (4, WireType::LengthDelimited) => fk_catalog = Some(r.read_string()?),
-            (5, WireType::LengthDelimited) => fk_db_schema = Some(r.read_string()?),
-            (6, WireType::LengthDelimited) => fk_table = r.read_string()?,
+            (1..=6, WireType::LengthDelimited) => {
+                let _ = r.read_string()?;
+            }
             _ => r.skip(wire)?,
         }
     }
-    Ok(ParsedCrossReference {
-        pk_catalog,
-        pk_db_schema,
-        pk_table,
-        fk_catalog,
-        fk_db_schema,
-        fk_table,
-    })
+    Ok(())
 }
 
 fn parse_flight_sql_any(type_url: &str, value: &[u8]) -> Result<FlightCommand> {
@@ -5666,32 +5613,20 @@ fn parse_flight_sql_any(type_url: &str, value: &[u8]) -> Result<FlightCommand> {
             })
         }
         "arrow.flight.protocol.sql.CommandGetExportedKeys" => {
-            let (catalog, db_schema, table) = parse_cmd_table_keys(value)?;
+            let _ = parse_cmd_table_keys(value)?;
             Ok(FlightCommand::GetExportedKeys {
-                catalog,
-                db_schema,
-                table,
                 raw_proto: value.to_vec(),
             })
         }
         "arrow.flight.protocol.sql.CommandGetImportedKeys" => {
-            let (catalog, db_schema, table) = parse_cmd_table_keys(value)?;
+            let _ = parse_cmd_table_keys(value)?;
             Ok(FlightCommand::GetImportedKeys {
-                catalog,
-                db_schema,
-                table,
                 raw_proto: value.to_vec(),
             })
         }
         "arrow.flight.protocol.sql.CommandGetCrossReference" => {
-            let parsed = parse_cmd_get_cross_reference(value)?;
+            parse_cmd_get_cross_reference(value)?;
             Ok(FlightCommand::GetCrossReference {
-                pk_catalog: parsed.pk_catalog,
-                pk_db_schema: parsed.pk_db_schema,
-                pk_table: parsed.pk_table,
-                fk_catalog: parsed.fk_catalog,
-                fk_db_schema: parsed.fk_db_schema,
-                fk_table: parsed.fk_table,
                 raw_proto: value.to_vec(),
             })
         }
@@ -7998,8 +7933,25 @@ fn build_xdbc_type_info_batch(
         Field::new("interval_precision", DataType::Int32, true),
     ]));
 
-    #[allow(clippy::type_complexity)]
-    let types: &[(&str, i32, Option<i32>, Option<&str>, Option<&str>, &[&str], bool, i32, Option<bool>, bool, Option<bool>, Option<i32>, Option<i32>, i32, Option<i32>, Option<i32>)] = &[
+    type XdbcTypeSpec<'a> = (
+        &'a str,
+        i32,
+        Option<i32>,
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a [&'a str],
+        bool,
+        i32,
+        Option<bool>,
+        bool,
+        Option<bool>,
+        Option<i32>,
+        Option<i32>,
+        i32,
+        Option<i32>,
+        Option<i32>,
+    );
+    let types: &[XdbcTypeSpec<'_>] = &[
         ("VARCHAR", 12, Some(65535), Some("'"), Some("'"), &["length"], true, 3, None, false, None, None, None, 12, None, None),
         ("BOOLEAN", 16, Some(1), None, None, &[], false, 2, None, false, Some(false), None, None, 16, None, None),
         ("BIT", -7, Some(1), None, None, &[], false, 2, None, false, Some(false), None, None, -7, None, None),
@@ -8254,8 +8206,6 @@ fn build_foreign_keys_empty_batch() -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
 enum SqlInfoVal {
     Str(&'static str),
     Bool(bool),
-    #[allow(dead_code)]
-    BigInt(i64),
     Int32(i32),
     StrList(&'static [&'static str]),
 }
@@ -8374,12 +8324,10 @@ fn build_sql_info_batch(
 
     let mut str_b = StringBuilder::new();
     let mut bool_b = BooleanBuilder::new();
-    let mut i64_b = Int64Builder::new();
     let mut i32_b = Int32Builder::new();
     let mut list_b = ListBuilder::new(StringBuilder::new());
     let mut str_n = 0i32;
     let mut bool_n = 0i32;
-    let mut i64_n = 0i32;
     let mut i32_n = 0i32;
     let mut list_n = 0i32;
 
@@ -8400,12 +8348,6 @@ fn build_sql_info_batch(
                 offsets.push(bool_n);
                 bool_b.append_value(v);
                 bool_n += 1;
-            }
-            SqlInfoVal::BigInt(v) => {
-                type_ids.push(2);
-                offsets.push(i64_n);
-                i64_b.append_value(v);
-                i64_n += 1;
             }
             SqlInfoVal::Int32(v) => {
                 type_ids.push(3);
@@ -8432,7 +8374,7 @@ fn build_sql_info_batch(
     let children: Vec<ArrayRef> = vec![
         Arc::new(str_b.finish()),
         Arc::new(bool_b.finish()),
-        Arc::new(i64_b.finish()),
+        arrow_array::new_empty_array(&DataType::Int64),
         Arc::new(i32_b.finish()),
         Arc::new(list_b.finish()),
         arrow_array::new_empty_array(&map_dt),
@@ -9543,34 +9485,16 @@ fn decode_flight_ticket_with_nonce(
                 }
             }
             TICKET_KIND_EXPORTED_KEYS => {
-                let (catalog, db_schema, table) = parse_cmd_table_keys(&payload)?;
-                FlightCommand::GetExportedKeys {
-                    catalog,
-                    db_schema,
-                    table,
-                    raw_proto: payload,
-                }
+                let _ = parse_cmd_table_keys(&payload)?;
+                FlightCommand::GetExportedKeys { raw_proto: payload }
             }
             TICKET_KIND_IMPORTED_KEYS => {
-                let (catalog, db_schema, table) = parse_cmd_table_keys(&payload)?;
-                FlightCommand::GetImportedKeys {
-                    catalog,
-                    db_schema,
-                    table,
-                    raw_proto: payload,
-                }
+                let _ = parse_cmd_table_keys(&payload)?;
+                FlightCommand::GetImportedKeys { raw_proto: payload }
             }
             TICKET_KIND_CROSS_REFERENCE => {
-                let parsed = parse_cmd_get_cross_reference(&payload)?;
-                FlightCommand::GetCrossReference {
-                    pk_catalog: parsed.pk_catalog,
-                    pk_db_schema: parsed.pk_db_schema,
-                    pk_table: parsed.pk_table,
-                    fk_catalog: parsed.fk_catalog,
-                    fk_db_schema: parsed.fk_db_schema,
-                    fk_table: parsed.fk_table,
-                    raw_proto: payload,
-                }
+                parse_cmd_get_cross_reference(&payload)?;
+                FlightCommand::GetCrossReference { raw_proto: payload }
             }
             TICKET_KIND_RL_ROLLOUT_FOREST => {
                 let spec = String::from_utf8(payload).map_err(|_| {

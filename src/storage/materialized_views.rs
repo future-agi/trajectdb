@@ -45,6 +45,9 @@ use crate::storage::custom_tables::{
     quarantine_corrupt_file, remove_file_if_exists, validate_identifier, CustomRow,
 };
 
+#[cfg(test)]
+pub(crate) type CustomMvCursorState = (Option<u64>, Vec<(u64, u64)>);
+
 const MV_STATE_MAGIC: &[u8; 4] = b"TMVS";
 const MV_STATE_VERSION_V1: u32 = 1;
 const MV_STATE_VERSION_V2: u32 = 2;
@@ -8485,8 +8488,7 @@ impl MaterializedViewCatalog {
 
     /// Inspect `(applied_custom_seq, applied_custom_ranges)` for a named MV (test & diagnostics helper).
     #[cfg(test)]
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn custom_mv_cursor_state(&self, mv_name: &str) -> Option<(Option<u64>, Vec<(u64, u64)>)> {
+    pub(crate) fn custom_mv_cursor_state(&self, mv_name: &str) -> Option<CustomMvCursorState> {
         let guard = self.mvs.read().ok()?;
         let key = find_mv_key(&guard, mv_name)?;
         let mv = guard.views.get(&key)?;

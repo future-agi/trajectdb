@@ -67,6 +67,13 @@ use crate::server::http::{
 mod automatic;
 use automatic::AutomaticSplit;
 
+type ReadRingExclusionsGuard<'a> = (
+    EpochInFlightGuard<'a>,
+    Vec<(u32, Vec<String>)>,
+    HashMap<u32, String>,
+);
+type ReadRingExclusionsSnapshot = (Vec<(u32, Vec<String>)>, HashMap<u32, String>);
+
 const MAX_KEEPALIVE_REQUESTS: usize = 1000;
 const SHARD_POOL_IDLE_TTL: Duration = Duration::from_secs(10);
 const MAX_FANOUT_WORKERS: usize = 32;
@@ -1938,18 +1945,10 @@ impl CoordinatorState {
 
     /// Register an in-flight scatter-gather read at the current `route_epoch` AND atomically
     /// snapshot the read shard list plus per-shard `X-TrajectDB-Exclude-Migrated-To` headers.
-    #[allow(clippy::type_complexity)]
     fn enter_read_ring_and_exclusions(
         &self,
         pinned_tid: Option<&str>,
-    ) -> std::result::Result<
-        (
-            EpochInFlightGuard<'_>,
-            Vec<(u32, Vec<String>)>,
-            HashMap<u32, String>,
-        ),
-        (u16, String),
-    > {
+    ) -> std::result::Result<ReadRingExclusionsGuard<'_>, (u16, String)> {
         let ep_guard = self
             .route_epoch
             .read()
@@ -1976,11 +1975,10 @@ impl CoordinatorState {
     /// -> `ring.read()`, matching cutover's `active_migration.write()` -> `ring.write()`) so single-
     /// coordinator queries straddling cutover or spanning multiple `prune_source: false` rebalances
     /// exclude migrated keys consistently.
-    #[allow(clippy::type_complexity)]
     fn snapshot_read_ring_and_exclusions(
         &self,
         pinned_tid: Option<&str>,
-    ) -> std::result::Result<(Vec<(u32, Vec<String>)>, HashMap<u32, String>), (u16, String)> {
+    ) -> std::result::Result<ReadRingExclusionsSnapshot, (u16, String)> {
         let ret_g = self
             .retained_exclusions
             .read()
@@ -13975,7 +13973,7 @@ impl ShardRows {
 struct ShardQueryPayload {
     columns: Vec<String>,
     rows: ShardRows,
-    #[allow(dead_code)]
+    #[cfg(test)]
     elapsed_ms: f64,
     segments_scanned: i64,
     segments_pruned: i64,
@@ -14353,9 +14351,12 @@ fn decode_tdbr_with_opts(
             bytes.len()
         ));
     }
+    #[cfg(not(test))]
+    let _ = elapsed_ms;
     Ok(ShardQueryPayload {
         columns,
         rows,
+        #[cfg(test)]
         elapsed_ms,
         segments_scanned: segments_scanned.min(i64::MAX as u64) as i64,
         segments_pruned: segments_pruned.min(i64::MAX as u64) as i64,
@@ -14451,6 +14452,8 @@ fn decode_shard_query_response_raw(
         let (columns, elapsed_ms, segments_scanned, segments_pruned, rows_offset, num_cols, num_rows) =
             validate_tdbr_header_only(&rbody, max_bytes).map_err(|e| (502, e))?;
         if num_cols == exp_cols {
+            #[cfg(not(test))]
+            let _ = elapsed_ms;
             return Ok(ShardQueryPayload {
                 columns,
                 rows: ShardRows::RawTdbr(RawTdbrFrame {
@@ -14458,6 +14461,7 @@ fn decode_shard_query_response_raw(
                     rows_offset,
                     num_rows,
                 }),
+                #[cfg(test)]
                 elapsed_ms,
                 segments_scanned,
                 segments_pruned,
@@ -14612,9 +14616,12 @@ fn decode_shard_query_response_opts(
     } else {
         ShardRows::Json(pos_rows)
     };
+    #[cfg(not(test))]
+    let _ = elapsed_ms;
     Ok(ShardQueryPayload {
         columns,
         rows,
+        #[cfg(test)]
         elapsed_ms,
         segments_scanned,
         segments_pruned,
@@ -27157,12 +27164,12 @@ fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
 ///
 /// Preserves ClickHouse `LIMIT <n> BY <exprs>` when followed by an outer `LIMIT`/`OFFSET` so
 /// per-key limiting stays intact while only the outer pagination clause is rewritten.
-#[allow(dead_code)]
+#[cfg(test)]
 fn strip_trailing_limit_offset(sql: &str) -> String {
     strip_trailing_limit_offset_with_dialect(sql, crate::query::lexer::SqlDialect::Standard)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn strip_trailing_limit_offset_with_dialect(
     sql: &str,
     dialect: crate::query::lexer::SqlDialect,
@@ -27299,7 +27306,7 @@ fn strip_trailing_limit_offset_opts(
 /// Strip top-level trailing `ORDER BY ...`, `LIMIT ...`, and/or `OFFSET ...` clauses (ignoring
 /// quoted literals, SQL comments, and nested parentheses) for non-colocated multi-shard grouped
 /// queries so shards NEVER waste CPU sorting partial groups that the Coordinator merges and sorts!
-#[allow(dead_code)]
+#[cfg(test)]
 fn strip_trailing_order_limit_offset(sql: &str) -> String {
     strip_trailing_order_limit_offset_with_dialect(sql, crate::query::lexer::SqlDialect::Standard)
 }
@@ -29185,11 +29192,6 @@ fn format_expr_with_mode(
 /// Inject hidden trailing `SELECT` projections right before the top-level `FROM` keyword
 /// (ignoring quoted literals and parenthesized subqueries) for global Top-K sorting on
 /// non-projected `ORDER BY` columns.
-#[allow(dead_code)]
-fn inject_extra_select_items(sql: &str, extras: &[String]) -> Option<String> {
-    inject_extra_select_items_with_dialect(sql, extras, crate::query::lexer::SqlDialect::Standard)
-}
-
 fn inject_extra_select_items_with_dialect(
     sql: &str,
     extras: &[String],

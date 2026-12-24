@@ -110,20 +110,18 @@ pub fn simd_min_max_f64(data: &[f64]) -> (f64, f64) {
     if data.is_empty() {
         return (f64::INFINITY, f64::NEG_INFINITY);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
+        unsafe { min_max_f64_neon(data) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support verified at runtime via `is_x86_feature_detected!`.
             return unsafe { min_max_f64_avx2(data) };
         }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on all AArch64 targets.
-        return unsafe { min_max_f64_neon(data) };
-    }
-    #[allow(unreachable_code)]
-    {
         let mut mn = f64::INFINITY;
         let mut mx = f64::NEG_INFINITY;
         for &v in data {
@@ -357,20 +355,18 @@ pub fn simd_agg_u64_masked(data: &[u64], mask: &[u64]) -> (u64, u64, u64, u64) {
 #[inline]
 pub fn simd_dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
+        unsafe { dot_f32_neon(&a[..n], &b[..n]) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support verified at runtime via `is_x86_feature_detected!`.
             return unsafe { dot_f32_avx2(&a[..n], &b[..n]) };
         }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on all AArch64 targets.
-        return unsafe { dot_f32_neon(&a[..n], &b[..n]) };
-    }
-    #[allow(unreachable_code)]
-    {
         let mut s = 0.0f32;
         for i in 0..n {
             s += a[i] * b[i];
@@ -441,20 +437,21 @@ pub fn simd_sq8_distance(query: &[f32], codes: &[u8], min: f32, scale: f32, metr
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is mandatory on all AArch64 targets.
-        return unsafe { sq8_distance_neon(&query[..n], &codes[..n], min, scale, metric) };
+        unsafe { sq8_distance_neon(&query[..n], &codes[..n], min, scale, metric) }
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_arch = "aarch64"))]
     {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support verified at runtime via `is_x86_feature_detected!`.
             return unsafe { sq8_distance_avx2(&query[..n], &codes[..n], min, scale, metric) };
         }
+        sq8_distance_scalar(&query[..n], &codes[..n], min, scale, metric)
     }
-    #[allow(unreachable_code)]
-    sq8_distance_scalar(&query[..n], &codes[..n], min, scale, metric)
 }
 
 #[inline]
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn sq8_distance_scalar(query: &[f32], codes: &[u8], min: f32, scale: f32, metric: u8) -> f32 {
     match metric {
         0 => {

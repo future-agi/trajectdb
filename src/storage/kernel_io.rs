@@ -311,7 +311,6 @@ impl Drop for MmapRegion {
 /// - **Linux:** `fallocate(FALLOC_FL_KEEP_SIZE)` pre-allocates contiguous NVMe extents without
 ///   mutating logical file size (avoids ext4/XFS extent-tree journaling locks on every append!).
 /// - **macOS:** optional `F_NOCACHE` bypasses the Unified Buffer Cache when `direct_io` is enabled.
-#[allow(unused_variables)]
 pub fn hint_wal_file(file: &File, prealloc_bytes: u64, direct_io: bool) {
     #[cfg(target_os = "linux")]
     {
@@ -332,6 +331,7 @@ pub fn hint_wal_file(file: &File, prealloc_bytes: u64, direct_io: bool) {
             }
         }
     }
+    let _ = (file, prealloc_bytes, direct_io);
 }
 
 /// True on targets where [`hint_column_range_willneed`] issues a real read-ahead hint
@@ -344,7 +344,6 @@ pub const fn willneed_supported() -> bool {
 
 /// Advise the OS kernel to asynchronously prefetch a specific column byte range `[offset, offset+len)`
 /// into page cache (pipelining multi-segment cold NVMe/Hyperdisk I/O without loading unprojected columns!).
-#[allow(unused_variables)]
 pub fn hint_column_range_willneed(file: &File, offset: u64, len: u64) {
     // Other targets have no range read-ahead hint, so there is nothing to do there.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -380,10 +379,10 @@ pub fn hint_column_range_willneed(file: &File, offset: u64, len: u64) {
             let _ = sys::fcntl(file.as_raw_fd(), F_RDADVISE, &adv as *const Radvisory);
         }
     }
+    let _ = (file, offset, len);
 }
 
 /// Hint OS kernel that a freshly written immutable `.tseg` segment should be read-ahead friendly.
-#[allow(unused_variables)]
 pub fn hint_segment_read(file: &File) {
     #[cfg(target_os = "linux")]
     // SAFETY: `file` holds a live open fd; `posix_fadvise` over `[0, EOF)` is an advisory hint.
@@ -396,17 +395,18 @@ pub fn hint_segment_read(file: &File) {
     unsafe {
         let _ = sys::fcntl(file.as_raw_fd(), sys::F_RDAHEAD, 1);
     }
+    let _ = file;
 }
 
 /// Advise Linux kernel to drop cold/archived WAL or cold-segment pages from OS page cache so
 /// hot analytical segments stay resident in RAM.
-#[allow(unused_variables)]
 pub fn hint_drop_page_cache(file: &File) {
     #[cfg(target_os = "linux")]
     // SAFETY: `file` holds a live open fd; `POSIX_FADV_DONTNEED` is a safe page-cache eviction hint.
     unsafe {
         let _ = sys::posix_fadvise(file.as_raw_fd(), 0, 0, sys::POSIX_FADV_DONTNEED);
     }
+    let _ = file;
 }
 
 // ── Kernel Socket Tuning (`SO_REUSEPORT`, `TCP_QUICKACK`, `TCP_NODELAY`) ─────────────────────────

@@ -33196,7 +33196,6 @@ fn pair_copart_segments(
 /// Aggregation (`TPC-H Q04`!): when `outer` and `inner` are zone-map co-partitioned on the
 /// correlated equi-key, executes each `(outer[i], inner[i])` shard in parallel with a tiny L1
 /// `BitsetInt` + Wave L1's `DictRankMap` + ZERO second scan of `outer` + ZERO atomics!
-#[allow(clippy::too_many_arguments)]
 fn try_execute_copart_exists_agg(
     db: &TrajectDb,
     stmt: &SelectStmt,
@@ -33663,7 +33662,6 @@ fn try_execute_copart_exists_agg(
 /// when `fact` (`lineitem`) and `copart_dim` (`orders`) are zone-map disjoint co-partitioned on
 /// `k = pk`, executes ALL `P` shards in parallel in ONE SINGLE L2-resident pass over `fact[i]`
 /// with L1 `BitsetInt(copart_dim[i])` + 1-cycle `DictRankMap` + ZERO global hash maps!
-#[allow(clippy::too_many_arguments)]
 fn try_execute_copart_self_antimatch_agg(
     db: &TrajectDb,
     stmt: &SelectStmt,
@@ -34972,7 +34970,6 @@ fn try_execute_copart_self_antimatch_agg(
 /// fact.fk = dim.pk AND dim_preds AND fact.x <op> scale * (SELECT AVG|SUM|MIN|MAX(fact2.x)
 /// FROM fact fact2 WHERE fact2.fk = dim.pk)` in ONE single `BitsetInt`-filtered parallel scan of
 /// `fact` instead of scanning `fact` twice!
-#[allow(clippy::too_many_arguments)]
 fn try_execute_fused_self_corr_scalar_agg(
     db: &TrajectDb,
     stmt: &SelectStmt,
@@ -51411,7 +51408,6 @@ fn is_json_nan(v: &JsonValue) -> bool {
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn compare_sql_pred(
     lv: &JsonValue,
     rv: &JsonValue,
@@ -51477,7 +51473,6 @@ fn compare_sql_pred(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn compare_sql(
     lv: &JsonValue,
     rv: &JsonValue,
@@ -64937,7 +64932,6 @@ fn collect_order_limit_by_projected_names(
     Some(needed)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_projection_with_source_scratch(
     stmt: &SelectStmt,
     default_cols: &[String],
@@ -75016,7 +75010,6 @@ fn try_custom_table_fast_agg(
     // Rewrite post-aggregation derived projection expressions (e.g. `min(fromUnixTimestamp64Micro(col))`,
     // `date_diff('milliseconds', min(fromUnixTimestamp64Micro(col)), max(fromUnixTimestamp64Micro(col)))`)
     // into synthetic `__fg_i` / `__fa_j` references while unwrapping monotone `MIN/MAX(FROMUNIXTIMESTAMP64MICRO(col))`!
-    #[allow(clippy::too_many_arguments)]
     fn rewrite_fast_proj_expr(
         expr: &Expr,
         parse_group_key: &impl Fn(&Expr) -> Option<CustomGroupKey>,
@@ -75218,7 +75211,6 @@ fn try_custom_table_fast_agg(
     // Optional post-aggregation `HAVING` rewrite (ClickBench `Q27`, `Q28`!).
     // Rewrites group keys, output aliases, and aggregate calls into synthetic `__fg_i`/`__fa_j`
     // column references evaluated over aggregated group rows BEFORE `ORDER BY` + `LIMIT`!
-    #[allow(clippy::too_many_arguments)]
     fn rewrite_fast_having(
         expr: &Expr,
         parse_group_key: &impl Fn(&Expr) -> Option<CustomGroupKey>,
@@ -76413,7 +76405,6 @@ fn try_custom_table_fast_agg(
 /// Zero-`RowMap` `.ctseg` fast path for single-table `GROUP BY SUBSTRING(str_col, start, len)`
 /// with `COUNT(*)`, `COUNT(col)`, `SUM(num_col)`, `AVG(num_col)` (e.g. TPC-H `Q22` outer query!).
 /// Streams filtered `.ctseg` tiles in parallel via `scan_segment_tiles_for_join` with ZERO `RowMap`s.
-#[allow(clippy::too_many_arguments)]
 fn try_execute_ctseg_substr_group_agg(
     db: &TrajectDb,
     table: &str,
@@ -88221,7 +88212,6 @@ fn try_execute_vectorized_ctseg_join_agg(
 
     // 4. Compile boolean & numeric expression helpers.
     type ResolveQualFn<'a> = &'a dyn Fn(&str) -> Option<(usize, String, u8)>;
-    #[allow(clippy::too_many_arguments)]
     fn compile_vj_bool(
         expr: &Expr,
         ctx_extras: Option<&EvalContextExtras>,
@@ -88607,7 +88597,6 @@ fn try_execute_vectorized_ctseg_join_agg(
 
     let exact_int_agg = !join_exact_int_agg_legacy();
 
-    #[allow(clippy::too_many_arguments)]
     fn compile_vj_int(
         expr: &Expr,
         ctx_extras: Option<&EvalContextExtras>,
@@ -116925,7 +116914,6 @@ fn compact_span_row_for_join_cols(
 ///
 /// Uses `col_parent_span_ids` directly when present (~1.5 ms for 250k spans, zero span struct
 /// allocation!) and eliminates 750k+ `BTreeMap` allocations + duplicate right-side segment scans.
-#[allow(clippy::too_many_arguments)]
 fn try_fast_span_self_join_agg(
     stmt: &SelectStmt,
     matching_segs: &[Arc<ColumnarSegment>],
@@ -118632,7 +118620,6 @@ fn try_fast_span_self_join_agg(
 /// P0-5: Fast SIMD-filtered, minimal-projection left-side scan for `FROM spans AS <alias> JOIN ...`
 /// so self-joins (`spans c INNER JOIN spans p`) and `spans JOIN scores` NEVER decode 221k full `Span`
 /// structs into RAM!
-#[allow(clippy::too_many_arguments)]
 fn try_scan_spans_left_for_join(
     stmt: &SelectStmt,
     matching_segs: &[Arc<ColumnarSegment>],
@@ -129293,7 +129280,6 @@ fn exact_vector_distance(emb: &[f32], qvec: &[f32], metric: VectorDistanceOp) ->
 /// BM25 corpus statistics per tenant when RLS is active, honors LWW tombstones/updates, and
 /// computes exact `fuse_hybrid_rrf` scores!
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn try_execute_cbo_hybrid_search(
     db: &TrajectDb,
     stmt: &SelectStmt,

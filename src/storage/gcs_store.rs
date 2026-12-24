@@ -1260,7 +1260,6 @@ impl GcsHttpInner {
         Err(last_err)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn fetch_whole_object_validated(
         &self,
         clean: &str,

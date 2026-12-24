@@ -1261,7 +1261,6 @@ impl ManifestCatalog {
     /// Same as [`Self::replace_segments_cas`], accepting optional hydrated [`SegmentCatalogInput`]
     /// descriptors for rewritten segments and atomically updating `CatalogV3` (retiring removed
     /// `.tseg` keys and adding rewritten `.tseg` keys with a fresh random commit nonce!).
-    #[allow(clippy::too_many_arguments)]
     pub fn replace_segments_cas_with_catalog_v3(
         &self,
         writer_id_override: Option<&str>,
@@ -3549,12 +3548,14 @@ where
             for chunk in spans.chunks(MAX_SPANS_PER_COMPACTED_SEG) {
                 let segs = ColumnarSegment::write_bounded_segments(
                     &out_dir,
-                    min_lsn,
-                    max_lsn,
                     chunk,
-                    key_ring.clone(),
-                    merkle_handle,
-                    compression_profile,
+                    crate::storage::columnar_seg::BoundedSegmentWriteOptions {
+                        min_lsn,
+                        max_lsn,
+                        key_ring: key_ring.clone(),
+                        merkle_handle,
+                        profile: compression_profile,
+                    },
                     || Ok(Some(columnar.reserve_offlock_flush_slot())),
                 )?;
                 for new_seg in segs {
@@ -3848,7 +3849,6 @@ fn compact_span_tenant_tuple(s: &Span) -> (&str, &str, &str, &str) {
 /// `reserve_slot` is invoked briefly only when allocating a new `(segment_id, allow_mmap)` slot
 /// for each output segment, allowing callers (such as `engine.rs`) to perform all reading, LWW
 /// deduplication, sorting, compression, and disk writes without blocking concurrent readers!
-#[allow(clippy::too_many_arguments)]
 pub fn build_tenant_repack_offlock<F>(
     selected: &[Arc<ColumnarSegment>],
     total_store_segments: usize,
@@ -4269,13 +4269,16 @@ where
                 let (new_seg, order) = ColumnarSegment::write_with_options_handle_returning_order(
                     output_dir,
                     seg_id,
-                    min_lsn,
-                    max_lsn,
                     &chunk_spans,
-                    key_ring.clone(),
-                    merkle_handle,
-                    allow_mmap,
-                    compression_profile,
+                    crate::storage::columnar_seg::SegmentWriteOptions {
+                        min_lsn,
+                        max_lsn,
+                        key_ring: key_ring.clone(),
+                        merkle_handle,
+                        allow_mmap,
+                        build_fst: true,
+                        profile: compression_profile,
+                    },
                 )?;
                 let aligned_sources: Vec<(u64, u32)> =
                     order.into_iter().map(|i| chunk_sources[i]).collect();

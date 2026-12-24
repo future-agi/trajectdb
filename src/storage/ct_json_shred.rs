@@ -933,7 +933,9 @@ fn extract_ast_obj_shredded(
 
 /// Encode a declared `CustomColType::Json` column as a residual parent block + up to 64 promoted
 /// first-class typed `.ctseg` sub-column blocks + 0-byte residual Bloom metadata entry.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) type ShreddedEncodedColumns = Vec<(CtsegColEntry, Vec<u8>)>;
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_shredded_json_col_from_values(
     schema: &CustomTableSchema,
     seg_id: u64,
@@ -943,7 +945,7 @@ pub(super) fn encode_shredded_json_col_from_values(
     key_ring: Option<&KeyRing>,
     profile: CompressionProfile,
     used_col_ids: &mut HashSet<u32>,
-) -> Result<Option<Vec<(CtsegColEntry, Vec<u8>)>>> {
+) -> Result<Option<ShreddedEncodedColumns>> {
     let n = vals.len();
     if n == 0 || !vals.iter().any(|v| matches!(v, JsonValue::Object(_))) {
         return Ok(None);
@@ -2592,15 +2594,16 @@ impl CustomTableStore {
 /// - Returns `None` if any declared or virtual column cannot be served through the columnar fast
 ///   path (e.g., memtable non-empty for virtual col, type/overflow conflict, schema evolution,
 ///   or residual Bloom hit).
-#[allow(clippy::type_complexity)]
-pub(super) fn resolve_fast_agg_schema_and_cols(
-    state: &TableState,
-    all_check_names: &[&str],
-) -> Option<(
+pub(super) type FastAggSchemaAndCols = (
     Option<CustomTableSchema>,
     CtFastHashMap<String, usize>,
     HashSet<String>,
-)> {
+);
+
+pub(super) fn resolve_fast_agg_schema_and_cols(
+    state: &TableState,
+    all_check_names: &[&str],
+) -> Option<FastAggSchemaAndCols> {
     let has_virtual = all_check_names
         .iter()
         .any(|n| n.starts_with(VIRTUAL_JSHRED_COL_PREFIX));

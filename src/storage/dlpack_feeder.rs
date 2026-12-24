@@ -830,10 +830,22 @@ impl std::fmt::Debug for AlignedTensorBuffer {
 }
 
 /// Backing memory owner held alive inside `DLManagedTensor.manager_ctx`.
-#[allow(dead_code)] // Inner Arcs are held for RAII Drop ownership (memory / ring slot lifetime).
 enum TensorBacking {
     Aligned(Arc<AlignedTensorBuffer>),
     ShmSlot(Arc<ShmSlotLease>),
+}
+
+impl Drop for TensorBacking {
+    fn drop(&mut self) {
+        match self {
+            Self::Aligned(buf) => {
+                let _ = buf.as_ptr();
+            }
+            Self::ShmSlot(lease) => {
+                let _ = Arc::strong_count(lease);
+            }
+        }
+    }
 }
 
 /// Heap-allocated context pointed to by `DLManagedTensor.manager_ctx`.
@@ -2227,6 +2239,34 @@ pub struct ShmTensorProducer {
     closed: bool,
 }
 
+/// Partition/epoch metadata and enqueue timeout for [`ShmTensorProducer::push_tensor_bytes`].
+#[derive(Debug, Clone, Copy)]
+pub struct TensorPushMeta {
+    pub epoch: u32,
+    pub rank: u32,
+    pub world_size: u32,
+    pub timeout: Duration,
+}
+
+/// Expected stream identity fields validated by [`GrpoTrajectoryFeeder::resume_rank_batches_from_token_checked`].
+#[derive(Debug, Clone, Copy)]
+pub struct ExpectedCursorIdentity<'a> {
+    pub tenant: &'a str,
+    pub epoch: u64,
+    pub rank: u32,
+    pub world_size: u32,
+    pub seed: u64,
+}
+
+/// Rank/epoch shard coordinates for [`GrpoTrajectoryFeeder::stream_rank_to_ring`].
+#[derive(Debug, Clone, Copy)]
+pub struct RankStreamSpec {
+    pub rank: u32,
+    pub world_size: u32,
+    pub epoch: u64,
+    pub seed: u64,
+}
+
 impl ShmTensorProducer {
     /// Create a new `ShmTensorRing` at `path` and return its producer handle.
     pub fn create(path: impl AsRef<Path>, config: ShmRingConfig) -> Result<Self> {
@@ -2292,17 +2332,19 @@ impl ShmTensorProducer {
     }
 
     /// Write raw tensor bytes directly into the next `mmap` slot with ZERO intermediate heap copy.
-    #[allow(clippy::too_many_arguments)]
     pub fn push_tensor_bytes(
         &mut self,
         dtype: DLDataType,
         shape: &[i64],
         data: &[u8],
-        epoch: u32,
-        rank: u32,
-        world_size: u32,
-        timeout: Duration,
+        meta: TensorPushMeta,
     ) -> Result<u64> {
+        let TensorPushMeta {
+            epoch,
+            rank,
+            world_size,
+            timeout,
+        } = meta;
         let layout = validate_tensor_layout(dtype, shape, None, 0, data.len())?;
         let byte_len = layout.byte_len as usize;
         if byte_len > self.region.max_payload_bytes() {
@@ -2405,10 +2447,12 @@ impl ShmTensorProducer {
             DLDataType::f32(),
             &[rows as i64, cols as i64],
             raw,
-            epoch,
-            rank,
-            1,
-            timeout,
+            TensorPushMeta {
+                epoch,
+                rank,
+                world_size: 1,
+                timeout,
+            },
         )
     }
 
@@ -2439,10 +2483,12 @@ impl ShmTensorProducer {
             DLDataType::i64(),
             &[rows as i64, cols as i64],
             raw,
-            epoch,
-            rank,
-            1,
-            timeout,
+            TensorPushMeta {
+                epoch,
+                rank,
+                world_size: 1,
+                timeout,
+            },
         )
     }
 
@@ -2462,7 +2508,17 @@ impl ShmTensorProducer {
                     .map_err(|_| DbError::InvalidArgument(format!("dim {d} exceeds i64::MAX")))
             })
             .collect::<Result<Vec<_>>>()?;
-        self.push_tensor_bytes(DLDataType::u8(), &shape_i64, data, epoch, rank, 1, timeout)
+        self.push_tensor_bytes(
+            DLDataType::u8(),
+            &shape_i64,
+            data,
+            TensorPushMeta {
+                epoch,
+                rank,
+                world_size: 1,
+                timeout,
+            },
+        )
     }
 
     /// Write multiple named 64-byte aligned tensors atomically into ONE `mmap` ring slot.
@@ -6489,16 +6545,11 @@ impl GrpoStreamSampler {
     }
 
     /// Decode a `TDBCUR01` token and resume with strict `(tenant, epoch, rank, world_size, seed)` validation.
-    #[allow(clippy::too_many_arguments)]
     pub fn resume_rank_batches_from_token_checked(
         &self,
         config: &GrpoSamplerConfig,
         cursor_token: &str,
-        expected_tenant: &str,
-        expected_epoch: u64,
-        expected_rank: u32,
-        expected_world_size: u32,
-        expected_seed: u64,
+        expected: ExpectedCursorIdentity<'_>,
     ) -> Result<(Vec<GrpoMicroBatch>, GrpoSamplingStats)> {
         let cursor = DistributedStreamCursor::decode_token(
             cursor_token,
@@ -6507,27 +6558,24 @@ impl GrpoStreamSampler {
         self.resume_rank_batches_checked(
             config,
             &cursor,
-            expected_tenant,
-            expected_epoch,
-            expected_rank,
-            expected_world_size,
-            expected_seed,
+            expected.tenant,
+            expected.epoch,
+            expected.rank,
+            expected.world_size,
+            expected.seed,
         )
     }
 
     /// Stream all GRPO micro-batches for a rank directly into a zero-copy `ShmTensorRing` (`TDBSHM01`).
-    #[allow(clippy::too_many_arguments)]
     pub fn stream_rank_to_ring(
         &self,
         config: &GrpoSamplerConfig,
-        rank: u32,
-        world_size: u32,
-        epoch: u64,
-        seed: u64,
+        spec: RankStreamSpec,
         producer: &mut ShmTensorProducer,
         timeout: Duration,
     ) -> Result<usize> {
-        let (batches, _) = self.sample_rank_batches(config, rank, world_size, epoch, seed)?;
+        let (batches, _) =
+            self.sample_rank_batches(config, spec.rank, spec.world_size, spec.epoch, spec.seed)?;
         for batch in &batches {
             producer.push_grpo_batch(batch, timeout)?;
         }
@@ -6755,7 +6803,6 @@ pub fn next_dlpack_stream_frame_len(header_bytes: &[u8]) -> Result<usize> {
 }
 
 /// Encode named tensors into a 64-byte aligned, CRC32C-authenticated `TDBDL1` streaming wire frame.
-#[allow(clippy::too_many_arguments)]
 pub fn encode_dlpack_stream_frame(
     tensors: &[NamedTensorRef<'_>],
     epoch: u32,

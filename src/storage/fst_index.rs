@@ -2458,17 +2458,19 @@ impl SegmentFstIndex {
     /// parallel round. When `allow_word_shortcut` is true, a namespace has zero overflow rows,
     /// and `rarest_trigram.doc_freq == word_meta.doc_freq`, skips fetching all trigram postings
     /// for that namespace and reuses the exact-word posting list directly (100% set equality).
-    #[allow(clippy::too_many_arguments)]
     fn fetch_trigram_groups_and_words(
         &self,
         tri_groups: &[&[Option<DictTermMeta>]],
         word_metas: &[Option<DictTermMeta>],
         ns_overflow_empty: &[bool],
-        allow_word_shortcut: bool,
-        include_verified_words: bool,
-        all_dense_any: bool,
+        flags: TrigramFetchFlags,
         stats: &mut RangeReadStats,
     ) -> Result<(Vec<u32>, Vec<u32>)> {
+        let TrigramFetchFlags {
+            allow_word_shortcut,
+            include_verified_words,
+            all_dense_any,
+        } = flags;
         enum GroupPlan {
             Empty,
             Trigrams(usize, usize),
@@ -2935,7 +2937,6 @@ impl SegmentFstIndex {
     /// merges BOTH Core and Attr Stage-1 probes into ONE `lookup_dict_metas_backing` call
     /// (1 round-trip instead of 2 sequential round-trips on Cold S3/GCS!), and on local SSD
     /// defers `NS_CORE_WORD`/`NS_ATTR_WORD` lookups until a namespace's trigram probes all hit!
-    #[allow(clippy::type_complexity)]
     fn resolve_all_text_two_stage(
         &self,
         core_terms: &[Vec<u8>],
@@ -2943,10 +2944,7 @@ impl SegmentFstIndex {
         core_wt: Option<&Vec<u8>>,
         attr_wt: Option<&Vec<u8>>,
         stats: &mut RangeReadStats,
-    ) -> Result<(
-        (Vec<Option<DictTermMeta>>, Option<DictTermMeta>),
-        (Vec<Option<DictTermMeta>>, Option<DictTermMeta>),
-    )> {
+    ) -> Result<TwoStageTextResolution> {
         let is_remote = self.is_remote();
         let probe_k = if is_remote { 3 } else { 2 };
         let plan_probes = |terms: &[Vec<u8>]| -> Vec<usize> {
@@ -3329,12 +3327,11 @@ impl SegmentFstIndex {
     /// 100% mathematically sound substring candidate lookup returning `(exact_trigram_rows, overflow_rows)`
     /// separately so unordered `LIMIT K` queries can scan exact trigram hits FIRST before ever hydrating
     /// multi-MB overflow spans!
-    #[allow(clippy::type_complexity)]
     pub fn search_substring_rows_partitioned(
         &self,
         needle: &str,
         scope: FstQueryScope,
-    ) -> Result<(Option<(Vec<u32>, Vec<u32>)>, RangeReadStats)> {
+    ) -> Result<SubstringPartitionedRows> {
         let mut stats = RangeReadStats::default();
         if self.header.version < TIX_VERSION
             && (!needle.is_ascii()
@@ -3413,9 +3410,11 @@ impl SegmentFstIndex {
                         &[&tri_metas],
                         &[word_meta],
                         &[core_ov_empty],
-                        wt.is_some(),
-                        false,
-                        false,
+                        TrigramFetchFlags {
+                            allow_word_shortcut: wt.is_some(),
+                            include_verified_words: false,
+                            all_dense_any: false,
+                        },
                         &mut stats,
                     )?
                     .0
@@ -3436,9 +3435,11 @@ impl SegmentFstIndex {
                         &[&tri_metas],
                         &[word_meta],
                         &[attr_ov_empty],
-                        wt.is_some(),
-                        false,
-                        false,
+                        TrigramFetchFlags {
+                            allow_word_shortcut: wt.is_some(),
+                            include_verified_words: false,
+                            all_dense_any: false,
+                        },
                         &mut stats,
                     )?
                     .0
@@ -3471,9 +3472,11 @@ impl SegmentFstIndex {
                         &[&core_metas, &attr_metas],
                         &[core_wm, attr_wm],
                         &[core_ov_empty, attr_ov_empty],
-                        exact_word_low.is_some(),
-                        false,
-                        false,
+                        TrigramFetchFlags {
+                            allow_word_shortcut: exact_word_low.is_some(),
+                            include_verified_words: false,
+                            all_dense_any: false,
+                        },
                         &mut stats,
                     )?
                     .0
@@ -3490,13 +3493,12 @@ impl SegmentFstIndex {
     /// read round, and trigram postings AND exact-word posting(s) into ONE postings read round!
     /// Eliminates the second `.tidx` pass on `SEARCH_TEXT('<word>')` and `ANY_ATTR_CONTAINS('<word>')`
     /// while remaining 100% sound for substring matches (`'foo'` inside `'foobar'`).
-    #[allow(clippy::type_complexity)]
     pub fn search_substring_and_exact_word_partitioned(
         &self,
         needle: &str,
         scope: FstQueryScope,
         exact_word_low: Option<&str>,
-    ) -> Result<(Option<(Vec<u32>, Vec<u32>, Option<Vec<u32>>)>, RangeReadStats)> {
+    ) -> Result<SubstringAndExactRows> {
         let Some(word_low) = exact_word_low else {
             let (res, stats) = self.search_substring_rows_partitioned(needle, scope)?;
             return Ok((res.map(|(e, o)| (e, o, None)), stats));
@@ -3570,9 +3572,11 @@ impl SegmentFstIndex {
                     &[&tri_metas],
                     &[word_meta],
                     &[core_ov_empty],
-                    allow_word_shortcut,
-                    true,
-                    all_dense,
+                    TrigramFetchFlags {
+                        allow_word_shortcut,
+                        include_verified_words: true,
+                        all_dense_any: all_dense,
+                    },
                     &mut stats,
                 )?
             }
@@ -3586,9 +3590,11 @@ impl SegmentFstIndex {
                     &[&tri_metas],
                     &[word_meta],
                     &[attr_ov_empty],
-                    allow_word_shortcut,
-                    true,
-                    all_dense,
+                    TrigramFetchFlags {
+                        allow_word_shortcut,
+                        include_verified_words: true,
+                        all_dense_any: all_dense,
+                    },
                     &mut stats,
                 )?
             }
@@ -3611,9 +3617,11 @@ impl SegmentFstIndex {
                     &[&core_metas, &attr_metas],
                     &[core_wm, attr_wm],
                     &[core_ov_empty, attr_ov_empty],
-                    allow_word_shortcut,
-                    true,
-                    core_all_dense || attr_all_dense,
+                    TrigramFetchFlags {
+                        allow_word_shortcut,
+                        include_verified_words: true,
+                        all_dense_any: core_all_dense || attr_all_dense,
+                    },
                     &mut stats,
                 )?
             }
@@ -4224,33 +4232,29 @@ impl TidxBuilder {
     #[inline]
     fn feed_core_text(&mut self, row_idx: u32, text: &str, state: &mut SpanBudgetState) {
         self.note_upper_case_expansion(text);
-        feed_text_into_maps(
-            row_idx,
-            text,
-            state,
-            &mut self.core_words,
-            &mut self.core_trigrams,
-            &mut self.core_dense_set,
-            self.dense_tri_thresh,
-            &mut self.word_scratch,
-            &mut self.folded_scratch,
-        );
+        let mut maps = TidxTextMaps {
+            words_map: &mut self.core_words,
+            tris_map: &mut self.core_trigrams,
+            dense_set: &mut self.core_dense_set,
+            dense_thresh: self.dense_tri_thresh,
+            word_scratch: &mut self.word_scratch,
+            folded_scratch: &mut self.folded_scratch,
+        };
+        feed_text_into_maps(row_idx, text, state, &mut maps);
     }
 
     #[inline]
     fn feed_attr_text(&mut self, row_idx: u32, text: &str, state: &mut SpanBudgetState) {
         self.note_upper_case_expansion(text);
-        feed_text_into_maps(
-            row_idx,
-            text,
-            state,
-            &mut self.attr_words,
-            &mut self.attr_trigrams,
-            &mut self.attr_dense_set,
-            self.dense_tri_thresh,
-            &mut self.word_scratch,
-            &mut self.folded_scratch,
-        );
+        let mut maps = TidxTextMaps {
+            words_map: &mut self.attr_words,
+            tris_map: &mut self.attr_trigrams,
+            dense_set: &mut self.attr_dense_set,
+            dense_thresh: self.dense_tri_thresh,
+            word_scratch: &mut self.word_scratch,
+            folded_scratch: &mut self.folded_scratch,
+        };
+        feed_text_into_maps(row_idx, text, state, &mut maps);
     }
 
     fn merge_from(&mut self, other: TidxBuilder) {
@@ -4559,18 +4563,51 @@ fn push_word_dedup(map: &mut FxHashMap<Vec<u8>, Vec<u32>>, word: &[u8], row_idx:
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Partitioned substring candidate rows `(exact_trigram_rows, overflow_rows)` with I/O stats.
+pub type SubstringPartitionedRows = (Option<(Vec<u32>, Vec<u32>)>, RangeReadStats);
+/// Fused substring + exact-word candidate rows `(exact_trigram_rows, overflow_rows, verified_word_rows)`.
+pub type SubstringAndExactRows = (Option<(Vec<u32>, Vec<u32>, Option<Vec<u32>>)>, RangeReadStats);
+type NsTermResolution = (Vec<Option<DictTermMeta>>, Option<DictTermMeta>);
+type TwoStageTextResolution = (NsTermResolution, NsTermResolution);
+type ParsedTidxFooter = (
+    Vec<DictBlockAnchor>,
+    RoaringBitmap32,
+    RoaringBitmap32,
+    Vec<u32>,
+    Vec<u32>,
+);
+
+#[derive(Clone, Copy)]
+struct TrigramFetchFlags {
+    allow_word_shortcut: bool,
+    include_verified_words: bool,
+    all_dense_any: bool,
+}
+
+struct TidxTextMaps<'a> {
+    words_map: &'a mut FxHashMap<Vec<u8>, Vec<u32>>,
+    tris_map: &'a mut FxHashMap<u32, Vec<u32>>,
+    dense_set: &'a mut FxHashSet<u32>,
+    dense_thresh: usize,
+    word_scratch: &'a mut Vec<u8>,
+    folded_scratch: &'a mut Vec<u8>,
+}
+
 fn feed_text_into_maps(
     row_idx: u32,
     text: &str,
     state: &mut SpanBudgetState,
-    words_map: &mut FxHashMap<Vec<u8>, Vec<u32>>,
-    tris_map: &mut FxHashMap<u32, Vec<u32>>,
-    dense_set: &mut FxHashSet<u32>,
-    dense_thresh: usize,
-    word_scratch: &mut Vec<u8>,
-    folded_scratch: &mut Vec<u8>,
+    maps: &mut TidxTextMaps<'_>,
 ) {
+    let TidxTextMaps {
+        words_map,
+        tris_map,
+        dense_set,
+        dense_thresh,
+        word_scratch,
+        folded_scratch,
+    } = maps;
+    let dense_thresh = *dense_thresh;
     if state.overflowed || text.is_empty() {
         return;
     }
@@ -4894,18 +4931,11 @@ fn decode_dense_trigrams_footer(buf: &[u8], pos: &mut usize) -> Result<Vec<u32>>
     Ok(out)
 }
 
-#[allow(clippy::type_complexity)]
 fn parse_footer_and_trailer(
     head: &[u8],
     header: &TidxHeader,
     foot_and_tail: &[u8],
-) -> Result<(
-    Vec<DictBlockAnchor>,
-    RoaringBitmap32,
-    RoaringBitmap32,
-    Vec<u32>,
-    Vec<u32>,
-)> {
+) -> Result<ParsedTidxFooter> {
     let foot_len = header.footer_len as usize;
     if foot_and_tail.len() != foot_len + TIX_TRAILER_BYTES {
         return Err(DbError::Corruption("TIX1 footer+trailer length mismatch".into()));

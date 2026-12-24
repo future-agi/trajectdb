@@ -7,6 +7,13 @@ use crate::query::lexer::{tokenize_query, tokenize_query_with_dialect, SqlDialec
 use crate::storage::custom_tables::ColumnEncryption;
 use crate::storage::relations::ColumnDef;
 
+type TrailingOrderLimitOffset = (
+    Vec<OrderByItem>,
+    Option<(usize, Vec<Expr>)>,
+    Option<usize>,
+    usize,
+);
+
 const MAX_PARSE_DEPTH: usize = 64;
 const MAX_BINARY_CHAIN_DEPTH: usize = 128;
 const MAX_BOOLEAN_TERMS: usize = 128;
@@ -3271,15 +3278,7 @@ impl Parser<'_> {
         }))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn parse_trailing_order_limit_offset(
-        &mut self,
-    ) -> Result<(
-        Vec<OrderByItem>,
-        Option<(usize, Vec<Expr>)>,
-        Option<usize>,
-        usize,
-    )> {
+    fn parse_trailing_order_limit_offset(&mut self) -> Result<TrailingOrderLimitOffset> {
         let order_by = if self.eat_kw("ORDER") {
             self.expect_kw("BY")?;
             self.parse_order_by_list()?

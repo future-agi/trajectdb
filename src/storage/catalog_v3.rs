@@ -450,6 +450,23 @@ fn put_immutable_with_retry(store: &dyn ObjectStore, key: &str, data: &[u8]) -> 
     Err(last_err.unwrap_or_else(|| DbError::Storage(format!("CatalogV3 PUT failed for '{key}'"))))
 }
 
+/// Options for writing a new `CatalogV3` snapshot with an explicit commit nonce.
+pub struct CatalogBuildOptions {
+    pub epoch: u64,
+    pub nonce: u64,
+    pub key_ring: Option<KeyRing>,
+    pub max_cached_leaves: usize,
+    pub publish_latest_hint: bool,
+}
+
+struct CatalogLeafWriteRef<'a> {
+    store: &'a dyn ObjectStore,
+    prefix: &'a str,
+    epoch: u64,
+    nonce: u64,
+    sb_id: u32,
+}
+
 impl CatalogV3 {
     fn root_aad(epoch: u64) -> Vec<u8> {
         format!("trajectdb:catalog_v3:root:v1:{epoch}").into_bytes()
@@ -661,17 +678,19 @@ impl CatalogV3 {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn write_leaf_and_summarize(
-        store: &dyn ObjectStore,
-        prefix: &str,
-        epoch: u64,
-        nonce: u64,
-        sb_id: u32,
+        target: CatalogLeafWriteRef<'_>,
         leaves: &[LeafSegmentEntry],
         sb_trace_bloom: [u64; 128],
         key_ring: Option<&KeyRing>,
     ) -> Result<SuperBlockSummary> {
+        let CatalogLeafWriteRef {
+            store,
+            prefix,
+            epoch,
+            nonce,
+            sb_id,
+        } = target;
         let mut sb_tenant = [0u64; 8];
         let mut sb_project = [0u64; 8];
         let mut sb_model = [0u64; 4];
@@ -737,28 +756,32 @@ impl CatalogV3 {
         Self::build_and_store_with_nonce(
             store,
             prefix,
-            epoch,
-            nonce,
             inputs,
-            key_ring,
-            max_cached_leaves,
-            true,
+            CatalogBuildOptions {
+                epoch,
+                nonce,
+                key_ring,
+                max_cached_leaves,
+                publish_latest_hint: true,
+            },
         )
     }
 
     /// Build a 2-level `CatalogV3` over `inputs` tagged with explicit `nonce` so concurrent CAS
     /// writers at the same `epoch` write strictly disjoint root and leaf keys.
-    #[allow(clippy::too_many_arguments)]
     pub fn build_and_store_with_nonce(
         store: Arc<dyn ObjectStore>,
         prefix: &str,
-        epoch: u64,
-        nonce: u64,
         inputs: &[SegmentCatalogInput],
-        key_ring: Option<KeyRing>,
-        max_cached_leaves: usize,
-        publish_latest_hint: bool,
+        opts: CatalogBuildOptions,
     ) -> Result<Self> {
+        let CatalogBuildOptions {
+            epoch,
+            nonce,
+            key_ring,
+            max_cached_leaves,
+            publish_latest_hint,
+        } = opts;
         let mut super_blocks = Vec::with_capacity(inputs.len().div_ceil(SUPER_BLOCK_SEGMENTS));
         let mut total_rows = 0u64;
         let mut total_bytes = 0u64;
@@ -771,11 +794,13 @@ impl CatalogV3 {
                 leaves.push(Self::build_leaf_entry(seg, &mut sb_trace));
             }
             let summary = Self::write_leaf_and_summarize(
-                store.as_ref(),
-                prefix,
-                epoch,
-                nonce,
-                sb_id,
+                CatalogLeafWriteRef {
+                    store: store.as_ref(),
+                    prefix,
+                    epoch,
+                    nonce,
+                    sb_id,
+                },
                 &leaves,
                 sb_trace,
                 key_ring.as_ref(),
@@ -864,12 +889,14 @@ impl CatalogV3 {
             return Self::build_and_store_with_nonce(
                 store,
                 prefix,
-                epoch,
-                nonce,
                 &filtered,
-                key_ring,
-                max_cached_leaves,
-                publish_latest_hint,
+                CatalogBuildOptions {
+                    epoch,
+                    nonce,
+                    key_ring,
+                    max_cached_leaves,
+                    publish_latest_hint,
+                },
             );
         };
 
@@ -912,11 +939,13 @@ impl CatalogV3 {
                     }
                     pending_added.drain(..consumed);
                     let updated = Self::write_leaf_and_summarize(
-                        store.as_ref(),
-                        prefix,
-                        epoch,
-                        nonce,
-                        last_sb.super_block_id,
+                        CatalogLeafWriteRef {
+                            store: store.as_ref(),
+                            prefix,
+                            epoch,
+                            nonce,
+                            sb_id: last_sb.super_block_id,
+                        },
                         &leaves,
                         sb_trace,
                         key_ring.as_ref(),
@@ -939,11 +968,13 @@ impl CatalogV3 {
                 }
                 if !leaves.is_empty() {
                     let summary = Self::write_leaf_and_summarize(
-                        store.as_ref(),
-                        prefix,
-                        epoch,
-                        nonce,
-                        sb_id,
+                        CatalogLeafWriteRef {
+                            store: store.as_ref(),
+                            prefix,
+                            epoch,
+                            nonce,
+                            sb_id,
+                        },
                         &leaves,
                         sb_trace,
                         key_ring.as_ref(),
@@ -1034,11 +1065,13 @@ impl CatalogV3 {
                     leaves.push(leaf.clone());
                 }
                 let summary = Self::write_leaf_and_summarize(
-                    store.as_ref(),
-                    prefix,
-                    epoch,
-                    nonce,
-                    sb_id,
+                    CatalogLeafWriteRef {
+                        store: store.as_ref(),
+                        prefix,
+                        epoch,
+                        nonce,
+                        sb_id,
+                    },
                     &leaves,
                     sb_trace,
                     key_ring.as_ref(),

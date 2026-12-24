@@ -2087,9 +2087,17 @@ impl EvalLsmLinkedSnapshot {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+type TraceMultimodalRecords = (
+    Vec<MediaAsset>,
+    Vec<ComputerAction>,
+    Vec<VoiceTurn>,
+    Vec<(TraceId, String, MediaChunkRef)>,
+);
+
+type UserTableSchemaSummary = (String, Vec<(String, String)>);
+
 enum LiveUserTableState {
-    Live(LiveUserTable),
+    Live(Box<LiveUserTable>),
     Deleted(u64),
 }
 
@@ -4022,16 +4030,10 @@ impl EvalLsmStore {
     /// `(trace_id, track_id, MediaChunkRef)` entries whose `trace_id` is in `traces`.
     /// Uses per-trace prefix scans when `traces` is small so targeted span erasures do not
     /// scan unrelated `eval_lsm` history.
-    #[allow(clippy::type_complexity)]
     pub(crate) fn multimodal_records_for_traces(
         &self,
         traces: &HashSet<TraceId>,
-    ) -> Result<(
-        Vec<MediaAsset>,
-        Vec<ComputerAction>,
-        Vec<VoiceTurn>,
-        Vec<(TraceId, String, MediaChunkRef)>,
-    )> {
+    ) -> Result<TraceMultimodalRecords> {
         if traces.is_empty() {
             return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         }
@@ -6229,7 +6231,7 @@ impl EvalLsmStore {
                 LiveUserTableState::Deleted(entry.version_ns)
             } else {
                 let tbl = UserTable::decode_bin(&entry.payload)?;
-                LiveUserTableState::Live(LiveUserTable::from_user_table(tbl))
+                LiveUserTableState::Live(Box::new(LiveUserTable::from_user_table(tbl)))
             };
             self.user_tables.insert(
                 low.to_string(),
@@ -6328,7 +6330,7 @@ impl EvalLsmStore {
         self.user_tables.insert(
             low,
             CachedUserTable {
-                state: LiveUserTableState::Live(LiveUserTable::from_user_table(owned)),
+                state: LiveUserTableState::Live(Box::new(LiveUserTable::from_user_table(owned))),
                 dirty: true,
             },
         );
@@ -6439,7 +6441,9 @@ impl EvalLsmStore {
                 self.user_tables.insert(
                     low,
                     CachedUserTable {
-                        state: LiveUserTableState::Live(LiveUserTable::from_user_table(tbl)),
+                        state: LiveUserTableState::Live(Box::new(LiveUserTable::from_user_table(
+                            tbl,
+                        ))),
                         dirty: true,
                     },
                 );
@@ -6631,8 +6635,7 @@ impl EvalLsmStore {
     }
 
     /// Schema-only listing of all live user tables (never clones rows of cached tables).
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn all_user_table_schemas(&self) -> Result<Vec<(String, Vec<(String, String)>)>> {
+    pub(crate) fn all_user_table_schemas(&self) -> Result<Vec<UserTableSchemaSummary>> {
         let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
         for (k, b) in rows {

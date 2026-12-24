@@ -122,6 +122,7 @@ mod neon_helpers {
 
 // ── 1. Hardware SIMD `f64` Filter ────────────────────────────────────────────────────────────────
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn filter_f64_scalar(values: &[f64], op: SimdCmpOp, threshold: f64, out_bitmap: &mut [u64]) {
     let words = values.len().div_ceil(64).min(out_bitmap.len());
@@ -339,8 +340,16 @@ pub fn simd_filter_f64_hw(values: &[f64], op: SimdCmpOp, threshold: f64, out_bit
     if values.is_empty() || out_bitmap.is_empty() {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            filter_f64_neon(values, op, threshold, out_bitmap);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             unsafe {
@@ -348,21 +357,13 @@ pub fn simd_filter_f64_hw(values: &[f64], op: SimdCmpOp, threshold: f64, out_bit
             }
             return;
         }
+        filter_f64_scalar(values, op, threshold, out_bitmap);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        unsafe {
-            filter_f64_neon(values, op, threshold, out_bitmap);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    filter_f64_scalar(values, op, threshold, out_bitmap);
 }
 
 // ── 2. Hardware SIMD `f64` Horizontal Sum (+ Optional Selection Bitmask) ─────────────────────────
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn sum_f64_unmasked_scalar(values: &[f64]) -> f64 {
     let mut s0 = 0.0f64;
@@ -510,20 +511,20 @@ unsafe fn sum_f64_masked_word64_neon(block: *const f64, mut word: u64) -> f64 {
 
 #[inline]
 fn sum_f64_unmasked_hw(values: &[f64]) -> f64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { sum_f64_unmasked_neon(values) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { sum_f64_unmasked_avx2(values) };
         }
+        sum_f64_unmasked_scalar(values)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { sum_f64_unmasked_neon(values) };
-    }
-    #[allow(unreachable_code)]
-    sum_f64_unmasked_scalar(values)
 }
 
 /// Hardware SIMD horizontal sum and active-row count over `values`, with optional 64-row packed
@@ -592,6 +593,7 @@ pub fn simd_sum_f64_hw(values: &[f64], selection_bitmap: Option<&[u64]>) -> (f64
 
 // ── 3. Hardware SIMD `u64` Filter (Full Unsigned `0..=u64::MAX`) ─────────────────────────────────
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn filter_u64_scalar(values: &[u64], op: SimdCmpOp, threshold: u64, out_bitmap: &mut [u64]) {
     let words = values.len().div_ceil(64).min(out_bitmap.len());
@@ -799,8 +801,16 @@ pub fn simd_filter_u64_hw(values: &[u64], op: SimdCmpOp, threshold: u64, out_bit
     if values.is_empty() || out_bitmap.is_empty() {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            filter_u64_neon(values, op, threshold, out_bitmap);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             unsafe {
@@ -808,21 +818,13 @@ pub fn simd_filter_u64_hw(values: &[u64], op: SimdCmpOp, threshold: u64, out_bit
             }
             return;
         }
+        filter_u64_scalar(values, op, threshold, out_bitmap);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        unsafe {
-            filter_u64_neon(values, op, threshold, out_bitmap);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    filter_u64_scalar(values, op, threshold, out_bitmap);
 }
 
 // ── 3b. Hardware SIMD Signed `i64` Filter & `u32` Equality Filter ────────────────────────────────
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn filter_i64_scalar(values: &[i64], op: SimdCmpOp, threshold: i64, out_bitmap: &mut [u64]) {
     let words = values.len().div_ceil(64).min(out_bitmap.len());
@@ -1018,8 +1020,16 @@ pub fn simd_filter_i64_hw(values: &[i64], op: SimdCmpOp, threshold: i64, out_bit
     if values.is_empty() || out_bitmap.is_empty() {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            filter_i64_neon(values, op, threshold, out_bitmap);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             unsafe {
@@ -1027,19 +1037,11 @@ pub fn simd_filter_i64_hw(values: &[i64], op: SimdCmpOp, threshold: i64, out_bit
             }
             return;
         }
+        filter_i64_scalar(values, op, threshold, out_bitmap);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        unsafe {
-            filter_i64_neon(values, op, threshold, out_bitmap);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    filter_i64_scalar(values, op, threshold, out_bitmap);
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn filter_u32_eq_scalar(values: &[u32], target: u32, out_bitmap: &mut [u64]) {
     let words = values.len().div_ceil(64).min(out_bitmap.len());
@@ -1152,8 +1154,16 @@ pub fn simd_filter_u32_eq_hw(values: &[u32], target: u32, out_bitmap: &mut [u64]
     if values.is_empty() || out_bitmap.is_empty() {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            filter_u32_eq_neon(values, target, out_bitmap);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             unsafe {
@@ -1161,21 +1171,13 @@ pub fn simd_filter_u32_eq_hw(values: &[u32], target: u32, out_bitmap: &mut [u64]
             }
             return;
         }
+        filter_u32_eq_scalar(values, target, out_bitmap);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        unsafe {
-            filter_u32_eq_neon(values, target, out_bitmap);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    filter_u32_eq_scalar(values, target, out_bitmap);
 }
 
 // ── 4. Hardware SIMD `u8` Equality Filter ────────────────────────────────────────────────────────
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn filter_u8_eq_scalar(values: &[u8], target: u8, out_bitmap: &mut [u64]) {
     let words = values.len().div_ceil(64).min(out_bitmap.len());
@@ -1272,8 +1274,16 @@ pub fn simd_filter_u8_eq_hw(values: &[u8], target: u8, out_bitmap: &mut [u64]) {
     if values.is_empty() || out_bitmap.is_empty() {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            filter_u8_eq_neon(values, target, out_bitmap);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             unsafe {
@@ -1281,21 +1291,13 @@ pub fn simd_filter_u8_eq_hw(values: &[u8], target: u8, out_bitmap: &mut [u64]) {
             }
             return;
         }
+        filter_u8_eq_scalar(values, target, out_bitmap);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        unsafe {
-            filter_u8_eq_neon(values, target, out_bitmap);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    filter_u8_eq_scalar(values, target, out_bitmap);
 }
 
 // ── 5. Hardware SIMD Bitmask AND & POPCNT ────────────────────────────────────────────────────────
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn bitmask_and_scalar(dst: &mut [u64], src: &[u64]) {
     let len = dst.len().min(src.len());
@@ -1365,8 +1367,16 @@ unsafe fn bitmask_and_neon(dst: &mut [u64], src: &[u64]) {
 /// Hardware SIMD bitwise AND over packed 64-row selection bitmasks (`dst[i] &= src[i]`).
 #[inline]
 pub fn simd_bitmask_and_hw(dst: &mut [u64], src: &[u64]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            bitmask_and_neon(dst, src);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             unsafe {
@@ -1374,17 +1384,8 @@ pub fn simd_bitmask_and_hw(dst: &mut [u64], src: &[u64]) {
             }
             return;
         }
+        bitmask_and_scalar(dst, src);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        unsafe {
-            bitmask_and_neon(dst, src);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    bitmask_and_scalar(dst, src);
 }
 
 #[inline]
@@ -1485,24 +1486,25 @@ pub fn simd_bitmask_popcnt_hw(mask: &[u64]) -> u64 {
     if mask.is_empty() {
         return 0;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { bitmask_popcnt_neon(mask) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { bitmask_popcnt_avx2(mask) };
         }
+        bitmask_popcnt_scalar(mask)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { bitmask_popcnt_neon(mask) };
-    }
-    #[allow(unreachable_code)]
-    bitmask_popcnt_scalar(mask)
 }
 
 // ── 6. Hardware SIMD HyperLogLog++ Dense Register Max-Merge ──────────────────────────────────────
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn hll_dense_max_merge_scalar(dst: &mut [u8], src: &[u8]) {
     let len = dst.len().min(src.len());
@@ -1581,8 +1583,16 @@ unsafe fn hll_dense_max_merge_neon(dst: &mut [u8], src: &[u8]) {
 /// (`vmaxq_u8`).
 #[inline]
 pub fn simd_hll_dense_max_merge_hw(dst: &mut [u8], src: &[u8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            hll_dense_max_merge_neon(dst, src);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             unsafe {
@@ -1590,17 +1600,8 @@ pub fn simd_hll_dense_max_merge_hw(dst: &mut [u8], src: &[u8]) {
             }
             return;
         }
+        hll_dense_max_merge_scalar(dst, src);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        unsafe {
-            hll_dense_max_merge_neon(dst, src);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    hll_dense_max_merge_scalar(dst, src);
 }
 
 // ── 7. SwissTable 16-Way SIMD Control-Byte Probing ───────────────────────────────────────────────
@@ -2043,6 +2044,7 @@ pub fn simd_unpack_u32_fastlanes(packed: &[u8], bit_width: u8, out: &mut [u32]) 
 
 // ── 9. Hardware SIMD Inclusive `u64` Delta Prefix-Sum & Fused ZigZag+Prefix-Sum ──────────────────
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn delta_prefix_sum_u64_scalar(deltas: &[u64], init: u64, out: &mut [u64]) {
     let n = deltas.len().min(out.len());
@@ -2132,8 +2134,16 @@ pub fn simd_delta_prefix_sum_u64_hw(deltas: &[u64], init: u64, out: &mut [u64]) 
     if n == 0 {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            delta_prefix_sum_u64_neon(deltas, init, out);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             unsafe {
@@ -2141,19 +2151,11 @@ pub fn simd_delta_prefix_sum_u64_hw(deltas: &[u64], init: u64, out: &mut [u64]) 
             }
             return;
         }
+        delta_prefix_sum_u64_scalar(deltas, init, out);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        unsafe {
-            delta_prefix_sum_u64_neon(deltas, init, out);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    delta_prefix_sum_u64_scalar(deltas, init, out);
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn zigzag_delta_prefix_sum_u64_inplace_scalar(buf: &mut [u64], init: u64) {
     let mut acc = init;
@@ -2252,8 +2254,16 @@ pub fn simd_zigzag_delta_prefix_sum_u64_inplace_hw(buf: &mut [u64], init: u64) {
     if buf.is_empty() {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            zigzag_delta_prefix_sum_u64_inplace_neon(buf, init);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             unsafe {
@@ -2261,17 +2271,8 @@ pub fn simd_zigzag_delta_prefix_sum_u64_inplace_hw(buf: &mut [u64], init: u64) {
             }
             return;
         }
+        zigzag_delta_prefix_sum_u64_inplace_scalar(buf, init);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        unsafe {
-            zigzag_delta_prefix_sum_u64_inplace_neon(buf, init);
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
-    zigzag_delta_prefix_sum_u64_inplace_scalar(buf, init);
 }
 
 #[cfg(test)]

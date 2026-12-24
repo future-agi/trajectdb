@@ -571,15 +571,55 @@ fn decode_seekable_dict_frame(
     Ok(decoded)
 }
 
+/// Entry in a solid block table of contents: `(chunk_hash, inner_offset, raw_len)`.
+pub(crate) type SolidTocEntry = (Hash256, u32, u32);
+type BlockCacheKey = (u32, u64);
+type FrameCacheKey = (u32, u64, u32);
+type CachedBytes = (Arc<Vec<u8>>, u64);
+type CachedDictMeta = (Arc<SeekableDictBlockMeta>, u64);
+
+struct RemoteSolidChunkRef {
+    real_pack_id: u32,
+    block_offset: u64,
+    hash: Hash256,
+    inner_off: usize,
+    raw_len: usize,
+}
+
+struct PackScanTarget<'a> {
+    dir: &'a Path,
+    pack_id: u32,
+    is_active: bool,
+    repair_tail: bool,
+    start_offset: u64,
+}
+
+struct PackScanIndexes<'a> {
+    chunks: &'a mut HashMap<Hash256, ChunkLocation>,
+    chunk_disk_idx: &'a DiskHashIndex<CHUNK_LOC_VSIZE>,
+    max_ram: usize,
+    stats: &'a mut MerkleDagStats,
+    corrupted_chunks: &'a mut HashMap<Hash256, String>,
+    corrupted_frames: &'a mut Vec<CorruptedPackFrame>,
+}
+
+struct DagNodeLoadIndexes<'a> {
+    nodes: &'a mut HashMap<Hash256, DagNode>,
+    chunks: &'a mut HashMap<Hash256, ChunkLocation>,
+    chunk_disk_idx: &'a DiskHashIndex<CHUNK_LOC_VSIZE>,
+    node_disk_idx: &'a DiskHashIndex<DAG_NODE_VSIZE>,
+    max_ram: usize,
+    corrupted_frames: &'a mut Vec<CorruptedPackFrame>,
+}
+
 /// Full verification & reconstruction of a `SOLID_DICT_BLOCK_SENTINEL` (`ZDF2`) payload
 /// (used by offline integrity scrubber & full-block decode paths).
-#[allow(clippy::type_complexity)]
 pub(crate) fn decode_seekable_dict_block_full(
     label: &str,
     payload: &[u8],
     expected_raw_len: usize,
     key_ring: Option<&KeyRing>,
-) -> Result<(Vec<(Hash256, u32, u32)>, Vec<u8>)> {
+) -> Result<(Vec<SolidTocEntry>, Vec<u8>)> {
     let block_raw_len = u32::try_from(expected_raw_len)
         .map_err(|_| DbError::Corruption(format!("{label}: ZDF2 raw_len exceeds u32::MAX")))?;
     let meta = parse_seekable_dict_meta(label, block_raw_len, payload, key_ring)?;
@@ -3075,15 +3115,12 @@ struct MerkleReadIndex {
     /// Ordered `(last_access_tick, hash)` index for O(log N) exact LRU eviction from `blob_cache`.
     blob_cache_lru: std::collections::BTreeSet<(u64, Hash256)>,
     /// Byte-bounded LRU cache of decompressed solid Zstd blocks (`(pack_id, offset) -> (Arc<raw>, tick)`).
-    #[allow(clippy::type_complexity)]
-    solid_block_cache: HashMap<(u32, u64), (Arc<Vec<u8>>, u64)>,
+    solid_block_cache: HashMap<BlockCacheKey, CachedBytes>,
     /// Bounded LRU cache of parsed `ZDF2` seekable-frame metadata + digested `DecoderDictionary`s.
-    #[allow(clippy::type_complexity)]
-    dict_meta_cache: HashMap<(u32, u64), (Arc<SeekableDictBlockMeta>, u64)>,
+    dict_meta_cache: HashMap<BlockCacheKey, CachedDictMeta>,
     /// Byte-bounded LRU cache of individual decompressed `64 KiB` `ZDF2` frames
     /// (`(pack_id, block_offset, frame_idx) -> (Arc<raw_frame>, tick)`).
-    #[allow(clippy::type_complexity)]
-    solid_frame_cache: HashMap<(u32, u64, u32), (Arc<Vec<u8>>, u64)>,
+    solid_frame_cache: HashMap<FrameCacheKey, CachedBytes>,
     /// Cumulative uncompressed bytes decompressed from solid/seekable Merkle blocks (observability).
     solid_bytes_decompressed: AtomicU64,
     /// Cumulative individual `64 KiB` `ZDF2` seekable frames decompressed (observability).
@@ -3277,7 +3314,6 @@ const REMOTE_MERKLE_PARALLEL_CONCURRENCY: usize = 16;
 struct RemotePackRefreshState {
     in_flight: bool,
     generation: u64,
-    last_loaded: usize,
 }
 
 #[derive(Default)]
@@ -3288,7 +3324,6 @@ struct RemotePackRefreshGate {
 
 struct RefreshFlightGuard<'a> {
     gate: &'a RemotePackRefreshGate,
-    completed_loaded: Option<usize>,
 }
 
 impl Drop for RefreshFlightGuard<'_> {
@@ -3300,7 +3335,6 @@ impl Drop for RefreshFlightGuard<'_> {
             .unwrap_or_else(|p| p.into_inner());
         st.in_flight = false;
         st.generation = st.generation.wrapping_add(1);
-        st.last_loaded = self.completed_loaded.unwrap_or(0);
         self.gate.condvar.notify_all();
     }
 }
@@ -3890,17 +3924,19 @@ impl MerkleReadHandle {
     /// Point-read ONE chunk from a remote Cold-S3/GCS `.tpak` solid block (`SOLID_BLOCK_SENTINEL` v1
     /// OR `ZDF2` seekable trained-dictionary v2). For `ZDF2`, fetches ONLY the `~30 KiB` metadata
     /// once (cached) + the single `~4–8 KiB` target frame instead of downloading `8–16 MiB`!
-    #[allow(clippy::too_many_arguments)]
     fn read_remote_solid_chunk(
         &self,
         store: &dyn ObjectStore,
         prefix: &str,
-        real_pack_id: u32,
-        block_offset: u64,
-        hash: Hash256,
-        inner_off: usize,
-        raw_len: usize,
+        chunk: RemoteSolidChunkRef,
     ) -> Result<Vec<u8>> {
+        let RemoteSolidChunkRef {
+            real_pack_id,
+            block_offset,
+            hash,
+            inner_off,
+            raw_len,
+        } = chunk;
         let cache_key = (real_pack_id | SOLID_PACK_BIT, block_offset);
         let cached_meta: Option<Arc<SeekableDictBlockMeta>> = {
             let idx = self
@@ -4463,11 +4499,13 @@ impl MerkleReadHandle {
                                 self.read_remote_solid_chunk(
                                     store.as_ref(),
                                     prefix,
-                                    real_pack_id,
-                                    off,
-                                    h0,
-                                    off0,
-                                    len0,
+                                    RemoteSolidChunkRef {
+                                        real_pack_id,
+                                        block_offset: off,
+                                        hash: h0,
+                                        inner_off: off0,
+                                        raw_len: len0,
+                                    },
                                 )?,
                             ));
                             if members.len() > 1 {
@@ -4527,11 +4565,13 @@ impl MerkleReadHandle {
                                         self.read_remote_solid_chunk(
                                             store.as_ref(),
                                             prefix,
-                                            real_pack_id,
-                                            off,
-                                            h,
-                                            inner_off,
-                                            raw_len,
+                                            RemoteSolidChunkRef {
+                                                real_pack_id,
+                                                block_offset: off,
+                                                hash: h,
+                                                inner_off,
+                                                raw_len,
+                                            },
                                         )?,
                                     ));
                                 }
@@ -5066,11 +5106,13 @@ impl MerkleReadHandle {
                 return self.read_remote_solid_chunk(
                     store.as_ref(),
                     prefix,
-                    real_pack_id,
-                    rloc.offset,
-                    hash,
-                    rloc.comp_len as usize,
-                    rloc.raw_len as usize,
+                    RemoteSolidChunkRef {
+                        real_pack_id,
+                        block_offset: rloc.offset,
+                        hash,
+                        inner_off: rloc.comp_len as usize,
+                        raw_len: rloc.raw_len as usize,
+                    },
                 );
             }
             let buf = if let Some(rloc) = packed_loc {
@@ -6550,32 +6592,40 @@ impl MerkleDagStore {
                 };
                 replayed_log_bytes = replayed_log_bytes.saturating_add(
                     scan_packfile_from_offset(
-                        &dir,
-                        pid,
-                        is_last,
-                        repair_pins,
-                        start_offset,
-                        &mut chunks,
-                        &chunk_disk_idx,
-                        max_ram,
-                        &mut stats,
-                        &mut corrupted_chunks,
-                        &mut corrupted_frames,
+                        PackScanTarget {
+                            dir: &dir,
+                            pack_id: pid,
+                            is_active: is_last,
+                            repair_tail: repair_pins,
+                            start_offset,
+                        },
+                        PackScanIndexes {
+                            chunks: &mut chunks,
+                            chunk_disk_idx: &chunk_disk_idx,
+                            max_ram,
+                            stats: &mut stats,
+                            corrupted_chunks: &mut corrupted_chunks,
+                            corrupted_frames: &mut corrupted_frames,
+                        },
                     )?,
                 );
             } else {
                 replayed_log_bytes = replayed_log_bytes.saturating_add(scan_packfile_from_offset(
-                    &dir,
-                    pid,
-                    is_last,
-                    repair_pins,
-                    0,
-                    &mut chunks,
-                    &chunk_disk_idx,
-                    max_ram,
-                    &mut stats,
-                    &mut corrupted_chunks,
-                    &mut corrupted_frames,
+                    PackScanTarget {
+                        dir: &dir,
+                        pack_id: pid,
+                        is_active: is_last,
+                        repair_tail: repair_pins,
+                        start_offset: 0,
+                    },
+                    PackScanIndexes {
+                        chunks: &mut chunks,
+                        chunk_disk_idx: &chunk_disk_idx,
+                        max_ram,
+                        stats: &mut stats,
+                        corrupted_chunks: &mut corrupted_chunks,
+                        corrupted_frames: &mut corrupted_frames,
+                    },
                 )?);
             }
         }
@@ -6605,12 +6655,14 @@ impl MerkleDagStore {
                 &dag_path,
                 dag_start_offset,
                 repair_pins,
-                &mut nodes,
-                &mut chunks,
-                &chunk_disk_idx,
-                &node_disk_idx,
-                max_ram,
-                &mut corrupted_frames,
+                DagNodeLoadIndexes {
+                    nodes: &mut nodes,
+                    chunks: &mut chunks,
+                    chunk_disk_idx: &chunk_disk_idx,
+                    node_disk_idx: &node_disk_idx,
+                    max_ram,
+                    corrupted_frames: &mut corrupted_frames,
+                },
             )?;
             stats.total_physical_bytes += dag_records * 109;
             replayed_log_bytes = replayed_log_bytes.saturating_add(dag_replayed);
@@ -9053,13 +9105,12 @@ fn encode_pack_idx_v2(entries: &mut [(Hash256, ChunkLocation)]) -> Vec<u8> {
 
 /// Re-encrypt a plaintext legacy v1 monolithic solid block (`SOLID_BLOCK_SENTINEL`) under `ring`
 /// without decompressing its Zstd payload, preserving TOC offsets and raw chunk lengths.
-#[allow(clippy::type_complexity)]
 fn reencrypt_solid_block_v1_record(
     label: &str,
     raw_len: u32,
     payload: &[u8],
     ring: &KeyRing,
-) -> Result<(Vec<u8>, Vec<(Hash256, u32, u32)>)> {
+) -> Result<(Vec<u8>, Vec<SolidTocEntry>)> {
     if raw_len as usize > MAX_SOLID_BLOCK_RAW_BYTES {
         return Err(DbError::Corruption(format!(
             "{label}: solid block raw_len {raw_len} exceeds safety cap {MAX_SOLID_BLOCK_RAW_BYTES}"
@@ -9124,13 +9175,12 @@ fn reencrypt_solid_block_v1_record(
 /// (`SOLID_DICT_BLOCK_SENTINEL`) under `ring` without decompressing its dictionary or frames,
 /// sealing both the dictionary (bound to `aad_hash`) and every seekable frame (bound to
 /// `zdf2_frame_aad(&aad_hash, frame_idx)`), and recomputing frame/header/record checksums.
-#[allow(clippy::type_complexity)]
 fn reencrypt_zdf2_block_record(
     label: &str,
     raw_len: u32,
     payload: &[u8],
     ring: &KeyRing,
-) -> Result<(Vec<u8>, Vec<(Hash256, u32, u32)>)> {
+) -> Result<(Vec<u8>, Vec<SolidTocEntry>)> {
     if raw_len as usize > MAX_SOLID_BLOCK_RAW_BYTES {
         return Err(DbError::Corruption(format!(
             "{label}: ZDF2 block_raw_len {raw_len} exceeds safety cap"
@@ -9475,7 +9525,6 @@ fn verify_pack_frame_crc_at(path: &Path, offset: u64) -> bool {
     crc32c(&payload) == expected_crc
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_load_pack_idx(
     dir: &Path,
     pack_id: u32,
@@ -9871,7 +9920,6 @@ fn decode_remote_dag_record_any(rec: &[u8]) -> Result<DagNode> {
 }
 
 struct RefreshRemotePackOutcome {
-    loaded_count: usize,
     waited_on_existing: bool,
 }
 
@@ -9900,17 +9948,6 @@ where
     None
 }
 
-#[allow(dead_code)]
-fn refresh_remote_pack_dir(
-    dir_lock: &RwLock<RemotePackDirectory>,
-    gate: &RemotePackRefreshGate,
-    store: &dyn ObjectStore,
-    prefix: &str,
-) -> Result<usize> {
-    refresh_remote_pack_dir_inner(dir_lock, gate, store, prefix, None, None, false)
-        .map(|o| o.loaded_count)
-}
-
 fn refresh_remote_pack_dir_inner(
     dir_lock: &RwLock<RemotePackDirectory>,
     gate: &RemotePackRefreshGate,
@@ -9922,7 +9959,6 @@ fn refresh_remote_pack_dir_inner(
 ) -> Result<RefreshRemotePackOutcome> {
     if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
         return Ok(RefreshRemotePackOutcome {
-            loaded_count: 0,
             waited_on_existing: false,
         });
     }
@@ -9934,7 +9970,6 @@ fn refresh_remote_pack_dir_inner(
         if st.in_flight {
             if skip_if_in_flight {
                 return Ok(RefreshRemotePackOutcome {
-                    loaded_count: 0,
                     waited_on_existing: true,
                 });
             }
@@ -9942,24 +9977,19 @@ fn refresh_remote_pack_dir_inner(
             while st.in_flight && st.generation == wait_gen {
                 if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
                     return Ok(RefreshRemotePackOutcome {
-                        loaded_count: 0,
                         waited_on_existing: true,
                     });
                 }
                 st = gate.condvar.wait(st).unwrap_or_else(|p| p.into_inner());
             }
             return Ok(RefreshRemotePackOutcome {
-                loaded_count: st.last_loaded,
                 waited_on_existing: true,
             });
         }
         st.in_flight = true;
     }
 
-    let mut flight_guard = RefreshFlightGuard {
-        gate,
-        completed_loaded: None,
-    };
+    let flight_guard = RefreshFlightGuard { gate };
 
     let already_loaded: HashSet<u32> = dir_lock
         .read()
@@ -9987,9 +10017,7 @@ fn refresh_remote_pack_dir_inner(
     };
 
     if to_fetch.is_empty() || shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
-        flight_guard.completed_loaded = Some(0);
         return Ok(RefreshRemotePackOutcome {
-            loaded_count: 0,
             waited_on_existing: false,
         });
     }
@@ -9998,9 +10026,7 @@ fn refresh_remote_pack_dir_inner(
 
     let parsed: Vec<DecodedRemotePack> = if to_fetch.len() == 1 {
         if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
-            flight_guard.completed_loaded = Some(0);
             return Ok(RefreshRemotePackOutcome {
-                loaded_count: 0,
                 waited_on_existing: false,
             });
         }
@@ -10057,9 +10083,7 @@ fn refresh_remote_pack_dir_inner(
         });
 
         if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
-            flight_guard.completed_loaded = Some(0);
             return Ok(RefreshRemotePackOutcome {
-                loaded_count: 0,
                 waited_on_existing: false,
             });
         }
@@ -10076,14 +10100,11 @@ fn refresh_remote_pack_dir_inner(
     };
 
     if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
-        flight_guard.completed_loaded = Some(0);
         return Ok(RefreshRemotePackOutcome {
-            loaded_count: 0,
             waited_on_existing: false,
         });
     }
 
-    let loaded_count = parsed.len();
     {
         let mut g = dir_lock
             .write()
@@ -10092,10 +10113,8 @@ fn refresh_remote_pack_dir_inner(
             g.insert_pack(pid, chunks, dags, solid_blocks);
         }
     }
-    flight_guard.completed_loaded = Some(loaded_count);
     drop(flight_guard);
     Ok(RefreshRemotePackOutcome {
-        loaded_count,
         waited_on_existing: false,
     })
 }
@@ -10467,11 +10486,10 @@ pub(crate) fn find_next_valid_pack_frame(data: &[u8], search_from: usize) -> Opt
 /// Inspect a `ZDF2` seekable solid block whose outer CRC32C failed: if the ZDF2 metadata header
 /// and TOC are still intact, verify each 64 KiB frame's independent `frame_crc32c` so unaffected
 /// chunks remain readable while ONLY chunks inside corrupted frame(s) are quarantined!
-#[allow(clippy::type_complexity)]
 fn inspect_corrupted_zdf2_block(
     payload: &[u8],
     block_raw_len: u32,
-) -> (Vec<(Hash256, u32, u32)>, Vec<Hash256>) {
+) -> (Vec<SolidTocEntry>, Vec<Hash256>) {
     let Ok(toc_entries) = parse_seekable_dict_block_toc(payload) else {
         return (Vec::new(), Vec::new());
     };
@@ -10635,20 +10653,25 @@ fn tail_ends_incomplete_pack(data: &[u8], start: usize) -> bool {
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 fn scan_packfile_from_offset(
-    dir: &Path,
-    pack_id: u32,
-    is_active: bool,
-    repair_tail: bool,
-    start_offset: u64,
-    chunks: &mut HashMap<Hash256, ChunkLocation>,
-    chunk_disk_idx: &DiskHashIndex<CHUNK_LOC_VSIZE>,
-    max_ram: usize,
-    stats: &mut MerkleDagStats,
-    corrupted_chunks: &mut HashMap<Hash256, String>,
-    corrupted_frames: &mut Vec<CorruptedPackFrame>,
+    target: PackScanTarget<'_>,
+    indexes: PackScanIndexes<'_>,
 ) -> Result<u64> {
+    let PackScanTarget {
+        dir,
+        pack_id,
+        is_active,
+        repair_tail,
+        start_offset,
+    } = target;
+    let PackScanIndexes {
+        chunks,
+        chunk_disk_idx,
+        max_ram,
+        stats,
+        corrupted_chunks,
+        corrupted_frames,
+    } = indexes;
     // Fast O(entries) sidecar `.idx` path for sealed historical packs when starting from offset 0.
     if start_offset == 0
         && !is_active
@@ -11049,18 +11072,20 @@ fn find_next_valid_dag_record(data: &[u8], search_from: usize) -> Option<usize> 
     (search_from..=limit).find(|&cand| is_valid_dag_record_at(data, cand))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn load_dag_nodes_from_offset(
     path: &Path,
     start_offset: u64,
     repair_tail: bool,
-    nodes: &mut HashMap<Hash256, DagNode>,
-    chunks: &mut HashMap<Hash256, ChunkLocation>,
-    chunk_disk_idx: &DiskHashIndex<CHUNK_LOC_VSIZE>,
-    node_disk_idx: &DiskHashIndex<DAG_NODE_VSIZE>,
-    max_ram: usize,
-    corrupted_frames: &mut Vec<CorruptedPackFrame>,
+    indexes: DagNodeLoadIndexes<'_>,
 ) -> Result<(u64, u64)> {
+    let DagNodeLoadIndexes {
+        nodes,
+        chunks,
+        chunk_disk_idx,
+        node_disk_idx,
+        max_ram,
+        corrupted_frames,
+    } = indexes;
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len();
     if start_offset >= file_len {

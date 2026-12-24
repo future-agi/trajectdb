@@ -1913,8 +1913,8 @@ fn read_simple_http_request_with<R: io::Read>(
 }
 
 /// Spawn a minimal plaintext `/healthz`, `/readyz`, optional `/topology`, and optional `POST /propose` HTTP listener for Raft or Compactor pods.
-#[allow(clippy::type_complexity)]
-type HealthCallback = Arc<dyn Fn() -> std::result::Result<String, String> + Send + Sync>;
+type HealthCallbackFn = dyn Fn() -> std::result::Result<String, String> + Send + Sync;
+type HealthCallback = Arc<HealthCallbackFn>;
 type ProposeCallback = Arc<dyn Fn(&[u8]) -> (u16, String) + Send + Sync>;
 type MetricsCallback = Arc<dyn Fn() -> String + Send + Sync>;
 
@@ -2353,12 +2353,13 @@ fn spawn_simple_health_listener(
 /// Dedicated concurrent mTLS/HTTPS `/topology` server for Raft control-plane nodes so shard ring
 /// updates are NEVER served over plaintext HTTP when TLS is active, and slow/idle sockets never
 /// stall healthy Coordinators (bounded 16-worker pool + 128-slot queue + 1s handshake deadline).
-#[allow(clippy::type_complexity)]
+type TopologyProposeFn = Arc<dyn Fn(&[u8]) -> (u16, String) + Send + Sync>;
+
 fn spawn_tls_topology_server(
     bind: &str,
     tls_srv: TlsServerConfig,
-    topology_fn: Arc<dyn Fn() -> std::result::Result<String, String> + Send + Sync>,
-    propose_fn: Arc<dyn Fn(&[u8]) -> (u16, String) + Send + Sync>,
+    topology_fn: HealthCallback,
+    propose_fn: TopologyProposeFn,
     shutdown: Arc<AtomicBool>,
 ) -> Result<thread::JoinHandle<()>> {
     let listener = TcpListener::bind(bind).map_err(|e| {
@@ -3463,7 +3464,6 @@ fn spawn_coordinator_pgwire_server_with_budget(
 /// closed; with the reject share used up as well, the listener stops accepting and new clients
 /// wait in the kernel backlog. This keeps a PGwire flood from using up the descriptors the
 /// coordinator needs for its shard connections.
-#[allow(clippy::too_many_arguments)]
 fn spawn_coordinator_pgwire_server_with_fd_budget(
     bind: &str,
     handler: Arc<dyn ClickHouseTcpHandler>,
