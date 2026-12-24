@@ -6326,6 +6326,45 @@ impl ColumnarSegment {
         }
     }
 
+    /// Deadline-checked variant of [`Self::may_have_unfinished_spans`]. Zero-I/O footer markers
+    /// and cached probe results return immediately; legacy segments that require reading the
+    /// `ATTR_PARTIAL_MASK` subcolumn check `qctx` before performing I/O.
+    #[inline]
+    pub fn has_unfinished_spans_footer_marker(&self) -> bool {
+        self.footer.section_offsets.contains_key("has_unfinished_spans")
+    }
+
+    /// Returns `Some(bool)` without any I/O when footer markers or the lazy probe cache already
+    /// know whether this segment may contain unfinished spans, or `None` for an unprobed legacy
+    /// segment written before footer markers existed.
+    #[inline]
+    pub fn may_have_unfinished_spans_cached(&self) -> Option<bool> {
+        if self.footer.section_offsets.contains_key("has_unfinished_spans") {
+            return Some(true);
+        }
+        if self.footer.section_offsets.contains_key("no_unfinished_spans") {
+            return Some(false);
+        }
+        self.unfinished_spans_cache.get().copied()
+    }
+
+    pub fn may_have_unfinished_spans_checked(
+        &self,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> Result<bool> {
+        if self.footer.section_offsets.contains_key("has_unfinished_spans") {
+            return Ok(true);
+        }
+        if self.footer.section_offsets.contains_key("no_unfinished_spans") {
+            return Ok(false);
+        }
+        if let Some(&cached) = self.unfinished_spans_cache.get() {
+            return Ok(cached);
+        }
+        qctx.check()?;
+        Ok(self.may_have_unfinished_spans())
+    }
+
     /// Return the shredded attribute catalog (key -> type, non_null_count, min/max zonemap)
     /// without decoding row payloads or subcolumn bodies — powers instant `attribute_catalog`!
     pub fn read_attribute_catalog(

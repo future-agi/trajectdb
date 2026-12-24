@@ -113,6 +113,18 @@ pub const LEVEL_ASOF_SEMANTIC_KEY_SELECTION: u32 = 3;
 /// available. Below level 3, replicated apply preserves level-2 case-folded semantics.
 pub const LEVEL_STRICT_ARRAY_AND_MULTI_TOKEN: u32 = 3;
 
+/// First level at which voice session and turn telemetry uses `VoiceSpeaker::Unknown` and `NULL`
+/// instead of legacy default values (`AGENT`, `"en-US"`, `0.0` latencies) when omitted. Below
+/// level 3, replicated apply preserves the earlier default values for rolling-upgrade parity.
+pub const LEVEL_VOICE_TELEMETRY_NULLS: u32 = 3;
+
+/// First level at which `FROM t AS v(...)` column aliases are applied strictly after row-level
+/// security evaluation on stored columns for custom tables, snapshot materialized views, and
+/// user tables (built-in and trace-linked tables always evaluate RLS on stored columns first).
+/// Below level 3, replicated apply preserves level-1/2 post-rename evaluation for custom tables,
+/// snapshot materialized views, and user tables.
+pub const LEVEL_PRE_RENAME_RLS: u32 = 3;
+
 /// `true` when this thread (or the caller that dispatched this scoped worker task) should apply
 /// level-3 exact `has`/`hasAny`/`hasAll` and `hasAllTokens`/`hasAnyTokens` semantics.
 #[inline]

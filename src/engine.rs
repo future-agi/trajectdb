@@ -2809,6 +2809,8 @@ pub(crate) struct RawImageOwner {
     pub timestamp_ns: Option<u64>,
     /// Tenant and policy attributes stamped onto the resulting `MediaAsset` row.
     pub attributes: BTreeMap<String, JsonValue>,
+    /// Server-stamped row-level security metadata carried outside `attributes`.
+    pub rls_stamp: Option<BTreeMap<String, JsonValue>>,
 }
 
 impl RawImageOwner {
@@ -2874,6 +2876,7 @@ impl RawImageOwner {
             caption: String::new(),
             storage_tier: "HOT".into(),
             attributes: self.attributes.clone(),
+            rls_stamp: self.rls_stamp.clone(),
         }
     }
 }
@@ -15747,10 +15750,12 @@ impl TrajectDb {
         // epochs during snapshot/rebalance `StoredRow` imports, and keeping level-1 replicated
         // apply free of `__trajectdb_write_epoch`) so `ALTER TABLE spans CLEAR COLUMN` masks
         // strictly by write order rather than span `start_ns`/`end_ns`.
-        if source != SpanWriteSource::StoredRow
-            && !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH,
-            )
+        if !matches!(
+            source,
+            SpanWriteSource::StoredRow | SpanWriteSource::SnapshotBulk
+        ) && !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH,
+        )
         {
             let clear_epoch = self.write_epoch_for_current_apply();
             for sp in &mut prepared_spans {
@@ -20394,7 +20399,8 @@ impl TrajectDb {
                     if matched {
                         db.event_bus.publish(
                             &trig.notify_channel,
-                            turn.to_json().to_canonical_string(),
+                            crate::model::ids::strip_internal_rls_stamp_from_json(turn.to_json())
+                                .to_canonical_string(),
                         );
                     }
                 }
@@ -34232,6 +34238,13 @@ impl TrajectDb {
             "SELECT score_id, trace_id FROM annotations WHERE {} ORDER BY created_ns DESC LIMIT {cap}",
             clauses.join(" AND ")
         );
+        let deadline = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .config
+            .max_query_ms
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
         let qr = self.query_as_role_with_rebalance_filter(&sql, role, exclude)?;
         let mut allowed_by_trace: HashMap<TraceId, HashSet<String>> = HashMap::new();
         for row in qr.rows {
@@ -34255,6 +34268,13 @@ impl TrajectDb {
         }
         let mut out: Vec<EvalScore> = Vec::new();
         for (tid, allowed_ids) in allowed_by_trace {
+            if let Some(dl) = deadline
+                && std::time::Instant::now() >= dl
+            {
+                return Err(DbError::Timeout(
+                    "annotation listing exceeded configured query deadline".into(),
+                ));
+            }
             let db = self
                 .inner
                 .read()
@@ -34265,7 +34285,7 @@ impl TrajectDb {
                 annotator: annotator.map(|s| s.to_string()),
                 ..Default::default()
             };
-            let trace_scores = db.eval_lsm.query_scores_filtered(&filter)?;
+            let trace_scores = db.eval_lsm.query_scores_filtered_until(&filter, deadline)?;
             drop(db);
             for s in trace_scores {
                 if allowed_ids.contains(&s.score_id) {
@@ -39382,10 +39402,12 @@ impl TrajectDb {
             // covered segments: it saves and publishes the snapshot after its guards drop.
             let mut late_publish = false;
             if !spans_to_commit.is_empty() {
-                let stamp_epoch = source != SpanWriteSource::StoredRow
-                    && !crate::cluster::apply_level::replicated_apply_below(
-                        crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH,
-                    );
+                let stamp_epoch = !matches!(
+                    source,
+                    SpanWriteSource::StoredRow | SpanWriteSource::SnapshotBulk
+                ) && !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH,
+                );
                 let clear_epoch = if stamp_epoch {
                     self.write_epoch_for_current_apply()
                 } else {
@@ -52838,9 +52860,8 @@ fn spatial_entry_to_json(e: &Spatial4DEntry, distance_m: Option<f64>) -> JsonVal
 
 fn is_reserved_mcap_attr_key(k: &str) -> bool {
     let low = k.trim().to_ascii_lowercase();
-    low.is_empty()
+    if low.is_empty()
         || low.starts_with("__tdb_")
-        || low.starts_with("__trajectdb_")
         || low.starts_with("_lww_")
         || low.starts_with("_peerdb_")
         || matches!(
@@ -52849,15 +52870,22 @@ fn is_reserved_mcap_attr_key(k: &str) -> bool {
                 | "project_id"
                 | "org_id"
                 | "workspace_id"
-                | "user_id"
-                | "end_user_id"
-                | "agent_name"
                 | "episode_id"
                 | "_version"
                 | "is_deleted"
         )
-        || crate::model::ids::is_hidden_span_attr(&low)
-        || crate::model::ids::is_hidden_span_attr(k)
+        || crate::model::ids::is_internal_raw_id_attr(&low)
+        || crate::model::ids::is_internal_raw_id_attr(k)
+    {
+        return true;
+    }
+    if !crate::cluster::apply_level::legacy_linked_rls_stamped_rows_active() {
+        return low.starts_with("__trajectdb_")
+            || matches!(low.as_str(), "user_id" | "end_user_id" | "agent_name")
+            || crate::model::ids::is_hidden_span_attr(&low)
+            || crate::model::ids::is_hidden_span_attr(k);
+    }
+    false
 }
 
 fn sanitize_mcap_json_value(v: JsonValue) -> Option<JsonValue> {
@@ -56456,33 +56484,32 @@ impl TrajectDb {
             for sample in synced_frame.sensors.values() {
                 extract_mcap_json_metrics(&sample.payload, &mut sf.attributes);
             }
-            // Stamp authoritative tenant/RLS attributes strictly AFTER extracting untrusted MCAP JSON.
-            sf.attributes
-                .retain(|k, _| !k.eq_ignore_ascii_case(crate::model::ids::ATTR_LINKED_RLS_STAMP));
+            // Stamp authoritative tenant/RLS metadata strictly AFTER extracting untrusted MCAP JSON.
+            let stamp_rls_level3 =
+                !crate::cluster::apply_level::legacy_linked_rls_stamped_rows_active();
             sf.attributes
                 .insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
             sf.attributes
                 .insert("project_id".into(), JsonValue::String(tenant.to_string()));
-            let mut rls_stamp = BTreeMap::new();
-            if rls_preds.is_empty() {
-                if !tenant.is_empty() {
-                    rls_stamp.insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
-                    rls_stamp.insert("project_id".into(), JsonValue::String(tenant.to_string()));
+            if stamp_rls_level3 {
+                let mut rls_stamp = BTreeMap::new();
+                if rls_preds.is_empty() {
+                    if !tenant.is_empty() {
+                        rls_stamp.insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
+                        rls_stamp.insert("project_id".into(), JsonValue::String(tenant.to_string()));
+                    }
+                } else {
+                    for (col, expected) in rls_preds {
+                        sf.attributes
+                            .retain(|k, _| !k.eq_ignore_ascii_case(col) || k == col);
+                        sf.attributes
+                            .insert(col.clone(), JsonValue::String(expected.clone()));
+                        rls_stamp.insert(col.clone(), JsonValue::String(expected.clone()));
+                    }
                 }
-            } else {
-                for (col, expected) in rls_preds {
-                    sf.attributes
-                        .retain(|k, _| !k.eq_ignore_ascii_case(col) || k == col);
-                    sf.attributes
-                        .insert(col.clone(), JsonValue::String(expected.clone()));
-                    rls_stamp.insert(col.clone(), JsonValue::String(expected.clone()));
+                if !rls_stamp.is_empty() {
+                    sf.rls_stamp = Some(rls_stamp);
                 }
-            }
-            if !rls_stamp.is_empty() {
-                sf.attributes.insert(
-                    crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
-                    JsonValue::Object(rls_stamp),
-                );
             }
             if sf
                 .attributes
@@ -56517,12 +56544,13 @@ impl TrajectDb {
             sp.start_ns = synced_frame.master_timestamp_ns;
             sp.end_ns = synced_frame.master_timestamp_ns;
             sp.attributes = sf.attributes.clone();
-            sp.attributes.remove(crate::model::ids::ATTR_LINKED_RLS_STAMP);
-            for (col, expected) in rls_preds {
-                if col.eq_ignore_ascii_case("user_id") && sp.user_id.is_empty() {
-                    sp.user_id = expected.clone();
-                } else if col.eq_ignore_ascii_case("agent_name") && sp.agent_name.is_empty() {
-                    sp.agent_name = expected.clone();
+            if stamp_rls_level3 {
+                for (col, expected) in rls_preds {
+                    if col.eq_ignore_ascii_case("user_id") && sp.user_id.is_empty() {
+                        sp.user_id = expected.clone();
+                    } else if col.eq_ignore_ascii_case("agent_name") && sp.agent_name.is_empty() {
+                        sp.agent_name = expected.clone();
+                    }
                 }
             }
             sp.attributes
@@ -58807,8 +58835,10 @@ fn spans_logically_equal(
     match cost_mode {
         CostCompareMode::Standalone => {
             let mut inc_c = incoming.cost_usd;
-            if source != SpanWriteSource::StoredRow
-                && flags.auto_cost_estimation
+            if !matches!(
+                source,
+                SpanWriteSource::StoredRow | SpanWriteSource::SnapshotBulk
+            ) && flags.auto_cost_estimation
                 && inc_c == 0.0
                 && !incoming.model.is_empty()
                 && !incoming.is_lww_deleted()
@@ -65540,6 +65570,7 @@ mod tests {
                         prediction_error: 0.0,
                     }],
                     created_ns: now,
+                    rls_stamp: None,
                 })?;
                 db.put_dataset(DatasetSnapshot {
                     name: "ds".into(),
@@ -65986,6 +66017,7 @@ mod tests {
                 prediction_error: 0.0,
             }],
             created_ns: now,
+            rls_stamp: None,
         })?;
         db.put_dataset(DatasetSnapshot {
             name: "s3_atomic_ds".into(),
@@ -66211,6 +66243,7 @@ mod tests {
                     prediction_error: 0.0,
                 }],
                 created_ns: FUTURE_NS,
+                rls_stamp: None,
             })?;
             db.put_dataset(DatasetSnapshot {
                 name: "pc_ds".into(),
@@ -66502,6 +66535,7 @@ mod tests {
                     prediction_error: 0.0,
                 }],
                 created_ns: now,
+                rls_stamp: None,
             })?;
             db.put_rl_signal(RlSignal {
                 signal_id: format!("rl-{uid}"),
@@ -75347,6 +75381,7 @@ mod tests {
                 last_keyframe_hash: None,
                 last_keyframe_dhash: None,
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             };
             db.create_media_track(make_track("pre_track_open", pre_track_trace))
                 .unwrap();
@@ -75402,6 +75437,7 @@ mod tests {
             last_keyframe_hash: None,
             last_keyframe_dhash: None,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         };
 
         // Case 1: uncached fresh trace with empty user_id/attributes must return promptly
@@ -75760,6 +75796,7 @@ mod tests {
             reward: Some(1.0),
             is_terminal: false,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         })
         .unwrap();
         assert_eq!(
@@ -76432,6 +76469,7 @@ mod tests {
                         span_id: None,
                         timestamp_ns: Some(now),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_a".into()],
                 )
@@ -76462,6 +76500,7 @@ mod tests {
                         caption: String::new(),
                         storage_tier: "hot".into(),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_a".into()],
                 )
@@ -76492,6 +76531,7 @@ mod tests {
                 last_keyframe_hash: None,
                 last_keyframe_dhash: None,
                 attributes: BTreeMap::new(),
+                rls_stamp: None,
             };
             db.create_media_track(make_track("trk_alice_unattr", alice_tid))
                 .unwrap();
@@ -76519,6 +76559,7 @@ mod tests {
                         span_id: None,
                         timestamp_ns: Some(now),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_b".into()],
                 )
@@ -76548,6 +76589,7 @@ mod tests {
                         span_id: None,
                         timestamp_ns: Some(now),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_shared".into()],
                 )
@@ -76655,6 +76697,7 @@ mod tests {
                         span_id: None,
                         timestamp_ns: Some(now),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_f".into()],
                 )
@@ -76670,6 +76713,7 @@ mod tests {
                         span_id: None,
                         timestamp_ns: Some(now),
                         attributes: BTreeMap::new(),
+                        rls_stamp: None,
                     },
                     &["team_f".into()],
                 )

@@ -84,6 +84,7 @@ fn make_plan(plan_id: &str, trace_id: TraceId, goal: &str, created_ns: u64) -> P
             prediction_error: 0.0,
         }],
         created_ns,
+        rls_stamp: None,
     }
 }
 

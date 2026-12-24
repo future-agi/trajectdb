@@ -566,6 +566,21 @@ fn asof_join_window_condition_order_invariant_and_ambiguous_rejected() {
         "two unshifted ASOF inequalities must return InvalidArgument, got {amb2:?}"
     );
 
+    // Qualified vs unqualified column references on the same side share the same normalized column set.
+    db.query("CREATE TABLE cam_u (ep String, c_ts Int64) ENGINE = MergeTree ORDER BY (ep, c_ts)")
+        .unwrap();
+    db.query("CREATE TABLE joints_u (ep String, j_ts Int64, v Float64) ENGINE = MergeTree ORDER BY (ep, j_ts)")
+        .unwrap();
+    db.query("INSERT INTO cam_u VALUES ('e1', 1000)").unwrap();
+    db.query("INSERT INTO joints_u VALUES ('e1', 975, 1.0), ('e1', 998, 3.0), ('e1', 1012, 4.0)")
+        .unwrap();
+    let q_mixed_qual = "SELECT cam_u.c_ts, joints_u.j_ts, joints_u.v FROM cam_u ASOF JOIN joints_u          ON cam_u.ep = joints_u.ep AND j_ts >= cam_u.c_ts - 30 AND joints_u.j_ts <= c_ts";
+    assert_eq!(
+        db.query(q_mixed_qual).unwrap().rows,
+        expected_back,
+        "mixed qualified/unqualified column references on the same side must share the same column set"
+    );
+
     // Unrelated cross-table inequality paired with an offset bound on a different column must
     // be rejected rather than adopting the unrelated column as the ASOF match key.
     db.query("CREATE TABLE cam_sz (ep String, ts Int64, sz Int64) ENGINE = MergeTree ORDER BY (ep, ts)")
@@ -611,4 +626,37 @@ fn asof_join_window_condition_order_invariant_and_ambiguous_rejected() {
             "apply level 2 must preserve legacy first-inequality evaluation order"
         );
     }
+}
+
+
+#[test]
+fn asof_join_window_dateadd_unit_keyword_matches_anchor() {
+    let tmp = TempDir::new("asof_dateadd_unit_kw");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    db.query("CREATE TABLE calls_da (id Int64, k String, ts DateTime64(9)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE jobs_da (k String, ts DateTime64(9), tag String) ENGINE = MergeTree ORDER BY ts")
+        .unwrap();
+    db.query("INSERT INTO calls_da VALUES (1, 'a', '2026-06-01 12:01:00')")
+        .unwrap();
+    db.query(
+        "INSERT INTO jobs_da VALUES
+         ('a', '2026-06-01 12:00:10', 'too_old'),
+         ('a', '2026-06-01 12:00:45', 'in_window'),
+         ('a', '2026-06-01 12:01:20', 'after_call')",
+    )
+    .unwrap();
+
+    let res = db
+        .query(
+            "SELECT c.id, j.tag FROM calls_da c ASOF JOIN jobs_da j \
+             ON c.k = j.k AND j.ts >= dateAdd(second, -30, c.ts) AND j.ts <= c.ts \
+             ORDER BY c.id",
+        )
+        .expect("ASOF JOIN with dateAdd(second, -30, c.ts) window must succeed");
+    assert_eq!(
+        res.rows,
+        vec![vec![JsonValue::Int(1), JsonValue::String("in_window".into())]]
+    );
 }

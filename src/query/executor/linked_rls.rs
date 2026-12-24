@@ -701,24 +701,19 @@ fn table_supports_stamped_rls(from: &TableRef) -> bool {
     )
 }
 
-/// Remove the internal server-stamped RLS map from materialized `attributes` objects before
-/// returning rows to SQL projections.
+/// Remove the internal server-stamped RLS metadata key from materialized rows before projection.
 pub(super) fn strip_internal_rls_stamp(rows: &mut [RowMap]) {
     for row in rows {
-        if let Some(JsonValue::Object(attrs)) = row.get_mut("attributes") {
-            attrs.remove(crate::model::ids::ATTR_LINKED_RLS_STAMP);
-        }
+        row.remove(crate::model::ids::ROW_INTERNAL_RLS_STAMP);
     }
 }
 
 fn row_stamped_policy_value(row: &RowMap, col: &str) -> Option<String> {
     let col_low = col.to_ascii_lowercase();
-    let JsonValue::Object(attrs) = row.get("attributes")? else {
-        return None;
-    };
-    // Trust ONLY the server-controlled internal RLS stamp (`ATTR_LINKED_RLS_STAMP`), which is
-    // stripped on every client ingest and written solely by server-side authorization handlers.
-    let JsonValue::Object(stamp) = attrs.get(crate::model::ids::ATTR_LINKED_RLS_STAMP)? else {
+    // Trust ONLY the record's dedicated top-level `rls_stamp` field (populated into
+    // `ROW_INTERNAL_RLS_STAMP` during row materialization). Any key inside `attributes`
+    // (including a pre-upgrade client key named `__trajectdb_rls_stamp`) is ignored.
+    let JsonValue::Object(stamp) = row.get(crate::model::ids::ROW_INTERNAL_RLS_STAMP)? else {
         return None;
     };
     let val = stamp

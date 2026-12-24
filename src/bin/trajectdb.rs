@@ -11156,6 +11156,7 @@ fn cmd_demo(args: &[String]) -> trajectdb::Result<()> {
             reward: Some(if step == 2 { 1.0 } else { 0.2 }),
             is_terminal: step == 2,
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         })?;
     }
     db.put_plan(PlanGraph {
@@ -11174,6 +11175,7 @@ fn cmd_demo(args: &[String]) -> trajectdb::Result<()> {
             prediction_error: 0.04,
         }],
         created_ns: base_ns,
+        rls_stamp: None,
     })?;
 
     db.flush()?;

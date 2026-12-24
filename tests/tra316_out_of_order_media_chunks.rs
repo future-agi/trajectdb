@@ -88,6 +88,7 @@ fn make_track(track_id: &str, trace_id: TraceId, start_ns: u64) -> MediaTrack {
         last_keyframe_dhash: None,
         chunks: Vec::new(),
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     }
 }
 

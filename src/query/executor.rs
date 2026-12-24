@@ -6006,6 +6006,17 @@ pub(crate) fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[R
     policies.iter().all(|pol| {
         row.get(&pol.filter_column)
             .or_else(|| {
+                row.get(crate::model::ids::ROW_INTERNAL_RLS_STAMP)
+                    .and_then(|a| a.as_object())
+                    .and_then(|m| {
+                        m.get(&pol.filter_column).or_else(|| {
+                            m.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                                .map(|(_, v)| v)
+                        })
+                    })
+            })
+            .or_else(|| {
                 row.get("attributes")
                     .and_then(|a| a.as_object())
                     .and_then(|m| {
@@ -9996,6 +10007,12 @@ fn execute_statement_inner_body(
                                     if !table.eq_ignore_ascii_case(&actual_name) {
                                         ctx.bind_temporal_subscript_types(&schema, &table);
                                     }
+                                    if !crate::cluster::apply_level::legacy_strict_array_and_multi_token_active() {
+                                        ctx.bind_array_subscript_types(&schema, &actual_name);
+                                        if !table.eq_ignore_ascii_case(&actual_name) {
+                                            ctx.bind_array_subscript_types(&schema, &table);
+                                        }
+                                    }
                                 } else {
                                     ctx.bind_subscript_types(&schema, &actual_name);
                                     if !table.eq_ignore_ascii_case(&actual_name) {
@@ -10074,6 +10091,12 @@ fn execute_statement_inner_body(
                                     ctx.bind_temporal_subscript_types(&schema, &actual_name);
                                     if !table.eq_ignore_ascii_case(&actual_name) {
                                         ctx.bind_temporal_subscript_types(&schema, &table);
+                                    }
+                                    if !crate::cluster::apply_level::legacy_strict_array_and_multi_token_active() {
+                                        ctx.bind_array_subscript_types(&schema, &actual_name);
+                                        if !table.eq_ignore_ascii_case(&actual_name) {
+                                            ctx.bind_array_subscript_types(&schema, &table);
+                                        }
                                     }
                                 } else {
                                     ctx.bind_subscript_types(&schema, &actual_name);
@@ -19738,6 +19761,27 @@ impl EvalContext {
         }
     }
 
+    fn bind_array_subscript_types(&mut self, schema: &CustomTableSchema, qualifier: &str) {
+        let qual_low = qualifier.to_ascii_lowercase();
+        for col in &schema.columns {
+            if !matches!(
+                unwrap_custom_col_type(&col.col_type),
+                CustomColType::Array(_)
+            ) {
+                continue;
+            }
+            let extras = self.extras.get_or_insert_with(Default::default);
+            let types = Arc::make_mut(
+                extras
+                    .subscript_column_types
+                    .get_or_insert_with(Default::default),
+            );
+            let name = col.name.to_ascii_lowercase();
+            types.insert(format!("{qual_low}.{name}"), col.col_type.clone());
+            types.entry(name).or_insert_with(|| col.col_type.clone());
+        }
+    }
+
     fn bind_subscript_types_map(
         &mut self,
         col_types: &HashMap<String, CustomColType>,
@@ -19961,11 +20005,31 @@ impl EvalContext {
 /// (used by enforced custom-table `TTL ... DELETE WHERE <expr>` compaction rules — `TRA-9`).
 /// Evaluate a standalone `WHERE` expression (e.g. custom-table `TTL ... DELETE WHERE`) and
 /// propagate any runtime evaluation error instead of silently swallowing it (`TRA-9`).
-pub(crate) fn eval_standalone_where_expr_checked(
+pub(crate) fn eval_standalone_where_expr_with_types_checked(
     expr: &Expr,
     row_data: &BTreeMap<String, JsonValue>,
+    col_types: Option<Arc<HashMap<String, crate::storage::custom_tables::CustomColType>>>,
 ) -> Result<bool> {
-    let ctx = EvalContext::default();
+    let mut ctx = EvalContext::default();
+    if let Some(types) = col_types
+        && !crate::cluster::apply_level::legacy_strict_array_and_multi_token_active()
+    {
+        let mut bound: HashMap<String, crate::storage::custom_tables::CustomColType> =
+            HashMap::new();
+        for (k, v) in types.iter() {
+            if matches!(
+                unwrap_custom_col_type(v),
+                crate::storage::custom_tables::CustomColType::Array(_)
+            ) {
+                bound.insert(k.clone(), v.clone());
+            }
+        }
+        if !bound.is_empty() {
+            ctx.extras
+                .get_or_insert_with(Default::default)
+                .subscript_column_types = Some(Arc::new(bound));
+        }
+    }
     let mut row: RowMap = RowMap::new();
     for (k, v) in row_data {
         row.insert(k.clone(), v.clone());
@@ -41432,23 +41496,42 @@ fn execute_select_leaf_inner(
                 (HashMap::new(), FstVerifiedCache::default())
             };
 
-        let unfinished_span_fallback =
-            !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
-                && stmt_touches_span_end_or_duration(&stmt)
-                && spans_may_have_unfinished(
-                    if is_lww_now {
-                        &lww_candidate_segs
-                    } else {
-                        &matching_segs
-                    },
-                    &memtable_snap,
-                );
+        // Lazily check whether unfinished spans exist only for execution paths that cannot
+        // partition clean vs. unfinished segments per-segment (columnar similarity ranking,
+        // LWW fast count/agg, and raw columnar span scan). First-page LIMIT queries that do not
+        // filter or order on end/duration columns avoid scanning legacy segments altogether.
+        let null_unfinished_active =
+            !crate::cluster::apply_level::legacy_unfinished_span_duration_active();
+        let stmt_touches_end_or_dur =
+            null_unfinished_active && stmt_touches_span_end_or_duration(&stmt);
+        let mut unfinished_probe_cache: Option<bool> = None;
+        let unfinished_segs_for_probe = if is_lww_now {
+            &lww_candidate_segs
+        } else {
+            &matching_segs
+        };
+        let mut stmt_has_unfinished_spans = || -> Result<bool> {
+            if !stmt_touches_end_or_dur {
+                return Ok(false);
+            }
+            if let Some(v) = unfinished_probe_cache {
+                return Ok(v);
+            }
+            let v = spans_may_have_unfinished_checked(
+                unfinished_segs_for_probe,
+                &memtable_snap,
+                qctx,
+            )?;
+            unfinished_probe_cache = Some(v);
+            Ok(v)
+        };
         // Only rank here when every other predicate (including injected RLS)
         // is exact on the projected columns. Otherwise use the live row snapshot.
         if !is_lww_now
             && !fast_traj_fallback
             && !needs_raw_id
-            && !unfinished_span_fallback
+            && ranking.is_some()
+            && !stmt_has_unfinished_spans()?
             && let Some(rank) = &mut ranking
             && rank.try_columnar(
                 &matching_segs,
@@ -41463,7 +41546,6 @@ fn execute_select_leaf_inner(
         let raw_id_agg_direct = ranking.is_none()
             && !is_lww_now
             && !fast_traj_fallback
-            && !unfinished_span_fallback
             && needs_raw_id
             && !stmt.distinct
             && stmt.limit_by.is_none()
@@ -41508,7 +41590,6 @@ fn execute_select_leaf_inner(
                 },
             );
         if is_raw_id_now
-            && !unfinished_span_fallback
             && !stmt.distinct
             && stmt.limit_by.is_none()
             && stmt_raw_id_vec_agg_eligible(&stmt)
@@ -41539,11 +41620,11 @@ fn execute_select_leaf_inner(
             return Ok(vec_res);
         }
         let raw_id_scan_eligible = is_raw_id_now
-            && !unfinished_span_fallback
             && !stmt_has_non_projection_raw_id(&stmt)
             && stmt.having.is_none()
             && !stmt.distinct
-            && stmt.limit_by.is_none();
+            && stmt.limit_by.is_none()
+            && !stmt_has_unfinished_spans()?;
         if raw_id_scan_eligible
             && let Some(mut scan_res) = try_vectorized_span_scan(
                 &stmt,
@@ -41571,7 +41652,6 @@ fn execute_select_leaf_inner(
             return Ok(scan_res);
         }
         let needs_payload_fallback = stream_array_agg
-            || unfinished_span_fallback
             || stmt
                 .where_clause
                 .as_ref()
@@ -41598,7 +41678,7 @@ fn execute_select_leaf_inner(
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
         if is_lww_now
             && lww_fast_agg_allowed
-            && !unfinished_span_fallback
+            && !stmt_has_unfinished_spans()?
             && ranking.is_none()
             && !stmt_uses_bm25
             && all_hints.trajectory_patterns.is_empty()
@@ -41670,9 +41750,10 @@ fn execute_select_leaf_inner(
             qctx.exec_stats.note_vectorized_span_agg();
             return Ok(vec_res);
         }
-        if needs_payload_fallback {
+        if needs_payload_fallback || stmt_has_unfinished_spans()? {
             // Query needed Merkle-offloaded payloads (`SEARCH_TEXT` or `any(input)`/`any(output)`)
-            // and bailed out of vectorized agg -> route to full streaming span path (NEVER lightweight)!
+            // or projects/filters nullable end/duration columns over unfinished spans
+            // and did not take vectorized agg -> route to full streaming span path (NEVER lightweight)!
             lww_span_fallback = Some(LwwSpanSnapshot {
                 segs: matching_segs,
                 traj_all_segs,
@@ -42750,8 +42831,19 @@ fn execute_select_leaf_inner(
             let mut collected_spans: Vec<Span> = Vec::with_capacity(target.min(4096));
             let is_ordered = !stmt.order_by.is_empty();
             let mut limit_excl_cols = no_prefilter_ext_cols.clone();
+            let limit_uses_end_or_dur = stmt
+                .where_clause
+                .as_ref()
+                .is_some_and(expr_touches_span_end_or_duration)
+                || stmt.order_by.iter().any(|ob| {
+                    ob.expr
+                        .as_ref()
+                        .is_some_and(expr_touches_span_end_or_duration)
+                        || is_span_end_or_duration_col(&ob.column)
+                });
             if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
-                && spans_may_have_unfinished(&matching_segs, &memtable_snap)
+                && limit_uses_end_or_dur
+                && spans_may_have_unfinished_checked(&matching_segs, &memtable_snap, qctx)?
             {
                 for c in [
                     "end_ns",
@@ -43866,7 +43958,8 @@ fn execute_select_leaf_inner(
 
             let mut hyd_excl_cols = no_prefilter_ext_cols.clone();
             if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
-                && spans_may_have_unfinished(&matching_segs, &memtable_snap)
+                && scan_where.is_some_and(expr_touches_span_end_or_duration)
+                && spans_may_have_unfinished_checked(&matching_segs, &memtable_snap, qctx)?
             {
                 for c in [
                     "end_ns",
@@ -44006,7 +44099,10 @@ fn execute_select_leaf_inner(
                 };
             let mut fb_excl_cols = no_prefilter_ext_cols.clone();
             if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
-                && spans_may_have_unfinished(&matching_segs, &memtable_snap)
+                && fb_where_owned
+                    .as_ref()
+                    .is_some_and(expr_touches_span_end_or_duration)
+                && spans_may_have_unfinished_checked(&matching_segs, &memtable_snap, qctx)?
             {
                 for c in [
                     "end_ns",
@@ -45160,6 +45256,9 @@ fn execute_select_leaf_inner(
                     r.insert("thermal_c".into(), JsonValue::Float(f.thermal_c as f64));
                     r.insert("reward".into(), f.reward.map(JsonValue::Float).unwrap_or(JsonValue::Null));
                     r.insert("attributes".into(), JsonValue::Object(f.attributes));
+                    if let Some(stamp) = f.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -45181,6 +45280,9 @@ fn execute_select_leaf_inner(
                     r.insert("step_count".into(), JsonValue::Int(sc as i64));
                     r.insert("mean_prediction_error".into(), JsonValue::Float(mpe));
                     r.insert("goal".into(), JsonValue::String(p.goal));
+                    if let Some(stamp) = p.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -45222,6 +45324,9 @@ fn execute_select_leaf_inner(
                     r.insert("caption".into(), JsonValue::String(a.caption));
                     r.insert("storage_tier".into(), JsonValue::String(a.storage_tier));
                     r.insert("attributes".into(), JsonValue::Object(a.attributes));
+                    if let Some(stamp) = a.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -45270,6 +45375,9 @@ fn execute_select_leaf_inner(
                     r.insert("latency_ms".into(), JsonValue::Float(c.latency_ms));
                     r.insert("succeeded".into(), JsonValue::Bool(c.succeeded));
                     r.insert("attributes".into(), JsonValue::Object(c.attributes));
+                    if let Some(stamp) = c.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -45424,6 +45532,9 @@ fn execute_select_leaf_inner(
                     );
                     r.insert("total_cost_usd".into(), JsonValue::Float(s.total_cost_usd));
                     r.insert("attributes".into(), JsonValue::Object(s.attributes));
+                    if let Some(stamp) = s.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -45607,6 +45718,9 @@ fn execute_select_leaf_inner(
                             .unwrap_or(JsonValue::Null),
                     );
                     r.insert("attributes".into(), JsonValue::Object(t.attributes));
+                    if let Some(stamp) = t.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
+                    }
                     r
                 })
                 .collect();
@@ -45721,6 +45835,9 @@ fn execute_select_leaf_inner(
                     r.insert("attributes".into(), JsonValue::Object(t.attributes));
                     if mask_physical_stats {
                         crate::multimodal::stream::mask_media_track_physical_stats(&mut r);
+                    }
+                    if let Some(stamp) = t.rls_stamp {
+                        r.insert(crate::model::ids::ROW_INTERNAL_RLS_STAMP.into(), JsonValue::Object(stamp));
                     }
                     r
                 })
@@ -47555,10 +47672,16 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
-                    let ct_push_rls: &[RlsPolicy] = if stmt.from_column_aliases.is_empty() {
-                        &rls_policies
-                    } else {
+                    let legacy_post_rename_rls =
+                        !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                            crate::cluster::apply_level::LEVEL_PRE_RENAME_RLS,
+                        );
+                    let use_aliased_ct_rls =
+                        legacy_post_rename_rls && !stmt.from_column_aliases.is_empty();
+                    let ct_push_rls: &[RlsPolicy] = if use_aliased_ct_rls {
                         &[]
+                    } else {
+                        &rls_policies
                     };
                     push_rls_ct_preds(
                         &schema,
@@ -47583,17 +47706,15 @@ fn execute_select_leaf_inner(
                     };
                     let apply_table_rls = !caller_is_admin
                         && !rls_policies.is_empty()
-                        && (stmt.from_column_aliases.is_empty()
+                        && (!use_aliased_ct_rls
                             || (!schema.allow_extra_columns
                                 && stmt.from_column_aliases.len() == cols.len()));
                     let ct_cols_have_dups = apply_table_rls
-                        && !stmt.from_column_aliases.is_empty()
+                        && use_aliased_ct_rls
                         && has_ci_duplicate_cols(&cols);
                     let rls_filter = |row: &CustomRow| -> bool {
                         if apply_table_rls {
-                            let visible = if stmt.from_column_aliases.is_empty() {
-                                row_satisfies_rls(row, &rls_policies)
-                            } else {
+                            let visible = if use_aliased_ct_rls {
                                 row_satisfies_rls_aliased(
                                     row,
                                     &cols,
@@ -47601,6 +47722,8 @@ fn execute_select_leaf_inner(
                                     &rls_policies,
                                     ct_cols_have_dups,
                                 )
+                            } else {
+                                row_satisfies_rls(row, &rls_policies)
                             };
                             if !visible {
                                 return false;
@@ -47753,8 +47876,12 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
+                    let use_aliased_mv_rls =
+                        !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                            crate::cluster::apply_level::LEVEL_PRE_RENAME_RLS,
+                        ) && !stmt.from_column_aliases.is_empty();
                     let mv_cols_have_dups = !rls_policies.is_empty()
-                        && !stmt.from_column_aliases.is_empty()
+                        && use_aliased_mv_rls
                         && has_ci_duplicate_cols(&cols);
                     let mut rows = Vec::with_capacity(if rls_policies.is_empty() {
                         mv_rows.len().min(4096)
@@ -47765,9 +47892,7 @@ fn execute_select_leaf_inner(
                     for (i, vals) in mv_rows.into_iter().enumerate() {
                         let visible = if rls_policies.is_empty() {
                             true
-                        } else if stmt.from_column_aliases.is_empty() {
-                            slice_row_satisfies_rls(&cols, &vals, &rls_policies)
-                        } else {
+                        } else if use_aliased_mv_rls {
                             aliased_slice_row_satisfies_rls(
                                 &cols,
                                 &stmt.from_column_aliases,
@@ -47775,6 +47900,8 @@ fn execute_select_leaf_inner(
                                 &rls_policies,
                                 mv_cols_have_dups,
                             )
+                        } else {
+                            slice_row_satisfies_rls(&cols, &vals, &rls_policies)
                         };
                         if !visible {
                             if (i + 1).is_multiple_of(1024) {
@@ -47830,14 +47957,16 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
+                    let use_aliased_ut_rls =
+                        !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                            crate::cluster::apply_level::LEVEL_PRE_RENAME_RLS,
+                        ) && !stmt.from_column_aliases.is_empty();
                     let ut_cols_have_dups =
-                        !stmt.from_column_aliases.is_empty() && has_ci_duplicate_cols(&cols);
+                        use_aliased_ut_rls && has_ci_duplicate_cols(&cols);
                     let mut kept = Vec::new();
                     let mut pending_ut = 0usize;
                     for (i, r) in ut.rows.into_iter().enumerate() {
-                        let visible = if stmt.from_column_aliases.is_empty() {
-                            row_satisfies_rls(&r, &rls_policies)
-                        } else {
+                        let visible = if use_aliased_ut_rls {
                             row_satisfies_rls_aliased(
                                 &r,
                                 &cols,
@@ -47845,6 +47974,8 @@ fn execute_select_leaf_inner(
                                 &rls_policies,
                                 ut_cols_have_dups,
                             )
+                        } else {
+                            row_satisfies_rls(&r, &rls_policies)
                         };
                         if !visible {
                             if (i + 1).is_multiple_of(1024) {
@@ -48317,6 +48448,22 @@ fn execute_select_leaf_inner(
     // `computer_actions`, `voice_sessions`, `voice_turns`, `media_tracks`, `dataset:<name>`,
     // `experiments`, `memories`) so a single `CREATE POLICY ... ON spans USING project_id = '...'`
     // guarantees zero cross-tenant leakage across every auxiliary table!
+    // Direct reads and level-3+ replicated apply ALWAYS evaluate linked RLS, Memories RLS, and
+    // table RLS on stored columns before applying `FROM t AS v(...)` column aliases. Below
+    // `LEVEL_PRE_RENAME_RLS`, replicated apply preserves the earlier post-rename order so
+    // rolling-upgrade replicas converge on committed DML.
+    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_PRE_RENAME_RLS,
+    ) && !stmt.from_column_aliases.is_empty()
+        && !matches!(stmt.from, TableRef::Subquery(_))
+    {
+        rename_rowmaps_with_column_aliases(
+            &mut default_cols,
+            &mut source_rows,
+            &stmt.from_column_aliases,
+            "table alias",
+        )?;
+    }
     let mut trace_linked_rls = false;
     if !span_rls_policies.is_empty() {
         match &stmt.from {
@@ -48369,6 +48516,11 @@ fn execute_select_leaf_inner(
             TableRef::MaterializedView(ref v)
                 if is_virtual_catalog_table_lower(&v.to_ascii_lowercase())
         );
+    let legacy_post_rename_replicated =
+        !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_PRE_RENAME_RLS,
+        ) && !stmt.from_column_aliases.is_empty()
+            && !matches!(stmt.from, TableRef::Subquery(_));
     if !rls_policies.is_empty() {
         let effective_rls: Vec<&RlsPolicy> = if attr_catalog_tenant_scoped
             || derived_span_rollup_rls
@@ -48403,13 +48555,17 @@ fn execute_select_leaf_inner(
             | TableRef::MediaAssets
             | TableRef::ComputerActions
             | TableRef::SensorFrames
+            | TableRef::Plans
     ) {
         linked_rls::strip_internal_rls_stamp(&mut source_rows);
     }
 
-    // Apply `FROM t AS v(c1, c2, ...)` column aliases strictly AFTER rebalance and RLS filters
+    // Apply `FROM t AS v(c1, c2, ...)` column aliases AFTER rebalance and RLS filters
     // so column renames operate only on stored columns already authorized for the caller.
-    if !stmt.from_column_aliases.is_empty() && !matches!(stmt.from, TableRef::Subquery(_)) {
+    if !legacy_post_rename_replicated
+        && !stmt.from_column_aliases.is_empty()
+        && !matches!(stmt.from, TableRef::Subquery(_))
+    {
         rename_rowmaps_with_column_aliases(
             &mut default_cols,
             &mut source_rows,
@@ -53122,6 +53278,90 @@ fn resolve_subscript_expr_type(expr: &Expr, ctx: &EvalContext) -> Option<CustomC
             match unwrap_custom_col_type(&parent) {
                 CustomColType::Array(elem) | CustomColType::Map(_, elem) => {
                     Some(elem.as_ref().clone())
+                }
+                _ => None,
+            }
+        }
+        Expr::Function { name, args }
+            if !crate::cluster::apply_level::legacy_strict_array_and_multi_token_active() =>
+        {
+            match name.to_ascii_uppercase().as_str() {
+                "ARRAYCONCAT" | "ARRAY_CONCAT" => {
+                    // Preserve the declared Array(...) type when every typed array input agrees
+                    // (or when at least one input has a declared Array type and others are untyped literals).
+                    let mut found: Option<CustomColType> = None;
+                    for arg in args {
+                        if let Some(ty) = resolve_subscript_expr_type(arg, ctx)
+                            && matches!(unwrap_custom_col_type(&ty), CustomColType::Array(_))
+                        {
+                            if let Some(ref prev) = found {
+                                if prev != &ty {
+                                    return None;
+                                }
+                            } else {
+                                found = Some(ty);
+                            }
+                        }
+                    }
+                    found
+                }
+                "ARRAYDISTINCT"
+                | "ARRAY_DISTINCT"
+                | "ARRAYSLICE"
+                | "ARRAY_SLICE"
+                | "ARRAYREVERSE"
+                | "ARRAY_REVERSE"
+                | "ARRAYSORT"
+                | "ARRAY_SORT"
+                | "ARRAYREVERSESORT"
+                | "ARRAY_REVERSE_SORT"
+                | "ARRAYCOMPACT"
+                | "ARRAY_COMPACT"
+                | "ARRAYFILTER"
+                | "ARRAY_FILTER"
+                | "ARRAYRESIZE"
+                | "ARRAY_RESIZE"
+                | "ARRAYPUSHBACK"
+                | "ARRAY_PUSH_BACK"
+                | "ARRAYPUSHFRONT"
+                | "ARRAY_PUSH_FRONT"
+                | "ARRAYPOPBACK"
+                | "ARRAY_POP_BACK"
+                | "ARRAYPOPFRONT"
+                | "ARRAY_POP_FRONT"
+                | "ARRAYSHUFFLE"
+                | "ARRAYINTERSECT"
+                | "ARRAY_INTERSECT" => args
+                    .first()
+                    .and_then(|a| resolve_subscript_expr_type(a, ctx))
+                    .filter(|ty| matches!(unwrap_custom_col_type(ty), CustomColType::Array(_))),
+                "COALESCE" | "IFNULL" => {
+                    let mut found: Option<CustomColType> = None;
+                    for arg in args {
+                        if let Some(ty) = resolve_subscript_expr_type(arg, ctx)
+                            && matches!(unwrap_custom_col_type(&ty), CustomColType::Array(_))
+                        {
+                            if let Some(ref prev) = found {
+                                if prev != &ty {
+                                    return None;
+                                }
+                            } else {
+                                found = Some(ty);
+                            }
+                        }
+                    }
+                    found
+                }
+                "IF" if args.len() == 3 => {
+                    let t1 = resolve_subscript_expr_type(&args[1], ctx)
+                        .filter(|ty| matches!(unwrap_custom_col_type(ty), CustomColType::Array(_)));
+                    let t2 = resolve_subscript_expr_type(&args[2], ctx)
+                        .filter(|ty| matches!(unwrap_custom_col_type(ty), CustomColType::Array(_)));
+                    match (t1, t2) {
+                        (Some(a), Some(b)) if a == b => Some(a),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        _ => None,
+                    }
                 }
                 _ => None,
             }
@@ -64653,7 +64893,67 @@ fn array_elem_equals_by_declared_type(
             }
             Some(false)
         }
-        CustomColType::Float32 | CustomColType::Float64 | CustomColType::Decimal { .. } => {
+        CustomColType::Decimal { .. } => {
+            fn parse_exact_decimal_i128(v: &JsonValue) -> Option<(i128, u32)> {
+                let owned: String;
+                let raw = match v {
+                    JsonValue::Int(i) => return Some((i128::from(*i), 0)),
+                    JsonValue::UInt(u) => return Some((i128::from(*u), 0)),
+                    JsonValue::Float(f) if f.is_finite() => {
+                        owned = format!("{f}");
+                        owned.as_str()
+                    }
+                    JsonValue::String(s) => s.trim(),
+                    _ => return None,
+                };
+                if raw.is_empty() || raw.contains(['e', 'E']) {
+                    return None;
+                }
+                let (neg, rest) = if let Some(r) = raw.strip_prefix('-') {
+                    (true, r)
+                } else if let Some(r) = raw.strip_prefix('+') {
+                    (false, r)
+                } else {
+                    (false, raw)
+                };
+                let (int_part, frac_part_raw) = match rest.split_once('.') {
+                    Some((i, f)) => (i, f),
+                    None => (rest, ""),
+                };
+                if (int_part.is_empty() && frac_part_raw.is_empty())
+                    || !int_part.bytes().all(|b| b.is_ascii_digit())
+                    || !frac_part_raw.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let frac_part = frac_part_raw.trim_end_matches('0');
+                let int_trimmed = int_part.trim_start_matches('0');
+                if int_trimmed.is_empty() && frac_part.is_empty() {
+                    return Some((0, 0));
+                }
+                let scale = u32::try_from(frac_part.len()).ok()?;
+                let mut digits = String::with_capacity(int_trimmed.len() + frac_part.len());
+                digits.push_str(if int_trimmed.is_empty() { "0" } else { int_trimmed });
+                digits.push_str(frac_part);
+                let mut val = digits.parse::<i128>().ok()?;
+                if neg {
+                    val = val.checked_neg()?;
+                }
+                Some((val, scale))
+            }
+            if let (Some((ma, sa)), Some((mb, sb))) =
+                (parse_exact_decimal_i128(item), parse_exact_decimal_i128(target))
+            {
+                if sa == sb {
+                    return Some(ma == mb);
+                }
+                // Trailing fractional zeros were stripped, so distinct canonical scales imply
+                // distinct decimal values (e.g. 1.5 vs 1.51).
+                return Some(false);
+            }
+            Some(false)
+        }
+        CustomColType::Float32 | CustomColType::Float64 => {
             if matches!(item, JsonValue::String(_)) || matches!(target, JsonValue::String(_)) {
                 let to_f64 = |v: &JsonValue| match v {
                     JsonValue::Float(f) => Some(*f),
@@ -98419,6 +98719,9 @@ enum VecPred {
         op: crate::query::simd::SimdCmpOp,
         val: u64,
     },
+    CoreEndDurationIsNull {
+        is_not_null: bool,
+    },
     AttrIsNull {
         key: String,
         is_not_null: bool,
@@ -98492,12 +98795,23 @@ impl AttrProbe {
 }
 /// Returns `true` if `p` can evaluate to SQL `UNKNOWN` (NULL) under 3-valued logic, so wrapping
 /// it in `NOT(...)` must NOT simply flip its bitmask!
+#[inline]
+fn is_vec_end_or_duration_col(c: &str) -> bool {
+    matches!(c, "end_ns" | "duration_ns" | "duration_ms")
+}
+
 fn vec_pred_nullable_attr(p: &VecPred) -> bool {
     match p {
         VecPred::And(l, r) | VecPred::Or(l, r) => {
             vec_pred_nullable_attr(l) || vec_pred_nullable_attr(r)
         }
         VecPred::Not(inner) => vec_pred_nullable_attr(inner),
+        VecPred::CoreNumCmp { col, .. } | VecPred::CoreU64Cmp { col, .. }
+            if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                && is_vec_end_or_duration_col(col) =>
+        {
+            true
+        }
         VecPred::AttrBoolCmp { .. }
         | VecPred::AttrStrCmp { .. }
         | VecPred::AttrStrIn { .. }
@@ -99062,6 +99376,11 @@ fn unwrap_vec_pred_lit(expr: &Expr) -> Option<Literal> {
 }
 
 fn is_vec_non_null_core_col(cl: &str) -> bool {
+    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+        && is_vec_end_or_duration_col(cl)
+    {
+        return false;
+    }
     cl == "trace_id" || cl == "span_id" || is_vec_core_str_col(cl) || is_vec_core_num_col(cl)
 }
 
@@ -99601,6 +99920,7 @@ fn vec_pred_references_col(pred: &VecPred, target: &str) -> bool {
         | VecPred::CoreStrRegex { col, .. }
         | VecPred::CoreNumCmp { col, .. }
         | VecPred::CoreU64Cmp { col, .. } => col == target,
+        VecPred::CoreEndDurationIsNull { .. } => is_vec_end_or_duration_col(target),
         _ => false,
     }
 }
@@ -100206,16 +100526,26 @@ fn compile_vec_pred(
             Box::new(compile_vec_pred(right, needed_attrs, ctx)?),
         )),
         Expr::Not(inner) => {
-            if let Expr::IsNull { expr: target, negated } = inner.as_ref()
-                && let Some(key) = extract_attr_key(target)
-            {
-                if !needed_attrs.contains(&key) {
-                    needed_attrs.push(key.clone());
+            if let Expr::IsNull { expr: target, negated } = inner.as_ref() {
+                if let Some(key) = extract_attr_key(target) {
+                    if !needed_attrs.contains(&key) {
+                        needed_attrs.push(key.clone());
+                    }
+                    return Some(VecPred::AttrIsNull {
+                        key,
+                        is_not_null: !*negated,
+                    });
                 }
-                return Some(VecPred::AttrIsNull {
-                    key,
-                    is_not_null: !*negated,
-                });
+                if let Expr::Column(c) = target.as_ref() {
+                    let cl = canonical_vec_span_col(c);
+                    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                        && is_vec_end_or_duration_col(&cl)
+                    {
+                        return Some(VecPred::CoreEndDurationIsNull {
+                            is_not_null: !*negated,
+                        });
+                    }
+                }
             }
             let p = compile_vec_pred(inner, needed_attrs, ctx)?;
             if vec_pred_nullable_attr(&p) {
@@ -100240,6 +100570,13 @@ fn compile_vec_pred(
                         VecPred::AlwaysTrue
                     } else {
                         VecPred::Not(Box::new(VecPred::AlwaysTrue))
+                    });
+                }
+                if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                    && is_vec_end_or_duration_col(&cl)
+                {
+                    return Some(VecPred::CoreEndDurationIsNull {
+                        is_not_null: *negated,
                     });
                 }
             }
@@ -100363,6 +100700,12 @@ fn compile_vec_pred(
                             VecPred::AlwaysTrue
                         } else {
                             VecPred::Not(Box::new(VecPred::AlwaysTrue))
+                        })
+                    } else if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                        && is_vec_end_or_duration_col(&cl)
+                    {
+                        Some(VecPred::CoreEndDurationIsNull {
+                            is_not_null: name == "ISNOTNULL",
                         })
                     } else {
                         None
@@ -101346,6 +101689,7 @@ fn collect_vec_pred_col_mask(pred: &VecPred, mask: &mut crate::storage::columnar
             }
         }
         VecPred::AlwaysTrue
+        | VecPred::CoreEndDurationIsNull { .. }
         | VecPred::AttrIsNull { .. }
         | VecPred::AttrBoolCmp { .. }
         | VecPred::AttrStrCmp { .. }
@@ -102098,6 +102442,15 @@ fn eval_vec_pred_bitmask(
             }
             mask
         }
+        VecPred::CoreEndDurationIsNull { is_not_null } => {
+            // `eval_vec_pred_bitmask` runs only on segments guaranteed free of unfinished spans,
+            // where every span has non-null `end_ns`/`duration_ns`/`duration_ms`.
+            if *is_not_null {
+                bitmask_all_ones(n)
+            } else {
+                vec![0u64; words]
+            }
+        }
         VecPred::AttrIsNull { key, is_not_null } => {
             if let Some(col) = shredded.get(key) {
                 let mut mask = vec![0u64; words];
@@ -102302,6 +102655,12 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
             negated,
         } => regex.is_match(span_str(col)) ^ *negated,
         VecPred::CoreNumCmp { col, op, val } => {
+            if is_vec_end_or_duration_col(col)
+                && sp.is_unfinished()
+                && !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+            {
+                return false;
+            }
             let num = match col.as_str() {
                 "cost_usd" => sp.cost_usd,
                 "duration_ms" => sp.duration_ms(),
@@ -102325,6 +102684,12 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
             }
         }
         VecPred::CoreU64Cmp { col, op, val } => {
+            if is_vec_end_or_duration_col(col)
+                && sp.is_unfinished()
+                && !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+            {
+                return false;
+            }
             let num = match col.as_str() {
                 "start_ns" => sp.start_ns,
                 "end_ns" => sp.end_ns,
@@ -102343,6 +102708,15 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
                 SimdCmpOp::Le => num <= *val,
                 SimdCmpOp::Gt => num > *val,
                 SimdCmpOp::Ge => num >= *val,
+            }
+        }
+        VecPred::CoreEndDurationIsNull { is_not_null } => {
+            let is_null = sp.is_unfinished()
+                && !crate::cluster::apply_level::legacy_unfinished_span_duration_active();
+            if *is_not_null {
+                !is_null
+            } else {
+                is_null
             }
         }
         VecPred::AttrIsNull { key, is_not_null } => {
@@ -103251,12 +103625,7 @@ fn try_vectorized_span_aggregation(
     if !has_agg {
         return Ok(None);
     }
-    if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
-        && stmt_touches_span_end_or_duration(stmt)
-        && spans_may_have_unfinished(matching_segs, memtable)
-    {
-        return Ok(None);
-    }
+
 
     let mut needed_attrs: Vec<String> = Vec::new();
     let mut col_mask = ColMask::default();
@@ -112363,14 +112732,72 @@ fn try_vectorized_span_aggregation(
             .sum()
     };
 
-    let column_segs = if stream_arrays { &[] } else { matching_segs };
-    let any_remote_seg = column_segs.iter().any(|s| s.is_remote());
+    let null_unfinished_spans =
+        !crate::cluster::apply_level::legacy_unfinished_span_duration_active();
+    let check_unfinished_per_seg =
+        null_unfinished_spans && stmt_touches_span_end_or_duration(stmt);
+    let mut column_segs: Vec<(usize, &Arc<ColumnarSegment>)> = Vec::new();
+    let mut stream_segs: Vec<(usize, &Arc<ColumnarSegment>)> = Vec::new();
+    if stream_arrays {
+        stream_segs.extend(matching_segs.iter().enumerate());
+    } else if check_unfinished_per_seg {
+        // Partition clean vs. unfinished segments using zero-I/O footer/cache markers first;
+        // if multiple unprobed legacy segments exist after an upgrade, probe them in parallel
+        // with deadline enforcement so cold probes never serialize across hundreds of segments.
+        let mut unprobed_indices: Vec<usize> = Vec::new();
+        let mut is_dirty: Vec<Option<bool>> = Vec::with_capacity(matching_segs.len());
+        for (orig_idx, seg) in matching_segs.iter().enumerate() {
+            let cached = seg.may_have_unfinished_spans_cached();
+            if cached.is_none() {
+                unprobed_indices.push(orig_idx);
+            }
+            is_dirty.push(cached);
+        }
+        if unprobed_indices.len() <= 1 {
+            for idx in unprobed_indices {
+                is_dirty[idx] = Some(matching_segs[idx].may_have_unfinished_spans_checked(qctx)?);
+            }
+        } else {
+            let probe_workers = unprobed_indices.len().min(MAX_QUERY_WORKERS);
+            let next_p = AtomicUsize::new(0);
+            let probe_results: Vec<Result<Vec<(usize, bool)>>> =
+                crate::query::morsel::run_scoped_map(probe_workers, probe_workers, |_| {
+                    let mut out = Vec::new();
+                    loop {
+                        qctx.check()?;
+                        let pos = next_p.fetch_add(1, AtomicOrdering::Relaxed);
+                        if pos >= unprobed_indices.len() {
+                            break;
+                        }
+                        let seg_idx = unprobed_indices[pos];
+                        let dirty = matching_segs[seg_idx].may_have_unfinished_spans_checked(qctx)?;
+                        out.push((seg_idx, dirty));
+                    }
+                    Ok(out)
+                });
+            for res in probe_results {
+                for (seg_idx, dirty) in res? {
+                    is_dirty[seg_idx] = Some(dirty);
+                }
+            }
+        }
+        for (orig_idx, seg) in matching_segs.iter().enumerate() {
+            if is_dirty[orig_idx].unwrap_or(true) {
+                stream_segs.push((orig_idx, seg));
+            } else {
+                column_segs.push((orig_idx, seg));
+            }
+        }
+    } else {
+        column_segs.extend(matching_segs.iter().enumerate());
+    }
+    let any_remote_seg = column_segs.iter().any(|(_, s)| s.is_remote());
     let worker_count = column_segs
         .len()
         .min(if any_remote_seg { 12 } else { MAX_QUERY_WORKERS });
     if worker_count <= 1 {
-        for (seg_idx, seg) in column_segs.iter().enumerate() {
-            accum_segment(seg_idx, seg, &mut groups, &mut ext_agg)?;
+        for &(orig_seg_idx, seg) in &column_segs {
+            accum_segment(orig_seg_idx, seg, &mut groups, &mut ext_agg)?;
             if let Some((spill_base, spill_thresh)) = spill_cfg {
                 let base_est = groups.len().saturating_mul(per_group_acc_bytes);
                 let est = base_est.saturating_add(extra_len_bytes_of(&groups));
@@ -112421,7 +112848,8 @@ fn try_vectorized_span_aggregation(
                     if idx >= column_segs.len() {
                         break;
                     }
-                    accum_ref(idx, &column_segs[idx], &mut local, &mut local_ext)?;
+                    let (orig_seg_idx, seg_ref) = column_segs[idx];
+                    accum_ref(orig_seg_idx, seg_ref, &mut local, &mut local_ext)?;
                     if let Some((spill_base, spill_thresh)) = spill_cfg {
                         let base_est = local.len().saturating_mul(per_group_acc_bytes);
                         let est = base_est.saturating_add(extra_len_ref(&local));
@@ -112606,14 +113034,17 @@ fn try_vectorized_span_aggregation(
         let root = attr_path_root(key);
         sp.attributes.get(root)?.json_path(&key[root.len()..]).cloned()
     };
+    let span_col_is_null = |sp: &Span, col: &str| -> bool {
+        null_unfinished_spans && sp.is_unfinished() && is_vec_end_or_duration_col(col)
+    };
     let get_span_num_src = |sp: &Span, ns: &NumSrc| -> Option<f64> {
         match ns {
-            NumSrc::Core(c) => Some(get_span_core_num(sp, c)),
+            NumSrc::Core(c) => (!span_col_is_null(sp, c)).then(|| get_span_core_num(sp, c)),
             NumSrc::Attr(k) => get_span_attr(sp, k).and_then(|v| v.as_f64()),
-            NumSrc::CoreSq(c) => {
+            NumSrc::CoreSq(c) => (!span_col_is_null(sp, c)).then(|| {
                 let v = get_span_core_num(sp, c);
-                Some(v * v)
-            }
+                v * v
+            }),
             NumSrc::AttrSq(k) => get_span_attr(sp, k)
                 .and_then(|v| v.as_f64())
                 .map(|v| v * v),
@@ -112640,19 +113071,25 @@ fn try_vectorized_span_aggregation(
                     sp.span_id.to_hex()
                 }),
                 ValSrc::CoreStr(c) => JsonValue::String(span_str(sp, c)),
-                ValSrc::CoreNum(c) => match c.as_str() {
-                    "cost_usd" => JsonValue::Float(sp.cost_usd),
-                    "duration_ms" => JsonValue::Float(sp.duration_ms()),
-                    "duration_ns" => JsonValue::Int(sp.duration_ns() as i64),
-                    "input_tokens" => JsonValue::Int(sp.input_tokens as i64),
-                    "output_tokens" => JsonValue::Int(sp.output_tokens as i64),
-                    "cache_read_tokens" => JsonValue::Int(sp.cache_read_tokens as i64),
-                    "total_tokens" => JsonValue::Int(sp.total_tokens() as i64),
-                    "start_ns" => JsonValue::Int(sp.start_ns as i64),
-                    "end_ns" => JsonValue::Int(sp.end_ns as i64),
-                    "step_index" => JsonValue::Int(sp.step_index as i64),
-                    _ => JsonValue::Float(span_num(sp, c)),
-                },
+                ValSrc::CoreNum(c) => {
+                    if span_col_is_null(sp, c) {
+                        JsonValue::Null
+                    } else {
+                        match c.as_str() {
+                            "cost_usd" => JsonValue::Float(sp.cost_usd),
+                            "duration_ms" => JsonValue::Float(sp.duration_ms()),
+                            "duration_ns" => JsonValue::Int(sp.duration_ns() as i64),
+                            "input_tokens" => JsonValue::Int(sp.input_tokens as i64),
+                            "output_tokens" => JsonValue::Int(sp.output_tokens as i64),
+                            "cache_read_tokens" => JsonValue::Int(sp.cache_read_tokens as i64),
+                            "total_tokens" => JsonValue::Int(sp.total_tokens() as i64),
+                            "start_ns" => JsonValue::Int(sp.start_ns as i64),
+                            "end_ns" => JsonValue::Int(sp.end_ns as i64),
+                            "step_index" => JsonValue::Int(sp.step_index as i64),
+                            _ => JsonValue::Float(span_num(sp, c)),
+                        }
+                    }
+                }
                 ValSrc::Attr(k) => span_attr(sp, k).unwrap_or(JsonValue::Null),
             }
         };
@@ -112677,7 +113114,10 @@ fn try_vectorized_span_aggregation(
             })
             .sum()
     };
-    let mut accumulate_span = |mem_idx: usize, sp: &Span| -> Result<()> {
+    let mut stream_row_seq: usize = 0;
+    let mut accumulate_span = |sample_loc: PayloadSampleLoc, sp: &Span| -> Result<()> {
+        let mem_idx = stream_row_seq;
+        stream_row_seq = stream_row_seq.wrapping_add(1);
         if let Some(ref pred) = compiled_pred
             && !eval_vec_pred_span(pred, sp)
         {
@@ -112697,41 +113137,61 @@ fn try_vectorized_span_aggregation(
                         .map(|v| to_group_key(&v))
                         .unwrap_or(TypedGroupKey::Null),
                     VecGroupKeySpec::TimeTrunc { col, unit } => {
-                        let ts = if col == "end_ns" {
-                            sp.end_ns as i64
+                        if span_col_is_null(sp, col) {
+                            TypedGroupKey::Null
                         } else {
-                            sp.start_ns as i64
-                        };
-                        TypedGroupKey::Int(trunc_ns_by_unit_checked(ts, unit)?)
+                            let ts = if col == "end_ns" {
+                                sp.end_ns as i64
+                            } else {
+                                sp.start_ns as i64
+                            };
+                            TypedGroupKey::Int(trunc_ns_by_unit_checked(ts, unit)?)
+                        }
                     }
                     VecGroupKeySpec::TimeTruncWeekSunday { col } => {
-                        let ts = if col == "end_ns" {
-                            sp.end_ns as i64
+                        if span_col_is_null(sp, col) {
+                            TypedGroupKey::Null
                         } else {
-                            sp.start_ns as i64
-                        };
-                        TypedGroupKey::Int(trunc_ns_week_sunday(ts))
+                            let ts = if col == "end_ns" {
+                                sp.end_ns as i64
+                            } else {
+                                sp.start_ns as i64
+                            };
+                            TypedGroupKey::Int(trunc_ns_week_sunday(ts))
+                        }
                     }
                     VecGroupKeySpec::TimeInterval { col, n, unit } => {
-                        let ts = if col == "end_ns" {
-                            sp.end_ns as i64
+                        if span_col_is_null(sp, col) {
+                            TypedGroupKey::Null
                         } else {
-                            sp.start_ns as i64
-                        };
-                        TypedGroupKey::Int(floor_ts_by_interval_checked(ts, *n, unit)?)
+                            let ts = if col == "end_ns" {
+                                sp.end_ns as i64
+                            } else {
+                                sp.start_ns as i64
+                            };
+                            TypedGroupKey::Int(floor_ts_by_interval_checked(ts, *n, unit)?)
+                        }
                     }
                     VecGroupKeySpec::TimeBucketMs { col, bucket_ms } => {
-                        let ts = if col == "end_ns" {
-                            sp.end_ns as i64
+                        if span_col_is_null(sp, col) {
+                            TypedGroupKey::Null
                         } else {
-                            sp.start_ns as i64
-                        };
-                        let bns = bucket_ms.saturating_mul(1_000_000).max(1);
-                        TypedGroupKey::Int((ts / bns) * bns)
+                            let ts = if col == "end_ns" {
+                                sp.end_ns as i64
+                            } else {
+                                sp.start_ns as i64
+                            };
+                            let bns = bucket_ms.saturating_mul(1_000_000).max(1);
+                            TypedGroupKey::Int((ts / bns) * bns)
+                        }
                     }
                     VecGroupKeySpec::WidthBucket { col, lo, hi, nb } => {
-                        let v = get_span_core_num(sp, col);
-                        TypedGroupKey::Int(compute_width_bucket(v, *lo, *hi, *nb))
+                        if span_col_is_null(sp, col) {
+                            TypedGroupKey::Null
+                        } else {
+                            let v = get_span_core_num(sp, col);
+                            TypedGroupKey::Int(compute_width_bucket(v, *lo, *hi, *nb))
+                        }
                     }
                     VecGroupKeySpec::WidthBucketAttr {
                         key,
@@ -112807,6 +113267,7 @@ fn try_vectorized_span_aggregation(
                     let ok = match vs {
                         ValSrc::Attr(k) => get_span_attr(sp, k)
                             .is_some_and(|v| !matches!(v, JsonValue::Null)),
+                        ValSrc::CoreNum(col) => !span_col_is_null(sp, col),
                         _ => true,
                     };
                     if ok {
@@ -112829,7 +113290,7 @@ fn try_vectorized_span_aggregation(
                             h.insert_bytes(&hex);
                         }
                         ValSrc::CoreStr(c) => h.insert_str(&get_span_str(sp, c)),
-                        ValSrc::CoreNum(c) => {
+                        ValSrc::CoreNum(c) if !span_col_is_null(sp, c) => {
                             let jv = match c.as_str() {
                                 "cost_usd" => JsonValue::Float(sp.cost_usd),
                                 "duration_ms" => JsonValue::Float(sp.duration_ms()),
@@ -112845,6 +113306,7 @@ fn try_vectorized_span_aggregation(
                             };
                             hll_insert_canonical_json(h, &jv);
                         }
+                        ValSrc::CoreNum(_) => {}
                         ValSrc::Attr(k) => {
                             if let Some(v) = get_span_attr(sp, k) {
                                 hll_insert_canonical_json(h, &v);
@@ -112857,7 +113319,7 @@ fn try_vectorized_span_aggregation(
                         ValSrc::CoreTraceId => Some(TypedGroupKey::Str(sp.trace_id.to_hex())),
                         ValSrc::CoreSpanId => Some(TypedGroupKey::Str(sp.span_id.to_hex())),
                         ValSrc::CoreStr(c) => Some(TypedGroupKey::Str(get_span_str(sp, c))),
-                        ValSrc::CoreNum(c) => {
+                        ValSrc::CoreNum(c) if !span_col_is_null(sp, c) => {
                             let jv = match c.as_str() {
                                 "cost_usd" => JsonValue::Float(sp.cost_usd),
                                 "duration_ms" => JsonValue::Float(sp.duration_ms()),
@@ -112873,6 +113335,7 @@ fn try_vectorized_span_aggregation(
                             };
                             Some(to_group_key(&jv))
                         }
+                        ValSrc::CoreNum(_) => None,
                         ValSrc::Attr(k) => get_span_attr(sp, k)
                             .filter(|v| !matches!(v, JsonValue::Null))
                             .map(|v| to_group_key(&v)),
@@ -112890,7 +113353,7 @@ fn try_vectorized_span_aggregation(
                             ValSrc::CoreTraceId => Some(TypedGroupKey::Str(sp.trace_id.to_hex())),
                             ValSrc::CoreSpanId => Some(TypedGroupKey::Str(sp.span_id.to_hex())),
                             ValSrc::CoreStr(c) => Some(TypedGroupKey::Str(get_span_str(sp, c))),
-                            ValSrc::CoreNum(c) => {
+                            ValSrc::CoreNum(c) if !span_col_is_null(sp, c) => {
                                 let jv = match c.as_str() {
                                     "cost_usd" => JsonValue::Float(sp.cost_usd),
                                     "duration_ms" => JsonValue::Float(sp.duration_ms()),
@@ -112908,6 +113371,7 @@ fn try_vectorized_span_aggregation(
                                 };
                                 Some(to_group_key(&jv))
                             }
+                            ValSrc::CoreNum(_) => None,
                             ValSrc::Attr(k) => get_span_attr(sp, k)
                                 .filter(|v| !matches!(v, JsonValue::Null))
                                 .map(|v| to_group_key(&v)),
@@ -112963,15 +113427,19 @@ fn try_vectorized_span_aggregation(
                     }
                 }
                 (Acc::MinInt(m), LeafAggSpec::Min(NumSrc::Core(c))) => {
-                    let v = get_span_core_int(sp, c);
-                    if m.is_none_or(|cur| v < cur) {
-                        *m = Some(v);
+                    if !span_col_is_null(sp, c) {
+                        let v = get_span_core_int(sp, c);
+                        if m.is_none_or(|cur| v < cur) {
+                            *m = Some(v);
+                        }
                     }
                 }
                 (Acc::MaxInt(m), LeafAggSpec::Max(NumSrc::Core(c))) => {
-                    let v = get_span_core_int(sp, c);
-                    if m.is_none_or(|cur| v > cur) {
-                        *m = Some(v);
+                    if !span_col_is_null(sp, c) {
+                        let v = get_span_core_int(sp, c);
+                        if m.is_none_or(|cur| v > cur) {
+                            *m = Some(v);
+                        }
                     }
                 }
                 (Acc::MinJson(slot), LeafAggSpec::Min(NumSrc::Attr(k))) => {
@@ -112988,8 +113456,10 @@ fn try_vectorized_span_aggregation(
                     Acc::Quantile(q),
                     LeafAggSpec::PercentileDisc(NumSrc::Core(c), _, _),
                 ) if matches!(q.as_ref(), HybridQuantile::ExactUnboundedInt(_)) => {
-                    let v = get_span_core_int(sp, c);
-                    q.add_i64_charged(v, qctx)?;
+                    if !span_col_is_null(sp, c) {
+                        let v = get_span_core_int(sp, c);
+                        q.add_i64_charged(v, qctx)?;
+                    }
                 }
                 (
                     Acc::Quantile(q),
@@ -113038,7 +113508,7 @@ fn try_vectorized_span_aggregation(
                 (Acc::AnyPayload(slot), LeafAggSpec::AnyPayload { is_last, .. })
                     if *is_last || slot.is_none() =>
                 {
-                    *slot = Some(PayloadSampleLoc::Mem(mem_idx));
+                    *slot = Some(sample_loc);
                 }
                 _ => {}
             }
@@ -113056,36 +113526,55 @@ fn try_vectorized_span_aggregation(
         Ok(())
     };
 
-    if stream_arrays {
-        // Read each requested root at most once per span. Include direct keys
-        // because an attribute can literally be named "items[0]".
-        let roots: BTreeSet<&str> = needed_attrs
-            .iter()
-            .flat_map(|k| [k.as_str(), attr_path_root(k)])
-            .collect();
-        for seg in matching_segs {
+    if !stream_segs.is_empty() {
+        // Read each requested root at most once per span when streaming array paths. Include
+        // direct keys because an attribute can literally be named "items[0]".
+        let roots: BTreeSet<&str> = if stream_arrays {
+            needed_attrs
+                .iter()
+                .flat_map(|k| [k.as_str(), attr_path_root(k)])
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        for &(orig_seg_idx, seg) in &stream_segs {
+            let mut seg_row_offset: u32 = 0;
             seg.for_each_row_group(None, None, |spans| {
                 qctx.check()?;
+                let batch_len = spans.len() as u32;
                 for (i, mut sp) in spans.into_iter().enumerate() {
+                    let row_idx = seg_row_offset.saturating_add(i as u32);
                     let mut hydrated = 0usize;
-                    for &root in &roots {
-                        if let Some(value) = sp.attributes.get_mut(root) {
-                            let bytes = crate::engine::hydrate_attr_value(value, merkle_handle)?;
-                            if bytes > 0 {
-                                qctx.reserve_memory(bytes)?;
-                                hydrated = hydrated.saturating_add(bytes);
+                    if !roots.is_empty() {
+                        for &root in &roots {
+                            if let Some(value) = sp.attributes.get_mut(root) {
+                                let bytes =
+                                    crate::engine::hydrate_attr_value(value, merkle_handle)?;
+                                if bytes > 0 {
+                                    qctx.reserve_memory(bytes)?;
+                                    hydrated = hydrated.saturating_add(bytes);
+                                }
                             }
                         }
                     }
-                    accumulate_span(i, &sp)?;
-                    qctx.release_memory(hydrated);
+                    accumulate_span(
+                        PayloadSampleLoc::Seg {
+                            seg_idx: orig_seg_idx as u32,
+                            row_idx,
+                        },
+                        &sp,
+                    )?;
+                    if hydrated > 0 {
+                        qctx.release_memory(hydrated);
+                    }
                 }
+                seg_row_offset = seg_row_offset.saturating_add(batch_len);
                 Ok(true)
             })?;
         }
     }
     for (mem_idx, sp) in memtable.iter().enumerate() {
-        accumulate_span(mem_idx, sp)?;
+        accumulate_span(PayloadSampleLoc::Mem(mem_idx), sp)?;
     }
 
     // Finalize groups -> post-aggregate expression evaluation, HAVING, ORDER BY, OFFSET/LIMIT!
@@ -113947,7 +114436,7 @@ fn try_vectorized_span_scan(
     }
     if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
         && stmt_touches_span_end_or_duration(stmt)
-        && spans_may_have_unfinished(matching_segs, memtable)
+        && spans_may_have_unfinished_checked(matching_segs, memtable, qctx)?
     {
         return Ok(None);
     }
@@ -118279,12 +118768,37 @@ fn stmt_touches_span_end_or_duration(stmt: &SelectStmt) -> bool {
     false
 }
 
-fn spans_may_have_unfinished(
+fn spans_may_have_unfinished_checked(
     matching_segs: &[Arc<ColumnarSegment>],
     memtable: &[Arc<Span>],
-) -> bool {
-    memtable.iter().any(|sp| sp.is_unfinished())
-        || matching_segs.iter().any(|seg| seg.may_have_unfinished_spans())
+    qctx: &QueryExecutionContext,
+) -> Result<bool> {
+    const MAX_LEGACY_UNFINISHED_PROBES_PER_QUERY: usize = 8;
+    if memtable.iter().any(|sp| sp.is_unfinished()) {
+        return Ok(true);
+    }
+    // Check zero-I/O footer markers and cached probes across all segments first.
+    let mut unprobed_legacy: Vec<&Arc<ColumnarSegment>> = Vec::new();
+    for seg in matching_segs {
+        match seg.may_have_unfinished_spans_cached() {
+            Some(true) => return Ok(true),
+            Some(false) => {}
+            None => unprobed_legacy.push(seg),
+        }
+    }
+    // On freshly upgraded stores with many legacy segments, bound eager probing so first-page
+    // queries never read every old segment sequentially: conservatively report `true` once the
+    // small per-query probe budget is exhausted, letting LIMIT streaming read only top segments.
+    if unprobed_legacy.len() > MAX_LEGACY_UNFINISHED_PROBES_PER_QUERY {
+        qctx.check()?;
+        return Ok(true);
+    }
+    for seg in unprobed_legacy {
+        if seg.may_have_unfinished_spans_checked(qctx)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn collect_alias_referenced_cols(stmt: &SelectStmt, alias: &str) -> Option<Vec<String>> {
@@ -118547,7 +119061,7 @@ fn try_fast_span_self_join_agg(
     };
     if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
         && stmt_touches_span_end_or_duration(stmt)
-        && spans_may_have_unfinished(matching_segs, memtable_snap)
+        && spans_may_have_unfinished_checked(matching_segs, memtable_snap, qctx)?
     {
         return Ok(None);
     }
@@ -120263,7 +120777,7 @@ fn try_scan_spans_left_for_join(
     };
     if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
         && left_cols.iter().any(|c| is_span_end_or_duration_col(c))
-        && spans_may_have_unfinished(matching_segs, memtable_snap)
+        && spans_may_have_unfinished_checked(matching_segs, memtable_snap, qctx)?
     {
         return Ok(None);
     }
@@ -121321,12 +121835,23 @@ fn execute_join(
                     other_residuals.push(conj);
                 }
             } else {
-                fn expr_col_set(e: &Expr) -> std::collections::BTreeSet<String> {
+                let expr_col_set = |e: &Expr| -> std::collections::BTreeSet<String> {
                     let mut cols = Vec::new();
                     let mut wild = false;
                     expr_collect_col_refs(e, &mut cols, &mut wild);
-                    cols.into_iter().map(|c| c.to_ascii_lowercase()).collect()
-                }
+                    cols.into_iter()
+                        .filter(|c| {
+                            let (il, ir) = classify_side(c);
+                            il || ir
+                        })
+                        .map(|c| {
+                            c.rsplit('.')
+                                .next()
+                                .unwrap_or(&c)
+                                .to_ascii_lowercase()
+                        })
+                        .collect()
+                };
                 // Identify cross-table inequality candidates by their index in `residuals` so
                 // every non-chosen residual keeps its exact written evaluation order.
                 let mut candidates: Vec<(usize, Expr, BinOp, Expr)> = Vec::new();
@@ -126557,11 +127082,39 @@ fn builtin_table_core_columns(table: &str) -> Option<Vec<(&'static str, &'static
             ("tool_name", "String"),
             ("status", "LowCardinality(String)"),
             ("start_time", "DateTime64(6, 'UTC')"),
-            ("end_time", "Nullable(DateTime64(6, 'UTC'))"),
+            (
+                "end_time",
+                if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                    "DateTime64(6, 'UTC')"
+                } else {
+                    "Nullable(DateTime64(6, 'UTC'))"
+                },
+            ),
             ("start_ns", "UInt64"),
-            ("end_ns", "UInt64"),
-            ("duration_ms", "Float64"),
-            ("latency_ms", "Float64"),
+            (
+                "end_ns",
+                if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                    "UInt64"
+                } else {
+                    "Nullable(Int64)"
+                },
+            ),
+            (
+                "duration_ms",
+                if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                    "Float64"
+                } else {
+                    "Nullable(Float64)"
+                },
+            ),
+            (
+                "latency_ms",
+                if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                    "Float64"
+                } else {
+                    "Nullable(Float64)"
+                },
+            ),
             ("input_tokens", "UInt64"),
             ("output_tokens", "UInt64"),
             ("cache_read_tokens", "UInt64"),
@@ -147127,6 +147680,8 @@ mod tests {
         let allowed: std::collections::HashSet<String> = [
             "ct_rls_alias".to_string(),
             "dst_rls_alias".to_string(),
+            "ut_rls_alias".to_string(),
+            "mv_rls_alias".to_string(),
         ]
         .into_iter()
         .collect();
@@ -147161,8 +147716,9 @@ mod tests {
         )
         .unwrap();
 
-        // Direct query: FROM column aliases rename (tenant, v) -> (z, tenant) before RLS
-        // evaluates `tenant = 'acme'`, so row 2 ('beta', 'acme') is kept and row 1 is filtered.
+        // Direct (level-3) query: RLS evaluates `tenant = 'acme'` on stored columns BEFORE
+        // FROM column aliases rename (tenant, v) -> (z, tenant), so only row 1 ('acme', 'x') is
+        // visible and row 2 ('beta', 'acme') is filtered out.
         let direct = db
             .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
             .unwrap();
@@ -147170,8 +147726,52 @@ mod tests {
         assert_eq!(
             direct.rows,
             vec![vec![
-                JsonValue::String("beta".into()),
                 JsonValue::String("acme".into()),
+                JsonValue::String("x".into()),
+            ]]
+        );
+
+        // Also verify pre-rename RLS on a relational user table and a snapshot materialized view:
+        // authorized owners keep their renamed rows, while cross-tenant rows with matching aliased
+        // values are denied.
+        db.query("CREATE TABLE ut_rls_alias (tenant TEXT, v TEXT)").unwrap();
+        db.query("INSERT INTO ut_rls_alias VALUES ('acme', 'u_ok'), ('beta', 'acme')").unwrap();
+        db.query("CREATE TABLE ct_mv_src (tenant String, v String) ENGINE = MergeTree ORDER BY tenant")
+            .unwrap();
+        db.query("INSERT INTO ct_mv_src VALUES ('acme', 'x'), ('beta', 'acme')").unwrap();
+        db.query("CREATE MATERIALIZED VIEW mv_rls_alias AS SELECT tenant, v FROM ct_mv_src")
+            .unwrap();
+        for tbl in ["ut_rls_alias", "mv_rls_alias"] {
+            db.create_policy(RlsPolicy {
+                policy_name: format!("p_{tbl}_tenant"),
+                table_name: tbl.into(),
+                role_name: "r_ct_alias".into(),
+                filter_column: "tenant".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+        }
+        let ut_direct = db
+            .query_as_role("SELECT * FROM ut_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+            .unwrap();
+        assert_eq!(ut_direct.columns, vec!["z", "tenant"]);
+        assert_eq!(
+            ut_direct.rows,
+            vec![vec![
+                JsonValue::String("acme".into()),
+                JsonValue::String("u_ok".into()),
+            ]]
+        );
+        let mv_direct = db
+            .query_as_role("SELECT * FROM mv_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+            .unwrap();
+        assert_eq!(mv_direct.columns, vec!["z", "tenant"]);
+        assert_eq!(
+            mv_direct.rows,
+            vec![vec![
+                JsonValue::String("acme".into()),
+                JsonValue::String("x".into()),
             ]]
         );
 
@@ -147185,15 +147785,30 @@ mod tests {
             "expected InvalidArgument for alias-count mismatch, got {mismatch:?}"
         );
 
-        // Level-1 replicated apply preserves exact post-rename RLS semantics for both SELECT
-        // and DML subqueries.
+        // Level-1 and level-2 replicated apply preserve legacy post-rename RLS semantics for
+        // SELECT and DML subqueries during rolling upgrades.
+        let expected_legacy = vec![vec![
+            JsonValue::String("beta".into()),
+            JsonValue::String("acme".into()),
+        ]];
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 781, || {
+            for lvl in [APPLY_LEVEL_MIN, 2] {
+                let _level = ApplyLevelScope::enter(lvl);
+                let sel = db
+                    .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+                    .unwrap();
+                assert_eq!(sel.columns, vec!["z", "tenant"]);
+                assert_eq!(sel.rows, expected_legacy, "level-{lvl} custom table parity");
+                let ut_sel = db
+                    .query_as_role("SELECT * FROM ut_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+                    .unwrap();
+                assert_eq!(ut_sel.rows, expected_legacy, "level-{lvl} user table parity");
+                let mv_sel = db
+                    .query_as_role("SELECT * FROM mv_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+                    .unwrap();
+                assert_eq!(mv_sel.rows, expected_legacy, "level-{lvl} snapshot MV parity");
+            }
             let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
-            let l1_sel = db
-                .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
-                .unwrap();
-            assert_eq!(l1_sel.columns, vec!["z", "tenant"]);
-            assert_eq!(l1_sel.rows, direct.rows);
 
             db.query_as_role(
                 "DELETE FROM dst_rls_alias WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_rls_alias AS x(z, tenant)) AS s)",
@@ -147209,6 +147824,36 @@ mod tests {
             "level-1 replicated DELETE using aliased custom-table RLS must match dev and delete 'acme'"
         );
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_level3_alter_table_delete_preserves_large_u64_array_rows() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let dir = test_temp_dir("rep_l3_alter_delete_u64_arr");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE docs_rep_u64 (id UInt64, ids Array(UInt64)) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO docs_rep_u64 VALUES (1, [14695981039346656037, 7]), (2, [42])",
+        )
+        .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 902, || {
+            let _lvl3 = ApplyLevelScope::enter(3);
+            db.query("ALTER TABLE docs_rep_u64 DELETE WHERE NOT has(ids, 14695981039346656037)")
+                .unwrap();
+            db.query("ALTER TABLE docs_rep_u64 DELETE WHERE NOT has(ids, '7')")
+                .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT id FROM docs_rep_u64 ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]],
+            "replicated level-3 ALTER TABLE DELETE WHERE NOT has(...) must keep row 1"
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -147257,6 +147902,7 @@ mod tests {
 
             let allowed: std::collections::HashSet<String> = [
                 "ct_fixed_rls".to_string(),
+                "ct_fixed_rls_l3".to_string(),
                 "dst_fixed_rls".to_string(),
             ]
             .into_iter()
@@ -147307,26 +147953,61 @@ mod tests {
             "expected ResourceExhausted for admin scan, got {admin_err:?}"
         );
 
-        // Direct query: fixed-schema aliased RLS runs `row_satisfies_rls_aliased` in-scan before
-        // memory reservation, returning the 2 visible rows without tripping the 64 KiB budget.
+        // Direct (level-3) query on a second table where 1,000 big hidden rows have
+        // `tenant='beta', v='acme'` and 2 small visible rows have `tenant='acme', v='other'`:
+        // pre-rename RLS filters the 1,000 hidden rows in-scan BEFORE memory reservation and
+        // returns only the 2 authorized rows with renamed columns.
+        db.query(
+            "CREATE TABLE ct_fixed_rls_l3 (tenant String, v String, payload String)              ENGINE = MergeTree ORDER BY tenant SETTINGS allow_extra_columns = 0",
+        )
+        .unwrap();
+        {
+            let pad = "x".repeat(512);
+            let mut batch_l3 = Vec::with_capacity(1_002);
+            for i in 0..1_000i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("beta".into()));
+                row.insert("v".into(), JsonValue::String("acme".into()));
+                row.insert("payload".into(), JsonValue::String(format!("h-{i:04}:{pad}")));
+                batch_l3.push(row);
+            }
+            for i in 0..2i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("acme".into()));
+                row.insert("v".into(), JsonValue::String("other".into()));
+                row.insert("payload".into(), JsonValue::String(format!("ok-{i}")));
+                batch_l3.push(row);
+            }
+            db.custom_tables().insert_rows("ct_fixed_rls_l3", batch_l3).unwrap();
+            db.custom_tables().flush_table("ct_fixed_rls_l3").unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: "p_fixed_rls_l3_tenant".into(),
+                table_name: "ct_fixed_rls_l3".into(),
+                role_name: "r_fixed_rls".into(),
+                filter_column: "tenant".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+        }
         let direct = db
             .query_as_role(
-                "SELECT * FROM ct_fixed_rls AS x(z, tenant, payload) ORDER BY payload",
+                "SELECT * FROM ct_fixed_rls_l3 AS x(z, tenant, payload) ORDER BY payload",
                 Some("r_fixed_rls"),
             )
-            .expect("fixed-schema aliased RLS must filter hidden rows before charging budget");
+            .expect("fixed-schema pre-rename RLS must filter hidden rows before charging budget");
         assert_eq!(direct.columns, vec!["z", "tenant", "payload"]);
         assert_eq!(
             direct.rows,
             vec![
                 vec![
-                    JsonValue::String("beta".into()),
                     JsonValue::String("acme".into()),
+                    JsonValue::String("other".into()),
                     JsonValue::String("ok-0".into()),
                 ],
                 vec![
-                    JsonValue::String("beta".into()),
                     JsonValue::String("acme".into()),
+                    JsonValue::String("other".into()),
                     JsonValue::String("ok-1".into()),
                 ],
             ]
@@ -147343,7 +148024,20 @@ mod tests {
             "expected InvalidArgument for fixed-schema alias-count mismatch, got {mismatch:?}"
         );
 
-        // Level-1 replicated apply produces the exact same visible aliased rows and DML result.
+        // Level-1 replicated apply preserves legacy post-rename in-scan filtering on `ct_fixed_rls`
+        // before budget and exact DML semantics.
+        let expected_l1_rows = vec![
+            vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("ok-0".into()),
+            ],
+            vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("ok-1".into()),
+            ],
+        ];
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 782, || {
             let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
             let l1 = db
@@ -147352,8 +148046,8 @@ mod tests {
                     Some("r_fixed_rls"),
                 )
                 .unwrap();
-            assert_eq!(l1.columns, direct.columns);
-            assert_eq!(l1.rows, direct.rows);
+            assert_eq!(l1.columns, vec!["z", "tenant", "payload"]);
+            assert_eq!(l1.rows, expected_l1_rows);
 
             db.query_as_role(
                 "DELETE FROM dst_fixed_rls WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_fixed_rls AS x(z, tenant, payload)) AS s)",

@@ -5796,6 +5796,7 @@ fn stamp_deterministic_keyed_write_body(path: &str, body_val: &mut JsonValue, fa
                 // Only the shard leader decides, in the Raft log envelope, that an upload is
                 // recorded with an owner; drop the reserved body marker a client may send.
                 obj.remove(crate::server::routes::REPLICATED_IMAGE_OWNER_MARKER);
+                obj.remove(crate::model::ids::ATTR_LINKED_RLS_STAMP);
                 // An image that names its user or trace is recorded as a media asset on every
                 // replica; stamp the trace (the routing key) and the timestamp so all replicas
                 // write the same row. An image without either stays a standalone upload.
@@ -10438,6 +10439,29 @@ fn scatter_gather_json_array_list(
 /// Return `true` when a shard HTTP write response is a pre-log Multi-Raft level-1 refusal for
 /// equal-version live span replacement (used so plain non-dedup rebalance dual-writes fall back
 /// from `?dedup_span_id=1` to plain `/api/v1/spans/batch`, matching the primary shard).
+/// Serialize a parsed `Span` for HTTP `/api/v1/spans/batch` forwarding so shards re-parsing with
+/// `Span::from_json` preserve partial-span bitmasks: start-only records omit synthetic `end_ns`/
+/// `duration_ms`/`duration_ns`, and end-only records omit synthetic `start_ns`/`duration_ms`/
+/// `duration_ns`.
+fn span_to_http_forward_json(sp: &crate::model::span::Span) -> JsonValue {
+    let mut j = sp.to_internal_json();
+    if let Some(mask) = sp.partial_mask()
+        && let JsonValue::Object(ref mut m) = j
+    {
+        if !mask.has(crate::model::span::PartialSpanMask::BIT_END_NS) {
+            m.remove("end_ns");
+            m.remove("duration_ms");
+            m.remove("duration_ns");
+        }
+        if !mask.has(crate::model::span::PartialSpanMask::BIT_START_NS) {
+            m.remove("start_ns");
+            m.remove("duration_ms");
+            m.remove("duration_ns");
+        }
+    }
+    j
+}
+
 fn is_level1_equal_version_refusal(res: &Result<(u16, Vec<u8>)>) -> bool {
     matches!(res, Ok((400 | 503, body)) if {
         String::from_utf8_lossy(body).contains("equal-version live span replacement")
@@ -10583,18 +10607,11 @@ fn route_span_write(
         spans = parsed_spans
             .iter()
             .map(|sp| {
-                let mut j = sp.to_internal_json();
-                // When forwarding via HTTP `/api/v1/spans/batch` (where the shard re-parses with
-                // `Span::from_json`), omit synthetic `end_ns` and `duration_ms` on unfinished spans
-                // so the shard preserves the unfinished (`!BIT_END_NS`) partial mask.
-                if !will_propose_directly
-                    && sp.is_unfinished()
-                    && let JsonValue::Object(ref mut m) = j
-                {
-                    m.remove("end_ns");
-                    m.remove("duration_ms");
+                if !will_propose_directly {
+                    span_to_http_forward_json(sp)
+                } else {
+                    sp.to_internal_json()
                 }
-                j
             })
             .collect();
     }
@@ -21142,7 +21159,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                                 })
                                 .collect();
                             let payload = JsonValue::Array(
-                                batch.iter().map(|(s, _)| s.to_json()).collect(),
+                                batch.iter().map(|(s, _)| span_to_http_forward_json(s)).collect(),
                             )
                             .to_canonical_string()
                             .into_bytes();
@@ -21175,7 +21192,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                             return (sid, is_dual, res);
                         }
                         let payload = JsonValue::Array(
-                            batch.iter().map(|(s, _)| s.to_json()).collect(),
+                            batch.iter().map(|(s, _)| span_to_http_forward_json(s)).collect(),
                         )
                         .to_canonical_string()
                         .into_bytes();
@@ -26181,7 +26198,7 @@ fn route_otlp_write(
                             })
                             .collect();
                         let payload = JsonValue::Array(
-                            batch.iter().map(|(s, _)| s.to_json()).collect(),
+                            batch.iter().map(|(s, _)| span_to_http_forward_json(s)).collect(),
                         )
                         .to_canonical_string()
                         .into_bytes();
@@ -26214,7 +26231,7 @@ fn route_otlp_write(
                         return (sid, is_dual, cnt, res);
                     }
                     let payload = JsonValue::Array(
-                        batch.iter().map(|(s, _)| s.to_json()).collect(),
+                        batch.iter().map(|(s, _)| span_to_http_forward_json(s)).collect(),
                     )
                     .to_canonical_string()
                     .into_bytes();
@@ -54583,5 +54600,59 @@ mod route_fence_cutover_tests {
             vec![Expr::Literal(Literal::Int(1))],
             "shard re-parse of Dremel map_sql must preserve constant literal instead of ordinal"
         );
+    }
+
+
+    #[test]
+    fn span_to_http_forward_json_preserves_start_only_and_end_only_partial_spans() {
+        use crate::model::span::{PartialSpanMask, Span, SpanLwwMerger};
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+
+        // Start-only record (missing end_ns)
+        let start_in = json::parse(&format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"call","model":"m","start_ns":1000000000}}"#,
+            tid.to_hex(),
+            sid.to_hex()
+        ))
+        .unwrap();
+        let start_sp = Span::from_json(&start_in).unwrap();
+        assert!(start_sp.is_unfinished());
+        let fwd_start = span_to_http_forward_json(&start_sp);
+        assert!(fwd_start.get("end_ns").is_none());
+        assert!(fwd_start.get("duration_ms").is_none());
+        let reparsed_start = Span::from_json(&fwd_start).unwrap();
+        assert!(
+            reparsed_start.is_unfinished(),
+            "re-parsed forwarded start-only span must remain unfinished"
+        );
+
+        // End-only record (missing start_ns)
+        let end_in = json::parse(&format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"call","model":"m","end_ns":6000000000}}"#,
+            tid.to_hex(),
+            sid.to_hex()
+        ))
+        .unwrap();
+        let end_sp = Span::from_json(&end_in).unwrap();
+        let end_mask = end_sp.partial_mask().expect("end-only partial mask");
+        assert!(!end_mask.has(PartialSpanMask::BIT_START_NS));
+        assert!(end_mask.has(PartialSpanMask::BIT_END_NS));
+        let fwd_end = span_to_http_forward_json(&end_sp);
+        assert!(fwd_end.get("start_ns").is_none());
+        assert!(fwd_end.get("duration_ms").is_none());
+        let reparsed_end = Span::from_json(&fwd_end).unwrap();
+        let reparsed_end_mask = reparsed_end.partial_mask().expect("reparsed end mask");
+        assert!(!reparsed_end_mask.has(PartialSpanMask::BIT_START_NS));
+        assert!(reparsed_end_mask.has(PartialSpanMask::BIT_END_NS));
+
+        // Merging forwarded start + forwarded end must yield exact 5000ms duration (never 0ms).
+        let mut merger = SpanLwwMerger::new(1, false, 1, reparsed_start);
+        merger.push(2, false, 2, reparsed_end);
+        let (_, deleted, _, merged) = merger.finalize();
+        assert!(!deleted);
+        assert!(!merged.is_unfinished());
+        assert!((merged.duration_ms() - 5_000.0).abs() < 1e-6);
     }
 }

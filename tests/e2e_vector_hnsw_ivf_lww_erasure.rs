@@ -1822,6 +1822,7 @@ fn erasure_non_index_flush_preserves_media_asset_in_bm25_and_hnsw_on_reopen() {
             caption: String::new(),
             storage_tier: "HOT".into(),
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         };
         db.put_media_blob(b"bytes", asset).unwrap();
         db.flush().unwrap();
@@ -4207,6 +4208,7 @@ fn vacuum_rebuild_then_user_erasure_prunes_spanless_multimodal_bm25_and_hnsw() {
         caption: String::new(),
         storage_tier: "HOT".into(),
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     };
     let mk_action = |id: &str, tid: TraceId, user: &str, tok: &str| ComputerAction {
         action_id: id.into(),
@@ -4237,6 +4239,7 @@ fn vacuum_rebuild_then_user_erasure_prunes_spanless_multimodal_bm25_and_hnsw() {
         latency_ms: 1.0,
         succeeded: true,
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     };
     let mk_voice = |id: &str, tid: TraceId, user: &str, tok: &str, emb: Vec<f32>| VoiceTurn {
         turn_id: id.into(),
@@ -4442,6 +4445,7 @@ fn legacy_unstamped_random_id_multimodal_index_falls_back_on_user_erasure_and_st
             caption: String::new(),
             storage_tier: "HOT".into(),
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         };
 
         let keep_media = mk_media("legacy_keep", t_keep, "u_keep", keep_tok);
@@ -4664,6 +4668,7 @@ fn purge_trace_spans_only_preserves_surviving_multimodal_bm25_and_hnsw() {
         caption: String::new(),
         storage_tier: "HOT".into(),
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     };
     let action = ComputerAction {
         action_id: "act_spanonly_keep".into(),
@@ -4694,6 +4699,7 @@ fn purge_trace_spans_only_preserves_surviving_multimodal_bm25_and_hnsw() {
         latency_ms: 1.0,
         succeeded: true,
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     };
     let voice = VoiceTurn {
         turn_id: "vt_spanonly_keep".into(),
@@ -4920,6 +4926,7 @@ fn delete_from_spans_where_preserves_surviving_multimodal_bm25_and_hnsw() {
         caption: String::new(),
         storage_tier: "HOT".into(),
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     };
     let mk_action = |id: &str, tid: TraceId, sid: Option<SpanId>, tok: &str| ComputerAction {
         action_id: id.into(),
@@ -4950,6 +4957,7 @@ fn delete_from_spans_where_preserves_surviving_multimodal_bm25_and_hnsw() {
         latency_ms: 1.0,
         succeeded: true,
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     };
     let mk_voice = |id: &str, tid: TraceId, sid: Option<SpanId>, tok: &str, emb: Vec<f32>| VoiceTurn {
         turn_id: id.into(),
@@ -5236,6 +5244,7 @@ fn object_store_primary_wal_replay_of_span_only_erasure_preserves_multimodal_bm2
         caption: String::new(),
         storage_tier: "HOT".into(),
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     };
     let mk_action = |id: &str, tid: TraceId, sid: Option<SpanId>, tok: &str| ComputerAction {
         action_id: id.into(),
@@ -5266,6 +5275,7 @@ fn object_store_primary_wal_replay_of_span_only_erasure_preserves_multimodal_bm2
         latency_ms: 1.0,
         succeeded: true,
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     };
     let mk_voice = |id: &str, tid: TraceId, sid: Option<SpanId>, tok: &str, emb: Vec<f32>| VoiceTurn {
         turn_id: id.into(),

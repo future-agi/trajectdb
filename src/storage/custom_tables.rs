@@ -15380,6 +15380,7 @@ struct CustomTableTtlDeleteRule {
 /// unsupported storage-movement / recompression / `GROUP BY` actions are rejected at DDL time.
 pub(crate) struct CustomTableTtlPlan {
     delete_rules: Vec<CustomTableTtlDeleteRule>,
+    col_types: std::sync::Arc<HashMap<String, CustomColType>>,
 }
 
 impl CustomTableTtlPlan {
@@ -15426,7 +15427,11 @@ impl CustomTableTtlPlan {
                 let cond_ok = match rule.where_expr.as_ref() {
                     None => true,
                     Some(e) => {
-                        crate::query::executor::eval_standalone_where_expr_checked(e, &row.data)?
+                        crate::query::executor::eval_standalone_where_expr_with_types_checked(
+                            e,
+                            &row.data,
+                            Some(std::sync::Arc::clone(&self.col_types)),
+                        )?
                     }
                 };
                 if cond_ok {
@@ -15987,7 +15992,15 @@ pub(crate) fn parse_ttl_for_dialect(
         }
     }
 
-    Ok(CustomTableTtlPlan { delete_rules })
+    let mut col_types: HashMap<String, CustomColType> =
+        HashMap::with_capacity(schema.columns.len());
+    for col in &schema.columns {
+        col_types.insert(col.name.to_ascii_lowercase(), col.col_type.clone());
+    }
+    Ok(CustomTableTtlPlan {
+        delete_rules,
+        col_types: std::sync::Arc::new(col_types),
+    })
 }
 
 impl CustomTableStore {

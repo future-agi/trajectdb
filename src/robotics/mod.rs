@@ -37,6 +37,8 @@ pub struct SensorFrame {
     pub reward: Option<f64>,
     pub is_terminal: bool,
     pub attributes: BTreeMap<String, JsonValue>,
+    /// Server-stamped row-level security metadata persisted outside `attributes`.
+    pub rls_stamp: Option<BTreeMap<String, JsonValue>>,
 }
 
 #[inline]
@@ -329,6 +331,7 @@ impl SensorFrame {
                 .and_then(|x| x.as_object())
                 .cloned()
                 .unwrap_or_default(),
+            rls_stamp: None,
         })
     }
 
@@ -351,6 +354,14 @@ impl SensorFrame {
             if mode.optional_pose_hz {
                 m.insert("optional_pose_hz".into(), JsonValue::Bool(true));
             }
+            if let Some(ref stamp) = self.rls_stamp
+                && !stamp.is_empty()
+            {
+                m.insert(
+                    crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
+                    JsonValue::Object(stamp.clone()),
+                );
+            }
         }
         v.to_canonical_string().into_bytes()
     }
@@ -372,7 +383,12 @@ impl SensorFrame {
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
         };
-        let frame = Self::from_json_with_mode(&v, mode)?;
+        let mut frame = Self::from_json_with_mode(&v, mode)?;
+        frame.rls_stamp = v
+            .get(crate::model::ids::ATTR_LINKED_RLS_STAMP)
+            .and_then(|x| x.as_object())
+            .filter(|m| !m.is_empty())
+            .cloned();
         Ok((frame, mode))
     }
 }
@@ -426,6 +442,8 @@ pub struct PlanGraph {
     pub goal: String,
     pub steps: Vec<PlanStep>,
     pub created_ns: u64,
+    /// Server-stamped row-level security metadata persisted outside public JSON.
+    pub rls_stamp: Option<BTreeMap<String, JsonValue>>,
 }
 
 impl PlanGraph {
@@ -477,16 +495,33 @@ impl PlanGraph {
                 .map(|a| a.iter().filter_map(PlanStep::from_json).collect())
                 .unwrap_or_default(),
             created_ns: v.get("created_ns").and_then(|x| x.as_u64()).unwrap_or_else(now_unix_nanos),
+            rls_stamp: None,
         })
     }
 
     pub fn encode_bin(&self) -> Vec<u8> {
-        self.to_json().to_canonical_string().into_bytes()
+        let mut v = self.to_json();
+        if let (Some(stamp), JsonValue::Object(m)) = (&self.rls_stamp, &mut v)
+            && !stamp.is_empty()
+        {
+            m.insert(
+                crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
+                JsonValue::Object(stamp.clone()),
+            );
+        }
+        v.to_canonical_string().into_bytes()
     }
 
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
-        Self::from_json(&json::parse(s)?)
+        let v = json::parse(s)?;
+        let mut rec = Self::from_json(&v)?;
+        rec.rls_stamp = v
+            .get(crate::model::ids::ATTR_LINKED_RLS_STAMP)
+            .and_then(|x| x.as_object())
+            .filter(|m| !m.is_empty())
+            .cloned();
+        Ok(rec)
     }
 }
 

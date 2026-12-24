@@ -58,6 +58,7 @@ fn setup_track_with_chunk(dir: &PathBuf) -> (TrajectDb, TraceId) {
         last_keyframe_hash: None,
         last_keyframe_dhash: None,
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     })
     .unwrap();
     db.append_media_chunk(

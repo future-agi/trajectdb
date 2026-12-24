@@ -687,4 +687,92 @@ fn array_membership_handles_large_uint64_values_and_delete_predicate() {
         vec![vec![JsonValue::Int(1)]],
         "DELETE WHERE NOT has(ids, large_u64) must keep the matching row"
     );
+
+    // Exact Decimal array comparison must not collapse high-precision values via f64 rounding.
+    db.query(
+        "CREATE TABLE dec_arr_t (id Int64, vals Array(Decimal(38, 10))) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO dec_arr_t VALUES          (1, ['123456789012345678.0000000001']),          (2, ['123456789012345678.0000000002'])",
+    )
+    .unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM dec_arr_t WHERE has(vals, '123456789012345678.0000000001')")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(1)]],
+        "exact Decimal array membership must distinguish values beyond f64 precision"
+    );
+    assert_eq!(
+        db.query("SELECT id FROM dec_arr_t WHERE has(vals, '123456789012345678.000000000100')")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(1)]],
+        "exact Decimal array membership must match equivalent trailing-zero scales"
+    );
+}
+
+
+#[test]
+fn alter_delete_ttl_delete_and_array_concat_preserve_large_u64_array_rows() {
+
+    let tmp = make_temp_dir("alter_ttl_concat_u64_arr");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    db.query(
+        "CREATE TABLE docs_u64_ttl (
+            id UInt64,
+            ts DateTime64(9),
+            ids Array(UInt64),
+            more Array(UInt64)
+        ) ENGINE = MergeTree ORDER BY id
+        TTL ts + INTERVAL 1 SECOND DELETE WHERE NOT has(ids, 14695981039346656037)",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO docs_u64_ttl VALUES
+         (1, '2020-01-01 00:00:00', [14695981039346656037, 7], [10]),
+         (2, '2020-01-01 00:00:00', [42], [14695981039346656037]),
+         (3, '2020-01-01 00:00:00', [99], [100])",
+    )
+    .unwrap();
+
+    // 1. Computed array expression (`arrayConcat`) preserves declared Array(UInt64) element type.
+    assert_eq!(
+        db.query("SELECT id FROM docs_u64_ttl WHERE has(arrayConcat(ids, more), 14695981039346656037) ORDER BY id")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+        "has(arrayConcat(ids, more), large_u64) must match rows from both columns"
+    );
+
+    // 2. Replicated level-3 `ALTER TABLE ... DELETE WHERE NOT has(...)` must preserve matching rows
+    // for both large u64 > i64::MAX and string-encoded integer parameters ('7').
+    db.query(
+        "CREATE TABLE docs_u64_alter (id UInt64, ids Array(UInt64)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO docs_u64_alter VALUES (1, [14695981039346656037, 7]), (2, [42])",
+    )
+    .unwrap();
+    db.query("ALTER TABLE docs_u64_alter DELETE WHERE NOT has(ids, 14695981039346656037)")
+        .unwrap();
+    db.query("ALTER TABLE docs_u64_alter DELETE WHERE NOT has(ids, '7')")
+        .unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM docs_u64_alter ORDER BY id").unwrap().rows,
+        vec![vec![JsonValue::Int(1)]],
+        "replicated level-3 ALTER TABLE DELETE WHERE NOT has(...) must keep row 1"
+    );
+
+    // 3. `TTL ... DELETE WHERE NOT has(ids, large_u64)` enforced via OPTIMIZE TABLE must keep row 1
+    // and expire rows 2 and 3.
+    db.query("OPTIMIZE TABLE docs_u64_ttl FINAL").unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM docs_u64_ttl ORDER BY id").unwrap().rows,
+        vec![vec![JsonValue::Int(1)]],
+        "TTL DELETE WHERE NOT has(ids, large_u64) must keep row 1 and delete rows without the target"
+    );
 }

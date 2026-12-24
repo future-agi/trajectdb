@@ -1893,6 +1893,7 @@ mod rrf_window_tests {
             last_keyframe_hash: None,
             last_keyframe_dhash: None,
             attributes: attrs_a.clone(),
+            rls_stamp: None,
         })
         .unwrap();
         db.create_media_track(MediaTrack {
@@ -1919,6 +1920,7 @@ mod rrf_window_tests {
             last_keyframe_hash: None,
             last_keyframe_dhash: None,
             attributes: attrs_b.clone(),
+            rls_stamp: None,
         })
         .unwrap();
 

@@ -3077,17 +3077,21 @@ fn image_body_names_owner(val: &JsonValue) -> bool {
 /// envelope, which the body cannot do. A body that is not a JSON object is left unchanged; apply
 /// rejects it on every replica.
 #[allow(clippy::type_complexity)]
-pub(crate) fn stamp_replicated_image_owner(
+pub(crate) fn stamp_replicated_image_owner_for_level(
     db: &TrajectDb,
     body: &[u8],
     principal: &AuthenticatedPrincipal,
+    apply_level: u32,
 ) -> std::result::Result<(Option<Vec<u8>>, bool), (u16, String)> {
     let Some(JsonValue::Object(mut fields)) =
         std::str::from_utf8(body).ok().and_then(|s| json::parse(s).ok())
     else {
         return Ok((None, false));
     };
-    let client_marker = fields.remove(REPLICATED_IMAGE_OWNER_MARKER).is_some();
+    let client_marker = fields.remove(REPLICATED_IMAGE_OWNER_MARKER).is_some()
+        | fields
+            .remove(crate::model::ids::ATTR_LINKED_RLS_STAMP)
+            .is_some();
     let mut val = JsonValue::Object(fields);
     // Validate `prev_frame_hash` format and tenant ownership on the leader BEFORE proposing to
     // Raft so unauthorized delta-frame references are refused immediately without entering the log.
@@ -3127,6 +3131,8 @@ pub(crate) fn stamp_replicated_image_owner(
     }
     let owned = owner.is_some();
     let mut body_changed = client_marker;
+    let stamp_allowed =
+        apply_level >= crate::cluster::apply_level::LEVEL_LINKED_RLS_STAMPED_ROWS;
     if let (Some(owner), JsonValue::Object(fields)) = (owner, &mut val) {
         if !owner.user_id.is_empty() {
             fields.insert("user_id".into(), JsonValue::String(owner.user_id));
@@ -3134,6 +3140,16 @@ pub(crate) fn stamp_replicated_image_owner(
         }
         if !owner.attributes.is_empty() {
             fields.insert("attributes".into(), JsonValue::Object(owner.attributes));
+            body_changed = true;
+        }
+        if stamp_allowed
+            && let Some(stamp) = owner.rls_stamp
+            && !stamp.is_empty()
+        {
+            fields.insert(
+                crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
+                JsonValue::Object(stamp),
+            );
             body_changed = true;
         }
     }
@@ -3211,16 +3227,42 @@ fn parse_replicated_raw_image_owner(
         Some(JsonValue::Object(map)) => map.clone(),
         Some(_) => return Err((400, "'attributes' must be a JSON object".into())),
     };
-    if !scoped_preds.is_empty() {
+    let allow_stamp = !crate::cluster::apply_level::legacy_linked_rls_stamped_rows_active();
+    let leader_stamp = if allow_stamp {
+        val.get(crate::model::ids::ATTR_LINKED_RLS_STAMP)
+            .and_then(|v| v.as_object())
+            .filter(|m| !m.is_empty())
+            .cloned()
+    } else {
+        None
+    };
+    let scoped_stamp = if !scoped_preds.is_empty() {
         validate_and_stamp_attrs_rls(
             &mut attributes,
             Some(&mut user_id),
             None,
             &scoped_preds,
             "media_assets",
-        )?;
-    }
-    if user_id.is_empty() && trace_id.is_none() && attributes.is_empty() {
+        )?
+    } else {
+        None
+    };
+    let rls_stamp = if allow_stamp {
+        match (leader_stamp, scoped_stamp) {
+            (Some(mut merged), Some(scoped)) => {
+                for (k, v) in scoped {
+                    merged.insert(k, v);
+                }
+                (!merged.is_empty()).then_some(merged)
+            }
+            (Some(leader), None) => Some(leader),
+            (None, Some(scoped)) => Some(scoped),
+            (None, None) => None,
+        }
+    } else {
+        None
+    };
+    if user_id.is_empty() && trace_id.is_none() && attributes.is_empty() && rls_stamp.is_none() {
         return Ok(None);
     }
     let span_id = match text("span_id")? {
@@ -3241,6 +3283,7 @@ fn parse_replicated_raw_image_owner(
         span_id,
         timestamp_ns,
         attributes,
+        rls_stamp,
     }))
 }
 
@@ -3277,14 +3320,14 @@ fn resolve_raw_image_owner(
         Some(JsonValue::Object(map)) => map.clone(),
         Some(_) => return Err((400, "'attributes' must be a JSON object".into())),
     };
-    validate_and_stamp_attrs_rls(
+    let rls_stamp = validate_and_stamp_attrs_rls(
         &mut attributes,
         Some(&mut user_id),
         None,
         preds,
         "media_assets",
     )?;
-    if user_id.is_empty() && trace_id.is_none() && attributes.is_empty() {
+    if user_id.is_empty() && trace_id.is_none() && attributes.is_empty() && rls_stamp.is_none() {
         return Ok(None);
     }
     let span_id = match text("span_id")? {
@@ -3305,6 +3348,7 @@ fn resolve_raw_image_owner(
         span_id,
         timestamp_ns,
         attributes,
+        rls_stamp,
     }))
 }
 
@@ -3588,14 +3632,15 @@ fn handle_put_media(
     {
         return HttpResponse::error_json(st, &msg);
     }
-    if let Err((st, msg)) = validate_and_stamp_attrs_rls(
+    match validate_and_stamp_attrs_rls(
         &mut asset.attributes,
         Some(&mut asset.user_id),
         None,
         &preds,
         "media_assets",
     ) {
-        return HttpResponse::error_json(st, &msg);
+        Ok(stamp) => asset.rls_stamp = stamp,
+        Err((st, msg)) => return HttpResponse::error_json(st, &msg),
     }
     if let Err((st, msg)) = authorize_existing_media_asset(db, principal, &preds, &asset) {
         return HttpResponse::error_json(st, &msg);
@@ -3869,6 +3914,8 @@ fn resolve_rls_predicates_for_table(
         for p in &role_pols {
             if p.table_name == "*"
                 || p.table_name.eq_ignore_ascii_case(table_name)
+                || (table_name.eq_ignore_ascii_case("plan_graphs")
+                    && p.table_name.eq_ignore_ascii_case("plans"))
                 || matches!(p.table_name.as_str(), "spans" | "observations" | "traces")
             {
                 let col = p.filter_column.trim().to_ascii_lowercase();
@@ -4062,13 +4109,52 @@ fn validate_raw_json_rls_fields(
     Ok(())
 }
 
-fn strip_internal_rls_stamp_json(mut val: JsonValue) -> JsonValue {
-    if let JsonValue::Object(ref mut map) = val
-        && let Some(JsonValue::Object(attrs)) = map.get_mut("attributes")
-    {
-        attrs.remove(crate::model::ids::ATTR_LINKED_RLS_STAMP);
+#[inline]
+fn strip_internal_rls_stamp_json(val: JsonValue) -> JsonValue {
+    crate::model::ids::strip_internal_rls_stamp_from_json(val)
+}
+
+fn build_linked_rls_stamp_for_level(
+    attrs: Option<&BTreeMap<String, JsonValue>>,
+    user_id: Option<&str>,
+    agent_name: Option<&str>,
+    preds: &[(String, String)],
+    allow_stamp: bool,
+) -> Option<BTreeMap<String, JsonValue>> {
+    if !allow_stamp {
+        return None;
     }
-    val
+    let mut stamp = BTreeMap::new();
+    if preds.is_empty() {
+        // Unscoped admin/superuser write: record explicitly supplied tenant/policy metadata into
+        // the server-controlled stamp map so admin-authored tenant rows remain visible to their
+        // intended tenant without trusting client-supplied fields from scoped roles.
+        if let Some(attrs) = attrs {
+            for (k, v) in attrs {
+                if k.starts_with("__trajectdb_") || k.starts_with("__tdb_") {
+                    continue;
+                }
+                if !matches!(v, JsonValue::Null) {
+                    stamp.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if let Some(uid) = user_id
+            && !uid.is_empty()
+        {
+            stamp.insert("user_id".into(), JsonValue::String(uid.to_string()));
+        }
+        if let Some(ag) = agent_name
+            && !ag.is_empty()
+        {
+            stamp.insert("agent_name".into(), JsonValue::String(ag.to_string()));
+        }
+    } else {
+        for (col, expected) in preds {
+            stamp.insert(col.clone(), JsonValue::String(expected.clone()));
+        }
+    }
+    (!stamp.is_empty()).then_some(stamp)
 }
 
 fn validate_and_stamp_attrs_rls(
@@ -4077,9 +4163,7 @@ fn validate_and_stamp_attrs_rls(
     agent_name: Option<&mut String>,
     preds: &[(String, String)],
     table_name: &str,
-) -> std::result::Result<(), (u16, String)> {
-    // Always strip any client-supplied internal RLS stamp key before validation or stamping.
-    attrs.retain(|k, _| !k.eq_ignore_ascii_case(crate::model::ids::ATTR_LINKED_RLS_STAMP));
+) -> std::result::Result<Option<BTreeMap<String, JsonValue>>, (u16, String)> {
     let stamp_linked_table = matches!(
         table_name,
         "voice_sessions"
@@ -4089,38 +4173,19 @@ fn validate_and_stamp_attrs_rls(
             | "computer_actions"
             | "sensor_frames"
     );
+    let allow_stamp = stamp_linked_table
+        && !crate::cluster::apply_level::legacy_linked_rls_stamped_rows_active();
+    if allow_stamp {
+        attrs.retain(|k, _| !k.eq_ignore_ascii_case(crate::model::ids::ATTR_LINKED_RLS_STAMP));
+    }
     if preds.is_empty() {
-        // Unscoped admin/superuser write: record explicitly supplied tenant/policy metadata into
-        // the server-controlled stamp map so admin-authored tenant rows remain visible to their
-        // intended tenant without ever trusting unverified client-supplied fields from scoped roles.
-        if stamp_linked_table {
-            let mut stamp = BTreeMap::new();
-            for (k, v) in attrs.iter() {
-                if k.starts_with("__trajectdb_") {
-                    continue;
-                }
-                if !matches!(v, JsonValue::Null) {
-                    stamp.insert(k.clone(), v.clone());
-                }
-            }
-            if let Some(uid) = user_id.as_deref()
-                && !uid.is_empty()
-            {
-                stamp.insert("user_id".into(), JsonValue::String(uid.to_string()));
-            }
-            if let Some(ag) = agent_name.as_deref()
-                && !ag.is_empty()
-            {
-                stamp.insert("agent_name".into(), JsonValue::String(ag.to_string()));
-            }
-            if !stamp.is_empty() {
-                attrs.insert(
-                    crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
-                    JsonValue::Object(stamp),
-                );
-            }
-        }
-        return Ok(());
+        return Ok(build_linked_rls_stamp_for_level(
+            Some(attrs),
+            user_id.as_deref().map(String::as_str),
+            agent_name.as_deref().map(String::as_str),
+            preds,
+            allow_stamp,
+        ));
     }
     validate_json_map_against_rls(attrs, preds, table_name)?;
     for (col, expected) in preds {
@@ -4153,7 +4218,6 @@ fn validate_and_stamp_attrs_rls(
     }
     let mut uid_opt = user_id;
     let mut ag_opt = agent_name;
-    let mut server_stamp = BTreeMap::new();
     for (col, expected) in preds {
         if col == "user_id"
             && let Some(uid) = uid_opt.as_deref_mut()
@@ -4169,15 +4233,14 @@ fn validate_and_stamp_attrs_rls(
         }
         attrs.retain(|k, _| !k.eq_ignore_ascii_case(col) || k == col);
         attrs.insert(col.clone(), JsonValue::String(expected.clone()));
-        server_stamp.insert(col.clone(), JsonValue::String(expected.clone()));
     }
-    if stamp_linked_table && !server_stamp.is_empty() {
-        attrs.insert(
-            crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
-            JsonValue::Object(server_stamp),
-        );
-    }
-    Ok(())
+    Ok(build_linked_rls_stamp_for_level(
+        Some(attrs),
+        uid_opt.as_deref().map(String::as_str),
+        ag_opt.as_deref().map(String::as_str),
+        preds,
+        allow_stamp,
+    ))
 }
 
 fn attrs_match_rls(
@@ -4976,7 +5039,7 @@ fn store_memory_authorized(
         if let Err(msg) = validate_and_stamp_memory_rls(principal, std::slice::from_mut(&mut mem)) {
             return Err((403, msg).into());
         }
-        validate_and_stamp_attrs_rls(
+        let _ = validate_and_stamp_attrs_rls(
             &mut mem.attributes,
             Some(&mut mem.user_id),
             Some(&mut mem.agent_name),
@@ -5093,14 +5156,15 @@ fn handle_put_computer_action(
     {
         return HttpResponse::error_json(st, &msg);
     }
-    if let Err((st, msg)) = validate_and_stamp_attrs_rls(
+    match validate_and_stamp_attrs_rls(
         &mut action.attributes,
         Some(&mut action.user_id),
         None,
         &preds,
         "computer_actions",
     ) {
-        return HttpResponse::error_json(st, &msg);
+        Ok(stamp) => action.rls_stamp = stamp,
+        Err((st, msg)) => return HttpResponse::error_json(st, &msg),
     }
     let acl_key = format!("computer_action:{}", action.lsm_key());
     if let Err((st, msg)) =
@@ -5442,10 +5506,9 @@ fn handle_put_sensor_frame(
             }
         }
     }
-    if let Err((st, msg)) =
-        validate_and_stamp_attrs_rls(&mut frame.attributes, None, None, &preds, "sensor_frames")
-    {
-        return HttpResponse::error_json(st, &msg);
+    match validate_and_stamp_attrs_rls(&mut frame.attributes, None, None, &preds, "sensor_frames") {
+        Ok(stamp) => frame.rls_stamp = stamp,
+        Err((st, msg)) => return HttpResponse::error_json(st, &msg),
     }
     let acl_key = format!("sensor_frame:{}", frame.lsm_key());
     if let Err((st, msg)) = check_acl_owner_for_overwrite(db, principal, &acl_key, "sensor frame") {
@@ -5504,6 +5567,16 @@ fn handle_put_plan(
             }
         }
     }
+    let plan_allow_stamp = !crate::cluster::apply_level::legacy_linked_rls_stamped_rows_active();
+    let plan_attrs = val.get("attributes").and_then(|v| v.as_object());
+    let plan_uid = val.get("user_id").and_then(|v| v.as_str());
+    plan.rls_stamp = build_linked_rls_stamp_for_level(
+        plan_attrs,
+        plan_uid,
+        Some(plan.agent_name.as_str()),
+        &preds,
+        plan_allow_stamp,
+    );
     let acl_key = format!("plan_graph:{}", plan.lsm_key());
     let plan_id_acl_key = format!("plan_graph_id:{}", plan.plan_id);
     if let Err((st, msg)) = check_acl_owner_for_overwrite(db, principal, &acl_key, "plan graph") {
@@ -7122,14 +7195,15 @@ fn handle_put_voice_session(
     {
         return HttpResponse::error_json(st, &msg);
     }
-    if let Err((st, msg)) = validate_and_stamp_attrs_rls(
+    match validate_and_stamp_attrs_rls(
         &mut sess.attributes,
         Some(&mut sess.user_id),
         None,
         &preds,
         "voice_sessions",
     ) {
-        return HttpResponse::error_json(st, &msg);
+        Ok(stamp) => sess.rls_stamp = stamp,
+        Err((st, msg)) => return HttpResponse::error_json(st, &msg),
     }
     if let Err((st, msg)) =
         authorize_existing_voice_session(db, principal, &preds, &sess.session_id, "voice_sessions")
@@ -7171,7 +7245,7 @@ fn handle_put_voice_turn(
         validate_raw_json_rls_fields(item, &preds, "voice_turns")?;
         let mut turn = VoiceTurn::from_json(item).map_err(|e| (400, e.to_string()))?;
         validate_trace_write_ownership(db, turn.trace_id, &preds, "voice_turns")?;
-        validate_and_stamp_attrs_rls(
+        turn.rls_stamp = validate_and_stamp_attrs_rls(
             &mut turn.attributes,
             Some(&mut turn.user_id),
             None,
@@ -7309,14 +7383,15 @@ fn handle_create_media_track(
     {
         return HttpResponse::error_json(st, &msg);
     }
-    if let Err((st, msg)) = validate_and_stamp_attrs_rls(
+    match validate_and_stamp_attrs_rls(
         &mut track.attributes,
         Some(&mut track.user_id),
         None,
         &preds,
         "media_tracks",
     ) {
-        return HttpResponse::error_json(st, &msg);
+        Ok(stamp) => track.rls_stamp = stamp,
+        Err((st, msg)) => return HttpResponse::error_json(st, &msg),
     }
     if !track.session_id.is_empty()
         && let Err((st, msg)) = authorize_existing_voice_session(
@@ -26984,9 +27059,13 @@ fn handle_robotics_ingest_mcap(
         }
     }
 
-    let mcap_rls_preds = match resolve_ingest_rls_predicates(db, principal, "sensor_frames") {
-        Ok(p) => p,
-        Err((st, msg)) => return HttpResponse::error_json(st, &msg),
+    let mcap_rls_preds = if crate::cluster::apply_level::legacy_linked_rls_stamped_rows_active() {
+        Vec::new()
+    } else {
+        match resolve_ingest_rls_predicates(db, principal, "sensor_frames") {
+            Ok(p) => p,
+            Err((st, msg)) => return HttpResponse::error_json(st, &msg),
+        }
     };
     match db.ingest_mcap_bytes_with_trace_id_and_rls(
         &mcap_bytes,
@@ -35979,6 +36058,273 @@ mod route_fence_http_tests {
         assert_eq!(msgs.len(), 101);
         assert_eq!(msgs[0].content, "turn-content-0000");
         assert_eq!(msgs[100].content, "turn-content-0100");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_raw_image_owner_preserves_role_policy_and_scoped_stamp() {
+        use crate::model::ids::ATTR_LINKED_RLS_STAMP;
+        use crate::security::{RlsPolicy, RoleDef};
+        use std::collections::HashSet;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_repl_img_owner_stamp_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["su-repl-img-0123456789".into()];
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.create_role(RoleDef {
+            role_name: "role_dual_img".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_dual_user".into(),
+            table_name: "spans".into(),
+            role_name: "role_dual_img".into(),
+            filter_column: "user_id".into(),
+            filter_value: "u_leader".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_dual_env".into(),
+            table_name: "spans".into(),
+            role_name: "role_dual_img".into(),
+            filter_column: "environment".into(),
+            filter_value: "prod_eu".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        let principal = AuthenticatedPrincipal {
+            actor: "dual_actor".into(),
+            resolved_role: Some("role_dual_img".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: vec!["rls:project_id=proj_acme".into()],
+            unscoped_single_tenant: false,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+
+        let raw_body = br#"{"mime_type":"image/png","data_b64":"AQID","attributes":{"label":"cam0"}}"#;
+        let (rewritten_l2, owned_l2) = stamp_replicated_image_owner_for_level(
+            &db,
+            raw_body,
+            &principal,
+            2,
+        )
+        .expect("level-2 leader stamp");
+        assert!(owned_l2);
+        let l2_val = json::parse(std::str::from_utf8(&rewritten_l2.unwrap()).unwrap()).unwrap();
+        assert!(
+            l2_val.get(ATTR_LINKED_RLS_STAMP).is_none(),
+            "level-2 replicated image body must not carry top-level stamp"
+        );
+
+        let (rewritten, owned) = stamp_replicated_image_owner_for_level(
+            &db,
+            raw_body,
+            &principal,
+            crate::cluster::apply_level::LEVEL_LINKED_RLS_STAMPED_ROWS,
+        )
+        .expect("leader stamp");
+        assert!(owned, "leader must mark dual-scoped upload as owned");
+        let logged_bytes = rewritten.expect("leader must rewrite body with stamped owner");
+        let logged_val = json::parse(std::str::from_utf8(&logged_bytes).unwrap()).unwrap();
+        assert!(
+            logged_val
+                .get("attributes")
+                .and_then(|a| a.get(ATTR_LINKED_RLS_STAMP))
+                .is_none(),
+            "stamp must never be stored inside attributes"
+        );
+
+        let parsed = parse_replicated_raw_image_owner(&logged_val, &principal)
+            .expect("replica parse")
+            .expect("replica owner");
+        assert_eq!(parsed.user_id, "u_leader");
+        assert!(
+            !parsed.attributes.contains_key(ATTR_LINKED_RLS_STAMP),
+            "parsed attributes must never contain internal stamp"
+        );
+        let stamp = parsed
+            .rls_stamp
+            .as_ref()
+            .expect("replica must retain dedicated rls_stamp");
+        assert_eq!(
+            stamp.get("project_id").and_then(|v| v.as_str()),
+            Some("proj_acme"),
+            "scoped API key predicate must be present in stamp: {stamp:?}"
+        );
+        assert_eq!(
+            stamp.get("user_id").and_then(|v| v.as_str()),
+            Some("u_leader"),
+            "leader-verified role policy user_id must survive replicated apply: {stamp:?}"
+        );
+        assert_eq!(
+            stamp.get("environment").and_then(|v| v.as_str()),
+            Some("prod_eu"),
+            "leader-verified role policy environment must survive replicated apply: {stamp:?}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn level2_replicated_apply_omits_top_level_rls_stamp_on_voice_plans_and_mcap() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::ingest::mcap::{McapCompression, McapHeader, McapMessage, McapWriteOptions, McapWriter};
+        use crate::security::{RlsPolicy, RoleDef};
+        use std::collections::HashSet;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_l2_stamp_parity_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+
+        let acme_key = "tdb_l2_parity_acme";
+        let mut allowed = HashSet::new();
+        for t in ["spans", "voice_sessions", "plans", "plan_graphs", "sensor_frames"] {
+            allowed.insert(t.to_string());
+        }
+        db.create_role(RoleDef {
+            role_name: "r_l2_parity".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: allowed,
+            api_key: Some(acme_key.into()),
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_l2_parity".into(),
+            table_name: "spans".into(),
+            role_name: "r_l2_parity".into(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        let mut mcap_w = McapWriter::new(
+            McapHeader {
+                profile: "ros2".into(),
+                library: "l2-parity".into(),
+            },
+            McapWriteOptions {
+                compression: McapCompression::None,
+                ..McapWriteOptions::default()
+            },
+        );
+        let sid = mcap_w.add_schema("tel", "jsonschema", b"{}").unwrap();
+        let ch = mcap_w.add_channel(sid, "/cam", "json", BTreeMap::new()).unwrap();
+        mcap_w
+            .write_message(&McapMessage {
+                channel_id: ch,
+                sequence: 1,
+                log_time: 1_000_000_000,
+                publish_time: 1_000_000_000,
+                data: br#"{"user_id":"raw_mcap_user","ok":1}"#.to_vec(),
+            })
+            .unwrap();
+        let mcap_bytes = mcap_w.finish().unwrap();
+
+        let call = |path: &str, query: &str, body: Vec<u8>| {
+            let mut headers = HashMap::new();
+            headers.insert("x-api-key".into(), acme_key.into());
+            headers.insert("content-type".into(), "application/json".into());
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: query.into(),
+                    headers,
+                    body,
+                },
+            )
+        };
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 901, || {
+            let _lvl2 = ApplyLevelScope::enter(2);
+            let r_vs = call(
+                "/api/v1/voice/sessions",
+                "",
+                format!(
+                    r#"{{"session_id":"vs_l2_rep","trace_id":"{}","codec":"pcm16"}}"#,
+                    TraceId::new_random().to_hex()
+                )
+                .into_bytes(),
+            );
+            assert_eq!(r_vs.status, 201);
+
+            let r_plan = call(
+                "/api/v1/robotics/plans",
+                "",
+                format!(
+                    r#"{{"plan_id":"plan_l2_rep","trace_id":"{}","agent_name":"arm_bot","goal":"l2","steps":[]}}"#,
+                    TraceId::new_random().to_hex()
+                )
+                .into_bytes(),
+            );
+            assert_eq!(r_plan.status, 201);
+
+            db.ingest_mcap_bytes_with_trace_id_and_rls(
+                &mcap_bytes,
+                "acme",
+                None,
+                50_000_000,
+                Some(TraceId::new_random()),
+                &[],
+            )
+            .unwrap();
+        });
+
+        let stored_vs = db
+            .list_voice_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.session_id == "vs_l2_rep")
+            .expect("level-2 voice session must exist");
+        assert!(stored_vs.rls_stamp.is_none());
+
+        let g = db.inner.read().unwrap();
+        let stored_plan = g
+            .eval_lsm
+            .all_plans()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.plan_id == "plan_l2_rep")
+            .expect("level-2 plan must exist");
+        assert!(stored_plan.rls_stamp.is_none());
+
+        let stored_sf = g
+            .eval_lsm
+            .all_sensor_frames()
+            .unwrap()
+            .into_iter()
+            .find(|f| f.attributes.get("user_id") == Some(&JsonValue::String("raw_mcap_user".into())))
+            .expect("level-2 MCAP ingest must preserve v1.13.2 user_id attribute key");
+        assert!(stored_sf.rls_stamp.is_none());
+
+        drop(g);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

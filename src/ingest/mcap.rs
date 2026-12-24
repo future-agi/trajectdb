@@ -1822,6 +1822,7 @@ impl SyncedEpisode {
                     reward: None,
                     is_terminal: false,
                     attributes,
+                    rls_stamp: None,
                 }
             })
             .collect()

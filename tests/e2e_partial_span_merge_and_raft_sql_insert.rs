@@ -1422,3 +1422,111 @@ fn unfinished_spans_limit_order_hydrate_mv_lww_similar_types_and_apply_levels() 
         );
     }
 }
+
+
+#[test]
+fn per_segment_unfinished_span_preserves_vectorized_agg_fast_path() {
+    use trajectdb::query::executor::{execute_statement_with_ctx, QueryExecutionContext};
+    use trajectdb::query::parser::parse_query;
+
+    let dir = TempDirGuard::new("per_seg_unfin_vec_agg");
+    let db = TrajectDb::open(DbConfig::new(dir.path())).unwrap();
+
+    // Flush 5 clean segments of finished spans (100 spans each = 500 finished spans across m_a/m_b)
+    // plus 1 segment containing 1 unfinished span (start_ns only, no end_ns).
+    for seg_i in 0..5u64 {
+        let mut batch = Vec::with_capacity(100);
+        for j in 0..100u64 {
+            let model = if (seg_i * 100 + j) % 2 == 0 { "m_a" } else { "m_b" };
+            let start = 10_000_000_000 + (seg_i * 100 + j) * 1_000_000;
+            let mut m = BTreeMap::new();
+            m.insert("trace_id".into(), JsonValue::String(TraceId::new_random().to_hex()));
+            m.insert("span_id".into(), JsonValue::String(SpanId::new_random().to_hex()));
+            m.insert("name".into(), JsonValue::String("fin_call".into()));
+            m.insert("model".into(), JsonValue::String(model.into()));
+            m.insert("start_ns".into(), JsonValue::Int(start as i64));
+            m.insert("end_ns".into(), JsonValue::Int((start + 100_000_000) as i64)); // 100 ms
+            batch.push(Span::from_json(&JsonValue::Object(m)).unwrap());
+        }
+        db.ingest_spans(batch).unwrap();
+        db.flush().unwrap();
+    }
+
+    // One flushed segment with 1 unfinished span for model m_a (plus 1 finished span for m_b).
+    let mut unfin_m = BTreeMap::new();
+    unfin_m.insert("trace_id".into(), JsonValue::String(TraceId::new_random().to_hex()));
+    unfin_m.insert("span_id".into(), JsonValue::String(SpanId::new_random().to_hex()));
+    unfin_m.insert("name".into(), JsonValue::String("hanging_call".into()));
+    unfin_m.insert("model".into(), JsonValue::String("m_a".into()));
+    unfin_m.insert("start_ns".into(), JsonValue::Int(20_000_000_000));
+    let unfin_sp = Span::from_json(&JsonValue::Object(unfin_m)).unwrap();
+    assert!(unfin_sp.is_unfinished());
+
+    let mut fin_dirty_m = BTreeMap::new();
+    fin_dirty_m.insert("trace_id".into(), JsonValue::String(TraceId::new_random().to_hex()));
+    fin_dirty_m.insert("span_id".into(), JsonValue::String(SpanId::new_random().to_hex()));
+    fin_dirty_m.insert("name".into(), JsonValue::String("fin_in_dirty_seg".into()));
+    fin_dirty_m.insert("model".into(), JsonValue::String("m_b".into()));
+    fin_dirty_m.insert("start_ns".into(), JsonValue::Int(20_000_000_000));
+    fin_dirty_m.insert("end_ns".into(), JsonValue::Int(20_100_000_000));
+    db.ingest_spans(vec![unfin_sp, Span::from_json(&JsonValue::Object(fin_dirty_m)).unwrap()])
+        .unwrap();
+    db.flush().unwrap();
+
+    // Tight memory limit (256 KiB): full row materialization of 502 spans would fail, while
+    // per-segment vectorized aggregation keeps all 5 clean segments on SIMD and streams only the
+    // 1 dirty segment in O(groups) RAM.
+    let qctx = QueryExecutionContext::new(None, 256 * 1024, None);
+    let res = execute_statement_with_ctx(
+        &db,
+        parse_query("SELECT model, COUNT(*), COUNT(duration_ms), AVG(duration_ms) FROM spans GROUP BY model ORDER BY model").unwrap(),
+        None,
+        "__default__",
+        &qctx,
+    )
+    .expect("per-segment vectorized agg must succeed under tight memory budget");
+    assert_eq!(
+        qctx.exec_stats.vectorized_span_aggs(),
+        1,
+        "aggregation with 1 dirty segment must stay on try_vectorized_span_aggregation"
+    );
+    assert_eq!(res.rows.len(), 2);
+    assert_eq!(res.rows[0][0], JsonValue::String("m_a".into()));
+    assert_eq!(res.rows[0][1], JsonValue::Int(251));
+    assert_eq!(res.rows[0][2], JsonValue::Int(250));
+    assert!((res.rows[0][3].as_f64().unwrap() - 100.0).abs() < 1e-6);
+    assert_eq!(res.rows[1][0], JsonValue::String("m_b".into()));
+    assert_eq!(res.rows[1][1], JsonValue::Int(251));
+    assert_eq!(res.rows[1][2], JsonValue::Int(251));
+    assert!((res.rows[1][3].as_f64().unwrap() - 100.0).abs() < 1e-6);
+
+    // IS NULL / IS NOT NULL / 3VL NOT(duration_ms < 50) on vectorized span agg!
+    let qctx_null = QueryExecutionContext::new(None, 256 * 1024, None);
+    let r_null = execute_statement_with_ctx(
+        &db,
+        parse_query("SELECT model, COUNT(*) FROM spans WHERE end_ns IS NULL GROUP BY model").unwrap(),
+        None,
+        "__default__",
+        &qctx_null,
+    )
+    .unwrap();
+    assert_eq!(qctx_null.exec_stats.vectorized_span_aggs(), 1);
+    assert_eq!(
+        r_null.rows,
+        vec![vec![JsonValue::String("m_a".into()), JsonValue::Int(1)]]
+    );
+
+    let r_not_null = db
+        .query("SELECT COUNT(*) FROM spans WHERE duration_ms IS NOT NULL")
+        .unwrap();
+    assert_eq!(r_not_null.rows, vec![vec![JsonValue::Int(501)]]);
+
+    let r_3vl = db
+        .query("SELECT COUNT(*) FROM spans WHERE NOT (duration_ms < 50)")
+        .unwrap();
+    assert_eq!(
+        r_3vl.rows,
+        vec![vec![JsonValue::Int(501)]],
+        "SQL 3VL: NOT (NULL < 50) is UNKNOWN and must exclude the unfinished span"
+    );
+}

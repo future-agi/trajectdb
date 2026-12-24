@@ -570,7 +570,7 @@ impl Ranking {
             && p.filter
                 .as_ref()
                 .is_some_and(super::expr_touches_span_end_or_duration)
-            && super::spans_may_have_unfinished(segments, memtable)
+            && super::spans_may_have_unfinished_checked(segments, memtable, qctx)?
         {
             return Ok(false);
         }

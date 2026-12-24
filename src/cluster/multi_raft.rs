@@ -15018,11 +15018,14 @@ impl ShardRaftGroup {
                 // back while a replica that answered runs a build that would pin the image
                 // standalone instead.
                 if method.eq_ignore_ascii_case("POST") && path == "/api/v1/media/image" {
-                    let (stamped, owned) = crate::server::routes::stamp_replicated_image_owner(
-                        &self.db,
-                        &auth_req.body,
-                        &verified,
-                    )
+                    let img_level = self.effective_apply_level_snapshot();
+                    let (stamped, owned) =
+                        crate::server::routes::stamp_replicated_image_owner_for_level(
+                            &self.db,
+                            &auth_req.body,
+                            &verified,
+                            img_level,
+                        )
                     .map_err(|(code, msg)| match code {
                         403 => DbError::PermissionDenied(msg),
                         _ => DbError::InvalidArgument(msg),
@@ -32283,6 +32286,7 @@ mod tests {
                         prediction_error: 0.0,
                     }],
                     created_ns: now,
+                    rls_stamp: None,
                 })?;
                 let frame = SensorFrame::from_json(&crate::codec::json::parse(&format!(
                     r#"{{"frame_id":"snap-frame","embodiment_id":"arm-1","episode_id":"ep-snap",
@@ -32547,6 +32551,7 @@ mod tests {
                     prediction_error: 0.0,
                 }],
                 created_ns: now,
+                rls_stamp: None,
             };
             let kept_plan_on_erased_trace = PlanGraph {
                 plan_id: "plan-kept-in-snapshot".into(),
@@ -32564,6 +32569,7 @@ mod tests {
                     prediction_error: 0.0,
                 }],
                 created_ns: now + 1,
+                rls_stamp: None,
             };
             group.db.put_plan(erased_plan)?;
             group.db.put_plan(kept_plan_on_erased_trace.clone())?;
@@ -77288,6 +77294,142 @@ mod routed_replication_tests {
             drop(db);
             let _ = fs::remove_dir_all(&dir);
         }
+        Ok(())
+    }
+
+
+    #[test]
+    fn bulk_snapshot_over_4096_spans_preserves_cleared_span_columns() -> Result<()> {
+        use crate::cluster::apply_level::APPLY_LEVEL_MAX;
+
+        let src_dir = temp_dir("bulk_snap_clear_col_src");
+        let src_db = TrajectDb::open(DbConfig::new(src_dir.join("db")))?;
+
+        // 1. Add an extension column `note`, ingest 4,200 spans (> 4,096 SnapshotBulk threshold),
+        // run `ALTER TABLE spans CLEAR COLUMN note`, then ingest 5 post-clear spans.
+        src_db.query("ALTER TABLE spans ADD COLUMN note String")?;
+        let mut pre_spans = Vec::with_capacity(4_200);
+        for i in 0..4_200u64 {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("pre_{i}"),
+                model: "m_bulk".into(),
+                start_ns: 1_000_000_000 + i * 1_000,
+                end_ns: 1_001_000_000 + i * 1_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("note".into(), JsonValue::String("pre_clear_val".into()));
+            sp.attributes.insert("seq".into(), JsonValue::Int(i as i64));
+            pre_spans.push(sp);
+        }
+        src_db.ingest_spans(pre_spans)?;
+        src_db.query("ALTER TABLE spans CLEAR COLUMN note")?;
+
+        let mut post_spans = Vec::with_capacity(5);
+        for i in 0..5u64 {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("post_{i}"),
+                model: "m_bulk".into(),
+                start_ns: 2_000_000_000 + i * 1_000,
+                end_ns: 2_001_000_000 + i * 1_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("note".into(), JsonValue::String("post_clear_val".into()));
+            post_spans.push(sp);
+        }
+        src_db.ingest_spans(post_spans)?;
+
+        // Verify source DB before exporting snapshot
+        let src_pre_nonempty = src_db
+            .query("SELECT COUNT(*) FROM spans WHERE note = 'pre_clear_val'")?
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        let src_post_nonempty = src_db
+            .query("SELECT COUNT(*) FROM spans WHERE note = 'post_clear_val'")?
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(src_pre_nonempty, 0, "source pre-clear spans must be cleared");
+        assert_eq!(src_post_nonempty, 5, "source post-clear spans must retain value");
+
+        let ext_json = src_db.export_builtin_schema_extensions_json()?;
+        src_db.flush()?;
+        let all_stored = {
+            let g = src_db.inner.read().unwrap();
+            let mut v = Vec::new();
+            for seg in &g.columnar.segments {
+                v.extend(seg.read_all_spans()?);
+            }
+            v
+        };
+        assert_eq!(all_stored.len(), 4_205);
+
+        // 2. Install as a streamed level-3 snapshot (> 4,096 spans -> SnapshotBulk) onto follower.
+        let dst_dir = temp_dir("bulk_snap_clear_col_dst");
+        let dst_db = Arc::new(TrajectDb::open(DbConfig::new(dst_dir.join("db")))?);
+        let cfg = ShardRaftConfig::new(
+            8,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dst_dir.join("raft"),
+            Arc::clone(&dst_db),
+        );
+        let follower = ShardRaftGroup::open(cfg)?;
+
+        let spans_json = JsonValue::Array(
+            all_stored.iter().map(|s| s.to_internal_json()).collect(),
+        )
+        .to_canonical_string();
+        let ext_json_escaped = JsonValue::String(ext_json).to_canonical_string();
+        let data = format!(
+            r#"{{"format":"{SNAPSHOT_STREAM_CHUNK_TAG}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":8,"chunk_seq":0,"total_chunks":1,"applied_index":12,"fencing_term":2,"fencing_leader_id":1,"spans":{spans_json},"builtin_schema_extensions_state":{ext_json_escaped},"apply_level":{APPLY_LEVEL_MAX}}}"#
+        )
+        .into_bytes();
+        let req = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 12,
+            last_included_term: 2,
+            data,
+        };
+        let resp = follower.handle_install_snapshot_chunk(&req, 0, 1, true)?;
+        assert!(resp.success, "bulk level-3 snapshot install must succeed");
+
+        let dst_total = dst_db.query("SELECT COUNT(*) FROM spans")?.rows[0][0]
+            .as_i64()
+            .unwrap();
+        let dst_pre_nonempty = dst_db
+            .query("SELECT COUNT(*) FROM spans WHERE note = 'pre_clear_val'")?
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        let dst_post_nonempty = dst_db
+            .query("SELECT COUNT(*) FROM spans WHERE note = 'post_clear_val'")?
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(dst_total, 4_205);
+        assert_eq!(
+            dst_pre_nonempty, 0,
+            "bulk snapshot (>4096 spans) must preserve cleared columns on pre-clear spans"
+        );
+        assert_eq!(
+            dst_post_nonempty, 5,
+            "bulk snapshot must retain post-clear span values"
+        );
+
+        drop(follower);
+        drop(dst_db);
+        drop(src_db);
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
         Ok(())
     }
 }

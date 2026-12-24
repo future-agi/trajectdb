@@ -207,6 +207,7 @@ fn test_tra337_matches_lockfree_ingest_pruning_memory_budget_and_exactness() {
             caption: String::new(),
             storage_tier: "HOT".into(),
             attributes: BTreeMap::new(),
+            rls_stamp: None,
         },
     )
     .unwrap();
@@ -354,6 +355,7 @@ fn media_asset(asset_id: &str, trace_id: TraceId, span_id: Option<SpanId>, trans
         caption: String::new(),
         storage_tier: "HOT".into(),
         attributes: BTreeMap::new(),
+        rls_stamp: None,
     }
 }
 
