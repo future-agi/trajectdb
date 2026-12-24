@@ -250,6 +250,7 @@ impl<'a> Snapshot<'a> {
             }
             lww = confirm_lww_active(&local, &mem);
         }
+        local.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
         Ok(Self {
             db,
             policies,
@@ -430,13 +431,14 @@ impl<'a> Snapshot<'a> {
                 }
             }
         } else {
-            for seg in &self.local {
+            for (i, seg) in self.local.iter().enumerate() {
                 self.qctx.check()?;
-                if !skip(seg.zonemap.segment_id) {
+                let order = i as u64;
+                if !skip(order) {
                     // TRA-80: the trace and tenant Bloom prunes in `segment` trust a legacy
                     // segment only after its whole-file CRC.
                     seg.verify_legacy_crc_before_prune()?;
-                    segment(seg.as_ref(), seg.zonemap.segment_id)?;
+                    segment(seg.as_ref(), order)?;
                 }
             }
         }

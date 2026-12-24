@@ -47,9 +47,7 @@ impl Sources {
     pub fn capture(db: &DbInner) -> Self {
         let mut segments = db.columnar.snapshot_segments();
         let lww = db.lww_read_dedup_needed.load(Ordering::Acquire) || db.has_active_lww_tombstones();
-        if lww {
-            segments.sort_by_key(|s| s.zonemap.segment_id);
-        }
+        segments.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
         Self {
             segments,
             mem: db.span_memtable.snapshot_all(),

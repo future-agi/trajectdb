@@ -1967,9 +1967,9 @@ pub(super) fn try_lww_fast_agg(
         col_mask.add(nc.col_mask_bit());
     }
 
-    // Sort segments by `segment_id ASC` so `seg_rank` matches `insert_span_lww` tie-breaking.
+    // Sort segments by `(max_lsn, segment_id) ASC` so `seg_rank` matches `insert_span_lww` tie-breaking.
     let mut ordered_segs: Vec<&ColumnarSegment> = segs.iter().map(Arc::as_ref).collect();
-    ordered_segs.sort_by_key(|s| s.zonemap.segment_id);
+    ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
 
     let lww_key_vec: Vec<String> = LWW_ATTR_KEYS.iter().map(|s| (*s).to_string()).collect();
     let scope_key_vec: Vec<String> = SCOPE_KEYS.iter().map(|s| (*s).to_string()).collect();
@@ -2812,7 +2812,7 @@ pub(super) fn attribute_catalog_lww_bounded(
     }
 
     let mut ordered_segs: Vec<&ColumnarSegment> = segs.iter().map(Arc::as_ref).collect();
-    ordered_segs.sort_by_key(|s| s.zonemap.segment_id);
+    ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
     let total_segs = ordered_segs.len();
 
     let lww_key_vec: Vec<String> = LWW_ATTR_KEYS.iter().map(|s| (*s).to_string()).collect();

@@ -6280,7 +6280,11 @@ impl TrajectDb {
             {
                 need_index_rebuild = true;
                 let mut seen_catchup_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
-                for seg in columnar.segments.iter().rev() {
+                let mut catchup_segs: Vec<&Arc<ColumnarSegment>> =
+                    columnar.segments.iter().collect();
+                catchup_segs
+                    .sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+                for seg in catchup_segs.into_iter().rev() {
                     if idx_watermark_lsn > 0 && seg.zonemap.max_lsn <= idx_watermark_lsn {
                         continue;
                     }
@@ -7908,7 +7912,9 @@ impl TrajectDb {
             skipped_explicit_dims.clear();
             let merkle_handle = merkle.read_handle();
             let mut seen_gdpr_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
-            for seg in columnar.segments.iter().rev() {
+            let mut gdpr_segs: Vec<&Arc<ColumnarSegment>> = columnar.segments.iter().collect();
+            gdpr_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+            for seg in gdpr_segs.into_iter().rev() {
                 if fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS {
                     fulltext_complete = false;
                     if vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES {
@@ -39858,7 +39864,8 @@ impl TrajectDb {
                     }
                 }
             }
-            let segs = db.columnar.segments.clone();
+            let mut segs = db.columnar.segments.clone();
+            segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
             let ids: HashSet<u64> = segs.iter().map(|s| s.zonemap.segment_id).collect();
             let has_pending = db.columnar.has_pending_cold();
             break (segs, ids, has_pending, merkle);
@@ -39871,7 +39878,7 @@ impl TrajectDb {
         id_mask.add(ColMask::TRACE_ID);
         id_mask.add(ColMask::SPAN_ID);
 
-        for seg in &segments_snap {
+        for (seg_pos, seg) in segments_snap.iter().enumerate() {
             let n = seg.zonemap.row_count as usize;
             if n == 0 || seg.live_row_count() == 0 {
                 continue;
@@ -39940,7 +39947,7 @@ impl TrajectDb {
                 } else {
                     Vec::new()
                 };
-                let seg_rank = ((seg_id as u128) << 32) | (row_idx as u128);
+                let seg_rank = ((seg_pos as u128) << 32) | (row_idx as u128);
                 let entry = match existing_state.entry(key) {
                     std::collections::hash_map::Entry::Occupied(occ) => {
                         let entry = occ.into_mut();
@@ -45180,7 +45187,9 @@ fn load_trace_spans_from_stores(
             }
         }
     };
-    for seg in &columnar.segments {
+    let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = columnar.segments.iter().collect();
+    ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+    for seg in ordered_segs {
         for sp in seg.read_trace_spans(trace_id)? {
             consider(sp);
         }
@@ -45732,7 +45741,7 @@ fn restore_ivf_delta_from_storage(
         .iter()
         .filter(|s| !s.is_cold_remote() && s.live_row_count() > 0)
         .collect();
-    local_segs.sort_by_key(|s| s.zonemap.segment_id);
+    local_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
 
     let mut id_mask = crate::storage::columnar_seg::ColMask::default();
     id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
@@ -49711,7 +49720,9 @@ pub(crate) fn load_trace_spans_inner_with_ctx(
         }
         Ok(())
     };
-    for seg in &db.columnar.segments {
+    let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = db.columnar.segments.iter().collect();
+    ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+    for seg in ordered_segs {
         qctx.check()?;
         for sp in seg.read_trace_spans_with_ctx(trace_id, qctx)? {
             consider(sp)?;
@@ -49763,7 +49774,9 @@ pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result
             }
         }
     };
-    for seg in &db.columnar.segments {
+    let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = db.columnar.segments.iter().collect();
+    ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+    for seg in ordered_segs {
         for sp in seg.read_trace_spans(trace_id)? {
             consider(sp);
         }
@@ -50163,8 +50176,10 @@ impl TrajectDb {
             })
             .unwrap_or_else(|_| (false, None, None));
         let early_limit = if has_lww_local { None } else { filter.limit };
+        let mut ordered_segments: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
+        ordered_segments.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
 
-        'segs: for seg in &segments {
+        'segs: for seg in ordered_segments {
             qctx.check()?;
             if seg.live_row_count() == 0 {
                 continue;
@@ -53689,7 +53704,9 @@ impl TrajectDb {
                 }
             }
             map.reserve(est_rows.min(1_048_576));
-            for seg in &segments {
+            let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
+            ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+            for seg in ordered_segs {
                 if let Some(ctx) = caller_qctx {
                     ctx.check()?;
                 }
@@ -53766,7 +53783,9 @@ impl TrajectDb {
             }
         };
 
-        for seg in segments {
+        let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
+        ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        for seg in ordered_segs {
             if let Some(ctx) = caller_qctx {
                 ctx.check()?;
             }
@@ -54287,7 +54306,9 @@ impl TrajectDb {
                 }
             }
         }
-        for seg in &segments {
+        let mut ordered_segs: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
+        ordered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+        for seg in ordered_segs {
             if let Some(ctx) = caller_qctx {
                 ctx.check()?;
             }
@@ -59897,7 +59918,7 @@ fn visit_pinned_span_winners_in(
     mut visit: impl FnMut(&mut [Span]) -> Result<()>,
 ) -> Result<()> {
     let mut segments: Vec<&Arc<ColumnarSegment>> = segments.iter().collect();
-    segments.sort_by_key(|seg| seg.zonemap.segment_id);
+    segments.sort_by_key(|seg| crate::storage::columnar_seg::segment_write_order_key(seg));
     let rows = segments.iter().fold(mem.len() as u64, |n, seg| {
         n.saturating_add(u64::from(seg.zonemap.row_count))
     });

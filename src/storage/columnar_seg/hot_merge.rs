@@ -71,50 +71,92 @@ impl ColumnarStore {
         // Leave headroom below the shared `.tidx` reader cap so merged FST dictionaries and
         // optional TIXE envelopes stay safely inside the limit without wasted merge passes.
         let tidx_batch_budget = (max_tidx_file_bytes() / 4).saturating_mul(3).max(1);
-        let mut by_bucket: std::collections::BTreeMap<usize, Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for (idx, s) in self.segments.iter().enumerate() {
+        let mut all_sorted: Vec<usize> = (0..self.segments.len()).collect();
+        all_sorted.sort_by_key(|&idx| segment_write_order_key(&self.segments[idx]));
+
+        let eligible_bucket = |idx: usize| -> Option<usize> {
+            let s = &self.segments[idx];
             if !s.is_cold_remote()
                 && !pinned(s.zonemap.segment_id)
                 && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
                 && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
                 && seg_tidx_disk_bytes(s) < tidx_batch_budget
-                && let Some(bucket) = segment_watermark_bucket(
-                    s.zonemap.min_lsn,
-                    s.zonemap.max_lsn,
-                    watermark_barriers,
-                )
             {
-                by_bucket.entry(bucket).or_default().push(idx);
+                segment_watermark_bucket(s.zonemap.min_lsn, s.zonemap.max_lsn, watermark_barriers)
+            } else {
+                None
             }
-        }
-        // Partition small hot segments within each watermark bucket into bounded batches
-        // (each batch <= 256k spans, <= 96 MiB disk, AND <= 0.75x .tidx cap), never mixing
-        // across active watermarks.
+        };
+
+        // Plan bounded batches strictly over contiguous write-order runs `(max_lsn, segment_id)`,
+        // breaking a run at every skipped segment (cold, pinned, oversized, or watermark barrier)
+        // and never splitting a trailing equal-`max_lsn` group across a batch boundary.
         let mut batches: Vec<Vec<usize>> = Vec::new();
-        for (_, small_hot_indices) in by_bucket {
+        let mut pos = 0usize;
+        while pos < all_sorted.len() {
+            let Some(run_bucket) = eligible_bucket(all_sorted[pos]) else {
+                pos += 1;
+                continue;
+            };
+            let run_start = pos;
+            pos += 1;
+            while pos < all_sorted.len() && eligible_bucket(all_sorted[pos]) == Some(run_bucket) {
+                pos += 1;
+            }
+            let next_max_lsn = all_sorted
+                .get(pos)
+                .map(|&idx| self.segments[idx].zonemap.max_lsn);
+            let safe_len = trim_trailing_lsn_tie_len(
+                &all_sorted[run_start..pos],
+                next_max_lsn,
+                |&idx| self.segments[idx].zonemap.max_lsn,
+            );
+            let run = &all_sorted[run_start..run_start + safe_len];
             let mut curr_batch: Vec<usize> = Vec::new();
             let mut curr_rows = 0usize;
             let mut curr_bytes = 0u64;
             let mut curr_tidx_bytes = 0u64;
-            for idx in small_hot_indices {
-                let rc = self.segments[idx].zonemap.row_count as usize;
-                let sz = self.segments[idx].file_size_bytes;
-                let tidx_sz = seg_tidx_disk_bytes(&self.segments[idx]);
-                if !curr_batch.is_empty()
-                    && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
-                        || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG
-                        || curr_tidx_bytes.saturating_add(tidx_sz) > tidx_batch_budget)
-                {
+            let mut rpos = 0usize;
+            while rpos < run.len() {
+                let grp_lsn = self.segments[run[rpos]].zonemap.max_lsn;
+                let mut g_end = rpos + 1;
+                while g_end < run.len() && self.segments[run[g_end]].zonemap.max_lsn == grp_lsn {
+                    g_end += 1;
+                }
+                let grp = &run[rpos..g_end];
+                rpos = g_end;
+
+                let mut grp_rows = 0usize;
+                let mut grp_bytes = 0u64;
+                let mut grp_tidx = 0u64;
+                for &idx in grp {
+                    grp_rows = grp_rows.saturating_add(self.segments[idx].zonemap.row_count as usize);
+                    grp_bytes = grp_bytes.saturating_add(self.segments[idx].file_size_bytes);
+                    grp_tidx = grp_tidx.saturating_add(seg_tidx_disk_bytes(&self.segments[idx]));
+                }
+
+                let exceeds_budget = curr_rows.saturating_add(grp_rows)
+                    > MAX_SPANS_PER_COMPACTION_BATCH
+                    || curr_bytes.saturating_add(grp_bytes) > MAX_DISK_BYTES_PER_COMPACTED_SEG
+                    || curr_tidx_bytes.saturating_add(grp_tidx) > tidx_batch_budget;
+                if !curr_batch.is_empty() && exceeds_budget {
                     batches.push(std::mem::take(&mut curr_batch));
                     curr_rows = 0;
                     curr_bytes = 0;
                     curr_tidx_bytes = 0;
                 }
-                curr_batch.push(idx);
-                curr_rows += rc;
-                curr_bytes = curr_bytes.saturating_add(sz);
-                curr_tidx_bytes = curr_tidx_bytes.saturating_add(tidx_sz);
+                if curr_batch.is_empty()
+                    && grp.len() > 1
+                    && (grp_rows > MAX_SPANS_PER_COMPACTION_BATCH
+                        || grp_bytes > MAX_DISK_BYTES_PER_COMPACTED_SEG
+                        || grp_tidx > tidx_batch_budget)
+                {
+                    continue;
+                }
+                curr_batch.extend_from_slice(grp);
+                curr_rows = curr_rows.saturating_add(grp_rows);
+                curr_bytes = curr_bytes.saturating_add(grp_bytes);
+                curr_tidx_bytes = curr_tidx_bytes.saturating_add(grp_tidx);
             }
             if !curr_batch.is_empty() {
                 batches.push(curr_batch);
@@ -125,16 +167,20 @@ impl ColumnarStore {
             batches.into_iter().filter(|b| b.len() >= 2).collect();
 
         let merging: HashSet<_> = active_batches.iter().flatten().copied().collect();
-        let reclaim: Vec<_> = self
-            .segments
+        let reclaim: Vec<_> = all_sorted
             .iter()
             .enumerate()
-            .filter_map(|(idx, s)| {
+            .filter_map(|(sorted_pos, &idx)| {
+                let s = &self.segments[idx];
+                let safe_tail = all_sorted
+                    .get(sorted_pos + 1)
+                    .is_none_or(|&next_idx| self.segments[next_idx].zonemap.max_lsn > s.zonemap.max_lsn);
                 (reclaim_deletes
                     && !merging.contains(&idx)
                     && !s.is_cold_remote()
                     && s.deleted_row_count() != 0
-                    && !pinned(s.zonemap.segment_id))
+                    && !pinned(s.zonemap.segment_id)
+                    && safe_tail)
                 .then_some(idx)
             })
             .collect();
@@ -274,9 +320,9 @@ impl HotMergePlan {
         };
         for batch in &self.batches {
             check_shutdown()?;
-            // Sort batch indices by `segment_id ASC` so monotonic `rank` matches exact write order.
+            // Sort batch indices by `(max_lsn, segment_id) ASC` so monotonic `rank` matches exact write order.
             let mut ordered_batch = batch.clone();
-            ordered_batch.sort_by_key(|&idx| self.segments[idx].zonemap.segment_id);
+            ordered_batch.sort_by_key(|&idx| segment_write_order_key(&self.segments[idx]));
 
             let retain_tombstones = !self.report.fully_reconciled;
             let mut merged: HashMap<SpanLwwKey, MergedRow> = HashMap::new();

@@ -8271,7 +8271,7 @@ fn confirm_raw_id_active(segs: &[Arc<ColumnarSegment>], memtable: &[Arc<Span>]) 
 /// LWW-aware span dedup insertion keyed by `SpanLwwKey` (`(tenant_scope, trace_id, span_id, raw_span_id)`):
 /// guarantees cross-tenant LWW isolation AND zero collision between distinct arbitrary raw `span_id`s.
 /// Keeps the highest `(_version / _peerdb_version)`; at equal version a delete tombstone dominates live,
-/// then newest `source_order` (`segment_id`, or `u64::MAX` for memtable) and later row order win.
+/// then newest `source_order` (`(max_lsn, segment_id)` write-order rank, or `u64::MAX` for memtable) and later row order win.
 /// Partial span updates are merged in strictly descending `(version, is_deleted, source_order, seq)`
 /// order regardless of segment/memtable scan order.
 #[inline]
@@ -44140,9 +44140,12 @@ fn execute_select_leaf_inner(
             // AND read-time LWW (`_version`/`_peerdb_version` winner + `is_deleted`/`_peerdb_is_deleted` filter)!
             let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
             let mut filtered_dedup: HashMap<SpanLwwKey, LwwFilteredWinner> = HashMap::new();
-            for seg in &matching_segs {
+            let mut ordered_matching_segs: Vec<&Arc<ColumnarSegment>> = matching_segs.iter().collect();
+            ordered_matching_segs
+                .sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
+            for (seg_idx, &seg) in ordered_matching_segs.iter().enumerate() {
                 qctx.check()?;
-                let seg_order = seg.zonemap.segment_id;
+                let seg_order = seg_idx as u64;
                 if !stmt_uses_bm25
                     && let Some(tid) = &plan.hints.trace_id
                 {
@@ -129683,11 +129686,11 @@ fn exact_fulltext_matching_ids_from_snapshot(
 
     if lww_dedup {
         let mut sorted_segs: Vec<&Arc<ColumnarSegment>> = snap.segs.iter().collect();
-        sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
+        sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
         let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
-        for seg in sorted_segs {
+        for (seg_idx, seg) in sorted_segs.into_iter().enumerate() {
             qctx.check()?;
-            let seg_id = seg.zonemap.segment_id;
+            let seg_order = seg_idx as u64;
             let spans = seg.read_all_spans()?;
             EXACT_MATCHES_SPANS_DECODED.fetch_add(spans.len() as u64, AtomicOrdering::Relaxed);
             for (i, sp) in spans.into_iter().enumerate() {
@@ -129695,7 +129698,7 @@ fn exact_fulltext_matching_ids_from_snapshot(
                     qctx.check()?;
                 }
                 qctx.reserve_memory(256)?;
-                insert_span_lww(&mut dedup, seg_id, sp);
+                insert_span_lww(&mut dedup, seg_order, sp);
             }
         }
         EXACT_MATCHES_SPANS_DECODED.fetch_add(snap.memtable.len() as u64, AtomicOrdering::Relaxed);
@@ -130096,17 +130099,17 @@ fn exact_bm25_full_corpus_topk_offlock(
 
     if lww_dedup {
         let mut sorted_segs: Vec<&Arc<ColumnarSegment>> = segs.iter().collect();
-        sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
+        sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
         let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
-        for seg in sorted_segs {
+        for (seg_idx, seg) in sorted_segs.into_iter().enumerate() {
             qctx.check()?;
-            let seg_id = seg.zonemap.segment_id;
+            let seg_order = seg_idx as u64;
             for (i, sp) in seg.read_all_spans()?.into_iter().enumerate() {
                 if (i & 255) == 0 {
                     qctx.check()?;
                 }
                 qctx.reserve_memory(256)?;
-                insert_span_lww(&mut dedup, seg_id, sp);
+                insert_span_lww(&mut dedup, seg_order, sp);
             }
         }
         for (i, sp) in mem_snap.iter().enumerate() {
@@ -131030,16 +131033,17 @@ fn try_execute_cbo_hybrid_search(
      -> Result<(PrefilterAllowedMap, HashSet<(TraceId, SpanId)>)> {
         let mut sorted_segs: Vec<&Arc<ColumnarSegment>> =
             segments_snap.iter().collect();
-        sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
+        sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
         let track_uncovered = spec.query_vector.is_some();
         let mut uncovered_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
         let mut scan_charged = 0usize;
         let live_spans: Vec<Span> = if lww_dedup {
             let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
-            for seg in sorted_segs {
+            for (seg_idx, seg) in sorted_segs.into_iter().enumerate() {
                 qctx.check()?;
                 segments_scanned.set(segments_scanned.get() + 1);
                 let seg_id = seg.zonemap.segment_id;
+                let seg_order = seg_idx as u64;
                 let seg_uncovered = track_uncovered && !ivf_covered_segs.contains(&seg_id);
                 for sp in seg.read_all_spans()? {
                     if seg_uncovered {
@@ -131047,7 +131051,7 @@ fn try_execute_cbo_hybrid_search(
                     }
                     let delta = estimate_span_bytes(&sp).saturating_add(96);
                     let prev_len = dedup.len();
-                    insert_span_lww(&mut dedup, seg_id, sp);
+                    insert_span_lww(&mut dedup, seg_order, sp);
                     if dedup.len() > prev_len {
                         qctx.reserve_memory(delta)?;
                         scan_charged = scan_charged.saturating_add(delta);
@@ -131142,7 +131146,7 @@ fn try_execute_cbo_hybrid_search(
         let cand_traces: HashSet<TraceId> = cand_ids.iter().map(|&(t, _)| t).collect();
         let mut sorted_segs: Vec<&Arc<ColumnarSegment>> =
             segments_snap.iter().collect();
-        sorted_segs.sort_by_key(|s| s.zonemap.segment_id);
+        sorted_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
 
         // O(log R) candidate hydration: binary-search cached `trace_index` for matching trace IDs
         // and read ONLY those exact physical rows via `read_spans_at_rows` instead of decoding
@@ -131183,7 +131187,7 @@ fn try_execute_cbo_hybrid_search(
 
         let live_spans: Vec<Span> = if lww_dedup {
             let mut dedup: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
-            for seg in sorted_segs {
+            for (seg_idx, seg) in sorted_segs.into_iter().enumerate() {
                 if !cand_traces
                     .iter()
                     .any(|tid| seg.zonemap.may_match_trace(tid))
@@ -131192,9 +131196,9 @@ fn try_execute_cbo_hybrid_search(
                 }
                 qctx.check()?;
                 segments_scanned.set(segments_scanned.get() + 1);
-                let seg_id = seg.zonemap.segment_id;
+                let seg_order = seg_idx as u64;
                 for sp in read_seg_candidates(seg)? {
-                    insert_span_lww(&mut dedup, seg_id, sp);
+                    insert_span_lww(&mut dedup, seg_order, sp);
                 }
             }
             for sp in &mem_snap_all {
@@ -131678,7 +131682,7 @@ fn try_execute_cbo_hybrid_search(
                 .iter()
                 .filter(|s| !ivf_covered_segs.contains(&s.zonemap.segment_id))
                 .collect();
-            uncovered_segs.sort_by_key(|s| s.zonemap.segment_id);
+            uncovered_segs.sort_by_key(|s| crate::storage::columnar_seg::segment_write_order_key(s));
             let asc_dist = match spec.kind {
                 HybridQueryKind::HybridRrf => true,
                 _ => match metric {

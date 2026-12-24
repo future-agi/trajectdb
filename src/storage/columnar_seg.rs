@@ -641,6 +641,37 @@ pub(crate) fn segment_watermark_bucket(
     Some(barriers.partition_point(|&w| max_lsn > w))
 }
 
+/// Canonical write-order key `(max_lsn, segment_id)` for equal-version span ordering.
+///
+/// Compaction and delete reclaim preserve the merged inputs' `max_lsn` while allocating a new,
+/// higher `segment_id`. Ranking equal-version ties by `(max_lsn, segment_id)` keeps rewritten
+/// older batches behind newer uncompacted segments.
+#[inline]
+pub(crate) fn segment_write_order_key(seg: &ColumnarSegment) -> (u64, u64) {
+    (seg.zonemap.max_lsn, seg.zonemap.segment_id)
+}
+
+/// Trim trailing items from a contiguous write-order run so the last selected item's `max_lsn`
+/// stays strictly below the next unselected item's `max_lsn`.
+#[inline]
+pub(crate) fn trim_trailing_lsn_tie_len<T, F>(
+    slice: &[T],
+    next_max_lsn: Option<u64>,
+    max_lsn_of: F,
+) -> usize
+where
+    F: Fn(&T) -> u64,
+{
+    let Some(next_lsn) = next_max_lsn else {
+        return slice.len();
+    };
+    let mut end = slice.len();
+    while end > 0 && max_lsn_of(&slice[end - 1]) == next_lsn {
+        end -= 1;
+    }
+    end
+}
+
 /// Segment-level statistics & min/max zonemap for predicate pushdown and segment pruning.
 #[derive(Debug, Clone)]
 pub struct SegmentZoneMap {
@@ -7813,6 +7844,8 @@ impl ColumnarStore {
             sweep_segment_crash_leftovers(&dir, &tracked_fnames);
         }
 
+        segments.sort_by_key(|s| segment_write_order_key(s));
+
         let mut store = Self {
             dir,
             segments,
@@ -9288,6 +9321,7 @@ impl ColumnarStore {
         let mut final_mounted: Vec<Arc<ColumnarSegment>> =
             mounted.into_iter().flatten().collect();
         final_mounted.extend(local_hot);
+        final_mounted.sort_by_key(|s| segment_write_order_key(s));
         for seg in &final_mounted {
             self.record_catalog_insert(&seg.zonemap);
         }
@@ -9662,6 +9696,7 @@ impl ColumnarStore {
         for seg in &new_arcs {
             staged_refs.push(seg.as_ref());
         }
+        staged_refs.sort_by_key(|s| segment_write_order_key(s));
         crate::fault_hooks::crash_point("hot_merge_after_tdv_before_manifest");
         if let Err(e) = self.commit_manifest_refs(&staged_refs, next_id) {
             self.flushed_lsn = orig_flushed_lsn;
@@ -9712,6 +9747,7 @@ impl ColumnarStore {
             self.record_catalog_insert(&seg.zonemap);
         }
         final_segs.extend(new_arcs);
+        final_segs.sort_by_key(|s| segment_write_order_key(s));
         self.segments = final_segs;
         self.next_segment_id = next_id;
         self.set_max_mmap_segments(self.max_mmap_segments);
@@ -9963,47 +9999,74 @@ impl ColumnarStore {
         watermark_barriers: &[u64],
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
-        if !watermark_barriers.is_empty() {
-            return self.compact_tenant_partitioned_by_watermark_buckets(
+        let mut all_sorted: Vec<usize> = (0..self.segments.len()).collect();
+        all_sorted.sort_by_key(|&idx| segment_write_order_key(&self.segments[idx]));
+
+        let mut runs: Vec<Vec<u64>> = Vec::new();
+        let mut pos = 0usize;
+        while pos < all_sorted.len() {
+            let s = &self.segments[all_sorted[pos]];
+            let bucket = if !s.is_cold_remote() {
+                segment_watermark_bucket(s.zonemap.min_lsn, s.zonemap.max_lsn, watermark_barriers)
+            } else {
+                None
+            };
+            let Some(run_bucket) = bucket else {
+                pos += 1;
+                continue;
+            };
+            let run_start = pos;
+            pos += 1;
+            while pos < all_sorted.len() {
+                let ns = &self.segments[all_sorted[pos]];
+                let nb = if !ns.is_cold_remote() {
+                    segment_watermark_bucket(
+                        ns.zonemap.min_lsn,
+                        ns.zonemap.max_lsn,
+                        watermark_barriers,
+                    )
+                } else {
+                    None
+                };
+                if nb != Some(run_bucket) {
+                    break;
+                }
+                pos += 1;
+            }
+            let next_max_lsn = all_sorted
+                .get(pos)
+                .map(|&idx| self.segments[idx].zonemap.max_lsn);
+            let safe_len = trim_trailing_lsn_tie_len(
+                &all_sorted[run_start..pos],
+                next_max_lsn,
+                |&idx| self.segments[idx].zonemap.max_lsn,
+            );
+            if safe_len > 0 {
+                let seg_ids: Vec<u64> = all_sorted[run_start..run_start + safe_len]
+                    .iter()
+                    .map(|&idx| self.segments[idx].zonemap.segment_id)
+                    .collect();
+                runs.push(seg_ids);
+            }
+        }
+
+        if watermark_barriers.is_empty()
+            && runs.len() == 1
+            && runs[0].len() == self.segments.len()
+        {
+            return self.compact_tenant_partitioned_hot_indices(
                 target_rows,
-                watermark_barriers,
+                all_sorted,
+                false,
                 shutdown_cancel,
             );
         }
-        let hot_indices: Vec<usize> = self
-            .segments
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.is_cold_remote())
-            .map(|(idx, _)| idx)
-            .collect();
-        self.compact_tenant_partitioned_hot_indices(target_rows, hot_indices, false, shutdown_cancel)
-    }
 
-    fn compact_tenant_partitioned_by_watermark_buckets(
-        &mut self,
-        target_rows: usize,
-        watermark_barriers: &[u64],
-        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
-        let mut by_bucket: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
-        for s in &self.segments {
-            if s.is_cold_remote() {
-                continue;
-            }
-            if let Some(bucket) =
-                segment_watermark_bucket(s.zonemap.min_lsn, s.zonemap.max_lsn, watermark_barriers)
-            {
-                by_bucket
-                    .entry(bucket)
-                    .or_default()
-                    .push(s.zonemap.segment_id);
-            }
-        }
-        let multi_bucket = by_bucket.len() > 1;
+        let multi_run = runs.len() > 1 || runs.iter().map(Vec::len).sum::<usize>() < self.segments.len();
+        let force_retain = multi_run || watermark_barriers.iter().any(|&w| w > 0);
         let mut total_compacted = 0usize;
         let mut all_superseded = Vec::new();
-        for (_, seg_ids) in by_bucket {
+        for seg_ids in runs {
             if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(DbError::unavailable(
                     "server_shutdown",
@@ -10026,7 +10089,7 @@ impl ColumnarStore {
             let (r, sup) = self.compact_tenant_partitioned_hot_indices(
                 target_rows,
                 subset,
-                multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
+                force_retain,
                 shutdown_cancel,
             )?;
             total_compacted = total_compacted.saturating_add(r.compacted);
@@ -10065,7 +10128,7 @@ impl ColumnarStore {
         if hot_indices.is_empty() {
             return Ok((HotCompactionReport::default(), Vec::new()));
         }
-        hot_indices.sort_by_key(|&idx| self.segments[idx].zonemap.segment_id);
+        hot_indices.sort_by_key(|&idx| segment_write_order_key(&self.segments[idx]));
         // Keep winning tombstones when a cold remote segment is left out of this pass, or a
         // detached cold segment (contents unknown) is pending: either may hold older versions.
         let has_pending_cold = !self.pending_cold.is_empty();
@@ -10281,16 +10344,16 @@ impl ColumnarStore {
                     continue;
                 }
 
-                // Order segments by `segment_id ASC` for exact LWW monotonic rank resolution
-                let mut ordered_seg_rids: Vec<(u64, usize, Vec<u32>)> = per_seg_rids
+                // Order segments by `(max_lsn, segment_id) ASC` for exact write-order LWW rank resolution
+                let mut ordered_seg_rids: Vec<((u64, u64), usize, Vec<u32>)> = per_seg_rids
                     .into_iter()
                     .map(|(idx, mut rids)| {
                         rids.sort_unstable();
                         rids.dedup();
-                        (self.segments[idx].zonemap.segment_id, idx, rids)
+                        (segment_write_order_key(&self.segments[idx]), idx, rids)
                     })
                     .collect();
-                ordered_seg_rids.sort_by_key(|&(sid, _, _)| sid);
+                ordered_seg_rids.sort_by_key(|&(order_key, _, _)| order_key);
 
                 let mut merged: HashMap<SpanLwwKey, SpanLwwMerger> = HashMap::new();
                 let mut rank = 0usize;
@@ -10500,6 +10563,7 @@ impl ColumnarStore {
         for seg in &new_segs {
             staged_refs.push(seg.as_ref());
         }
+        staged_refs.sort_by_key(|s| segment_write_order_key(s));
         if let Err(e) = self.commit_manifest_refs(&staged_refs, next_id) {
             for p in created_paths {
                 let _ = fs::remove_file(&p);
@@ -10524,6 +10588,7 @@ impl ColumnarStore {
             self.record_catalog_insert(&seg.zonemap);
         }
         final_segs.extend(new_segs);
+        final_segs.sort_by_key(|s| segment_write_order_key(s));
         self.segments = final_segs;
         self.next_segment_id = next_id;
         self.set_max_mmap_segments(self.max_mmap_segments);
@@ -11507,6 +11572,7 @@ impl ColumnarStore {
 
         let mut combined = new_remote;
         combined.extend(local_hot);
+        combined.sort_by_key(|s| segment_write_order_key(s));
         self.segments = combined;
         self.next_segment_id = next_seg_id;
         self.remote_manifest_max_lsn = remote_max_lsn;

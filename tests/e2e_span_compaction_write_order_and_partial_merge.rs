@@ -1,0 +1,1274 @@
+//! End-to-end tests verifying write-order preservation across local VACUUM/OPTIMIZE and
+//! object-store compaction, same-segment duplicate precedence, and unversioned partial-span
+//! field merging during object-store compaction.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::storage::columnar_seg::ColumnarStore;
+use trajectdb::storage::compactor::{ManifestCatalog, StatelessCompactor};
+use trajectdb::storage::fst_index::{override_max_tidx_file_bytes_for_test, tidx_path_for_segment};
+use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+use trajectdb::{DbConfig, TrajectDb};
+
+struct DirGuard(PathBuf);
+
+impl DirGuard {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_compact_lww_{tag}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+}
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn local_db_cfg(dir: &Path) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_cost_estimation = false;
+    cfg.async_secondary_indexing = false;
+    cfg.enable_query_cache = false;
+    cfg.span_memtable_flush_rows = 10_000_000;
+    cfg.span_memtable_flush_bytes = usize::MAX;
+    cfg
+}
+
+fn object_store_db_cfg(dir: &Path, store: Arc<dyn ObjectStore>, prefix: &str) -> DbConfig {
+    let mut cfg = local_db_cfg(dir);
+    cfg.cold_store = Some(store);
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg
+}
+
+fn plain_span(
+    tid: TraceId,
+    sid: SpanId,
+    start_ns: u64,
+    name: &str,
+    status: SpanStatus,
+    output_text: &str,
+) -> Span {
+    let mut attrs = BTreeMap::new();
+    attrs.insert("project_id".into(), JsonValue::String("proj_compact".into()));
+    Span {
+        trace_id: tid,
+        span_id: sid,
+        name: name.into(),
+        kind: SpanKind::Llm,
+        start_ns,
+        end_ns: start_ns + 1_000,
+        status,
+        output_text: output_text.into(),
+        attributes: attrs,
+        ..Span::default()
+    }
+}
+
+fn single_string_cell(db: &TrajectDb, sql: &str) -> String {
+    let res = db.query(sql).expect("query ok");
+    assert_eq!(res.rows.len(), 1, "expected 1 row for `{sql}`, got {:?}", res.rows);
+    match &res.rows[0][0] {
+        JsonValue::String(s) => s.clone(),
+        other => panic!("expected string cell for `{sql}`, got {other:?}"),
+    }
+}
+
+fn single_i64_cell(db: &TrajectDb, sql: &str) -> i64 {
+    let res = db.query(sql).expect("query ok");
+    assert_eq!(res.rows.len(), 1, "expected 1 row for `{sql}`, got {:?}", res.rows);
+    res.rows[0][0].as_i64().expect("integer cell")
+}
+
+fn assert_span_value_everywhere(
+    db: &TrajectDb,
+    tid: TraceId,
+    sid: SpanId,
+    expected_output: &str,
+    expected_status: SpanStatus,
+    ctx: &str,
+) {
+    let sid_hex = sid.to_hex();
+    let tid_hex = tid.to_hex();
+    let sql_out = single_string_cell(
+        db,
+        &format!("SELECT output_text FROM spans WHERE span_id = '{sid_hex}'"),
+    );
+    assert_eq!(sql_out, expected_output, "{ctx}: SQL SELECT output_text mismatch");
+
+    let sql_status = single_string_cell(
+        db,
+        &format!("SELECT status FROM spans WHERE span_id = '{sid_hex}'"),
+    );
+    assert_eq!(
+        sql_status,
+        expected_status.as_str(),
+        "{ctx}: SQL SELECT status mismatch"
+    );
+
+    let cnt_new = single_i64_cell(
+        db,
+        &format!(
+            "SELECT count() FROM spans WHERE trace_id = '{tid_hex}' AND output_text = '{expected_output}'"
+        ),
+    );
+    assert_eq!(cnt_new, 1, "{ctx}: LWW count() for winning value must be 1");
+
+    let trace_spans = db.get_trace_spans_hydrated(&tid).expect("get_trace_spans_hydrated ok");
+    let matched: Vec<&Span> = trace_spans.iter().filter(|s| s.span_id == sid).collect();
+    assert_eq!(matched.len(), 1, "{ctx}: get_trace_spans_hydrated must return 1 deduplicated copy");
+    assert_eq!(
+        matched[0].output_text, expected_output,
+        "{ctx}: trace output_text mismatch"
+    );
+    assert_eq!(
+        matched[0].status, expected_status,
+        "{ctx}: trace status mismatch"
+    );
+}
+
+#[test]
+fn local_vacuum_multi_segment_partial_merge_preserves_newer_unversioned_span() {
+    let tmp = DirGuard::new("local_vacuum_9seg");
+    let db_dir = tmp.0.join("db");
+    let base_ns = 1_750_000_000_000_000_000u64;
+    let tid = TraceId::new_random();
+    let target_sid = SpanId::new_random();
+
+    let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open db");
+
+    // Flush 9 segments: segment #1 carries the initial unversioned copy of `target_sid`,
+    // segments #2..#8 carry filler spans, and segment #9 carries the updated unversioned copy.
+    let mut old_sp = plain_span(
+        tid,
+        target_sid,
+        base_ns,
+        "span_v_old",
+        SpanStatus::Unset,
+        "old_value",
+    );
+    old_sp.input_tokens = 11;
+    db.ingest_spans(vec![old_sp])
+    .unwrap();
+    db.flush().unwrap();
+
+    for i in 2..=8u64 {
+        db.ingest_spans(vec![plain_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + i * 1_000,
+            &format!("filler_{i}"),
+            SpanStatus::Ok,
+            &format!("shared_filler_token_{i}"),
+        )])
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    let mut new_sp = plain_span(
+        tid,
+        target_sid,
+        base_ns + 9_000,
+        "span_v_new",
+        SpanStatus::Ok,
+        "new_value",
+    );
+    new_sp.input_tokens = 777;
+    db.ingest_spans(vec![new_sp])
+    .unwrap();
+    db.flush().unwrap();
+
+    // Measure actual on-disk `.tidx` sizes of the 9 segments and set a thread-local `.tidx`
+    // budget that fits segments #1..#8 into batch 1 while leaving segment #9 uncompacted.
+    let segs_dir = db_dir.join("segments");
+    let mut tidx_sizes: Vec<(u64, u64)> = Vec::new();
+    for entry in fs::read_dir(&segs_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("tseg") {
+            let fname = p.file_name().unwrap().to_str().unwrap();
+            let id: u64 = fname
+                .trim_start_matches("seg_")
+                .trim_end_matches(".tseg")
+                .parse()
+                .unwrap();
+            let sz = fs::metadata(tidx_path_for_segment(&p))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            tidx_sizes.push((id, sz));
+        }
+    }
+    tidx_sizes.sort_by_key(|&(id, _)| id);
+    assert_eq!(tidx_sizes.len(), 9, "expected 9 flushed segments");
+    let sum_1_to_8: u64 = tidx_sizes[..8].iter().map(|&(_, sz)| sz).sum();
+    let sz_9 = tidx_sizes[8].1;
+    assert!(sum_1_to_8 > 0 && sz_9 > 0, "segments must have non-empty .tidx sidecars");
+
+    // `tidx_batch_budget = (cap / 4) * 3`; choose `cap` so `sum_1_to_8 <= budget < sum_1_to_8 + sz_9`.
+    let target_budget = sum_1_to_8 + (sz_9 / 2).max(1);
+    assert!(
+        target_budget < sum_1_to_8 + sz_9,
+        "target_budget must split segment #9 out of batch 1"
+    );
+    let cap = (target_budget.saturating_mul(4) / 3).saturating_add(4);
+    let actual_budget = (cap / 4).saturating_mul(3);
+    assert!(
+        actual_budget >= sum_1_to_8 && actual_budget < sum_1_to_8 + sz_9,
+        "budget {actual_budget} must satisfy {sum_1_to_8} <= budget < {}",
+        sum_1_to_8 + sz_9
+    );
+
+    {
+        let _guard = override_max_tidx_file_bytes_for_test(cap);
+        db.query("VACUUM").expect("first partial VACUUM");
+    }
+
+    // After first VACUUM, segments #1..#8 were rewritten to a new segment with a HIGHER
+    // `segment_id` than segment #9, while segment #9 remains uncompacted with a higher `max_lsn`.
+    let seg_count_after_first = fs::read_dir(&segs_dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .ok()
+                .and_then(|d| d.path().extension().and_then(|x| x.to_str()).map(|s| s == "tseg"))
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(
+        seg_count_after_first, 2,
+        "first VACUUM must compact segments #1..#8 into 1 segment while leaving segment #9 separate"
+    );
+
+    assert_span_value_everywhere(
+        &db,
+        tid,
+        target_sid,
+        "new_value",
+        SpanStatus::Ok,
+        "after first partial VACUUM",
+    );
+    assert_eq!(
+        single_i64_cell(
+            &db,
+            &format!(
+                "SELECT count() FROM spans WHERE trace_id = '{}' AND output_text = 'old_value'",
+                tid.to_hex()
+            )
+        ),
+        0,
+        "superseded old_value must not appear after first partial VACUUM"
+    );
+    assert_eq!(
+        single_i64_cell(
+            &db,
+            &format!(
+                "SELECT sum(input_tokens) FROM spans WHERE trace_id = '{}'",
+                tid.to_hex()
+            )
+        ),
+        777,
+        "vectorized LWW sum(input_tokens) must reflect newer uncompacted segment after partial VACUUM"
+    );
+
+    // Second VACUUM merges the rewritten older batch with segment #9: newer copy MUST win!
+    db.query("VACUUM").expect("second full VACUUM");
+    assert_span_value_everywhere(
+        &db,
+        tid,
+        target_sid,
+        "new_value",
+        SpanStatus::Ok,
+        "after second VACUUM",
+    );
+
+    // Reopen from disk and verify newer copy still survives!
+    drop(db);
+    let reopened = TrajectDb::open(local_db_cfg(&db_dir)).expect("reopen db");
+    assert_span_value_everywhere(
+        &reopened,
+        tid,
+        target_sid,
+        "new_value",
+        SpanStatus::Ok,
+        "after reopen",
+    );
+}
+
+#[test]
+fn local_vacuum_and_optimize_respect_skipped_barrier_segment() {
+    let tmp = DirGuard::new("local_barrier");
+    let db_dir = tmp.0.join("db");
+    let base_ns = 1_750_100_000_000_000_000u64;
+    let tid = TraceId::new_random();
+    let target_sid = SpanId::new_random();
+
+    let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("open db");
+
+    // Seg 1 (small): old copy of `target_sid`
+    db.ingest_spans(vec![plain_span(
+        tid,
+        target_sid,
+        base_ns,
+        "barrier_old",
+        SpanStatus::Unset,
+        "old_before_barrier",
+    )])
+    .unwrap();
+    db.flush().unwrap();
+
+    // Seg 2 (larger `.tidx` barrier): updated copy of `target_sid` plus many unique tokens so its
+    // `.tidx` sidecar is strictly larger than Seg 1 and Seg 3.
+    let mut barrier_batch = vec![plain_span(
+        tid,
+        target_sid,
+        base_ns + 2_000,
+        "barrier_new",
+        SpanStatus::Ok,
+        "new_in_barrier",
+    )];
+    for i in 0..120u64 {
+        barrier_batch.push(plain_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 3_000 + i,
+            &format!("barrier_item_{i}"),
+            SpanStatus::Ok,
+            &format!("unique_barrier_lexeme_{i:04}_alpha_{}_beta", i * 17),
+        ));
+    }
+    db.ingest_spans(barrier_batch).unwrap();
+    db.flush().unwrap();
+
+    // Seg 3 (small): unrelated filler
+    db.ingest_spans(vec![plain_span(
+        TraceId::new_random(),
+        SpanId::new_random(),
+        base_ns + 50_000,
+        "after_barrier",
+        SpanStatus::Ok,
+        "trailing_filler",
+    )])
+    .unwrap();
+    db.flush().unwrap();
+
+    let segs_dir = db_dir.join("segments");
+    let mut tidx_sizes: Vec<(u64, u64)> = Vec::new();
+    for entry in fs::read_dir(&segs_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("tseg") {
+            let id: u64 = p
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim_start_matches("seg_")
+                .trim_end_matches(".tseg")
+                .parse()
+                .unwrap();
+            let sz = fs::metadata(tidx_path_for_segment(&p))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            tidx_sizes.push((id, sz));
+        }
+    }
+    tidx_sizes.sort_by_key(|&(id, _)| id);
+    assert_eq!(tidx_sizes.len(), 3);
+    let (sz1, sz2, sz3) = (tidx_sizes[0].1, tidx_sizes[1].1, tidx_sizes[2].1);
+    assert!(
+        sz2 > sz1 + sz3,
+        "middle barrier segment .tidx ({sz2}) must exceed sz1+sz3 ({}+{})",
+        sz1,
+        sz3
+    );
+
+    // Choose a thread-local cap where Seg 1 and Seg 3 are eligible (`< budget`), while Seg 2 is
+    // skipped (`>= budget`). VACUUM MUST NOT merge Seg 1 and Seg 3 across skipped Seg 2!
+    let target_budget = sz1 + sz3 + ((sz2 - (sz1 + sz3)) / 2).max(1);
+    let cap = (target_budget.saturating_mul(4) / 3).saturating_add(4);
+    let actual_budget = (cap / 4).saturating_mul(3);
+    assert!(sz1 < actual_budget && sz3 < actual_budget && sz2 >= actual_budget);
+
+    {
+        let _guard = override_max_tidx_file_bytes_for_test(cap);
+        db.query("VACUUM").expect("VACUUM with middle barrier");
+    }
+
+    let seg_count_after_vacuum = fs::read_dir(&segs_dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .ok()
+                .and_then(|d| d.path().extension().and_then(|x| x.to_str()).map(|s| s == "tseg"))
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(
+        seg_count_after_vacuum, 3,
+        "VACUUM must not merge Seg 1 and Seg 3 across skipped middle barrier Seg 2"
+    );
+    assert_span_value_everywhere(
+        &db,
+        tid,
+        target_sid,
+        "new_in_barrier",
+        SpanStatus::Ok,
+        "after VACUUM with middle barrier",
+    );
+
+    // Update the span again in a later segment, pin earlier segments via a branch, and verify
+    // both VACUUM and OPTIMIZE TABLE spans FINAL preserve the newest update.
+    db.query("CREATE BRANCH snapshot_pin").expect("create branch");
+    db.ingest_spans(vec![plain_span(
+        tid,
+        target_sid,
+        base_ns + 100_000,
+        "post_branch_new",
+        SpanStatus::Ok,
+        "newest_post_branch",
+    )])
+    .unwrap();
+    db.flush().unwrap();
+    db.ingest_spans(vec![plain_span(
+        TraceId::new_random(),
+        SpanId::new_random(),
+        base_ns + 101_000,
+        "post_branch_filler",
+        SpanStatus::Ok,
+        "post_branch_filler_out",
+    )])
+    .unwrap();
+    db.flush().unwrap();
+
+    db.query("VACUUM").expect("VACUUM with pinned branch");
+    assert_span_value_everywhere(
+        &db,
+        tid,
+        target_sid,
+        "newest_post_branch",
+        SpanStatus::Ok,
+        "after VACUUM with pinned branch",
+    );
+
+    db.query("DROP BRANCH snapshot_pin").expect("drop branch");
+    db.query("OPTIMIZE TABLE spans FINAL").expect("OPTIMIZE FINAL");
+    assert_span_value_everywhere(
+        &db,
+        tid,
+        target_sid,
+        "newest_post_branch",
+        SpanStatus::Ok,
+        "after OPTIMIZE TABLE spans FINAL",
+    );
+
+    // Also verify directly on `ColumnarStore` that a pinned middle segment breaks the batch and
+    // prevents merging seg 1 + seg 3 across seg 2.
+    let raw_dir = tmp.0.join("raw_store");
+    let mut store = ColumnarStore::open(&raw_dir).unwrap();
+    let s1_id = store
+        .flush_spans(
+            &[plain_span(tid, target_sid, base_ns, "old", SpanStatus::Unset, "old")],
+            1,
+            1,
+        )
+        .unwrap()
+        .zonemap
+        .segment_id;
+    let s2_id = store
+        .flush_spans(
+            &[plain_span(tid, target_sid, base_ns + 10, "new", SpanStatus::Ok, "new")],
+            2,
+            2,
+        )
+        .unwrap()
+        .zonemap
+        .segment_id;
+    let _s3_id = store
+        .flush_spans(
+            &[plain_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + 20,
+                "f",
+                SpanStatus::Ok,
+                "f",
+            )],
+            3,
+            3,
+        )
+        .unwrap()
+        .zonemap
+        .segment_id;
+    let compacted = trajectdb::storage::compactor::compact_local_unpinned_segments(
+        &mut store,
+        None,
+        |id| id == s2_id,
+    )
+    .unwrap();
+    assert_eq!(
+        compacted, 0,
+        "unpinned compaction must not merge Seg {s1_id} and Seg 3 across pinned Seg {s2_id}"
+    );
+    assert_eq!(store.segments.len(), 3);
+}
+
+#[test]
+fn s3_compactor_preserves_newer_unversioned_span_across_batches_and_buckets() {
+    let tmp = DirGuard::new("s3_compactor_17segs");
+    let obj_dir = tmp.0.join("obj");
+    let scratch_dir = tmp.0.join("scratch");
+    fs::create_dir_all(&obj_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
+
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let prefix = "trajectdb/compact_order_17";
+    let hour_ns = 3_600_000_000_000u64;
+    let base_ns = 1_750_200_000_000_000_000u64;
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+
+    {
+        let writer = TrajectDb::open(object_store_db_cfg(
+            &tmp.0.join("writer"),
+            store.clone(),
+            prefix,
+        ))
+        .unwrap();
+
+        // Seg 1 (hour 2): older unversioned copy of span A
+        writer
+            .ingest_spans(vec![plain_span(
+                tid,
+                sid,
+                base_ns + 2 * hour_ns,
+                "span_a",
+                SpanStatus::Unset,
+                "old",
+            )])
+            .unwrap();
+        writer.flush().unwrap();
+
+        // Seg 2..16 (hour 2): filler segments
+        for seg_idx in 2..=16u64 {
+            writer
+                .ingest_spans(vec![plain_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    base_ns + 2 * hour_ns + seg_idx * 10,
+                    &format!("filler_{seg_idx}"),
+                    SpanStatus::Ok,
+                    &format!("f_{seg_idx}"),
+                )])
+                .unwrap();
+            writer.flush().unwrap();
+        }
+
+        // Seg 17 (hour 0 -- earlier min_start_ns than seg 1..16): newer unversioned copy of span A
+        writer
+            .ingest_spans(vec![plain_span(
+                tid,
+                sid,
+                base_ns,
+                "span_a",
+                SpanStatus::Ok,
+                "new",
+            )])
+            .unwrap();
+        writer.flush().unwrap();
+    }
+
+    let compactor =
+        StatelessCompactor::new("worker-order-17", store.clone(), prefix, &scratch_dir, None)
+            .unwrap();
+
+    // Round 1: compact 16 older segments into a new higher segment_id while keeping max_lsn < seg 17.
+    let rep1 = compactor.compact_once(16, 100_000).unwrap();
+    assert!(rep1.committed);
+    assert_eq!(rep1.input_segments, 16);
+
+    let db1 = TrajectDb::open(object_store_db_cfg(
+        &tmp.0.join("db_after_r1"),
+        store.clone(),
+        prefix,
+    ))
+    .unwrap();
+    assert_span_value_everywhere(&db1, tid, sid, "new", SpanStatus::Ok, "after S3 round 1");
+
+    // Round 2: merge the compacted older batch with seg 17; "new" MUST still win!
+    let rep2 = compactor.compact_once(16, 100_000).unwrap();
+    assert!(rep2.committed);
+    assert_eq!(rep2.input_segments, 2);
+
+    // Verify both live manifest refresh on the open reader AND a fresh reopen!
+    db1.refresh_object_store_manifest().expect("refresh manifest after round 2");
+    assert_span_value_everywhere(&db1, tid, sid, "new", SpanStatus::Ok, "after live refresh round 2");
+    drop(db1);
+
+    let db2 = TrajectDb::open(object_store_db_cfg(
+        &tmp.0.join("db_after_r2"),
+        store.clone(),
+        prefix,
+    ))
+    .unwrap();
+    assert_span_value_everywhere(&db2, tid, sid, "new", SpanStatus::Ok, "after S3 round 2 reopen");
+
+    // Verify only 1 compacted segment remains in manifest.
+    let catalog = ManifestCatalog::new(store.clone(), prefix);
+    let latest = catalog.load_latest().unwrap().expect("latest manifest");
+    assert_eq!(latest.all_segments(store.as_ref()).unwrap().len(), 1);
+}
+
+#[test]
+fn s3_compactor_never_merges_across_large_barrier_or_interleaved_segment() {
+    let tmp = DirGuard::new("s3_compactor_barrier");
+    let obj_dir = tmp.0.join("obj");
+    let scratch_dir = tmp.0.join("scratch");
+    fs::create_dir_all(&obj_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
+
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let base_ns = 1_750_300_000_000_000_000u64;
+    let hour_ns = 3_600_000_000_000u64;
+
+    // Part A: Large segment above `target_segment_rows` acts as a write-order barrier.
+    {
+        let prefix = "trajectdb/compact_large_barrier";
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+
+        {
+            let writer = TrajectDb::open(object_store_db_cfg(
+                &tmp.0.join("writer_large"),
+                store.clone(),
+                prefix,
+            ))
+            .unwrap();
+
+            // Seg 1 (2 rows): old copy of span A
+            writer
+                .ingest_spans(vec![
+                    plain_span(tid, sid, base_ns, "a", SpanStatus::Unset, "old_before_large"),
+                    plain_span(TraceId::new_random(), SpanId::new_random(), base_ns + 1, "f1", SpanStatus::Ok, "f1"),
+                ])
+                .unwrap();
+            writer.flush().unwrap();
+
+            // Seg 2 (2 rows): small filler
+            writer
+                .ingest_spans(vec![
+                    plain_span(TraceId::new_random(), SpanId::new_random(), base_ns + 2, "f2", SpanStatus::Ok, "f2"),
+                    plain_span(TraceId::new_random(), SpanId::new_random(), base_ns + 3, "f3", SpanStatus::Ok, "f3"),
+                ])
+                .unwrap();
+            writer.flush().unwrap();
+
+            // Seg 3 (5 rows >= target_segment_rows=4 -> skipped barrier): newer copy of span A
+            let mut large_batch = vec![plain_span(
+                tid,
+                sid,
+                base_ns + 4,
+                "a",
+                SpanStatus::Ok,
+                "new_in_large",
+            )];
+            for i in 0..4u64 {
+                large_batch.push(plain_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    base_ns + 10 + i,
+                    &format!("lg_{i}"),
+                    SpanStatus::Ok,
+                    &format!("lg_{i}"),
+                ));
+            }
+            writer.ingest_spans(large_batch).unwrap();
+            writer.flush().unwrap();
+
+            // Seg 4 (2 rows): small trailing segment
+            writer
+                .ingest_spans(vec![
+                    plain_span(TraceId::new_random(), SpanId::new_random(), base_ns + 20, "f4", SpanStatus::Ok, "f4"),
+                    plain_span(TraceId::new_random(), SpanId::new_random(), base_ns + 21, "f5", SpanStatus::Ok, "f5"),
+                ])
+                .unwrap();
+            writer.flush().unwrap();
+        }
+
+        let mut compactor =
+            StatelessCompactor::new("worker-large-barrier", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        compactor.target_segment_rows = 4;
+
+        // Round 1 compacts ONLY [Seg 1, Seg 2] (max_lsn < Seg 3's max_lsn).
+        let rep1 = compactor.compact_once(16, 100_000).unwrap();
+        assert!(rep1.committed);
+        assert_eq!(rep1.input_segments, 2);
+
+        let db = TrajectDb::open(object_store_db_cfg(
+            &tmp.0.join("db_large_barrier"),
+            store.clone(),
+            prefix,
+        ))
+        .unwrap();
+        assert_span_value_everywhere(&db, tid, sid, "new_in_large", SpanStatus::Ok, "after round 1");
+
+        // Round 2 MUST NOT bridge the compacted prefix with Seg 4 across large Seg 3!
+        let rep2 = compactor.compact_once(16, 100_000).unwrap();
+        assert!(
+            !rep2.committed,
+            "compactor must not merge segments across an intervening oversized segment"
+        );
+        assert_span_value_everywhere(&db, tid, sid, "new_in_large", SpanStatus::Ok, "after round 2");
+    }
+
+    // Part B: Interleaved time buckets (Seg 1 in hour 0, Seg 2 in hour 2, Seg 3 in hour 0) must
+    // NEVER merge [Seg 1, Seg 3] while skipping Seg 2.
+    {
+        let prefix = "trajectdb/compact_interleaved_buckets";
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+
+        {
+            let writer = TrajectDb::open(object_store_db_cfg(
+                &tmp.0.join("writer_interleaved"),
+                store.clone(),
+                prefix,
+            ))
+            .unwrap();
+            writer
+                .ingest_spans(vec![plain_span(
+                    tid,
+                    sid,
+                    base_ns,
+                    "b",
+                    SpanStatus::Unset,
+                    "old_h0",
+                )])
+                .unwrap();
+            writer.flush().unwrap();
+            writer
+                .ingest_spans(vec![plain_span(
+                    tid,
+                    sid,
+                    base_ns + 2 * hour_ns,
+                    "b",
+                    SpanStatus::Ok,
+                    "new_h2",
+                )])
+                .unwrap();
+            writer.flush().unwrap();
+            writer
+                .ingest_spans(vec![plain_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    base_ns + 50,
+                    "f_h0",
+                    SpanStatus::Ok,
+                    "f_h0",
+                )])
+                .unwrap();
+            writer.flush().unwrap();
+        }
+
+        let compactor = StatelessCompactor::new(
+            "worker-interleaved",
+            store.clone(),
+            prefix,
+            &scratch_dir,
+            None,
+        )
+        .unwrap();
+        let rep = compactor.compact_once(16, 100_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(
+            rep.input_segments, 3,
+            "must compact all 3 contiguous write-order segments rather than bridging Seg 1 + Seg 3 across Seg 2"
+        );
+
+        let db = TrajectDb::open(object_store_db_cfg(
+            &tmp.0.join("db_interleaved"),
+            store.clone(),
+            prefix,
+        ))
+        .unwrap();
+        assert_span_value_everywhere(&db, tid, sid, "new_h2", SpanStatus::Ok, "after interleaved merge");
+    }
+}
+
+#[test]
+fn s3_compactor_same_segment_two_unversioned_copies_keeps_later_row() {
+    let tmp = DirGuard::new("s3_same_seg_dup");
+    let obj_dir = tmp.0.join("obj");
+    let scratch_dir = tmp.0.join("scratch");
+    fs::create_dir_all(&obj_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
+
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let prefix = "trajectdb/same_seg_dup";
+    let base_ns = 1_750_400_000_000_000_000u64;
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+
+    {
+        let writer = TrajectDb::open(object_store_db_cfg(
+            &tmp.0.join("writer_same_seg"),
+            store.clone(),
+            prefix,
+        ))
+        .unwrap();
+
+        // Two unversioned copies of span S flushed into ONE segment: UNSET first, OK + "done" second.
+        let copy1 = plain_span(tid, sid, base_ns, "task", SpanStatus::Unset, "");
+        let copy2 = plain_span(tid, sid, base_ns, "task", SpanStatus::Ok, "done");
+        writer.ingest_spans(vec![copy1, copy2]).unwrap();
+        writer.flush().unwrap();
+
+        // Second segment with an unrelated filler span.
+        writer
+            .ingest_spans(vec![plain_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + 100,
+                "other",
+                SpanStatus::Ok,
+                "other_out",
+            )])
+            .unwrap();
+        writer.flush().unwrap();
+    }
+
+    let compactor =
+        StatelessCompactor::new("worker-same-seg", store.clone(), prefix, &scratch_dir, None)
+            .unwrap();
+    let rep = compactor.compact_once(16, 100_000).unwrap();
+    assert!(rep.committed);
+    assert_eq!(rep.input_segments, 2);
+    assert_eq!(rep.compacted_rows, 2, "must deduplicate same-segment copies down to 1 + 1 filler");
+
+    let db = TrajectDb::open(object_store_db_cfg(
+        &tmp.0.join("db_same_seg"),
+        store.clone(),
+        prefix,
+    ))
+    .unwrap();
+    assert_span_value_everywhere(&db, tid, sid, "done", SpanStatus::Ok, "same-segment copies");
+}
+
+fn make_unversioned_partial_pair(tid: TraceId, sid: SpanId, start_ns: u64) -> (Span, Span) {
+    let tid_hex = tid.to_hex();
+    let sid_hex = sid.to_hex();
+    let p1_json = json::parse(&format!(
+        r#"{{
+            "trace_id": "{tid_hex}",
+            "span_id": "{sid_hex}",
+            "name": "llm_generate",
+            "model": "gpt-4o",
+            "user_id": "user_42",
+            "input": [{{"role": "user", "content": "explain compaction"}}],
+            "start_ns": {start_ns},
+            "attributes": {{"project_id": "proj_partial"}}
+        }}"#
+    ))
+    .unwrap();
+    let p2_json = json::parse(&format!(
+        r#"{{
+            "trace_id": "{tid_hex}",
+            "span_id": "{sid_hex}",
+            "status": "OK",
+            "output_text": "answer",
+            "attributes": {{"project_id": "proj_partial"}}
+        }}"#
+    ))
+    .unwrap();
+    let part1 = Span::from_json(&p1_json).unwrap();
+    let part2 = Span::from_json(&p2_json).unwrap();
+    assert!(!part1.has_lww_attrs(), "part1 must be unversioned");
+    assert!(!part2.has_lww_attrs(), "part2 must be unversioned");
+    assert!(part1.has_incomplete_partial_mask());
+    assert!(part2.has_incomplete_partial_mask());
+    (part1, part2)
+}
+
+fn assert_merged_partial_fields(
+    db: &TrajectDb,
+    tid: TraceId,
+    sid: SpanId,
+    expected_start_ns: u64,
+    ctx: &str,
+) {
+    let sid_hex = sid.to_hex();
+    let res = db
+        .query(&format!(
+            "SELECT name, model, user_id, start_ns, status, output_text FROM spans WHERE span_id = '{sid_hex}'"
+        ))
+        .expect("SQL partial verify");
+    assert_eq!(res.rows.len(), 1, "{ctx}: expected 1 merged row, got {:?}", res.rows);
+    let row = &res.rows[0];
+    assert_eq!(row[0], JsonValue::String("llm_generate".into()), "{ctx}: name");
+    assert_eq!(row[1], JsonValue::String("gpt-4o".into()), "{ctx}: model");
+    assert_eq!(row[2], JsonValue::String("user_42".into()), "{ctx}: user_id");
+    assert_eq!(
+        row[3].as_u64(),
+        Some(expected_start_ns),
+        "{ctx}: start_ns"
+    );
+    assert_eq!(row[4], JsonValue::String("OK".into()), "{ctx}: status");
+    assert_eq!(row[5], JsonValue::String("answer".into()), "{ctx}: output_text");
+
+    let trace = db.get_trace_spans_hydrated(&tid).expect("get_trace_spans_hydrated partial");
+    let sp = trace
+        .iter()
+        .find(|s| s.span_id == sid)
+        .expect("merged span in trace");
+    assert_eq!(sp.name, "llm_generate", "{ctx}: trace name");
+    assert_eq!(sp.model, "gpt-4o", "{ctx}: trace model");
+    assert_eq!(sp.user_id, "user_42", "{ctx}: trace user_id");
+    assert_eq!(sp.start_ns, expected_start_ns, "{ctx}: trace start_ns");
+    assert_eq!(sp.status, SpanStatus::Ok, "{ctx}: trace status");
+    assert_eq!(sp.output_text, "answer", "{ctx}: trace output_text");
+    assert_eq!(sp.input_messages.len(), 1, "{ctx}: input messages preserved");
+    assert_eq!(
+        sp.input_messages[0].content, "explain compaction",
+        "{ctx}: input content preserved"
+    );
+}
+
+#[test]
+fn s3_compactor_merges_unversioned_partial_span_updates_in_all_layouts() {
+    let tmp = DirGuard::new("s3_partial_merge");
+    let obj_dir = tmp.0.join("obj");
+    let scratch_dir = tmp.0.join("scratch");
+    fs::create_dir_all(&obj_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
+
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let start_ns = 1_750_500_000_000_000_000u64;
+
+    // (a) Two segments: part 1 in seg 1, part 2 in seg 2.
+    {
+        let prefix = "trajectdb/partial_two_segs";
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let (part1, part2) = make_unversioned_partial_pair(tid, sid, start_ns);
+
+        {
+            let writer = TrajectDb::open(object_store_db_cfg(
+                &tmp.0.join("writer_partial_a"),
+                store.clone(),
+                prefix,
+            ))
+            .unwrap();
+            writer.ingest_spans(vec![part1]).unwrap();
+            writer.flush().unwrap();
+            writer.ingest_spans(vec![part2]).unwrap();
+            writer.flush().unwrap();
+        }
+
+        let compactor =
+            StatelessCompactor::new("worker-partial-a", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        let rep = compactor.compact_once(16, 100_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(rep.input_segments, 2);
+        assert_eq!(rep.compacted_rows, 1);
+
+        let db = TrajectDb::open(object_store_db_cfg(
+            &tmp.0.join("db_partial_a"),
+            store.clone(),
+            prefix,
+        ))
+        .unwrap();
+        assert_merged_partial_fields(&db, tid, sid, start_ns, "two-segment partial merge");
+    }
+
+    // (b) Both partial writes in ONE segment + unrelated filler in second segment.
+    {
+        let prefix = "trajectdb/partial_one_seg";
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let (part1, part2) = make_unversioned_partial_pair(tid, sid, start_ns);
+        let unrelated_tid = TraceId::new_random();
+        let unrelated_sid = SpanId::new_random();
+
+        {
+            let writer = TrajectDb::open(object_store_db_cfg(
+                &tmp.0.join("writer_partial_b"),
+                store.clone(),
+                prefix,
+            ))
+            .unwrap();
+            writer.ingest_spans(vec![part1, part2]).unwrap();
+            writer.flush().unwrap();
+            writer
+                .ingest_spans(vec![plain_span(
+                    unrelated_tid,
+                    unrelated_sid,
+                    start_ns + 50,
+                    "unrelated_b",
+                    SpanStatus::Ok,
+                    "unrelated_b_out",
+                )])
+                .unwrap();
+            writer.flush().unwrap();
+        }
+
+        let compactor =
+            StatelessCompactor::new("worker-partial-b", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        let rep = compactor.compact_once(16, 100_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(rep.input_segments, 2);
+        assert_eq!(rep.compacted_rows, 2);
+
+        let db = TrajectDb::open(object_store_db_cfg(
+            &tmp.0.join("db_partial_b"),
+            store.clone(),
+            prefix,
+        ))
+        .unwrap();
+        assert_merged_partial_fields(&db, tid, sid, start_ns, "same-segment partial merge");
+        assert_span_value_everywhere(
+            &db,
+            unrelated_tid,
+            unrelated_sid,
+            "unrelated_b_out",
+            SpanStatus::Ok,
+            "same-segment unrelated sibling",
+        );
+    }
+
+    // (c1) Two partial segments alongside a third unrelated segment in the SAME compaction batch.
+    {
+        let prefix = "trajectdb/partial_three_segs_same_bucket";
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let recent_start_ns = trajectdb::model::ids::now_unix_nanos().saturating_sub(1_000_000);
+        let (part1, part2) = make_unversioned_partial_pair(tid, sid, recent_start_ns);
+        let unrelated_tid = TraceId::new_random();
+        let unrelated_sid = SpanId::new_random();
+
+        {
+            let writer = TrajectDb::open(object_store_db_cfg(
+                &tmp.0.join("writer_partial_c1"),
+                store.clone(),
+                prefix,
+            ))
+            .unwrap();
+            writer.ingest_spans(vec![part1]).unwrap();
+            writer.flush().unwrap();
+            writer
+                .ingest_spans(vec![plain_span(
+                    unrelated_tid,
+                    unrelated_sid,
+                    recent_start_ns + 100,
+                    "unrelated_c1",
+                    SpanStatus::Ok,
+                    "unrelated_c1_out",
+                )])
+                .unwrap();
+            writer.flush().unwrap();
+            writer.ingest_spans(vec![part2]).unwrap();
+            writer.flush().unwrap();
+        }
+
+        let compactor =
+            StatelessCompactor::new("worker-partial-c1", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        let rep = compactor.compact_once(16, 100_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(rep.input_segments, 3);
+        assert_eq!(rep.compacted_rows, 2);
+
+        let db = TrajectDb::open(object_store_db_cfg(
+            &tmp.0.join("db_partial_c1"),
+            store.clone(),
+            prefix,
+        ))
+        .unwrap();
+        assert_merged_partial_fields(&db, tid, sid, recent_start_ns, "three-segment same-batch partial merge");
+        assert_span_value_everywhere(
+            &db,
+            unrelated_tid,
+            unrelated_sid,
+            "unrelated_c1_out",
+            SpanStatus::Ok,
+            "three-segment same-batch unrelated sibling",
+        );
+    }
+
+    // (c2) Multi-round compaction when part 1 + unrelated share an older hour bucket and part 2
+    // lands in a later bucket: round 1 preserves part 1's fields/mask and round 2 merges part 2.
+    {
+        let prefix = "trajectdb/partial_three_segs_two_rounds";
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let (part1, part2) = make_unversioned_partial_pair(tid, sid, start_ns);
+        let unrelated_tid = TraceId::new_random();
+        let unrelated_sid = SpanId::new_random();
+
+        {
+            let writer = TrajectDb::open(object_store_db_cfg(
+                &tmp.0.join("writer_partial_c2"),
+                store.clone(),
+                prefix,
+            ))
+            .unwrap();
+            writer.ingest_spans(vec![part1]).unwrap();
+            writer.flush().unwrap();
+            writer
+                .ingest_spans(vec![plain_span(
+                    unrelated_tid,
+                    unrelated_sid,
+                    start_ns + 100,
+                    "unrelated_c2",
+                    SpanStatus::Ok,
+                    "unrelated_c2_out",
+                )])
+                .unwrap();
+            writer.flush().unwrap();
+            writer.ingest_spans(vec![part2]).unwrap();
+            writer.flush().unwrap();
+        }
+
+        let compactor =
+            StatelessCompactor::new("worker-partial-c2", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        let rep1 = compactor.compact_once(16, 100_000).unwrap();
+        assert!(rep1.committed);
+        assert_eq!(rep1.input_segments, 2);
+
+        let db1 = TrajectDb::open(object_store_db_cfg(
+            &tmp.0.join("db_partial_c2_r1"),
+            store.clone(),
+            prefix,
+        ))
+        .unwrap();
+        assert_merged_partial_fields(&db1, tid, sid, start_ns, "two-round partial merge after round 1");
+        drop(db1);
+
+        let rep2 = compactor.compact_once(16, 100_000).unwrap();
+        assert!(rep2.committed);
+        assert_eq!(rep2.input_segments, 2);
+        assert_eq!(rep2.compacted_rows, 2);
+
+        let db2 = TrajectDb::open(object_store_db_cfg(
+            &tmp.0.join("db_partial_c2_r2"),
+            store.clone(),
+            prefix,
+        ))
+        .unwrap();
+        assert_merged_partial_fields(&db2, tid, sid, start_ns, "two-round partial merge after round 2");
+        assert_span_value_everywhere(
+            &db2,
+            unrelated_tid,
+            unrelated_sid,
+            "unrelated_c2_out",
+            SpanStatus::Ok,
+            "two-round unrelated sibling",
+        );
+    }
+
+    // (d) Segment with overflowed dynamic attribute index where `ATTR_PARTIAL_MASK` is NOT in the
+    // shredded attribute directory must conservatively run partial-span merging too.
+    {
+        let prefix = "trajectdb/partial_attr_overflow";
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let (part1, part2) = make_unversioned_partial_pair(tid, sid, start_ns);
+        // Two filler spans share > DEFAULT_MAX_DYNAMIC_PATHS (2048) keys (frequency 2), pushing
+        // frequency-1 `ATTR_PARTIAL_MASK` out of the shredded directory into `shared_tail` so
+        // `has_any_shredded_attr_key` returns `Ok(None)` and exercises the conservative fallback.
+        let mut filler_a = plain_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            start_ns + 10,
+            "overflow_a",
+            SpanStatus::Ok,
+            "overflow_a_out",
+        );
+        let mut filler_b = plain_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            start_ns + 20,
+            "overflow_b",
+            SpanStatus::Ok,
+            "overflow_b_out",
+        );
+        for i in 0..2_100u32 {
+            let k = format!("hot_k_{i:04}");
+            filler_a.attributes.insert(k.clone(), JsonValue::Int(i as i64));
+            filler_b.attributes.insert(k, JsonValue::Int(i as i64));
+        }
+
+        let writer = TrajectDb::open(object_store_db_cfg(
+            &tmp.0.join("writer_partial_d"),
+            store.clone(),
+            prefix,
+        ))
+        .unwrap();
+        writer.ingest_spans(vec![part1]).unwrap();
+        writer.flush().unwrap();
+        writer.ingest_spans(vec![filler_a, filler_b, part2]).unwrap();
+        writer.flush().unwrap();
+
+        // Confirm segment 2 actually overflowed the dynamic attribute index before compaction.
+        let catalog = ManifestCatalog::new(store.clone(), prefix);
+        let pre_segs = catalog
+            .load_latest()
+            .unwrap()
+            .expect("pre-compact manifest")
+            .all_segments(store.as_ref())
+            .unwrap();
+        assert_eq!(pre_segs.len(), 2);
+        let seg2_opened = trajectdb::storage::columnar_seg::ColumnarSegment::open_remote(
+            scratch_dir.join("verify_overflow_seg2.tseg"),
+            pre_segs[1].object_key.clone(),
+            pre_segs[1].file_size_bytes,
+            store.clone(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                seg2_opened.has_any_shredded_attr_key(&[trajectdb::model::ids::ATTR_PARTIAL_MASK]),
+                Ok(None)
+            ),
+            "segment 2 must return Ok(None) once dynamic paths exceed DEFAULT_MAX_DYNAMIC_PATHS"
+        );
+
+        let compactor =
+            StatelessCompactor::new("worker-partial-d", store.clone(), prefix, &scratch_dir, None)
+                .unwrap();
+        let rep = compactor.compact_once(16, 100_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(rep.input_segments, 2);
+        assert_eq!(rep.compacted_rows, 3);
+
+        writer
+            .refresh_object_store_manifest()
+            .expect("live refresh after overflow partial compact");
+        assert_merged_partial_fields(&writer, tid, sid, start_ns, "overflowed-attr partial merge live refresh");
+        drop(writer);
+
+        let db = TrajectDb::open(object_store_db_cfg(
+            &tmp.0.join("db_partial_d"),
+            store.clone(),
+            prefix,
+        ))
+        .unwrap();
+        assert_merged_partial_fields(&db, tid, sid, start_ns, "overflowed-attr partial merge reopen");
+    }
+}

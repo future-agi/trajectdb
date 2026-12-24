@@ -790,13 +790,13 @@ impl Snapshot {
         }
         Ok(scanned)
     }
-    fn rank(&self, pos: Position, sp: &Span) -> (u64, bool, u64, usize) {
+    fn rank(&self, pos: Position, sp: &Span) -> (u64, bool, (u8, u64, u64), usize) {
         (
             span_lww_version(sp),
             span_is_lww_deleted(sp),
             self.segments
                 .get(pos.0)
-                .map_or(u64::MAX, |s| s.zonemap.segment_id),
+                .map_or((1, 0, 0), |s| (0, s.zonemap.max_lsn, s.zonemap.segment_id)),
             pos.1,
         )
     }
