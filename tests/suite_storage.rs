@@ -248,3 +248,5 @@ mod mv_span_aliases_and_defaults;
 mod mv_shared_rls_scope_reads;
 #[path = "mv_rls_scope_exit_retraction.rs"]
 mod mv_rls_scope_exit_retraction;
+#[path = "mv_owned_custom_table_scope.rs"]
+mod mv_owned_custom_table_scope;

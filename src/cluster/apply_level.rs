@@ -100,6 +100,13 @@ pub const LEVEL_MV_SHARED_RLS_READ_FILTER: u32 = 3;
 /// (rolling upgrades from `v1.13.2`), replicated apply preserves level-2 pre-drop behavior.
 pub const LEVEL_MV_SCOPE_EXIT_RETRACTION: u32 = 3;
 
+/// First level at which Multi-Raft apply records `source_owned_by_owner` on materialized views
+/// created over a tenant's own custom table and skips the `tenant_scope` column requirement when
+/// that owned custom table has no tenant column (while still enforcing explicit tenant columns and
+/// custom-table RLS policies). Below level 3 (rolling upgrades from `v1.13.2`), replicated apply
+/// preserves level-2 custom-row scope matching.
+pub const LEVEL_MV_OWNED_CUSTOM_SCOPE: u32 = 3;
+
 /// Level of a log entry or snapshot that carries no `apply_level` key, i.e. one written by a
 /// build that predates apply levels.
 pub const APPLY_LEVEL_UNSTAMPED: u32 = 1;
@@ -760,6 +767,7 @@ std::thread_local! {
     static WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_MV_OWNED_CUSTOM_SCOPE: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -850,6 +858,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_span_mv_aliases_and_defaults: bool,
     legacy_mv_shared_rls_read_filter: bool,
     legacy_mv_scope_exit_retraction: bool,
+    legacy_mv_owned_custom_scope: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -878,6 +887,7 @@ impl ApplyContextSnapshot {
             || self.legacy_span_mv_aliases_and_defaults
             || self.legacy_mv_shared_rls_read_filter
             || self.legacy_mv_scope_exit_retraction
+            || self.legacy_mv_owned_custom_scope
     }
 }
 
@@ -932,6 +942,19 @@ pub(crate) fn mv_scope_exit_retraction_active() -> bool {
 #[inline]
 pub(crate) fn legacy_mv_scope_exit_retraction_active() -> bool {
     !mv_scope_exit_retraction_active()
+}
+
+/// Returns `true` when MVs over a tenant-owned custom table without a tenant column skip the
+/// inherited `tenant_scope` column match (`apply_level >= 3` or standalone).
+#[inline]
+pub(crate) fn mv_owned_custom_scope_active() -> bool {
+    !replicated_apply_below(LEVEL_MV_OWNED_CUSTOM_SCOPE)
+        && !WORKER_LEGACY_MV_OWNED_CUSTOM_SCOPE.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_mv_owned_custom_scope_active() -> bool {
+    !mv_owned_custom_scope_active()
 }
 
 /// Returns `true` when `ORDER BY` window evaluation must use level-1 legacy rules on this thread
@@ -1155,6 +1178,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_span_mv_aliases_and_defaults: legacy_span_mv_aliases_and_defaults_active(),
         legacy_mv_shared_rls_read_filter: legacy_mv_shared_rls_read_filter_active(),
         legacy_mv_scope_exit_retraction: legacy_mv_scope_exit_retraction_active(),
+        legacy_mv_owned_custom_scope: legacy_mv_owned_custom_scope_active(),
     }
 }
 
@@ -1185,6 +1209,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_span_mv_aliases: bool,
         prev_mv_shared_rls: bool,
         prev_mv_scope_exit: bool,
+        prev_mv_owned_custom: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1214,6 +1239,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_SPAN_MV_ALIASES_AND_DEFAULTS.with(|c| c.set(self.prev_span_mv_aliases));
             WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER.with(|c| c.set(self.prev_mv_shared_rls));
             WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION.with(|c| c.set(self.prev_mv_scope_exit));
+            WORKER_LEGACY_MV_OWNED_CUSTOM_SCOPE.with(|c| c.set(self.prev_mv_owned_custom));
         }
     }
     let _restore = Restore {
@@ -1260,6 +1286,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_mv_shared_rls_read_filter)),
         prev_mv_scope_exit: WORKER_LEGACY_MV_SCOPE_EXIT_RETRACTION
             .with(|c| c.replace(ctx.legacy_mv_scope_exit_retraction)),
+        prev_mv_owned_custom: WORKER_LEGACY_MV_OWNED_CUSTOM_SCOPE
+            .with(|c| c.replace(ctx.legacy_mv_owned_custom_scope)),
     };
     f()
 }
