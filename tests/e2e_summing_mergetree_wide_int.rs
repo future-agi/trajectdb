@@ -502,3 +502,150 @@ fn multiraft_rolling_upgrade_from_level_2_holds_until_all_voters_support_level_3
         n.stop();
     }
 }
+
+#[test]
+fn multiraft_adopt_level_3_compaction_timing_determinism_across_u64_i128_u128() {
+    use trajectdb::storage::custom_tables::CompactionOptions;
+
+    assert_eq!(APPLY_LEVEL_MAX, 3);
+    let tmp = TempDir::new("raft_l3_compact_det");
+    let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+
+    // Start a 3-node cluster held at level 2 by node 3 simulating v1.13.2 (max=2).
+    let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+    let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+    for &(id, ref addr) in &addrs {
+        let override_max = (id == 3).then_some(2);
+        let (n, db) = spawn_mr_replica(&tmp.0, id, addr, &addrs, override_max);
+        nodes.push(Some(n));
+        dbs.push(Some(db));
+    }
+
+    wait_mr_apply_level(&nodes, 2, Duration::from_secs(10));
+
+    // Create UInt64, listed Int128, listed UInt128, and unlisted Int128/UInt128 SummingMergeTree
+    // tables and insert duplicate keys WITHOUT calling OPTIMIZE TABLE yet.
+    for sql in [
+        "CREATE TABLE det_u64 (k UInt8, bytes UInt64) ENGINE = SummingMergeTree(bytes) ORDER BY k",
+        "INSERT INTO det_u64 VALUES (1, 5000000000000000000)",
+        "INSERT INTO det_u64 VALUES (1, 5000000000000000000)",
+        "CREATE TABLE det_i128 (k UInt8, s Int128) ENGINE = SummingMergeTree(s) ORDER BY k",
+        "INSERT INTO det_i128 VALUES (1, 5000000000000000000)",
+        "INSERT INTO det_i128 VALUES (1, 5000000000000000000)",
+        "CREATE TABLE det_u128 (k UInt8, u UInt128) ENGINE = SummingMergeTree(u) ORDER BY k",
+        "INSERT INTO det_u128 VALUES (1, 5000000000000000000)",
+        "INSERT INTO det_u128 VALUES (1, 5000000000000000000)",
+        "CREATE TABLE det_auto128 (k UInt8, s Int128, u UInt128) ENGINE = SummingMergeTree() ORDER BY k",
+        "INSERT INTO det_auto128 VALUES (1, 5000000000000000000, 10)",
+        "INSERT INTO det_auto128 VALUES (1, 5000000000000000000, 20)",
+    ] {
+        let idx = commit_mr_sql(&nodes, sql);
+        wait_mr_applied(&nodes, idx, Duration::from_secs(10));
+    }
+
+    // Replica 1 runs node-local compaction BEFORE AdoptApplyLevel(3) while Replica 2 does NOT.
+    let db1 = dbs[0].as_ref().unwrap();
+    for tbl in ["det_u64", "det_i128", "det_u128", "det_auto128"] {
+        db1.custom_tables()
+            .compact_table_with(tbl, CompactionOptions::layout_only())
+            .expect("node-local compaction on replica 1 at level 2");
+    }
+
+    // Upgrade node 3 from max=2 to max=3 -> cluster adopts apply level 3!
+    // During AdoptApplyLevel(3), every replica deterministically compacts pre-existing
+    // SummingMergeTree tables under level-2 rules before level 3 activates.
+    if let Some(n3) = nodes[2].take() {
+        n3.stop();
+    }
+    dbs[2] = None;
+    let (n3_up, db3_up) = spawn_mr_replica(&tmp.0, 3, &addrs[2].1, &addrs, None);
+    nodes[2] = Some(n3_up);
+    dbs[2] = Some(db3_up);
+
+    wait_mr_apply_level(&nodes, APPLY_LEVEL_MAX, Duration::from_secs(10));
+
+    // Also run node-local compaction on Replica 2 AFTER AdoptApplyLevel(3) to prove compaction
+    // timing before vs after adoption produces bit-identical state across all replicas!
+    let db2 = dbs[1].as_ref().unwrap();
+    for tbl in ["det_u64", "det_i128", "det_u128", "det_auto128"] {
+        db2.custom_tables()
+            .compact_table_with(tbl, CompactionOptions::layout_only())
+            .expect("node-local compaction on replica 2 after level 3");
+    }
+
+    let queries = [
+        ("det_u64", "SELECT k, toString(bytes) FROM det_u64 FINAL ORDER BY k"),
+        ("det_i128", "SELECT k, toString(s) FROM det_i128 FINAL ORDER BY k"),
+        ("det_u128", "SELECT k, toString(u) FROM det_u128 FINAL ORDER BY k"),
+        (
+            "det_auto128",
+            "SELECT k, toString(s), toString(u) FROM det_auto128 FINAL ORDER BY k",
+        ),
+    ];
+    for (tbl, q) in queries {
+        let r1 = dbs[0].as_ref().unwrap().query(q).unwrap().rows;
+        let r2 = dbs[1].as_ref().unwrap().query(q).unwrap().rows;
+        let r3 = dbs[2].as_ref().unwrap().query(q).unwrap().rows;
+        assert_eq!(
+            r1, r2,
+            "{tbl}: replica 1 (compacted before AdoptApplyLevel(3)) and replica 2 (compacted after) diverged!"
+        );
+        assert_eq!(
+            r1, r3,
+            "{tbl}: replica 1 and upgraded replica 3 diverged after AdoptApplyLevel(3)!"
+        );
+    }
+
+    // Now write new level-3 rows (`k = 2`) into all 4 tables and verify all 3 replicas agree on
+    // exact wide-integer sums after level-3 adoption!
+    for sql in [
+        "INSERT INTO det_u64 VALUES (2, 5000000000000000000)",
+        "INSERT INTO det_u64 VALUES (2, 5000000000000000000)",
+        "INSERT INTO det_i128 VALUES (2, 5000000000000000000)",
+        "INSERT INTO det_i128 VALUES (2, 5000000000000000000)",
+        "INSERT INTO det_u128 VALUES (2, 5000000000000000000)",
+        "INSERT INTO det_u128 VALUES (2, 5000000000000000000)",
+        "INSERT INTO det_auto128 VALUES (2, 5000000000000000000, 10000000000000000000)",
+        "INSERT INTO det_auto128 VALUES (2, 5000000000000000000, 10000000000000000000)",
+    ] {
+        let idx = commit_mr_sql(&nodes, sql);
+        wait_mr_applied(&nodes, idx, Duration::from_secs(10));
+    }
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert_eq!(
+            db.query("SELECT toString(bytes) FROM det_u64 FINAL WHERE k = 2")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("10000000000000000000".into())]],
+            "node {i} det_u64 k=2 at level 3"
+        );
+        assert_eq!(
+            db.query("SELECT toString(s) FROM det_i128 FINAL WHERE k = 2")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("10000000000000000000".into())]],
+            "node {i} det_i128 k=2 at level 3"
+        );
+        assert_eq!(
+            db.query("SELECT toString(u) FROM det_u128 FINAL WHERE k = 2")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::String("10000000000000000000".into())]],
+            "node {i} det_u128 k=2 at level 3"
+        );
+        assert_eq!(
+            db.query("SELECT toString(s), toString(u) FROM det_auto128 FINAL WHERE k = 2")
+                .unwrap()
+                .rows,
+            vec![vec![
+                JsonValue::String("10000000000000000000".into()),
+                JsonValue::String("20000000000000000000".into()),
+            ]],
+            "node {i} det_auto128 k=2 at level 3"
+        );
+    }
+
+    for n in nodes.drain(..).flatten() {
+        n.stop();
+    }
+}

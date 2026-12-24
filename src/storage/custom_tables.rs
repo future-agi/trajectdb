@@ -36481,6 +36481,53 @@ impl CustomTableStore {
         self.compact_table_with_cancel(table, opts, None)
     }
 
+    /// Deterministically compact all pre-existing `SummingMergeTree` tables belonging to
+    /// `shard_id` under pre-level-3 rules right before activating
+    /// [`crate::cluster::apply_level::LEVEL_SUMMING_EXACT_WIDE_INT`] (apply level 3), so a
+    /// replica that ran node-local compaction at level 2 and a replica that did not compact
+    /// until `AdoptApplyLevel(3)` converge to identical table state.
+    pub(crate) fn compact_summing_tables_for_level_3_adoption(
+        &self,
+        shard_id: u32,
+        prev_active_level: u32,
+    ) -> Result<()> {
+        let mut targets: Vec<String> = {
+            let guard = self.tables.read()?;
+            let mut out = Vec::new();
+            for (name, st) in guard {
+                if !matches!(st.schema.engine, CustomTableEngine::SummingMergeTree { .. }) {
+                    continue;
+                }
+                let has_any_owner =
+                    !st.applied_raft_indices.is_empty() || !st.applied_raft_steps.is_empty();
+                let owned_by_shard = st.applied_raft_indices.contains_key(&shard_id)
+                    || st.applied_raft_steps.contains_key(&shard_id);
+                if has_any_owner && !owned_by_shard {
+                    continue;
+                }
+                if st.total_row_count() == 0 {
+                    continue;
+                }
+                out.push(name);
+            }
+            out
+        };
+        targets.sort();
+        let legacy_coercion =
+            prev_active_level < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+        for name in targets {
+            crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                legacy_coercion,
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_summing_wide_int(true, || {
+                        self.compact_table_with(&name, CompactionOptions::layout_only())
+                    })
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn compact_table_with_cancel(
         &self,
         table: &str,

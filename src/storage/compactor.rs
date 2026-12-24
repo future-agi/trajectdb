@@ -1011,10 +1011,10 @@ impl ManifestCatalog {
             }
         }
 
+        manifest_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let oldest_ep = match oldest_span_epoch {
             Some(ep) => ep,
             None => {
-                manifest_entries.sort_by_key(|(ep, _)| *ep);
                 let keep_start = manifest_entries.len().saturating_sub(keep_last_n.max(1));
                 match manifest_entries.get(keep_start) {
                     Some((ep, _)) => *ep,
@@ -1023,13 +1023,42 @@ impl ManifestCatalog {
             }
         };
 
+        let post_barrier_now_ns = now_unix_nanos();
         let mut surviving_ct_manifests: HashSet<String> = live_custom_manifests.clone();
         let mut manifest_candidates: Vec<(u64, String)> = Vec::new();
-        for (ct_ep, ck) in manifest_entries {
-            if ct_ep >= oldest_ep || surviving_ct_manifests.contains(&ck) {
-                surviving_ct_manifests.insert(ck);
+        for (idx, (ct_ep, ck)) in manifest_entries.iter().enumerate() {
+            if *ct_ep >= oldest_ep || surviving_ct_manifests.contains(ck) {
+                surviving_ct_manifests.insert(ck.clone());
+                continue;
+            }
+            // `manifest_e{k}` remained active right until its superseding manifest
+            // `manifest_e{k+1}` was published, so its retirement clock starts at
+            // `last_modified_secs(manifest_e{k+1})`. Keep it surviving (protecting even
+            // aged segments it references) while within `effective_min_age_ns`, failing
+            // closed if the superseding manifest's modification time cannot be determined.
+            let retired_past_grace = if effective_min_age_ns == 0 {
+                true
+            } else if let Some((_, succ_key)) = manifest_entries
+                .iter()
+                .skip(idx + 1)
+                .find(|(next_ep, _)| *next_ep > *ct_ep)
+            {
+                match self.store.last_modified_secs(succ_key) {
+                    Ok(Some(succ_mtime_secs)) => {
+                        succ_mtime_secs
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(effective_min_age_ns)
+                            <= post_barrier_now_ns
+                    }
+                    Ok(None) | Err(_) => false,
+                }
             } else {
-                manifest_candidates.push((ct_ep, ck));
+                false
+            };
+            if retired_past_grace {
+                manifest_candidates.push((*ct_ep, ck.clone()));
+            } else {
+                surviving_ct_manifests.insert(ck.clone());
             }
         }
 

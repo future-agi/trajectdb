@@ -9009,15 +9009,8 @@ impl MerkleDagStore {
         if self.active_pack_len + entry_len > 64 * 1024 * 1024 && self.active_pack_len > 0 {
             self.active_pack.sync_data()?;
             self.pack_dirty = false;
-            if !self
-                .corrupted_frames
-                .iter()
-                .any(|cf| cf.pack_id == self.active_pack_id)
-            {
-                write_pack_idx_from_packfile(&self.dir, self.active_pack_id)?;
-            }
-            let next_pack_id = self
-                .active_pack_id
+            let prev_pack_id = self.active_pack_id;
+            let next_pack_id = prev_pack_id
                 .checked_add(1)
                 .ok_or_else(|| DbError::Storage("merkle pack id overflow".into()))?;
             let p = pack_path(&self.dir, next_pack_id);
@@ -9034,6 +9027,18 @@ impl MerkleDagStore {
                     let _ = fs::remove_file(&p);
                 }
                 return Err(e.into());
+            }
+            if !self
+                .corrupted_frames
+                .iter()
+                .any(|cf| cf.pack_id == prev_pack_id)
+                && let Err(e) = write_pack_idx_from_packfile(&self.dir, prev_pack_id)
+            {
+                drop(new_pack);
+                if !existed {
+                    let _ = fs::remove_file(&p);
+                }
+                return Err(e);
             }
             self.active_pack_id = next_pack_id;
             self.active_pack = new_pack;

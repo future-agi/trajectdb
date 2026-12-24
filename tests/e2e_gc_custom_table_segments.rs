@@ -8,15 +8,17 @@
 //!    inside the grace window.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use trajectdb::codec::json::JsonValue;
-use trajectdb::storage::compactor::ManifestCatalog;
-use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
 use trajectdb::crypto::aead::KeyRing;
+use trajectdb::error::Result as DbResult;
+use trajectdb::storage::compactor::{ManifestCatalog, ObjectStoreManifest};
+use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
 use trajectdb::{DbConfig, TrajectDb};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -282,5 +284,248 @@ fn gc_custom_table_segments_fails_closed_without_kms_keyring_and_prunes_after_de
     assert_eq!(
         qr.rows,
         vec![vec![JsonValue::Int(1), JsonValue::String("keep".into())]]
+    );
+}
+
+fn backdate_file(path: &Path, age_secs: u64) {
+    let target = SystemTime::now() - Duration::from_secs(age_secs);
+    let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(target)).unwrap();
+}
+
+fn backdate_all_under(dir: &Path, age_secs: u64) {
+    if !dir.exists() {
+        return;
+    }
+    for entry in fs::read_dir(dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            backdate_all_under(&p, age_secs);
+        } else {
+            backdate_file(&p, age_secs);
+        }
+    }
+}
+
+fn ct_manifest_keys(store: &dyn ObjectStore, prefix: &str) -> Vec<String> {
+    let mut keys: Vec<String> = store
+        .list(&format!("{prefix}/custom_tables/"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|k| {
+            k.rsplit('/')
+                .next()
+                .is_some_and(|f| f.starts_with("manifest_e") && f.ends_with(".json"))
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+struct NoMtimeObjectStore {
+    inner: Arc<dyn ObjectStore>,
+}
+
+impl ObjectStore for NoMtimeObjectStore {
+    fn put(&self, key: &str, data: &[u8]) -> DbResult<()> {
+        self.inner.put(key, data)
+    }
+    fn put_if_none_match(&self, key: &str, data: &[u8]) -> DbResult<bool> {
+        self.inner.put_if_none_match(key, data)
+    }
+    fn get(&self, key: &str) -> DbResult<Vec<u8>> {
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> DbResult<Vec<u8>> {
+        self.inner.get_range(key, start, end_inclusive)
+    }
+    fn exists(&self, key: &str) -> DbResult<bool> {
+        self.inner.exists(key)
+    }
+    fn delete(&self, key: &str) -> DbResult<()> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> DbResult<Vec<String>> {
+        self.inner.list(prefix)
+    }
+    fn last_modified_secs(&self, _key: &str) -> DbResult<Option<u64>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn gc_custom_table_only_bucket_respects_grace_window_without_span_manifests() {
+    let tmp = TempDir::new("prune_ct_only_grace");
+    let bucket_dir = tmp.0.join("bucket");
+    let store = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
+    let prefix = "ct_only_pfx";
+
+    // Local DB (no span manifests in bucket at all -> `oldest_span_epoch == None`).
+    let db = TrajectDb::open(DbConfig::new(tmp.0.join("writer"))).unwrap();
+    db.query("CREATE TABLE metrics (id Int64, v Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO metrics VALUES (1, 10), (2, 20)").unwrap();
+    db.flush().unwrap();
+    let m1 = db
+        .custom_tables()
+        .publish_to_object_store(store.as_ref(), prefix, 1)
+        .unwrap();
+    let pre_opt_keys = ct_segment_artifacts(store.as_ref(), prefix, "metrics");
+    assert_eq!(pre_opt_keys.len(), 1);
+
+    // Backdate manifest_e1 and its segment to 2 hours ago (> 1h grace window).
+    backdate_all_under(&bucket_dir.join(prefix), 7_200);
+
+    // Insert a second batch, compact, and publish manifest_e2 right now (0s before GC).
+    db.query("INSERT INTO metrics VALUES (3, 30)").unwrap();
+    db.query("OPTIMIZE TABLE metrics FINAL").unwrap();
+    let m2 = db
+        .custom_tables()
+        .publish_to_object_store(store.as_ref(), prefix, 2)
+        .unwrap();
+    assert_ne!(m1, m2);
+    assert!(
+        store.list(&format!("{prefix}/manifests/")).unwrap().is_empty(),
+        "bucket must have zero span manifests (testing oldest_span_epoch == None branch)"
+    );
+
+    // Grace = 3600s: even though pre_opt_keys[0] and manifest_e1 are 2 hours old,
+    // manifest_e1 was active until manifest_e2 was published 0s ago, so BOTH manifest_e1
+    // and its 2-hour-old segment MUST be protected inside the grace window!
+    let catalog = ManifestCatalog::new(Arc::clone(&store) as Arc<dyn ObjectStore>, prefix);
+    let _ = catalog
+        .prune_manifests(1, 3_600 * 1_000_000_000)
+        .expect("prune custom-table-only bucket within grace");
+    assert!(
+        store.exists(&m1).unwrap(),
+        "superseded manifest_e1 must survive while superseding manifest_e2 is within grace"
+    );
+    assert!(
+        store.exists(&pre_opt_keys[0]).unwrap(),
+        "aged segment referenced by manifest_e1 must survive while manifest_e2 is within grace"
+    );
+
+    // Backdate manifest_e2 to 2 hours ago as well (past the 3600s grace window).
+    backdate_file(&bucket_dir.join(&m2), 7_200);
+
+    // Fail-closed check: if last_modified_secs returns Ok(None), GC with min_age_ns > 0
+    // MUST keep manifest_e1 and its segment instead of deleting them!
+    let no_mtime_store: Arc<dyn ObjectStore> = Arc::new(NoMtimeObjectStore {
+        inner: Arc::clone(&store) as Arc<dyn ObjectStore>,
+    });
+    let no_mtime_catalog = ManifestCatalog::new(no_mtime_store, prefix);
+    let _ = no_mtime_catalog
+        .prune_manifests(1, 3_600 * 1_000_000_000)
+        .expect("prune with missing mtime fails closed");
+    assert!(store.exists(&m1).unwrap());
+    assert!(store.exists(&pre_opt_keys[0]).unwrap());
+
+    // Now with real mtimes and manifest_e2 aged past 3600s, GC deletes manifest_e1 and
+    // its superseded segment while keeping manifest_e2 and the live compacted segment.
+    let _ = catalog
+        .prune_manifests(1, 3_600 * 1_000_000_000)
+        .expect("prune after grace elapsed");
+    assert!(!store.exists(&m1).unwrap(), "expired manifest_e1 must be pruned");
+    assert!(
+        !store.exists(&pre_opt_keys[0]).unwrap(),
+        "superseded segment past grace must be pruned"
+    );
+    assert!(store.exists(&m2).unwrap(), "live manifest_e2 must remain");
+    let remaining = ct_segment_artifacts(store.as_ref(), prefix, "metrics");
+    assert_eq!(remaining.len(), 1, "live compacted segment must remain");
+}
+
+#[test]
+fn gc_with_span_manifests_protects_aged_segment_superseded_within_grace_window() {
+    let tmp = TempDir::new("prune_span_aged_seg_grace");
+    let bucket_dir = tmp.0.join("bucket");
+    let store = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
+    let prefix = "ct_span_grace_pfx";
+
+    let mut cfg = DbConfig::new(tmp.0.join("writer"));
+    cfg.cold_store = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    let db = TrajectDb::open(cfg).expect("open object-store-primary db");
+
+    db.query("CREATE TABLE items (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO items VALUES (1, 'a'), (2, 'b')").unwrap();
+    db.flush().unwrap();
+    db.query("INSERT INTO items VALUES (3, 'c'), (4, 'd')").unwrap();
+    db.flush().unwrap();
+
+    let pre_opt_segs = ct_segment_artifacts(store.as_ref(), prefix, "items");
+    assert!(pre_opt_segs.len() >= 2);
+    let pre_opt_manifests = ct_manifest_keys(store.as_ref(), prefix);
+    assert!(!pre_opt_manifests.is_empty());
+
+    // Age every existing span manifest (both created_ns JSON and file mtime) and every
+    // existing custom-table manifest & segment to 2 hours ago (> 1h grace window).
+    let two_hours_ns = 7_200u64 * 1_000_000_000;
+    for mk in store.list(&format!("{prefix}/manifests/")).unwrap() {
+        if mk.ends_with(".json") && !mk.contains(".part") {
+            let bytes = store.get(&mk).unwrap();
+            let mut m = ObjectStoreManifest::from_json_bytes(&bytes).unwrap();
+            m.created_ns = m.created_ns.saturating_sub(two_hours_ns);
+            store.put(&mk, &m.to_json_bytes()).unwrap();
+        }
+    }
+    backdate_all_under(&bucket_dir.join(prefix), 7_200);
+
+    // Right before GC (0s ago), compact into 1 segment and publish the new epoch.
+    db.query("OPTIMIZE TABLE items FINAL").unwrap();
+    db.flush().unwrap();
+
+    let all_ct_manifests = ct_manifest_keys(store.as_ref(), prefix);
+    let latest_ct_manifest = all_ct_manifests.last().unwrap().clone();
+    let superseded_ct_manifest = pre_opt_manifests.last().unwrap().clone();
+    assert_ne!(latest_ct_manifest, superseded_ct_manifest);
+
+    // Run GC with keep=1, grace=3600s: the aged span manifests are pruned so
+    // `oldest_span_epoch == Some(latest)`, yet `superseded_ct_manifest` was active until
+    // `latest_ct_manifest` was published 0s ago, so it AND its 2-hour-old segments MUST
+    // remain protected during the grace window!
+    let catalog = ManifestCatalog::new(Arc::clone(&store) as Arc<dyn ObjectStore>, prefix);
+    let _ = catalog
+        .prune_manifests(1, 3_600 * 1_000_000_000)
+        .expect("prune with span manifests and fresh superseding ct manifest");
+    assert!(
+        store.exists(&superseded_ct_manifest).unwrap(),
+        "recently superseded custom-table manifest must survive within grace window"
+    );
+    for old_seg in &pre_opt_segs {
+        assert!(
+            store.exists(old_seg).unwrap(),
+            "aged segment {old_seg} superseded 0s ago must survive within grace window"
+        );
+    }
+
+    // Once the superseding custom-table manifest ages past the grace window, GC reclaims
+    // the superseded manifest and all pre-compaction segments while keeping the live table intact.
+    backdate_file(&bucket_dir.join(&latest_ct_manifest), 7_200);
+    let _ = catalog
+        .prune_manifests(1, 3_600 * 1_000_000_000)
+        .expect("prune after superseding manifest ages past grace");
+    assert!(
+        !store.exists(&superseded_ct_manifest).unwrap(),
+        "superseded custom-table manifest past grace must be pruned"
+    );
+    for old_seg in &pre_opt_segs {
+        assert!(
+            !store.exists(old_seg).unwrap(),
+            "pre-compaction segment {old_seg} past grace must be deleted"
+        );
+    }
+
+    // Positive control: reader still sees all 4 rows cleanly.
+    let mut rcfg = DbConfig::new(tmp.0.join("reader"));
+    rcfg.read_only = true;
+    rcfg.cold_store = Some(Arc::clone(&store) as Arc<dyn ObjectStore>);
+    rcfg.object_store_prefix = prefix.to_string();
+    let reader = TrajectDb::open(rcfg).expect("open reader");
+    assert_eq!(
+        reader.query("SELECT count() FROM items").unwrap().rows,
+        vec![vec![JsonValue::Int(4)]]
     );
 }

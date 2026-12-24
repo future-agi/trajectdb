@@ -7895,11 +7895,18 @@ impl MaterializedViewCatalog {
         for name in names {
             let lookup = {
                 let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                guard.views[&name].seen_store.lookup_keys(&keys)
+                let mv = &guard.views[&name];
+                if mv.state_corrupt {
+                    continue;
+                }
+                mv.seen_store.lookup_keys(&keys)
             };
             let prefetched_seen = lookup.read(active_kr.as_ref()).map_err(|(_, err)| err)?;
             let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mv = guard.views.get_mut(&name).expect("registered score MV");
+            if mv.state_corrupt {
+                continue;
+            }
             let mut matched = 0usize;
             let mut touched_groups = HashSet::new();
             let mut touched_seen = Vec::new();
@@ -9832,11 +9839,11 @@ fn truncate_mv_wal_torn_tail(
     reason: &str,
     read_only: bool,
 ) -> std::io::Result<()> {
-    eprintln!(
-        "[trajectdb] WARN: truncating torn tail in MV WAL '{}' to offset {valid_offset} ({reason})",
-        path.display()
-    );
     if !read_only {
+        eprintln!(
+            "[trajectdb] WARN: truncating torn tail in MV WAL '{}' to offset {valid_offset} ({reason})",
+            path.display()
+        );
         f.set_len(valid_offset)?;
         f.sync_data()?;
     }
