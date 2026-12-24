@@ -2088,3 +2088,156 @@ fn test_full_lossless_main_and_branch_when_summary_sent_outside_input_messages()
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_full_lossless_detached_post_compaction_sharing_system_prompt_prefix() {
+    use trajectdb::{DbConfig, Span, SpanKind, TraceId, TrajectDb};
+
+    let dir = temp_dir("detached_shared_system_prompt");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let tid = TraceId::new_random();
+    let tid_hex = tid.to_hex();
+
+    let sys = ChatMessage::new("system", "You are a helpful SRE agent.");
+    let pre_u = ChatMessage::new("user", "Inspect shard 0 lag.");
+    let pre_a = ChatMessage::new("assistant", "Shard 0 lag is 2ms.");
+    let summary = ChatMessage::new("system", "[Summary] Checked shard 0 lag (2ms).");
+    let post_u = ChatMessage::new("user", "Now check shard 1.");
+    let post_a = ChatMessage::new("assistant", "Shard 1 is healthy.");
+
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "pre_turns".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![sys.clone(), pre_u.clone(), pre_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let pre_head = db.get_trace_spans(&tid).unwrap()[0]
+        .context_dag_head
+        .expect("pre head");
+
+    // Intern prefix hashes so compacted_turn_hashes explicitly includes the shared SystemPrompt!
+    let helper = TraceId::new_random();
+    db.ingest_span(Span {
+        trace_id: helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 1_100,
+        end_ns: 1_200,
+        step_index: 1,
+        input_messages: vec![sys.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 1_300,
+        end_ns: 1_400,
+        step_index: 2,
+        input_messages: vec![sys.clone(), pre_u.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    db.ingest_span(Span {
+        trace_id: helper,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        start_ns: 2_100,
+        end_ns: 2_200,
+        step_index: 3,
+        input_messages: vec![summary.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+    let hspans = db.get_trace_spans(&helper).unwrap();
+    let sys_hash = hspans
+        .iter()
+        .find(|s| s.step_index == 1)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let pre_u_hash = hspans
+        .iter()
+        .find(|s| s.step_index == 2)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+    let summary_hash = hspans
+        .iter()
+        .find(|s| s.step_index == 3)
+        .unwrap()
+        .context_dag_head
+        .unwrap();
+
+    let edge = CompactionEdge::new(
+        &tid_hex,
+        "default",
+        1,
+        pre_head.0,
+        vec![sys_hash.0, pre_u_hash.0, pre_head.0],
+        summary_hash.0,
+        None,
+        96,
+        24,
+        3_000,
+        "summary",
+        BTreeMap::new(),
+    );
+    db.record_compaction_edge(edge).unwrap();
+    db.record_compaction_trace_head(&tid_hex, "default", summary_hash.0)
+        .unwrap();
+
+    // Post-compaction prompt shares the exact same SystemPrompt root (which is in
+    // compacted_turn_hashes!) while omitting the compaction summary from input_messages.
+    db.ingest_span(Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "post_turns".into(),
+        start_ns: 4_000,
+        end_ns: 5_000,
+        step_index: 2,
+        input_messages: vec![sys.clone(), post_u.clone(), post_a.clone()],
+        ..Span::default()
+    })
+    .unwrap();
+
+    let main_full = db
+        .rehydrate_trajectory(&tid_hex, "default", RehydrateMode::FullLossless)
+        .unwrap();
+    let main_contents: Vec<&str> = main_full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(
+        main_contents,
+        vec![
+            "You are a helpful SRE agent.",
+            "Inspect shard 0 lag.",
+            "Shard 0 lag is 2ms.",
+            "You are a helpful SRE agent.",
+            "Now check shard 1.",
+            "Shard 1 is healthy.",
+        ],
+        "FULL_LOSSLESS must prepend summary/compacted turns even when post-compaction prompt shares a SystemPrompt root included in compacted_turn_hashes"
+    );
+
+    db.create_branch("shared_sys_br", Some("main"), "default", "shared sys test")
+        .unwrap();
+    let br_full = db
+        .rehydrate_trajectory_on_branch(
+            &tid_hex,
+            "shared_sys_br",
+            "default",
+            RehydrateMode::FullLossless,
+        )
+        .unwrap();
+    let br_contents: Vec<&str> = br_full.turns.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(br_contents, main_contents);
+
+    let _ = fs::remove_dir_all(&dir);
+}

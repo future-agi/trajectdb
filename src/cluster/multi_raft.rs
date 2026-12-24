@@ -12298,6 +12298,7 @@ impl ShardRaftGroup {
                                     matches!(
                                         s,
                                         crate::query::ast::Statement::RehydrateTrajectory { .. }
+                                            | crate::query::ast::Statement::AnalyzeCompaction { .. }
                                     )
                                 })
                         })
@@ -13454,6 +13455,17 @@ impl ShardRaftGroup {
                                 }
                                 replay_or_rehydrate_checked = true;
                             }
+                            crate::query::ast::Statement::AnalyzeCompaction {
+                                trace_id,
+                                tenant,
+                            } => {
+                                self.pre_check_leader_analyze_compaction(
+                                    trace_id,
+                                    tenant.as_deref(),
+                                    principal.resolved_role.as_deref(),
+                                )?;
+                                replay_or_rehydrate_checked = true;
+                            }
                             _ => {}
                         }
                     }
@@ -13635,6 +13647,16 @@ impl ShardRaftGroup {
                                             principal.resolved_role.as_deref(),
                                         )?;
                                     }
+                                }
+                                crate::query::ast::Statement::AnalyzeCompaction {
+                                    trace_id,
+                                    tenant,
+                                } => {
+                                    self.pre_check_leader_analyze_compaction(
+                                        trace_id,
+                                        tenant.as_deref(),
+                                        principal.resolved_role.as_deref(),
+                                    )?;
                                 }
                                 _ => {}
                             }
@@ -14520,6 +14542,13 @@ impl ShardRaftGroup {
                     )?;
                 }
             }
+            Statement::AnalyzeCompaction { trace_id, tenant } => {
+                self.pre_check_leader_analyze_compaction(
+                    trace_id,
+                    tenant.as_deref(),
+                    active_role,
+                )?;
+            }
             Statement::ExplainAnalyze(_) | Statement::ExecutePrepared { .. } => {
                 if let Some(resolved) = self.resolve_leader_precheck_stmt(stmt, active_role, dialect)
                 {
@@ -14547,6 +14576,13 @@ impl ShardRaftGroup {
                             self.pre_check_leader_rehydrate_trace(
                                 &trace_id,
                                 mode,
+                                tenant.as_deref(),
+                                active_role,
+                            )?;
+                        }
+                        Statement::AnalyzeCompaction { trace_id, tenant } => {
+                            self.pre_check_leader_analyze_compaction(
+                                &trace_id,
                                 tenant.as_deref(),
                                 active_role,
                             )?;
@@ -14620,6 +14656,7 @@ impl ShardRaftGroup {
                 let up = sql.trim_start().to_ascii_uppercase();
                 up.starts_with("REPLAY")
                     || up.starts_with("REHYDRATE")
+                    || up.starts_with("ANALYZE")
                     || up.starts_with("EXECUTE")
                     || up.starts_with("EXPLAIN")
             }
@@ -14642,9 +14679,11 @@ impl ShardRaftGroup {
                     let query_up = query.to_ascii_uppercase();
                     body_up.contains("REPLAY")
                         || body_up.contains("REHYDRATE")
+                        || body_up.contains("ANALYZE COMPACTION")
                         || body_up.contains("EXECUTE")
                         || query_up.contains("REPLAY")
                         || query_up.contains("REHYDRATE")
+                        || query_up.contains("ANALYZE COMPACTION")
                         || query_up.contains("EXECUTE")
                 } else {
                     false
@@ -14691,6 +14730,25 @@ impl ShardRaftGroup {
             crate::query::executor::resolve_merkle_tenant_scope_pub(&self.db, tenant, active_role)?
                 .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
         let _ = self.db.rehydrate_trajectory(trace_id, &eff_tenant, mode)?;
+        Ok(())
+    }
+
+    /// Pre-check on the leader that `ANALYZE COMPACTION` (direct or via `EXECUTE` / `EXPLAIN
+    /// ANALYZE`) resolves on the leader before proposing to Raft, so missing traces never enter
+    /// the Raft log and halt followers.
+    fn pre_check_leader_analyze_compaction(
+        &self,
+        trace_id: &str,
+        tenant: Option<&str>,
+        active_role: Option<&str>,
+    ) -> Result<()> {
+        if !self.leader_ready_for_catalog_check()? {
+            return Ok(());
+        }
+        let eff_tenant =
+            crate::query::executor::resolve_merkle_tenant_scope_pub(&self.db, tenant, active_role)?
+                .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+        let _ = self.db.analyze_compaction(trace_id, &eff_tenant)?;
         Ok(())
     }
 

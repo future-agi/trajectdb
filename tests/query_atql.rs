@@ -1849,3 +1849,139 @@ fn test_cluster_trajectory_memory_budget_and_scores_trace_pruning() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_trajectory_join_multi_trace_id_scores_projection_and_qualified_group_by() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_atql_join_r3_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    let t_deploy = TraceId::new_random();
+    let t_plain = TraceId::new_random();
+    db.ingest_spans(vec![
+        Span {
+            trace_id: t_deploy,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Tool,
+            tool_name: "deploy".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            ..Span::default()
+        },
+        Span {
+            trace_id: t_plain,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            name: "plain".into(),
+            start_ns: 3_000,
+            end_ns: 4_000,
+            step_index: 1,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+
+    db.put_score(EvalScore {
+        score_id: "sc_deploy".into(),
+        trace_id: t_deploy,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(1.0),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Human,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: 5_000,
+        version_ns: 5_000,
+    })
+    .unwrap();
+    db.put_score(EvalScore {
+        score_id: "sc_plain".into(),
+        trace_id: t_plain,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(2.0),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Human,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: 6_000,
+        version_ns: 6_000,
+    })
+    .unwrap();
+
+    db.query("CREATE TABLE left_with_tid (id Int64, flag Int64, score_id String, trace_id String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE right_with_tid (id Int64, trace_id String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    // Row 1: a.trace_id = t_plain (no deploy), b.trace_id = t_deploy (HAS deploy!), a.flag = 1
+    // Row 2: a.trace_id = t_plain (no deploy), b.trace_id = t_plain (no deploy), a.flag = 0
+    db.query(&format!(
+        "INSERT INTO left_with_tid (id, flag, score_id, trace_id) VALUES (1, 1, 'sc_deploy', '{}'), (2, 0, 'sc_plain', '{}')",
+        t_plain.to_hex(),
+        t_plain.to_hex()
+    ))
+    .unwrap();
+    db.query(&format!(
+        "INSERT INTO right_with_tid (id, trace_id) VALUES (1, '{}'), (2, '{}')",
+        t_deploy.to_hex(),
+        t_plain.to_hex()
+    ))
+    .unwrap();
+
+    // P1-2: Joined RowMap has BOTH `a.trace_id` (and unqualified `trace_id`) AND `b.trace_id`;
+    // `extract_row_trace_ids` must collect `b.trace_id` so `b.TRAJECTORY` matches row 1!
+    let p12_res = db
+        .query("SELECT a.id FROM left_with_tid a INNER JOIN right_with_tid b ON a.id = b.id WHERE a.flag = 0 OR b.TRAJECTORY 'TOOL(deploy)' ORDER BY a.id")
+        .unwrap();
+    assert_eq!(
+        p12_res.rows,
+        vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+        "joined OR b.TRAJECTORY must collect b.trace_id even when a.trace_id is also present"
+    );
+
+    // P1-4: Joined non-custom table (`scores`) must preserve `b.trace_id` during right-side
+    // projection pushdown even when the outer query only selects `a.id` and joins on `score_id`.
+    let p14_res = db
+        .query("SELECT a.id FROM left_with_tid a INNER JOIN scores b ON a.score_id = b.score_id WHERE b.TRAJECTORY 'TOOL(deploy)' ORDER BY a.id")
+        .unwrap();
+    assert_eq!(
+        p14_res.rows,
+        vec![vec![JsonValue::Int(1)]],
+        "INNER JOIN scores WHERE b.TRAJECTORY must retain b.trace_id in pushed projections"
+    );
+
+    // P2-5: GROUP BY a.trace_id on a join must NOT satisfy HAVING b.TRAJECTORY (different alias),
+    // while GROUP BY a.trace_id HAVING a.TRAJECTORY (same alias) must succeed!
+    let p25_reject = db.query(
+        "SELECT a.trace_id, count() FROM left_with_tid a INNER JOIN right_with_tid b ON a.id = b.id GROUP BY a.trace_id HAVING b.TRAJECTORY 'TOOL(deploy)'",
+    );
+    assert!(
+        p25_reject.is_err(),
+        "GROUP BY a.trace_id HAVING b.TRAJECTORY must be rejected, got: {p25_reject:?}"
+    );
+    let p25_ok = db
+        .query(
+            "SELECT b.trace_id, count() FROM left_with_tid a INNER JOIN right_with_tid b ON a.id = b.id GROUP BY b.trace_id HAVING b.TRAJECTORY 'TOOL(deploy)'",
+        )
+        .unwrap();
+    assert_eq!(
+        p25_ok.rows,
+        vec![vec![
+            JsonValue::String(t_deploy.to_hex()),
+            JsonValue::Int(1)
+        ]],
+        "GROUP BY b.trace_id HAVING b.TRAJECTORY must succeed"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

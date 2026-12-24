@@ -49314,8 +49314,15 @@ fn execute_select_leaf_inner(
             continue;
         }
 
-        // 1. Projection pushdown: request ONLY columns referenced on `jc.alias` instead of `*`!
-        let pushed_projections: Vec<SelectItem> = if !jc.using_cols.is_empty() {
+        // 1. Projection pushdown: request ONLY columns referenced on `jc.alias` instead of `*`,
+        //    except when special scan predicates (`TRAJECTORY`, `MATCHES`, `SIMILAR_TO`) need the
+        //    joined table's key columns (`trace_id`/`span_id`/`conversation_id`/`user_id`)!
+        let preserve_special_pred_join_cols = !legacy_atql
+            && (!all_hints.trajectory_patterns.is_empty()
+                || !all_hints.fulltext_queries.is_empty()
+                || !all_hints.vector_queries.is_empty());
+        let pushed_projections: Vec<SelectItem> =
+            if !jc.using_cols.is_empty() || preserve_special_pred_join_cols {
             vec![SelectItem::Wildcard]
         } else {
             jc.alias
@@ -124093,10 +124100,6 @@ fn has_trace_id_col(cols: &[String]) -> bool {
 fn extract_row_trace_ids(rows: &[RowMap]) -> HashSet<TraceId> {
     let mut out = HashSet::new();
     for row in rows {
-        if let Some(s) = row.get("trace_id").and_then(|v| v.as_str()) {
-            out.insert(TraceId::parse_lossless(s).0);
-            continue;
-        }
         for (k, v) in row {
             let bare = k.rsplit('.').next().unwrap_or(k);
             if bare.eq_ignore_ascii_case("trace_id")
@@ -124254,8 +124257,10 @@ fn validate_aggregated_trajectory_usage(stmt: &SelectStmt) -> Result<()> {
     let mut grouped_qual_traj: HashSet<(String, String)> = HashSet::new();
 
     if !stmt.with_rollup {
+        let allow_bare_strip = stmt.joins.is_empty();
         fn record_gb_expr(
             e: &Expr,
+            allow_bare_strip: bool,
             grouped_cols: &mut HashSet<String>,
             grouped_traj_pats: &mut HashSet<String>,
             grouped_qual_traj: &mut HashSet<(String, String)>,
@@ -124263,7 +124268,7 @@ fn validate_aggregated_trajectory_usage(stmt: &SelectStmt) -> Result<()> {
             match e {
                 Expr::Column(c) => {
                     let low = c.to_ascii_lowercase();
-                    if let Some((_, bare)) = low.rsplit_once('.') {
+                    if allow_bare_strip && let Some((_, bare)) = low.rsplit_once('.') {
                         grouped_cols.insert(bare.to_string());
                     }
                     grouped_cols.insert(low);
@@ -124279,7 +124284,7 @@ fn validate_aggregated_trajectory_usage(stmt: &SelectStmt) -> Result<()> {
         }
         for g in &stmt.group_by {
             let low = g.to_ascii_lowercase();
-            if let Some((_, bare)) = low.rsplit_once('.') {
+            if allow_bare_strip && let Some((_, bare)) = low.rsplit_once('.') {
                 grouped_cols.insert(bare.to_string());
             }
             grouped_cols.insert(low.clone());
@@ -124293,6 +124298,7 @@ fn validate_aggregated_trajectory_usage(stmt: &SelectStmt) -> Result<()> {
                 {
                     record_gb_expr(
                         expr,
+                        allow_bare_strip,
                         &mut grouped_cols,
                         &mut grouped_traj_pats,
                         &mut grouped_qual_traj,
@@ -124307,6 +124313,7 @@ fn validate_aggregated_trajectory_usage(stmt: &SelectStmt) -> Result<()> {
             {
                 record_gb_expr(
                     expr,
+                    allow_bare_strip,
                     &mut grouped_cols,
                     &mut grouped_traj_pats,
                     &mut grouped_qual_traj,
@@ -124314,6 +124321,7 @@ fn validate_aggregated_trajectory_usage(stmt: &SelectStmt) -> Result<()> {
             } else if let Expr::Column(c) = ge {
                 record_gb_expr(
                     ge,
+                    allow_bare_strip,
                     &mut grouped_cols,
                     &mut grouped_traj_pats,
                     &mut grouped_qual_traj,
@@ -124327,6 +124335,7 @@ fn validate_aggregated_trajectory_usage(stmt: &SelectStmt) -> Result<()> {
                     {
                         record_gb_expr(
                             expr,
+                            allow_bare_strip,
                             &mut grouped_cols,
                             &mut grouped_traj_pats,
                             &mut grouped_qual_traj,
@@ -124336,6 +124345,7 @@ fn validate_aggregated_trajectory_usage(stmt: &SelectStmt) -> Result<()> {
             } else {
                 record_gb_expr(
                     ge,
+                    allow_bare_strip,
                     &mut grouped_cols,
                     &mut grouped_traj_pats,
                     &mut grouped_qual_traj,

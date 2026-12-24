@@ -977,10 +977,7 @@ fn is_head_in_or_before_compaction(
     for edge in edges {
         if head.0 == edge.pre_compaction_head
             || edge.compacted_turn_hashes.contains(&head.0)
-            || chain.iter().any(|n| {
-                n.node_hash.0 == edge.pre_compaction_head
-                    || edge.compacted_turn_hashes.contains(&n.node_hash.0)
-            })
+            || chain.iter().any(|n| n.node_hash.0 == edge.pre_compaction_head)
         {
             return Ok(true);
         }

@@ -2495,9 +2495,10 @@ fn test_prepared_rehydrate_replay_explain_analyze_and_unreadable_tool_payload_pr
         )
     };
 
-    // Prepare unknown-trace REHYDRATE and REPLAY statements on the cluster.
+    // Prepare unknown-trace REHYDRATE, ANALYZE COMPACTION, and REPLAY statements on the cluster.
     for prep in [
         "PREPARE p_rehyd AS REHYDRATE TRAJECTORY '00000000000000000000000000000099' FULL_LOSSLESS",
+        "PREPARE p_ac AS ANALYZE COMPACTION '00000000000000000000000000000099'",
         "PREPARE p_replay AS REPLAY '00000000000000000000000000000099' FROM STEP 1",
     ] {
         let (idx, term, _) = propose_sql(prep).unwrap().unwrap();
@@ -2518,10 +2519,12 @@ fn test_prepared_rehydrate_replay_explain_analyze_and_unreadable_tool_payload_pr
 
     let commit_before_rejects = nodes[leader_idx].shard_status(0).unwrap().commit_index;
 
-    // 1. EXECUTE p_rehyd, EXECUTE p_replay, and EXPLAIN ANALYZE REPLAY must ALL be rejected on
-    //    the leader BEFORE entering the Raft log!
+    // 1. EXECUTE p_rehyd, EXECUTE p_ac, direct ANALYZE COMPACTION, EXECUTE p_replay, and
+    //    EXPLAIN ANALYZE REPLAY must ALL be rejected on the leader BEFORE entering the Raft log!
     for bad_sql in [
         "EXECUTE p_rehyd",
+        "EXECUTE p_ac",
+        "ANALYZE COMPACTION '00000000000000000000000000000099'",
         "EXECUTE p_replay",
         "EXPLAIN ANALYZE REPLAY '00000000000000000000000000000099' FROM STEP 1",
     ] {
