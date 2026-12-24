@@ -8447,7 +8447,8 @@ impl ShardRaftGroup {
             }),
             apply_halted: install_pending,
             snapshot_install_pending: install_pending,
-            halted_at_index: install_pending.then_some(persisted_applied.max(1)),
+            halted_at_index: install_pending
+                .then_some(persisted_applied.max(raft_node.snapshot_index).max(1)),
             halted_last_log: None,
             apply_halted_since: install_pending.then_some(now),
             halted_handoff_at: None,
@@ -8903,7 +8904,8 @@ impl ShardRaftGroup {
         let now = Instant::now();
         rt.snapshot_install_pending = true;
         rt.apply_halted = true;
-        rt.halted_at_index = Some(rt.persisted_applied_index.max(1));
+        rt.halted_at_index =
+            Some(rt.persisted_applied_index.max(rt.node.snapshot_index).max(1));
         if rt.apply_halted_since.is_none() {
             rt.apply_halted_since = Some(now);
         }
@@ -9173,7 +9175,7 @@ impl ShardRaftGroup {
         if self.preserve_downgrade || self.shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let target = self.apply_level_max();
+        let max_target = self.apply_level_max();
         let is_single_node = {
             let mut rt = self
                 .runtime
@@ -9183,12 +9185,15 @@ impl ShardRaftGroup {
                 return Ok(false);
             }
             let current = rt.effective_apply_level();
-            if target <= current {
+            if max_target <= current {
                 return Ok(false);
             }
-            if Self::check_voters_support_apply_level_locked(&rt, target).is_err() {
+            let Some(target) = ((current + 1)..=max_target)
+                .rev()
+                .find(|&lvl| Self::check_voters_support_apply_level_locked(&rt, lvl).is_ok())
+            else {
                 return Ok(false);
-            }
+            };
             let cur_term = rt.node.current_term;
             if self
                 .validate_fencing_term(cur_term, Some(self.node_id))
@@ -14998,6 +15003,12 @@ impl ShardRaftGroup {
                         crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
                     ));
                 }
+                if crate::query::executor::replicated_write_reads_ttl_mv_or_target(&self.db, &stmt)
+                {
+                    return Err(DbError::InvalidArgument(
+                        crate::query::executor::REPLICATED_TTL_MV_READ_MSG.into(),
+                    ));
+                }
                 // Same for an `INSERT` that leaves a dynamic-DEFAULT column to each replica.
                 let omitted = insert_omitted_dynamic_default_columns(&self.db, &stmt);
                 if !omitted.is_empty() {
@@ -15692,6 +15703,15 @@ impl ShardRaftGroup {
                     {
                         return Err(DbError::InvalidArgument(
                             crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                        ));
+                    }
+                    if materialized_builtin_insert_body.is_none()
+                        && method.eq_ignore_ascii_case("POST")
+                        && path == "/api/v1/query"
+                        && replicated_query_body_reads_ttl_mv_or_target(&self.db, &auth_req)
+                    {
+                        return Err(DbError::InvalidArgument(
+                            crate::query::executor::REPLICATED_TTL_MV_READ_MSG.into(),
                         ));
                     }
                     // An `INSERT ... VALUES` replayed as SQL (the coordinator's fallback for
@@ -23646,6 +23666,14 @@ fn replicated_query_body_evaluates_volatile_function(req: &HttpRequest) -> bool 
     .is_ok_and(|stmt| crate::query::executor::replicated_write_evaluates_volatile_function(&stmt))
 }
 
+fn replicated_query_body_reads_ttl_mv_or_target(db: &TrajectDb, req: &HttpRequest) -> bool {
+    let Some((sql, dialect)) = replicated_query_body_sql(req) else {
+        return false;
+    };
+    crate::query::parser::parse_query_with_dialect(&sql, dialect)
+        .is_ok_and(|stmt| crate::query::executor::replicated_write_reads_ttl_mv_or_target(db, &stmt))
+}
+
 /// `true` for a statement that erases user data on every replica: `DELETE USER` or
 /// `PURGE TRACE`.
 fn is_erasure_statement(stmt: &crate::query::ast::Statement) -> bool {
@@ -28765,9 +28793,10 @@ fn compact_snapshot_io(
         chunk_count += 1;
         Ok(())
     };
-    db.mv_catalog().export_state_parts_with_internal_floats(
+    db.mv_catalog().export_state_parts_for_level(
         SNAPSHOT_STREAM_CATALOG_PART_RAW_BYTES,
         snapshot_use_internal_floats,
+        snapshot_apply_level >= crate::cluster::apply_level::LEVEL_MV_TARGET_SEMANTICS_V3,
         |part| {
             write_catalog_part(match part {
                 crate::storage::materialized_views::MvStateExportPart::Defs(s) => {
@@ -62624,7 +62653,7 @@ mod tests {
         use crate::cluster::apply_level::{
             encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
         };
-        assert_eq!(APPLY_LEVEL_MAX, 2);
+        assert_eq!(APPLY_LEVEL_MAX, 3);
         let dir = temp_dir("apply_level_2_voter_gated");
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
         let mut peers = HashMap::new();
@@ -63870,7 +63899,7 @@ mod tests {
         //    source table does not exist must return PermissionDenied (403) to a non-owner rather
         //    than leaking the missing source table name via NotFound (404).
         assert!(group.maybe_propose_apply_level_adoption().unwrap());
-        assert_eq!(group.apply_level(), 2);
+        assert_eq!(group.apply_level(), crate::cluster::apply_level::APPLY_LEVEL_MAX);
 
         group.db.query("CREATE ROLE owner_role").unwrap();
         group.db.query("GRANT ALL ON * TO owner_role").unwrap();
@@ -78761,5 +78790,402 @@ mod routed_replication_tests {
 
         drop((reopened, leader, db_leader));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_level_3_rolling_upgrade_mixed_version_mv_target_gating_and_wire_compat() -> Result<()> {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_MV_TARGET_SEMANTICS_V3,
+        };
+        use crate::engine::ReplicatedApplyGuard;
+
+        assert_eq!(APPLY_LEVEL_MAX, 3);
+        assert_eq!(LEVEL_MV_TARGET_SEMANTICS_V3, 3);
+
+        let dir = temp_dir("apply_level_3_mv_rolling");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19982".to_string());
+        peers.insert(3u64, "127.0.0.1:19983".to_string());
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:19981",
+            peers,
+            dir.join("raft"),
+            Arc::clone(&db),
+        );
+        cfg.preserve_downgrade = false;
+        let leader = ShardRaftGroup::open(cfg)?;
+        let rv = leader.trigger_election()?.expect("3-voter RequestVote");
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = rt.leader_noop_index;
+        }
+        leader.apply_committed()?;
+
+        let caps = |min: u32, max: u32| PeerCaps {
+            ops: Some(advertised_capabilities()),
+            apply_level_min: min,
+            apply_level_max: max,
+            apply_halted_index: None,
+            snapshot_install_pending: false,
+        };
+
+        // 1. Mixed cluster (leader=3, peer 2=3, peer 3=2): steps up to level 2 and holds level 3!
+        leader.record_peer_supported_ops(2, caps(APPLY_LEVEL_MIN, 3));
+        leader.record_peer_supported_ops(3, caps(APPLY_LEVEL_MIN, 2));
+        assert!(leader.maybe_propose_apply_level_adoption()?);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+        }
+        leader.apply_committed()?;
+        assert_eq!(
+            leader.apply_level(),
+            2,
+            "mixed (3,3,2) cluster must adopt level 2 and hold level 3"
+        );
+        assert!(
+            !leader.maybe_propose_apply_level_adoption()?,
+            "level 3 must stay held while peer 3 advertises max=2"
+        );
+
+        // 2. Under replicated apply level 2, v1.13.2 MV semantics are preserved:
+        //    - CREATE MATERIALIZED VIEW ... TTL ... is accepted (not rejected)
+        //    - DROP VIEW does not materialize rows into physical target
+        db.query("CREATE TABLE l2_tgt (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")?;
+        {
+            let _rep = ReplicatedApplyGuard::enter();
+            let _lvl2 = ApplyLevelScope::enter(2);
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_l2_ttl TO l2_tgt TTL start_ns + INTERVAL 1 DAY AS \
+                 SELECT model, count() AS cnt FROM spans GROUP BY model",
+            )?;
+            db.ingest_spans_lww(vec![Span {
+                trace_id: TraceId([91; 16]),
+                span_id: SpanId([1; 8]),
+                model: "gpt-4".into(),
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_000_001_000,
+                ..Default::default()
+            }])?;
+            db.query("DROP VIEW mv_l2_ttl")?;
+        }
+        assert!(
+            db.query("SELECT model FROM l2_tgt")?.rows.is_empty(),
+            "level-2 DROP VIEW must preserve v1.13.2 non-materializing behavior"
+        );
+
+        // 3. Level-2 MV snapshot export omits v3-only fields (`populated_coverage`, `deleted_groups`, `target_deleted`).
+        db.query("CREATE TABLE wire_tgt (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")?;
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_wire TO wire_tgt AS \
+             SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )?;
+        db.ingest_spans_lww(vec![Span {
+            trace_id: TraceId([92; 16]),
+            span_id: SpanId([1; 8]),
+            model: "drop_me".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            ..Default::default()
+        }])?;
+        db.query("DELETE FROM wire_tgt WHERE model = 'drop_me'")?;
+        let mut l2_parts = Vec::new();
+        db.mv_catalog().export_state_parts_for_level(
+            1024 * 1024,
+            true,
+            false,
+            |part| {
+                let s = match part {
+                    crate::storage::materialized_views::MvStateExportPart::Defs(s)
+                    | crate::storage::materialized_views::MvStateExportPart::Part(s) => s,
+                };
+                l2_parts.push(s);
+                Ok(())
+            },
+        )?;
+        let l2_joined = l2_parts.join("\n");
+        assert!(
+            !l2_joined.contains("populated_coverage") && !l2_joined.contains("deleted_groups"),
+            "level-2 MV snapshot must omit v3-only fields: {l2_joined}"
+        );
+
+        // 4. Leader rejects replicated writes that read an active-TTL MV/target before Raft log,
+        //    while direct `DELETE FROM ttl_tgt WHERE ...` (no TTL subquery) is still allowed.
+        db.query(
+            "CREATE TABLE rep_ttl_tgt (bucket DateTime, model String, cnt UInt64) \
+             ENGINE = MergeTree ORDER BY (bucket, model) \
+             TTL bucket + INTERVAL 1 HOUR DELETE",
+        )?;
+        db.query(
+            "CREATE TABLE rep_sink (model String) ENGINE = MergeTree ORDER BY model",
+        )?;
+        let ttl_write_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: "DELETE FROM rep_sink WHERE model IN (SELECT model FROM rep_ttl_tgt)"
+                        .into(),
+                    caller_role: None,
+                },
+                None,
+            )
+            .expect_err("replicated write reading TTL target table must be rejected pre-log");
+        assert!(
+            ttl_write_err.to_string().contains("active TTL"),
+            "unexpected error: {ttl_write_err}"
+        );
+        leader
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: "DELETE FROM rep_ttl_tgt WHERE model = 'none'".into(),
+                    caller_role: None,
+                },
+                None,
+            )?
+            .expect("plain DELETE on TTL target without TTL subquery must be accepted");
+
+        // 5. Once peer 3 upgrades to max=3, cluster adopts level 3 and activates v3 semantics!
+        leader.record_peer_supported_ops(3, caps(APPLY_LEVEL_MIN, 3));
+        assert!(leader.maybe_propose_apply_level_adoption()?);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+        }
+        leader.apply_committed()?;
+        assert_eq!(leader.apply_level(), 3);
+
+        db.query("CREATE TABLE l3_tgt (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")?;
+        {
+            let _rep = ReplicatedApplyGuard::enter();
+            let _lvl3 = ApplyLevelScope::enter(3);
+            let ttl_err = db.query(
+                "CREATE MATERIALIZED VIEW mv_l3_ttl TO l3_tgt TTL start_ns + INTERVAL 1 DAY AS \
+                 SELECT model, count() AS cnt FROM spans GROUP BY model",
+            );
+            assert!(ttl_err.is_err(), "level-3 CREATE MV ... TTL must be rejected");
+
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_l3_ok TO l3_tgt AS \
+                 SELECT model, count() AS cnt FROM spans WHERE name = 'l3_span' GROUP BY model",
+            )?;
+            db.ingest_spans_lww(vec![Span {
+                trace_id: TraceId([93; 16]),
+                span_id: SpanId([1; 8]),
+                name: "l3_span".into(),
+                model: "claude".into(),
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_000_001_000,
+                ..Default::default()
+            }])?;
+            db.query("DROP VIEW mv_l3_ok")?;
+        }
+        let l3_rows = db.query("SELECT model, cnt FROM l3_tgt")?;
+        assert_eq!(l3_rows.rows.len(), 1, "level-3 DROP VIEW must materialize rows");
+        assert_eq!(l3_rows.rows[0][0], JsonValue::String("claude".into()));
+
+        // 6. Detached-cold recompute during level-3 replicated apply returns halting `DbError::Storage`
+        //    (whereas direct query returns `DbError::InvalidArgument`).
+        let cold_dir = dir.join("cold_obj");
+        fs::create_dir_all(&cold_dir)?;
+        let cold = Arc::new(crate::storage::cold_store::LocalDirColdStore::new(&cold_dir)?);
+        let cold_db_dir = dir.join("cold_recomp_db");
+        let old_ns = 1_700_000_000_000_000_000u64;
+        {
+            let mut ccfg = DbConfig::new(&cold_db_dir);
+            ccfg.cold_store = Some(cold.clone());
+            let cdb = TrajectDb::open(ccfg)?;
+            cdb.query(
+                "CREATE MATERIALIZED VIEW mv_cold_min AS \
+                 SELECT model, min(cost_usd) AS min_c FROM spans GROUP BY model",
+            )?;
+            let tid = TraceId([94; 16]);
+            cdb.ingest_spans_lww(vec![
+                Span {
+                    trace_id: tid,
+                    span_id: SpanId([1; 8]),
+                    model: "m_cold".into(),
+                    cost_usd: 10.0,
+                    start_ns: old_ns,
+                    end_ns: old_ns + 1_000,
+                    version_ns: 1,
+                    ..Default::default()
+                },
+                Span {
+                    trace_id: tid,
+                    span_id: SpanId([2; 8]),
+                    model: "m_cold".into(),
+                    cost_usd: 50.0,
+                    start_ns: old_ns + 10_000,
+                    end_ns: old_ns + 11_000,
+                    version_ns: 1,
+                    ..Default::default()
+                },
+            ])?;
+            // Retract span 1 to trigger non-invertible recompute flag.
+            cdb.ingest_spans_lww(vec![Span {
+                trace_id: tid,
+                span_id: SpanId([1; 8]),
+                model: "m_cold".into(),
+                cost_usd: 90.0,
+                start_ns: old_ns,
+                end_ns: old_ns + 1_000,
+                version_ns: 2,
+                ..Default::default()
+            }])?;
+            cdb.flush()?;
+            cdb.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                policy_id: "mv_cold_move".into(),
+                warm_after_secs: Some(60),
+                cold_after_secs: Some(3600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: old_ns,
+            })?;
+            let moved = cdb.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
+            assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+        }
+        let detached_db = TrajectDb::open(DbConfig::new(&cold_db_dir))?;
+        assert!(detached_db.has_pending_cold_segments()?);
+        let direct_err = detached_db
+            .query("SELECT model, min_c FROM mv_cold_min")
+            .expect_err("direct query with detached cold segments must error");
+        assert!(
+            matches!(direct_err, DbError::InvalidArgument(_)),
+            "direct query should return InvalidArgument, got {direct_err:?}"
+        );
+        {
+            let _rep = ReplicatedApplyGuard::enter();
+            let _lvl3 = ApplyLevelScope::enter(3);
+            let rep_err = detached_db
+                .query("SELECT model, min_c FROM mv_cold_min")
+                .expect_err("replicated level-3 recompute with detached cold segments must halt");
+            assert!(
+                matches!(rep_err, DbError::Storage(_)),
+                "replicated level-3 detached-cold recompute must return DbError::Storage halt, got {rep_err:?}"
+            );
+        }
+
+        drop((detached_db, leader, db));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_install_pending_halted_at_index_covers_snapshot_index_no_livelock() -> Result<()> {
+        let dir = temp_dir("snap_install_pending_no_livelock");
+
+        // 1. Follower has snapshot_index = 25 > persisted_applied_index = 10 and an interrupted
+        //    install_pending marker on disk -> halted_at_index must be >= 25 (both at open and
+        //    on runtime record_snapshot_install_failure_locked).
+        let follower_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("follower_db")))?);
+        let follower_raft = dir.join("follower_raft");
+        let mut f_peers = HashMap::new();
+        f_peers.insert(1u64, "127.0.0.1:19991".to_string());
+        {
+            let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:19992",
+                f_peers.clone(),
+                follower_raft.clone(),
+                Arc::clone(&follower_db),
+            ))?;
+            {
+                let mut rt = follower.runtime.lock().unwrap();
+                rt.persisted_applied_index = 10;
+                rt.node.snapshot_index = 25;
+                rt.node.snapshot_term = 2;
+                rt.node.save_snapshot_meta()?;
+                persist_install_pending(
+                    &follower.persist_dir.join(INSTALL_PENDING_STATE_FILE),
+                    25,
+                )?;
+                follower.record_snapshot_install_failure_locked(
+                    &mut rt,
+                    25,
+                    &DbError::Storage("simulated partial install".into()),
+                );
+                assert_eq!(
+                    rt.halted_at_index,
+                    Some(25),
+                    "runtime failure must report halted_at_index >= snapshot_index"
+                );
+            }
+        }
+        // Reopen follower and verify persisted open-time halted_at_index is also >= 25!
+        let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:19992",
+            f_peers,
+            follower_raft,
+            Arc::clone(&follower_db),
+        ))?;
+        assert!(follower.is_snapshot_install_pending());
+        assert_eq!(
+            follower.apply_halted_index(),
+            Some(25),
+            "reopened pending-install follower must report halted_at_index >= snapshot_index"
+        );
+
+        // 2. Leader has persisted_applied_index = 30 but snapshot_index = 15 (< 25).
+        //    Observing the follower's halted_at_index (25) must NOT reset peer 2 to send stale
+        //    snapshot 15 (which follower would reject in a livelock); instead it returns false
+        //    to trigger compaction up to >= 25!
+        let leader_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db")))?);
+        let mut l_peers = HashMap::new();
+        l_peers.insert(2u64, "127.0.0.1:19992".to_string());
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:19991",
+            l_peers,
+            dir.join("leader_raft"),
+            Arc::clone(&leader_db),
+        ))?;
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 3;
+            rt.persisted_applied_index = 30;
+            rt.node.snapshot_index = 15;
+            rt.node.snapshot_term = 2;
+        }
+        // Prevent background compaction thread from mutating snapshot_index during this assertion.
+        leader.shutdown.store(true, Ordering::Release);
+        let reset_for_stale_snap =
+            leader.observe_peer_apply_halted_with_mode(2, follower.apply_halted_index(), true);
+        assert!(
+            !reset_for_stale_snap,
+            "leader with snapshot_index=15 must trigger compaction instead of looping rejected snapshot for follower halted_at_index=25"
+        );
+        // Once leader compacts to snapshot_index = 28 (>= 25), immediate repair resets peer 2 cleanly!
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.snapshot_index = 28;
+        }
+        let reset_after_compact =
+            leader.observe_peer_apply_halted_with_mode(2, follower.apply_halted_index(), true);
+        assert!(
+            reset_after_compact,
+            "leader with snapshot_index=28 >= 25 must initiate snapshot repair for peer 2"
+        );
+
+        drop((leader, leader_db, follower, follower_db));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

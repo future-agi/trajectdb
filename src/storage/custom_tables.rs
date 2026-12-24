@@ -36191,7 +36191,15 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
-        self.truncate_table_in(table, None, if_exists, caller_role, is_admin, caller_tenant)
+        let _ = self.truncate_table_in(
+            table,
+            None,
+            if_exists,
+            caller_role,
+            is_admin,
+            caller_tenant,
+        )?;
+        Ok(())
     }
 
     pub(crate) fn truncate_table_in(
@@ -36202,17 +36210,17 @@ impl CustomTableStore {
         caller_role: Option<&str>,
         is_admin: bool,
         caller_tenant: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         validate_identifier(table)?;
         let lease = match self.tables.lease(table, false) {
-            Err(DbError::NotFound(_)) if if_exists => return Ok(()),
+            Err(DbError::NotFound(_)) if if_exists => return Ok(false),
             lease => lease?,
         };
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         if !state.schema.matches_database(database) {
             if if_exists {
-                return Ok(());
+                return Ok(false);
             }
             return Err(DbError::NotFound(format!("custom table '{table}' not found")));
         }
@@ -36224,7 +36232,7 @@ impl CustomTableStore {
         if let Some((shard_id, raft_index, step)) = raft_step
             && state.is_raft_step_applied(shard_id, raft_index, step)
         {
-            return Ok(());
+            return Ok(true);
         }
 
         let old_paths: Vec<PathBuf> = state.segments.iter().map(|s| s.path.clone()).collect();
@@ -36256,7 +36264,8 @@ impl CustomTableStore {
         self.block_cache.invalidate_table(table);
         drop(guard);
         drop(lease);
-        self.checkpoint_catalog_after_delta()
+        self.checkpoint_catalog_after_delta()?;
+        Ok(true)
     }
 
     /// Merge all `.ctseg` segments + memtable into a single deduplicated,
