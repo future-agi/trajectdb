@@ -7733,22 +7733,36 @@ fn handle_check_contamination(db: &TrajectDb, req: &HttpRequest) -> HttpResponse
                 .collect()
         })
         .unwrap_or_default();
-    match db.check_dataset_contamination(ds, threshold, &canaries) {
-        Ok(matches) => {
+    match db.check_dataset_contamination_report(ds, threshold, &canaries) {
+        Ok(report) => {
             let mut out = BTreeMap::new();
             out.insert("dataset".into(), JsonValue::String(ds.into()));
             out.insert("threshold".into(), JsonValue::Float(threshold));
             out.insert(
                 "contaminated_count".into(),
-                JsonValue::Int(matches.len() as i64),
+                JsonValue::Int(report.matches.len() as i64),
             );
             out.insert(
                 "matches".into(),
-                JsonValue::Array(matches.iter().map(|m| m.to_json()).collect()),
+                JsonValue::Array(report.matches.iter().map(|m| m.to_json()).collect()),
+            );
+            out.insert(
+                "unchecked_count".into(),
+                JsonValue::Int(report.unchecked_items.len() as i64),
+            );
+            out.insert(
+                "unchecked_items".into(),
+                JsonValue::Array(
+                    report
+                        .unchecked_items
+                        .iter()
+                        .map(|u| u.to_json())
+                        .collect(),
+                ),
             );
             HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
         }
-        Err(e) => HttpResponse::error_json(404, &e.to_string()),
+        Err(e) => db_err_to_http_resp(e),
     }
 }
 

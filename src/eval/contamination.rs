@@ -50,6 +50,33 @@ impl ContaminationMatch {
     }
 }
 
+/// Benchmark item whose text could not be resolved or indexed during contamination checking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncheckedBenchmarkItem {
+    pub item_id: String,
+    pub source_trace_id: Option<String>,
+    pub reason: String,
+}
+
+impl UncheckedBenchmarkItem {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("item_id".into(), JsonValue::String(self.item_id.clone()));
+        if let Some(ref tid) = self.source_trace_id {
+            m.insert("source_trace_id".into(), JsonValue::String(tid.clone()));
+        }
+        m.insert("reason".into(), JsonValue::String(self.reason.clone()));
+        JsonValue::Object(m)
+    }
+}
+
+/// Result of running the contamination gate against a benchmark dataset.
+#[derive(Debug, Clone, Default)]
+pub struct ContaminationReport {
+    pub matches: Vec<ContaminationMatch>,
+    pub unchecked_items: Vec<UncheckedBenchmarkItem>,
+}
+
 /// Held-out benchmark contamination index supporting exact canary strings, word n-gram
 /// containment overlap, and 64-hash MinHash Jaccard similarity.
 #[derive(Debug, Clone)]
@@ -76,9 +103,15 @@ impl ContaminationIndex {
     }
 
     pub fn add_benchmark_item(&mut self, item_id: impl Into<String>, text: &str) {
+        let _ = self.add_benchmark_item_checked(item_id, text);
+    }
+
+    /// Add a benchmark item and return `true` if at least one n-gram was indexed,
+    /// or `false` if the text produced no indexable tokens.
+    pub fn add_benchmark_item_checked(&mut self, item_id: impl Into<String>, text: &str) -> bool {
         let ngrams = extract_ngram_hashes(text, self.ngram_size);
         if ngrams.is_empty() {
-            return;
+            return false;
         }
         let minhash = compute_minhash(&ngrams);
         self.items.push(BenchmarkFingerprint {
@@ -86,6 +119,7 @@ impl ContaminationIndex {
             ngrams,
             minhash,
         });
+        true
     }
 
     pub fn item_count(&self) -> usize {

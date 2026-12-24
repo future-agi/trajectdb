@@ -19441,16 +19441,27 @@ impl TrajectDb {
             let all_views = build_rl_views(&spans, &scores, &sigs, &db.merkle);
 
             let contam_ids: HashSet<TraceId> = if let Some(ds_name) = exclude_eval_dataset {
-                check_contamination_on_views_inner(
+                let report = check_contamination_on_views_inner(
                     &db,
+                    &spans,
                     &all_views,
                     ds_name,
                     contamination_threshold,
                     canaries,
-                )?
-                .into_iter()
-                .filter_map(|m| TraceId::parse_flexible(&m.candidate_id).ok())
-                .collect()
+                )?;
+                if let Some(first) = report.unchecked_items.first() {
+                    return Err(DbError::Corruption(format!(
+                        "contamination gate cannot verify RL export against dataset '{ds_name}': {} benchmark item(s) could not be checked (first item '{}' reason '{}')",
+                        report.unchecked_items.len(),
+                        first.item_id,
+                        first.reason
+                    )));
+                }
+                report
+                    .matches
+                    .into_iter()
+                    .filter_map(|m| TraceId::parse_flexible(&m.candidate_id).ok())
+                    .collect()
             } else if !canaries.is_empty() {
                 let mut idx = ContaminationIndex::new(5);
                 for c in canaries {
@@ -19689,6 +19700,19 @@ impl TrajectDb {
         threshold: f64,
         canaries: &[String],
     ) -> Result<Vec<ContaminationMatch>> {
+        Ok(self
+            .check_dataset_contamination_report(benchmark_dataset_name, threshold, canaries)?
+            .matches)
+    }
+
+    /// Scan all traces against a held-out evaluation benchmark dataset + optional canary strings,
+    /// returning both matches and any benchmark items whose text could not be resolved or indexed.
+    pub fn check_dataset_contamination_report(
+        &self,
+        benchmark_dataset_name: &str,
+        threshold: f64,
+        canaries: &[String],
+    ) -> Result<crate::eval::contamination::ContaminationReport> {
         let spans = self.scan_spans_bounded(&SpanScanFilter::default())?;
         let db = self
             .inner
@@ -19697,7 +19721,14 @@ impl TrajectDb {
         let scores = db.eval_lsm.all_scores()?;
         let sigs = db.eval_lsm.all_rl_signals()?;
         let views = build_rl_views(&spans, &scores, &sigs, &db.merkle);
-        check_contamination_on_views_inner(&db, &views, benchmark_dataset_name, threshold, canaries)
+        check_contamination_on_views_inner(
+            &db,
+            &spans,
+            &views,
+            benchmark_dataset_name,
+            threshold,
+            canaries,
+        )
     }
 
     // ---- Bi-Temporal Agent Cognitive Memory API ----
@@ -49689,13 +49720,103 @@ pub(crate) fn load_trace_spans_inner(db: &DbInner, trace_id: &TraceId) -> Result
     Ok(out)
 }
 
+fn extract_promoted_benchmark_text(
+    source_spans: &[Span],
+    merkle: &MerkleDagStore,
+) -> (String, bool) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen_msgs: HashSet<String> = HashSet::new();
+    let mut unreadable = false;
+
+    // Task prompt text: collect user/human turns across prompt-bearing spans while excluding
+    // shared system/developer prompts so unrelated tasks sharing an agent system prompt are not
+    // falsely flagged. If no user/human message exists in a span's messages, fall back to the
+    // last non-system message.
+    for sp in source_spans {
+        let msgs_opt = if !sp.input_messages.is_empty() {
+            Some(sp.input_messages.clone())
+        } else if let Some(h) = sp.context_dag_head {
+            match merkle.reconstruct_messages(h) {
+                Ok(msgs) => Some(msgs),
+                Err(_) => {
+                    unreadable = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(msgs) = msgs_opt {
+            let mut found_user = false;
+            for m in &msgs {
+                let role = m.role.trim().to_ascii_lowercase();
+                if matches!(role.as_str(), "user" | "human") {
+                    let content = m.content.trim();
+                    if !content.is_empty() {
+                        found_user = true;
+                        if seen_msgs.insert(content.to_string()) {
+                            parts.push(content.to_string());
+                        }
+                    }
+                }
+            }
+            if !found_user
+                && let Some(last_non_sys) = msgs.iter().rev().find(|m| {
+                    let role = m.role.trim().to_ascii_lowercase();
+                    !matches!(role.as_str(), "system" | "developer") && !m.content.trim().is_empty()
+                })
+            {
+                let content = last_non_sys.content.trim();
+                if seen_msgs.insert(content.to_string()) {
+                    parts.push(content.to_string());
+                }
+            }
+        }
+
+        if !sp.tool_args.trim().is_empty() {
+            parts.push(sp.tool_args.clone());
+        } else if let Some(h) = sp.tool_args_ref {
+            match merkle.read_blob(h).ok().and_then(|b| String::from_utf8(b).ok()) {
+                Some(txt) if !txt.trim().is_empty() => parts.push(txt),
+                Some(_) => {}
+                None => unreadable = true,
+            }
+        }
+    }
+
+    // Final non-empty output across the trace.
+    for sp in source_spans.iter().rev() {
+        if !sp.output_text.trim().is_empty() {
+            parts.push(sp.output_text.clone());
+            break;
+        } else if let Some(h) = sp.output_blob_ref {
+            match merkle.read_blob(h).ok().and_then(|b| String::from_utf8(b).ok()) {
+                Some(txt) if !txt.trim().is_empty() => {
+                    parts.push(txt);
+                    break;
+                }
+                Some(_) => {}
+                None => {
+                    unreadable = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    (parts.join("\n"), unreadable)
+}
+
 pub(crate) fn check_contamination_on_views_inner(
     db: &DbInner,
+    all_spans: &[Span],
     views: &[TraceRlView],
     benchmark_dataset_name: &str,
     threshold: f64,
     canaries: &[String],
-) -> Result<Vec<ContaminationMatch>> {
+) -> Result<crate::eval::contamination::ContaminationReport> {
+    use crate::eval::contamination::{ContaminationReport, UncheckedBenchmarkItem};
+
     let ds = db
         .eval_lsm
         .get_dataset(benchmark_dataset_name, None)?
@@ -49708,22 +49829,87 @@ pub(crate) fn check_contamination_on_views_inner(
         idx.add_canary(c.clone());
     }
     let mut benchmark_traces: HashMap<TraceId, String> = HashMap::new();
+    let mut unchecked_items: Vec<UncheckedBenchmarkItem> = Vec::new();
     for item in &ds.items {
         if let Some(tid) = item.source_trace_id {
             benchmark_traces.insert(tid, item.item_id.clone());
         }
-        let mut text = item
-            .input
-            .as_ref()
-            .map(|j| j.to_canonical_string())
-            .unwrap_or_default();
-        if let Some(ref exp) = item.expected {
-            if !text.is_empty() {
-                text.push(' ');
+        let has_inline = item.input.is_some() || item.expected.is_some();
+        if has_inline {
+            let mut text = item
+                .input
+                .as_ref()
+                .map(|j| j.to_canonical_string())
+                .unwrap_or_default();
+            if let Some(ref exp) = item.expected {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&exp.to_canonical_string());
             }
-            text.push_str(&exp.to_canonical_string());
+            if !idx.add_benchmark_item_checked(&item.item_id, &text) {
+                unchecked_items.push(UncheckedBenchmarkItem {
+                    item_id: item.item_id.clone(),
+                    source_trace_id: item.source_trace_id.map(|t| t.to_hex()),
+                    reason: "no_indexable_text".into(),
+                });
+            }
+        } else if let Some(tid) = item.source_trace_id {
+            let loaded = match load_trace_spans_inner(db, &tid) {
+                Ok(mut sps) => {
+                    if sps.is_empty() {
+                        sps = all_spans
+                            .iter()
+                            .filter(|s| s.trace_id == tid)
+                            .cloned()
+                            .collect();
+                        sps.sort_by_key(|a| (a.start_ns, a.step_index));
+                    }
+                    Ok(sps)
+                }
+                Err(_) => Err(()),
+            };
+            match loaded {
+                Err(()) => {
+                    unchecked_items.push(UncheckedBenchmarkItem {
+                        item_id: item.item_id.clone(),
+                        source_trace_id: Some(tid.to_hex()),
+                        reason: "source_trace_unreadable".into(),
+                    });
+                }
+                Ok(source_spans) if source_spans.is_empty() => {
+                    unchecked_items.push(UncheckedBenchmarkItem {
+                        item_id: item.item_id.clone(),
+                        source_trace_id: Some(tid.to_hex()),
+                        reason: "source_trace_not_found".into(),
+                    });
+                }
+                Ok(source_spans) => {
+                    let (text, unreadable) =
+                        extract_promoted_benchmark_text(&source_spans, &db.merkle);
+                    let indexed = idx.add_benchmark_item_checked(&item.item_id, &text);
+                    if unreadable {
+                        unchecked_items.push(UncheckedBenchmarkItem {
+                            item_id: item.item_id.clone(),
+                            source_trace_id: Some(tid.to_hex()),
+                            reason: "source_trace_unreadable".into(),
+                        });
+                    } else if !indexed {
+                        unchecked_items.push(UncheckedBenchmarkItem {
+                            item_id: item.item_id.clone(),
+                            source_trace_id: Some(tid.to_hex()),
+                            reason: "no_indexable_text".into(),
+                        });
+                    }
+                }
+            }
+        } else {
+            unchecked_items.push(UncheckedBenchmarkItem {
+                item_id: item.item_id.clone(),
+                source_trace_id: None,
+                reason: "no_indexable_text".into(),
+            });
         }
-        idx.add_benchmark_item(&item.item_id, &text);
     }
 
     let mut hits = Vec::new();
@@ -49759,7 +49945,10 @@ pub(crate) fn check_contamination_on_views_inner(
             hits.push(m);
         }
     }
-    Ok(hits)
+    Ok(ContaminationReport {
+        matches: hits,
+        unchecked_items,
+    })
 }
 
 /// Pruned, streaming row-group span scan filter (replaces the old unbounded full-DB loader!).

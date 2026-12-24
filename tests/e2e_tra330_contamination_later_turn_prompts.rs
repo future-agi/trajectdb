@@ -360,3 +360,204 @@ fn test_tra330_unreadable_prompt_dag_head_fails_closed() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn promoted_dataset_contamination_checks_source_trace_text_and_excludes_clones() {
+    use std::collections::HashMap;
+    use trajectdb::codec::json;
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+
+    let dir = temp_dir("promoted_contamination");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+    let shared_sys = "You are a diligent deterministic software engineering assistant operating inside a sandboxed repository environment with strict testing guidelines and structured outputs.";
+    let bench_prompt = "Compute the exact sum of all prime factors of the cyclotomic polynomial evaluated at ninety seven modulo one million and seven using integer arithmetic only";
+    let bench_output = "The computed exact integer remainder modulo one million and seven is four hundred eighty two thousand nine hundred and thirteen.";
+    let clean_prompt = "Configure a multi region Kubernetes horizontal pod autoscaler with custom Prometheus memory saturation metrics and graceful pod disruption budgets for production traffic";
+    let clean_output = "Apply the HorizontalPodAutoscaler v2 manifest targeting seventy percent average utilization with a stabilization window of three hundred seconds.";
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let t3 = TraceId::new_random();
+
+    db.ingest_spans(vec![
+        make_turn_span(
+            t1,
+            "bench_src",
+            1_000,
+            0,
+            vec![msg("system", shared_sys), msg("user", bench_prompt)],
+            bench_output,
+        ),
+        make_turn_span(
+            t2,
+            "bench_clone",
+            2_000,
+            0,
+            vec![msg("system", shared_sys), msg("user", bench_prompt)],
+            bench_output,
+        ),
+        make_turn_span(
+            t3,
+            "clean_task",
+            3_000,
+            0,
+            vec![msg("system", shared_sys), msg("user", clean_prompt)],
+            clean_output,
+        ),
+    ])
+    .unwrap();
+
+    for (sid, tid) in [("s1", t1), ("s2", t2), ("s3", t3)] {
+        db.put_rl_signal(RlSignal {
+            signal_id: sid.into(),
+            trace_id: tid,
+            rollout_group_id: format!("grp_{sid}"),
+            generation_id: "g1".into(),
+            policy_version: 1,
+            outcome_reward: Some(0.9),
+            verifier_passed: Some(true),
+            ..RlSignal::default()
+        })
+        .unwrap();
+    }
+
+    // Promote only T1 into benchmark dataset 'golden'.
+    let promote_req = HttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/datasets/promote".into(),
+        query: String::new(),
+        headers: HashMap::new(),
+        body: format!(r#"{{"name":"golden","trace_ids":["{}"]}}"#, t1.to_hex()).into_bytes(),
+    };
+    let promote_resp = handle_request(&db, &promote_req);
+    assert_eq!(
+        promote_resp.status,
+        201,
+        "promote failed: {}",
+        String::from_utf8_lossy(&promote_resp.body)
+    );
+
+    // Contamination check must flag BOTH T1 (source) and T2 (exact prompt/output copy),
+    // must NOT falsely flag T3 (which shares only the system prompt), and reports 0 unchecked items.
+    let check_req = HttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/contamination/check".into(),
+        query: String::new(),
+        headers: HashMap::new(),
+        body: br#"{"dataset":"golden","threshold":0.01}"#.to_vec(),
+    };
+    let check_resp = handle_request(&db, &check_req);
+    assert_eq!(check_resp.status, 200);
+    let check_json = json::parse(std::str::from_utf8(&check_resp.body).unwrap()).unwrap();
+    assert_eq!(
+        check_json.get("unchecked_count").and_then(|v| v.as_i64()),
+        Some(0),
+        "resolved promoted item must not be unchecked: {check_json:?}"
+    );
+    let matched_ids: Vec<String> = check_json
+        .get("matches")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get("candidate_id").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+    assert!(
+        matched_ids.contains(&t1.to_hex()),
+        "source trace T1 must be flagged: {matched_ids:?}"
+    );
+    assert!(
+        matched_ids.contains(&t2.to_hex()),
+        "exact prompt/output copy T2 must be flagged by promoted benchmark text: {matched_ids:?}"
+    );
+    assert!(
+        !matched_ids.contains(&t3.to_hex()),
+        "clean trace T3 sharing only system prompt must not be flagged: {matched_ids:?}"
+    );
+
+    // SFT export excluding 'golden' must keep only clean T3 (excluding both T1 and T2).
+    let sft_ipc = db
+        .export_rl_to_arrow_ipc("SFT", None, Some("golden"), 0.01, &[])
+        .unwrap();
+    assert_eq!(
+        arrow_row_count(&sft_ipc),
+        1,
+        "SFT export with exclude_eval_dataset='golden' must exclude T1 and T2 and keep only T3"
+    );
+
+    // Missing promoted source trace must be reported in unchecked_items and fail closed on export.
+    let missing_tid = TraceId::new_random();
+    db.promote_traces_to_dataset("orphan_bench", &[missing_tid], "orphan")
+        .unwrap();
+    let orphan_resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/contamination/check".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"dataset":"orphan_bench","threshold":0.01}"#.to_vec(),
+        },
+    );
+    assert_eq!(orphan_resp.status, 200);
+    let orphan_json = json::parse(std::str::from_utf8(&orphan_resp.body).unwrap()).unwrap();
+    assert_eq!(
+        orphan_json.get("unchecked_count").and_then(|v| v.as_i64()),
+        Some(1),
+        "missing promoted source trace must be reported as unchecked: {orphan_json:?}"
+    );
+    let unchecked = orphan_json
+        .get("unchecked_items")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert_eq!(
+        unchecked[0].get("reason").and_then(|v| v.as_str()),
+        Some("source_trace_not_found")
+    );
+    let export_err = db.export_rl_to_arrow_ipc("SFT", None, Some("orphan_bench"), 0.01, &[]);
+    assert!(
+        export_err.is_err(),
+        "RL export must fail closed when a benchmark item cannot be checked"
+    );
+
+    // Unreadable promoted source trace DAG head must also be reported as source_trace_unreadable.
+    let bad_tid = TraceId::new_random();
+    let mut bad_span = make_turn_span(bad_tid, "bad_src", 4_000, 0, Vec::new(), "out");
+    bad_span.context_dag_head = Some(Hash256([0xEE; 32]));
+    db.ingest_span(bad_span).unwrap();
+    db.promote_traces_to_dataset("unreadable_bench", &[bad_tid], "unreadable")
+        .unwrap();
+    let bad_resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/contamination/check".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"dataset":"unreadable_bench","threshold":0.01}"#.to_vec(),
+        },
+    );
+    assert_eq!(bad_resp.status, 200);
+    let bad_json = json::parse(std::str::from_utf8(&bad_resp.body).unwrap()).unwrap();
+    assert_eq!(
+        bad_json.get("unchecked_count").and_then(|v| v.as_i64()),
+        Some(1),
+        "unreadable promoted source trace must be reported as unchecked: {bad_json:?}"
+    );
+    let bad_unchecked = bad_json
+        .get("unchecked_items")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert_eq!(
+        bad_unchecked[0].get("reason").and_then(|v| v.as_str()),
+        Some("source_trace_unreadable")
+    );
+    assert!(
+        db.export_rl_to_arrow_ipc("SFT", None, Some("unreadable_bench"), 0.01, &[])
+            .is_err()
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
