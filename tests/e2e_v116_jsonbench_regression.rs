@@ -584,3 +584,848 @@ fn test_jsonbench_many_segments_gt_workers_parity() {
     assert_eq!(db.stats().unwrap().query_cache_hits, 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn json_dotted_literal_key_vs_nested_path_flush_parity() {
+    let dir = temp_test_dir("dotted_vs_nested");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE t_dot (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(
+        "INSERT INTO t_dot VALUES \
+         (1, '{\"http\":{\"status\":200}}'), \
+         (2, '{\"http.status\":500}'), \
+         (3, '{\"a.b\":42,\"a\":{\"b\":7}}')",
+    )
+    .unwrap();
+
+    // Positive control table with only nested objects (no dotted literal keys).
+    db.query("CREATE TABLE t_nested_only (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t_nested_only VALUES (1, '{\"http\":{\"status\":200}}')")
+        .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("t_dot").unwrap();
+            db.custom_tables().flush_table("t_nested_only").unwrap();
+        }
+        let lit_cnt = db
+            .query("SELECT count() FROM t_dot WHERE payload.http.status = 500")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&lit_cnt[0][0]),
+            1,
+            "[{phase}] payload.http.status = 500 must match literal dotted key"
+        );
+
+        let extract_cnt = db
+            .query("SELECT count() FROM t_dot WHERE JSONExtractInt(payload, 'http.status') = 200")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&extract_cnt[0][0]),
+            1,
+            "[{phase}] JSONExtractInt(payload, 'http.status') = 200 must fall back to nested key"
+        );
+
+        let both_sum = db
+            .query("SELECT sum(payload.a.b) FROM t_dot WHERE id = 3")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&both_sum[0][0]),
+            42,
+            "[{phase}] literal dotted key a.b must win over nested a.b in aggregates"
+        );
+
+        let ctrl_cnt = db
+            .query("SELECT count() FROM t_nested_only WHERE payload.http.status = 200")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&ctrl_cnt[0][0]),
+            1,
+            "[{phase}] nested-only positive control"
+        );
+    }
+
+    // Level-2 vs level-3 determinism check on flushed segments:
+    // At apply level 2, prior-release behavior resolves `payload.http.status` via the nested
+    // sub-column without checking alternate dotted-literal key spellings; at level 3, the
+    // shredded fast path declines and falls back to exact dotted-literal evaluation.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        assert!(
+            db.custom_tables()
+                .resolve_json_subcol("t_dot", "payload", "http.status")
+                .is_some(),
+            "level-2 apply must keep prior-release shredded resolution for nested http.status"
+        );
+        let l2_lit = db
+            .query("SELECT count() FROM t_dot WHERE payload.http.status = 500")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&l2_lit[0][0]),
+            0,
+            "level-2 apply must preserve prior-release filter result for dotted literal key"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        assert!(
+            db.custom_tables()
+                .resolve_json_subcol("t_dot", "payload", "http.status")
+                .is_none(),
+            "level-3 apply must decline shredded subcol when dotted literal key exists"
+        );
+        let l3_lit = db
+            .query("SELECT count() FROM t_dot WHERE payload.http.status = 500")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&l3_lit[0][0]),
+            1,
+            "level-3 apply must match dotted literal key on flushed segments"
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn json_path_object_segment_not_treated_as_null_after_flush() {
+    let dir = temp_test_dir("json_obj_segment_not_null");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE t_obj (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    // Segment 1: scalar `args`.
+    db.query("INSERT INTO t_obj VALUES (1, '{\"args\":\"x\"}')")
+        .unwrap();
+    db.custom_tables().flush_table("t_obj").unwrap();
+
+    // Segment 2: object `args` plus a row truly missing `args` as positive NULL control.
+    db.query("INSERT INTO t_obj VALUES (2, '{\"args\":{\"q\":1}}'), (3, '{\"other\":9}')")
+        .unwrap();
+
+    for phase in ["before_second_flush", "after_second_flush", "after_optimize"] {
+        match phase {
+            "after_second_flush" => {
+                db.custom_tables().flush_table("t_obj").unwrap();
+            }
+            "after_optimize" => {
+                db.query("OPTIMIZE TABLE t_obj FINAL").unwrap();
+            }
+            _ => {}
+        }
+
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            2,
+            "[{phase}] count(payload.args) must include object-valued segment"
+        );
+
+        let nn = db
+            .query("SELECT count() FROM t_obj WHERE payload.args IS NOT NULL")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&nn[0][0]),
+            2,
+            "[{phase}] WHERE payload.args IS NOT NULL must include object-valued segment"
+        );
+
+        // Positive control: row 3 genuinely lacks `args` and must be counted by IS NULL.
+        let is_null = db
+            .query("SELECT count() FROM t_obj WHERE payload.args IS NULL")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&is_null[0][0]),
+            1,
+            "[{phase}] WHERE payload.args IS NULL positive control"
+        );
+
+        let gb = db
+            .query("SELECT payload.args, count() FROM t_obj GROUP BY payload.args")
+            .unwrap()
+            .rows;
+        let null_grp_cnt: i64 = gb
+            .iter()
+            .filter(|r| matches!(r[0], JsonValue::Null))
+            .map(|r| row_i64(&r[1]))
+            .sum();
+        assert_eq!(
+            null_grp_cnt, 1,
+            "[{phase}] GROUP BY payload.args must only place row 3 in NULL group, got {gb:?}"
+        );
+    }
+
+    // Level-2 vs level-3 determinism check for write-side parent Bloom hashing and read-side
+    // promoted-child guarding: flush a 2-segment table under level 2 (no parent object hash in
+    // residual Bloom) and verify level 2 preserves prior-release count=1 while level 3 recovers
+    // count=2 via promoted-child fallback.
+    db.query("CREATE TABLE t_obj_l2 (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        db.query("INSERT INTO t_obj_l2 VALUES (1, '{\"args\":\"x\"}')")
+            .unwrap();
+        db.custom_tables().flush_table("t_obj_l2").unwrap();
+        db.query("INSERT INTO t_obj_l2 VALUES (2, '{\"args\":{\"q\":1}}'), (3, '{\"other\":9}')")
+            .unwrap();
+        db.custom_tables().flush_table("t_obj_l2").unwrap();
+
+        assert!(
+            db.custom_tables()
+                .resolve_json_subcol("t_obj_l2", "payload", "args")
+                .is_some(),
+            "level-2 apply must keep prior-release shredded resolution when flushed at level 2"
+        );
+        let l2_cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&l2_cnt[0][0]),
+            1,
+            "level-2 apply must preserve prior-release count(payload.args) on level-2 segments"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        assert!(
+            db.custom_tables()
+                .resolve_json_subcol("t_obj_l2", "payload", "args")
+                .is_none(),
+            "level-3 apply must detect promoted child args.q on pre-level-3 segments"
+        );
+        let l3_cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&l3_cnt[0][0]),
+            2,
+            "level-3 apply must count both scalar and object-valued args segments"
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn json_shred_node_local_flush_compact_ndjson_and_snapshot_import_respect_shard_apply_level() {
+    let dir = temp_test_dir("json_shred_node_local_l2");
+    let db = open_db(&dir, None);
+    // Simulate a Multi-Raft node whose shard 0 is still at apply level 2, running maintenance
+    // paths OUTSIDE any `ApplyLevelScope`.
+    db.custom_tables().set_shard_apply_level(0, 2);
+
+    // 1. Node-local flush_table outside ApplyLevelScope.
+    db.query("CREATE TABLE t_obj_l2_flush (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t_obj_l2_flush VALUES (1, '{\"args\":\"x\"}')")
+        .unwrap();
+    db.custom_tables().flush_table("t_obj_l2_flush").unwrap();
+    db.query(
+        "INSERT INTO t_obj_l2_flush VALUES (2, '{\"args\":{\"q\":1}}'), (3, '{\"other\":9}')",
+    )
+    .unwrap();
+    db.custom_tables().flush_table("t_obj_l2_flush").unwrap();
+
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_flush")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            1,
+            "node-local flush on level-2 shard must preserve pre-level-3 Bloom behavior"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_flush")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            2,
+            "level-3 read must recover object-valued args on level-2 flushed segment"
+        );
+    }
+
+    // 2. Node-local compact_table outside ApplyLevelScope (time-partitioned so scalar and object
+    //    partitions remain distinct segments across compaction rewrite).
+    db.query(
+        "CREATE TABLE t_obj_l2_cmp (id Int64, ts DateTime, payload JSON) \
+         ENGINE = MergeTree PARTITION BY toStartOfHour(ts) ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO t_obj_l2_cmp VALUES (1, 0, '{\"args\":\"x\"}')")
+        .unwrap();
+    db.custom_tables().flush_table("t_obj_l2_cmp").unwrap();
+    db.query("INSERT INTO t_obj_l2_cmp VALUES (2, 3600, '{\"args\":{\"q\":1}}')")
+        .unwrap();
+    db.custom_tables().flush_table("t_obj_l2_cmp").unwrap();
+    db.query("INSERT INTO t_obj_l2_cmp VALUES (3, 3600, '{\"other\":9}')")
+        .unwrap();
+    db.custom_tables().flush_table("t_obj_l2_cmp").unwrap();
+    db.custom_tables().compact_table("t_obj_l2_cmp").unwrap();
+
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_cmp")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            1,
+            "node-local compact_table on level-2 shard must preserve pre-level-3 Bloom behavior"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_cmp")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            2,
+            "level-3 read must count both partitions after level-2 compaction"
+        );
+    }
+
+    // 3. Node-local ingest_ndjson_json_column_no_wal outside ApplyLevelScope.
+    db.query("CREATE TABLE t_obj_l2_ndjson (payload JSON) ENGINE = MergeTree")
+        .unwrap();
+    let s1: [&[u8]; 1] = [br#"{"args":"x"}"#];
+    let s2: [&[u8]; 2] = [br#"{"args":{"q":1}}"#, br#"{"other":9}"#];
+    db.ingest_ndjson_json_column_no_wal("t_obj_l2_ndjson", "payload", &s1)
+        .unwrap();
+    db.ingest_ndjson_json_column_no_wal("t_obj_l2_ndjson", "payload", &s2)
+        .unwrap();
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_ndjson")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            1,
+            "node-local NDJSON ingest on level-2 shard must preserve pre-level-3 Bloom behavior"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2_ndjson")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            2,
+            "level-3 read must count both segments after level-2 NDJSON ingest"
+        );
+    }
+
+    // 4. Node-local import_snapshot_chunk_bytes into a level-2 store outside ApplyLevelScope:
+    //    import one chunk with scalar `args` and a second chunk with object `args`.
+    let dir_imp = temp_test_dir("json_shred_node_local_l2_imp");
+    let db_imp = open_db(&dir_imp, None);
+    db_imp.custom_tables().set_shard_apply_level(0, 2);
+
+    let mut exported_chunks: Vec<String> = Vec::new();
+    db.custom_tables()
+        .stream_snapshot_chunks_at_level(64 * 1024, 2, |chunk| {
+            exported_chunks.push(chunk);
+            Ok(())
+        })
+        .unwrap();
+    let reset_chunk = exported_chunks
+        .iter()
+        .find(|c| c.contains(r#""reset":true"#))
+        .expect("reset chunk")
+        .clone();
+    db_imp
+        .custom_tables()
+        .import_snapshot_chunk_bytes(reset_chunk.as_bytes())
+        .unwrap();
+    let chunk_scalar = r#"{"v":2,"table":"t_obj_l2_flush","rows":[{"write_seq":1,"data":{"id":1,"payload":{"args":"x"}}}]}"#;
+    let chunk_object = r#"{"v":2,"table":"t_obj_l2_flush","rows":[{"write_seq":2,"data":{"id":2,"payload":{"args":{"q":1}}}},{"write_seq":3,"data":{"id":3,"payload":{"other":9}}}]}"#;
+    db_imp
+        .custom_tables()
+        .import_snapshot_chunk_bytes(chunk_scalar.as_bytes())
+        .unwrap();
+    db_imp
+        .custom_tables()
+        .import_snapshot_chunk_bytes(chunk_object.as_bytes())
+        .unwrap();
+
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let cnt = db_imp
+            .query("SELECT count(payload.args) FROM t_obj_l2_flush")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            1,
+            "import_snapshot_chunk_bytes on level-2 shard must preserve pre-level-3 Bloom behavior"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let cnt = db_imp
+            .query("SELECT count(payload.args) FROM t_obj_l2_flush")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&cnt[0][0]),
+            2,
+            "level-3 read must recover object-valued args after level-2 snapshot chunk import"
+        );
+    }
+
+    drop(db_imp);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir_imp);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn jshred_wide_table_keeps_fast_path_via_dotted_key_meta() {
+    let dir = temp_test_dir("wide_dotted_meta");
+    let db = open_db(&dir, None);
+
+    // 1. AST-flushed wide JSON table with 400 distinct residual keys (saturates 256-bit residual
+    //    Bloom filter) and zero literal dotted keys: nested promoted path `a.b` MUST keep its
+    //    shredded sub-column fast path!
+    db.query("CREATE TABLE j_wide_clean (id Int64, data JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    let mut rows = Vec::with_capacity(400);
+    for i in 0..400i64 {
+        let mut obj = BTreeMap::new();
+        let mut inner = BTreeMap::new();
+        inner.insert("b".to_string(), JsonValue::Int(i + 1));
+        obj.insert("a".to_string(), JsonValue::Object(inner));
+        obj.insert(format!("extra_field_{i}"), JsonValue::Int(i));
+        let mut row = CustomRow::new();
+        row.insert("id".into(), JsonValue::Int(i));
+        row.insert("data".into(), JsonValue::Object(obj));
+        rows.push(row);
+    }
+    db.custom_tables().insert_rows("j_wide_clean", rows).unwrap();
+    db.custom_tables().flush_table("j_wide_clean").unwrap();
+
+    let resolved = db
+        .custom_tables()
+        .resolve_json_subcol("j_wide_clean", "data", "a.b");
+    assert!(
+        resolved.is_some(),
+        "wide JSON table with 400 distinct non-dotted keys must retain shredded fast path for a.b"
+    );
+    let sum_res = db
+        .query("SELECT sum(data.a.b) FROM j_wide_clean")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&sum_res[0][0]), 400 * 401 / 2);
+
+    // 2. Streaming NDJSON-ingested wide JSON table with 400 distinct residual keys + 1 unrelated
+    //    literal dotted key ("x.y"): `a.b` STILL retains its shredded fast path via dotted_bloom!
+    db.query("CREATE TABLE j_wide_ndjson (data JSON) ENGINE = MergeTree ORDER BY ()")
+        .unwrap();
+    let ndjson_owned: Vec<String> = (0..400)
+        .map(|i| {
+            if i == 0 {
+                format!(r#"{{"a":{{"b":{}}},"x.y":1,"k_{i}":{i}}}"#, i + 1)
+            } else {
+                format!(r#"{{"a":{{"b":{}}},"k_{i}":{i}}}"#, i + 1)
+            }
+        })
+        .collect();
+    let ndjson_refs: Vec<&[u8]> = ndjson_owned.iter().map(|s| s.as_bytes()).collect();
+    db.custom_tables()
+        .ingest_ndjson_json_column_no_wal("j_wide_ndjson", "data", &ndjson_refs)
+        .unwrap();
+    let resolved_nd = db
+        .custom_tables()
+        .resolve_json_subcol("j_wide_ndjson", "data", "a.b");
+    assert!(
+        resolved_nd.is_some(),
+        "NDJSON wide table with unrelated dotted key x.y must retain fast path for a.b"
+    );
+    let sum_nd = db
+        .query("SELECT sum(data.a.b) FROM j_wide_ndjson")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&sum_nd[0][0]), 400 * 401 / 2);
+
+    // 3. Soundness check: when a conflicting literal dotted key "a.b" IS present in residual,
+    //    resolve_json_subcol MUST decline so results match row evaluation!
+    db.query("CREATE TABLE j_wide_conflict (data JSON) ENGINE = MergeTree ORDER BY ()")
+        .unwrap();
+    let conflict_owned: Vec<String> = (0..400)
+        .map(|i| {
+            if i == 0 {
+                r#"{"a.b":1000,"k_0":0}"#.to_string()
+            } else {
+                format!(r#"{{"a":{{"b":1}},"k_{i}":{i}}}"#)
+            }
+        })
+        .collect();
+    let conflict_refs: Vec<&[u8]> = conflict_owned.iter().map(|s| s.as_bytes()).collect();
+    db.custom_tables()
+        .ingest_ndjson_json_column_no_wal("j_wide_conflict", "data", &conflict_refs)
+        .unwrap();
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("j_wide_conflict", "data", "a.b")
+            .is_none(),
+        "conflicting literal dotted key a.b in residual must decline shredded fast path"
+    );
+    let sum_conf = db
+        .query("SELECT sum(data.a.b) FROM j_wide_conflict")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&sum_conf[0][0]), 1000 + 399);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jshred_legacy_v1132_files_keep_fast_path_and_detect_conflicts_across_reopen() {
+    let dir = temp_test_dir("legacy_v1132_dotted_cache");
+
+    // 1. Write legacy pre-level-3 segments (no __jshred_flags: directory entry) covering:
+    //    - AST flush with 500 flat non-dotted keys + promoted `a.b`
+    //    - AST flush with 500 flat non-dotted keys + promoted `a.b` + conflicting literal `"a.b"`
+    //    - NDJSON ingest with 500 flat dotted keys + promoted literal `"http.status_code"`
+    {
+        let db = open_db(&dir, None);
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+
+        db.query("CREATE TABLE leg_flat_clean (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let mut rows = Vec::with_capacity(500);
+        for i in 0..500i64 {
+            let mut obj = BTreeMap::new();
+            let mut inner = BTreeMap::new();
+            inner.insert("b".to_string(), JsonValue::Int(i + 1));
+            obj.insert("a".to_string(), JsonValue::Object(inner));
+            obj.insert(format!("flat_k_{i}"), JsonValue::Int(i));
+            let mut row = CustomRow::new();
+            row.insert("id".into(), JsonValue::Int(i));
+            row.insert("payload".into(), JsonValue::Object(obj));
+            rows.push(row);
+        }
+        db.custom_tables().insert_rows("leg_flat_clean", rows).unwrap();
+        db.custom_tables().flush_table("leg_flat_clean").unwrap();
+
+        db.query("CREATE TABLE leg_flat_conflict (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let mut crows = Vec::with_capacity(500);
+        for i in 0..500i64 {
+            let mut obj = BTreeMap::new();
+            if i == 0 {
+                obj.insert("a.b".to_string(), JsonValue::Int(10_000));
+            } else {
+                let mut inner = BTreeMap::new();
+                inner.insert("b".to_string(), JsonValue::Int(1));
+                obj.insert("a".to_string(), JsonValue::Object(inner));
+            }
+            obj.insert(format!("flat_k_{i}"), JsonValue::Int(i));
+            let mut row = CustomRow::new();
+            row.insert("id".into(), JsonValue::Int(i));
+            row.insert("payload".into(), JsonValue::Object(obj));
+            crows.push(row);
+        }
+        db.custom_tables()
+            .insert_rows("leg_flat_conflict", crows)
+            .unwrap();
+        db.custom_tables().flush_table("leg_flat_conflict").unwrap();
+
+        db.query("CREATE TABLE leg_ndjson_dotted (payload JSON) ENGINE = MergeTree ORDER BY ()")
+            .unwrap();
+        let nd_owned: Vec<String> = (0..500)
+            .map(|i| {
+                let status = if i % 5 == 0 { 200 } else { 404 };
+                format!(r#"{{"http.status_code":{status},"attr.{i}":{i}}}"#)
+            })
+            .collect();
+        let nd_refs: Vec<&[u8]> = nd_owned.iter().map(|s| s.as_bytes()).collect();
+        db.custom_tables()
+            .ingest_ndjson_json_column_no_wal("leg_ndjson_dotted", "payload", &nd_refs)
+            .unwrap();
+    }
+
+    // Verify the legacy .ctseg files on disk really lack `__jshred_flags:` (exact v1.13.2 layout).
+    for tbl in ["leg_flat_clean", "leg_flat_conflict", "leg_ndjson_dotted"] {
+        let tbl_dir = dir.join("custom_tables").join(tbl);
+        let mut saw_ctseg = false;
+        for ent in fs::read_dir(&tbl_dir).unwrap().flatten() {
+            if ent.path().extension().and_then(|s| s.to_str()) == Some("ctseg") {
+                saw_ctseg = true;
+                let bytes = fs::read(ent.path()).unwrap();
+                assert!(
+                    bytes.windows(b"__jshred_meta:".len()).any(|w| w == b"__jshred_meta:"),
+                    "{tbl} legacy segment must contain __jshred_meta:"
+                );
+                assert!(
+                    !bytes.windows(b"__jshred_flags:".len()).any(|w| w == b"__jshred_flags:"),
+                    "{tbl} legacy segment must NOT contain __jshred_flags:"
+                );
+            }
+        }
+        assert!(saw_ctseg, "{tbl} must have flushed .ctseg file");
+    }
+
+    // 2. Reopen at level 3 / standalone and verify:
+    //    (a) legacy file without dotted keys retains the shredded fast path on repeated queries,
+    //    (b) legacy file with a conflicting literal dotted key declines and returns exact sum,
+    //    (c) legacy NDJSON file with 500 flat dotted keys retains fast path for JSONExtractInt.
+    let db = open_db(&dir, None);
+    for pass in 0..2 {
+        assert!(
+            db.custom_tables()
+                .resolve_json_subcol("leg_flat_clean", "payload", "a.b")
+                .is_some(),
+            "pass {pass}: legacy 500-key file without dotted keys must retain fast path"
+        );
+        let sum_clean = db
+            .query("SELECT sum(payload.a.b) FROM leg_flat_clean")
+            .unwrap()
+            .rows;
+        assert_eq!(row_i64(&sum_clean[0][0]), 500 * 501 / 2);
+
+        assert!(
+            db.custom_tables()
+                .resolve_json_subcol("leg_flat_conflict", "payload", "a.b")
+                .is_none(),
+            "pass {pass}: legacy file with conflicting literal dotted key a.b must decline fast path"
+        );
+        let sum_conf = db
+            .query("SELECT sum(payload.a.b) FROM leg_flat_conflict")
+            .unwrap()
+            .rows;
+        assert_eq!(row_i64(&sum_conf[0][0]), 10_000 + 499);
+
+        let escaped_http =
+            trajectdb::storage::custom_tables::escape_jshred_key_seg("http.status_code");
+        assert!(
+            db.custom_tables()
+                .resolve_json_subcol("leg_ndjson_dotted", "payload", &escaped_http)
+                .is_some(),
+            "pass {pass}: legacy 500-dotted-key NDJSON file must retain fast path for JSONExtractInt"
+        );
+        let cnt_http = db
+            .query("SELECT count() FROM leg_ndjson_dotted WHERE JSONExtractInt(payload, 'http.status_code') = 200")
+            .unwrap()
+            .rows;
+        assert_eq!(row_i64(&cnt_http[0][0]), 100);
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jshred_dynamic_path_bloom_keeps_fast_path_for_http_status_code_and_hundreds_of_dotted_keys() {
+    let dir = temp_test_dir("dynamic_bloom_dotted_and_http");
+    let db = open_db(&dir, None);
+    let escaped_http =
+        trajectdb::storage::custom_tables::escape_jshred_key_seg("http.status_code").into_owned();
+
+    // 1. New file with literal `"http.status_code"` + 600 distinct nested residual keys
+    //    (saturates 256-bit residual Bloom, exercises dynamically-sized nested_bloom).
+    db.query("CREATE TABLE new_http_nested (payload JSON) ENGINE = MergeTree ORDER BY ()")
+        .unwrap();
+    let http_nested: Vec<String> = (0..600)
+        .map(|i| {
+            let code = if i % 4 == 0 { 200 } else { 503 };
+            format!(r#"{{"http.status_code":{code},"meta":{{"field_{i}":{i}}}}}"#)
+        })
+        .collect();
+    let http_nested_refs: Vec<&[u8]> = http_nested.iter().map(|s| s.as_bytes()).collect();
+    db.custom_tables()
+        .ingest_ndjson_json_column_no_wal("new_http_nested", "payload", &http_nested_refs)
+        .unwrap();
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("new_http_nested", "payload", &escaped_http)
+            .is_some(),
+        "JSONExtractInt(payload, 'http.status_code') must stay on fast path in new files with 600 nested keys"
+    );
+    let cnt = db
+        .query("SELECT count() FROM new_http_nested WHERE JSONExtractInt(payload, 'http.status_code') = 200")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&cnt[0][0]), 150);
+
+    // 2. Soundness: same 600 nested keys + 1 row holding conflicting nested `{"http":{"status_code":200}}`
+    //    in residual MUST decline fast path so JSONExtractInt fallback includes that row!
+    db.query("CREATE TABLE new_http_nested_conflict (payload JSON) ENGINE = MergeTree ORDER BY ()")
+        .unwrap();
+    let http_conf: Vec<String> = (0..600)
+        .map(|i| {
+            if i == 0 {
+                r#"{"http":{"status_code":200},"meta":{"field_0":0}}"#.to_string()
+            } else {
+                let code = if i % 4 == 0 { 200 } else { 503 };
+                format!(r#"{{"http.status_code":{code},"meta":{{"field_{i}":{i}}}}}"#)
+            }
+        })
+        .collect();
+    let http_conf_refs: Vec<&[u8]> = http_conf.iter().map(|s| s.as_bytes()).collect();
+    db.custom_tables()
+        .ingest_ndjson_json_column_no_wal("new_http_nested_conflict", "payload", &http_conf_refs)
+        .unwrap();
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("new_http_nested_conflict", "payload", &escaped_http)
+            .is_none(),
+        "conflicting nested http.status_code in residual must decline fast path"
+    );
+    let cnt_conf = db
+        .query("SELECT count() FROM new_http_nested_conflict WHERE JSONExtractInt(payload, 'http.status_code') = 200")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&cnt_conf[0][0]), 150);
+
+    // 3. New file with 600 distinct dotted keys (`"attr.0".."attr.599"`) + promoted nested `a.b`
+    //    + promoted literal `"http.status_code"`, via BOTH AST flush and streaming NDJSON ingest!
+    db.query("CREATE TABLE new_600_dotted_ast (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    let mut ast_rows = Vec::with_capacity(600);
+    for i in 0..600i64 {
+        let mut obj = BTreeMap::new();
+        let mut inner = BTreeMap::new();
+        inner.insert("b".to_string(), JsonValue::Int(i + 1));
+        obj.insert("a".to_string(), JsonValue::Object(inner));
+        obj.insert(
+            "http.status_code".to_string(),
+            JsonValue::Int(if i % 3 == 0 { 200 } else { 404 }),
+        );
+        obj.insert(format!("attr.{i}"), JsonValue::Int(i));
+        let mut row = CustomRow::new();
+        row.insert("id".into(), JsonValue::Int(i));
+        row.insert("payload".into(), JsonValue::Object(obj));
+        ast_rows.push(row);
+    }
+    db.custom_tables()
+        .insert_rows("new_600_dotted_ast", ast_rows)
+        .unwrap();
+    db.custom_tables().flush_table("new_600_dotted_ast").unwrap();
+
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("new_600_dotted_ast", "payload", "a.b")
+            .is_some(),
+        "AST-flushed table with 600 dotted keys must retain fast path for nested a.b"
+    );
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("new_600_dotted_ast", "payload", &escaped_http)
+            .is_some(),
+        "AST-flushed table with 600 dotted keys must retain fast path for JSONExtractInt http.status_code"
+    );
+    let sum_ab = db
+        .query("SELECT sum(payload.a.b) FROM new_600_dotted_ast")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&sum_ab[0][0]), 600 * 601 / 2);
+    let cnt_200 = db
+        .query("SELECT count() FROM new_600_dotted_ast WHERE JSONExtractInt(payload, 'http.status_code') = 200")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&cnt_200[0][0]), 200);
+
+    // 4. Streaming NDJSON table with 600 dotted keys + sparse second segment with 600 OTHER dotted
+    //    keys and NO `http.status_code` -> fast path must hold across sparse multi-segment tables!
+    db.query("CREATE TABLE new_600_dotted_ndjson (payload JSON) ENGINE = MergeTree ORDER BY ()")
+        .unwrap();
+    let seg1: Vec<String> = (0..600)
+        .map(|i| format!(r#"{{"a":{{"b":{}}},"http.status_code":200,"attr.{i}":{i}}}"#, i + 1))
+        .collect();
+    let seg1_refs: Vec<&[u8]> = seg1.iter().map(|s| s.as_bytes()).collect();
+    let seg2: Vec<String> = (600..1200)
+        .map(|i| format!(r#"{{"a":{{"b":{}}},"other.{i}":{i}}}"#, i + 1))
+        .collect();
+    let seg2_refs: Vec<&[u8]> = seg2.iter().map(|s| s.as_bytes()).collect();
+    db.custom_tables()
+        .ingest_ndjson_json_column_no_wal("new_600_dotted_ndjson", "payload", &seg1_refs)
+        .unwrap();
+    db.custom_tables()
+        .ingest_ndjson_json_column_no_wal("new_600_dotted_ndjson", "payload", &seg2_refs)
+        .unwrap();
+
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("new_600_dotted_ndjson", "payload", "a.b")
+            .is_some(),
+        "multi-segment NDJSON table with 600 dotted keys per segment must retain fast path for a.b"
+    );
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("new_600_dotted_ndjson", "payload", &escaped_http)
+            .is_some(),
+        "sparse multi-segment table with 600 dotted keys per segment must retain fast path for http.status_code"
+    );
+    let cnt_sparse = db
+        .query("SELECT count() FROM new_600_dotted_ndjson WHERE JSONExtractInt(payload, 'http.status_code') = 200")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&cnt_sparse[0][0]), 600);
+
+    // 5. Soundness with 600 dotted keys + 1 row holding conflicting literal `"a.b": 9999` in residual.
+    db.query("CREATE TABLE new_600_dotted_conflict (payload JSON) ENGINE = MergeTree ORDER BY ()")
+        .unwrap();
+    let conf_600: Vec<String> = (0..600)
+        .map(|i| {
+            if i == 0 {
+                r#"{"a.b":9999,"attr.0":0}"#.to_string()
+            } else {
+                format!(r#"{{"a":{{"b":1}},"attr.{i}":{i}}}"#)
+            }
+        })
+        .collect();
+    let conf_600_refs: Vec<&[u8]> = conf_600.iter().map(|s| s.as_bytes()).collect();
+    db.custom_tables()
+        .ingest_ndjson_json_column_no_wal("new_600_dotted_conflict", "payload", &conf_600_refs)
+        .unwrap();
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("new_600_dotted_conflict", "payload", "a.b")
+            .is_none(),
+        "600-dotted-key table with conflicting literal a.b must decline fast path"
+    );
+    let sum_c600 = db
+        .query("SELECT sum(payload.a.b) FROM new_600_dotted_conflict")
+        .unwrap()
+        .rows;
+    assert_eq!(row_i64(&sum_c600[0][0]), 9999 + 599);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
