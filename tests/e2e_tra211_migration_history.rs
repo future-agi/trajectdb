@@ -511,8 +511,12 @@ fn single_shard_multiraft_readonly_diff_detect_discover_skip_raft_log() {
         "read-only DIFF TRAJECTORIES must not commit an entry to the Raft log"
     );
 
-    // Read-only DETECT and DISCOVER statements must also execute without entering the Raft log.
-    for sql in ["DETECT AGENT_LOOPS", "DISCOVER CAUSAL_FORKS LIMIT 5"] {
+    // Read-only DETECT, DISCOVER, and USE statements must also execute without entering the Raft log.
+    for sql in [
+        "DETECT AGENT_LOOPS",
+        "DISCOVER CAUSAL_FORKS LIMIT 5",
+        "USE default",
+    ] {
         let payload = format!(r#"{{"query":"{sql}"}}"#);
         let (st, body) = http_post_json(&coord_addr, "/api/v1/query", &payload)
             .unwrap_or_else(|| panic!("{sql} failed"));
@@ -521,6 +525,24 @@ fn single_shard_multiraft_readonly_diff_detect_discover_skip_raft_log() {
             max_commit_index(),
             initial_idx,
             "read-only '{sql}' must not advance Raft commit_index"
+        );
+    }
+
+    // Stateless HTTP session-control statements (BEGIN / SET ROLE) must also stay off the Raft
+    // write log and preserve their SQLSTATE 0A000 error from the read path.
+    for sql in ["BEGIN", "SET ROLE NONE"] {
+        let payload = format!(r#"{{"query":"{sql}"}}"#);
+        let (st, body) = http_post_json(&coord_addr, "/api/v1/query", &payload)
+            .unwrap_or_else(|| panic!("{sql} failed"));
+        assert_eq!(st, 400, "{sql}: {body}");
+        assert!(
+            body.contains("0A000"),
+            "expected SQLSTATE 0A000 for '{sql}', got: {body}"
+        );
+        assert_eq!(
+            max_commit_index(),
+            initial_idx,
+            "session-control '{sql}' must not advance Raft commit_index"
         );
     }
 

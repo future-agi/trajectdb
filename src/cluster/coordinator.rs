@@ -7281,18 +7281,7 @@ fn fwd_hdrs_is_read_only(fwd_hdrs: &[(String, String)]) -> bool {
 }
 
 fn is_sql_readonly_statement(stmt: &crate::query::ast::Statement) -> bool {
-    use crate::query::ast::Statement;
-    !matches!(
-        stmt,
-        Statement::BeginTx { .. }
-            | Statement::CommitTx { .. }
-            | Statement::RollbackTx { .. }
-            | Statement::Savepoint { .. }
-            | Statement::ReleaseSavepoint { .. }
-            | Statement::RollbackToSavepoint { .. }
-            | Statement::SetRole { .. }
-            | Statement::UseDatabase { .. }
-    ) && crate::query::executor::is_read_only_sql_stmt(stmt)
+    crate::query::executor::is_read_only_sql_stmt(stmt)
 }
 
 /// Fail-closed SQL write classifier: returns `true` unless the statement cleanly parses as a
