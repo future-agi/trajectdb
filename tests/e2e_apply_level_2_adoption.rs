@@ -127,6 +127,35 @@ fn commit_ddl(nodes: &[Option<Arc<MultiRaftClusterNode>>], sql: &str) -> u64 {
     }
 }
 
+/// Propose `sql` and wait for it to commit on the leader, returning `(log_index, apply_outcome)`
+/// even when the replicated statement records a deterministic apply error.
+fn commit_ddl_expect_outcome(
+    nodes: &[Option<Arc<MultiRaftClusterNode>>],
+    sql: &str,
+) -> (u64, trajectdb::error::Result<()>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (leader_idx, _) = wait_for_leader(nodes, Duration::from_secs(6));
+        let group = nodes[leader_idx]
+            .as_ref()
+            .expect("leader present")
+            .shard_group(0)
+            .expect("shard 0 group");
+        match group.propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.to_string(), None), None) {
+            Ok(Ok((idx, term, n))) => {
+                let res = group
+                    .wait_for_commit(idx, term, n, Duration::from_secs(5))
+                    .map(|_| ());
+                return (idx, res);
+            }
+            Ok(Err(_)) | Err(_) => {
+                assert!(Instant::now() < deadline, "failed to propose DDL: {sql}");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    }
+}
+
 fn wait_all_applied(
     nodes: &[Option<Arc<MultiRaftClusterNode>>],
     target_idx: u64,
@@ -192,7 +221,7 @@ fn query_shifted(db: &TrajectDb, table: &str, id: i64) -> String {
 /// across a full restart.
 #[test]
 fn e2e_all_voters_upgraded_cluster_adopts_apply_level_2_and_persists_across_restart() {
-    assert_eq!(APPLY_LEVEL_MAX, 2);
+    assert_eq!(APPLY_LEVEL_MAX, 3);
     let dir = make_temp_dir("all_upgraded");
     let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
 
@@ -503,6 +532,260 @@ fn e2e_level_1_replica_halts_cleanly_on_level_2_entries_and_recovers_on_upgrade(
         .rows;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0].as_i64(), Some(42));
+
+    for n in nodes.drain(..).flatten() {
+        n.stop();
+    }
+    dbs.clear();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Rolling upgrade from `v1.13.2` (`apply_level_max_override = Some(2)`) to the current build
+/// (`APPLY_LEVEL_MAX = 3`):
+/// - A 3-node cluster running `v1.13.2` adopts level 2.
+/// - Upgrading 2 of 3 nodes to level 3 keeps the shard at apply level 2 while the 3rd voter still
+///   advertises level 2, and all 3 replicas agree identically on:
+///   1) incremental MV `attributes['k']` encoding & custom-table map lookups (`LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK`),
+///   2) `*Merge` combinator checks on stored MV and inline `__ch_state__` states (`LEVEL_MERGE_COMBINATOR_CHECK`),
+///   3) pre-projection `LIMIT`/`OFFSET` slicing in replicated SQL DML (`LEVEL_PRE_PROJECTION_LIMIT`).
+/// - Upgrading the 3rd voter automatically adopts level 3 across all 3 replicas, activating all
+///   three level-3 behaviors identically on every replica.
+#[test]
+fn e2e_mixed_version_level2_to_level3_rolling_upgrade_zero_divergence() {
+    assert_eq!(APPLY_LEVEL_MAX, 3);
+    let dir = make_temp_dir("mixed_l2_to_l3");
+    let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+
+    // Phase 1: Start all 3 nodes as simulated v1.13.2 replicas (`apply_level_max_override = Some(2)`)
+    // and let the cluster adopt apply level 2.
+    let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+    let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+    for &(id, ref addr) in &addrs {
+        let (node, db) = spawn_replica(&dir, id, addr, &addrs, Some(2), false);
+        nodes.push(Some(node));
+        dbs.push(Some(db));
+    }
+    wait_all_apply_level(&nodes, 2, Duration::from_secs(10));
+
+    // Seed tables and a baseline MV with sumState while all nodes are at level 2.
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE l23_ev (id Int64, s String) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(
+        &nodes,
+        "INSERT INTO l23_ev VALUES (1, '2026-01-01 00:00:00'), (2, 'not_a_ts')",
+    );
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE l23_dst (id Int64, hit Int64) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(&nodes, "INSERT INTO l23_dst VALUES (1, 0)");
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE l23_sm (grp String, v Float64) ENGINE = MergeTree ORDER BY grp",
+    );
+    commit_ddl(&nodes, "INSERT INTO l23_sm VALUES ('g', 10.0), ('g', 30.0)");
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE l23_merge_out (id Int64, val Float64) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(
+        &nodes,
+        "INSERT INTO l23_merge_out VALUES (1, -1.0), (2, -1.0), (3, -1.0), (4, -1.0)",
+    );
+    commit_ddl(
+        &nodes,
+        "CREATE MATERIALIZED VIEW l23_sum_mv ENGINE = AggregatingMergeTree() ORDER BY grp AS \
+         SELECT grp, sumState(v) AS s FROM l23_sm GROUP BY grp",
+    );
+    let seed_idx = commit_ddl(
+        &nodes,
+        "INSERT INTO l23_sm VALUES ('g', 20.0)",
+    );
+    wait_all_applied(&nodes, seed_idx, Duration::from_secs(10));
+
+    // Phase 2: Rolling-upgrade nodes 1 & 2 to level 3 while node 3 remains at level 2.
+    for idx in 0..2 {
+        if let Some(n) = nodes[idx].take() {
+            n.stop();
+        }
+        dbs[idx] = None;
+        let (id, ref addr) = addrs[idx];
+        let (n_up, db_up) = spawn_replica(&dir, id, addr, &addrs, None, false);
+        nodes[idx] = Some(n_up);
+        dbs[idx] = Some(db_up);
+    }
+    let _ = wait_for_leader(&nodes, Duration::from_secs(8));
+    std::thread::sleep(Duration::from_millis(350));
+
+    // Cluster MUST remain at apply level 2 while node 3 still advertises apply_level_max = 2.
+    for (i, n) in nodes.iter().flatten().enumerate() {
+        let st = n.shard_status(0).expect("status");
+        assert_eq!(st.apply_level, 2, "mixed 2/3 cluster node {i} must stay at level 2");
+    }
+
+    // 2a. MV attributes['cost'] at level 2: leader + follower MUST build identical level-2 defs
+    //     (bare `cost` / `status`, NOT `attr:cost` / `attr:status`).
+    let mv_l2_idx = commit_ddl(
+        &nodes,
+        "CREATE MATERIALIZED VIEW l23_attr_mv_l2 ENGINE = AggregatingMergeTree() ORDER BY model AS \
+         SELECT model, sumState(attributes['cost']) AS s FROM spans WHERE attributes['status'] = 'ok' GROUP BY model",
+    );
+    wait_all_applied(&nodes, mv_l2_idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let def = db
+            .mv_catalog()
+            .get_mv("l23_attr_mv_l2")
+            .unwrap()
+            .expect("l23_attr_mv_l2 must exist on every replica");
+        assert_eq!(
+            def.aggregates[0].expr, "cost",
+            "node {i}: level-2 MV must keep v1.13.2 bare attribute expression"
+        );
+        assert!(
+            matches!(
+                def.where_filter.as_ref(),
+                Some(trajectdb::storage::materialized_views::MvFilter::Equals { field, .. })
+                if field == "status"
+            ),
+            "node {i}: level-2 MV WHERE must keep v1.13.2 bare field name, got {:?}",
+            def.where_filter
+        );
+    }
+
+    // 2b. Mismatched `*Merge` (both MV `avgMerge(sumState)` and inline `sumMerge(avgState)`) at
+    //     level 2 MUST skip level-3 validation and update identical rows on all 3 replicas.
+    let mv_mismatch_idx = commit_ddl(
+        &nodes,
+        "UPDATE l23_merge_out SET val = (SELECT avgMerge(s) FROM l23_sum_mv GROUP BY grp LIMIT 1) WHERE id = 1",
+    );
+    let inline_mismatch_idx = commit_ddl(
+        &nodes,
+        "UPDATE l23_merge_out SET val = (SELECT sumMerge(st) FROM (SELECT grp, avgState(v) AS st FROM l23_sm GROUP BY grp) GROUP BY grp LIMIT 1) WHERE id = 2",
+    );
+    wait_all_applied(&nodes, inline_mismatch_idx.max(mv_mismatch_idx), Duration::from_secs(10));
+    let expected_l2_merge = dbs[0]
+        .as_ref()
+        .unwrap()
+        .query("SELECT id, val FROM l23_merge_out ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(expected_l2_merge.len(), 4);
+    assert!(
+        expected_l2_merge[0][1].as_f64() != Some(-1.0)
+            && expected_l2_merge[1][1].as_f64() != Some(-1.0),
+        "both level-2 *Merge DMLs must update rows identically, got {expected_l2_merge:?}"
+    );
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let rows = db
+            .query("SELECT id, val FROM l23_merge_out ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(rows, expected_l2_merge, "node {i} diverged on level-2 *Merge DML");
+    }
+
+    // 2c. Pre-projection `LIMIT 1` over unpushable WHERE with failing row 2 at level 2 MUST still
+    //     project row 2 (matching v1.13.2) and fail identically, leaving `l23_dst.hit == 0` on all 3!
+    let (lim_l2_idx, lim_l2_res) = commit_ddl_expect_outcome(
+        &nodes,
+        "UPDATE l23_dst SET hit = 1 WHERE (SELECT CAST(s AS DateTime) FROM l23_ev WHERE id + 0 < 10 ORDER BY id LIMIT 1) IS NOT NULL",
+    );
+    assert!(
+        lim_l2_res.is_err(),
+        "level-2 replicated LIMIT 1 must fail on row 2's invalid DateTime cast"
+    );
+    wait_all_applied(&nodes, lim_l2_idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let rows = db.query("SELECT hit FROM l23_dst ORDER BY id").unwrap().rows;
+        assert_eq!(
+            rows,
+            vec![vec![JsonValue::Int(0)]],
+            "node {i}: level-2 replicated LIMIT 1 must keep v1.13.2 post-projection semantics"
+        );
+    }
+
+    // Phase 3: Upgrade node 3 to level 3 -> cluster automatically adopts apply level 3!
+    if let Some(n3) = nodes[2].take() {
+        n3.stop();
+    }
+    dbs[2] = None;
+    let (n3_up, db3_up) = spawn_replica(&dir, 3, &addrs[2].1, &addrs, None, false);
+    nodes[2] = Some(n3_up);
+    dbs[2] = Some(db3_up);
+    wait_all_apply_level(&nodes, 3, Duration::from_secs(10));
+
+    // 3a. At level 3, MV `attributes['cost']` and `attributes['http-code']` encode explicit `attr:`.
+    let mv_l3_idx = commit_ddl(
+        &nodes,
+        "CREATE MATERIALIZED VIEW l23_attr_mv_l3 ENGINE = AggregatingMergeTree() ORDER BY model AS \
+         SELECT model, sumState(attributes['cost']) AS s FROM spans WHERE attributes['http-code'] = '502' GROUP BY model",
+    );
+    wait_all_applied(&nodes, mv_l3_idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let def = db
+            .mv_catalog()
+            .get_mv("l23_attr_mv_l3")
+            .unwrap()
+            .expect("l23_attr_mv_l3 must exist on every replica");
+        assert_eq!(
+            def.aggregates[0].expr, "attr:cost",
+            "node {i}: level-3 MV must encode attr:cost"
+        );
+        assert!(
+            matches!(
+                def.where_filter.as_ref(),
+                Some(trajectdb::storage::materialized_views::MvFilter::Equals { field, .. })
+                if field == "attr:http-code"
+            ),
+            "node {i}: level-3 MV WHERE must encode attr:http-code, got {:?}",
+            def.where_filter
+        );
+    }
+
+    // 3b. At level 3, mismatched `*Merge` (MV + inline) MUST be rejected identically (rows 3 & 4 unchanged).
+    let (mv_l3_bad, mv_l3_res) = commit_ddl_expect_outcome(
+        &nodes,
+        "UPDATE l23_merge_out SET val = (SELECT avgMerge(s) FROM l23_sum_mv GROUP BY grp LIMIT 1) WHERE id = 3",
+    );
+    assert!(
+        mv_l3_res.is_err(),
+        "level-3 replicated MV avgMerge(sumState) must return InvalidArgument"
+    );
+    let (inline_l3_bad, inline_l3_res) = commit_ddl_expect_outcome(
+        &nodes,
+        "UPDATE l23_merge_out SET val = (SELECT sumMerge(st) FROM (SELECT grp, avgState(v) AS st FROM l23_sm GROUP BY grp) GROUP BY grp LIMIT 1) WHERE id = 4",
+    );
+    assert!(
+        inline_l3_res.is_err(),
+        "level-3 replicated inline sumMerge(avgState) must return InvalidArgument"
+    );
+    wait_all_applied(&nodes, inline_l3_bad.max(mv_l3_bad), Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let rows = db
+            .query("SELECT id, val FROM l23_merge_out ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows, expected_l2_merge,
+            "node {i}: level-3 replicated *Merge mismatches must leave rows 3 & 4 untouched"
+        );
+    }
+
+    // 3c. At level 3, pre-projection `LIMIT 1` skips failing row 2 and updates `hit = 1` on all 3 nodes!
+    let lim_l3_idx = commit_ddl(
+        &nodes,
+        "UPDATE l23_dst SET hit = 1 WHERE (SELECT CAST(s AS DateTime) FROM l23_ev WHERE id + 0 < 10 ORDER BY id LIMIT 1) IS NOT NULL",
+    );
+    wait_all_applied(&nodes, lim_l3_idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let rows = db.query("SELECT hit FROM l23_dst ORDER BY id").unwrap().rows;
+        assert_eq!(
+            rows,
+            vec![vec![JsonValue::Int(1)]],
+            "node {i}: level-3 replicated LIMIT 1 must pre-slice before projection"
+        );
+    }
 
     for n in nodes.drain(..).flatten() {
         n.stop();

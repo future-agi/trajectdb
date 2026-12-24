@@ -27931,11 +27931,38 @@ impl MvStateAcc {
     }
 
     fn validate_for_merge(&self, merge_fn: &str) -> std::result::Result<(), String> {
-        if let MvStateAcc::Mv(st) = self {
-            st.validate_merge_combinator(merge_fn)
-                .map_err(|e| e.to_string())?;
+        match self {
+            MvStateAcc::Mv(st) => st
+                .validate_merge_combinator(merge_fn)
+                .map_err(|e| e.to_string()),
+            MvStateAcc::ChAvg { .. } => {
+                crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                    "avg", merge_fn,
+                )
+                .map_err(|e| e.to_string())
+            }
+            MvStateAcc::ChUniq { .. } => {
+                crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                    "uniqSet", merge_fn,
+                )
+                .map_err(|e| e.to_string())
+            }
+            MvStateAcc::ChArgExtreme { want_max, .. } => {
+                let kind = if *want_max { "argMax" } else { "argMin" };
+                crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                    kind, merge_fn,
+                )
+                .map_err(|e| e.to_string())
+            }
+            MvStateAcc::ChQuantileVals(_) => {
+                crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                    "quantileVals",
+                    merge_fn,
+                )
+                .map_err(|e| e.to_string())
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn from_json(v: &JsonValue) -> Self {

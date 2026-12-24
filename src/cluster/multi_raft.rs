@@ -59139,11 +59139,11 @@ mod tests {
         assert!(leader_init.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader_init.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader_init, adopt_idx);
-        assert_eq!(leader_init.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader_init.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader_init.status().unwrap().active_features.is_empty());
         drop(leader_init);
 
-        // 2. Reopen the leader with `preserve_downgrade = true` after level-2 adoption: level 2
+        // 2. Reopen the leader with `preserve_downgrade = true` after level adoption: adopted level
         // remains durable while `non_finite_float_v1` cannot activate.
         let leader = {
             let mut cfg = ShardRaftConfig::new(
@@ -59169,7 +59169,7 @@ mod tests {
         commit_through(&leader, noop_idx2);
         leader.record_peer_supported_ops(2, full_caps.clone());
         leader.record_peer_supported_ops(3, full_caps);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader.status().unwrap().active_features.is_empty());
 
         // 3. Write +inf, -inf, and NaN via both level-2 `ExecuteDdl` and level-2 SQL
@@ -59212,7 +59212,7 @@ mod tests {
         assert!(ins_http_idx > ins_ddl_idx && ins_ddl_idx > ddl_idx);
         commit_through(&leader, ins_http_idx);
 
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(
             leader.status().unwrap().active_features.is_empty(),
             "non_finite_float_v1 must remain inactive under preserve_downgrade"
@@ -59283,8 +59283,8 @@ mod tests {
             let chunk_json = stream_chunk_json(&bytes);
             assert_eq!(
                 chunk_json.get(APPLY_LEVEL_LOG_KEY).and_then(JsonValue::as_u64),
-                Some(u64::from(LEVEL_NON_NULLABLE_FLOAT_CHECKS)),
-                "stream chunk {seq} must carry apply_level=2"
+                Some(u64::from(APPLY_LEVEL_MAX)),
+                "stream chunk {seq} must carry apply_level={APPLY_LEVEL_MAX}"
             );
             assert!(
                 chunk_json
@@ -59309,7 +59309,7 @@ mod tests {
                 "stream chunk {seq} install must succeed"
             );
         }
-        assert_eq!(follower_stream.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(follower_stream.apply_level(), APPLY_LEVEL_MAX);
         assert!(follower_stream.status().unwrap().active_features.is_empty());
         assert_custom_rows("follower_stream", &follower_stream_db);
 
@@ -59940,11 +59940,11 @@ mod tests {
         assert!(leader_init.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader_init.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader_init, adopt_idx);
-        assert_eq!(leader_init.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader_init.apply_level(), APPLY_LEVEL_MAX);
         drop(leader_init);
 
-        // 2. Reopen leader at level 2 with preserve_downgrade=true so `non_finite_float_v1`
-        // stays inactive while apply_level == 2.
+        // 2. Reopen leader with preserve_downgrade=true so `non_finite_float_v1`
+        // stays inactive while apply_level >= 2.
         let leader = {
             let mut cfg = ShardRaftConfig::new(
                 0,
@@ -59969,7 +59969,7 @@ mod tests {
         commit_through(&leader, noop_idx2);
         leader.record_peer_supported_ops(2, full_caps.clone());
         leader.record_peer_supported_ops(3, full_caps);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader.status().unwrap().active_features.is_empty());
 
         // 3. Create a span MV with `WHERE latency_ms > 1e400` (+inf) and a custom-table MV with
@@ -60554,7 +60554,7 @@ mod tests {
     fn multiraft_level1_to_level2_non_finite_mv_upgrade_without_restart_matches_restarted_replica()
     {
         use crate::cluster::apply_level::{
-            APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
+            APPLY_LEVEL_MAX, APPLY_LEVEL_MIN,
         };
         use crate::storage::materialized_views::MvFilter;
 
@@ -60672,7 +60672,7 @@ mod tests {
         assert!(leader.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader, adopt_idx);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
 
         // Also create a brand-new level-2 MV (`mv_l2_def`, including a `*If` condition) and a
         // brand-new level-2 overflow group (`'h'`) to prove post-adoption level-2 non-finite
@@ -60860,7 +60860,7 @@ mod tests {
             .unwrap();
         assert!(ae_l2.success);
         follower_a_reopened.apply_committed().unwrap();
-        assert_eq!(follower_a_reopened.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(follower_a_reopened.apply_level(), APPLY_LEVEL_MAX);
 
         // 4a. Finite level-2 write into level-1-overflowed group `'g'`: 0.0 + 42.5 = 42.5 on ALL 3!
         let (g_fin_idx, _, _) = leader
@@ -62116,7 +62116,7 @@ mod tests {
         use crate::cluster::apply_level::{
             encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
         };
-        assert_eq!(APPLY_LEVEL_MAX, 2);
+        assert_eq!(APPLY_LEVEL_MAX, 3);
         let dir = temp_dir("apply_level_2_voter_gated");
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
         let mut peers = HashMap::new();
@@ -63359,7 +63359,7 @@ mod tests {
         //    source table does not exist must return PermissionDenied (403) to a non-owner rather
         //    than leaking the missing source table name via NotFound (404).
         assert!(group.maybe_propose_apply_level_adoption().unwrap());
-        assert_eq!(group.apply_level(), 2);
+        assert_eq!(group.apply_level(), crate::cluster::apply_level::APPLY_LEVEL_MAX);
 
         group.db.query("CREATE ROLE owner_role").unwrap();
         group.db.query("GRANT ALL ON * TO owner_role").unwrap();
@@ -77167,5 +77167,77 @@ mod routed_replication_tests {
             drop(db_reopen);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A committed level-2 custom-table `payload->'env'` incremental MV entry proposed by a
+    /// `v1.13.2` leader applies identically on both a level-2 replica (`apply_level_max_override =
+    /// Some(2)`) and a level-3 replica (`APPLY_LEVEL_MAX = 3`), whereas a level-3 entry and direct
+    /// SQL reject it.
+    #[test]
+    fn level2_custom_table_map_lookup_mv_entry_replays_identically_on_level2_and_level3_replicas() {
+        let dir = temp_dir("l2_ct_map_mv_parity");
+        let make_replica = |name: &str, max_override: Option<u32>| {
+            let db =
+                Arc::new(TrajectDb::open(DbConfig::new(dir.join(format!("db_{name}")))).unwrap());
+            db.query("CREATE TABLE ct_m (id Int64, payload String) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join(format!("raft_{name}")),
+                Arc::clone(&db),
+            );
+            cfg.apply_level_max_override = max_override;
+            let grp = ShardRaftGroup::open(cfg).unwrap();
+            (grp, db)
+        };
+
+        let (grp_l2, db_l2) = make_replica("l2", Some(2));
+        let (grp_l3, db_l3) = make_replica("l3", None);
+
+        let ct_mv_sql = "CREATE MATERIALIZED VIEW mv_ct_map ENGINE = AggregatingMergeTree() ORDER BY env AS \
+                         SELECT payload->'env' AS env, countState() AS c FROM ct_m GROUP BY payload->'env'";
+        let cmd = MultiRaftCmd::execute_ddl(0, ct_mv_sql.into(), None);
+
+        // Entry stamped at level 2 (from a v1.13.2 leader): BOTH level-2 and level-3 replicas accept it!
+        let l2_entry = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: cmd.to_log_bytes(2),
+        };
+        let out_l2 = grp_l2.apply_single_entry(&l2_entry, false).unwrap();
+        let out_l3 = grp_l3.apply_single_entry(&l2_entry, false).unwrap();
+        assert!(
+            out_l2.apply_error.is_none(),
+            "level-2 replica: {:?}",
+            out_l2.apply_error
+        );
+        assert!(
+            out_l3.apply_error.is_none(),
+            "level-3 replica: {:?}",
+            out_l3.apply_error
+        );
+        assert!(db_l2.mv_catalog().get_mv("mv_ct_map").unwrap().is_some());
+        assert!(db_l3.mv_catalog().get_mv("mv_ct_map").unwrap().is_some());
+
+        // Same DDL stamped at level 3 on the level-3 replica: rejected deterministically!
+        let ct_mv_sql_l3 = "CREATE MATERIALIZED VIEW mv_ct_map_l3 ENGINE = AggregatingMergeTree() ORDER BY env AS \
+                            SELECT payload->'env' AS env, countState() AS c FROM ct_m GROUP BY payload->'env'";
+        let l3_entry = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(0, ct_mv_sql_l3.into(), None).to_log_bytes(3),
+        };
+        let out_l3_strict = grp_l3.apply_single_entry(&l3_entry, false).unwrap();
+        assert!(
+            out_l3_strict.apply_error.is_some(),
+            "level-3 entry must reject custom-table map lookup in MV GROUP BY"
+        );
+        assert!(db_l3.mv_catalog().get_mv("mv_ct_map_l3").unwrap().is_none());
+
+        drop((grp_l2, grp_l3, db_l2, db_l3));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

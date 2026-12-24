@@ -23770,6 +23770,11 @@ fn is_mv_span_attributes_column(col: &str) -> bool {
 }
 
 fn mv_eval_col_name(expr: &Expr, source_table: &MvSourceTable) -> String {
+    if crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK,
+    ) {
+        return mv_expr_col_name(expr);
+    }
     match expr {
         Expr::JsonExtract { column, path, .. }
             if *source_table == MvSourceTable::Spans && is_mv_span_attributes_column(column) =>
@@ -24642,7 +24647,15 @@ fn mv_operand_unsupported(expr: &Expr, source_table: &MvSourceTable) -> Option<S
         }
         Expr::JsonExtract { column, path, .. } => {
             let clean = path.trim().trim_start_matches("$.");
-            if *source_table == MvSourceTable::Spans
+            if crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK,
+            ) {
+                if mv_expr_is_column_lookup(clean) {
+                    None
+                } else {
+                    Some(format!("attribute key '{path}'"))
+                }
+            } else if *source_table == MvSourceTable::Spans
                 && is_mv_span_attributes_column(column)
                 && !clean.is_empty()
             {
@@ -24691,17 +24704,23 @@ fn mv_group_key_unsupported(expr: &Expr, source_table: &MvSourceTable) -> Option
             mv_operand_unsupported(&args[0], source_table)
         }
         Expr::JsonExtract { column, path, .. } => {
-            let clean = path.trim().trim_start_matches("$.");
-            if *source_table == MvSourceTable::Spans
-                && is_mv_span_attributes_column(column)
-                && !clean.is_empty()
-            {
+            if crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK,
+            ) {
                 None
             } else {
-                Some(format!(
-                    "map lookup '{}' on column '{column}'",
-                    expr_to_sql(expr)
-                ))
+                let clean = path.trim().trim_start_matches("$.");
+                if *source_table == MvSourceTable::Spans
+                    && is_mv_span_attributes_column(column)
+                    && !clean.is_empty()
+                {
+                    None
+                } else {
+                    Some(format!(
+                        "map lookup '{}' on column '{column}'",
+                        expr_to_sql(expr)
+                    ))
+                }
             }
         }
         Expr::Column(_) => mv_operand_unsupported(expr, source_table),
@@ -50173,18 +50192,22 @@ fn finish_select_with_scratch(
 
     let mut pre_sliced_limit = false;
     let mut pre_ordered = false;
-    let mut default_cols = default_cols;
-    if !has_agg
+    let mut wildcard_sample: Option<RowMap> = None;
+    if !crate::cluster::apply_level::legacy_pre_projection_limit_active()
+        && !has_agg
         && !has_window
         && !stmt.distinct
         && stmt.limit_by.is_none()
         && let Some(limit) = stmt.limit
     {
-        if default_cols.is_empty() && !filtered.is_empty() {
-            default_cols = filtered[0].keys().cloned().collect();
-        }
+        let has_wildcard = stmt.projections.iter().any(is_select_wildcard_item);
+        let would_empty_nonempty =
+            !filtered.is_empty() && (limit == 0 || stmt.offset >= filtered.len());
         if stmt.order_by.is_empty() {
-            if stmt.offset >= filtered.len() {
+            if has_wildcard && would_empty_nonempty {
+                wildcard_sample = filtered.first().cloned();
+            }
+            if stmt.offset >= filtered.len() || limit == 0 {
                 filtered.clear();
             } else {
                 filtered = filtered.into_iter().skip(stmt.offset).take(limit).collect();
@@ -50193,6 +50216,9 @@ fn finish_select_with_scratch(
         } else if !vector_distance_order(&stmt)
             && order_by_uses_only_source_columns(&stmt, &default_cols, &filtered)
         {
+            if has_wildcard && would_empty_nonempty {
+                wildcard_sample = filtered.first().cloned();
+            }
             let dummy: Vec<ProjectedRow> = filtered
                 .into_iter()
                 .map(|src| (Vec::new(), RowMap::new(), src))
@@ -50344,6 +50370,7 @@ fn finish_select_with_scratch(
                 &stmt,
                 &default_cols,
                 filtered,
+                wildcard_sample.as_ref(),
                 ctx,
                 qctx,
                 source_scratch,
@@ -50517,24 +50544,34 @@ fn order_by_uses_only_source_columns(
 ) -> bool {
     let mut non_identity_aliases: HashSet<String> = HashSet::new();
     for item in &stmt.projections {
-        if let SelectItem::Expr {
-            expr,
-            alias: Some(al),
-        } = item
-        {
-            let is_identity = matches!(
-                expr,
-                Expr::Column(c) if c.rsplit('.').next().unwrap_or(c).eq_ignore_ascii_case(al)
-            );
-            if !is_identity {
-                non_identity_aliases.insert(al.to_ascii_lowercase());
+        if let SelectItem::Expr { expr, alias } = item {
+            if let Some(al) = alias {
+                let is_identity = matches!(
+                    expr,
+                    Expr::Column(c) if if stmt.joins.is_empty() {
+                        c.rsplit('.').next().unwrap_or(c).eq_ignore_ascii_case(al)
+                    } else {
+                        c.eq_ignore_ascii_case(al)
+                    }
+                );
+                if !is_identity {
+                    non_identity_aliases.insert(al.to_ascii_lowercase());
+                }
+            } else if !stmt.joins.is_empty()
+                && let Expr::Column(c) = expr
+                && let Some((_, bare)) = c.rsplit_once('.')
+            {
+                non_identity_aliases.insert(bare.to_ascii_lowercase());
             }
         }
     }
     let is_source_col = |name: &str| -> bool {
+        let name_low = name.to_ascii_lowercase();
         let bare = name.rsplit('.').next().unwrap_or(name);
         let low = bare.to_ascii_lowercase();
-        if non_identity_aliases.contains(&low) {
+        if non_identity_aliases.contains(&name_low)
+            || (!name.contains('.') && non_identity_aliases.contains(&low))
+        {
             return false;
         }
         default_cols.iter().any(|c| c.eq_ignore_ascii_case(bare))
@@ -65694,6 +65731,7 @@ fn execute_projection_with_source(
         stmt,
         default_cols,
         rows,
+        None,
         ctx,
         qctx,
         None,
@@ -65866,6 +65904,7 @@ fn execute_projection_with_source_scratch(
     stmt: &SelectStmt,
     default_cols: &[String],
     rows: Vec<RowMap>,
+    wildcard_sample: Option<&RowMap>,
     ctx: &EvalContext,
     qctx: Option<&QueryExecutionContext>,
     mut source_scratch: Option<&mut QueryScratch<'_>>,
@@ -65876,6 +65915,14 @@ fn execute_projection_with_source_scratch(
         Pairs(Vec<(String, String, bool)>),
         Expr(&'a Expr, String, bool, bool),
     }
+
+    let schema_rows: &[RowMap] = if !rows.is_empty() {
+        &rows
+    } else if let Some(sample) = wildcard_sample {
+        std::slice::from_ref(sample)
+    } else {
+        &rows
+    };
 
     let mut columns = Vec::new();
     let mut plan: Vec<ProjPlan<'_>> = Vec::with_capacity(stmt.projections.len());
@@ -65895,7 +65942,7 @@ fn execute_projection_with_source_scratch(
                 expr: Expr::Column(c),
                 alias: None,
             } if c.ends_with(".*") => {
-                let pairs = expand_wildcard_columns(default_cols, &rows, c, &[]);
+                let pairs = expand_wildcard_columns(default_cols, schema_rows, c, &[]);
                 let mut added = Vec::new();
                 for (out_name, lookup_key) in pairs {
                     if !columns.contains(&out_name) {
@@ -65920,7 +65967,7 @@ fn execute_projection_with_source_scratch(
                         _ => None,
                     })
                     .collect();
-                let pairs = expand_wildcard_columns(default_cols, &rows, target, &excluded);
+                let pairs = expand_wildcard_columns(default_cols, schema_rows, target, &excluded);
                 let mut added = Vec::new();
                 for (out_name, lookup_key) in pairs {
                     if !columns.contains(&out_name) {
@@ -71622,7 +71669,9 @@ fn eval_agg_expr(
                     }
                     if !states.is_empty() {
                         let merged = merge_states(&states)?;
-                        merged.validate_merge_combinator(&merge_fn)?;
+                        if !crate::cluster::apply_level::legacy_merge_combinator_check_active() {
+                            merged.validate_merge_combinator(&merge_fn)?;
+                        }
                         let mut m = BTreeMap::new();
                         m.insert("__tdb_mv_state__".into(), merged.to_json());
                         return Ok(JsonValue::Object(m));
@@ -71634,6 +71683,22 @@ fn eval_agg_expr(
                 if cell_vals.iter().any(|v| {
                     matches!(v, JsonValue::Object(m) if m.contains_key("__ch_state__"))
                 }) {
+                    if !crate::cluster::apply_level::legacy_merge_combinator_check_active() {
+                        for v in &cell_vals {
+                            if let JsonValue::Object(m) = v
+                                && let Some(kind_v) = m.get("__ch_state__")
+                            {
+                                let Some(kind) = kind_v.as_str() else {
+                                    return Err(DbError::InvalidArgument(
+                                        "invalid inline aggregate state kind".into(),
+                                    ));
+                                };
+                                crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                                    kind, &merge_fn,
+                                )?;
+                            }
+                        }
+                    }
                     match merge_fn.as_str() {
                         "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE"
                         | "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" => {
@@ -71910,7 +71975,9 @@ fn eval_agg_expr(
                     }
                     if !states.is_empty() {
                         let merged = merge_states(&states)?;
-                        merged.validate_merge_combinator(name)?;
+                        if !crate::cluster::apply_level::legacy_merge_combinator_check_active() {
+                            merged.validate_merge_combinator(name)?;
+                        }
                         if is_quantile_merge
                             && eff_args.len() >= 2
                             && let AggregateState::Quantile(ref qs) = merged
@@ -71968,6 +72035,22 @@ fn eval_agg_expr(
                     if cell_vals.iter().any(|v| {
                         matches!(v, JsonValue::Object(m) if m.contains_key("__ch_state__"))
                     }) {
+                        if !crate::cluster::apply_level::legacy_merge_combinator_check_active() {
+                            for v in &cell_vals {
+                                if let JsonValue::Object(m) = v
+                                    && let Some(kind_v) = m.get("__ch_state__")
+                                {
+                                    let Some(kind) = kind_v.as_str() else {
+                                        return Err(DbError::InvalidArgument(
+                                            "invalid inline aggregate state kind".into(),
+                                        ));
+                                    };
+                                    crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                                        kind, name,
+                                    )?;
+                                }
+                            }
+                        }
                         match name.as_str() {
                             "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE"
                             | "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" => {
@@ -147406,6 +147489,130 @@ mod tests {
                 "[{phase}] LIMIT 2 must still evaluate row 2 and fail on invalid timestamp"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_join_qualified_column_alias_order_by_and_wildcard_offset_limit() {
+        let dir = test_temp_dir("join_alias_order_and_wildcard_offset");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.query("CREATE TABLE ja (id Int64, val Int64, a_only String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE jb (id Int64, val Int64, b_only String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        // Order `ja.val` opposite to `jb.val` so sorting by `ja.val` vs `jb.val` returns different rows!
+        db.query("INSERT INTO ja VALUES (1, 100, 'a1'), (2, 10, 'a2')")
+            .unwrap();
+        db.query("INSERT INTO jb VALUES (1, 5, 'b1'), (2, 50, 'b2')")
+            .unwrap();
+
+        // 1. Explicit alias `b.val AS val ... ORDER BY val LIMIT 1` MUST sort by `b.val` (row id=1, val=5),
+        //    NOT by left-table `a.val` (row id=2, val=50).
+        let aliased = db
+            .query("SELECT b.val AS val, a.id FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY val LIMIT 1")
+            .unwrap();
+        assert_eq!(aliased.rows.len(), 1);
+        assert_eq!(aliased.rows[0][0].as_i64(), Some(5));
+        assert_eq!(aliased.rows[0][1].as_i64(), Some(1));
+
+        // 2. Unaliased `b.val ... ORDER BY val LIMIT 1` MUST also sort by `b.val` (row id=1, val=5).
+        let unaliased = db
+            .query("SELECT b.val, a.id FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY val LIMIT 1")
+            .unwrap();
+        assert_eq!(unaliased.rows.len(), 1);
+        assert_eq!(unaliased.rows[0][0].as_i64(), Some(5));
+        assert_eq!(unaliased.rows[0][1].as_i64(), Some(1));
+
+        // 3. `SELECT b.* FROM a JOIN b ... OFFSET 10 LIMIT 1` and `LIMIT 0` must preserve clean
+        //    column discovery matching the non-empty `OFFSET 0 LIMIT 1` query without leaking
+        //    qualified (`a.id`, `b.id`) or internal keys into `columns`.
+        let non_empty = db
+            .query("SELECT b.* FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY a.id LIMIT 1")
+            .unwrap();
+        let past_end = db
+            .query("SELECT b.* FROM ja AS a JOIN jb AS b ON a.id = b.id OFFSET 10 LIMIT 1")
+            .unwrap();
+        let past_end_ord = db
+            .query("SELECT b.* FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY a.id OFFSET 10 LIMIT 1")
+            .unwrap();
+        let zero_lim = db
+            .query("SELECT b.* FROM ja AS a JOIN jb AS b ON a.id = b.id LIMIT 0")
+            .unwrap();
+        assert_eq!(past_end.rows.len(), 0);
+        assert_eq!(past_end_ord.rows.len(), 0);
+        assert_eq!(zero_lim.rows.len(), 0);
+        assert_eq!(past_end.columns, non_empty.columns);
+        assert_eq!(past_end_ord.columns, non_empty.columns);
+        assert_eq!(zero_lim.columns, non_empty.columns);
+        for col in &past_end.columns {
+            assert!(
+                !col.contains('.') && !col.starts_with("__"),
+                "wildcard column discovery must not leak qualified/internal keys: {:?}",
+                past_end.columns
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_inline_ch_state_merge_combinator_validation_and_apply_level_gate() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_MERGE_COMBINATOR_CHECK};
+
+        let dir = test_temp_dir("inline_ch_state_merge_check");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE sm (grp String, k Int64, v Float64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query("INSERT INTO sm VALUES ('g', 1, 10.0), ('g', 2, 30.0)")
+            .unwrap();
+
+        // Direct queries MUST reject mismatched `*Merge` over inline `*State` objects!
+        for bad_sql in [
+            "SELECT grp, sumMerge(st) FROM (SELECT grp, avgState(v) AS st FROM sm GROUP BY grp) GROUP BY grp",
+            "SELECT grp, uniqMerge(st) FROM (SELECT grp, avgState(v) AS st FROM sm GROUP BY grp) GROUP BY grp",
+            "SELECT grp, avgMerge(st) FROM (SELECT grp, uniqState(k) AS st FROM sm GROUP BY grp) GROUP BY grp",
+            "SELECT grp, argMaxMerge(st) FROM (SELECT grp, argMinState(v, k) AS st FROM sm GROUP BY grp) GROUP BY grp",
+            "SELECT grp, avgMerge(st) FROM (SELECT grp, quantileState(0.5)(v) AS st FROM sm GROUP BY grp) GROUP BY grp",
+        ] {
+            let err = db
+                .query(bad_sql)
+                .expect_err(&format!("direct query must reject mismatched inline state: {bad_sql}"));
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "expected InvalidArgument for `{bad_sql}`, got {err:?}"
+            );
+        }
+
+        // Valid matching inline `*State` -> `*Merge` continues to succeed.
+        let ok = db
+            .query("SELECT grp, avgMerge(st) FROM (SELECT grp, avgState(v) AS st FROM sm GROUP BY grp) GROUP BY grp")
+            .unwrap();
+        assert_eq!(ok.rows.len(), 1);
+        assert_eq!(ok.rows[0][1].as_f64(), Some(20.0));
+
+        // During replicated apply below LEVEL_MERGE_COMBINATOR_CHECK (level 2), mismatched inline
+        // `*Merge` skips the new check for rolling-upgrade parity; at level 3 it rejects!
+        let mismatch_sql = "SELECT grp, sumMerge(st) FROM (SELECT grp, avgState(v) AS st FROM sm GROUP BY grp) GROUP BY grp";
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_MERGE_COMBINATOR_CHECK - 1);
+            let res = db.query_as_role_replicated_apply(mismatch_sql, None);
+            assert!(
+                res.is_ok(),
+                "level-2 replicated apply must preserve pre-level-3 inline *Merge behavior, got {res:?}"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_MERGE_COMBINATOR_CHECK);
+            let res = db.query_as_role_replicated_apply(mismatch_sql, None);
+            assert!(
+                matches!(res, Err(DbError::InvalidArgument(_))),
+                "level-3 replicated apply must reject mismatched inline *Merge, got {res:?}"
+            );
+        });
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

@@ -774,6 +774,9 @@ fn mv_expr_reads_cost_usd_depth(raw: &str, depth: usize) -> bool {
         return false;
     }
     let s = strip_outer_parens(raw.trim());
+    if s.strip_prefix("attr:").is_some() {
+        return false;
+    }
     if s.is_empty()
         || is_single_quoted_literal(s)
         || s.eq_ignore_ascii_case("null")
@@ -927,6 +930,12 @@ fn collect_mv_expr_input_refs_depth(raw: &str, depth: usize, refs: &mut MvStatic
         return;
     }
     let s = strip_outer_parens(raw.trim());
+    if let Some(attr_key) = s.strip_prefix("attr:") {
+        if !attr_key.is_empty() {
+            refs.attributes.insert(attr_key.to_string());
+        }
+        return;
+    }
     if s.is_empty()
         || is_single_quoted_literal(s)
         || s.eq_ignore_ascii_case("null")
@@ -5764,6 +5773,10 @@ impl LoadedMv {
             let mut root = BTreeMap::new();
             root.insert("mv".into(), JsonValue::String(self.def.name.clone()));
             root.insert(
+                "def_fingerprint".into(),
+                JsonValue::String(self.def.state_fingerprint()),
+            );
+            root.insert(
                 "checkpoint_wal_seq".into(),
                 JsonValue::Int(self.wal_seq as i64),
             );
@@ -6504,9 +6517,20 @@ impl MaterializedViewCatalog {
                             &state_path,
                             &format!("MV '{}' snapshot: {err}", loaded.def.name),
                         );
-                        if loaded.def.source_table == MvSourceTable::Spans {
-                            loaded.mark_state_incomplete();
+                        if wal_path.exists() {
+                            quarantine_corrupt_file(
+                                &wal_path,
+                                &format!(
+                                    "MV '{}' WAL invalidated by corrupt snapshot: {err}",
+                                    loaded.def.name
+                                ),
+                            );
                         }
+                        let def_keep = loaded.def.clone();
+                        loaded = LoadedMv::new(def_keep);
+                        loaded.coverage_valid = false;
+                        loaded.state_corrupt = true;
+                        quarantined_on_open = true;
                     }
                 }
             }
@@ -6535,8 +6559,18 @@ impl MaterializedViewCatalog {
                             &wal_path,
                             &format!("MV '{}' WAL: {err}", loaded.def.name),
                         );
-                        if loaded.def.source_table == MvSourceTable::Spans {
-                            loaded.mark_state_incomplete();
+                        loaded.mark_state_incomplete();
+                        if !read_only {
+                            let bytes =
+                                loaded.encode_state_with_runs(&loaded.seen_store.runs, false);
+                            let disk_bytes = if let Some(kr) = active_kr {
+                                kr.encrypt(&mv_state_aad(&loaded.def.name), &bytes)?
+                            } else {
+                                bytes
+                            };
+                            atomic_write_bytes(&state_path, &disk_bytes)?;
+                            init_mv_wal_file(&wal_path)?;
+                            loaded.upgrade_snapshot = false;
                         }
                     }
                 }
@@ -11193,11 +11227,54 @@ pub fn parse_interval_secs(raw: &str) -> Option<u64> {
     }
 }
 
+/// Verify that a `*Merge` aggregate combinator name matches an inline `__ch_state__` kind.
+pub fn validate_ch_state_merge_combinator(state_kind: &str, merge_fn_upper: &str) -> Result<()> {
+    let matches = matches!(
+        (state_kind, merge_fn_upper),
+        (
+            "argMax",
+            "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE" | "ARGMAXMERGEIF",
+        ) | (
+            "argMin",
+            "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" | "ARGMINMERGEIF",
+        ) | (
+            "uniqSet",
+            "UNIQMERGE"
+                | "UNIQIFMERGE"
+                | "UNIQMERGEIF"
+                | "UNIQEXACTMERGE"
+                | "UNIQEXACTIFMERGE"
+                | "UNIQEXACTMERGEIF",
+        ) | ("avg", "AVGMERGE" | "AVGIFMERGE" | "AVGMERGEIF")
+            | (
+                "quantileVals",
+                "QUANTILEMERGE"
+                    | "QUANTILESMERGE"
+                    | "QUANTILETDIGESTMERGE"
+                    | "QUANTILESTDIGESTMERGE"
+                    | "QUANTILEEXACTMERGE"
+                    | "QUANTILESEXACTMERGE"
+                    | "QUANTILEIFMERGE"
+                    | "QUANTILEEXACTIFMERGE"
+                    | "QUANTILEMERGEIF",
+            )
+    );
+    if !matches {
+        return Err(DbError::InvalidArgument(format!(
+            "aggregate function '{merge_fn_upper}' is incompatible with '{state_kind}' inline aggregate state"
+        )));
+    }
+    Ok(())
+}
+
 /// `true` when `eval_mv_expr` reads `name` as a lookup of the column or span attribute named
 /// exactly `name`, not as a literal, a function call or `+`/`-`/`*`/`/` arithmetic. CREATE
 /// MATERIALIZED VIEW refuses other names in group keys and aggregate arguments (TRA-276).
 pub fn mv_expr_is_column_lookup(name: &str) -> bool {
-    if let Some(attr_key) = name.strip_prefix("attr:") {
+    if !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_MV_ATTR_PREFIX_AND_MAP_CHECK,
+    ) && let Some(attr_key) = name.strip_prefix("attr:")
+    {
         return !attr_key.is_empty();
     }
     !name.is_empty()
@@ -13061,5 +13138,501 @@ mod tests {
                 "expected Unsupported for `{bad}`, got {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn attr_prefix_static_input_refs_and_cost_detection_avoid_arithmetic_splitting() {
+        assert!(!mv_expr_reads_cost_usd("attr:x-cost_usd"));
+        assert!(!mv_expr_reads_cost_usd("attr:cost_usd"));
+        assert!(!mv_expr_reads_cost_usd("attr:cost"));
+        assert!(!mv_expr_reads_cost_usd("attr:http-code"));
+        assert!(mv_expr_reads_cost_usd("cost_usd"));
+        assert!(mv_expr_reads_cost_usd("cost_usd + attr:x-cost_usd"));
+
+        let mut refs = MvStaticInputRefs::default();
+        collect_mv_expr_input_refs_depth("attr:http-code", 0, &mut refs);
+        collect_mv_expr_input_refs_depth("attr:x-cost_usd", 0, &mut refs);
+        assert!(refs.attributes.contains("http-code"));
+        assert!(refs.attributes.contains("x-cost_usd"));
+        assert!(
+            refs.columns.is_empty(),
+            "attr:-prefixed keys must not be split into columns: {refs:?}"
+        );
+        assert!(!refs.has_dynamic_attribute_read);
+
+        let def = MaterializedViewDef::new(
+            "mv_attr_hyphen_refs",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            Some(MvFilter::Equals {
+                field: "attr:http-code".into(),
+                value: "502".into(),
+            }),
+            vec![MvAggregateSpec::new(
+                "s",
+                MvAggregateFunc::Sum,
+                "attr:x-cost_usd",
+            )],
+        );
+        assert!(
+            !def.reads_cost_usd(),
+            "MV reading only attr:x-cost_usd must not be flagged as reading built-in cost_usd"
+        );
+        let mv_refs = def.static_non_cost_input_refs();
+        assert!(mv_refs.attributes.contains("http-code"));
+        assert!(mv_refs.attributes.contains("x-cost_usd"));
+        assert!(mv_refs.columns.contains("model"));
+        assert!(!mv_refs.columns.contains("code"));
+        assert!(!mv_refs.columns.contains("cost_usd"));
+    }
+
+    #[test]
+    fn non_finite_mv_state_persists_def_fingerprint_and_rejects_mismatch() {
+        let def_v1 = MaterializedViewDef::new(
+            "mv_nf_fp",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            None,
+            vec![MvAggregateSpec::new("s", MvAggregateFunc::Sum, "cost_usd")],
+        );
+        let mut loaded = LoadedMv::new(def_v1.clone());
+        let mut touched_g = HashSet::new();
+        let mut touched_s = Vec::new();
+        for sid_byte in [0x32u8, 0x33u8] {
+            let span = Span {
+                trace_id: TraceId([0x31; 16]),
+                span_id: SpanId([sid_byte; 8]),
+                model: "gpt-4".into(),
+                cost_usd: 1e308,
+                ..Default::default()
+            };
+            loaded.ingest_span_tracked(
+                &span,
+                &HashMap::new(),
+                &mut touched_g,
+                &mut touched_s,
+                false,
+            );
+        }
+        assert!(
+            loaded.needs_tagged_non_finite_state_encoding(),
+            "infinite sum state must trigger tagged non-finite state encoding branch"
+        );
+        let bin = loaded.encode_state_with_runs(&[], false);
+
+        // Matching definition loads cleanly with +inf preserved.
+        let mut ok_loaded = LoadedMv::new(def_v1.clone());
+        ok_loaded.load_state_bin(&bin).unwrap();
+        let rows = ok_loaded.query_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].values.get("s").and_then(|v| v.as_f64()),
+            Some(f64::INFINITY)
+        );
+
+        // Changed definition (different WHERE filter -> different fingerprint) MUST reject.
+        let def_v2 = MaterializedViewDef::new(
+            "mv_nf_fp",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            Some(MvFilter::Equals {
+                field: "model".into(),
+                value: "gpt-4".into(),
+            }),
+            vec![MvAggregateSpec::new("s", MvAggregateFunc::Sum, "cost_usd")],
+        );
+        assert_ne!(def_v1.state_fingerprint(), def_v2.state_fingerprint());
+        let mut mismatch_loaded = LoadedMv::new(def_v2);
+        let err = mismatch_loaded
+            .load_state_bin(&bin)
+            .expect_err("non-finite MV state must reject mismatched definition fingerprint");
+        assert!(
+            matches!(err, DbError::Corruption(_)),
+            "expected Corruption on fingerprint mismatch, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn legacy_corrupt_snapshot_quarantines_wal_and_marks_state_corrupt_for_all_sources_across_restarts()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "mv_legacy_corrupt_all_sources_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let span_def = MaterializedViewDef::new(
+            "mv_corrupt_spans",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            None,
+            vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+        );
+        let score_def = MaterializedViewDef::new(
+            "mv_corrupt_scores",
+            MvSourceTable::Scores,
+            None,
+            vec![MvGroupKey::Column("name".into())],
+            None,
+            vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+        );
+        let custom_def = MaterializedViewDef::new(
+            "mv_corrupt_custom",
+            MvSourceTable::Custom("events".into()),
+            None,
+            vec![MvGroupKey::Column("kind".into())],
+            None,
+            vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+        );
+
+        let make_score = |id: &str, name: &str, v: f64| EvalScore {
+            score_id: id.into(),
+            trace_id: TraceId([0x61; 16]),
+            span_id: None,
+            name: name.into(),
+            value_num: Some(v),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_000,
+            version_ns: 1_000,
+        };
+
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            cat.create_mv(span_def.clone(), false).unwrap();
+            cat.create_mv(score_def.clone(), false).unwrap();
+            cat.create_mv(custom_def.clone(), false).unwrap();
+
+            // Write an initial checkpoint + a subsequent WAL delta for each source table.
+            cat.on_spans_ingested(&[Span {
+                trace_id: TraceId([0x61; 16]),
+                span_id: SpanId([0x62; 8]),
+                model: "m1".into(),
+                ..Default::default()
+            }])
+            .unwrap();
+            cat.on_scores_ingested(&[make_score("s1", "acc", 1.0)])
+                .unwrap();
+            let mut r1 = BTreeMap::new();
+            r1.insert("kind".into(), JsonValue::String("click".into()));
+            cat.on_custom_rows_ingested("events", &[r1]).unwrap();
+            cat.flush().unwrap();
+
+            // Append live WAL deltas after the checkpoint so `.wal` is non-empty!
+            cat.on_spans_ingested(&[Span {
+                trace_id: TraceId([0x61; 16]),
+                span_id: SpanId([0x63; 8]),
+                model: "m2".into(),
+                ..Default::default()
+            }])
+            .unwrap();
+            cat.on_scores_ingested(&[make_score("s2", "acc2", 2.0)])
+                .unwrap();
+            let mut r2 = BTreeMap::new();
+            r2.insert("kind".into(), JsonValue::String("view".into()));
+            cat.on_custom_rows_ingested("events", &[r2]).unwrap();
+            cat.sync_all_wals().unwrap();
+        }
+
+        // Corrupt all three `.bin` state snapshots on disk while leaving valid `.wal` files intact.
+        let states_dir = dir.join("mv_states");
+        for name in ["mv_corrupt_spans", "mv_corrupt_scores", "mv_corrupt_custom"] {
+            let bin_path = states_dir.join(format!("{name}.bin"));
+            let mut raw = fs::read(&bin_path).unwrap();
+            assert!(raw.len() > 24);
+            let last = raw.len() - 1;
+            raw[last] ^= 0xFF;
+            fs::write(&bin_path, &raw).unwrap();
+        }
+
+        // First reopen: all 3 must quarantine BOTH `.bin` and stale `.wal`, skip WAL replay onto
+        // empty state, mark `state_corrupt = true` / `coverage_valid = false`, and refuse reads.
+        for reopen_round in 1..=2 {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            for name in ["mv_corrupt_spans", "mv_corrupt_scores", "mv_corrupt_custom"] {
+                let err = cat
+                    .query_mv_rows(name)
+                    .expect_err("corrupted MV must refuse direct reads across restarts");
+                assert!(
+                    matches!(err, DbError::InvalidArgument(ref msg) if msg.contains("corrupted or incomplete state")),
+                    "round {reopen_round} {name}: expected corrupted-state refusal, got {err:?}"
+                );
+                let guard = cat.mvs.read().unwrap();
+                let mv = guard.views.get(name).unwrap();
+                assert!(mv.state_corrupt, "round {reopen_round} {name}: state_corrupt");
+                assert!(!mv.coverage_valid, "round {reopen_round} {name}: coverage_valid");
+                assert!(
+                    mv.groups.is_empty(),
+                    "round {reopen_round} {name}: stale WAL must not replay onto quarantined empty state"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_intent_crash_recovery_handles_uncommitted_same_sql_orphan_and_committed_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "mv_publish_intent_recovery_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let states_dir = dir.join("mv_states");
+
+        // Seed two views (`mv_diff` and `mv_same`) and a committed view (`mv_done`).
+        let mut def_diff_v1 = MaterializedViewDef::new(
+            "mv_diff",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            None,
+            vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+        );
+        def_diff_v1.created_ns = 1_000;
+
+        let mut def_same_v1 = MaterializedViewDef::new(
+            "mv_same",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            None,
+            vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+        );
+        def_same_v1.created_ns = 2_000;
+
+        let mut def_done_v2 = MaterializedViewDef::new(
+            "mv_done",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            None,
+            vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+        );
+        def_done_v2.created_ns = 3_500;
+
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            cat.create_mv(def_diff_v1.clone(), false).unwrap();
+            cat.create_mv(def_same_v1.clone(), false).unwrap();
+            cat.create_mv(def_done_v2.clone(), false).unwrap();
+            cat.on_spans_ingested(&[Span {
+                trace_id: TraceId([0x71; 16]),
+                span_id: SpanId([0x72; 8]),
+                model: "v1_model".into(),
+                ..Default::default()
+            }])
+            .unwrap();
+            cat.flush().unwrap();
+        }
+
+        // Case 1: Uncommitted replace with different SQL/fingerprint (`mv_diff`):
+        // staging saves old `.bin`/`.wal`, live `.bin` has replacement state from `def_diff_v2`.
+        let mut def_diff_v2 = MaterializedViewDef::new(
+            "mv_diff",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            Some(MvFilter::Equals {
+                field: "model".into(),
+                value: "v2_only".into(),
+            }),
+            vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+        );
+        def_diff_v2.created_ns = 1_500;
+        let stage_diff = states_dir.join(".populate-diff.tmp");
+        fs::create_dir_all(&stage_diff).unwrap();
+        fs::copy(states_dir.join("mv_diff.bin"), stage_diff.join("mv_diff.bin")).unwrap();
+        fs::copy(states_dir.join("mv_diff.wal"), stage_diff.join("mv_diff.wal")).unwrap();
+        let mut mv_diff_new = LoadedMv::new(def_diff_v2.clone());
+        let mut tg = HashSet::new();
+        let mut ts = Vec::new();
+        mv_diff_new.ingest_span_tracked(
+            &Span {
+                trace_id: TraceId([0x73; 16]),
+                span_id: SpanId([0x74; 8]),
+                model: "v2_only".into(),
+                ..Default::default()
+            },
+            &HashMap::new(),
+            &mut tg,
+            &mut ts,
+            false,
+        );
+        fs::write(
+            states_dir.join("mv_diff.bin"),
+            mv_diff_new.encode_state_with_runs(&[], false),
+        )
+        .unwrap();
+        let mut intent_diff = BTreeMap::new();
+        intent_diff.insert("mv".into(), JsonValue::String("mv_diff".into()));
+        intent_diff.insert(
+            "new_def_fp".into(),
+            JsonValue::String(def_diff_v2.state_fingerprint()),
+        );
+        intent_diff.insert(
+            "new_created_ns".into(),
+            JsonValue::Int(def_diff_v2.created_ns as i64),
+        );
+        intent_diff.insert("had_state".into(), JsonValue::Bool(true));
+        intent_diff.insert("had_wal".into(), JsonValue::Bool(true));
+        fs::write(
+            stage_diff.join("publish.intent"),
+            JsonValue::Object(intent_diff).to_tagged_internal_string(),
+        )
+        .unwrap();
+
+        // Case 2: Uncommitted same-SQL replace (`mv_same`) distinguished ONLY by `new_created_ns`:
+        let mut def_same_v2 = def_same_v1.clone();
+        def_same_v2.created_ns = 2_500;
+        assert_eq!(def_same_v1.state_fingerprint(), def_same_v2.state_fingerprint());
+        let stage_same = states_dir.join(".populate-same.tmp");
+        fs::create_dir_all(&stage_same).unwrap();
+        fs::copy(states_dir.join("mv_same.bin"), stage_same.join("mv_same.bin")).unwrap();
+        fs::copy(states_dir.join("mv_same.wal"), stage_same.join("mv_same.wal")).unwrap();
+        let mut mv_same_new = LoadedMv::new(def_same_v2.clone());
+        tg.clear();
+        ts.clear();
+        mv_same_new.ingest_span_tracked(
+            &Span {
+                trace_id: TraceId([0x75; 16]),
+                span_id: SpanId([0x76; 8]),
+                model: "uncommitted_v2".into(),
+                ..Default::default()
+            },
+            &HashMap::new(),
+            &mut tg,
+            &mut ts,
+            false,
+        );
+        fs::write(
+            states_dir.join("mv_same.bin"),
+            mv_same_new.encode_state_with_runs(&[], false),
+        )
+        .unwrap();
+        let mut intent_same = BTreeMap::new();
+        intent_same.insert("mv".into(), JsonValue::String("mv_same".into()));
+        intent_same.insert(
+            "new_def_fp".into(),
+            JsonValue::String(def_same_v2.state_fingerprint()),
+        );
+        intent_same.insert(
+            "new_created_ns".into(),
+            JsonValue::Int(def_same_v2.created_ns as i64),
+        );
+        intent_same.insert("had_state".into(), JsonValue::Bool(true));
+        intent_same.insert("had_wal".into(), JsonValue::Bool(true));
+        fs::write(
+            stage_same.join("publish.intent"),
+            JsonValue::Object(intent_same).to_tagged_internal_string(),
+        )
+        .unwrap();
+
+        // Case 3: Uncommitted first-time CREATE POPULATE (`had_state: false, had_wal: false`):
+        // orphan live `.bin`/`.wal` exist without a catalog entry.
+        let stage_orphan = states_dir.join(".populate-orphan.tmp");
+        fs::create_dir_all(&stage_orphan).unwrap();
+        fs::write(states_dir.join("mv_orphan.bin"), b"orphan_bin").unwrap();
+        fs::write(states_dir.join("mv_orphan.wal"), b"orphan_wal").unwrap();
+        let mut intent_orphan = BTreeMap::new();
+        intent_orphan.insert("mv".into(), JsonValue::String("mv_orphan".into()));
+        intent_orphan.insert("new_def_fp".into(), JsonValue::String("fp_orphan".into()));
+        intent_orphan.insert("new_created_ns".into(), JsonValue::Int(9_999));
+        intent_orphan.insert("had_state".into(), JsonValue::Bool(false));
+        intent_orphan.insert("had_wal".into(), JsonValue::Bool(false));
+        fs::write(
+            stage_orphan.join("publish.intent"),
+            JsonValue::Object(intent_orphan).to_tagged_internal_string(),
+        )
+        .unwrap();
+
+        // Case 4: Already-committed publish (`mv_done`): catalog ALREADY matches `new_def_fp` +
+        // `new_created_ns`, while stale staging dir still holds old v1 backup. Live state MUST stay!
+        let stage_done = states_dir.join(".populate-done.tmp");
+        fs::create_dir_all(&stage_done).unwrap();
+        let mut mv_done_old = LoadedMv::new(def_done_v2.clone());
+        tg.clear();
+        ts.clear();
+        mv_done_old.ingest_span_tracked(
+            &Span {
+                trace_id: TraceId([0x77; 16]),
+                span_id: SpanId([0x78; 8]),
+                model: "stale_backup_must_not_overwrite".into(),
+                ..Default::default()
+            },
+            &HashMap::new(),
+            &mut tg,
+            &mut ts,
+            false,
+        );
+        fs::write(
+            stage_done.join("mv_done.bin"),
+            mv_done_old.encode_state_with_runs(&[], false),
+        )
+        .unwrap();
+        let mut intent_done = BTreeMap::new();
+        intent_done.insert("mv".into(), JsonValue::String("mv_done".into()));
+        intent_done.insert(
+            "new_def_fp".into(),
+            JsonValue::String(def_done_v2.state_fingerprint()),
+        );
+        intent_done.insert(
+            "new_created_ns".into(),
+            JsonValue::Int(def_done_v2.created_ns as i64),
+        );
+        intent_done.insert("had_state".into(), JsonValue::Bool(true));
+        intent_done.insert("had_wal".into(), JsonValue::Bool(true));
+        fs::write(
+            stage_done.join("publish.intent"),
+            JsonValue::Object(intent_done).to_tagged_internal_string(),
+        )
+        .unwrap();
+
+        // Reopen catalog: triggers `recover_interrupted_populate_dirs`.
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+        assert!(!stage_diff.exists(), "stage_diff must be cleaned up");
+        assert!(!stage_same.exists(), "stage_same must be cleaned up");
+        assert!(!stage_orphan.exists(), "stage_orphan must be cleaned up");
+        assert!(!stage_done.exists(), "stage_done must be cleaned up");
+        assert!(
+            !states_dir.join("mv_orphan.bin").exists() && !states_dir.join("mv_orphan.wal").exists(),
+            "uncommitted had_state=false orphan files must be removed"
+        );
+
+        let diff_rows = cat.query_mv_rows("mv_diff").unwrap();
+        assert_eq!(diff_rows.len(), 1);
+        assert_eq!(
+            diff_rows[0].group_keys.get("model").and_then(|v| v.as_str()),
+            Some("v1_model"),
+            "uncommitted different-SQL replace must roll back to saved v1 state"
+        );
+
+        let same_rows = cat.query_mv_rows("mv_same").unwrap();
+        assert_eq!(same_rows.len(), 1);
+        assert_eq!(
+            same_rows[0].group_keys.get("model").and_then(|v| v.as_str()),
+            Some("v1_model"),
+            "uncommitted same-SQL replace must roll back via new_created_ns mismatch"
+        );
+
+        let done_rows = cat.query_mv_rows("mv_done").unwrap();
+        assert_eq!(done_rows.len(), 1);
+        assert_eq!(
+            done_rows[0].group_keys.get("model").and_then(|v| v.as_str()),
+            Some("v1_model"),
+            "already-committed publish must keep live state and clean up staging dir"
+        );
+
+        drop(cat);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

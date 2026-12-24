@@ -3544,7 +3544,6 @@ fn spawn_remote_pack_dir_prewarm_impl(
 #[derive(Default)]
 struct RemotePackDirectory {
     loaded_pack_ids: HashSet<u32>,
-    failed_packs: HashMap<u32, String>,
     chunks: HashMap<Hash256, RemoteChunkLoc>,
     nodes: HashMap<Hash256, RemoteDagLoc>,
     /// `(real_pack_id, block_offset) -> (block_raw_len, block_comp_len)` for MTIX v2 solid blocks.
@@ -3563,7 +3562,6 @@ impl RemotePackDirectory {
         dag_locs: Vec<(Hash256, RemoteDagLoc)>,
         solid_blocks: Vec<RemoteSolidBlockLoc>,
     ) {
-        self.failed_packs.remove(&pid);
         if !self.loaded_pack_ids.insert(pid) {
             return;
         }
@@ -5813,9 +5811,15 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let bytes = self
-            .read_blob(hash)
-            .map_err(crate::engine::map_replicated_hydration_error)?;
+        let bytes = if crate::cluster::apply_level::legacy_payload_hydration_classifier_active() {
+            let Some(bytes) = self.read_blob_optional(hash)? else {
+                return Ok(false);
+            };
+            bytes
+        } else {
+            self.read_blob(hash)
+                .map_err(crate::engine::map_replicated_hydration_error)?
+        };
         Ok(contains_ascii_ci(&bytes, needle_lower))
     }
 
@@ -5830,10 +5834,21 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let manifest = self
-            .read_blob(*blob_hash)
-            .map_err(crate::engine::map_replicated_hydration_error)?;
+        let legacy_level1 =
+            crate::cluster::apply_level::legacy_payload_hydration_classifier_active();
+        let manifest = if legacy_level1 {
+            let Some(manifest) = self.read_blob_optional(*blob_hash)? else {
+                return Ok(false);
+            };
+            manifest
+        } else {
+            self.read_blob(*blob_hash)
+                .map_err(crate::engine::map_replicated_hydration_error)?
+        };
         if manifest.len() < 16 || &manifest[0..4] != FASTCDC_MANIFEST_MAGIC {
+            if legacy_level1 {
+                return Ok(false);
+            }
             return Err(crate::engine::map_replicated_hydration_error(
                 DbError::Corruption("invalid FM01 manifest header".into()),
             ));
@@ -5841,6 +5856,9 @@ impl MerkleReadHandle {
         let chunk_count = u32::from_le_bytes(manifest[12..16].try_into().unwrap()) as usize;
         let expected_len = chunk_count.saturating_mul(32).saturating_add(16);
         if manifest.len() != expected_len {
+            if legacy_level1 {
+                return Ok(false);
+            }
             return Err(crate::engine::map_replicated_hydration_error(
                 DbError::Corruption("invalid FM01 manifest length".into()),
             ));
@@ -5853,9 +5871,15 @@ impl MerkleReadHandle {
             let base = 16 + i * 32;
             let mut ch = [0u8; 32];
             ch.copy_from_slice(&manifest[base..base + 32]);
-            let chunk = self
-                .read_blob(Hash256(ch))
-                .map_err(crate::engine::map_replicated_hydration_error)?;
+            let chunk = if legacy_level1 {
+                let Some(chunk) = self.read_blob_optional(Hash256(ch))? else {
+                    continue;
+                };
+                chunk
+            } else {
+                self.read_blob(Hash256(ch))
+                    .map_err(crate::engine::map_replicated_hydration_error)?
+            };
             if !tail.is_empty() && overlap > 0 {
                 boundary_buf.clear();
                 boundary_buf.extend_from_slice(&tail);
@@ -5905,9 +5929,15 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let bytes = self
-            .read_blob(chunk_hash)
-            .map_err(crate::engine::map_replicated_hydration_error)?;
+        let bytes = if crate::cluster::apply_level::legacy_payload_hydration_classifier_active() {
+            let Some(bytes) = self.read_blob_optional(chunk_hash)? else {
+                return Ok(false);
+            };
+            bytes
+        } else {
+            self.read_blob(chunk_hash)
+                .map_err(crate::engine::map_replicated_hydration_error)?
+        };
         Ok(message_chunk_values_contain_ascii_ci(&bytes, needle_lower))
     }
 
@@ -8909,7 +8939,9 @@ impl MerkleDagStore {
                 .index
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if idx.staged_index.contains_key(&hash) || idx.chunks.contains_key(&hash) {
+            if idx.staged_index.contains_key(&hash)
+                || (idx.chunks.contains_key(&hash) && !idx.corrupted_chunks.contains_key(&hash))
+            {
                 return Ok(0);
             }
             // If adding this chunk would overflow MAX_SOLID_BLOCK_RAW_BYTES, flush first.
@@ -10435,7 +10467,7 @@ fn refresh_remote_pack_dir_inner(
                 partial_error: None,
             });
         }
-        let (pid, ref key) = to_fetch[0];
+        let (_pid, ref key) = to_fetch[0];
         match store.get(key).and_then(|raw| decode_remote_pack_tidx(&raw)) {
             Ok((dec_pid, chunks, dags, solid_blocks)) => {
                 let mut g = dir_lock
@@ -10444,12 +10476,7 @@ fn refresh_remote_pack_dir_inner(
                 g.insert_pack(dec_pid, chunks, dags, solid_blocks);
                 (1, None)
             }
-            Err(e) => {
-                if let Ok(mut g) = dir_lock.write() {
-                    g.failed_packs.insert(pid, e.to_string());
-                }
-                (0, Some(e))
-            }
+            Err(e) => (0, Some(e)),
         }
     } else {
         let concurrency = to_fetch.len().clamp(1, REMOTE_MERKLE_PARALLEL_CONCURRENCY);
@@ -10472,7 +10499,7 @@ fn refresh_remote_pack_dir_inner(
                         if idx >= to_fetch_ref.len() {
                             break;
                         }
-                        let (pid, ref key) = to_fetch_ref[idx];
+                        let (_pid, ref key) = to_fetch_ref[idx];
                         match store.get(key).and_then(|raw| decode_remote_pack_tidx(&raw)) {
                             Ok((dec_pid, chunks, dags, solid_blocks)) => {
                                 if let Ok(mut g) = dir_lock.write() {
@@ -10481,9 +10508,6 @@ fn refresh_remote_pack_dir_inner(
                                 loaded_ref.fetch_add(1, Ordering::Relaxed);
                             }
                             Err(e) => {
-                                if let Ok(mut g) = dir_lock.write() {
-                                    g.failed_packs.insert(pid, e.to_string());
-                                }
                                 if let Ok(mut eg) = err_ref.lock()
                                     && eg.is_none()
                                 {
@@ -13848,5 +13872,211 @@ mod tests {
         drop(reader);
         drop(writer);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_streaming_text_filters_preserve_level1_fallback_and_propagate_at_level2_and_direct() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_MIN, LEVEL_REPLICATED_NODE_LOCAL_HALT,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_stream_filter_apply_levels_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        let missing_chunk = Hash256([0x77; 32]);
+        let bad_hdr_manifest = store.intern_blob(b"NOT_FM01_HEADER_DATA").unwrap();
+        let mut bad_len_bytes = Vec::new();
+        bad_len_bytes.extend_from_slice(FASTCDC_MANIFEST_MAGIC);
+        bad_len_bytes.extend_from_slice(&0u64.to_le_bytes());
+        bad_len_bytes.extend_from_slice(&2u32.to_le_bytes()); // claims 2 chunks, provides 0
+        let bad_len_manifest = store.intern_blob(&bad_len_bytes).unwrap();
+        let mut missing_chunk_manifest_bytes = Vec::new();
+        missing_chunk_manifest_bytes.extend_from_slice(FASTCDC_MANIFEST_MAGIC);
+        missing_chunk_manifest_bytes.extend_from_slice(&64u64.to_le_bytes());
+        missing_chunk_manifest_bytes.extend_from_slice(&1u32.to_le_bytes());
+        missing_chunk_manifest_bytes.extend_from_slice(&missing_chunk.0);
+        let missing_chunk_manifest = store.intern_blob(&missing_chunk_manifest_bytes).unwrap();
+        let handle = store.read_handle();
+
+        // 1. Direct queries always propagate NotFound / Corruption.
+        assert!(matches!(
+            handle.blob_contains_ascii_ci(missing_chunk, b"needle"),
+            Err(DbError::NotFound(_))
+        ));
+        assert!(matches!(
+            handle.message_chunk_values_contain_ascii_ci(missing_chunk, b"needle"),
+            Err(DbError::NotFound(_))
+        ));
+        assert!(matches!(
+            handle.fastcdc_blob_contains_ascii_ci(&missing_chunk, b"needle"),
+            Err(DbError::NotFound(_))
+        ));
+        assert!(matches!(
+            handle.fastcdc_blob_contains_ascii_ci(&bad_hdr_manifest, b"needle"),
+            Err(DbError::Corruption(_))
+        ));
+        assert!(matches!(
+            handle.fastcdc_blob_contains_ascii_ci(&bad_len_manifest, b"needle"),
+            Err(DbError::Corruption(_))
+        ));
+        assert!(matches!(
+            handle.fastcdc_blob_contains_ascii_ci(&missing_chunk_manifest, b"needle"),
+            Err(DbError::NotFound(_))
+        ));
+
+        let caller_tid = std::thread::current().id();
+
+        // 2. Replicated apply at level 1 (< LEVEL_REPLICATED_NODE_LOCAL_HALT) preserves the
+        //    legacy Ok(false) fallback on both the applying thread and morsel helper threads.
+        let helper_checked_l1 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+            let _l1 = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!handle.blob_contains_ascii_ci(missing_chunk, b"needle").unwrap());
+                assert!(
+                    !handle
+                        .message_chunk_values_contain_ascii_ci(missing_chunk, b"needle")
+                        .unwrap()
+                );
+                assert!(
+                    !handle
+                        .fastcdc_blob_contains_ascii_ci(&missing_chunk, b"needle")
+                        .unwrap()
+                );
+                assert!(
+                    !handle
+                        .fastcdc_blob_contains_ascii_ci(&bad_hdr_manifest, b"needle")
+                        .unwrap()
+                );
+                assert!(
+                    !handle
+                        .fastcdc_blob_contains_ascii_ci(&bad_len_manifest, b"needle")
+                        .unwrap()
+                );
+                assert!(
+                    !handle
+                        .fastcdc_blob_contains_ascii_ci(&missing_chunk_manifest, b"needle")
+                        .unwrap()
+                );
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l1.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(helper_checked_l1.load(Ordering::SeqCst));
+
+        // 3. Replicated apply at level 2 (>= LEVEL_REPLICATED_NODE_LOCAL_HALT) propagates
+        //    halting Storage errors on both the applying thread and morsel helper threads.
+        let helper_checked_l2 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_REPLICATED_NODE_LOCAL_HALT);
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(matches!(
+                    handle.blob_contains_ascii_ci(missing_chunk, b"needle"),
+                    Err(DbError::Storage(_))
+                ));
+                assert!(matches!(
+                    handle.message_chunk_values_contain_ascii_ci(missing_chunk, b"needle"),
+                    Err(DbError::Storage(_))
+                ));
+                assert!(matches!(
+                    handle.fastcdc_blob_contains_ascii_ci(&missing_chunk, b"needle"),
+                    Err(DbError::Storage(_))
+                ));
+                assert!(matches!(
+                    handle.fastcdc_blob_contains_ascii_ci(&bad_hdr_manifest, b"needle"),
+                    Err(DbError::Storage(_))
+                ));
+                assert!(matches!(
+                    handle.fastcdc_blob_contains_ascii_ci(&bad_len_manifest, b"needle"),
+                    Err(DbError::Storage(_))
+                ));
+                assert!(matches!(
+                    handle.fastcdc_blob_contains_ascii_ci(&missing_chunk_manifest, b"needle"),
+                    Err(DbError::Storage(_))
+                ));
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l2.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(helper_checked_l2.load(Ordering::SeqCst));
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_solid_block_reingest_repairs_quarantined_chunk_with_stale_index_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_solid_reingest_repair_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let payload = b"solid-block repairable payload for bit-rot recovery test 0123456789".repeat(8);
+        // 1. Store the chunk in a solid-block-enabled store (Balanced profile) and seal it.
+        let hash = {
+            let mut store = MerkleDagStore::open(&dir).unwrap();
+            assert!(store.use_solid_blocks(), "test requires solid-block mode");
+            let stored = store.intern_blob(&payload).unwrap();
+            store.sync().unwrap();
+            stored
+        };
+
+        // 2. Flip a byte inside the solid-block payload on disk so the frame CRC fails on reopen.
+        let p1 = pack_path(&dir, 1);
+        let mut raw = fs::read(&p1).unwrap();
+        let last_idx = raw.len() - 1;
+        raw[last_idx] ^= 0xFF;
+        fs::write(&p1, &raw).unwrap();
+
+        // 3. Reopen: the chunk is quarantined. Also verify repair succeeds even when `idx.chunks`
+        //    retains a stale ChunkLocation alongside `idx.corrupted_chunks` (as occurs when an
+        //    earlier indexed frame was bit-rotted or loaded from an index sidecar).
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        assert!(matches!(
+            store.read_handle().read_blob(hash),
+            Err(DbError::Corruption(_))
+        ));
+        {
+            let mut idx = store.index.write().unwrap();
+            assert!(
+                idx.corrupted_chunks.contains_key(&hash),
+                "bit-rotted solid chunk must be quarantined on open"
+            );
+            idx.chunks.insert(
+                hash,
+                ChunkLocation {
+                    pack_id: SOLID_PACK_BIT,
+                    offset: 0,
+                    compressed_len: 0,
+                    raw_len: payload.len() as u32,
+                },
+            );
+        }
+
+        // 4. Re-ingest the exact payload through solid-block staging (`stage_chunk_for_solid`).
+        let repaired = store.intern_blob(&payload).unwrap();
+        assert_eq!(repaired, hash);
+        store.sync().unwrap();
+
+        // Immediate read must succeed with intact bytes.
+        assert_eq!(store.read_handle().read_blob(hash).unwrap(), payload);
+        drop(store);
+
+        // 5. Reopen from disk and confirm the repaired solid copy remains readable durably.
+        let reopened = MerkleDagStore::open(&dir).unwrap();
+        assert_eq!(reopened.read_handle().read_blob(hash).unwrap(), payload);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
