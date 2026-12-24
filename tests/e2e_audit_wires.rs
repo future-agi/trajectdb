@@ -41,7 +41,7 @@ type AuditRow = (String, String, String);
 fn temp_dir(tag: &str) -> PathBuf {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "tdb_tra206w_{tag}_{}_{}",
+        "tdb_e2e_{tag}_{}_{}",
         std::process::id(),
         id
     ));
@@ -76,7 +76,7 @@ fn ingest_probe_span(db: &TrajectDb, trace_id: TraceId) {
     db.ingest_span(Span {
         trace_id,
         span_id: SpanId::new_random(),
-        name: "tra206-audit-probe".into(),
+        name: "tdb-audit-probe".into(),
         start_ns: 1_797_019_200_000_000_000,
         end_ns: 1_797_019_200_001_000_000,
         ..Span::default()
@@ -201,7 +201,7 @@ fn pg_scram_connect(addr: &str, user: &str, password: &str) -> Result<TcpStream,
     assert_eq!(tag, b'R', "expected AuthenticationSASL");
     assert_eq!(u32::from_be_bytes(body[0..4].try_into().unwrap()), 10);
 
-    let c_nonce = "tra206wscramnonce12345";
+    let c_nonce = "testw_scramnonce12345_";
     let c_first_bare = format!("n={user},r={c_nonce}");
     let c_first = format!("n,,{c_first_bare}");
     let mut sasl_init = Vec::new();
@@ -375,7 +375,7 @@ fn ch_tcp_query(port: u16, password: &str, sql: &str) -> Result<(), (i32, String
 
     let rev = 54405u64;
     write_varint(&mut writer, 0).unwrap(); // Client::Hello
-    write_ch_string(&mut writer, "tra206-ch-client").unwrap();
+    write_ch_string(&mut writer, "tdb-ch-client").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, rev).unwrap();
@@ -417,15 +417,15 @@ fn ch_tcp_query(port: u16, password: &str, sql: &str) -> Result<(), (i32, String
     }
 
     write_varint(&mut writer, 1).unwrap(); // Client::Query
-    write_ch_string(&mut writer, "tra206-q").unwrap();
+    write_ch_string(&mut writer, "tdb-q").unwrap();
     writer.write_all(&[1u8]).unwrap(); // INITIAL_QUERY
     write_ch_string(&mut writer, "tester").unwrap();
-    write_ch_string(&mut writer, "tra206-q").unwrap();
+    write_ch_string(&mut writer, "tdb-q").unwrap();
     write_ch_string(&mut writer, "127.0.0.1:0").unwrap();
     writer.write_all(&[1u8]).unwrap(); // TCP
     write_ch_string(&mut writer, "os_user").unwrap();
     write_ch_string(&mut writer, "localhost").unwrap();
-    write_ch_string(&mut writer, "tra206-ch-client").unwrap();
+    write_ch_string(&mut writer, "tdb-ch-client").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, used_rev).unwrap();
@@ -757,8 +757,8 @@ fn http_query_step2_statements_write_one_sql_query_line_each() {
 fn oidc_rest_trace_purge_records_subject_and_outcome() {
     let dir = temp_dir("oidc_purge");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
-    let secret = "tra206w-oidc-hs256-secret-32-bytes!";
-    let mut oidc = OidcConfig::new("https://idp.tra206w.example", "trajectdb-api");
+    let secret = "tdb-oidc-hs256-secret-32-bytes!";
+    let mut oidc = OidcConfig::new("https://idp.tdb.example", "trajectdb-api");
     oidc.hs256_secret = Some(secret.into());
     oidc.admin_roles = vec!["platform_admin".into()];
     db.configure_oidc(oidc).expect("configure OIDC");
@@ -774,7 +774,7 @@ fn oidc_rest_trace_purge_records_subject_and_outcome() {
         + 3600;
     let mint = |sub: &str, role: &str, tenant: Option<&str>| -> String {
         let mut claims = BTreeMap::new();
-        claims.insert("iss".into(), JsonValue::String("https://idp.tra206w.example".into()));
+        claims.insert("iss".into(), JsonValue::String("https://idp.tdb.example".into()));
         claims.insert("aud".into(), JsonValue::String("trajectdb-api".into()));
         claims.insert("sub".into(), JsonValue::String(sub.into()));
         claims.insert("exp".into(), JsonValue::Int(exp as i64));
@@ -787,20 +787,20 @@ fn oidc_rest_trace_purge_records_subject_and_outcome() {
     let path = format!("/api/v1/traces/{tid_hex}");
 
     // A read-only tenant JWT is refused with 403 and a deny line naming its subject.
-    let viewer = mint("viewer@tra206w", "viewer", Some("acme"));
+    let viewer = mint("viewer@tdb", "viewer", Some("acme"));
     let denied = req_http(&db, "DELETE", &path, Some(&viewer));
     assert_eq!(denied.status, 403, "{}", String::from_utf8_lossy(&denied.body));
 
     // An admin JWT purges the trace and the line names its subject and the outcome.
-    let admin = mint("admin@tra206w", "platform_admin", None);
+    let admin = mint("admin@tdb", "platform_admin", None);
     let purged = req_http(&db, "DELETE", &path, Some(&admin));
     assert_eq!(purged.status, 200, "{}", String::from_utf8_lossy(&purged.body));
 
     assert_eq!(
         audit_rows(&db, "trace.purge"),
         vec![
-            row("viewer@tra206w", &tid_hex, "deny"),
-            row("admin@tra206w", &tid_hex, "allow"),
+            row("viewer@tdb", &tid_hex, "deny"),
+            row("admin@tdb", &tid_hex, "allow"),
         ]
     );
     assert!(db.audit_logger().verify_chain().unwrap().valid);

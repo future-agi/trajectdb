@@ -23,7 +23,7 @@ use trajectdb::model::span::{Span, SpanKind};
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra64_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -155,7 +155,7 @@ fn test_custom_table_snapshot_streams_in_bounded_chunks_and_catches_up_wiped_fol
     let sp = Span {
         trace_id: tid,
         span_id: SpanId::new_random(),
-        name: "tra64_span".into(),
+        name: "tdb_span".into(),
         kind: SpanKind::Llm,
         ..Span::default()
     };
@@ -168,7 +168,7 @@ fn test_custom_table_snapshot_streams_in_bounded_chunks_and_catches_up_wiped_fol
         .unwrap();
 
     let sc_json = trajectdb::codec::json::parse(&format!(
-        r#"{{"score_id":"tra64-sc-1","trace_id":"{}","name":"acc","value_num":0.99}}"#,
+        r#"{{"score_id":"tdb-sc-1","trace_id":"{}","name":"acc","value_num":0.99}}"#,
         tid.to_hex()
     ))
     .unwrap();
@@ -249,13 +249,13 @@ fn test_custom_table_snapshot_streams_in_bounded_chunks_and_catches_up_wiped_fol
         .unwrap_or(0);
     assert!(
         chunk_files.len() >= 5,
-        "TRA-64 violation: 10 MiB custom table was not split into multiple bounded snapshot chunks (chunk_count={}, max_chunk_bytes={})",
+        "violation: 10 MiB custom table was not split into multiple bounded snapshot chunks (chunk_count={}, max_chunk_bytes={})",
         chunk_files.len(),
         max_chunk_bytes
     );
     assert!(
         max_chunk_bytes <= 4 * 1024 * 1024,
-        "TRA-64 violation: snapshot chunk size {} bytes exceeds 4 MiB wire cap (chunk_count={})",
+        "violation: snapshot chunk size {} bytes exceeds 4 MiB wire cap (chunk_count={})",
         max_chunk_bytes,
         chunk_files.len()
     );
@@ -366,10 +366,10 @@ fn test_keyed_tables_snapshot_streams_in_bounded_chunks_and_replicates_all_score
     let score_count = 120usize;
     let mut expected_memories: HashMap<String, String> = HashMap::with_capacity(mem_count);
     for i in 0..mem_count {
-        let mid = format!("tra64-mem-{i:04}");
+        let mid = format!("tdb-mem-{i:04}");
         let content = format!("memtag_{i:04}_{}", incompressible_hex((i as u64) + 1000, 16_384));
         let mem_json = trajectdb::codec::json::parse(&format!(
-            r#"{{"memory_id":"{mid}","user_id":"tra64_user","content":"{content}","recorded_ns":{}}}"#,
+            r#"{{"memory_id":"{mid}","user_id":"tdb_user","content":"{content}","recorded_ns":{}}}"#,
             (i as u64) + 1
         ))
         .unwrap();
@@ -382,7 +382,7 @@ fn test_keyed_tables_snapshot_streams_in_bounded_chunks_and_replicates_all_score
     let sp = Span {
         trace_id: tid,
         span_id: SpanId::new_random(),
-        name: "tra64_keyed_span".into(),
+        name: "tdb_keyed_span".into(),
         kind: SpanKind::Llm,
         ..Span::default()
     };
@@ -397,7 +397,7 @@ fn test_keyed_tables_snapshot_streams_in_bounded_chunks_and_replicates_all_score
     let mut expected_scores: HashMap<String, String> = HashMap::with_capacity(score_count);
     let mut score_batch = Vec::with_capacity(30);
     for i in 0..score_count {
-        let sid = format!("tra64-score-{i:04}");
+        let sid = format!("tdb-score-{i:04}");
         let rationale = format!(
             "scrat_{i:04}_{}",
             incompressible_hex((i as u64) + 50_000, 8_192)
@@ -475,13 +475,13 @@ fn test_keyed_tables_snapshot_streams_in_bounded_chunks_and_replicates_all_score
         .unwrap_or(0);
     assert!(
         chunk_files.len() >= 5,
-        "TRA-64 violation: >3 MiB keyed-table snapshot was not split into multiple bounded chunks (chunk_count={}, max_chunk_bytes={})",
+        "violation: >3 MiB keyed-table snapshot was not split into multiple bounded chunks (chunk_count={}, max_chunk_bytes={})",
         chunk_files.len(),
         max_chunk_bytes
     );
     assert!(
         max_chunk_bytes <= 4 * 1024 * 1024,
-        "TRA-64 violation: keyed-table snapshot chunk size {} bytes exceeds 4 MiB wire cap",
+        "violation: keyed-table snapshot chunk size {} bytes exceeds 4 MiB wire cap",
         max_chunk_bytes
     );
 
@@ -582,7 +582,7 @@ fn decode_snapshot_chunk_file(path: &std::path::Path) -> JsonValue {
         .expect("chunk JSON")
 }
 
-/// the MV catalog, the dictionaries and the extensions-plus-databases catalog each go in
+/// The MV catalog, the dictionaries and the extensions-plus-databases catalog each go in
 /// their own snapshot chunks instead of one combined trailing chunk, and a wiped follower restores
 /// the MV state from them. The MV catalog and the dictionaries are written as a definitions chunk
 /// plus bounded parts under the v3 chunk tag, never as one whole chunk; the unit tests in
@@ -697,7 +697,7 @@ fn test_catalog_parts_use_separate_chunks_and_restore_mv_state_on_wiped_follower
                 .collect();
             assert!(
                 present.len() <= 1,
-                "TRA-64: catalog parts {:?} share chunk {}",
+                "catalog parts {:?} share chunk {}",
                 present.iter().map(|&k| catalog_keys[k]).collect::<Vec<_>>(),
                 path.display()
             );
@@ -796,7 +796,7 @@ fn test_catalog_parts_use_separate_chunks_and_restore_mv_state_on_wiped_follower
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// the keyed-table snapshot export must not hold the engine lock while the caller handles
+/// The keyed-table snapshot export must not hold the engine lock while the caller handles
 /// a chunk (on the leader, while the chunk file is written). Before the fix the whole export ran
 /// under `inner.read()`, so a writer that needs `inner.write()` (here `put_memory`) stalled until
 /// the export finished. The writer runs on its own thread and is awaited with a timeout, so a
@@ -811,7 +811,7 @@ fn test_keyed_export_releases_engine_lock_while_emitting_chunks() {
     for i in 0..40u64 {
         let content = format!("lock_probe_{i}_{}", incompressible_hex(i + 7_000, 16_384));
         let mem_json = trajectdb::codec::json::parse(&format!(
-            r#"{{"memory_id":"tra64-lock-mem-{i:03}","user_id":"tra64_user","content":"{content}","recorded_ns":{}}}"#,
+            r#"{{"memory_id":"tdb-lock-mem-{i:03}","user_id":"tdb_user","content":"{content}","recorded_ns":{}}}"#,
             i + 1
         ))
         .unwrap();
@@ -829,7 +829,7 @@ fn test_keyed_export_releases_engine_lock_while_emitting_chunks() {
         let db_w = db.clone();
         writer_handles.push(std::thread::spawn(move || {
             let mem_json = trajectdb::codec::json::parse(&format!(
-                r#"{{"memory_id":"tra64-lock-writer-{n}","user_id":"tra64_user","content":"written_during_export","recorded_ns":{}}}"#,
+                r#"{{"memory_id":"tdb-lock-writer-{n}","user_id":"tdb_user","content":"written_during_export","recorded_ns":{}}}"#,
                 1_000 + n
             ))
             .unwrap();
@@ -852,13 +852,13 @@ fn test_keyed_export_releases_engine_lock_while_emitting_chunks() {
         assert_eq!(
             *done,
             Some(true),
-            "TRA-64 violation: a writer needing the engine write lock did not finish while keyed chunk {i} was being handled"
+            "violation: a writer needing the engine write lock did not finish while keyed chunk {i} was being handled"
         );
     }
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// a streamed snapshot replaces the custom-table catalog and makes its spans
+/// A streamed snapshot replaces the custom-table catalog and makes its spans
 /// visible only when the exact last chunk arrives. A reset header or span in an unfinished
 /// stream, a chunk that claims to close the stream early and a last chunk that does not close it
 /// all leave the local tables, the spans and the Raft snapshot alone.
@@ -867,7 +867,7 @@ fn test_interrupted_stream_never_installs_a_partial_catalog() {
     use trajectdb::cluster::multi_raft::{ShardRaftConfig, ShardRaftGroup};
     use trajectdb::cluster::raft::InstallSnapshotReq;
 
-    let dir = make_temp_dir("tra199_interrupted");
+    let dir = make_temp_dir("tdb_interrupted");
     let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).expect("open db"));
     db.query("CREATE TABLE keep_me (id UInt64) ENGINE = MergeTree ORDER BY id")
         .expect("create keep_me");
@@ -969,11 +969,11 @@ fn test_interrupted_stream_never_installs_a_partial_catalog() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// a custom-table reset chunk must carry its `schemas` array. A reset without one is
+/// A custom-table reset chunk must carry its `schemas` array. A reset without one is
 /// refused and keeps the local tables; an explicit empty array still drops every table.
 #[test]
 fn test_reset_chunk_without_schemas_keeps_local_tables() {
-    let dir = make_temp_dir("tra199_reset_schemas");
+    let dir = make_temp_dir("tdb_reset_schemas");
     let db = TrajectDb::open(DbConfig::new(dir.join("db"))).expect("open db");
     db.query("CREATE TABLE keep_me (id UInt64) ENGINE = MergeTree ORDER BY id")
         .expect("create keep_me");

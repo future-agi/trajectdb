@@ -1,4 +1,4 @@
-//! Standalone `Regression & fail-before/pass-after test suite.
+//! Standalone regression & fail-before/pass-after test suite.
 //!
 //! Intentionally uses ONLY public APIs present on the pre-fix baseline (no `allows_table`,
 //! `from_json_with_origin`, or `RoleOrigin`) so this file compiles and runs verbatim on
@@ -31,7 +31,7 @@ impl TempDir {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_tra46_{label}_{}_{}_{}",
+            "trajectdb_e2e_{label}_{}_{}_{}",
             std::process::id(),
             seq,
             nanos
@@ -116,7 +116,7 @@ fn raw_http_request(addr: &str, raw_req: &str) -> (u16, String) {
 fn test_grantless_role_default_deny_sql_revoke_and_403() {
     let dir = TempDir::new("default_deny");
     let mut cfg = DbConfig::new(&dir.0);
-    cfg.api_keys = vec!["k_admin_tra46".into()];
+    cfg.api_keys = vec!["k_admin_tdb".into()];
     let db = TrajectDb::open(cfg).unwrap();
 
     let tid = TraceId::new_random();
@@ -124,7 +124,7 @@ fn test_grantless_role_default_deny_sql_revoke_and_403() {
         tid,
         "proj_a",
         "u1",
-        "tra46_span",
+        "tdb_span",
         "tag_a",
         "hello alpha",
         SpanStatus::Ok,
@@ -132,7 +132,7 @@ fn test_grantless_role_default_deny_sql_revoke_and_403() {
     )])
     .unwrap();
     db.ingest_scores_as_role(vec![EvalScore {
-        score_id: "sc_tra46_1".into(),
+        score_id: "sc_tdb_1".into(),
         trace_id: tid,
         span_id: None,
         name: "quality".into(),
@@ -254,7 +254,7 @@ fn test_grantless_role_default_deny_sql_revoke_and_403() {
     );
 
     // 2. Positive control: admin reads both spans and scores with HTTP 200.
-    let (st_adm, body_adm) = post_query("k_admin_tra46", "SELECT COUNT(*) FROM spans");
+    let (st_adm, body_adm) = post_query("k_admin_tdb", "SELECT COUNT(*) FROM spans");
     assert_eq!(st_adm, 200, "admin control query must return 200: {body_adm}");
 
     // 3. Explicit single-table grant + revoke_role_table last table returns to zero access.
@@ -399,7 +399,7 @@ fn test_grantless_role_default_deny_sql_revoke_and_403() {
 fn test_can_admin_non_superuser_rls_and_table_acl_isolation() {
     let dir = TempDir::new("can_admin_rls");
     let mut cfg = DbConfig::new(&dir.0);
-    cfg.api_keys = vec!["k_su_tra46".into()];
+    cfg.api_keys = vec!["k_su_tdb".into()];
     let db = TrajectDb::open(cfg).unwrap();
 
     let tid_a = TraceId::new_random();
@@ -466,7 +466,7 @@ fn test_can_admin_non_superuser_rls_and_table_acl_isolation() {
     })
     .unwrap();
 
-    // Non-superuser can_admin role limited strictly to {spans} (must NOT bypass table ACL!)
+    // Non-superuser can_admin role limited strictly to {spans} (must NOT circumvention table ACL!)
     db.create_role(RoleDef {
         role_name: "ops_spans_only".into(),
         is_superuser: false,
@@ -593,7 +593,7 @@ fn test_can_admin_non_superuser_rls_and_table_acl_isolation() {
 
     // 4. Positive control: superuser sees BOTH proj_a and proj_b in /api/v1/attributes/values.
     let req_attr_su = format!(
-        "GET /api/v1/attributes/values?key=secret_tag HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer k_su_tra46\r\nConnection: close\r\n\r\n"
+        "GET /api/v1/attributes/values?key=secret_tag HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer k_su_tdb\r\nConnection: close\r\n\r\n"
     );
     let (st_su, body_su) = raw_http_request(&addr, &req_attr_su);
     assert_eq!(st_su, 200);

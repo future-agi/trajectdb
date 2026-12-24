@@ -44,7 +44,7 @@ fn measure_with(
     early_at: usize,
     late_at: usize,
 ) -> Result<(u64, u64, u64)> {
-    let path = std::env::temp_dir().join(format!("tra278_{}", SpanId::new_random().to_hex()));
+    let path = std::env::temp_dir().join(format!("tdb_{}", SpanId::new_random().to_hex()));
     let cat = Catalog::open(&path)?.with_checkpoint_every(every);
     cat.create_mv(
         MaterializedViewDef::new(

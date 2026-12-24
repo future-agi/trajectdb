@@ -7,7 +7,7 @@ use trajectdb::{DbConfig, TrajectDb};
 #[test]
 fn q28_equivalent_regex_spellings_hit_radix_path_and_match_rows() {
     let dir = std::env::temp_dir().join(format!(
-        "tra98_q28_ast_{}_{}",
+        "tdb_q28_ast_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

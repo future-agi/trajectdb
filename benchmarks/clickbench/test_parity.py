@@ -4,8 +4,8 @@
 ArchivedScorecard needs only the standard library. It checks that SCORECARD_100M_GCP.md holds the
 table rendered from gcp_100m_c4a_standard_16.json, that the check rejects a changed timing, a
 contradicting parity summary and a repeated query identifier, that a subset report cannot
-claim verified parity, and that the scorecard notes the literal-keyed build behind its Q28 row
-(TRA-98). CI runs it through tests/e2e_clickbench_scorecard.rs:
+claim verified parity, and that the scorecard notes the literal-keyed build behind its Q28 row.
+CI runs it through tests/e2e_clickbench_scorecard.rs:
 
     python3 benchmarks/clickbench/test_parity.py -v ArchivedScorecard
 
@@ -73,7 +73,7 @@ class ArchivedScorecard(unittest.TestCase):
             check_parity_integrity(data, None)
 
     def test_q28_literal_keyed_note(self):
-        # TRA-98: the archived Q28 time comes from a build that keyed Q28's fast path on the exact
+        # The archived Q28 time comes from a build that keyed Q28's fast path on the exact
         # benchmark regex string. The note sits below the table, outside its '|' block, and the
         # prose that credits the Q28 speedup names that build.
         lines = SCORECARD.read_text().splitlines()

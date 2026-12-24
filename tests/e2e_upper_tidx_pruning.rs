@@ -15,7 +15,7 @@ use trajectdb::storage::columnar_seg::ColumnarStore;
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra81_{label}_{}",
+        "trajectdb_e2e_{label}_{}",
         SpanId::new_random().to_hex()
     ));
     fs::create_dir_all(&dir).unwrap();
@@ -123,7 +123,7 @@ fn test_upper_special_casing_repro_after_flush() {
         assert_eq!(
             query_count(&db, sql),
             1,
-            "post-FLUSH `{label}` must still match 1 row (TRA-81 .tidx/bloom pruning bug)"
+            "post-FLUSH `{label}` must still match 1 row (.tidx/bloom pruning bug)"
         );
     }
 
@@ -406,7 +406,7 @@ fn test_upper_pruning_kept_on_upper_fold_safe_segments() {
         assert_eq!(cnt, 1, "`{sql}` must match the one target row");
         assert!(
             pruned >= 4,
-            "TRA-81: `{sql}` must keep .tidx pruning on upper-fold-safe segments: expected >= 4 of 5 pruned, got {pruned}"
+            "`{sql}` must keep .tidx pruning on upper-fold-safe segments: expected >= 4 of 5 pruned, got {pruned}"
         );
     }
     let (miss, pruned_miss) = query_count_pruned(
@@ -416,7 +416,7 @@ fn test_upper_pruning_kept_on_upper_fold_safe_segments() {
     assert_eq!(miss, 0, "absent needle must match 0 rows");
     assert!(
         pruned_miss >= 5,
-        "TRA-81: absent UPPER() needle must prune all 5 upper-fold-safe segments, got {pruned_miss}"
+        "absent UPPER() needle must prune all 5 upper-fold-safe segments, got {pruned_miss}"
     );
     drop(db);
 
@@ -460,7 +460,7 @@ fn test_upper_pruning_scans_only_case_expanding_segments() {
     assert_eq!(cnt, 2, "both the ASCII 'strasse' row and the 'Straße' row must match");
     assert!(
         pruned >= 4,
-        "TRA-81: the 4 ASCII segments without the needle must still be pruned, got {pruned}"
+        "the 4 ASCII segments without the needle must still be pruned, got {pruned}"
     );
     // ﬁ -> FI: only the flagged segment can match.
     let (cnt_fi, pruned_fi) = query_count_pruned(
@@ -470,7 +470,7 @@ fn test_upper_pruning_scans_only_case_expanding_segments() {
     assert_eq!(cnt_fi, 1, "'proﬁle' must match UPPER(..) ILIKE '%PROFILE%'");
     assert!(
         pruned_fi >= 5,
-        "TRA-81: all 5 upper-fold-safe segments must be pruned for PROFILE, got {pruned_fi}"
+        "all 5 upper-fold-safe segments must be pruned for PROFILE, got {pruned_fi}"
     );
     let (cnt_c, _) = query_count_pruned(
         &db,
@@ -519,7 +519,7 @@ fn test_upper_fold_flag_covers_input_messages_and_large_attributes() {
         assert_eq!(
             query_count(&db, sql),
             1,
-            "TRA-81: post-FLUSH `{sql}` must match the one row holding 'Straße'"
+            "post-FLUSH `{sql}` must match the one row holding 'Straße'"
         );
     }
     drop(db);
@@ -568,7 +568,7 @@ fn test_upper_over_lower_never_pruned_capital_sharp_s() {
         assert_eq!(
             query_count(&db, sql),
             1,
-            "TRA-81: post-FLUSH `{sql}` must still match 1 row"
+            "post-FLUSH `{sql}` must still match 1 row"
         );
     }
     drop(db);
@@ -669,7 +669,7 @@ fn test_property_upper_fold_safe_chars_before_and_after_flush() {
         let actual = query_ids(&db, sql);
         assert_eq!(
             &actual, expected,
-            "TRA-81: row set mismatch before vs after FLUSH for `{sql}`"
+            "row set mismatch before vs after FLUSH for `{sql}`"
         );
     }
     drop(db);

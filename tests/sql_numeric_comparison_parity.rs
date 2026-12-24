@@ -12,7 +12,7 @@ impl Drop for Scratch {
 
 fn with_db(check: impl FnOnce(&TrajectDb) -> Result<()>) -> Result<()> {
     let root =
-        Scratch(std::env::temp_dir().join(format!("tra226_{}", SpanId::new_random().to_hex())));
+        Scratch(std::env::temp_dir().join(format!("tdb_{}", SpanId::new_random().to_hex())));
     let mut cfg = DbConfig::new(&root.0);
     cfg.enable_query_cache = false;
     let db = TrajectDb::open(cfg)?;

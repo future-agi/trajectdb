@@ -1,6 +1,6 @@
 //! v1.8.0 Cluster, Consensus, WAL & Engine Hardening Regression Suite (Bugs #1-#15).
 //!
-//! Covers every verified P0/P1 vulnerability fixed on consensus/WAL hardening:
+//! Covers every verified correctness issue fixed on consensus/WAL hardening:
 //! 1. WAL AEAD `wal_frame_aad(lsn, record_type)`, `FlushMarker` authentication & `verify_integrity` parity.
 //! 2. WAL archive `scan_segment_max_lsn`, atomic temp+rename archival, and active `wal/` dedup priority.
 //! 3. WAL mid-segment bit-flip / length corruption failing closed vs. EOF torn-tail & torn-header repair.
@@ -11,7 +11,7 @@
 //! 7. `refresh_object_store_manifest` unmounting retired remote Eval LSM SSTs when `manifest.eval_ssts` empties.
 //! 8. Async WAL replication persisting `wal/REPLICATED_LSN` across restart, replaying ALL 33 `WalRecordType`s,
 //!    and hydrating/re-interning Merkle-DAG span payloads on followers.
-//! 9. `is_superuser` RLS custom-table write-scope enforcement (no `can_admin` bypass) & local admin path
+//! 9. `is_superuser` RLS custom-table write-scope enforcement (no `can_admin` circumvention) & local admin path
 //!    sandboxing (`backup_to`, `restore_pitr`, `archive_to_tape`, `restore_from_tape`, `export_iceberg_v2`).
 //! 10. Raft `InstallSnapshot` crash term monotonicity & `step_down` clearing stale `leader_id`.
 //! 11. Multi-Raft poison-pill deterministic apply errors (`InsertCustomRows` on dropped table) advancing
@@ -134,7 +134,7 @@ fn make_span(tid: TraceId, user: &str, text: &str) -> Span {
         trace_id: tid,
         span_id: SpanId::new_random(),
         user_id: user.to_string(),
-        agent_name: "redteam-agent".to_string(),
+        agent_name: "hardening-agent".to_string(),
         name: "llm_step".to_string(),
         kind: SpanKind::Llm,
         provider: "anthropic".to_string(),
@@ -158,7 +158,7 @@ fn make_score(tid: TraceId, name: &str, val: f64, id: &str) -> EvalScore {
         value_cat: None,
         source: ScoreSource::LlmJudge,
         evaluator_version: "v1".to_string(),
-        rationale: "redteam-test".to_string(),
+        rationale: "hardening-test".to_string(),
         experiment_id: String::new(),
         dataset_item_id: String::new(),
         created_ns: now,
@@ -672,7 +672,7 @@ fn test_bug08_replication_persists_lsn_all_wal_types_and_merkle_hydration() {
     let large_attr = "L".repeat(8192);
     let mut sp_keep = make_span(tid_keep, "alice", "merkle-hydrated-output-text");
     sp_keep.input_messages = vec![
-        ChatMessage::new("system", "You are a red-team verification assistant."),
+        ChatMessage::new("system", "You are a hardening verification assistant."),
         ChatMessage::new("user", "Verify Merkle-DAG replication hydration!"),
     ];
     sp_keep.tool_args = r#"{"query":"select * from spans"}"#.to_string();
@@ -705,7 +705,7 @@ fn test_bug08_replication_persists_lsn_all_wal_types_and_merkle_hydration() {
     leader
         .put_experiment(Experiment {
             experiment_id: "exp-1".into(),
-            name: "redteam-exp".into(),
+            name: "hardening-exp".into(),
             dataset_name: "eval_ds".into(),
             dataset_version: 1,
             agent_name: "agent".into(),
@@ -889,7 +889,7 @@ fn test_bug09_is_superuser_rls_and_local_admin_path_sandboxing() {
     cfg.copy_allowed_dir = Some(sandbox_dir.clone());
     let db = TrajectDb::open(cfg).unwrap();
 
-    // 1. Custom table RLS write-scope: `can_admin = true` WITHOUT `is_superuser = true` MUST NOT bypass RLS!
+    // 1. Custom table RLS write-scope: `can_admin = true` WITHOUT `is_superuser = true` MUST NOT circumvention RLS!
     let schema = CustomTableSchema::new(
         "tenant_events",
         vec![
@@ -1734,7 +1734,7 @@ fn test_bug14_coord_key_cache_bounded_fail_closed_and_nonconst_insert_cache_inva
         "CoordQueryCache MUST be invalidated by non-constant SQL INSERT!"
     );
 
-    // A write made directly on the shard bypasses the coordinator, so the opt-in cache MUST still
+    // A write made directly on the shard circumvention the coordinator, so the opt-in cache MUST still
     // serve the post-insert count (proves Part C runs with `CoordQueryCache` enabled).
     shard_db
         .query("INSERT INTO events (id, ts) VALUES ('ev2', 4)")
@@ -1950,7 +1950,7 @@ fn delete_user_purges_linked_scores_on_leader_replay_and_follower() {
                 .unwrap().rows.is_empty());
             let expected: Vec<_> = ["bob", "carol", "shared-b", "shared-trace"]
                 .into_iter()
-                .map(|id| vec![JsonValue::String(id.into()), JsonValue::String("redteam-test".into())])
+                .map(|id| vec![JsonValue::String(id.into()), JsonValue::String("hardening-test".into())])
                 .collect();
             assert_eq!(db.query(sql).unwrap().rows, expected);
             assert_eq!(
@@ -2247,7 +2247,7 @@ fn test_bug14_spawn_coordinator_smoke_with_zero_auth_anonymous() {
 
 #[test]
 fn test_snapshot_catchup_drops_last_table_and_syncs_builtin_extensions_across_restart_and_wipe() {
-    let dir = tmp_dir("tra199_snap_catalog_ext");
+    let dir = tmp_dir("tdb_snap_catalog_ext");
     let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
     let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
     for i in 0..3 {
@@ -2601,7 +2601,7 @@ fn test_snapshot_catchup_drops_last_table_and_syncs_builtin_extensions_across_re
 
 #[test]
 fn test_snapshot_catchup_partial_custom_table_drop_keeps_remaining_table() {
-    let dir = tmp_dir("tra199_partial_drop");
+    let dir = tmp_dir("tdb_partial_drop");
     let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
     let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
     for i in 0..3 {
@@ -2785,10 +2785,10 @@ fn test_snapshot_catchup_partial_custom_table_drop_keeps_remaining_table() {
 // authenticate until a restart.
 #[test]
 fn test_keyed_snapshot_import_refreshes_api_key_auth_cache() {
-    let dir = tmp_dir("tra199_auth_cache");
+    let dir = tmp_dir("tdb_auth_cache");
     let leader = TrajectDb::open(DbConfig::new(dir.join("leader"))).unwrap();
     leader
-        .query("CREATE ROLE late_reader API_KEY 'k-tra199-late'")
+        .query("CREATE ROLE late_reader API_KEY 'k-tdb-late'")
         .unwrap();
     leader
         .query("CREATE POLICY late_pol ON spans FOR late_reader USING (user_id = 'alice')")
@@ -2800,28 +2800,28 @@ fn test_keyed_snapshot_import_refreshes_api_key_auth_cache() {
 
     let follower = TrajectDb::open(DbConfig::new(dir.join("follower"))).unwrap();
     follower
-        .query("CREATE ROLE early_reader API_KEY 'k-tra199-early'")
+        .query("CREATE ROLE early_reader API_KEY 'k-tdb-early'")
         .unwrap();
     // These lookups leave a valid, populated cache behind.
     assert_eq!(
         follower
-            .resolve_api_key_role(Some("k-tra199-early"))
+            .resolve_api_key_role(Some("k-tdb-early"))
             .as_deref(),
         Some("early_reader")
     );
-    assert_eq!(follower.resolve_api_key_role(Some("k-tra199-late")), None);
+    assert_eq!(follower.resolve_api_key_role(Some("k-tdb-late")), None);
 
     follower.import_keyed_tables_json(&keyed).unwrap();
     assert_eq!(
         follower
-            .resolve_api_key_role(Some("k-tra199-late"))
+            .resolve_api_key_role(Some("k-tdb-late"))
             .as_deref(),
         Some("late_reader"),
         "a role delivered by a snapshot must authenticate without a restart"
     );
     assert_eq!(
         follower
-            .resolve_api_key_role(Some("k-tra199-early"))
+            .resolve_api_key_role(Some("k-tdb-early"))
             .as_deref(),
         Some("early_reader")
     );
@@ -2850,7 +2850,7 @@ fn test_snapshot_catchup_delivers_roles_policies_and_views_created_while_lagging
         }
     }
 
-    let dir = tmp_dir("tra199_snap_rbac");
+    let dir = tmp_dir("tdb_snap_rbac");
     let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
     let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
     for i in 0..3 {
@@ -2904,24 +2904,24 @@ fn test_snapshot_catchup_delivers_roles_policies_and_views_created_while_lagging
             .expect(sql);
     };
 
-    ddl("CREATE ROLE early_reader API_KEY 'k-tra199-early'");
+    ddl("CREATE ROLE early_reader API_KEY 'k-tdb-early'");
     // Resolving the key on every replica also leaves each auth cache valid and populated.
     wait_for("early_reader on every replica", || {
         dbs.iter().all(|db| {
-            db.resolve_api_key_role(Some("k-tra199-early")).as_deref() == Some("early_reader")
+            db.resolve_api_key_role(Some("k-tdb-early")).as_deref() == Some("early_reader")
         })
     });
 
     // Created before the partition and dropped while F lags (below).
     for sql in [
-        "CREATE ROLE doomed_reader API_KEY 'k-tra199-doomed'",
+        "CREATE ROLE doomed_reader API_KEY 'k-tdb-doomed'",
         "CREATE POLICY doomed_pol ON spans FOR doomed_reader USING (user_id = 'bob')",
         "CREATE VIEW doomed_view AS SELECT name FROM spans",
     ] {
         ddl(sql);
     }
     let has_doomed_role = |db: &TrajectDb| -> bool {
-        db.resolve_api_key_role(Some("k-tra199-doomed")).as_deref() == Some("doomed_reader")
+        db.resolve_api_key_role(Some("k-tdb-doomed")).as_deref() == Some("doomed_reader")
     };
     let has_doomed_policy = |db: &TrajectDb| -> bool {
         db.list_policies()
@@ -2936,7 +2936,7 @@ fn test_snapshot_catchup_delivers_roles_policies_and_views_created_while_lagging
 
     nodes[lag_idx].set_partitioned(true);
     for sql in [
-        "CREATE ROLE late_reader API_KEY 'k-tra199-late'",
+        "CREATE ROLE late_reader API_KEY 'k-tdb-late'",
         "GRANT SELECT ON spans TO late_reader",
         "CREATE POLICY late_pol ON spans FOR late_reader USING (user_id = 'alice')",
         "CREATE VIEW late_view AS SELECT name FROM spans",
@@ -2946,7 +2946,7 @@ fn test_snapshot_catchup_delivers_roles_policies_and_views_created_while_lagging
     router
         .propose_span_batch_quorum(
             0,
-            vec![make_span(TraceId::new_random(), "alice", "tra199-rbac-span")],
+            vec![make_span(TraceId::new_random(), "alice", "tdb-rbac-span")],
             Duration::from_secs(5),
         )
         .expect("insert span while F lags");
@@ -2960,7 +2960,7 @@ fn test_snapshot_catchup_delivers_roles_policies_and_views_created_while_lagging
     }
 
     let has_late_state = |db: &TrajectDb| -> bool {
-        db.resolve_api_key_role(Some("k-tra199-late")).as_deref() == Some("late_reader")
+        db.resolve_api_key_role(Some("k-tdb-late")).as_deref() == Some("late_reader")
             && db.list_policies().is_ok_and(|ps| {
                 ps.iter().any(|p| {
                     p.policy_name.eq_ignore_ascii_case("late_pol")
@@ -3019,13 +3019,13 @@ fn test_snapshot_catchup_delivers_roles_policies_and_views_created_while_lagging
     );
     assert_eq!(
         dbs[lag_idx]
-            .resolve_api_key_role(Some("k-tra199-early"))
+            .resolve_api_key_role(Some("k-tdb-early"))
             .as_deref(),
         Some("early_reader")
     );
     // The install replaces these keyed namespaces: what was dropped while F lagged is gone.
     assert_eq!(
-        dbs[lag_idx].resolve_api_key_role(Some("k-tra199-doomed")),
+        dbs[lag_idx].resolve_api_key_role(Some("k-tdb-doomed")),
         None,
         "F must refuse the API key of a role dropped while it lagged"
     );

@@ -1,8 +1,8 @@
 //! Hardening Regression Suite for TrajectDB v1.11.0
-//! (Tracks 5 & 6: Cross-Region Geo-Residency/WAN Replication & External Iceberg v2/Parquet Lakehouse).
+//! (Cross-Region Geo-Residency/WAN Replication & External Iceberg v2/Parquet Lakehouse).
 //!
-//! Permanently verifies EVERY SINGLE ONE of the 24 Hardening findings (`14 P0 + 10 P1`)
-//! PLUS both `hardening check` `reencrypt_with_keyring` helpers:
+//! Verifies geo-residency, WAN replication, and external lakehouse isolation invariants
+//! together with both `reencrypt_with_keyring` helpers:
 //!
 //! Part A (`src/cluster/geo_replication.rs`):
 //! - Dual/conflicting tenant attributes on `Span` & inbound `SpanUpsert` tenant mismatch
@@ -81,15 +81,15 @@ use trajectdb::storage::object_store::{
     InMemoryObjectStore, ObjectStore, S3HttpConfig, S3HttpObjectStore,
 };
 
-static RT4_SEQ: AtomicU64 = AtomicU64::new(1);
+static GEO_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     fn new(label: &str) -> Self {
-        let seq = RT4_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = GEO_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_v111_rt4_{label}_{}_{}_{}",
+            "trajectdb_v111_geolake_{label}_{}_{}_{}",
             std::process::id(),
             seq,
             now_unix_nanos()
@@ -117,7 +117,7 @@ fn mk_span(tenant: &str, tid: TraceId, sid: SpanId, name: &str, out: &str) -> Sp
         trace_id: tid,
         span_id: sid,
         user_id: "u1".into(),
-        agent_name: "rt4-agent".into(),
+        agent_name: "sec_agent".into(),
         name: name.into(),
         kind: SpanKind::Llm,
         provider: "anthropic".into(),
@@ -178,7 +178,7 @@ fn write_parquet_file(
     fs::write(path, bytes).unwrap();
 }
 
-// Minimal pure-Rust Avro OCF encoder for constructing adversarial Iceberg v2 manifests in tests.
+// Minimal pure-Rust Avro OCF encoder for constructing hardening Iceberg v2 manifests in tests.
 fn avro_zigzag(n: i64) -> u64 {
     ((n << 1) ^ (n >> 63)) as u64
 }
@@ -232,7 +232,7 @@ fn avro_ocf(schema_json: &str, datums: &[Vec<u8>]) -> Vec<u8> {
 }
 
 // ============================================================================
-// PART A: Geo-Residency & WAN Replication Adversarial Regression Tests
+// PART A: Geo-Residency & WAN Replication Hardening Regression Tests
 // ============================================================================
 
 #[test]
@@ -283,7 +283,7 @@ fn test_dual_tenant_span_and_inbound_mismatch_rejected() {
         .insert("ORG_ID".into(), JsonValue::String("global-saas".into()));
     us_stream.local_write_span(matching_span, None).unwrap();
 
-    // 2. Inbound SpanUpsert with `rec.tenant_id = "global-saas"` smuggling `span.project_id = "eu-bank"` -> REJECTED!
+    // 2. Inbound SpanUpsert with `rec.tenant_id = "global-saas"` malformed framing `span.project_id = "eu-bank"` -> REJECTED!
     let now_ns = now_unix_nanos();
     let forged_span = mk_span(
         "eu-bank",
@@ -871,7 +871,7 @@ fn test_chunked_bounded_frame_read_and_overall_deadline() {
     let mut server = WanTcpServer::spawn("127.0.0.1:0", stream, auth).unwrap();
     let addr = server.local_addr();
 
-    // Slowloris attack: declare a 12 MiB frame body, then trickle 1 byte every 50ms!
+    // Slowloris malformed input: declare a 12 MiB frame body, then trickle 1 byte every 50ms!
     // Must terminate quickly around overall deadline (~250ms), NEVER wait minutes or allocate 12 MiB!
     let t0 = Instant::now();
     let mut client = TcpStream::connect(addr).unwrap();
@@ -1406,7 +1406,7 @@ fn test_merge_regional_results_reordered_columns() {
 
 #[test]
 fn test_geo_registry_reencrypt_with_keyring() {
-    let dir = TempDirGuard::new("rt5_geo");
+    let dir = TempDirGuard::new("sec_geo");
     let eu = RegionId::new("eu-west-1").unwrap();
     let us = RegionId::new("us-east-1").unwrap();
 
@@ -1454,7 +1454,7 @@ fn test_geo_registry_reencrypt_with_keyring() {
 }
 
 // ============================================================================
-// PART B: External Iceberg v2 & Parquet Lakehouse Adversarial Regression Tests
+// PART B: External Iceberg v2 & Parquet Lakehouse Hardening Regression Tests
 // ============================================================================
 
 #[test]
@@ -1468,7 +1468,7 @@ fn test_cross_bucket_prefix_isolation_and_iceberg_meta_hijack() {
         write_parquet_bytes(Arc::clone(&schema), &[batch], Compression::SNAPPY, 100)
     };
 
-    // 1. Cross-bucket prefix attack (`lake` vs `lake-secret` in shared IncludeBucket store)
+    // 1. Cross-bucket prefix malformed input (`lake` vs `lake-secret` in shared IncludeBucket store)
     store.put("lake/good.parquet", &make_pq(1)).unwrap();
     store
         .put("lake-secret/top_secret.parquet", &make_pq(999))
@@ -1483,7 +1483,7 @@ fn test_cross_bucket_prefix_isolation_and_iceberg_meta_hijack() {
     assert_eq!(res.rows.len(), 1);
     assert_eq!(res.rows[0][0].as_i64(), Some(1));
 
-    // 2. Iceberg metadata prefix hijack (`metadata_evil/v999.metadata.json`, `metadata/sub/v999.metadata.json`,
+    // 2. Iceberg metadata prefix unauthorized override (`metadata_evil/v999.metadata.json`, `metadata/sub/v999.metadata.json`,
     //    and sibling bucket `lake-secret/iceberg/tbl/metadata/v999.metadata.json`)!
     let cols = vec!["id".to_string()];
     let store_dyn: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
@@ -1890,7 +1890,7 @@ fn test_iceberg_v2_eq_delete_partition_scope_nan_inf_and_missing_col() {
     let meta_json = format!(
         r#"{{
   "format-version": 2,
-  "table-uuid": "rt4-p0-11",
+  "table-uuid": "sec_p0-11",
   "location": "file://{}",
   "last-sequence-number": 2,
   "current-schema-id": 0,
@@ -2448,7 +2448,7 @@ fn test_numeric_bool_hive_partitions_and_iceberg_non_identity_transforms() {
     let meta_json = format!(
         r#"{{
   "format-version": 2,
-  "table-uuid": "rt4-p0-14",
+  "table-uuid": "sec_p0-14",
   "location": "file://{}",
   "last-sequence-number": 1,
   "current-schema-id": 0,
@@ -2796,7 +2796,7 @@ fn test_partition_pruned_parquet_preserves_schema_and_left_join_padding() {
 
 #[test]
 fn test_external_catalog_reencrypt_with_keyring() {
-    let dir = TempDirGuard::new("rt5_ext_cat");
+    let dir = TempDirGuard::new("sec_ext_cat");
     let lake_dir = dir.path().join("lake");
     fs::create_dir_all(&lake_dir).unwrap();
 

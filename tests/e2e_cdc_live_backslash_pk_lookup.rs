@@ -29,7 +29,7 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(label: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "tdb_tra250_{label}_{}_{}_{}",
+        "tdb_e2e_{label}_{}_{}_{}",
         std::process::id(),
         seq,
         now_unix_nanos()
@@ -107,7 +107,7 @@ impl LivePostgresGuard {
 
         let pgdata = root.join("pgdata");
         let pwfile = root.join("pgpass.txt");
-        let password = "pg_tra250_pw_42".to_string();
+        let password = "pg_tdb_pw_42".to_string();
         let user = "pgmirror_user".to_string();
         fs::write(&pwfile, format!("{password}\n")).unwrap();
 
@@ -304,7 +304,7 @@ fn test_http_and_local_sink_backslash_pk_lookup() {
             r
         })
         .collect();
-    http_sink.insert_rows("docs", rows, "tra250-seed").unwrap();
+    http_sink.insert_rows("docs", rows, "tdb-seed").unwrap();
 
     for (key, expected_body) in &cases {
         let http_row = http_sink
@@ -344,7 +344,7 @@ fn test_http_and_local_sink_backslash_pk_lookup() {
         r"SELECT count() FROM docs WHERE path = 'C:\\temp\\new.txt'",
     );
     assert_eq!(status, 200, "unexpected HTTP status: {status}, body={body}");
-    assert_eq!(body.trim(), "1", "expected TRA-21 ClickHouse escape query to return 1");
+    assert_eq!(body.trim(), "1", "expected ClickHouse escape query to return 1");
 
     drop(http_srv);
     let _ = fs::remove_dir_all(&dir);
@@ -411,7 +411,7 @@ fn test_live_pg_toast_update_backslash_pks() {
             ('a\b', repeat('y', 5000), 0),
             ('a\\b', repeat('z', 5000), 0),
             ('readme', repeat('r', 5000), 0);
-        CREATE PUBLICATION p_tra250 FOR TABLE docs;
+        CREATE PUBLICATION p_tdb FOR TABLE docs;
         "#,
     );
 
@@ -425,9 +425,9 @@ fn test_live_pg_toast_update_backslash_pks() {
         "postgres",
         &pg.user,
         &pg.password,
-        "slot_tra250",
-        "p_tra250",
-        dir.join("slot_tra250.pgcd"),
+        "slot_tdb",
+        "p_tdb",
+        dir.join("slot_tdb.pgcd"),
     );
     cfg.pg_tls_mode = PgTlsMode::Disable;
     cfg.network_policy = NetworkEndpointPolicy {

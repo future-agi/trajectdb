@@ -14,7 +14,7 @@ use trajectdb::SpanId;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "trajectdb_tra100_mr_{tag}_{}",
+        "trajectdb_mr_{tag}_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = std::fs::remove_dir_all(&p);
@@ -66,7 +66,7 @@ fn test_multiraft_peer_token_checked_before_decompression() {
     let dir = temp_dir("append");
     let node = MultiRaftClusterNode::spawn(
         MultiRaftNodeConfig::new(1, "127.0.0.1:0", dir.clone())
-            .with_peer_auth_token("tra100-raft-tok"),
+            .with_peer_auth_token("tdb-raft-tok"),
     )
     .expect("spawn multi-raft node");
 
@@ -82,7 +82,7 @@ fn test_multiraft_peer_token_checked_before_decompression() {
     let (st_auth, body_auth) = send_post_gzip(
         node.addr(),
         "/raft/group/0/append_entries",
-        Some("tra100-raft-tok"),
+        Some("tdb-raft-tok"),
         b"notgzip",
     );
     assert_eq!(

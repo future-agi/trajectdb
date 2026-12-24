@@ -26,7 +26,7 @@ impl Drop for TempDirGuard {
 
 fn make_temp_dir(tag: &str) -> TempDirGuard {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra230_{}_{}",
+        "trajectdb_e2e_{}_{}",
         tag,
         SpanId::new_random().to_hex()
     ));

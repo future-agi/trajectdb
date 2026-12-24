@@ -17,7 +17,7 @@ use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 use trajectdb::storage::tiering::RetentionPolicy;
 
-const TENANT: &str = "tra380_tenant";
+const TENANT: &str = "tdb_tenant";
 
 struct Dir(PathBuf);
 impl Drop for Dir {
@@ -28,7 +28,7 @@ impl Drop for Dir {
 
 fn temp_dir(tag: &str) -> Dir {
     let path = std::env::temp_dir().join(format!(
-        "trajectdb_tra380_{tag}_{}_{}",
+        "trajectdb_e2e_{tag}_{}_{}",
         std::process::id(),
         SpanId::new_random().to_hex()
     ));
@@ -127,7 +127,7 @@ fn proof_drops_spans_expired_by_retention_and_matches_a_reopen() {
     assert_eq!(size, 2);
 
     db.set_retention_policy(RetentionPolicy {
-        policy_id: "tra380_expire".into(),
+        policy_id: "tdb_expire".into(),
         warm_after_secs: None,
         cold_after_secs: None,
         tape_after_secs: None,
@@ -180,7 +180,7 @@ fn follower_proof_root_matches_the_leader_before_and_after_a_purge() {
 /// after a purge on the writer.
 #[test]
 fn object_store_reader_proof_root_matches_the_writer_before_and_after_a_purge() {
-    const PREFIX: &str = "tra380-reader";
+    const PREFIX: &str = "tdb-reader";
     let writer_dir = temp_dir("os_writer");
     let reader_dir = temp_dir("os_reader");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());

@@ -25,7 +25,7 @@ fn tmp_dir(prefix: &str) -> PathBuf {
         .unwrap_or_default()
         .as_nanos();
     let p = std::env::temp_dir().join(format!(
-        "trajectdb_tra201_{prefix}_{}_{}",
+        "trajectdb_e2e_{prefix}_{}_{}",
         std::process::id(),
         nanos
     ));

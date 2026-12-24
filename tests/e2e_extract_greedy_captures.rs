@@ -8,7 +8,7 @@ use trajectdb::engine::{DbConfig, TrajectDb};
 
 fn make_temp_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "tdb_tra182_{tag}_{}_{}",
+        "tdb_e2e_{tag}_{}_{}",
         std::process::id(),
         trajectdb::model::ids::now_unix_nanos()
     ));
@@ -29,7 +29,7 @@ fn test_extract_and_extract_all_repros_lazy_and_controls() {
     assert_eq!(
         r1.rows,
         vec![vec![JsonValue::String("example.com".into())]],
-        "TRA-182 Repro 1: optional (?:www.)? must be greedy and yield 'example.com'"
+        "Repro 1: optional (?:www.)? must be greedy and yield 'example.com'"
     );
 
     // Repro 2: repeated greedy first capture group `(a*)` before `(a)-` MUST take 'aa'!
@@ -37,7 +37,7 @@ fn test_extract_and_extract_all_repros_lazy_and_controls() {
     assert_eq!(
         r2.rows,
         vec![vec![JsonValue::String("aa".into())]],
-        "TRA-182 Repro 2: greedy ^(a*)(a)- on 'aaa-b' must capture 'aa'"
+        "Repro 2: greedy ^(a*)(a)- on 'aaa-b' must capture 'aa'"
     );
 
     // Repro 3: extractAll with repeated capture `(k+)=` MUST return ['k', 'kk']!
@@ -48,7 +48,7 @@ fn test_extract_and_extract_all_repros_lazy_and_controls() {
             JsonValue::String("k".into()),
             JsonValue::String("kk".into()),
         ])]],
-        "TRA-182 Repro 3: extractAll('k=1;kk=22', '(k+)=') must return ['k', 'kk']"
+        "Repro 3: extractAll('k=1;kk=22', '(k+)=') must return ['k', 'kk']"
     );
 
     // Lazy quantifier checks (must NOT be broken by simply reversing prefix loop!)
@@ -257,7 +257,7 @@ fn test_property_random_strings_against_reference_oracle() {
                 .collect();
             assert_eq!(
                 got_vec, expected,
-                "TRA-182 property mismatch on extractAll('{s}', '{pat}')"
+                "property mismatch on extractAll('{s}', '{pat}')"
             );
 
             let q_one = format!("SELECT extract('{s}', '{pat}')");
@@ -266,7 +266,7 @@ fn test_property_random_strings_against_reference_oracle() {
             assert_eq!(
                 got_one.rows[0][0],
                 JsonValue::String(exp_one),
-                "TRA-182 property mismatch on extract('{s}', '{pat}')"
+                "property mismatch on extract('{s}', '{pat}')"
             );
         }
     }
@@ -644,7 +644,7 @@ fn test_extract_differential_against_backtracking_oracle() {
                 .collect();
             assert_eq!(
                 got_vec, expected,
-                "TRA-182 differential mismatch on extractAll('{hay}', '{pat}')"
+                "differential mismatch on extractAll('{hay}', '{pat}')"
             );
 
             let q_one = format!("SELECT extract('{hay}', '{pat}')");
@@ -654,7 +654,7 @@ fn test_extract_differential_against_backtracking_oracle() {
             assert_eq!(
                 got_one.rows[0][0],
                 JsonValue::String(expected.first().cloned().unwrap_or_default()),
-                "TRA-182 differential mismatch on extract('{hay}', '{pat}')"
+                "differential mismatch on extract('{hay}', '{pat}')"
             );
         }
     }

@@ -17,7 +17,7 @@ impl TempDirGuard {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra266_{tag}_{}_{id}",
+            "trajectdb_e2e_{tag}_{}_{id}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&p);

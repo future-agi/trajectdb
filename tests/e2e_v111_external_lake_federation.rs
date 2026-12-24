@@ -15,8 +15,8 @@
 //! 3. Live Federated Hybrid Join: joins real hot `TrajectDb` `spans` & `eval_scores` against
 //!    external Parquet and Iceberg v2 lakehouse tables (`INNER` and `LEFT` joins with automatic
 //!    semi-join predicate pushdown & projection), proving 100% exact join parity with zero ETL copy.
-//! 4. Security & Anti-DoS Hardening: path traversal (`..`, `%2e%2e`, NUL), leaf & directory
-//!    symlink escapes outside `allowed_local_roots`, SSRF/metadata IPs & invalid buckets,
+//! 4. Security & Bounded-Cost Hardening: path traversal (`..`, `%2e%2e`, NUL), leaf & directory
+//!    symlink escapes outside `allowed_local_roots`, destination-host validation/metadata IPs & invalid buckets,
 //!    `max_rows_per_scan` / `max_files_per_scan` / `max_scan_bytes` caps, cross-tenant catalog
 //!    isolation, and KMS TDE zero-plaintext + CRC32C + `0600` + downgrade protection on `TEXT01`.
 
@@ -1213,7 +1213,7 @@ fn test_live_federated_join_hot_trajectdb_spans_with_external_lake() {
 }
 
 // =============================================================================
-// TEST 4: Security, Symlink Escape, SSRF, Anti-DoS Caps, Tenant Isolation & KMS TDE TEXT01
+// TEST 4: Security, Symlink Escape, destination-host validation, Bounded-Cost Caps, Tenant Isolation & KMS TDE TEXT01
 // =============================================================================
 
 #[test]
@@ -1237,7 +1237,7 @@ fn test_security_sandbox_dos_caps_tenant_isolation_and_kms_tde_text01() {
     #[cfg(unix)]
     let scanner = ExternalParquetScanner::new(policy.clone());
 
-    // 1. Path traversal, NUL byte, percent-encoded traversal, and SSRF rejections!
+    // 1. Path traversal, NUL byte, percent-encoded traversal, and destination-host validation rejections!
     let bad_uris = [
         "../../etc/passwd",
         &format!("file://{}/../outside/secret.parquet", sandbox.display()),
@@ -1304,7 +1304,7 @@ fn test_security_sandbox_dos_caps_tenant_isolation_and_kms_tde_text01() {
         let _ = fs::remove_file(&dir_escape);
     }
 
-    // 3. Anti-DoS caps (`max_rows_per_scan`, `max_files_per_scan`, `max_scan_bytes`)!
+    // 3. Bounded-Cost caps (`max_rows_per_scan`, `max_files_per_scan`, `max_scan_bytes`)!
     // `good.parquet` has 150 rows.
     let cap_rows_scanner =
         ExternalParquetScanner::new(policy.clone().with_max_rows_per_scan(50));
@@ -1464,7 +1464,7 @@ fn test_security_sandbox_dos_caps_tenant_isolation_and_kms_tde_text01() {
         .unwrap();
     assert!(matches!(err_crc, DbError::Corruption(_)));
 
-    // Downgrade attack: plaintext TEXT01 catalog MUST be rejected when KeyRing is configured!
+    // Downgrade malformed input: plaintext TEXT01 catalog MUST be rejected when KeyRing is configured!
     let plain_dir = tmp.path().join("plain_cat");
     let plain_cat = ExternalTableCatalog::open(&plain_dir, None).unwrap();
     plain_cat
@@ -1614,7 +1614,7 @@ fn test_local_fs_mount_null_stats_zero_match_and_partition_only_proj() {
 }
 
 // =============================================================================
-// TEST 6: Adversarial Iceberg Manifest Escape & Federated Join Output Cap
+// TEST 6: Hardening Iceberg Manifest Escape & Federated Join Output Cap
 // =============================================================================
 
 #[test]
@@ -1652,7 +1652,7 @@ fn test_adversarial_iceberg_manifest_escape_and_join_caps() {
         "cross-table Iceberg manifest escape MUST fail closed with PermissionDenied, got {err:?}"
     );
 
-    // Federated join Cartesian explosion DoS cap (`max_output_rows`)!
+    // Federated join Cartesian explosion resource-limit cap (`max_output_rows`)!
     let dup_pq = sandbox.join("dup.parquet");
     let dup_bytes = write_20col_multi_rg_parquet(0, 1, 20, "2026-12-07", "us");
     fs::write(&dup_pq, dup_bytes).unwrap();

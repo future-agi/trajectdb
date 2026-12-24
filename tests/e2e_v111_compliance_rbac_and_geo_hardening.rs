@@ -17,7 +17,7 @@
 //! 4. Universal fail-closed geo-residency write enforcement across ALL write paths
 //!    (spans, LWW spans, custom tables, user tables, scores, RL signals, memories, media blobs,
 //!    MCAP, video tracks, 4D spatial), case-insensitive keys/values, `JsonValue::Int` tenant IDs,
-//!    configured OIDC `tenant_rls_column`, AND `default_deny_unregistered` (including batch smuggling).
+//!    configured OIDC `tenant_rls_column`, AND `default_deny_unregistered` (including batch malformed framing).
 //! 5. `verify_compliance` fails closed on tampered SIEM audit chain, reports truthful
 //!    `pq_tls_enabled` (default `false`, `true` when configured), and CLI `verify-compliance`
 //!    cryptographically verifies `ML-DSA-65 + Ed25519` signatures & rejects forged `{"all_passed":true}`.
@@ -87,7 +87,7 @@ fn temp_dir(label: &str) -> PathBuf {
         .unwrap_or_default()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_rt5_fix5_{label}_{}_{}",
+        "trajectdb_sec_fix5_{label}_{}_{}",
         std::process::id(),
         nanos
     ));
@@ -1156,7 +1156,7 @@ fn test_geo_residency_universal_write_paths_case_int_oidc_and_default_deny() {
         }]),
         Err(DbError::PermissionDenied(ref m)) if m.contains("geo_residency_violation")
     ));
-    // Batch smuggling: authorized `us-corp` span + untagged span MUST fail closed!
+    // Batch malformed framing: authorized `us-corp` span + untagged span MUST fail closed!
     let mut us_attrs = BTreeMap::new();
     us_attrs.insert("org_id".into(), JsonValue::String("us-corp".into()));
     let us_span = Span {
@@ -1788,7 +1788,7 @@ fn test_stateless_s3_lww_feeds_incremental_rollups() {
 
     let store = Arc::new(LocalFsObjectStore::new(&s3_dir).unwrap());
     let s3_cfg = StatelessS3Config {
-        prefix: "rt5-test".into(),
+        prefix: "sec_test".into(),
         durability: StatelessDurability::Sync,
         snapshot_every: 100,
         ..StatelessS3Config::default()
@@ -2031,7 +2031,7 @@ try {{
 
 #[test]
 fn test_coordinator_cli_kms_flags_and_spill_tde() {
-    let dir = temp_dir("rt2_p0_2_coord_kms");
+    let dir = temp_dir("sec_coord_kms");
     let bin = env!("CARGO_BIN_EXE_trajectdb");
 
     // 1. Help documents `--kms-key-file` & `--kms-key-env`

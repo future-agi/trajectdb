@@ -40,7 +40,7 @@ const FAR_ABOVE_CEILING: u64 = 1_000_000_000_000;
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra65_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -278,35 +278,35 @@ fn test_append_entries_term_overflow_rejected_400_and_cluster_survives_restart()
             let (status, resp_body) = raw_http_post(&addr, path, body);
             assert_eq!(
                 status, 400,
-                "TRA-65 violation: {path} with a term past MAX_RAFT_TERM_JUMP returned HTTP {status} (body={resp_body}) for payload={body}"
+                "violation: {path} with a term past MAX_RAFT_TERM_JUMP returned HTTP {status} (body={resp_body}) for payload={body}"
             );
         }
         for body in ae_payloads {
             let (status, resp_body) = raw_http_post(&addr, "/raft/group/0/append_entries", body);
             assert_eq!(
                 status, 400,
-                "TRA-65 violation: AppendEntries with out-of-range/i64::MAX term returned HTTP {status} (body={resp_body}) for payload={body}"
+                "violation: AppendEntries with out-of-range/i64::MAX term returned HTTP {status} (body={resp_body}) for payload={body}"
             );
         }
         for body in rv_payloads {
             let (status, resp_body) = raw_http_post(&addr, "/raft/group/0/request_vote", body);
             assert_eq!(
                 status, 400,
-                "TRA-65 violation: RequestVote with out-of-range/i64::MAX term returned HTTP {status} (body={resp_body}) for payload={body}"
+                "violation: RequestVote with out-of-range/i64::MAX term returned HTTP {status} (body={resp_body}) for payload={body}"
             );
         }
         for body in is_payloads {
             let (status, resp_body) = raw_http_post(&addr, "/raft/group/0/install_snapshot", body);
             assert_eq!(
                 status, 400,
-                "TRA-65 violation: InstallSnapshot with out-of-range/i64::MAX term returned HTTP {status} (body={resp_body}) for payload={body}"
+                "violation: InstallSnapshot with out-of-range/i64::MAX term returned HTTP {status} (body={resp_body}) for payload={body}"
             );
         }
         for body in tn_payloads {
             let (status, resp_body) = raw_http_post(&addr, "/raft/group/0/timeout_now", body);
             assert_eq!(
                 status, 400,
-                "TRA-65 violation: TimeoutNow with out-of-range/i64::MAX term returned HTTP {status} (body={resp_body}) for payload={body}"
+                "violation: TimeoutNow with out-of-range/i64::MAX term returned HTTP {status} (body={resp_body}) for payload={body}"
             );
         }
     }
@@ -332,7 +332,7 @@ fn test_append_entries_term_overflow_rejected_400_and_cluster_survives_restart()
         let (status, resp_body) = raw_http_post(&leader_addr, "/raft/group/0/propose", &body);
         assert_eq!(
             status, 400,
-            "TRA-65 violation: Propose with expected_fencing_term={bad_ft} returned HTTP {status} (body={resp_body})"
+            "violation: Propose with expected_fencing_term={bad_ft} returned HTTP {status} (body={resp_body})"
         );
     }
 
@@ -353,7 +353,7 @@ fn test_append_entries_term_overflow_rejected_400_and_cluster_survives_restart()
         let (status, resp_body) = raw_http_post(&leader_addr, "/raft/group/0/propose", body);
         assert_eq!(
             status, 400,
-            "TRA-65 violation: epoch_fence propose returned HTTP {status} (body={resp_body}) for payload={body}"
+            "violation: epoch_fence propose returned HTTP {status} (body={resp_body}) for payload={body}"
         );
     }
 
@@ -364,12 +364,12 @@ fn test_append_entries_term_overflow_rejected_400_and_cluster_survives_restart()
         assert_eq!(
             meta_after.as_deref(),
             Some(meta_before.as_slice()),
-            "TRA-65 violation: raft_meta.state modified on node {nid}"
+            "violation: raft_meta.state modified on node {nid}"
         );
         assert_eq!(
             fg_after.as_deref(),
             Some(fg_before.as_slice()),
-            "TRA-65 violation: fencing_guard.json modified on node {nid}"
+            "violation: fencing_guard.json modified on node {nid}"
         );
     }
 
@@ -379,7 +379,7 @@ fn test_append_entries_term_overflow_rejected_400_and_cluster_survives_restart()
     let sp = Span {
         trace_id: TraceId::new_random(),
         span_id: SpanId::new_random(),
-        name: "tra65_post_attack_span".into(),
+        name: "tdb_post_attack_span".into(),
         kind: SpanKind::Llm,
         ..Span::default()
     };
@@ -412,7 +412,7 @@ fn test_append_entries_term_overflow_rejected_400_and_cluster_survives_restart()
     let routed_span = Span {
         trace_id: TraceId::new_random(),
         span_id: SpanId::new_random(),
-        name: "tra65_routed_span".into(),
+        name: "tdb_routed_span".into(),
         kind: SpanKind::Llm,
         ..Span::default()
     };
@@ -485,7 +485,7 @@ fn test_append_entries_term_overflow_rejected_400_and_cluster_survives_restart()
     let after_restart_span = Span {
         trace_id: TraceId::new_random(),
         span_id: SpanId::new_random(),
-        name: "tra65_after_restart_span".into(),
+        name: "tdb_after_restart_span".into(),
         kind: SpanKind::Llm,
         ..Span::default()
     };

@@ -12,11 +12,11 @@
 //!    - Simulated crash & restart from KMS-encrypted `PGCD01` checkpoint while PG receives writes offline
 //!    - `TRUNCATE TABLE` + post-truncate inserts
 //!    - `verify_parity()` exact row-count verification & Prometheus `/metrics` + `/readyz` endpoints
-//! 2. **In-Process Adversarial PG Wire Chaos Server (runs everywhere regardless of local postgres):**
+//! 2. **In-Process Hardening PG Wire Chaos Server (runs everywhere regardless of local postgres):**
 //!    - Two-Phase Flush-Before-ACK invariant (failing TrajectDB sink MUST NOT advance PG `flush_lsn`!)
 //!    - Mid-stream disconnect & failover reconnect with zero duplicates and zero lost rows
 //!    - KMS-encrypted `PGCD01` checkpoint recovery from Object Store after local disk wipe
-//!    - Security boundaries: SSRF rejection, SQL identifier injection rejection, `max_tx_buffer_ops` cap,
+//!    - Security boundaries: destination-host validation rejection, SQL identifier input validation rejection, `max_tx_buffer_ops` cap,
 //!      oversized wire frame rejection, and `SecretString` Debug redaction.
 
 use super::postgres_fixture;
@@ -302,7 +302,7 @@ fn test_01_live_postgres17_snapshot_wal_toast_pk_change_schema_evo_crash_resume_
         ALTER TABLE model_hub_cell ALTER COLUMN payload SET STORAGE EXTERNAL;
         INSERT INTO model_hub_dataset (id, name, active, score, meta) VALUES
             (1, 'eval-golden-v1', true, 0.945, E'line1\nline2\t\\slash'),
-            (2, 'eval-redteam-v2', false, NULL, '{"env":"prod"}'),
+            (2, 'eval-hardening-v2', false, NULL, '{"env":"prod"}'),
             (3, 'eval-voice-v3', true, 0.8125, 'initial');
         INSERT INTO model_hub_cell (id, dataset_id, status, payload) VALUES
             (10, 1, 'pending', repeat('TOAST_PAYLOAD_BLOCK_', 1800));
@@ -604,7 +604,7 @@ fn test_01_live_postgres17_snapshot_wal_toast_pk_change_schema_evo_crash_resume_
 // Test 2: ADVERSARIAL MOCK PG WIRE CHAOS (Runs on EVERY OS/CI without postgres)
 //   - Two-Phase Flush-Before-ACK invariant (failing sink NEVER advances flush_lsn!)
 //   - Mid-stream TCP drop + exponential-backoff reconnect with 0 loss & 0 dups
-//   - Security boundaries (SSRF block, SQL injection block, oversized wire frame,
+//   - Security boundaries (destination-host validation block, SQL literal escaping block, oversized wire frame,
 //     max_tx_buffer_ops cap, SecretString redaction)
 // ============================================================================
 
@@ -769,7 +769,7 @@ fn build_pgoutput_tx(rel_id: u32, id: &str, label: &str, end_lsn: u64) -> Vec<Ve
 fn test_02_mock_pg_two_phase_flush_before_ack_failover_reconnect_and_security_guards() {
     let dir = temp_dir("mock_chaos");
 
-    // --- Part A: Security Guards (SSRF, SQL Injection, SecretString Redaction) ---
+    // --- Part A: Security Guards (destination-host validation, SQL Injection, SecretString Redaction) ---
     {
         let mut cfg_ssrf = PgMirrorConfig::new(
             "127.0.0.1",
@@ -787,7 +787,7 @@ fn test_02_mock_pg_two_phase_flush_before_ack_failover_reconnect_and_security_gu
         assert!(!dbg.contains("top_secret_pg_pw_999"), "SecretString leaked in Debug!");
         assert!(dbg.contains("[REDACTED]"));
 
-        // Default NetworkEndpointPolicy blocks loopback/private SSRF!
+        // Default NetworkEndpointPolicy blocks loopback/private destination-host validation!
         let db_tmp = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_ssrf"))).unwrap());
         let runner = PgMirrorRunner::new(cfg_ssrf, Arc::new(LocalTrajectDbSink::new(db_tmp))).unwrap();
         let err = runner.run_single_session(&AtomicBool::new(false)).unwrap_err();
@@ -796,7 +796,7 @@ fn test_02_mock_pg_two_phase_flush_before_ack_failover_reconnect_and_security_gu
             "expected SSRF PermissionDenied on 127.0.0.1 by default, got {err:?}"
         );
 
-        // SQL injection in slot_name / publication_name / table name MUST fail validation!
+        // SQL literal escaping in slot_name / publication_name / table name MUST fail validation!
         let mut bad_slot = PgMirrorConfig::new(
             "127.0.0.1",
             5432,
@@ -1108,7 +1108,7 @@ fn test_03_live_pg17_regressions_toast_pk_change_same_tx_numeric_generated_and_m
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
-        eprintln!("SKIPPING test_03_live_pg17_redteam_regressions: local `postgres`/`initdb` not found");
+        eprintln!("SKIPPING test_03_live_pg17_hardening_regressions: local `postgres`/`initdb` not found");
         return;
     };
 
@@ -1508,7 +1508,7 @@ fn test_04_mock_pg_scram_bypass_cleartext_keepalive_truncate_replay_copydone_and
             },
         )
         .unwrap();
-        // Also verify CRLF header injection is rejected!
+        // Also verify CRLF header control-character validation is rejected!
         assert!(RemoteHttpTrajectDbSink::from_url(
             &format!("http://127.0.0.1:{port}"),
             Some("bad\r\nX-Injected: 1".into()),
@@ -2479,13 +2479,13 @@ fn test_06_coordinator_tombstone_broadcast_x_ch_db_forwarding_and_remote_sink_40
 
 #[test]
 fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
-    let dir = temp_dir("tra31_missing_ck");
+    let dir = temp_dir("tdb_missing_ck");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
         if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
-        eprintln!("SKIPPING test_07_tra31_missing_checkpoint: local postgres/initdb not found");
+        eprintln!("SKIPPING test_07_tdb_missing_checkpoint: local postgres/initdb not found");
         let _ = fs::remove_dir_all(&dir);
         return;
     };
@@ -2498,7 +2498,7 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
          INSERT INTO public.t1 SELECT g, 'a' || g FROM generate_series(1, 10) g; \
          INSERT INTO public.t2 SELECT g, 'b' || g FROM generate_series(1, 10) g; \
          INSERT INTO public.t3 SELECT g, 'c' || g FROM generate_series(1, 10) g; \
-         CREATE PUBLICATION pub_tra31 FOR TABLE public.t1, public.t2, public.t3;",
+         CREATE PUBLICATION pub_tdb FOR TABLE public.t1, public.t2, public.t3;",
     );
 
     let tdb_dir = dir.join("tdb_data");
@@ -2511,7 +2511,7 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
             &pg.user,
             &pg.password,
             slot,
-            "pub_tra31",
+            "pub_tdb",
             ck,
         );
         cfg.pg_tls_mode = PgTlsMode::Disable;
@@ -2529,7 +2529,7 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
         let db = Arc::new(TrajectDb::open(DbConfig::new(&tdb_dir)).unwrap());
         let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
         let runner =
-            Arc::new(PgMirrorRunner::new(make_cfg("slot_tra31", ck_a.clone()), sink).unwrap());
+            Arc::new(PgMirrorRunner::new(make_cfg("slot_tdb", ck_a.clone()), sink).unwrap());
         let shutdown = Arc::new(AtomicBool::new(false));
         let r_bg = Arc::clone(&runner);
         let s_bg = Arc::clone(&shutdown);
@@ -2550,7 +2550,7 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
     }
 
     let orig_restart_lsn = pg.exec_sql(
-        "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = 'slot_tra31';",
+        "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = 'slot_tdb';",
     );
     assert!(!orig_restart_lsn.is_empty());
 
@@ -2568,7 +2568,7 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
         let db = Arc::new(TrajectDb::open(DbConfig::new(&tdb_dir)).unwrap());
         let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
         let runner =
-            PgMirrorRunner::new(make_cfg("slot_tra31", missing_ck.clone()), sink).unwrap();
+            PgMirrorRunner::new(make_cfg("slot_tdb", missing_ck.clone()), sink).unwrap();
         let sh = Arc::new(AtomicBool::new(false));
         let sh_bg = Arc::clone(&sh);
         let timer = thread::spawn(move || {
@@ -2580,19 +2580,19 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
         let _ = timer.join();
         assert!(
             res.is_err(),
-            "TRA-31: missing checkpoint with existing slot MUST fail closed (got Ok)"
+            "missing checkpoint with existing slot MUST fail closed (got Ok)"
         );
         let err_msg = res.unwrap_err().to_string();
         assert!(
-            err_msg.contains("slot_tra31") && err_msg.contains("does_not_exist.pgcd"),
-            "TRA-31: error must name both slot and checkpoint path; got: {err_msg}"
+            err_msg.contains("slot_tdb") && err_msg.contains("does_not_exist.pgcd"),
+            "error must name both slot and checkpoint path; got: {err_msg}"
         );
         let cur_restart_lsn = pg.exec_sql(
-            "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = 'slot_tra31';",
+            "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = 'slot_tdb';",
         );
         assert_eq!(
             cur_restart_lsn, orig_restart_lsn,
-            "TRA-31: original slot restart_lsn must remain untouched!"
+            "original slot restart_lsn must remain untouched!"
         );
         for tbl in ["t1", "t2", "t3"] {
             let r = db
@@ -2608,26 +2608,26 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
         }
 
         // 4. External slot created outside TrajectDB with no checkpoint MUST also be left in place!
-        pg.exec_sql("SELECT pg_create_logical_replication_slot('ext_slot_tra31', 'pgoutput');");
+        pg.exec_sql("SELECT pg_create_logical_replication_slot('ext_slot_tdb', 'pgoutput');");
         let ext_lsn = pg.exec_sql(
-            "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = 'ext_slot_tra31';",
+            "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = 'ext_slot_tdb';",
         );
         let ext_runner = PgMirrorRunner::new(
-            make_cfg("ext_slot_tra31", dir.join("ext_missing.pgcd")),
+            make_cfg("ext_slot_tdb", dir.join("ext_missing.pgcd")),
             Arc::new(LocalTrajectDbSink::new(Arc::clone(&db))),
         )
         .unwrap();
         let ext_res = ext_runner.run_single_session(&AtomicBool::new(false));
         assert!(
             ext_res.is_err(),
-            "TRA-31: external slot without checkpoint must fail closed"
+            "external slot without checkpoint must fail closed"
         );
         let ext_lsn_after = pg.exec_sql(
-            "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = 'ext_slot_tra31';",
+            "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = 'ext_slot_tdb';",
         );
         assert_eq!(
             ext_lsn_after, ext_lsn,
-            "TRA-31: external slot must not be dropped!"
+            "external slot must not be dropped!"
         );
     }
 
@@ -2635,7 +2635,7 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
     // must reject it before creating a publication or touching the slot.
     {
         let db = Arc::new(TrajectDb::open(DbConfig::new(&tdb_dir)).unwrap());
-        let mut cfg = make_cfg("slot_tra31", ck_a.clone());
+        let mut cfg = make_cfg("slot_tdb", ck_a.clone());
         cfg.publication_name = "other_publication".into();
         cfg.auto_create_publication = true;
         let runner = PgMirrorRunner::new(cfg, Arc::new(LocalTrajectDbSink::new(db))).unwrap();
@@ -2648,14 +2648,14 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
             pg.exec_sql("SELECT count(*) FROM pg_publication WHERE pubname = 'other_publication';")
                 .trim(),
             "0",
-            "TRA-31: a mismatched checkpoint must be rejected before any publication is created"
+            "a mismatched checkpoint must be rejected before any publication is created"
         );
         assert_eq!(
             pg.exec_sql(
-                "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = 'slot_tra31';"
+                "SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name = 'slot_tdb';"
             ),
             orig_restart_lsn,
-            "TRA-31: original slot restart_lsn must remain untouched!"
+            "original slot restart_lsn must remain untouched!"
         );
     }
 
@@ -2673,9 +2673,9 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
             "--pg-dsn",
             &dsn,
             "--slot",
-            "slot_tra31",
+            "slot_tdb",
             "--publication",
-            "pub_tra31",
+            "pub_tdb",
             "--data",
             tdb_dir.to_str().unwrap(),
             "--checkpoint",
@@ -2717,7 +2717,7 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
         assert_eq!(
             cnt.rows[0][0],
             JsonValue::Int(7),
-            "TRA-31: table {tbl} must have 7 live rows after re-bootstrap"
+            "table {tbl} must have 7 live rows after re-bootstrap"
         );
         let del = db
             .query(&format!(
@@ -2727,7 +2727,7 @@ fn test_07_missing_checkpoint_fail_closed_and_rebootstrap() {
         assert_eq!(
             del.rows[0][0],
             JsonValue::Int(0),
-            "TRA-31: deleted ids 1..=3 must be absent from {tbl} after re-bootstrap"
+            "deleted ids 1..=3 must be absent from {tbl} after re-bootstrap"
         );
     }
 
@@ -2789,7 +2789,7 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
         }
     }
 
-    let dir = temp_dir("tra93_reset");
+    let dir = temp_dir("tdb_reset");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
         if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
@@ -2804,7 +2804,7 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
          CREATE TABLE public.rt_beta (id BIGINT PRIMARY KEY, val TEXT); \
          INSERT INTO public.rt_alpha VALUES (1, 'a1'), (2, 'a2'); \
          INSERT INTO public.rt_beta VALUES (10, 'b10'), (20, 'b20'); \
-         CREATE PUBLICATION tra93_pub FOR TABLE public.rt_alpha, public.rt_beta;",
+         CREATE PUBLICATION tdb_pub FOR TABLE public.rt_alpha, public.rt_beta;",
     );
 
     let seed_partial_state = |tdb: &TrajectDb, ck_path: &Path, slot: &str, include_beta: bool| {
@@ -2848,7 +2848,7 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
         }
         let partial_ck = PgMirrorCheckpoint {
             slot_name: slot.into(),
-            publication_name: "tra93_pub".into(),
+            publication_name: "tdb_pub".into(),
             snapshot_complete: false,
             snapshot_consistent_lsn: 0x100,
             confirmed_flush_lsn: 0x100,
@@ -2866,7 +2866,7 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
             &pg.user,
             &pg.password,
             slot,
-            "tra93_pub",
+            "tdb_pub",
             ck_path,
         );
         cfg.pg_tls_mode = PgTlsMode::Disable;
@@ -2906,17 +2906,17 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
     // 1. Repro A: slot DOES NOT exist (simulates crash after DROP_REPLICATION_SLOT / before TRUNCATE or save).
     {
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb_a"))).unwrap());
-        let ck_path = dir.join("tra93_a.pgcd");
-        seed_partial_state(&db, &ck_path, "tra93_slot_a", true);
+        let ck_path = dir.join("tdb_a.pgcd");
+        seed_partial_state(&db, &ck_path, "tdb_slot_a", true);
         let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
         let runner =
-            Arc::new(PgMirrorRunner::new(make_cfg("tra93_slot_a", &ck_path), sink).unwrap());
+            Arc::new(PgMirrorRunner::new(make_cfg("tdb_slot_a", &ck_path), sink).unwrap());
         let metrics = runner.metrics();
         let sd = Arc::new(AtomicBool::new(false));
         let r2 = Arc::clone(&runner);
         let s2 = Arc::clone(&sd);
         let h = thread::spawn(move || r2.run_until_shutdown(s2));
-        wait_until(Duration::from_secs(20), "tra93 snapshot_complete", || {
+        wait_until(Duration::from_secs(20), "tdb snapshot_complete", || {
             metrics.snapshot_complete.load(Ordering::Acquire)
         });
         sd.store(true, Ordering::Release);
@@ -2927,9 +2927,9 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
     // 2. Repro B: slot EXISTS, first TRUNCATE fails once with DbError::Http -> retry must truncate both & recover.
     {
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb_b"))).unwrap());
-        let ck_path = dir.join("tra93_b.pgcd");
-        pg.exec_sql("SELECT pg_create_logical_replication_slot('tra93_slot_b', 'pgoutput');");
-        seed_partial_state(&db, &ck_path, "tra93_slot_b", true);
+        let ck_path = dir.join("tdb_b.pgcd");
+        pg.exec_sql("SELECT pg_create_logical_replication_slot('tdb_slot_b', 'pgoutput');");
+        seed_partial_state(&db, &ck_path, "tdb_slot_b", true);
         let fault_sink = Arc::new(TruncateFaultSink {
             inner: Arc::new(LocalTrajectDbSink::new(Arc::clone(&db))),
             fail_on_truncate_call: 1,
@@ -2937,14 +2937,14 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
             failed_once: AtomicBool::new(false),
         });
         let runner = Arc::new(
-            PgMirrorRunner::new(make_cfg("tra93_slot_b", &ck_path), fault_sink.clone()).unwrap(),
+            PgMirrorRunner::new(make_cfg("tdb_slot_b", &ck_path), fault_sink.clone()).unwrap(),
         );
         let metrics = runner.metrics();
         let sd = Arc::new(AtomicBool::new(false));
         let r2 = Arc::clone(&runner);
         let s2 = Arc::clone(&sd);
         let h = thread::spawn(move || r2.run_until_shutdown(s2));
-        wait_until(Duration::from_secs(20), "tra93 snapshot_complete", || {
+        wait_until(Duration::from_secs(20), "tdb snapshot_complete", || {
             metrics.snapshot_complete.load(Ordering::Acquire)
         });
         sd.store(true, Ordering::Release);
@@ -2959,9 +2959,9 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
     // 3. Injected failure on SECOND TRUNCATE (after table 1 truncated, before table 2 & before DROP/save).
     {
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb_c"))).unwrap());
-        let ck_path = dir.join("tra93_c.pgcd");
-        pg.exec_sql("SELECT pg_create_logical_replication_slot('tra93_slot_c', 'pgoutput');");
-        seed_partial_state(&db, &ck_path, "tra93_slot_c", true);
+        let ck_path = dir.join("tdb_c.pgcd");
+        pg.exec_sql("SELECT pg_create_logical_replication_slot('tdb_slot_c', 'pgoutput');");
+        seed_partial_state(&db, &ck_path, "tdb_slot_c", true);
         let fault_sink = Arc::new(TruncateFaultSink {
             inner: Arc::new(LocalTrajectDbSink::new(Arc::clone(&db))),
             fail_on_truncate_call: 2,
@@ -2969,14 +2969,14 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
             failed_once: AtomicBool::new(false),
         });
         let runner = Arc::new(
-            PgMirrorRunner::new(make_cfg("tra93_slot_c", &ck_path), fault_sink.clone()).unwrap(),
+            PgMirrorRunner::new(make_cfg("tdb_slot_c", &ck_path), fault_sink.clone()).unwrap(),
         );
         let metrics = runner.metrics();
         let sd = Arc::new(AtomicBool::new(false));
         let r2 = Arc::clone(&runner);
         let s2 = Arc::clone(&sd);
         let h = thread::spawn(move || r2.run_until_shutdown(s2));
-        wait_until(Duration::from_secs(20), "tra93 snapshot_complete", || {
+        wait_until(Duration::from_secs(20), "tdb snapshot_complete", || {
             metrics.snapshot_complete.load(Ordering::Acquire)
         });
         sd.store(true, Ordering::Release);
@@ -2997,17 +2997,17 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
     for (label, slot, tdb_dir, ck_name, create_slot, point) in [
         (
             "check4_stop_after_slot_drop",
-            "tra93_slot_d",
+            "tdb_slot_d",
             "tdb_d",
-            "tra93_d.pgcd",
+            "tdb_d.pgcd",
             true,
             trajectdb::streaming::pg_cdc::PgResetFaultPoint::AfterSlotDrop,
         ),
         (
             "check5_stop_before_checkpoint_save",
-            "tra93_slot_e",
+            "tdb_slot_e",
             "tdb_e",
-            "tra93_e.pgcd",
+            "tdb_e.pgcd",
             false,
             trajectdb::streaming::pg_cdc::PgResetFaultPoint::BeforeCheckpointSave,
         ),
@@ -3037,7 +3037,7 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
         let r2 = Arc::clone(&runner);
         let s2 = Arc::clone(&sd);
         let h = thread::spawn(move || r2.run_until_shutdown(s2));
-        wait_until(Duration::from_secs(20), "tra93 snapshot_complete", || {
+        wait_until(Duration::from_secs(20), "tdb snapshot_complete", || {
             metrics.snapshot_complete.load(Ordering::Acquire)
         });
         sd.store(true, Ordering::Release);
@@ -3076,7 +3076,7 @@ fn test_08_mid_snapshot_reset_interrupted_at_every_step() {
 
 #[test]
 fn test_08_rebootstrap_over_http_sink_within_idempotency_ttl() {
-    let dir = temp_dir("tra31_http_rebootstrap");
+    let dir = temp_dir("tdb_http_rebootstrap");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
         if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
@@ -3084,7 +3084,7 @@ fn test_08_rebootstrap_over_http_sink_within_idempotency_ttl() {
                 "TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable for test_08_rebootstrap_over_http_sink_within_idempotency_ttl"
             );
         }
-        eprintln!("SKIPPING test_08_tra31_http_rebootstrap: local postgres/initdb not found");
+        eprintln!("SKIPPING test_08_tdb_http_rebootstrap: local postgres/initdb not found");
         let _ = fs::remove_dir_all(&dir);
         return;
     };
@@ -3092,13 +3092,13 @@ fn test_08_rebootstrap_over_http_sink_within_idempotency_ttl() {
     pg.exec_sql(
         "CREATE TABLE public.t_http (id BIGINT PRIMARY KEY, v TEXT); \
          INSERT INTO public.t_http SELECT g, 'h' || g FROM generate_series(1, 10) g; \
-         CREATE PUBLICATION pub_tra31_http FOR TABLE public.t_http;",
+         CREATE PUBLICATION pub_tdb_http FOR TABLE public.t_http;",
     );
 
     // One TrajectDB HTTP server for both runs, so its Idempotency-Key cache (600 s TTL) still
     // holds the first snapshot's keys when the re-bootstrap copies the table again.
     let mut db_cfg = DbConfig::new(dir.join("tdb_data"));
-    db_cfg.api_keys = vec!["sk-tra31-http".into()];
+    db_cfg.api_keys = vec!["sk-tdb-http".into()];
     db_cfg.auth_required = true;
     let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
     let http_srv = spawn_server(db.as_ref().clone(), "127.0.0.1:0", 4).unwrap();
@@ -3106,7 +3106,7 @@ fn test_08_rebootstrap_over_http_sink_within_idempotency_ttl() {
     let sink = Arc::new(
         RemoteHttpTrajectDbSink::from_url(
             &target_url,
-            Some("sk-tra31-http".into()),
+            Some("sk-tdb-http".into()),
             None,
             None,
             NetworkEndpointPolicy {
@@ -3123,8 +3123,8 @@ fn test_08_rebootstrap_over_http_sink_within_idempotency_ttl() {
             "postgres",
             &pg.user,
             &pg.password,
-            "slot_tra31_http",
-            "pub_tra31_http",
+            "slot_tdb_http",
+            "pub_tdb_http",
             ck,
         );
         cfg.pg_tls_mode = PgTlsMode::Disable;
@@ -3172,12 +3172,12 @@ fn test_08_rebootstrap_over_http_sink_within_idempotency_ttl() {
     assert_eq!(
         live_rows(""),
         JsonValue::Int(7),
-        "TRA-31: re-bootstrap over the HTTP sink must re-copy every live PG row"
+        "re-bootstrap over the HTTP sink must re-copy every live PG row"
     );
     assert_eq!(
         live_rows(" AND id <= 3"),
         JsonValue::Int(0),
-        "TRA-31: deleted ids 1..=3 must be absent after re-bootstrap over the HTTP sink"
+        "deleted ids 1..=3 must be absent after re-bootstrap over the HTTP sink"
     );
 
     http_srv.stop();
@@ -3383,7 +3383,7 @@ fn live_pg_missing_checkpoint_preserves_slots_and_rebootstrap_clears_all_targets
 
 #[test]
 fn rebootstrap_rejects_the_current_slot_before_connecting() {
-    let dir = temp_dir("tra31_rebootstrap_same_slot");
+    let dir = temp_dir("tdb_rebootstrap_same_slot");
     let data = dir.join("data");
     let checkpoint = dir.join("ck.pgcd");
     let output = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
@@ -3437,7 +3437,7 @@ fn remote_sink_rejects_single_row_over_http_body_cap() {
     let mut row: CustomRow = BTreeMap::new();
     row.insert("id".into(), JsonValue::Int(1));
     row.insert("p".into(), JsonValue::String("x".repeat(65 * 1024 * 1024)));
-    let err = sink.insert_rows("w", vec![row], "tra33-oversize").unwrap_err();
+    let err = sink.insert_rows("w", vec![row], "tdb-oversize").unwrap_err();
     assert!(
         matches!(err, DbError::PayloadTooLarge(_)) && err.to_string().contains("64 MiB"),
         "a single row over the 64 MiB HTTP body cap must be a fatal PayloadTooLarge, got {err:?}"

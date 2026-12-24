@@ -1,4 +1,4 @@
-//! a tenant-scoped writer cannot store span or score rows outside its scope through
+//! A tenant-scoped writer cannot store span or score rows outside its scope through
 //! SQL `INSERT INTO` a built-in table, or through ClickHouse HTTP
 //! `INSERT ... FORMAT JSONEachRow`.
 //!
@@ -21,11 +21,11 @@ use trajectdb::security::{sign_jwt_hs256, OidcConfig};
 use trajectdb::server::http::HttpRequest;
 use trajectdb::server::routes::handle_request;
 
-const ADMIN_KEY: &str = "tra379_admin_key";
-const SCOPED_KEY: &str = "tra379_scoped_key";
-const ISSUER: &str = "https://idp.tra379.invalid";
-const AUDIENCE: &str = "trajectdb-tra379";
-const SECRET: &str = "tra379-hs256-fixture-secret-0123456789abcdef";
+const ADMIN_KEY: &str = "tdb_admin_key";
+const SCOPED_KEY: &str = "tdb_scoped_key";
+const ISSUER: &str = "https://idp.tdb.invalid";
+const AUDIENCE: &str = "trajectdb-tdb";
+const SECRET: &str = "tdb-hs256-fixture-secret-0123456789abcdef";
 const TENANT_A: &str = "tenant_a";
 const TENANT_B: &str = "tenant_b";
 /// Trace owned by tenant B, seeded by the admin.
@@ -44,7 +44,7 @@ struct DataDir(PathBuf);
 impl DataDir {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "tra379_{}_{}",
+            "tdb_{}_{}",
             std::process::id(),
             now_unix_nanos()
         ));
@@ -309,7 +309,7 @@ fn spans_and_scores_policies_cover_every_alias() {
     let dir = DataDir::new();
     let db = dir.open("tenant_id");
     for q in [
-        "CREATE ROLE scoped WRITE API_KEY 'tra379_scoped_key'",
+        "CREATE ROLE scoped WRITE API_KEY 'tdb_scoped_key'",
         "GRANT SELECT ON * TO scoped",
         "CREATE POLICY scoped_spans ON spans FOR scoped USING (tenant_id = 'tenant_a')",
         "CREATE POLICY scoped_scores ON scores FOR scoped USING (tenant_id = 'tenant_a')",

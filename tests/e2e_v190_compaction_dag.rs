@@ -1,7 +1,7 @@
 //! End-to-end integration tests for TrajectDB v1.9.0:
 //! Native AI Agent Context-Compaction Engine (`CompactionEdge`, iterative `O(|V|)` rehydration,
 //! dropped-entity recall forensics, KV-cache cliff attribution, fleet failure causality,
-//! KMS TDE persistence, fail-closed tenant isolation, cycle/depth DoS guards, and Edge/WASM sync).
+//! KMS TDE persistence, fail-closed tenant isolation, cycle/depth resource-limit guards, and Edge/WASM sync).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -54,7 +54,7 @@ fn build_three_level_nested_trace(
 ) -> ThreeLevelFixture {
     let m0 = ChatMessage::new(
         "system",
-        "You are a frontier Rust systems agent. NEVER modify Cargo.toml or Cargo.lock.",
+        "You are a production Rust systems agent. NEVER modify Cargo.toml or Cargo.lock.",
     );
     let m1 = ChatMessage::new(
         "user",
@@ -861,7 +861,7 @@ fn test_e2e_5_fleet_compaction_induced_failure_causality() {
 }
 
 // ================================================================================================
-// Test 6: Fail-closed cross-tenant isolation & cyclic / deep compaction DoS rejection
+// Test 6: Fail-closed cross-tenant isolation & cyclic / deep compaction resource-limit rejection
 // ================================================================================================
 #[test]
 fn test_e2e_6_fail_closed_tenant_isolation_and_cycle_depth_dos_guards() {
@@ -1029,7 +1029,7 @@ fn test_e2e_6_fail_closed_tenant_isolation_and_cycle_depth_dos_guards() {
         "post_compaction_first_hash cycle must be rejected"
     );
 
-    // 6C. Depth DoS guard: exactly MAX_COMPACTION_CHAIN_DEPTH (1024) succeeds; 1025 MUST be rejected!
+    // 6C. Depth resource-limit guard: exactly MAX_COMPACTION_CHAIN_DEPTH (1024) succeeds; 1025 MUST be rejected!
     let mut prev_summary = h(10_000);
     for seq in 1..=(MAX_COMPACTION_CHAIN_DEPTH as u32) {
         let next_sum = h(20_000 + seq);

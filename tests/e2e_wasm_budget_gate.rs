@@ -1,4 +1,4 @@
-//! the edge WASM size gate in `scripts/build_edge_targets.sh` and the Node E2E runner.
+//! The edge WASM size gate in `scripts/build_edge_targets.sh` and the Node E2E runner.
 //!
 //! - A rejection reports both the raw and the gzip size, whichever limit failed, and an empty
 //!   artifact is rejected.
@@ -45,7 +45,7 @@ fn scratch(tag: &str) -> Scratch {
         .unwrap_or_default()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "tra176-{tag}-{}-{nanos}-{}",
+        "tdb-{tag}-{}-{nanos}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));

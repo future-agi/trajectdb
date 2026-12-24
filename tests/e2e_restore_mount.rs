@@ -32,7 +32,7 @@ fn files_under(root: &Path, dir: &Path, out: &mut BTreeSet<String>) -> std::io::
 
 #[test]
 fn restore_writes_only_inside_the_target_and_preserves_its_inode() -> trajectdb::Result<()> {
-    let dir = std::env::temp_dir().join(format!("tra244-{}", SpanId::new_random().to_hex()));
+    let dir = std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()));
     let src = dir.join("db");
     let backup = dir.join("backup");
     let parent = dir.join("parent");
@@ -53,7 +53,7 @@ fn restore_writes_only_inside_the_target_and_preserves_its_inode() -> trajectdb:
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o555))?;
     // uid 0 (or CAP_DAC_OVERRIDE) ignores the read-only parent, so the check
     // below would pass without proving anything. Skip instead of passing vacuously.
-    let probe = parent.join(".tra244-root-probe");
+    let probe = parent.join(".tdb-root-probe");
     if fs::File::create(&probe).is_ok() {
         let _ = fs::remove_file(&probe);
         drop(guard);
@@ -129,7 +129,7 @@ fn restore_writes_only_inside_the_target_and_preserves_its_inode() -> trajectdb:
 
 #[test]
 fn legacy_interrupted_directory_swap_cannot_silently_open_an_empty_db() -> trajectdb::Result<()> {
-    let root = std::env::temp_dir().join(format!("tra134-{}", SpanId::new_random().to_hex()));
+    let root = std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()));
     let target = root.join("db");
     let backup = root.join("backup");
     let old = root.join(".trajectdb_restore_old_1_1");

@@ -38,7 +38,7 @@ impl TempDirGuard {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra20_{prefix}_{}_{}",
+            "trajectdb_e2e_{prefix}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -205,7 +205,7 @@ impl ObjectStore for BlockingCasStore {
 #[test]
 fn deterministic_vacuum_during_cas_preserves_segment_and_delta_chain() {
     let dir = TempDirGuard::new("det_race");
-    let prefix = "tra20/det";
+    let prefix = "tdb/det";
     let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let reached = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
@@ -289,7 +289,7 @@ fn check3_stalled_cas_past_grace_rolls_back_and_never_acks() {
         ("mismatched_writer3600_vac60", 3600u64, 60u64),
     ] {
         let dir = TempDirGuard::new(case_name);
-        let prefix = format!("tra20/{case_name}");
+        let prefix = format!("tdb/{case_name}");
         let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
         let reached = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
@@ -413,7 +413,7 @@ fn check3_stalled_cas_past_grace_rolls_back_and_never_acks() {
 #[test]
 fn pre_cas_deadline_abort_and_legacy_untimestamped_orphan_reclaim() {
     let dir = TempDirGuard::new("deadline_and_legacy");
-    let prefix = "tra20/legacy";
+    let prefix = "tdb/legacy";
 
     // 1. Pre-CAS deadline abort: simulated server `last_modified_secs` already older than
     //    `commit_deadline_secs` (= 30s for grace = 60s) -> aborts BEFORE writing manifest v1!
@@ -518,7 +518,7 @@ impl ObjectStore for LatencyCasStore {
 #[test]
 fn two_independent_writer_engines_and_continuous_vacuum_soak() {
     let dir = TempDirGuard::new("multi_writer_soak");
-    let prefix = "tra20/soak";
+    let prefix = "tdb/soak";
     let backing: Arc<dyn ObjectStore> =
         Arc::new(LocalFsObjectStore::new(dir.0.join("obj_store")).unwrap());
     let delayed_store = Arc::new(LatencyCasStore {
@@ -630,7 +630,7 @@ fn post_cas_real_deadline_and_reversed_grace_mismatch_never_false_acks() {
     // and publish a compensating Full snapshot without the segment.
     {
         let dir = TempDirGuard::new("post_cas_31s");
-        let prefix = "tra20/post_cas_31s";
+        let prefix = "tdb/post_cas_31s";
         let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
         let reached = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
@@ -702,7 +702,7 @@ fn post_cas_real_deadline_and_reversed_grace_mismatch_never_false_acks() {
     // deletes it — zero false ACK!
     {
         let dir = TempDirGuard::new("rev_mismatch");
-        let prefix = "tra20/rev_mismatch";
+        let prefix = "tdb/rev_mismatch";
         let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
         let reached = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
@@ -776,7 +776,7 @@ fn post_cas_real_deadline_and_reversed_grace_mismatch_never_false_acks() {
 #[test]
 fn compaction_post_cas_rollback_restores_retired_inputs() {
     let dir = TempDirGuard::new("compact_rb");
-    let prefix = "tra20/compact_rb";
+    let prefix = "tdb/compact_rb";
     let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let reached = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
@@ -923,7 +923,7 @@ fn gc_head_error_fails_closed_and_post_commit_head_error_rolls_back() {
     }
 
     let dir = TempDirGuard::new("head_fail");
-    let prefix = "tra20/head_fail";
+    let prefix = "tdb/head_fail";
     let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let target_v2 = stateless_manifest_key(prefix, 2);
     let store = Arc::new(HeadFailStore {
@@ -976,7 +976,7 @@ fn ambiguous_retry_past_deadline_rolls_back_and_skips_missing_compaction_inputs(
     // deleted by GC must NOT restore the missing input into the manifest!
     {
         let dir = TempDirGuard::new("compact_missing_inp");
-        let prefix = "tra20/compact_missing_inp";
+        let prefix = "tdb/compact_missing_inp";
         let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
         let reached = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
@@ -1126,7 +1126,7 @@ fn ambiguous_retry_past_deadline_rolls_back_and_skips_missing_compaction_inputs(
         }
 
         let dir = TempDirGuard::new("ambig_retry");
-        let prefix = "tra20/ambig_retry";
+        let prefix = "tdb/ambig_retry";
         let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
         let store = Arc::new(AmbiguousOnceStore {
             inner: Arc::clone(&backing),
@@ -1228,7 +1228,7 @@ fn compaction_rollback_rechecks_inputs_inside_cas_loop() {
     }
 
     let dir = TempDirGuard::new("compact_rb_cas_race");
-    let prefix = "tra20/compact_rb_cas_race";
+    let prefix = "tdb/compact_rb_cas_race";
     let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let store = Arc::new(DeleteInputOnRollbackStore {
         inner: Arc::clone(&backing),
@@ -1299,7 +1299,7 @@ fn compaction_rollback_rechecks_inputs_inside_cas_loop() {
 #[test]
 fn compaction_rollback_skipped_when_output_and_input_are_gone() {
     let dir = TempDirGuard::new("compact_out_inp_gone");
-    let prefix = "tra20/compact_out_inp_gone";
+    let prefix = "tdb/compact_out_inp_gone";
     let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let reached = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
@@ -1385,7 +1385,7 @@ fn compaction_rollback_skipped_when_output_and_input_are_gone() {
 #[test]
 fn pre_commit_gc_keeps_young_output_after_rollback_skip() {
     let dir = TempDirGuard::new("pre_commit_gc");
-    let prefix = "tra20/pre_commit_gc";
+    let prefix = "tdb/pre_commit_gc";
     let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let reached = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));

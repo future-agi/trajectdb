@@ -1,4 +1,4 @@
-//!  end-to-end regression suite:
+//! End-to-end regression suite:
 //! 1. ClickHouse HTTP `:4318` backslash-escape corpus (including `\e`, `\"`), repro query, and
 //!    `LIKE`/`ILIKE`/`match` printing `1`/`0` (UInt8) in both TSV and JSONCompact.
 //! 2. ClickHouse `CREATE MATERIALIZED VIEW` + `REFRESH MATERIALIZED VIEW` with `'it\'s'`, plus
@@ -32,7 +32,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
     let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("tra21_{tag}_{}_{n}", std::process::id()));
+    let p = std::env::temp_dir().join(format!("tdb_{tag}_{}_{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
     p
@@ -239,7 +239,7 @@ fn repro_corpus_and_1_0_on_4318() {
     assert_eq!(st_tsv, 200, "TSV repro failed: {body_tsv}");
     assert_eq!(
         body_tsv, "1\t3\t1\t1\n",
-        "TRA-21 :4318 TSV repro must decode escapes and print 1 for LIKE"
+        "4318 TSV repro must decode escapes and print 1 for LIKE"
     );
 
     let repro_jc = format!("{repro} FORMAT JSONCompact");
@@ -692,7 +692,7 @@ fn cold_tier_span_delete_clickhouse_like() {
     db.ingest_spans(vec![sp1, sp2]).unwrap();
     db.flush().unwrap();
     db.set_retention_policy(RetentionPolicy {
-        policy_id: "tra21_cold".into(),
+        policy_id: "tdb_cold".into(),
         warm_after_secs: Some(60),
         cold_after_secs: Some(3_600),
         tape_after_secs: None,

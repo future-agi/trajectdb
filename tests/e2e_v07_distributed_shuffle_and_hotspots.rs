@@ -1530,7 +1530,7 @@ fn test_06_distributed_shuffle_tenant_rbac_rls_and_orphan_isolation() {
     assert_eq!(j_rows.len(), 1, "tenant_a JOIN must only return alice's score");
     assert_eq!(j_rows[0].get("user_id").and_then(|v| v.as_str()), Some("alice"));
 
-    // (b) Uncompilable `span_id` RLS policy falls back to exact row-level RLS (NO bypass!)
+    // (b) Uncompilable `span_id` RLS policy falls back to exact row-level RLS (NO circumvention!)
     let (s_cols, s_rows) =
         extract_entity_shuffle_accumulators(&dbs[0], "users", &[], Some("span_id_rls"))
             .expect("span_id RLS row-level fallback");

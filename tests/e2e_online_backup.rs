@@ -10,7 +10,7 @@ use trajectdb::{DbConfig, Span, SpanId, TraceId, TrajectDb};
 
 fn unique_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "tra242_{tag}_{}",
+        "tdb_{tag}_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = fs::remove_dir_all(&dir);
@@ -68,7 +68,7 @@ fn open_removes_stale_pins_fails_closed_when_unremovable_and_skips_readonly() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Skip permission-denial assertion only if running as root (UID 0 bypasses mode bits).
+        // Skip permission-denial assertion only if running as root (UID 0 circumvention mode bits).
         let is_root = fs::metadata("/").is_ok()
             && std::process::Command::new("id")
                 .arg("-u")

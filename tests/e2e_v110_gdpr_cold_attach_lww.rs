@@ -495,7 +495,7 @@ fn tier_two_segments_cold(
 
 #[test]
 fn test_gdpr_user_and_trace_deferred_purge_before_partial_and_full_cold_attach() {
-    let base = make_temp_dir("th13528_partial_attach");
+    let base = make_temp_dir("tdb_partial_attach");
     let dir = base.join("data");
     let cold_dir = base.join("cold_store");
     let victim_user = "gdpr_victim_user";
@@ -666,7 +666,7 @@ fn test_gdpr_user_and_trace_deferred_purge_before_partial_and_full_cold_attach()
 
 #[test]
 fn test_tde_encrypted_deferred_ledger_zero_plaintext_and_read_fault_blocks_mount() {
-    let base = make_temp_dir("th13528_tde_ledger");
+    let base = make_temp_dir("tdb_tde_ledger");
     let dir = base.join("data");
     let cold_dir = base.join("cold_store");
     let master_key = [0xA7u8; 32];
@@ -827,7 +827,7 @@ fn test_tde_encrypted_deferred_ledger_zero_plaintext_and_read_fault_blocks_mount
 
 #[test]
 fn test_fully_purged_cold_segment_dropped_before_mount() {
-    let base = make_temp_dir("th13528_full_drop");
+    let base = make_temp_dir("tdb_full_drop");
     let dir = base.join("data");
     let cold_dir = base.join("cold_store");
     let victim = "entire_seg_victim";
@@ -898,7 +898,7 @@ fn test_fully_purged_cold_segment_dropped_before_mount() {
 
 #[test]
 fn test_pending_only_lww_delete_survives_compaction_cold_attach_and_reconcile() {
-    let base = make_temp_dir("th13530_pending_only_delete");
+    let base = make_temp_dir("tdb_pending_only_delete");
     let dir = base.join("data");
     let cold_dir = base.join("cold_store");
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());
@@ -925,7 +925,7 @@ fn test_pending_only_lww_delete_survives_compaction_cold_attach_and_reconcile() 
             .unwrap();
         db.flush().unwrap();
         db.set_retention_policy(RetentionPolicy {
-            policy_id: "th13530_cold_1h".into(),
+            policy_id: "tdb_cold_1h".into(),
             warm_after_secs: Some(60),
             cold_after_secs: Some(3_600),
             tape_after_secs: None,
@@ -1061,7 +1061,7 @@ fn test_pending_only_lww_delete_survives_compaction_cold_attach_and_reconcile() 
 
 #[test]
 fn test_unflushed_pending_only_lww_delete_survives_crash_wal_replay() {
-    let base = make_temp_dir("th13530_wal_replay");
+    let base = make_temp_dir("tdb_wal_replay");
     let dir = base.join("data");
     let cold_dir = base.join("cold_store");
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());
@@ -1077,7 +1077,7 @@ fn test_unflushed_pending_only_lww_delete_survives_crash_wal_replay() {
             .unwrap();
         db.flush().unwrap();
         db.set_retention_policy(RetentionPolicy {
-            policy_id: "th13530_wal_cold".into(),
+            policy_id: "tdb_wal_cold".into(),
             warm_after_secs: Some(60),
             cold_after_secs: Some(3_600),
             tape_after_secs: None,
@@ -1135,7 +1135,7 @@ fn test_unflushed_pending_only_lww_delete_survives_crash_wal_replay() {
 
 #[test]
 fn test_plain_direct_ingest_and_tape_restore_onto_reconciled_lww_store() {
-    let base = make_temp_dir("th13529_flag_consistency");
+    let base = make_temp_dir("tdb_flag_consistency");
     let dir = base.join("data");
     let tape_path = base.join("archive.ttape");
     let tid_direct = TraceId::new_random();
@@ -1228,7 +1228,7 @@ fn test_plain_direct_ingest_and_tape_restore_onto_reconciled_lww_store() {
 
 #[test]
 fn test_failed_cold_purge_in_ingest_spans_lww_switches_dedup_on_durably() {
-    let base = make_temp_dir("th13529_failed_cold_lww");
+    let base = make_temp_dir("tdb_failed_cold_lww");
     let dir = base.join("data");
     let cold_dir = base.join("cold_store");
     let tid = TraceId::new_random();
@@ -1360,7 +1360,7 @@ fn test_failed_cold_purge_in_ingest_spans_lww_switches_dedup_on_durably() {
 
 #[test]
 fn test_concurrent_memtable_segment_interleaving_zero_duplicates() {
-    let dir = make_temp_dir("th13529_concurrent_interleave");
+    let dir = make_temp_dir("tdb_concurrent_interleave");
     let db = Arc::new(TrajectDb::open(cfg(&dir)).unwrap());
 
     // Pre-seed 24 keys as PLAIN (non-LWW!) rows in a flushed segment so `segs_may_have_lww` is
@@ -1447,7 +1447,7 @@ fn test_concurrent_memtable_segment_interleaving_zero_duplicates() {
 
 #[test]
 fn test_legacy_manifest_deferred_purge_migrates_to_encrypted_ledger() {
-    let base = make_temp_dir("th13528_legacy_migrate");
+    let base = make_temp_dir("tdb_legacy_migrate");
     let dir = base.join("data");
     let cold_dir = base.join("cold_store");
     let kr = KeyRing::new(1, [0x5Cu8; 32]);
@@ -1522,7 +1522,7 @@ fn test_legacy_manifest_deferred_purge_migrates_to_encrypted_ledger() {
 
 #[test]
 fn test_cow_branch_pinned_compaction_retains_tombstones_while_cold_pending() {
-    let base = make_temp_dir("th13530_cow_pin_compact");
+    let base = make_temp_dir("tdb_cow_pin_compact");
     let dir = base.join("data");
     let cold_dir = base.join("cold_store");
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());

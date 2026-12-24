@@ -31,7 +31,7 @@ use trajectdb::model::span::{ChatMessage, Span, SpanKind};
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra63_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -169,11 +169,11 @@ fn test_a_applied_index_rewind_reopen_no_duplicate_rows_or_mv() {
     let mv_count = query_single_u64(&db, "SELECT countMerge(c) FROM mv_t");
     assert_eq!(
         t_count, 10,
-        "TRA-63(a): applied_index rewind + reopen duplicated MergeTree rows (got {t_count})"
+        "regression(a): applied_index rewind + reopen duplicated MergeTree rows (got {t_count})"
     );
     assert_eq!(
         mv_count, 10,
-        "TRA-63(a): applied_index rewind + reopen duplicated MV target count (got {mv_count})"
+        "regression(a): applied_index rewind + reopen duplicated MV target count (got {mv_count})"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -262,11 +262,11 @@ fn test_b_mid_batch_io_error_retry_no_duplicate_rows() {
     assert_eq!(
         group.last_applied_index(),
         ins1_idx,
-        "TRA-63(b): after the failed pass, last_applied must be exactly ins1_idx={ins1_idx}"
+        "regression(b): after the failed pass, last_applied must be exactly ins1_idx={ins1_idx}"
     );
     assert!(
         db.is_multi_raft_apply_halted(),
-        "TRA-63(b): the non-deterministic error on t2 must halt apply"
+        "regression(b): the non-deterministic error on t2 must halt apply"
     );
 
     // Clear the transient IO fault and retry apply_committed()
@@ -281,7 +281,7 @@ fn test_b_mid_batch_io_error_retry_no_duplicate_rows() {
     );
     assert!(
         !db.is_multi_raft_apply_halted(),
-        "TRA-63(b): a successful retry must clear the apply halt"
+        "regression(b): a successful retry must clear the apply halt"
     );
 
     let t_count = query_single_u64(&db, "SELECT count() FROM t");
@@ -289,15 +289,15 @@ fn test_b_mid_batch_io_error_retry_no_duplicate_rows() {
     let mv_count = query_single_u64(&db, "SELECT countMerge(c) FROM mv_t");
     assert_eq!(
         t_count, 10,
-        "TRA-63(b): mid-batch error + retry duplicated rows in t (got {t_count})"
+        "regression(b): mid-batch error + retry duplicated rows in t (got {t_count})"
     );
     assert_eq!(
         t2_count, 5,
-        "TRA-63(b): expected 5 rows in t2 after retry (got {t2_count})"
+        "regression(b): expected 5 rows in t2 after retry (got {t2_count})"
     );
     assert_eq!(
         mv_count, 10,
-        "TRA-63(b): mid-batch error + retry duplicated MV count (got {mv_count})"
+        "regression(b): mid-batch error + retry duplicated MV count (got {mv_count})"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -354,11 +354,11 @@ fn test_c_mv_feed_error_after_durable_insert_retry_no_duplicate_rows() {
     let mv_count = query_single_u64(&db, "SELECT countMerge(c) FROM mv_t");
     assert_eq!(
         t_count, 10,
-        "TRA-63(c): MV feed error + retry duplicated rows in t (got {t_count})"
+        "regression(c): MV feed error + retry duplicated rows in t (got {t_count})"
     );
     assert_eq!(
         mv_count, 10,
-        "TRA-63(c): MV feed error + retry duplicated MV count (got {mv_count})"
+        "regression(c): MV feed error + retry duplicated MV count (got {mv_count})"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -387,7 +387,7 @@ fn test_d_replay_original_multiraft_commands_is_idempotent() {
         ..Span::default()
     };
     let score_json = trajectdb::codec::json::parse(&format!(
-        r#"{{"score_id":"tra63-score-1","trace_id":"{}","name":"accuracy","value_num":0.95}}"#,
+        r#"{{"score_id":"tdb-score-1","trace_id":"{}","name":"accuracy","value_num":0.95}}"#,
         trace_keep.to_hex()
     ))
     .unwrap();
@@ -454,7 +454,7 @@ fn test_d_replay_original_multiraft_commands_is_idempotent() {
     assert_eq!(
         query_single_u64(&db, "SELECT count() FROM t_all"),
         3,
-        "TRA-63(d): replaying all MultiRaftCmd kinds duplicated t_all rows"
+        "regression(d): replaying all MultiRaftCmd kinds duplicated t_all rows"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -551,7 +551,7 @@ fn test_f_http_insert_mv_feed_error_halts_then_feeds_mv_once() {
     assert_eq!(
         group.last_applied_index(),
         insert_index - 1,
-        "TRA-63: the HTTP insert entry must not be marked applied while its MV feed failed"
+        "the HTTP insert entry must not be marked applied while its MV feed failed"
     );
     assert!(db.is_multi_raft_apply_halted());
     // Rows are ALREADY durable in `t`.
@@ -571,11 +571,11 @@ fn test_f_http_insert_mv_feed_error_halts_then_feeds_mv_once() {
     let mv_count = query_single_u64(&db, "SELECT countMerge(c) FROM mv_t");
     assert_eq!(
         t_count, 10,
-        "TRA-63(f): HTTP insert MV feed error + retry duplicated rows in t (got {t_count})"
+        "regression(f): HTTP insert MV feed error + retry duplicated rows in t (got {t_count})"
     );
     assert_eq!(
         mv_count, 10,
-        "TRA-63(f): HTTP insert MV feed error + retry must feed the MV exactly once (got {mv_count})"
+        "regression(f): HTTP insert MV feed error + retry must feed the MV exactly once (got {mv_count})"
     );
 
     drop(group);
@@ -606,11 +606,11 @@ fn test_g_score_batch_replay_into_scores_mv_is_idempotent() {
 
     let trace = TraceId::new_random();
     let first_batch = [
-        make_score(trace, "tra63-g-1", 0.9, 1),
-        make_score(trace, "tra63-g-2", 0.8, 1),
-        make_score(trace, "tra63-g-3", 0.7, 1),
+        make_score(trace, "tdb-g-1", 0.9, 1),
+        make_score(trace, "tdb-g-2", 0.8, 1),
+        make_score(trace, "tdb-g-3", 0.7, 1),
     ];
-    let regrade = [make_score(trace, "tra63-g-1", 0.1, 2)];
+    let regrade = [make_score(trace, "tdb-g-1", 0.1, 2)];
 
     let first_idx;
     let regrade_idx;
@@ -680,11 +680,11 @@ fn test_g_score_batch_replay_into_scores_mv_is_idempotent() {
     let mv_count = query_single_u64(&db, "SELECT countMerge(c) FROM mv_sc_target");
     assert_eq!(
         scores_count, 3,
-        "TRA-63(g): replaying IngestScoreBatch duplicated scores (got {scores_count})"
+        "regression(g): replaying IngestScoreBatch duplicated scores (got {scores_count})"
     );
     assert_eq!(
         mv_count, 3,
-        "TRA-63(g): replaying IngestScoreBatch fed the scores MV again (got {mv_count})"
+        "regression(g): replaying IngestScoreBatch fed the scores MV again (got {mv_count})"
     );
 
     drop(group);
@@ -766,7 +766,7 @@ fn test_h_replay_barrier_and_feature_activation_is_idempotent() {
         assert_eq!(
             batch_idx,
             base_idx + 3,
-            "TRA-63(h): the leader must append a routed-replication barrier and the \
+            "regression(h): the leader must append a routed-replication barrier and the \
              {SPAN_PARTS_FEATURE} activation right before the first batch that keeps parts"
         );
         assert_eq!(query_single_u64(&db, "SELECT count() FROM spans"), 2);
@@ -794,17 +794,17 @@ fn test_h_replay_barrier_and_feature_activation_is_idempotent() {
     );
     assert!(
         !db.is_multi_raft_apply_halted(),
-        "TRA-63(h): replaying the barrier or the activation must not halt apply"
+        "regression(h): replaying the barrier or the activation must not halt apply"
     );
     assert_eq!(
         fs::read(&features_state).expect("read features.state after replay"),
         features_before,
-        "TRA-63(h): replaying the activation must keep the feature at its first index"
+        "regression(h): replaying the activation must keep the feature at its first index"
     );
     let spans_count = query_single_u64(&db, "SELECT count() FROM spans");
     assert_eq!(
         spans_count, 2,
-        "TRA-63(h): replaying the barrier, the activation and the batch duplicated spans (got {spans_count})"
+        "regression(h): replaying the barrier, the activation and the batch duplicated spans (got {spans_count})"
     );
 
     drop(group);

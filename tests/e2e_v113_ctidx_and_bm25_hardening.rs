@@ -32,7 +32,7 @@ impl TempDirGuard {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_e2e_v113_redteam_{tag}_{}_{nanos}_{seq}",
+            "trajectdb_e2e_v113_ctidx_{tag}_{}_{nanos}_{seq}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

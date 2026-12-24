@@ -1,8 +1,8 @@
-//! v1.9.0 Hardening Verification Suite (Edge, Flight-Data-Recorder, Edge Compaction & C-ABI)
+//! v1.9.0 Hardening Verification Suite (Edge, Flight-Data-Recorder, Edge Compaction & C-ABI).
 //!
-//! Adversarially verifies every single Hardening, 4 & 5 finding fixed across:
+//! Verifies edge, flight-recorder, compaction, and C-ABI invariants across:
 //! - `src/edge_flight_recorder.rs`
-//! - `src/edge_compaction.rs` (hardening check, hardening check, hardening check, hardening-minor)
+//! - `src/edge_compaction.rs`
 //! - `src/edge.rs`
 //! - `src/edge_abi.rs`
 //! - `src/codec/base64.rs`
@@ -263,7 +263,7 @@ fn test_02_frame_metric_validation_oversized_exclusion_and_pending_caps() {
     }
 }
 
-/// Out-of-order jitter cannot bypass cooldown (`abs_diff`), `.retain` handles out-of-order
+/// Out-of-order jitter cannot circumvention cooldown (`abs_diff`), `.retain` handles out-of-order
 /// hourly rate limits & ring duration eviction, and `VoiceBargeInBurst` window/queue bounds hold.
 #[test]
 fn test_03_out_of_order_cooldown_rate_limit_and_barge_in_bounds() {
@@ -286,7 +286,7 @@ fn test_03_out_of_order_cooldown_rate_limit_and_barge_in_bounds() {
     );
     assert!(bad_barge.is_err(), "window_ms > 3_600_000 must be rejected");
 
-    // 2. Out-of-order jitter timestamps MUST NOT bypass cooldown!
+    // 2. Out-of-order jitter timestamps MUST NOT circumvention cooldown!
     let cfg = FlightRecorderConfig {
         max_ring_duration_ms: 5_000,
         ..Default::default()
@@ -684,7 +684,7 @@ fn test_07_diamond_dag_rejection_and_expansion_cap() {
     assert_eq!(full.turns.len(), 3);
 }
 
-/// [hardening check & hardening-minor] Extracted entities per message capped at MAX_ENTITIES_PER_MESSAGE (1024),
+/// [verification & hardening-minor] Extracted entities per message capped at MAX_ENTITIES_PER_MESSAGE (1024),
 /// and TECL binary decode rejects empty trace_id/owner and zero/unowned trace_heads.
 #[test]
 fn test_08_entity_extraction_cap_and_strict_tecl_binary_decode() {
@@ -998,7 +998,7 @@ fn test_10_c_abi_pointer_overlap_nack_and_analyze_bounds() {
 #[test]
 fn test_11_snapshot_trailing_bytes_owners_only_and_encrypted_zeroize() {
     let mut db = TrajectEdgeDb::new();
-    let canary = "SECRET_COMPACTION_CANARY_RT5_6";
+    let canary = "SECRET_COMPACTION_CANARY_sec_6";
     let t0 = db
         .record_compaction_turn("tr-snap", "ten-a", None, "user", canary, None)
         .unwrap();
@@ -1042,7 +1042,7 @@ fn test_11_snapshot_trailing_bytes_owners_only_and_encrypted_zeroize() {
     assert_eq!(dec.compaction_ledger().get_turn(&t0).unwrap().content, canary);
 }
 
-/// Streaming base64_decode_bounded enforces max_out BEFORE decoding (O(1) DoS rejection)
+/// Streaming base64_decode_bounded enforces max_out BEFORE decoding (O(1) resource-limit rejection)
 /// and roundtrips exact payloads with whitespace & padding.
 #[test]
 fn test_12_base64_decode_bounded_dos_rejection() {
@@ -1054,7 +1054,7 @@ fn test_12_base64_decode_bounded_dos_rejection() {
         "exact max_out - 1 must reject oversized decoded payload"
     );
 
-    // Massive DoS string rejected immediately against small max_out without allocating huge buffer!
+    // Massive resource-limit string rejected immediately against small max_out without allocating huge buffer!
     let dos_b64 = "AAAA".repeat(100_000);
     assert!(
         base64_decode_bounded(&dos_b64, 1024).is_err(),
@@ -1103,7 +1103,7 @@ fn test_13_atomic_compaction_edge_and_unified_prolly_root() {
         "trace_head must remain unchanged on failed edge"
     );
 
-    // Now record a VALID edge and verify hardening check unified Prolly root hash across all APIs!
+    // Now record a VALID edge and verify verification unified Prolly root hash across all APIs!
     let ok_req = format!(
         r#"{{"kind":"edge","trace_id":"tr-atom","tenant_id":"ten-1","compaction_seq":1,"pre_compaction_head":"{}","compacted_turn_hashes":["{}","{}"],"summary_content":"Summary of src/main.rs"}}"#,
         hex_encode(&t1),

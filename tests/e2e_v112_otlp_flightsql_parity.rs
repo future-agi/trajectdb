@@ -1,4 +1,4 @@
-//! End-to-End Parity Suite for TrajectDB v1.12.0 B:
+//! End-to-End Parity Suite for TrajectDB v1.12.0 OTLP & Flight SQL:
 //! Real Upstream OTLP gRPC (`otelcol`) & Apache Arrow Flight SQL (`DuckDB` / `ADBC` / JDBC) Wire Parity.
 //!
 //! Covers:
@@ -8,7 +8,7 @@
 //!    - Idle timeout reset on frame activity + clean `GOAWAY(NO_ERROR)` on idle expiry & `begin_drain()`
 //!    - `grpc-accept-encoding: gzip, identity` header advertisement
 //! 2. OTLP Spec Fidelity (`src/ingest/otlp.rs` & `src/server/grpc.rs`):
-//!    - `grpc-encoding: gzip` decompression (valid batch + corrupt gzip + >64 MiB zip-bomb rejection)
+//!    - `grpc-encoding: gzip` decompression (valid batch + corrupt gzip + >64 MiB oversized compressed payload rejection)
 //!    - `ScopeSpans.scope` (`InstrumentationScope`) + `schema_url` preservation (Protobuf out-of-order & JSON)
 //!    - `STATUS_CODE_UNSET (0)` preservation + `Span.kind`, `Span.trace_state`, `Span.links` decoding
 //!    - Real Protobuf `ExportTraceServiceResponse.partial_success` (`rejected_spans`, `error_message`)
@@ -818,7 +818,7 @@ fn test_2_otlp_gzip_zip_bomb_scope_metadata_unset_status_and_partial_success() {
     let mut scope_msg = ProtoWriter::new();
     scope_msg.write_string(1, "ai.sdk.instrumentation");
     scope_msg.write_string(2, "2.4.1");
-    scope_msg.write_message(3, &kv_str("scope.tier", "frontier"));
+    scope_msg.write_message(3, &kv_str("scope.tier", "production"));
     scope_msg.write_message(3, &kv_str("override.me", "from-scope"));
 
     // Write spans (field 2) BEFORE scope (field 1) & schema_url (field 3) to test out-of-order proto!
@@ -878,7 +878,7 @@ fn test_2_otlp_gzip_zip_bomb_scope_metadata_unset_status_and_partial_success() {
     );
     assert_eq!(
         s1.attributes.get("scope.tier").and_then(|v| v.as_str()),
-        Some("frontier")
+        Some("production")
     );
     assert_eq!(
         s1.attributes.get("override.me").and_then(|v| v.as_str()),
@@ -927,7 +927,7 @@ fn test_2_otlp_gzip_zip_bomb_scope_metadata_unset_status_and_partial_success() {
                 "name": "ai.sdk.instrumentation",
                 "version": "2.4.1",
                 "attributes": [
-                  {{"key":"scope.tier","value":{{"stringValue":"frontier"}}}},
+                  {{"key":"scope.tier","value":{{"stringValue":"production"}}}},
                   {{"key":"override.me","value":{{"stringValue":"from-scope"}}}}
                 ]
               }},
@@ -1002,7 +1002,7 @@ fn test_2_otlp_gzip_zip_bomb_scope_metadata_unset_status_and_partial_success() {
         corrupt_res.status, corrupt_res.message
     );
 
-    // 2d. Gzip zip-bomb (66 MiB of zeroes -> ~66 KiB wire payload, exceeds 64 MiB cap!) ->
+    // 2d. Gzip oversized compressed payload (66 MiB of zeroes -> ~66 KiB wire payload, exceeds 64 MiB cap!) ->
     //     GRPC_RESOURCE_EXHAUSTED (8)!
     let bomb_gz = {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());

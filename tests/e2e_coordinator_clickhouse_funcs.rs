@@ -1,4 +1,4 @@
-//! a multi-shard coordinator evaluates the ClickHouse calendar and type functions
+//! A multi-shard coordinator evaluates the ClickHouse calendar and type functions
 //! `toYear`, `toMonth`, `toDayOfMonth`, `toDayOfWeek`, `toStartOfYear`, `toStartOfQuarter`,
 //! `dateAdd`/`date_add` and `toTypeName` when they wrap aggregates, over the merged shard
 //! results, on JSON `/api/v1/query`, ClickHouse HTTP `POST /` and Native TCP. Before, the
@@ -29,7 +29,7 @@ fn span_at(start_ns: i64) -> Span {
     Span {
         trace_id: TraceId::new_random(),
         span_id: SpanId::new_random(),
-        name: "tra123".into(),
+        name: "tdb".into(),
         start_ns,
         end_ns: start_ns + 1_000_000,
         ..Span::default()
@@ -69,7 +69,7 @@ fn json_rows(addr: &str, sql: &str) -> Vec<Vec<JsonValue>> {
 
 #[test]
 fn coordinator_wraps_merged_aggregates_with_clickhouse_functions() {
-    let dir = make_temp_dir("tra123_coord");
+    let dir = make_temp_dir("tdb_coord");
     let reference = TrajectDb::open(DbConfig::new(dir.join("reference"))).unwrap();
     let mut shard_dbs = Vec::new();
     let mut shard_srvs = Vec::new();
@@ -191,7 +191,7 @@ fn clickhouse_functions_with_curl_and_clickhouse_driver() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("TRA123_CLICKHOUSE_FUNCTIONS_OK"),
+        output.status.success() && stdout.contains("CLICKHOUSE_FUNCTIONS_OK"),
         "tests/clickhouse_functions_clients.py failed\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status
     );

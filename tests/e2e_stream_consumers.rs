@@ -45,7 +45,7 @@ impl TempDirGuard {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra04_{prefix}_{}_{}",
+            "trajectdb_e2e_{prefix}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -418,7 +418,7 @@ fn shipped_serve_kafka_otlp_protobuf_mixed_ids_json_id_and_sigkill_replay() {
     part_batches.insert(0i32, vec![(0i64, p0_batch, 2i64)]);
     part_batches.insert(1i32, vec![(0i64, p1_batch, 1i64)]);
     let kafka_state = Arc::new(MockKafkaState {
-        topic: "tra04-events".into(),
+        topic: "tdb-events".into(),
         part_batches: Mutex::new(part_batches),
         committed: Mutex::new(HashMap::new()),
         // Fail OffsetCommit during Phase 1 to guarantee crash happens strictly between sync_wal
@@ -471,7 +471,7 @@ fn shipped_serve_kafka_otlp_protobuf_mixed_ids_json_id_and_sigkill_replay() {
 
         // Register real multi-partition [0, 1] Kafka source via HTTP!
         let reg_body = format!(
-            r#"{{"source_id":"kafka_tra04","tenant_id":"t_tra04","payload_format":"auto","kind":{{"type":"kafka","brokers":["{kafka_addr}"],"topic":"tra04-events","partitions":[0,1],"consumer_group":"cg-tra04"}}}}"#
+            r#"{{"source_id":"kafka_tdb","tenant_id":"t_tdb","payload_format":"auto","kind":{{"type":"kafka","brokers":["{kafka_addr}"],"topic":"tdb-events","partitions":[0,1],"consumer_group":"cg-tdb"}}}}"#
         );
         let (st, resp) = send_http(
             &http_addr,
@@ -759,7 +759,7 @@ fn shipped_serve_nats_otlp_protobuf_and_ack() {
     wait_ready(&http_addr);
 
     let reg_body = format!(
-        r#"{{"source_id":"nats_tra04","tenant_id":"t_nats","payload_format":"auto","kind":{{"type":"nats_jetstream","addr":"{nats_addr}","stream":"TRACES","consumer":"c1"}}}}"#
+        r#"{{"source_id":"nats_tdb","tenant_id":"t_nats","payload_format":"auto","kind":{{"type":"nats_jetstream","addr":"{nats_addr}","stream":"TRACES","consumer":"c1"}}}}"#
     );
     let (st, resp) = send_http(
         &http_addr,
@@ -1124,7 +1124,7 @@ fn stream_commit_waits_for_publication_even_with_async_ingest() {
 /// ```text
 /// TRAJECTDB_TEST_KAFKA_HOME=/opt/kafka TRAJECTDB_TEST_NATS_SERVER=/usr/local/bin/nats-server \
 ///   TRAJECTDB_TEST_PYTHON=python3 cargo test --locked --test suite_platform \
-///   tra04_real_kafka_and_nats_brokers -- --ignored
+///   real_kafka_and_nats_brokers_drive_the_shipped_serve_binary -- --ignored
 /// ```
 #[test]
 #[ignore = "requires real Kafka and NATS brokers; see tests/support/stream_brokers.py"]

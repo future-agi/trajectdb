@@ -3,7 +3,7 @@
 //!   (never shrinking or overwriting live files with older copies), with exact equality checks on
 //!   `output_text` and `input_messages` before and after restart.
 //! - Rejects divergent `chunks/` copies fail-closed without mutating any live file, and normalizes
-//!   `./chunks/...` paths so they cannot bypass the append-only prefix guard.
+//!   `./chunks/...` paths so they cannot circumvention the append-only prefix guard.
 //! - Skips `merkle_idx/` rebuild when no `chunks/` file was written, and refreshes the columnar
 //!   `MerkleReadHandle` when chunk files are restored.
 //! - Shipped-binary `trajectdb serve` HTTP repro including `SIGKILL` + restart.
@@ -49,7 +49,7 @@ impl Drop for ChildGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("trajectdb_tra19_{prefix}_{pid}_{n}"));
+    let dir = std::env::temp_dir().join(format!("trajectdb_e2e_{prefix}_{pid}_{n}"));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -194,13 +194,13 @@ fn preserves_live_merkle_packs_and_dag_logs_exact_roundtrip() {
             let after_bytes = fs::read(data_dir.join("chunks").join(fname)).unwrap();
             assert!(
                 after_bytes.len() as u64 >= *pre_len,
-                "TRA-19 chunk file '{fname}' shrank from {pre_len} to {} bytes!",
+                "chunk file '{fname}' shrank from {pre_len} to {} bytes!",
                 after_bytes.len()
             );
             assert_eq!(
                 blake3::hash(&after_bytes[..*pre_len as usize]),
                 *pre_hash,
-                "TRA-19 chunk file '{fname}' mutated its pre-restore prefix!"
+                "chunk file '{fname}' mutated its pre-restore prefix!"
             );
         }
 

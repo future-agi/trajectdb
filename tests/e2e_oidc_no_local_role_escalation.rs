@@ -1,4 +1,4 @@
-//! `Standalone E2E tests (only imports & CLI flags that predate the fix) proving:
+//! Standalone E2E tests (only imports & CLI flags that predate the fix) proving:
 //! 1. Against the shipped `trajectdb serve` binary with `--api-keys-file` registering local roles
 //!    `admin:K1` (superuser) and `ingestor:K2` (write-capable) and OIDC configured with
 //!    `admin_roles=[]` and `write_roles=[]`:
@@ -164,7 +164,7 @@ fn ch_tcp_try_select_1(port: u16, password: &str) -> Result<(), (i32, String)> {
 
     let rev = 54405u64;
     write_varint(&mut writer, 0).unwrap();
-    write_ch_string(&mut writer, "tra54-ch-client").unwrap();
+    write_ch_string(&mut writer, "tdb-ch-client").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, rev).unwrap();
@@ -207,15 +207,15 @@ fn ch_tcp_try_select_1(port: u16, password: &str) -> Result<(), (i32, String)> {
 
     // Send `SELECT 1`
     write_varint(&mut writer, 1).unwrap();
-    write_ch_string(&mut writer, "tra54-q").unwrap();
+    write_ch_string(&mut writer, "tdb-q").unwrap();
     writer.write_all(&[1u8]).unwrap();
     write_ch_string(&mut writer, "tester").unwrap();
-    write_ch_string(&mut writer, "tra54-q").unwrap();
+    write_ch_string(&mut writer, "tdb-q").unwrap();
     write_ch_string(&mut writer, "127.0.0.1:0").unwrap();
     writer.write_all(&[1u8]).unwrap();
     write_ch_string(&mut writer, "os_user").unwrap();
     write_ch_string(&mut writer, "localhost").unwrap();
-    write_ch_string(&mut writer, "tra54-ch-client").unwrap();
+    write_ch_string(&mut writer, "tdb-ch-client").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, used_rev).unwrap();
@@ -380,7 +380,7 @@ fn clear_oidc_env(cmd: &mut Command) -> &mut Command {
 
 #[test]
 fn oidc_no_tenant_jwt_cannot_inherit_local_admin_or_ingestor_roles() {
-    let tmp = DirGuard::new("tra54_oidc_no_tenant");
+    let tmp = DirGuard::new("tdb_oidc_no_tenant");
     let data_dir = tmp.0.join("data");
     let keys_file = tmp.0.join("keys.txt");
     fs::write(&keys_file, "admin:K1\ningestor:K2\n").unwrap();
@@ -423,9 +423,9 @@ fn oidc_no_tenant_jwt_cannot_inherit_local_admin_or_ingestor_roles() {
     .unwrap();
     assert_eq!(st_ct, 200, "CREATE TABLE events failed: {body_ct}");
 
-    let issuer = "https://idp.tra54.test";
+    let issuer = "https://idp.tdb.test";
     let audience = "trajectdb-api";
-    let secret = "tra54-hs256-super-secret-signing-key-32bytes!";
+    let secret = "tdb-hs256-super-secret-signing-key-32bytes!";
 
     // Configure OIDC via POST /api/v1/security/oidc as K1 with `admin_roles: []`, `write_roles: []`
     let oidc_cfg_empty = format!(
@@ -577,7 +577,7 @@ fn oidc_no_tenant_jwt_cannot_inherit_local_admin_or_ingestor_roles() {
         "/api/v1/query",
         Some(&jwt_admin_notenant),
         "application/json",
-        br#"{"query":"CREATE ROLE tra54_ctrl_ok API_KEY 'k_ctrl_ok'"}"#,
+        br#"{"query":"CREATE ROLE tdb_ctrl_ok API_KEY 'k_ctrl_ok'"}"#,
     )
     .unwrap();
     assert_eq!(
@@ -590,7 +590,7 @@ fn oidc_no_tenant_jwt_cannot_inherit_local_admin_or_ingestor_roles() {
         "/api/v1/query",
         Some(&jwt_admin_notenant),
         "application/json",
-        br#"{"query":"DROP ROLE tra54_ctrl_ok"}"#,
+        br#"{"query":"DROP ROLE tdb_ctrl_ok"}"#,
     )
     .unwrap();
     assert_eq!(st_ctrl_dr, 200);
@@ -615,14 +615,14 @@ fn oidc_no_tenant_jwt_cannot_inherit_local_admin_or_ingestor_roles() {
 
 #[test]
 fn coordinator_oidc_ch_tcp_and_pgwire_rejects_unscoped_admin_jwt() {
-    let tmp = DirGuard::new("tra54_coord_oidc");
+    let tmp = DirGuard::new("tdb_coord_oidc");
     let shard_dir = tmp.0.join("shard0");
     let shard_port = free_port();
     let shard_addr = format!("127.0.0.1:{shard_port}");
 
-    let issuer = "https://idp.tra54coord.test";
+    let issuer = "https://idp.tdb.test";
     let audience = "trajectdb-coord";
-    let secret = "tra54-coord-hs256-super-secret-key-32bytes!";
+    let secret = "tdb-coord-hs256-super-secret-key-32bytes!";
     let bin = env!("CARGO_BIN_EXE_trajectdb");
 
     // Boot 1 backing shard with the same OIDC config

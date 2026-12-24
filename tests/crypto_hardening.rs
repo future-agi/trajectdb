@@ -33,7 +33,7 @@ use trajectdb::{Span, SpanId, SpanKind, SpanStatus, TraceId};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "tra157-{tag}-{}",
+        "tdb-{tag}-{}",
         SpanId::new_random().to_hex()
     ));
     let _ = fs::remove_dir_all(&dir);
@@ -77,7 +77,7 @@ fn suite6_encrypts_with_serialized_public_key_and_decrypts_only_with_dk() {
         recipient.public_key_fingerprint()
     );
 
-    let aad = b"tra157:suite6:pk-only";
+    let aad = b"tdb:suite6:pk-only";
     let plaintext = b"confidential payload encrypted with public key only";
     let sealed = encrypt_aead_pq_hybrid_with_public_key(7, &pk_only, aad, plaintext)
         .expect("public-key-only Suite 6 encryption must succeed");
@@ -432,7 +432,7 @@ fn rsa_2047_bit_modulus_rejected_by_all_four_paths() {
     let e = vec![0x01, 0x00, 0x01]; // 65537
     let fake_d = vec![0x11u8; 256];
     let fake_sig = vec![0x22u8; 256];
-    let msg = b"tra157-2047-bit-check";
+    let msg = b"tdb-2047-bit-check";
 
     // 1. Verify path
     let v_err = rsa_verify_pkcs1v15_sha256(&mod_2047, &e, msg, &fake_sig)

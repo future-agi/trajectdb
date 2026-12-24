@@ -2,8 +2,8 @@
 //! Post-Quantum Crypto, Verifiable Proofs, DLPack Unsafe FFI / Python Bridge,
 //! CoW Branching & Compactor Pinning.
 //!
-//! Every test targets a verified P0/P1 hardening finding (hardening check, hardening check..4,
-//! .05, hardening check, hardening check..13) and proves the vulnerability is closed fail-closed.
+//! Every test targets a verified P0/P1 hardening finding (verification, verification..4,
+//! .05, verification, verification..13) and proves the defect is closed fail-closed.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
@@ -56,7 +56,7 @@ static RT_SEQ: AtomicU64 = AtomicU64::new(0);
 fn unique_ring_path(tag: &str) -> PathBuf {
     let id = RT_SEQ.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "trajectdb_v190_rt1_{tag}_{}_{id}.shm",
+        "trajectdb_v190_pq_{tag}_{}_{id}.shm",
         std::process::id()
     ))
 }
@@ -64,7 +64,7 @@ fn unique_ring_path(tag: &str) -> PathBuf {
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let id = RT_SEQ.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "trajectdb_v190_rt1_dir_{tag}_{}_{id}",
+        "trajectdb_v190_sec_dir_{tag}_{}_{id}",
         std::process::id()
     ))
 }
@@ -384,7 +384,7 @@ fn test_named_key_cipher_downgrade_and_kid0_rejection() {
 }
 
 // =============================================================================
-// 3. Proof DoS Caps (JSON Size, Siblings > 64, Erasure Arrays, Strs)
+// 3. Proof resource-limit Caps (JSON Size, Siblings > 64, Erasure Arrays, Strs)
 // =============================================================================
 
 #[test]
@@ -570,7 +570,7 @@ fn test_merkle_proof_tree_size_and_leaf_index_malleability_rejected() {
 fn test_rust_shm_slot_lease_parse_error_no_premature_retire_and_header_crc() {
     // Part A: Parse error after reading SlotHeader MUST NOT retire slot or advance `read_seq`!
     {
-        let path = unique_ring_path("rt2_01_lease_parse");
+        let path = unique_ring_path("sec_01_lease_parse");
         let _guard = TempFileGuard(path.clone());
         let mut cfg = ShmRingConfig::new(4, 1024);
         cfg.enable_crc32c = false;
@@ -640,7 +640,7 @@ fn test_rust_shm_slot_lease_parse_error_no_premature_retire_and_header_crc() {
 
     // Part B: Clearing `SHM_RING_FLAG_CRC32C` on a CRC-enabled ring MUST fail closed!
     {
-        let path = unique_ring_path("rt2_01_clear_crc_flag");
+        let path = unique_ring_path("sec_01_clear_crc_flag");
         let _guard = TempFileGuard(path.clone());
         let mut prod = ShmTensorProducer::create(&path, ShmRingConfig::new(4, 512)).unwrap();
         prod.push_f32_2d(2, 2, &[1.0, 2.0, 3.0, 4.0], 42, 0, Duration::from_secs(1))
@@ -663,7 +663,7 @@ fn test_rust_shm_slot_lease_parse_error_no_premature_retire_and_header_crc() {
     // Part C: Tampering ANY `SlotHeader` field (e.g. `epoch`) while keeping payload identical
     // MUST fail CRC32C verification!
     {
-        let path = unique_ring_path("rt2_01_hdr_crc_tamper");
+        let path = unique_ring_path("sec_01_hdr_crc_tamper");
         let _guard = TempFileGuard(path.clone());
         let mut prod = ShmTensorProducer::create(&path, ShmRingConfig::new(4, 512)).unwrap();
         prod.push_f32_2d(2, 2, &[1.0, 2.0, 3.0, 4.0], 42, 0, Duration::from_secs(1))
@@ -689,7 +689,7 @@ fn test_rust_shm_slot_lease_parse_error_no_premature_retire_and_header_crc() {
 
 #[test]
 fn test_atomic_shm_ring_create_no_sigbus_and_ancestor_symlink_rejection() {
-    let path = unique_ring_path("rt2_02_atomic_recreate");
+    let path = unique_ring_path("sec_02_atomic_recreate");
     let _guard = TempFileGuard(path.clone());
 
     // Producer 1 creates large 8-slot ring and pushes 3 batches
@@ -742,7 +742,7 @@ fn test_atomic_shm_ring_create_no_sigbus_and_ancestor_symlink_rejection() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        let base_dir = unique_temp_dir("rt2_02_ancestor_sym");
+        let base_dir = unique_temp_dir("sec_02_ancestor_sym");
         let _dg = TempDirGuard(base_dir.clone());
         let real_nested = base_dir.join("real_root").join("sub").join("deep");
         fs::create_dir_all(&real_nested).unwrap();
@@ -881,7 +881,7 @@ fn test_arrow_column_count_and_checked_mul_overflow() {
 
 #[test]
 fn test_u64_max_read_seq_rejection_and_deleter_safety() {
-    let path = unique_ring_path("rt2_11_u64_max");
+    let path = unique_ring_path("sec_11_u64_max");
     let _guard = TempFileGuard(path.clone());
     {
         let mut prod = ShmTensorProducer::create(&path, ShmRingConfig::new(2, 256)).unwrap();
@@ -925,7 +925,7 @@ fn test_u64_max_read_seq_rejection_and_deleter_safety() {
 }
 
 // =============================================================================
-// 9. Python `trajectdb_dlpack.py` Adversarial Safety
+// 9. Python `trajectdb_dlpack.py` Hardening Safety
 // =============================================================================
 
 #[test]
@@ -1188,7 +1188,7 @@ try:
 finally:
     td._PyCapsule_GetPointer_Obj = orig_get_ptr
 
-print("PYTHON_REDTEAM_ALL_OK")
+print("PYTHON_HARDENING_ALL_OK")
 "#;
 
     let out = Command::new("python3")
@@ -1211,7 +1211,7 @@ print("PYTHON_REDTEAM_ALL_OK")
         out.status
     );
     assert!(
-        stdout.contains("PYTHON_REDTEAM_ALL_OK"),
+        stdout.contains("PYTHON_HARDENING_ALL_OK"),
         "missing success marker:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }
@@ -1393,7 +1393,7 @@ fn test_quotas_size_cap_set_key_ring_rollback_and_0600_mode() {
     ));
 
     // 2. Startup-brick prevention (`persist_locked` byte budget + atomic rollback) & `0600` mode
-    let dir = unique_temp_dir("rt2_13_persist");
+    let dir = unique_temp_dir("sec_13_persist");
     let _dg = TempDirGuard(dir.clone());
     let cat = BranchCatalog::open_with_mode(&dir, None, BranchPersistMode::AtomicFsync).unwrap();
     cat.create_branch("exp1", Some(MAIN_BRANCH), "t1", 1, vec![1], [0; 32], "small")
@@ -1454,7 +1454,7 @@ fn test_quotas_size_cap_set_key_ring_rollback_and_0600_mode() {
 
 #[test]
 fn test_compactor_pre_swap_pin_recheck_aborts_and_cleans_temp_files() {
-    let dir = unique_temp_dir("rt2_07_compactor_pin");
+    let dir = unique_temp_dir("sec_07_compactor_pin");
     let _dg = TempDirGuard(dir.clone());
     let mut store = ColumnarStore::open(&dir).unwrap();
 

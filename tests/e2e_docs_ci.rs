@@ -9,18 +9,18 @@
 //!   the stateless restart check.
 //! - The Rust example in `docs/guides/postgresql-cdc.md` is compiled from an identical copy in
 //!   `tests/support/postgresql_cdc_guide_example.rs`. A text comparison fails if they differ.
-//! - the Helm install command in `docs/getting-started/installation.md` overrides every
+//! - The Helm install command in `docs/getting-started/installation.md` overrides every
 //!   storage class the chart names, so its volume claims can bind on a cluster without that class.
-//! - the `test pg` examples run whenever `psql` is present, even without Node.js or Go,
+//! - The `test pg` examples run whenever `psql` is present, even without Node.js or Go,
 //!   and a missing `psql` fails the test when `TDB_REQUIRE_LIVE_PG=1` (set by CI).
 //! - `serve --help` and the parity page state the stateless scratch WAL and the
 //!   metadata-only `CREATE INDEX`, and `serve --help` lists `--compression-profile`.
-//! - retired claims (zero-local stateless mode, petabyte/zettabyte
+//! - Retired claims (zero-local stateless mode, petabyte/zettabyte
 //!   scale, setup times, unbounded exports, server-side `rotate_encryption_key`, drop-in
 //!   migration suites) stay off the pages that carried them, and their replacements stay.
-//! - benchmark labels and the research lineage no longer call query `COUNT(DISTINCT)`
+//! - Benchmark labels and the research lineage no longer call query `COUNT(DISTINCT)`
 //!   an HLL++ sketch.
-//! - docs lines that repeat the SearchBench 57/57 count say it is a historical run from
+//! - Docs lines that repeat the SearchBench 57/57 count say it is a historical run from
 //!   an unrecorded earlier commit.
 //!
 //! Two checks also live here: the raw Kubernetes Secret example must not ship a usable
@@ -28,7 +28,7 @@
 //! deployment guide must not print usable KeyRing keys either, and no page may pass an API key
 //! on the command line with `--api-key`.
 //!
-//! every sentence of the two ClickHouse retention warnings names TTL.
+//! Every sentence of the two ClickHouse retention warnings names TTL.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -212,7 +212,7 @@ fn postgresql_cdc_guide_rust_example_is_compiled_in_ci() {
     );
 }
 
-/// the chart's shard and Raft volume claims default to a named storage class
+/// The chart's shard and Raft volume claims default to a named storage class
 /// (`fast-nvme`). A cluster without that class, such as a stock or kind cluster, leaves the claims
 /// `Pending`, so `helm --wait` in the documented install never finishes. The install command must
 /// override every non-empty `<section>.storageClassName` that `values.yaml` sets.
@@ -334,7 +334,7 @@ fn concepts_multi_raft_row_states_quorum_survival_not_rpo_zero() {
     );
 }
 
-/// a user who copies the raw Secret example and forgets to replace the KMS value must get
+/// A user who copies the raw Secret example and forgets to replace the KMS value must get
 /// a startup error, not data encrypted under a key published in this repository.
 #[test]
 fn raw_secret_example_kms_key_is_rejected_placeholder() {
@@ -462,7 +462,7 @@ const STATELESS_DISK_CLAIMS: &[&str] = &["zero local", "zero-local", "zero-disk"
 /// No committed artifact backs these scale claims.
 const SCALE_CLAIMS: &[&str] = &["petabyte", "zettabyte", "pb/zb", "→ zb"];
 
-/// wording the hardening verdicts found false or unbacked. Each entry
+/// Retired documentation claims that must not reappear on the listed pages. Each entry
 /// is a page, its text, and lowercase phrases that page must not contain again. Besides the two
 /// lists above: setup-time claims have no measurement behind them, HTTP Arrow and Parquet
 /// exports build the whole result in RAM before encoding, `rotate_encryption_key` is a Rust API
@@ -669,7 +669,7 @@ fn retired_doc_claims_stay_retired() {
     }
 }
 
-/// the statements that replace the retired claims above must stay.
+/// The statements that replace the retired claims above must stay.
 #[test]
 fn doc_replacements_state_the_real_behavior() {
     let title = LINEAGE.lines().next().unwrap_or_default();
@@ -801,7 +801,7 @@ fn doc_replacements_state_the_real_behavior() {
     }
 }
 
-/// the deployment guide must not print usable KeyRing keys. A user who copies one would
+/// The deployment guide must not print usable KeyRing keys. A user who copies one would
 /// encrypt data under a key published in this repository.
 #[test]
 fn production_deployment_shows_no_usable_keyring_key() {
@@ -878,7 +878,7 @@ fn warning_sentences(line: &str) -> Vec<&str> {
     sentences.filter(|s| !s.is_empty()).collect()
 }
 
-/// the retention warning is repeated on the migration overview and the tuning page.
+/// The retention warning is repeated on the migration overview and the tuning page.
 /// Each sentence must say it is about TTL, and the overview's caveat cell must say that TTL
 /// tiering and rollup rules are rejected.
 #[test]
@@ -919,7 +919,7 @@ fn clickhouse_ttl_warnings_name_ttl_in_every_sentence() {
     );
 }
 
-/// the SearchBench V3 artifact records no source version, only a historical run from
+/// The SearchBench V3 artifact records no source version, only a historical run from
 /// an unrecorded earlier commit. Each docs line that repeats its 57/57 shared-subset count must
 /// say so, and the line that links the artifact must not give it a release version. README.md
 /// is left out until the owner's edit lands.

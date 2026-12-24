@@ -15,7 +15,7 @@ struct Fixture(PathBuf, Arc<InMemoryObjectStore>);
 impl Fixture {
     fn new() -> Self {
         Self(
-            std::env::temp_dir().join(format!("tra203_hidden_{}", SpanId::new_random().to_hex())),
+            std::env::temp_dir().join(format!("tdb_hidden_{}", SpanId::new_random().to_hex())),
             Arc::new(InMemoryObjectStore::new()),
         )
     }

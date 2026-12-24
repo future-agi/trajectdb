@@ -50,7 +50,7 @@ impl Drop for ChildGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("trajectdb_tra17_{prefix}_{pid}_{n}"));
+    let dir = std::env::temp_dir().join(format!("trajectdb_e2e_{prefix}_{pid}_{n}"));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -361,14 +361,14 @@ fn shipped_binary_otlp_v1_traces_and_wal_lsn_metric_across_sigkill() {
     {
         let (_srv, addr) = spawn_srv(free_port());
         let lsn0 = scrape_metric_u64(&addr, "trajectdb_wal_last_lsn");
-        println!("TRA17 bin start #1 trajectdb_wal_last_lsn={lsn0}");
+        println!("tdb bin start #1 trajectdb_wal_last_lsn={lsn0}");
         for batch_i in 0..20 {
             post_otlp_spans(&addr, 5_000, &format!("otlp_init_{batch_i}"));
         }
         let (st_f, rf) = send_http(&addr, "POST", "/api/v1/admin/flush", &[], b"");
         assert_eq!(st_f, 200, "flush failed: {rf}");
         let lsn1 = scrape_metric_u64(&addr, "trajectdb_wal_last_lsn");
-        println!("TRA17 bin post-flush trajectdb_wal_last_lsn={lsn1}");
+        println!("tdb bin post-flush trajectdb_wal_last_lsn={lsn1}");
         assert!(lsn1 >= 100_000);
     }
     fs::remove_dir_all(&data_bin).unwrap();
@@ -378,14 +378,14 @@ fn shipped_binary_otlp_v1_traces_and_wal_lsn_metric_across_sigkill() {
     {
         let (_srv, addr) = spawn_srv(free_port());
         let lsn_after_wipe = scrape_metric_u64(&addr, "trajectdb_wal_last_lsn");
-        println!("TRA17 bin start #2 (after wipe) trajectdb_wal_last_lsn={lsn_after_wipe}");
+        println!("tdb bin start #2 (after wipe) trajectdb_wal_last_lsn={lsn_after_wipe}");
         assert!(
             lsn_after_wipe >= 100_000,
             "WAL LSN must fast-forward past remote flushed_lsn after wipe, got {lsn_after_wipe}"
         );
         post_otlp_spans(&addr, 100, "otlp_post");
         let lsn_after_post = scrape_metric_u64(&addr, "trajectdb_wal_last_lsn");
-        println!("TRA17 bin pre-SIGKILL trajectdb_wal_last_lsn={lsn_after_post}");
+        println!("tdb bin pre-SIGKILL trajectdb_wal_last_lsn={lsn_after_post}");
         assert!(lsn_after_post >= lsn_after_wipe + 100);
     }
 
@@ -393,7 +393,7 @@ fn shipped_binary_otlp_v1_traces_and_wal_lsn_metric_across_sigkill() {
     {
         let (_srv, addr) = spawn_srv(free_port());
         let lsn_after_kill = scrape_metric_u64(&addr, "trajectdb_wal_last_lsn");
-        println!("TRA17 bin start #3 (after SIGKILL) trajectdb_wal_last_lsn={lsn_after_kill}");
+        println!("tdb bin start #3 (after SIGKILL) trajectdb_wal_last_lsn={lsn_after_kill}");
         assert!(lsn_after_kill >= 100_100);
 
         let query_i64 = |sql: &str| -> i64 {
@@ -488,7 +488,7 @@ fn carry_over_low_lsn_wal_fails_closed_instead_of_silent_skip() {
         Err(e) => e,
     };
     let msg = err.to_string();
-    println!("TRA17 carry-over detection error: {msg}");
+    println!("tdb carry-over detection error: {msg}");
     assert!(
         msg.contains("WAL LSN reuse detected"),
         "expected 'WAL LSN reuse detected' error, got: {msg}"
@@ -576,7 +576,7 @@ fn post_flush_carry_over_and_gdpr_gated_record_fail_closed() {
         Err(e) => e,
     };
     let msg = err.to_string();
-    println!("TRA17 post-flush carry-over error: {msg}");
+    println!("tdb post-flush carry-over error: {msg}");
     assert!(
         msg.contains("WAL LSN reuse detected"),
         "expected 'WAL LSN reuse detected' error, got: {msg}"
@@ -599,7 +599,7 @@ fn post_flush_carry_over_and_gdpr_gated_record_fail_closed() {
         Err(e) => e,
     };
     let gmsg = err_gdpr.to_string();
-    println!("TRA17 GdprPurgeUser carry-over error: {gmsg}");
+    println!("tdb GdprPurgeUser carry-over error: {gmsg}");
     assert!(
         gmsg.contains("WAL LSN reuse detected") && gmsg.contains("GdprPurgeUser"),
         "expected 'WAL LSN reuse detected' naming GdprPurgeUser, got: {gmsg}"
@@ -656,7 +656,7 @@ fn remote_manifest_max_lsn_fast_forwards_above_segments_and_local_flushed() {
     let db = TrajectDb::open(mk_cfg()).unwrap();
     let metrics = db.prometheus_metrics().unwrap();
     let wal_lsn = parse_metric_u64_from_text(&metrics, "trajectdb_wal_last_lsn");
-    println!("TRA17 remote_manifest_max_lsn wal_last_lsn={wal_lsn}");
+    println!("tdb remote_manifest_max_lsn wal_last_lsn={wal_lsn}");
     assert!(
         wal_lsn >= 50_000,
         "WAL must fast-forward past foreign remote_manifest_max_lsn=50000 (not just seg_max_lsn=50), got {wal_lsn}"
@@ -1109,7 +1109,7 @@ fn span_erased_before_interrupted_publish_boots() {
     assert_eq!(count("SELECT count(*) FROM spans WHERE name LIKE 'erased_%'"), Some(0));
 }
 
-/// an LWW tombstone frame goes to the WAL only, so no segment ever holds it. A delete
+/// An LWW tombstone frame goes to the WAL only, so no segment ever holds it. A delete
 /// of a key that was never written and a delete of a key in the segment published before the
 /// checkpoint, followed by more rows and an interrupted publish, leave both frames between the
 /// stale marker and the local flushed watermark. The rows after them are covered by the

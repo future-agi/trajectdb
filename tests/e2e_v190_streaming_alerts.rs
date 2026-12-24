@@ -326,9 +326,9 @@ fn test_04_pii_secret_leak_catches_all_6_classes_and_enforces_luhn() {
             "AKIAIOSFODNN7EXAMPLE",
         ),
         (
-            "Please email billing@frontier-labs.io with the report.",
+            "Please email billing@production-labs.io with the report.",
             PiiClass::Email,
-            "billing@frontier-labs.io",
+            "billing@production-labs.io",
         ),
         (
             "Applicant SSN is 123-45-6789 on file.",
@@ -633,7 +633,7 @@ fn test_06_cooldown_suppression_and_bounded_history_ring_50k_alerts() {
 }
 
 // ============================================================================
-// Test 7: Strict Tenant Isolation, Webhook SSRF Rejection & KMS Persistence
+// Test 7: Strict Tenant Isolation, Webhook destination-host validation Rejection & KMS Persistence
 // ============================================================================
 #[test]
 fn test_07_tenant_isolation_ssrf_rejection_and_kms_encrypted_persistence() {
@@ -663,7 +663,7 @@ fn test_07_tenant_isolation_ssrf_rejection_and_kms_encrypted_persistence() {
         Err(DbError::PermissionDenied(_))
     ));
 
-    // 2. Strict Webhook SSRF Rejection across metadata, loopback, private, IPv6, obfuscated, & non-http(s) schemes!
+    // 2. Strict Webhook destination-host validation Rejection across metadata, loopback, private, IPv6, obfuscated, & non-http(s) schemes!
     let forbidden_urls = [
         "http://169.254.169.254/latest/meta-data/",
         "https://169.254.169.254/computeMetadata/v1/",

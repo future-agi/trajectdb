@@ -1,4 +1,4 @@
-//! `Standalone E2E tests (shipped binaries and public library APIs):
+//! Standalone E2E tests (shipped binaries and public library APIs):
 //! 1. Single-node 33,000+ spans with `project_id='P'` + same-tenant live v1 (no `project_id`) AND
 //!    live tombstone v2 (`project_id='P'`) both flushed to separate on-disk segments BEFORE
 //!    `OPTIMIZE TABLE spans FINAL` -> count == 0 before AND after `OPTIMIZE TABLE spans FINAL`.
@@ -186,7 +186,7 @@ fn test_optimize_final_33k_same_tenant_mixed_project_id_no_resurrection_tenant_i
 }
 
 fn optimize_final_33k_case(col: &str) {
-    let dir = make_temp_dir(&format!("tra13_opt_final_33k_{col}"));
+    let dir = make_temp_dir(&format!("tdb_opt_final_33k_{col}"));
     let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
     db.query("CREATE ROLE ta").unwrap();
     db.query("GRANT WRITE ON spans TO ta").unwrap();
@@ -311,11 +311,11 @@ fn test_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas_org_id_pol
 
 fn coordinator_multiraft_case(col: &str) {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir(&format!("tra13_mr_rls_{col}"));
+    let dir = make_temp_dir(&format!("tdb_mr_rls_{col}"));
 
-    let admin_key = "tra13_mr_admin_key";
-    let ta_key = "tra13_mr_ta_key";
-    let tb_key = "tra13_mr_tb_key";
+    let admin_key = "tdb_mr_admin_key";
+    let ta_key = "tdb_mr_ta_key";
+    let tb_key = "tdb_mr_tb_key";
 
     let coord_keys_file = dir.join("coord_keys.json");
     fs::write(
@@ -558,12 +558,12 @@ fn stateless_compactor_case(col: &str) {
         } else {
             format!("{col}_no_lww")
         };
-        let dir = make_temp_dir(&format!("tra13_stateless_{label}"));
+        let dir = make_temp_dir(&format!("tdb_stateless_{label}"));
         let obj_dir = dir.join("obj");
         let scratch_dir = dir.join("scratch");
         let store: Arc<dyn ObjectStore> =
             Arc::new(LocalFsObjectStore::new(&obj_dir).expect("local obj store"));
-        let prefix = format!("tra13_sl_{label}");
+        let prefix = format!("tdb_sl_{label}");
 
         let mut cfg = DbConfig::new(dir.join("db1"));
         cfg.cold_store = Some(store.clone());
@@ -625,12 +625,12 @@ fn stateless_compactor_case(col: &str) {
         assert_eq!(
             a_before.rows[0][0],
             JsonValue::Int(1),
-            "TRA-13 stateless ({label}): ta row missing BEFORE compaction"
+            "stateless ({label}): ta row missing BEFORE compaction"
         );
         assert_eq!(
             b_before.rows[0][0],
             JsonValue::Int(1),
-            "TRA-13 stateless ({label}): tb row missing BEFORE compaction"
+            "stateless ({label}): tb row missing BEFORE compaction"
         );
 
         let compactor = StatelessCompactor::new(
@@ -644,11 +644,11 @@ fn stateless_compactor_case(col: &str) {
         let report = compactor.compact_once(16, 100_000).expect("compact_once");
         assert!(
             report.committed,
-            "TRA-13 stateless ({label}): expected compaction to commit 2 input segments"
+            "stateless ({label}): expected compaction to commit 2 input segments"
         );
         assert!(
             report.input_segments >= 2,
-            "TRA-13 stateless ({label}): expected >= 2 compacted input segments, got {}",
+            "stateless ({label}): expected >= 2 compacted input segments, got {}",
             report.input_segments
         );
         let _ = compactor.gc_retired_segments(0);
@@ -680,12 +680,12 @@ fn stateless_compactor_case(col: &str) {
         assert_eq!(
             a_after.rows[0][0],
             JsonValue::Int(1),
-            "TRA-13 stateless ({label}): ta row dropped or merged during compact_once!"
+            "stateless ({label}): ta row dropped or merged during compact_once!"
         );
         assert_eq!(
             b_after.rows[0][0],
             JsonValue::Int(1),
-            "TRA-13 stateless ({label}): tb row dropped or merged during compact_once!"
+            "stateless ({label}): tb row dropped or merged during compact_once!"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -708,7 +708,7 @@ fn test_multiraft_snapshot_install_preserves_rls_stamp_tenant_id_policy() {
 }
 
 fn multiraft_snapshot_install_case(col: &str) {
-    let dir = make_temp_dir(&format!("tra13_mr_snap_{col}"));
+    let dir = make_temp_dir(&format!("tdb_mr_snap_{col}"));
     let ports = [free_port(), free_port(), free_port()];
     let addrs: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
     let mut peers = HashMap::new();
@@ -879,7 +879,7 @@ fn multiraft_snapshot_install_case(col: &str) {
     assert_eq!(
         a_on_lag.rows[0][0],
         JsonValue::Int(1),
-        "TRA-13 ({col} policy) snapshot install dropped or collapsed tenant A's row on lagging follower!"
+        "({col} policy) snapshot install dropped or collapsed tenant A's row on lagging follower!"
     );
 
     // Now tenant B sends a higher-version tombstone (v99) on the SAME (trace_id, span_id).
@@ -914,7 +914,7 @@ fn multiraft_snapshot_install_case(col: &str) {
     assert_eq!(
         a_after_tomb.rows[0][0],
         JsonValue::Int(1),
-        "TRA-13 ({col} policy) lagging follower lost tenant A's row after post-snapshot tenant B tombstone (stamp lost in snapshot)!"
+        "({col} policy) lagging follower lost tenant A's row after post-snapshot tenant B tombstone (stamp lost in snapshot)!"
     );
 
     for n in nodes.into_iter().flatten() {
@@ -935,11 +935,11 @@ fn test_live_rebalance_preserves_rls_stamp_on_target_shard_org_id_policy() {
 
 fn live_rebalance_case(col: &str) {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir(&format!("tra13_rebal_rls_{col}"));
+    let dir = make_temp_dir(&format!("tdb_rebal_rls_{col}"));
 
-    let admin_key = "tra13_reb_admin_key";
-    let ta_key = "tra13_reb_ta_key";
-    let tb_key = "tra13_reb_tb_key";
+    let admin_key = "tdb_reb_admin_key";
+    let ta_key = "tdb_reb_ta_key";
+    let tb_key = "tdb_reb_tb_key";
 
     let coord_keys_file = dir.join("coord_keys.json");
     fs::write(
@@ -1120,7 +1120,7 @@ fn live_rebalance_case(col: &str) {
     );
     assert_eq!(
         a_on_s1, b_on_s1,
-        "TRA-13 rebalance import dropped/collapsed tenant A's rows on target shard s1! a_on_s1={a_on_s1}, b_on_s1={b_on_s1}"
+        "rebalance import dropped/collapsed tenant A's rows on target shard s1! a_on_s1={a_on_s1}, b_on_s1={b_on_s1}"
     );
 
     let a_total = sql_count(
@@ -1131,7 +1131,7 @@ fn live_rebalance_case(col: &str) {
     .expect("query ta total");
     assert_eq!(
         a_total, n_traces as i64,
-        "TRA-13 rebalance lost tenant A rows across cluster! got {a_total}/{n_traces}"
+        "rebalance lost tenant A rows across cluster! got {a_total}/{n_traces}"
     );
 
     // Seed one live row for tenant B under the first colliding (trace_id, span_id) at v10,
@@ -1207,7 +1207,7 @@ fn live_rebalance_case(col: &str) {
         .expect("query tb tombstone rows");
         assert_eq!(
             b_tomb_live, 0,
-            "TRA-13 ({col} policy) tenant B's v99 is_deleted writes are visible as live rows on {where_}: {b_tomb_live}"
+            "({col} policy) tenant B's v99 is_deleted writes are visible as live rows on {where_}: {b_tomb_live}"
         );
     }
     let b_on_s1_after = sql_count(
@@ -1218,7 +1218,7 @@ fn live_rebalance_case(col: &str) {
     .expect("query tb on s1 after tomb");
     assert_eq!(
         b_on_s1_after, 0,
-        "TRA-13 ({col} policy) tenant B's v99 tombstones did not delete its migrated rows on target shard s1 ({b_on_s1_after} of {b_on_s1} left)"
+        "({col} policy) tenant B's v99 tombstones did not delete its migrated rows on target shard s1 ({b_on_s1_after} of {b_on_s1} left)"
     );
     let b_total_after = sql_count(
         &coord_addr,
@@ -1228,14 +1228,14 @@ fn live_rebalance_case(col: &str) {
     .expect("query tb total after tomb");
     assert_eq!(
         b_total_after, 0,
-        "TRA-13 ({col} policy) tenant B's v99 tombstones left {b_total_after} of its b_rebal_row rows live across the cluster"
+        "({col} policy) tenant B's v99 tombstones left {b_total_after} of its b_rebal_row rows live across the cluster"
     );
 
     let a_on_s1_after = sql_count(&s1_addr, &ta_auth, "SELECT count() FROM spans WHERE name = 'a_rebal_row'")
         .expect("query ta on s1 after tomb");
     assert_eq!(
         a_on_s1_after, a_on_s1,
-        "TRA-13 ({col} policy) target shard s1 lost tenant A's migrated rows after tenant B tombstone!"
+        "({col} policy) target shard s1 lost tenant A's migrated rows after tenant B tombstone!"
     );
     let a_total_after = sql_count(
         &coord_addr,
@@ -1245,7 +1245,7 @@ fn live_rebalance_case(col: &str) {
     .expect("query ta total after tomb");
     assert_eq!(
         a_total_after, n_traces as i64,
-        "TRA-13 ({col} policy) tenant B's tombstones removed tenant A rows across the cluster! got {a_total_after}/{n_traces}"
+        "({col} policy) tenant B's tombstones removed tenant A rows across the cluster! got {a_total_after}/{n_traces}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -1257,9 +1257,9 @@ fn live_rebalance_case(col: &str) {
 /// out of the view after a restart without a flush.
 #[test]
 fn test_user_id_stamped_span_counts_in_global_rollup_live_and_after_wal_replay() {
-    let dir = make_temp_dir("tra13_global_rollup_replay");
+    let dir = make_temp_dir("tdb_global_rollup_replay");
     let global_rollup = |db: &TrajectDb| -> Vec<(String, i64, f64)> {
-        db.query("SELECT model, count, sum_cost_usd FROM rollup('tra13_global')")
+        db.query("SELECT model, count, sum_cost_usd FROM rollup('tdb_global')")
             .expect("query global rollup")
             .rows
             .iter()
@@ -1280,7 +1280,7 @@ fn test_user_id_stamped_span_counts_in_global_rollup_live_and_after_wal_replay()
         db.query("CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')")
             .unwrap();
         db.query(
-            "CREATE ROLLUP VIEW tra13_global BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)",
+            "CREATE ROLLUP VIEW tdb_global BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)",
         )
         .unwrap();
         let mut span = make_span_scoped(

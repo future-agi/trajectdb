@@ -1,4 +1,4 @@
-//! `Standalone E2E tests against the shipped `trajectdb serve` and `trajectdb reader`
+//! Standalone E2E tests against the shipped `trajectdb serve` and `trajectdb reader`
 //! binaries proving:
 //! - With `TRAJECTDB_API_KEYS='adminkey,userkey'` (and a 5-bare-key variant `'k0,k1,k2,k3,k4'`):
 //!   1. Over PGwire SCRAM-SHA-256 with password `userkey` (and `k1..k4`) and every admin alias in
@@ -169,7 +169,7 @@ fn pg_scram_try_connect(port: u16, user: &str, password: &str) -> Result<TcpStre
     assert_eq!(tag, b'R', "expected AuthenticationSASL");
     assert_eq!(u32::from_be_bytes(body[0..4].try_into().unwrap()), 10);
 
-    let c_nonce = "tra58scramnonce123456";
+    let c_nonce = "test_scramnonce123456";
     let c_first_bare = format!("n={user},r={c_nonce}");
     let c_first = format!("n,,{c_first_bare}");
     let mut sasl_init = Vec::new();
@@ -335,7 +335,7 @@ fn ch_tcp_query(port: u16, password: &str, sql: &str) -> Result<(), (i32, String
     // Client::Hello (rev 54405 — avoids newer addendum complexity)
     let rev = 54405u64;
     write_varint(&mut writer, 0).unwrap();
-    write_ch_string(&mut writer, "tra58-ch-client").unwrap();
+    write_ch_string(&mut writer, "tdb-ch-client").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, rev).unwrap();
@@ -378,15 +378,15 @@ fn ch_tcp_query(port: u16, password: &str, sql: &str) -> Result<(), (i32, String
 
     // Client::Query (1)
     write_varint(&mut writer, 1).unwrap();
-    write_ch_string(&mut writer, "tra58-q").unwrap();
+    write_ch_string(&mut writer, "tdb-q").unwrap();
     writer.write_all(&[1u8]).unwrap(); // INITIAL_QUERY
     write_ch_string(&mut writer, "tester").unwrap();
-    write_ch_string(&mut writer, "tra58-q").unwrap();
+    write_ch_string(&mut writer, "tdb-q").unwrap();
     write_ch_string(&mut writer, "127.0.0.1:0").unwrap();
     writer.write_all(&[1u8]).unwrap(); // TCP
     write_ch_string(&mut writer, "os_user").unwrap();
     write_ch_string(&mut writer, "localhost").unwrap();
-    write_ch_string(&mut writer, "tra58-ch-client").unwrap();
+    write_ch_string(&mut writer, "tdb-ch-client").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, used_rev).unwrap();
@@ -470,7 +470,7 @@ fn ch_tcp_query(port: u16, password: &str, sql: &str) -> Result<(), (i32, String
 }
 
 fn verify_bare_key_matrix(env_keys: &str, admin_key: &str, non_admin_keys: &[(&str, &str)]) {
-    let tmp = DirGuard::new("tra58_bare_keys");
+    let tmp = DirGuard::new("tdb_bare_keys");
     let http_port = free_port();
     let pg_port = free_port();
     let ch_port = free_port();
@@ -619,15 +619,15 @@ fn verify_bare_key_matrix(env_keys: &str, admin_key: &str, non_admin_keys: &[(&s
     }
     let (st_adm, body_adm) = http_query(http_port, admin_key, "SHOW ROLES");
     assert_eq!(st_adm, 200, "admin HTTP SHOW ROLES failed: {body_adm}");
-    let (st_cr_h, body_cr_h) = http_query(http_port, admin_key, "CREATE ROLE tra58_p SUPERUSER");
-    assert_eq!(st_cr_h, 200, "admin HTTP CREATE ROLE tra58_p failed: {body_cr_h}");
-    let (st_dr_h, body_dr_h) = http_query(http_port, admin_key, "DROP ROLE tra58_p");
-    assert_eq!(st_dr_h, 200, "admin HTTP DROP ROLE tra58_p failed: {body_dr_h}");
+    let (st_cr_h, body_cr_h) = http_query(http_port, admin_key, "CREATE ROLE tdb_p SUPERUSER");
+    assert_eq!(st_cr_h, 200, "admin HTTP CREATE ROLE tdb_p failed: {body_cr_h}");
+    let (st_dr_h, body_dr_h) = http_query(http_port, admin_key, "DROP ROLE tdb_p");
+    assert_eq!(st_dr_h, 200, "admin HTTP DROP ROLE tdb_p failed: {body_dr_h}");
 
     ch_tcp_query(ch_port, admin_key, "SHOW ROLES").expect("admin CH TCP SHOW ROLES");
-    ch_tcp_query(ch_port, admin_key, "CREATE ROLE tra58_p SUPERUSER")
-        .expect("admin CH TCP CREATE ROLE tra58_p");
-    ch_tcp_query(ch_port, admin_key, "DROP ROLE tra58_p").expect("admin CH TCP DROP ROLE tra58_p");
+    ch_tcp_query(ch_port, admin_key, "CREATE ROLE tdb_p SUPERUSER")
+        .expect("admin CH TCP CREATE ROLE tdb_p");
+    ch_tcp_query(ch_port, admin_key, "DROP ROLE tdb_p").expect("admin CH TCP DROP ROLE tdb_p");
 
     guard.stop();
 }
@@ -649,7 +649,7 @@ fn two_bare_keys_and_five_bare_keys_consistent_across_pgwire_http_chtcp() {
 
 #[test]
 fn named_admin_key_pgwire_scram_aliases_and_direct_user() {
-    let tmp = DirGuard::new("tra58_named_admin");
+    let tmp = DirGuard::new("tdb_named_admin");
     let http_port = free_port();
     let pg_port = free_port();
     let ch_port = free_port();
@@ -711,7 +711,7 @@ fn named_admin_key_pgwire_scram_aliases_and_direct_user() {
 }
 
 fn verify_reader_bare_key_matrix(env_keys: &str, admin_key: &str, non_admin_keys: &[(&str, &str)]) {
-    let tmp = DirGuard::new("tra58_reader_bare_keys");
+    let tmp = DirGuard::new("tdb_reader_bare_keys");
     let obj_dir = tmp.0.join("obj");
     let data_dir = tmp.0.join("reader_data");
     fs::create_dir_all(&obj_dir).unwrap();

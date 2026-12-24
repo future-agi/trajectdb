@@ -27,7 +27,7 @@ use trajectdb::{DbConfig, TrajectDb};
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra197_{label}_{}",
+        "trajectdb_e2e_{label}_{}",
         SpanId::new_random().to_hex()
     ));
     fs::create_dir_all(&dir).expect("create temp test dir");
@@ -222,7 +222,7 @@ fn run_multiraft_custom_idempotency_e2e(use_policy_key: bool) {
             "--data",
             data_dir.to_str().unwrap(),
             "--node-id",
-            &format!("tra197-shard0-node-{node_id}"),
+            &format!("tdb-shard0-node-{node_id}"),
             "--bind",
             &http_addrs[idx],
             "--workers",
@@ -776,7 +776,7 @@ fn test_propose_custom_rows_quorum_timeout_and_dropped_reply_dedup() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// a follower that catches up through InstallSnapshot must keep the
+/// A follower that catches up through InstallSnapshot must keep the
 /// op-id receipts, so a later retry of an already-applied keyed request is
 /// skipped on that follower exactly as it is on the replicas that applied it
 /// from the log. Without the receipts in the snapshot the follower inserts the
@@ -859,8 +859,8 @@ fn test_op_id_receipts_survive_install_snapshot_catchup() {
             .and_then(|r| r.rows.first().and_then(|row| row.first()).and_then(|v| v.as_i64()))
     };
 
-    let op_a = "op:0:tra197-snapshot-receipt-a".to_string();
-    let op_b = "op:0:tra197-snapshot-receipt-b".to_string();
+    let op_a = "op:0:tdb-snapshot-receipt-a".to_string();
+    let op_b = "op:0:tdb-snapshot-receipt-b".to_string();
 
     // Batch A is applied on every replica from the log.
     router

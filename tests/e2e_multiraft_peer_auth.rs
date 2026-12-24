@@ -1,4 +1,4 @@
-//!  shipped-binary E2E tests for Multi-Raft peer authentication (`--raft-peer-token`,
+//! Shipped-binary E2E tests for Multi-Raft peer authentication (`--raft-peer-token`,
 //! `--multi-raft-allowed-peers`, CR/LF fail-closed, mTLS peer identity & sender-ID binding across
 //! ALL 7 routes including `timeout_now`, host-SAN binding, and allowlist binding).
 //!
@@ -250,7 +250,7 @@ fn sql_query_json(addr: &str, sql: &str) -> JsonValue {
 #[test]
 fn test_cli_refusal_flag_registration_and_crlf_fail_closed() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra14_cli");
+    let dir = make_temp_dir("tdb_cli");
 
     // 0. `serve --help` MUST document both `--raft-peer-token` and `--multi-raft-allowed-peers`.
     let mut help_cmd = Command::new(bin);
@@ -267,14 +267,14 @@ fn test_cli_refusal_flag_registration_and_crlf_fail_closed() {
         "serve --help must list --raft-peer-token and --multi-raft-allowed-peers"
     );
 
-    let (ca_cert, ca_key) = make_ca_and_leaf("TRA14 Test CA", &[], None);
+    let (ca_cert, ca_key) = make_ca_and_leaf("tdb Test CA", &[], None);
     let (srv_cert, srv_key) = make_ca_and_leaf("node-1", &[], Some((&ca_cert, &ca_key)));
     let cert_p = dir.join("srv.crt");
     let key_p = dir.join("srv.key");
     let keys_p = dir.join("keys.txt");
     fs::write(&cert_p, srv_cert.pem()).unwrap();
     fs::write(&key_p, srv_key.serialize_pem()).unwrap();
-    fs::write(&keys_p, "admin:tra14_admin_key_1\n").unwrap();
+    fs::write(&keys_p, "admin:tdb_admin_key_1\n").unwrap();
 
     let http_p = free_port();
     let mr_p = free_port();
@@ -380,7 +380,7 @@ fn test_cli_refusal_flag_registration_and_crlf_fail_closed() {
             "--multi-raft-peers",
             &format!("1={mr_addr3}"),
             "--raft-peer-token",
-            "tra14_cli_secret_tok",
+            "tdb_cli_secret_tok",
             "--multi-raft-allowed-peers",
             "node-1,node-2",
         ])
@@ -396,13 +396,13 @@ fn test_cli_refusal_flag_registration_and_crlf_fail_closed() {
             &mr_addr3,
             "GET",
             "/raft/group/0/status",
-            &[("X-TrajectDB-Raft-Peer-Token", "tra14_cli_secret_tok")],
+            &[("X-TrajectDB-Raft-Peer-Token", "tdb_cli_secret_tok")],
             &[],
         )
         .is_ok_and(|(c, b)| c == 200 && b.contains("LEADER"))
     });
 
-    // Ingest 2 victim spans via authenticated Raft propose BEFORE sending unauthenticated attack probes!
+    // Ingest 2 victim spans via authenticated Raft propose BEFORE sending unauthenticated malformed input probes!
     let victim_spans_json = r#"[{"trace_id":"00000000000000000000000000001401","span_id":"0000000000001401","name":"victim_1","user_id":"victim","start_ns":1760000000000000000,"end_ns":1760000000000001000},{"trace_id":"00000000000000000000000000001401","span_id":"0000000000001402","name":"victim_2","user_id":"victim","start_ns":1760000000000002000,"end_ns":1760000000000003000}]"#;
     let mut cmd_m = BTreeMap::new();
     cmd_m.insert("op".into(), JsonValue::String("ingest_span_batch".into()));
@@ -417,7 +417,7 @@ fn test_cli_refusal_flag_registration_and_crlf_fail_closed() {
         "POST",
         "/raft/group/0/propose",
         &[
-            ("X-TrajectDB-Raft-Peer-Token", "tra14_cli_secret_tok"),
+            ("X-TrajectDB-Raft-Peer-Token", "tdb_cli_secret_tok"),
             ("Content-Type", "application/json"),
         ],
         prop_body.as_bytes(),
@@ -441,7 +441,7 @@ fn test_cli_refusal_flag_registration_and_crlf_fail_closed() {
             == Some(2)
     });
 
-    // ALL 7 Multi-Raft routes (including timeout_now + both attack proposes) WITHOUT token MUST return 401!
+    // ALL 7 Multi-Raft routes (including timeout_now + both malformed input proposes) WITHOUT token MUST return 401!
     let routes: &[(&str, &str, &[u8])] = &[
         ("GET", "/raft/status", b""),
         ("GET", "/raft/group/0/status", b""),
@@ -474,7 +474,7 @@ fn test_cli_refusal_flag_registration_and_crlf_fail_closed() {
         &mr_addr3,
         "GET",
         "/raft/group/0/status",
-        &[("X-TrajectDB-Raft-Peer-Token", "tra14_cli_secret_tok")],
+        &[("X-TrajectDB-Raft-Peer-Token", "tdb_cli_secret_tok")],
         &[],
     )
     .expect("auth probe");
@@ -485,7 +485,7 @@ fn test_cli_refusal_flag_registration_and_crlf_fail_closed() {
         &mr_addr3,
         "GET",
         "/raft/status",
-        &[("X-TrajectDB-Raft-Peer-Token", "tra14_cli_secret_tok")],
+        &[("X-TrajectDB-Raft-Peer-Token", "tdb_cli_secret_tok")],
         &[],
     )
     .expect("token /raft/status");
@@ -502,7 +502,7 @@ fn test_cli_refusal_flag_registration_and_crlf_fail_closed() {
         &mr_addr3,
         "GET",
         "/raft/group/0/status",
-        &[("X-TrajectDB-Raft-Peer-Token", "tra14_cli_secret_tok")],
+        &[("X-TrajectDB-Raft-Peer-Token", "tdb_cli_secret_tok")],
         &[],
     )
     .expect("token group status");
@@ -551,7 +551,7 @@ fn test_cli_refusal_flag_registration_and_crlf_fail_closed() {
     // - omitted caller_role commits on the cluster-admin path and increments
     //   trajectdb_multi_raft_roleless_without_assertion_total when admin_assertion is absent.
     let auth_hdrs = [
-        ("X-TrajectDB-Raft-Peer-Token", "tra14_cli_secret_tok"),
+        ("X-TrajectDB-Raft-Peer-Token", "tdb_cli_secret_tok"),
         ("Content-Type", "application/json"),
     ];
     for (label, body, expected_status) in [
@@ -642,7 +642,7 @@ fn test_cli_refusal_flag_registration_and_crlf_fail_closed() {
 #[test]
 fn test_insecure_bind_reports_peer_auth_none_and_warns() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra14_insecure");
+    let dir = make_temp_dir("tdb_insecure");
     let http_p = free_port();
     let mr_p = free_port();
     let http_addr = format!("127.0.0.1:{http_p}");
@@ -828,20 +828,20 @@ fn test_multiraft_tls_token_mode_reports_peer_auth_and_warns() {
 #[test]
 fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra14_mtls");
+    let dir = make_temp_dir("tdb_mtls");
 
-    let (ca_cert, ca_key) = make_ca_and_leaf("TRA14 mTLS CA", &[], None);
+    let (ca_cert, ca_key) = make_ca_and_leaf("tdb mTLS CA", &[], None);
     let (srv_cert, srv_key) = make_ca_and_leaf("node-1", &[], Some((&ca_cert, &ca_key)));
     let (rogue_cert, rogue_key) = make_ca_and_leaf("rogue", &[], Some((&ca_cert, &ca_key)));
     let (suffix_cert, suffix_key) = make_ca_and_leaf("x/node-1", &[], Some((&ca_cert, &ca_key)));
     let (node2_cert, node2_key) = make_ca_and_leaf("node-2", &[], Some((&ca_cert, &ca_key)));
     // Host-DNS-SAN-only peer cert (CN is NOT node-2; only DNS SAN matches configured peer 2 hostname!)
     let (host_n2_cert, host_n2_key) =
-        make_ca_and_leaf("peer-host-only", &["n2.tra14.test"], Some((&ca_cert, &ca_key)));
+        make_ca_and_leaf("peer-host-only", &["n2.tdb.test"], Some((&ca_cert, &ca_key)));
     // Coordinator client cert (unbound identity for --multi-raft-allowed-peers)
     let (coord_cert, coord_key) = make_ca_and_leaf(
         "coord-client",
-        &["coord.tra14.test"],
+        &["coord.tdb.test"],
         Some((&ca_cert, &ca_key)),
     );
 
@@ -918,7 +918,7 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
             "--multi-raft-bind",
             &mr_addr1,
             "--multi-raft-peers",
-            &format!("1=n1.tra14.test:{mr_p1},2=n2.tra14.test:{mr_p2},3=n3.tra14.test:{mr_p3}"),
+            &format!("1=n1.tdb.test:{mr_p1},2=n2.tdb.test:{mr_p2},3=n3.tdb.test:{mr_p3}"),
         ])
         .env_remove("TRAJECTDB_RAFT_PEER_TOKEN")
         .stdout(Stdio::null())
@@ -955,7 +955,7 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
         http_req_tls(&mr_addr1, &tls_rogue, "GET", "/raft/status", &[]).expect("rogue req");
     assert_eq!(st_rogue, 403, "CN=rogue MUST get 403, got {st_rogue}: {body_rogue}");
 
-    // 3. CA-signed `CN=x/node-1` (non-SPIFFE suffix bypass) -> 403
+    // 3. CA-signed `CN=x/node-1` (non-SPIFFE suffix circumvention) -> 403
     let (st_suf, body_suf) =
         http_req_tls(&mr_addr1, &tls_suffix, "GET", "/raft/status", &[]).expect("suffix req");
     assert_eq!(st_suf, 403, "CN=x/node-1 MUST get 403, got {st_suf}: {body_suf}");
@@ -1007,7 +1007,7 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
         "node-1 cert sending AppendEntries(leader_id=1) MUST get 403, got {st_self}: {body_self}"
     );
 
-    // 7. Host-DNS-SAN-only cert (`n2.tra14.test`): MUST bind strictly to node 2!
+    // 7. Host-DNS-SAN-only cert (`n2.tdb.test`): MUST bind strictly to node 2!
     let (st_host_forge, body_host_forge) = http_req_tls(
         &mr_addr1,
         &tls_host_n2,
@@ -1018,7 +1018,7 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
     .expect("host san forged ae");
     assert_eq!(
         st_host_forge, 403,
-        "n2.tra14.test host-SAN cert sending AppendEntries(leader_id=3) MUST get 403, got {st_host_forge}: {body_host_forge}"
+        "n2.tdb.test host-SAN cert sending AppendEntries(leader_id=3) MUST get 403, got {st_host_forge}: {body_host_forge}"
     );
     let valid_ae =
         br#"{"term":1,"leader_id":2,"prev_log_index":0,"prev_log_term":0,"entries":[],"leader_commit":0}"#;
@@ -1032,7 +1032,7 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
     .expect("host san valid ae");
     assert_eq!(
         st_host_ok, 200,
-        "n2.tra14.test host-SAN cert sending valid AppendEntries(leader_id=2) MUST get 200, got {st_host_ok}: {body_host_ok}"
+        "n2.tdb.test host-SAN cert sending valid AppendEntries(leader_id=2) MUST get 200, got {st_host_ok}: {body_host_ok}"
     );
 
     // 8. Positive control: `node-2` cert sending valid AppendEntries(leader_id=2) & TimeoutNow(from_leader_id=2) -> 200!
@@ -1092,9 +1092,9 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
             "--multi-raft-bind",
             &mr_addr_b,
             "--multi-raft-peers",
-            &format!("1=n1.tra14.test:{mr_p_b},2=n2.tra14.test:{mr_p2},3=n3.tra14.test:{mr_p3}"),
+            &format!("1=n1.tdb.test:{mr_p_b},2=n2.tdb.test:{mr_p2},3=n3.tdb.test:{mr_p3}"),
             "--multi-raft-allowed-peers",
-            "2=n2.tra14.test,3=n3.tra14.test,coord.tra14.test",
+            "2=n2.tdb.test,3=n3.tdb.test,coord.tdb.test",
         ])
         .env_remove("TRAJECTDB_RAFT_PEER_TOKEN")
         .stdout(Stdio::null())
@@ -1108,7 +1108,7 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
             .is_ok_and(|(c, _)| c == 200)
     });
 
-    // Allowlist `2=n2.tra14.test` rejects leader_id=3 (403) and accepts leader_id=2 (200)
+    // Allowlist `2=n2.tdb.test` rejects leader_id=3 (403) and accepts leader_id=2 (200)
     let (st_al_forge, _) = http_req_tls(
         &mr_addr_b,
         &tls_host_n2,
@@ -1117,7 +1117,7 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
         forged_ae,
     )
     .expect("allowlist forged ae");
-    assert_eq!(st_al_forge, 403, "allowlist 2=n2.tra14.test MUST reject leader_id=3");
+    assert_eq!(st_al_forge, 403, "allowlist 2=n2.tdb.test MUST reject leader_id=3");
     let (st_al_ok, _) = http_req_tls(
         &mr_addr_b,
         &tls_host_n2,
@@ -1126,9 +1126,9 @@ fn test_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
         valid_ae,
     )
     .expect("allowlist valid ae");
-    assert_eq!(st_al_ok, 200, "allowlist 2=n2.tra14.test MUST accept leader_id=2");
+    assert_eq!(st_al_ok, 200, "allowlist 2=n2.tdb.test MUST accept leader_id=2");
 
-    // Unbound coordinator identity (`coord.tra14.test`) can read `/raft/status` (200)
+    // Unbound coordinator identity (`coord.tdb.test`) can read `/raft/status` (200)
     // but CANNOT forge ANY consensus RPC (403)!
     let (st_coord_ae, body_coord_ae) = http_req_tls(
         &mr_addr_b,
@@ -1155,12 +1155,12 @@ fn test_cross_group_mtls_and_allowlist_sender_rejected() {
     use trajectdb::crypto::tls::{TlsClientConfig, TlsServerConfig};
     use trajectdb::{DbConfig, TrajectDb};
 
-    let dir = make_temp_dir("tra14_cross_group");
+    let dir = make_temp_dir("tdb_cross_group");
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params
         .distinguished_name
-        .push(DnType::CommonName, "TRA14 CrossGroup CA");
+        .push(DnType::CommonName, "tdb CrossGroup CA");
     let ca_key = KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let ca_pem = ca_cert.pem().into_bytes();
@@ -1175,10 +1175,10 @@ fn test_cross_group_mtls_and_allowlist_sender_rejected() {
         (c.pem().into_bytes(), k.serialize_pem().into_bytes())
     };
 
-    let (srv_c, srv_k) = sign_leaf("n1.tra14.test", vec!["localhost", "n1.tra14.test"]);
-    let (n2_c, n2_k) = sign_leaf("n2.tra14.test", vec!["n2.tra14.test"]);
-    let (n4_c, n4_k) = sign_leaf("n4.tra14.test", vec!["n4.tra14.test"]);
-    let (n99_c, n99_k) = sign_leaf("n99.tra14.test", vec!["n99.tra14.test"]);
+    let (srv_c, srv_k) = sign_leaf("n1.tdb.test", vec!["localhost", "n1.tdb.test"]);
+    let (n2_c, n2_k) = sign_leaf("n2.tdb.test", vec!["n2.tdb.test"]);
+    let (n4_c, n4_k) = sign_leaf("n4.tdb.test", vec!["n4.tdb.test"]);
+    let (n99_c, n99_k) = sign_leaf("n99.tdb.test", vec!["n99.tdb.test"]);
 
     let srv_tls = TlsServerConfig::from_pem_bytes(&srv_c, &srv_k, Some(&ca_pem)).unwrap();
     let tls_n2 = TlsClientConfig::from_pem_bytes(&ca_pem, Some((&n2_c, &n2_k))).unwrap();
@@ -1191,11 +1191,11 @@ fn test_cross_group_mtls_and_allowlist_sender_rejected() {
     ncfg.tls_server = Some(srv_tls);
     ncfg.tls_server_name = "localhost".into();
     ncfg.allowed_peer_identities = vec![
-        "2=n2.tra14.test".into(),
-        "3=n3.tra14.test".into(),
-        "4=n4.tra14.test".into(),
-        "5=n5.tra14.test".into(),
-        "99=n99.tra14.test".into(),
+        "2=n2.tdb.test".into(),
+        "3=n3.tdb.test".into(),
+        "4=n4.tdb.test".into(),
+        "5=n5.tdb.test".into(),
+        "99=n99.tdb.test".into(),
     ];
     ncfg.heartbeat_ms = 500;
     ncfg.election_timeout_ms = 5000;
@@ -1204,11 +1204,11 @@ fn test_cross_group_mtls_and_allowlist_sender_rejected() {
     let db0 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db0"))).unwrap());
     let db1 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db1"))).unwrap());
     let mut peers_g0 = HashMap::new();
-    peers_g0.insert(2u64, "n2.tra14.test:7200".to_string());
-    peers_g0.insert(3u64, "n3.tra14.test:7200".to_string());
+    peers_g0.insert(2u64, "n2.tdb.test:7200".to_string());
+    peers_g0.insert(3u64, "n3.tdb.test:7200".to_string());
     let mut peers_g1 = HashMap::new();
-    peers_g1.insert(4u64, "n4.tra14.test:7200".to_string());
-    peers_g1.insert(5u64, "n5.tra14.test:7200".to_string());
+    peers_g1.insert(4u64, "n4.tdb.test:7200".to_string());
+    peers_g1.insert(5u64, "n5.tdb.test:7200".to_string());
     node.add_shard(0, peers_g0, db0, None).unwrap();
     node.add_shard(1, peers_g1, db1, None).unwrap();
 

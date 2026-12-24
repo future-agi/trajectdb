@@ -1,4 +1,4 @@
-//! `Standalone HTTP E2E test proving:
+//! Standalone HTTP E2E test proving:
 //! - `POST /v1/traces` (BOTH `application/json` AND `application/x-protobuf`) maps every
 //!   `db.ingest_spans` failure class to an OTLP/HTTP-compliant status code:
 //!   - `ResourceExhausted` -> `429` + `Retry-After`
@@ -149,7 +149,7 @@ impl ObjectStore for FaultyObjectStore {
 }
 
 fn sample_otlp_json() -> Vec<u8> {
-    br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"tra55-svc"}}]},"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"1112131415161718","name":"otlp-op","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000001000000"}]}]}]}"#.to_vec()
+    br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"tdb-svc"}}]},"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"1112131415161718","name":"otlp-op","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000001000000"}]}]}]}"#.to_vec()
 }
 
 fn sample_otlp_protobuf() -> Vec<u8> {
@@ -192,9 +192,9 @@ fn post_otlp(addr: &str, content_type: &str, body: &[u8]) -> (u16, String, Strin
 
 #[test]
 fn otlp_traces_maps_every_ingest_error_class_for_json_and_protobuf() {
-    let tmp = DirGuard::new("tra55_sync_matrix");
+    let tmp = DirGuard::new("tdb_sync_matrix");
     let store = Arc::new(FaultyObjectStore::new());
-    let mut scfg = StatelessS3Config::new("tra55-sync", tmp.0.join("cache"));
+    let mut scfg = StatelessS3Config::new("tdb-sync", tmp.0.join("cache"));
     scfg.durability = StatelessDurability::Sync;
     scfg.flush_interval_ms = 60_000;
     let s3_eng = Arc::new(
@@ -251,9 +251,9 @@ fn otlp_traces_maps_every_ingest_error_class_for_json_and_protobuf() {
 
 #[test]
 fn async_max_retry_bytes_zero_returns_429_retry_after_and_recovers_on_resume() {
-    let tmp = DirGuard::new("tra55_async_repro");
+    let tmp = DirGuard::new("tdb_async_repro");
     let store = Arc::new(FaultyObjectStore::new());
-    let mut scfg = StatelessS3Config::new("tra55-async", tmp.0.join("cache"));
+    let mut scfg = StatelessS3Config::new("tdb-async", tmp.0.join("cache"));
     scfg.durability = StatelessDurability::Async;
     scfg.max_retry_bytes = 0;
     scfg.flush_interval_ms = 60_000;
@@ -297,9 +297,9 @@ fn async_max_retry_bytes_zero_returns_429_retry_after_and_recovers_on_resume() {
 
 #[test]
 fn async_default_cap_requeue_returns_200_no_duplicates_and_flushes_once() {
-    let tmp = DirGuard::new("tra55_async_nodup");
+    let tmp = DirGuard::new("tdb_async_nodup");
     let store = Arc::new(FaultyObjectStore::new());
-    let mut scfg = StatelessS3Config::new("tra55-nodup", tmp.0.join("cache"));
+    let mut scfg = StatelessS3Config::new("tdb-nodup", tmp.0.join("cache"));
     scfg.durability = StatelessDurability::Async;
     scfg.max_batch_spans = 1; // Trigger immediate flush attempt on every POST
     scfg.flush_interval_ms = 50;
@@ -400,7 +400,7 @@ fn coordinator_failing_shard_500_maps_to_retryable_503_and_dual_write_only_retur
 
     // Part B: Dual-write-only shadow failure during rebalance -> primary shard succeeds so
     // coordinator POST /v1/traces MUST return 200!
-    let tmp = DirGuard::new("tra55_coord_dual");
+    let tmp = DirGuard::new("tdb_coord_dual");
     let db0 = TrajectDb::open(DbConfig::new(tmp.0.join("s0"))).unwrap();
     // Seed 1 span on shard 0 so rebalance enters Backfilling with dual-write active.
     let srv0 = spawn_server(db0.clone(), "127.0.0.1:0", 2).unwrap();
@@ -492,7 +492,7 @@ fn otlp_protobuf_spans(n: u32, span_base: u64) -> Vec<u8> {
         let mut span_w = ProtoWriter::new();
         span_w.write_bytes(1, &u128::from(i).to_be_bytes());
         span_w.write_bytes(2, &(span_base + u64::from(i)).to_be_bytes());
-        span_w.write_string(5, &format!("tra190-op-{i}"));
+        span_w.write_string(5, &format!("tdb-op-{i}"));
         span_w.write_fixed64(7, 1_700_000_000_000_000_000 + u64::from(i));
         span_w.write_fixed64(8, 1_700_000_000_001_000_000 + u64::from(i));
         scope_w.write_bytes(2, &span_w.into_bytes());
@@ -533,7 +533,7 @@ fn post_otlp_bytes(addr: &str, content_type: &str, body: &[u8]) -> (u16, String,
 
 #[test]
 fn coordinator_protobuf_replies_empty_full_and_partial() {
-    let tmp = DirGuard::new("tra190_coord_pb");
+    let tmp = DirGuard::new("tdb_coord_pb");
     let db0 = TrajectDb::open(DbConfig::new(tmp.0.join("s0"))).unwrap();
     let db1 = TrajectDb::open(DbConfig::new(tmp.0.join("s1"))).unwrap();
     let s0 = spawn_server(db0.clone(), "127.0.0.1:0", 2).unwrap();

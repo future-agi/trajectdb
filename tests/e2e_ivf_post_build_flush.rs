@@ -22,7 +22,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra79_{tag}_{}_{}",
+            "trajectdb_e2e_{tag}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -56,7 +56,7 @@ fn mk_span(
         trace_id: tid,
         span_id: sid,
         kind: SpanKind::Llm,
-        model: "tra79-model".into(),
+        model: "tdb-model".into(),
         start_ns,
         end_ns: start_ns + 1_000_000,
         output_text: output_text.into(),
@@ -419,7 +419,7 @@ fn test_mem_rows_exact_recall_and_remote_attach_deletes_coverage() {
         .unwrap();
     assert!(
         !data_dir.join("indexes").join("ivf_coverage.bin").exists(),
-        "TRA-79: attach_remote_ivf_vector_index MUST delete local indexes/ivf_coverage.bin"
+        "attach_remote_ivf_vector_index MUST delete local indexes/ivf_coverage.bin"
     );
 }
 

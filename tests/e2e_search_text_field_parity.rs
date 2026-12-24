@@ -15,7 +15,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra336_{label}_{}",
+            "trajectdb_e2e_{label}_{}",
             SpanId::new_random().to_hex()
         ));
         fs::create_dir_all(&p).unwrap();

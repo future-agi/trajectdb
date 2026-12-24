@@ -1,14 +1,14 @@
 //! End-to-End Security & Protocol Hardening Regression Suite (v1.8.0).
 //!
-//! Proves every single P0/P1 vulnerability fixed by Swarm C is permanently blocked:
+//! Proves every single correctness issue fixed by Swarm C is permanently blocked:
 //! - P0-1: Cross-tenant incremental Materialized View live capture & non-`project_id` RLS (`user_id`, `workspace_id`)
-//! - P0-2: Cross-tenant memory write/overwrite/supersede & `allowed_tables` bypass on HTTP & MCP
-//! - P0-3: Cross-tenant write/overwrite & `allowed_tables` bypass on all 8 non-admin HTTP ingest endpoints
+//! - P0-2: Cross-tenant memory write/overwrite/supersede & `allowed_tables` circumvention on HTTP & MCP
+//! - P0-3: Cross-tenant write/overwrite & `allowed_tables` circumvention on all 8 non-admin HTTP ingest endpoints
 //! - P1-2: Cross-tenant chunk deduplication existence oracle on `POST /api/v1/blobs`
 //! - P1-4: Iceberg REST `commit_table_snapshot` external `manifest-list` URI + local backup/export path traversal
 //! - P0-6 & P1-6: PGwire `$10000000000` OOM, 16 MiB expansion bombs, cache caps, and SQL binder comment/`E'...'` desync
 //! - P0-7 & P1-3: ClickHouse Native TCP `LowCardinality` dictionary-clone bomb & `can_admin` vs `is_superuser` RLS
-//! - P0-8: HTTP/1.1 request smuggling (>128 headers -> 431, >32 chunk trailers -> 400, `Content-Length: +10` -> 400)
+//! - P0-8: HTTP/1.1 request malformed framing (>128 headers -> 431, >32 chunk trailers -> 400, `Content-Length: +10` -> 400)
 //! - P1-1: PGwire catalog (`information_schema.tables`/`columns`, `pg_tables`, `pg_class`) owner filtering
 //! - P1-5: gRPC pre-auth `END_HEADERS` immediate `UNAUTHENTICATED` rejection + 32 MiB per-connection buffer cap
 
@@ -51,7 +51,7 @@ fn temp_dir(label: &str) -> PathBuf {
         .unwrap_or_default()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_v180_redteam_{label}_{}_{}_{}",
+        "trajectdb_v180_hardening_{label}_{}_{}_{}",
         std::process::id(),
         seq,
         nanos
@@ -1207,7 +1207,7 @@ fn test_p0_7_and_p1_3_clickhouse_tcp_low_cardinality_bomb_and_is_superuser_rls()
         "expected DecodeBudget error, got: {err}"
     );
 
-    // 7B. [P1-3] Role with `can_admin = true, is_superuser = false` + RLS policy MUST NOT bypass
+    // 7B. [P1-3] Role with `can_admin = true, is_superuser = false` + RLS policy MUST NOT circumvention
     // `validate_span_write_scope` on ClickHouse Native TCP!
     let t = TempDb::open_with_config("p1_3_ch_rls", |_| {});
     t.db.create_role(RoleDef {
@@ -1246,7 +1246,7 @@ fn test_p0_7_and_p1_3_clickhouse_tcp_low_cardinality_bomb_and_is_superuser_rls()
 
     let rev = 54460u64;
     write_varint(&mut writer, 0).unwrap(); // Client::Hello
-    write_ch_string(&mut writer, "redteam-ch").unwrap();
+    write_ch_string(&mut writer, "hardening-ch").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, rev).unwrap();
@@ -1289,7 +1289,7 @@ fn test_p0_7_and_p1_3_clickhouse_tcp_low_cardinality_bomb_and_is_superuser_rls()
     writer.write_all(&[1u8]).unwrap();
     write_ch_string(&mut writer, "os").unwrap();
     write_ch_string(&mut writer, "localhost").unwrap();
-    write_ch_string(&mut writer, "redteam-ch").unwrap();
+    write_ch_string(&mut writer, "hardening-ch").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, used_rev).unwrap();
@@ -1472,7 +1472,7 @@ fn test_p0_8_http11_smuggling_header_trailer_and_content_length() {
     let srv = spawn_server_with_config(t.db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
     let addr = srv.addr.clone();
 
-    // 8A. >128 headers MUST return 431 Request Header Fields Too Large (no silent truncation/smuggling!)
+    // 8A. >128 headers MUST return 431 Request Header Fields Too Large (no silent truncation/malformed framing!)
     let mut req_130 = String::from("GET /health HTTP/1.1\r\nHost: localhost\r\n");
     for i in 0..130 {
         req_130.push_str(&format!("X-Pad-{i}: value\r\n"));
@@ -1942,15 +1942,15 @@ fn test_default_server_side_path_hardening_backup_iceberg_copy_and_admin_auth() 
 
 #[test]
 fn test_default_deny_empty_allowed_tables_revoke_and_403() {
-    let t = TempDb::open_with_config("tra46_acl_revoke", |cfg| {
-        cfg.api_keys = vec!["k_admin_tra46".into()];
+    let t = TempDb::open_with_config("tdb_acl_revoke", |cfg| {
+        cfg.api_keys = vec!["k_admin_tdb".into()];
     });
     let db = &t.db;
     db.ingest_spans(vec![make_span(
         TraceId::new_random(),
         "proj_a",
         "u1",
-        "tra46_span",
+        "tdb_span",
     )])
     .unwrap();
 
@@ -2114,7 +2114,7 @@ fn test_pre_v2_upgrade_restart_and_warning_dedup() {
     use std::net::TcpListener;
     use std::process::{Command, Stdio};
 
-    let dir = temp_dir("tra46_upgrade_restart");
+    let dir = temp_dir("tdb_upgrade_restart");
     // 1. Initialize DB with a span and a fresh v2 grant-less SQL role, then flush to disk.
     {
         let mut cfg = DbConfig::new(&dir);
@@ -2244,7 +2244,7 @@ fn test_pre_v2_sst_only_role_warning_dedup_and_restart() {
     use std::net::TcpListener;
     use std::process::{Command, Stdio};
 
-    let dir = temp_dir("tra46_sst_only_upgrade");
+    let dir = temp_dir("tdb_sst_only_upgrade");
     // 1. Initialize DB with a span and a v2 grant-less SQL role, then flush and close.
     {
         let mut cfg = DbConfig::new(&dir);

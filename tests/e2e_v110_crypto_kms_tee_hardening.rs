@@ -1,4 +1,4 @@
-//! Adversarial Regression Suite for Hardening Security Fixes (TrajectDB v1.10.0)
+//! Regression Suite for Hardening Security Fixes (TrajectDB v1.10.0)
 //!
 //! Permanently verifies all 14 verified findings:
 //! - `signer_public_key_id` bound into symmetric proof MACs (blocks PQ stripping)
@@ -10,7 +10,7 @@
 //! - AMD SEV-SNP fail-closed ECDSA-P384 under `strict()` + raw reserved bytes preservation
 //! - KMIP 2.1 anti-downgrade, GCM tag/IV validation, strict batch checks,
 //!   `BigInteger` 8-byte alignment, and `Drop` zeroization
-//! - AWS `region` hostname injection / SSRF prevention across all STS & KMS constructors
+//! - AWS `region` hostname input validation / destination-host validation prevention across all STS & KMS constructors
 //! - `KmsEnvelopeManager` / `KmsDekCache` epoch TOCTOU, full rotation eviction & `cache_scope`
 //! - Bounded `expires_in` TTL, safe `Instant::checked_add`, & safe ISO-8601 year bounds
 //! - Secret zeroization & fail-closed handling on corrupt KMS / IMDS / STS responses
@@ -219,7 +219,7 @@ fn test_proof_mac_binds_signer_public_key_id_blocks_pq_stripping() {
 
     let entries: Vec<TraceLeafEntry> = (0..8u64)
         .map(|i| TraceLeafEntry {
-            trace_id: format!("trace-rt1-{i:02}"),
+            trace_id: format!("trace-sec-{i:02}"),
             tenant_id: "tenant_prod".into(),
             span_count: 3 + i,
             content_hash: [i as u8 + 11; 32],
@@ -256,7 +256,7 @@ fn test_proof_mac_binds_signer_public_key_id_blocks_pq_stripping() {
     stripped_both.signer_public_key_id = None;
     assert!(
         !verify_inclusion_proof(&stripped_both, &root, &mac_key).unwrap(),
-        "RT1-P0-1: stripping PQ signature & signer_public_key_id MUST invalidate MAC!"
+        "stripping PQ signature & signer_public_key_id MUST invalidate MAC!"
     );
 
     // Attack 2: Strip ONLY hybrid_pq_signature -> MUST FAIL!
@@ -313,7 +313,7 @@ fn test_proof_mac_binds_signer_public_key_id_blocks_pq_stripping() {
     er_strip_both.signer_public_key_id = None;
     assert!(
         !verify_erasure_proof(&er_strip_both, Some(&tip), &mac_key).unwrap(),
-        "RT1-P0-1: stripping PQ signature & signer_public_key_id MUST invalidate erasure receipt!"
+        "stripping PQ signature & signer_public_key_id MUST invalidate erasure receipt!"
     );
 
     // Attack 2: Strip only signature / only key_id / swap key_id -> ALL FAIL!
@@ -350,7 +350,7 @@ fn test_keyring_sticky_master_configured_and_is_master_locked() {
     assert!(!kr.has_master_key());
     assert!(
         kr.is_master_locked(),
-        "RT1-P0-2: KeyRing created with a master key MUST report is_master_locked() == true after lock_and_zeroize()"
+        "KeyRing created with a master key MUST report is_master_locked() == true after lock_and_zeroize()"
     );
 
     // Restore master key -> unlocked again!
@@ -387,7 +387,7 @@ fn test_flight_recorder_policy_auth_pinning_anti_downgrade() {
     let hmac_secret = b"legacy-fleet-hmac-secret-32bytes!".to_vec();
 
     let cfg = FlightRecorderConfig {
-        vehicle_or_node_id: "robotaxi-rt1-01".into(),
+        vehicle_or_node_id: "robotaxi-sec_01".into(),
         fleet_id: "sf-prod".into(),
         max_ring_bytes: 1024 * 1024,
         max_ring_duration_ms: 10_000,
@@ -439,14 +439,14 @@ fn test_flight_recorder_policy_auth_pinning_anti_downgrade() {
     assert!(
         rec.pin_policy_auth(PolicyAuthMode::HmacSharedSecret(hmac_secret.clone()))
             .is_err(),
-        "RT1-P0-3: downgrading pinned HybridPqPublicKey to HmacSharedSecret MUST fail closed"
+        "downgrading pinned HybridPqPublicKey to HmacSharedSecret MUST fail closed"
     );
 
     // Replacing pinned PQ key with rogue PQ key MUST FAIL CLOSED!
     let rogue_auth = PolicyAuthMode::HybridPqPublicKey(rogue_sk.verifying_key().clone());
     assert!(
         rec.pin_policy_auth(rogue_auth.clone()).is_err(),
-        "RT1-P0-3: swapping pinned HybridPqPublicKey to another key MUST fail closed"
+        "swapping pinned HybridPqPublicKey to another key MUST fail closed"
     );
 
     // Deploy attempts with unsigned, HMAC, or rogue PQ MUST ALL FAIL CLOSED!
@@ -516,7 +516,7 @@ fn test_mldsa65_secret_key_from_bytes_fips204_tr_and_t0_integrity() {
     bad_tr[64] ^= 0x01;
     assert!(
         MlDsa65SecretKey::from_bytes(&bad_tr).is_err(),
-        "RT1-P1-2: corrupted tr in ML-DSA-65 secret key MUST be rejected"
+        "corrupted tr in ML-DSA-65 secret key MUST be rejected"
     );
 
     // Flip 1 bit in `t0` (bytes 1536..4032) -> MUST fail closed!
@@ -524,7 +524,7 @@ fn test_mldsa65_secret_key_from_bytes_fips204_tr_and_t0_integrity() {
     bad_t0[1600] ^= 0x04;
     assert!(
         MlDsa65SecretKey::from_bytes(&bad_t0).is_err(),
-        "RT1-P1-2: corrupted t0 in ML-DSA-65 secret key MUST be rejected"
+        "corrupted t0 in ML-DSA-65 secret key MUST be rejected"
     );
 
     // Out-of-range nibble in s1 (bytes 128..768) -> MUST fail closed!
@@ -568,7 +568,7 @@ fn test_ed25519_mldsa65_branchless_norms_and_tls_pem_file_zeroization() {
 
     // TLS PEM file loaders (valid & invalid key files exercise key buffer zeroization on all paths)
     let dir = TempDirGuard::new("tls_pem_zeroize");
-    let mut ca_params = rcgen::CertificateParams::new(vec!["rt1-ca".into()]).unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(vec!["sec_ca".into()]).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
@@ -660,8 +660,8 @@ fn test_intel_tdx_hardware_trust_anchor_and_qe_report_chain() {
     let rogue_pck_priv = [0x51u8; 32];
     let pck_pub = ecdsa_p256_public_key(&pck_priv).unwrap();
     let mrtd = [0xAAu8; 48];
-    let cluster_pk = b"cluster-pub-tdx-rt3";
-    let nonce = b"nonce-tdx-rt3";
+    let cluster_pk = b"cluster-pub-tdx-sec";
+    let nonce = b"nonce-tdx-sec";
 
     // Valid PCK-chained quote
     let mut valid_q = make_tdx_quote_template(&ak_priv, mrtd, cluster_pk, nonce);
@@ -686,7 +686,7 @@ fn test_intel_tdx_hardware_trust_anchor_and_qe_report_chain() {
     let strict_unanchored = TeeMeasurementPolicy::strict().with_allowed_mrtd(mrtd);
     assert!(
         verify_tee_attestation(&valid_bundle, &strict_unanchored, cluster_pk, nonce).is_err(),
-        "RT3-P0-1: strict TDX policy without PCK trust anchor MUST fail closed"
+        "strict TDX policy without PCK trust anchor MUST fail closed"
     );
 
     // 3. Forged self-signed quote chained under ROGUE PCK key -> REJECTED!
@@ -707,7 +707,7 @@ fn test_intel_tdx_hardware_trust_anchor_and_qe_report_chain() {
     );
     assert!(
         verify_tee_attestation(&rogue_bundle, &strict_anchored, cluster_pk, nonce).is_err(),
-        "RT3-P0-1: quote signed by untrusted PCK key MUST be rejected"
+        "quote signed by untrusted PCK key MUST be rejected"
     );
 
     // 4. Tamper QE report_data[320..352] (breaks AK+auth binding) -> REJECTED!
@@ -759,7 +759,7 @@ fn test_intel_tdx_hardware_trust_anchor_and_qe_report_chain() {
         verify_tee_attestation(&bad_vendor_bundle, &strict_anchored, cluster_pk, nonce).is_err()
     );
 
-    // 8. qe_cert_data_type != 6 (e.g., type 5 bypass) -> REJECTED!
+    // 8. qe_cert_data_type != 6 (e.g., type 5 circumvention) -> REJECTED!
     let mut type5_q = valid_q.clone();
     type5_q.sig_data.qe_cert_data_type = 5;
     type5_q.sig_data.qe_cert_data = b"-----BEGIN CERT-----".to_vec();
@@ -815,8 +815,8 @@ fn test_amd_sev_snp_fail_closed_ecdsa_p384_and_raw_reserved_bytes() {
     let vcek_priv = [0x39u8; 48];
     let vcek_pub = ecdsa_p384_public_key(&vcek_priv).unwrap();
     let meas = [0xCCu8; 48];
-    let cluster_pk = b"cluster-pub-sev-rt3";
-    let nonce = b"nonce-sev-rt3";
+    let cluster_pk = b"cluster-pub-sev-sec";
+    let nonce = b"nonce-sev-sec";
     let binding = compute_tee_report_data_binding(cluster_pk, nonce);
     let mut report_data = [0u8; 64];
     report_data[..32].copy_from_slice(&binding);
@@ -874,7 +874,7 @@ fn test_amd_sev_snp_fail_closed_ecdsa_p384_and_raw_reserved_bytes() {
     .unwrap_err();
     assert!(
         matches!(err, DbError::PermissionDenied(ref m) if m.contains("sev_vcek_pubkey_p384")),
-        "RT3-P0-2: expected PermissionDenied requiring sev_vcek_pubkey_p384, got {err:?}"
+        "expected PermissionDenied requiring sev_vcek_pubkey_p384, got {err:?}"
     );
 
     // 2. Explicit opt-out with_require_sev_ecdsa_p384(false) works for dev mode only
@@ -914,12 +914,12 @@ fn test_amd_sev_snp_fail_closed_ecdsa_p384_and_raw_reserved_bytes() {
     let parsed_fw = SevSnpReportV2::parse(&fw_raw).unwrap();
     assert!(
         parsed_fw.verify_ecdsa_p384(&vcek_pub),
-        "RT3-P0-2: firmware report with non-zero reserved bytes MUST verify under VCEK P-384"
+        "firmware report with non-zero reserved bytes MUST verify under VCEK P-384"
     );
     assert_eq!(
         parsed_fw.encode(),
         fw_raw,
-        "RT3-P0-2: SevSnpReportV2::encode() MUST preserve raw reserved bytes"
+        "SevSnpReportV2::encode() MUST preserve raw reserved bytes"
     );
 
     let anchored_policy = TeeMeasurementPolicy::strict()
@@ -946,7 +946,7 @@ fn test_amd_sev_snp_fail_closed_ecdsa_p384_and_raw_reserved_bytes() {
 
 #[test]
 fn test_kmip_anti_downgrade_gcm_tag_batch_validation_and_bigint() {
-    let kek = derive_key_from_secret("kmip-rt3-hsm-kek");
+    let kek = derive_key_from_secret("kmip-sec_hsm-kek");
     let decrypt_calls = Arc::new(AtomicUsize::new(0));
     let dec_bg = decrypt_calls.clone();
 
@@ -1083,12 +1083,12 @@ fn test_kmip_anti_downgrade_gcm_tag_batch_validation_and_bigint() {
         .unwrap()
         .with_cipher_mode(KmipCipherMode::Aes256Cbc);
 
-    // 1. GCM -> CBC downgrade attack: CBC-wrapped envelope passed to GCM provider MUST fail closed
+    // 1. GCM -> CBC downgrade malformed input: CBC-wrapped envelope passed to GCM provider MUST fail closed
     // BEFORE sending any Decrypt RPC to the HSM!
     let (_dek_c, wrapped_cbc) = kmip_cbc.generate_data_key("hsm-key-1").unwrap();
     assert!(
         kmip_gcm.decrypt_data_key("hsm-key-1", &wrapped_cbc).is_err(),
-        "RT3-P1-3: GCM provider MUST reject CBC envelope (anti-downgrade)"
+        "GCM provider MUST reject CBC envelope (anti-downgrade)"
     );
     assert_eq!(
         decrypt_calls.load(Ordering::Relaxed),
@@ -1290,7 +1290,7 @@ fn test_kmip_anti_downgrade_gcm_tag_batch_validation_and_bigint() {
         hostile_mode.store(m, Ordering::Relaxed);
         assert!(
             kmip_hostile.generate_data_key("k1").is_err(),
-            "RT3-P1-3: hostile KMIP response mode {m} MUST fail closed"
+            "hostile KMIP response mode {m} MUST fail closed"
         );
     }
 
@@ -1304,7 +1304,7 @@ fn test_kmip_anti_downgrade_gcm_tag_batch_validation_and_bigint() {
     ];
     assert!(
         KmipTtlvItem::decode(&unaligned_bigint).is_err(),
-        "RT3-P1-6: unaligned KMIP BigInteger length=3 MUST fail closed"
+        "unaligned KMIP BigInteger length=3 MUST fail closed"
     );
 
     // Length=0 BigInteger -> REJECTED!
@@ -1325,7 +1325,7 @@ fn test_kmip_anti_downgrade_gcm_tag_batch_validation_and_bigint() {
 }
 
 // ============================================================================
-// 9. AWS `region` Hostname Injection / SSRF Prevention
+// 9. AWS `region` Hostname Injection / destination-host validation Prevention
 // ============================================================================
 
 #[test]
@@ -1356,7 +1356,7 @@ fn test_aws_region_hostname_injection_ssrf_blocked() {
                 "sess",
             )
             .is_err(),
-            "RT3-P1-4: sts_assume_role MUST reject region {bad:?}"
+            "sts_assume_role MUST reject region {bad:?}"
         );
         assert!(
             AwsStsImdsCredentialManager::sts_assume_role_with_endpoint(
@@ -1368,25 +1368,25 @@ fn test_aws_region_hostname_injection_ssrf_blocked() {
                 "sess",
             )
             .is_err(),
-            "RT3-P1-4: sts_assume_role_with_endpoint MUST reject region {bad:?}"
+            "sts_assume_role_with_endpoint MUST reject region {bad:?}"
         );
         assert!(
             AwsKmsProvider::new(bad, "AKIAEXAMPLE", "secret-val").is_err(),
-            "RT3-P1-4: AwsKmsProvider::new MUST reject region {bad:?}"
+            "AwsKmsProvider::new MUST reject region {bad:?}"
         );
         assert!(
             AwsKmsProvider::with_endpoint("http://127.0.0.1:9", bad, "AKIAEXAMPLE", "secret-val")
                 .is_err(),
-            "RT3-P1-4: AwsKmsProvider::with_endpoint MUST reject region {bad:?}"
+            "AwsKmsProvider::with_endpoint MUST reject region {bad:?}"
         );
         assert!(
             AwsKmsProvider::new_with_credential_refresh(bad, dummy_mgr.clone()).is_err(),
-            "RT3-P1-4: AwsKmsProvider::new_with_credential_refresh MUST reject region {bad:?}"
+            "AwsKmsProvider::new_with_credential_refresh MUST reject region {bad:?}"
         );
         assert!(
             AwsKmsProvider::with_credential_refresh("http://127.0.0.1:9", bad, dummy_mgr.clone())
                 .is_err(),
-            "RT3-P1-4: AwsKmsProvider::with_credential_refresh MUST reject region {bad:?}"
+            "AwsKmsProvider::with_credential_refresh MUST reject region {bad:?}"
         );
     }
 
@@ -1482,12 +1482,12 @@ fn test_kms_envelope_cache_epoch_toctou_rotation_eviction_and_scope_isolation() 
         let res = handle.join().unwrap();
         assert!(
             res.is_err(),
-            "RT3-P1-5: in-flight get_dek racing with lock_and_zeroize MUST fail closed"
+            "in-flight get_dek racing with lock_and_zeroize MUST fail closed"
         );
         assert_eq!(
             mgr.dek_cache().len(),
             0,
-            "RT3-P1-5: stale DEK MUST NOT re-populate cache after lock_and_zeroize"
+            "stale DEK MUST NOT re-populate cache after lock_and_zeroize"
         );
     }
 
@@ -1518,7 +1518,7 @@ fn test_kms_envelope_cache_epoch_toctou_rotation_eviction_and_scope_isolation() 
         assert_eq!(
             mgr.dek_cache().len(),
             0,
-            "RT3-P1-5: epoch changed during decrypt_data_key -> MUST NOT insert stale DEK into cache"
+            "epoch changed during decrypt_data_key -> MUST NOT insert stale DEK into cache"
         );
         // Subsequent get_dek(1) MUST hit KMS again (not serve a stale cached entry)!
         let _ = mgr.get_dek(1).unwrap();
@@ -1546,7 +1546,7 @@ fn test_kms_envelope_cache_epoch_toctou_rotation_eviction_and_scope_isolation() 
         assert_eq!(
             mgr.dek_cache().len(),
             1,
-            "RT3-P1-5: rotate_active_key MUST clear all prior cached DEKs before inserting new active DEK"
+            "rotate_active_key MUST clear all prior cached DEKs before inserting new active DEK"
         );
         let calls_before = provider.decrypt_calls.load(Ordering::Relaxed);
         let _ = mgr.get_dek(1).unwrap();
@@ -1699,7 +1699,7 @@ fn test_secret_zeroization_and_corrupt_kms_response_handling() {
     let rsa_n = base64url_decode(RSA_N_B64U).unwrap();
     let rsa_e = base64url_decode(RSA_E_B64U).unwrap();
     let rsa_d = base64url_decode(RSA_D_B64U).unwrap();
-    let msg = b"rt3-p1-8-rsa-zeroize-verify";
+    let msg = b"sec_rsa-zeroize-verify";
     let sig = rsa_sign_pkcs1v15_sha256(&rsa_n, &rsa_d, msg).unwrap();
     assert!(rsa_verify_pkcs1v15_sha256(&rsa_n, &rsa_e, msg, &sig).unwrap());
 
@@ -1721,7 +1721,7 @@ fn test_secret_zeroization_and_corrupt_kms_response_handling() {
     .unwrap();
     assert!(aws_kms.generate_data_key("alias/corrupt-ct").is_err());
 
-    // 3. AWS IMDS returning CR/LF header-injection inside SecretAccessKey -> fails closed cleanly
+    // 3. AWS IMDS returning CR/LF header-input validation inside SecretAccessKey -> fails closed cleanly
     let bad_imds = MockTcpServer::spawn(move |mut stream| {
         let Some(req) = read_http_req(&mut stream) else {
             return;

@@ -25,7 +25,7 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(label: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "tdb_tra94_{label}_{}_{}_{}",
+        "tdb_e2e_{label}_{}_{}_{}",
         std::process::id(),
         seq,
         now_unix_nanos()
@@ -104,7 +104,7 @@ impl LivePostgresGuard {
 
         let pgdata = root.join("pgdata");
         let pwfile = root.join("pgpass.txt");
-        let password = "pg_tra94_pw_42".to_string();
+        let password = "pg_tdb_pw_42".to_string();
         let user = "pgmirror_user".to_string();
         fs::write(&pwfile, format!("{password}\n")).unwrap();
 
@@ -244,7 +244,7 @@ fn run_rename_scenario(with_restart: bool) {
         if require_live_pg() {
             panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
         }
-        eprintln!("SKIPPING tra94 ({label}): local postgres unavailable");
+        eprintln!("SKIPPING tdb ({label}): local postgres unavailable");
         let _ = fs::remove_dir_all(&dir);
         return;
     };
@@ -256,13 +256,13 @@ fn run_rename_scenario(with_restart: bool) {
         INSERT INTO r_toast SELECT g, repeat('q', 5000), 0 FROM generate_series(1, 50) g;
         CREATE TABLE r_plain(id int PRIMARY KEY, a int, n int);
         INSERT INTO r_plain SELECT g, g * 10, 0 FROM generate_series(1, 50) g;
-        CREATE PUBLICATION p_tra94 FOR TABLE r_toast, r_plain;
+        CREATE PUBLICATION p_tdb FOR TABLE r_toast, r_plain;
         "#,
     );
 
     let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb"))).unwrap());
     let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
-    let ck_path = dir.join("slot_tra94.pgcd");
+    let ck_path = dir.join("slot_tdb.pgcd");
 
     let make_cfg = || {
         let mut cfg = PgMirrorConfig::new(
@@ -271,8 +271,8 @@ fn run_rename_scenario(with_restart: bool) {
             "postgres",
             &pg.user,
             &pg.password,
-            "slot_tra94",
-            "p_tra94",
+            "slot_tdb",
+            "p_tdb",
             &ck_path,
         );
         cfg.pg_tls_mode = PgTlsMode::Disable;
@@ -435,7 +435,7 @@ fn make_mirror_cfg(
 fn test_live_pg_rename_with_pending_batch_and_same_tx_dml() {
     let dir = temp_dir("pending_same_tx");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        eprintln!("SKIPPING tra94 (pending_same_tx): local postgres unavailable");
+        eprintln!("SKIPPING tdb (pending_same_tx): local postgres unavailable");
         let _ = fs::remove_dir_all(&dir);
         return;
     };
@@ -447,13 +447,13 @@ fn test_live_pg_rename_with_pending_batch_and_same_tx_dml() {
         CREATE TABLE rp_same(id int PRIMARY KEY, a text, n int);
         ALTER TABLE rp_same ALTER COLUMN a SET STORAGE EXTERNAL;
         INSERT INTO rp_same SELECT g, repeat('s', 5000), 0 FROM generate_series(1, 50) g;
-        CREATE PUBLICATION p_tra94_pend FOR TABLE rp_pend, rp_same;
+        CREATE PUBLICATION p_tdb_pend FOR TABLE rp_pend, rp_same;
         "#,
     );
 
     let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb"))).unwrap());
     let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
-    let ck_path = dir.join("slot_tra94_pend.pgcd");
+    let ck_path = dir.join("slot_tdb_pend.pgcd");
     let tables = ["public.rp_pend", "public.rp_same"];
 
     // Session 1: initial snapshot, then stop.
@@ -462,8 +462,8 @@ fn test_live_pg_rename_with_pending_batch_and_same_tx_dml() {
             PgMirrorRunner::new(
                 make_mirror_cfg(
                     &pg,
-                    "slot_tra94_pend",
-                    "p_tra94_pend",
+                    "slot_tdb_pend",
+                    "p_tdb_pend",
                     &ck_path,
                     &tables,
                     Duration::from_millis(50),
@@ -503,8 +503,8 @@ fn test_live_pg_rename_with_pending_batch_and_same_tx_dml() {
         PgMirrorRunner::new(
             make_mirror_cfg(
                 &pg,
-                "slot_tra94_pend",
-                "p_tra94_pend",
+                "slot_tdb_pend",
+                "p_tdb_pend",
                 &ck_path,
                 &tables,
                 Duration::from_secs(2),
@@ -712,7 +712,7 @@ fn test_live_pg_rename_buffered_batch_race_and_legacy_checkpoint_upgrade() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// when the post-rename `Relation` arrives while the same in-flight transaction has
+/// When the post-rename `Relation` arrives while the same in-flight transaction has
 /// already spilled rows for that table to disk, those rows carry the old column name and cannot be
 /// rewritten. The mirror must stop with the explicit spilled-rows error before the destination
 /// column is renamed, and nothing from that transaction may be applied.
@@ -720,7 +720,7 @@ fn test_live_pg_rename_buffered_batch_race_and_legacy_checkpoint_upgrade() {
 fn test_live_pg_rename_refused_when_same_tx_rows_spilled() {
     let dir = temp_dir("spill_refusal");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        eprintln!("SKIPPING tra94 (spill_refusal): local postgres unavailable");
+        eprintln!("SKIPPING tdb (spill_refusal): local postgres unavailable");
         let _ = fs::remove_dir_all(&dir);
         return;
     };
@@ -729,17 +729,17 @@ fn test_live_pg_rename_refused_when_same_tx_rows_spilled() {
         r#"
         CREATE TABLE rs_spill(id int PRIMARY KEY, a int, n int);
         INSERT INTO rs_spill SELECT g, g * 10, 0 FROM generate_series(1, 20) g;
-        CREATE PUBLICATION p_tra94_spill FOR TABLE rs_spill;
+        CREATE PUBLICATION p_tdb_spill FOR TABLE rs_spill;
         "#,
     );
 
     let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb"))).unwrap());
     let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
-    let ck_path = dir.join("slot_tra94_spill.pgcd");
+    let ck_path = dir.join("slot_tdb_spill.pgcd");
     let mut cfg = make_mirror_cfg(
         &pg,
-        "slot_tra94_spill",
-        "p_tra94_spill",
+        "slot_tdb_spill",
+        "p_tdb_spill",
         &ck_path,
         &["public.rs_spill"],
         Duration::from_millis(50),

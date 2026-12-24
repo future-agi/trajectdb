@@ -36,7 +36,7 @@ impl Drop for ChildGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("trajectdb_tra07_{prefix}_{pid}_{n}"));
+    let dir = std::env::temp_dir().join(format!("trajectdb_e2e_{prefix}_{pid}_{n}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -185,7 +185,7 @@ fn ch_tcp_connect(addr: &str) -> (TcpStream, u64) {
     s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut hello = Vec::new();
     write_varint(&mut hello, 0).unwrap(); // CLIENT_HELLO
-    write_ch_string(&mut hello, "tra07-client").unwrap();
+    write_ch_string(&mut hello, "tdb-client").unwrap();
     write_varint(&mut hello, 24).unwrap();
     write_varint(&mut hello, 8).unwrap();
     write_varint(&mut hello, 54460).unwrap();
@@ -242,7 +242,7 @@ fn ch_tcp_insert_blocks_on(
     let sql = format!("INSERT INTO {table} ({col_name}) VALUES");
     let mut pkt = Vec::new();
     write_varint(&mut pkt, 1).unwrap(); // CLIENT_QUERY
-    write_ch_string(&mut pkt, "q-tra07").unwrap();
+    write_ch_string(&mut pkt, "q-tdb").unwrap();
     pkt.push(0);
     write_ch_string(&mut pkt, "").unwrap();
     if rev >= 54441 {
@@ -355,7 +355,7 @@ fn ch_tcp_select_single_string_col(addr: &str, sql: &str) -> Result<Vec<String>,
 fn ch_tcp_select_on(mut s: &mut TcpStream, rev: u64, sql: &str) -> Result<Vec<String>, String> {
     let mut pkt = Vec::new();
     write_varint(&mut pkt, 1).unwrap(); // CLIENT_QUERY
-    write_ch_string(&mut pkt, "q-tra07-sel").unwrap();
+    write_ch_string(&mut pkt, "q-tdb-sel").unwrap();
     pkt.push(0);
     write_ch_string(&mut pkt, "").unwrap();
     if rev >= 54441 {
@@ -513,7 +513,7 @@ fn shipped_binary_native_tcp_and_http_reject_non_utf8_and_accept_valid_utf8() {
         "/?query=INSERT%20INTO%20h4%20FORMAT%20Native",
         &http_fs4,
     );
-    println!("TRA07 HTTP FixedString(4) status={st_h4} body={body_h4:?}");
+    println!("tdb HTTP FixedString(4) status={st_h4} body={body_h4:?}");
     assert!(
         st_h4 == 400
             && body_h4.starts_with("Code: 271.")
@@ -525,7 +525,7 @@ fn shipped_binary_native_tcp_and_http_reject_non_utf8_and_accept_valid_utf8() {
     assert_eq!(body_c.trim(), "0", "h4 must have 0 rows after HTTP reject");
 
     let tcp_h4 = ch_tcp_insert_raw_single_col(&tcp_addr, "h4", "k", "FixedString(4)", 1, fs4_bad);
-    println!("TRA07 TCP FixedString(4) result={tcp_h4:?}");
+    println!("tdb TCP FixedString(4) result={tcp_h4:?}");
     let tcp_h4_err = tcp_h4.expect_err("TCP Native non-UTF-8 FixedString(4) must fail closed");
     assert!(
         tcp_h4_err.starts_with("Code 271 ") && tcp_h4_err.contains("invalid UTF-8 in FixedString(4)"),
@@ -549,7 +549,7 @@ fn shipped_binary_native_tcp_and_http_reject_non_utf8_and_accept_valid_utf8() {
         "/?query=INSERT%20INTO%20h16%20FORMAT%20Native",
         &http_fs16,
     );
-    println!("TRA07 HTTP FixedString(16) status={st_h16} body={body_h16:?}");
+    println!("tdb HTTP FixedString(16) status={st_h16} body={body_h16:?}");
     assert!(
         st_h16 == 400
             && body_h16.starts_with("Code: 271.")
@@ -567,7 +567,7 @@ fn shipped_binary_native_tcp_and_http_reject_non_utf8_and_accept_valid_utf8() {
         18,
         &fs16_all_bytes,
     );
-    println!("TRA07 TCP FixedString(16) result={tcp_h16:?}");
+    println!("tdb TCP FixedString(16) result={tcp_h16:?}");
     let tcp_h16_err = tcp_h16.expect_err("TCP Native non-UTF-8 FixedString(16) must fail closed");
     assert!(
         tcp_h16_err.starts_with("Code 271 ") && tcp_h16_err.contains("invalid UTF-8 in FixedString(16)"),
@@ -592,7 +592,7 @@ fn shipped_binary_native_tcp_and_http_reject_non_utf8_and_accept_valid_utf8() {
         "/?query=INSERT%20INTO%20s_tbl%20FORMAT%20Native",
         &http_str,
     );
-    println!("TRA07 HTTP String status={st_s} body={body_s:?}");
+    println!("tdb HTTP String status={st_s} body={body_s:?}");
     assert!(
         st_s == 400
             && body_s.starts_with("Code: 271.")
@@ -603,7 +603,7 @@ fn shipped_binary_native_tcp_and_http_reject_non_utf8_and_accept_valid_utf8() {
     assert_eq!(body_c.trim(), "0");
 
     let tcp_s = ch_tcp_insert_raw_single_col(&tcp_addr, "s_tbl", "v", "String", 2, &str_bad);
-    println!("TRA07 TCP String result={tcp_s:?}");
+    println!("tdb TCP String result={tcp_s:?}");
     let tcp_s_err = tcp_s.expect_err("TCP Native non-UTF-8 String must fail closed");
     assert!(
         tcp_s_err.starts_with("Code 271 ") && tcp_s_err.contains("invalid UTF-8"),
@@ -670,13 +670,13 @@ fn text_decoding_controls() {
     );
     let (status_hex, hex_url) = ch_http_sql(&http_addr, "SELECT hex(v) FROM s_tbl");
     println!(
-        "TRA07 text_probe url_insert status={status_url} body={body_url:?} stored_hex_status={status_hex} stored_hex={:?}",
+        "tdb text_probe url_insert status={status_url} body={body_url:?} stored_hex_status={status_hex} stored_hex={:?}",
         hex_url.trim()
     );
 
     let (status_esc, hex_esc) = ch_http_sql(&http_addr, r"SELECT hex('\xFF\xFE')");
     println!(
-        "TRA07 text_probe sql_hex_escape status={status_esc} hex={:?}",
+        "tdb text_probe sql_hex_escape status={status_esc} hex={:?}",
         hex_esc.trim()
     );
 }
@@ -891,7 +891,7 @@ cases = [
 ]
 for mode, compression in [('plain', False), ('lz4', 'lz4')]:
     for case, width, invalid, block_size in cases:
-        table = f'tra07_{mode}_{case}'
+        table = f'tdb_{mode}_{case}'
         typ = f'FixedString({width})' if width else 'String'
         execute(f'CREATE TABLE {table} (k {typ}) ENGINE = MergeTree ORDER BY k')
         insert = f'INSERT INTO {table} (k) VALUES'
@@ -910,7 +910,7 @@ for mode, compression in [('plain', False), ('lz4', 'lz4')]:
         rows, columns = execute(f'SELECT k FROM {table} ORDER BY k', types=True)
         assert columns == [('k', typ)], (table, columns)
         assert rows == [(v.ljust(width, b'\0'),) for v in valid], (table, rows)
-        print(f'TRA07 clickhouse_driver {mode} {case} code=271 count=0 {typ} roundtrip=ok')
+        print(f'tdb clickhouse_driver {mode} {case} code=271 count=0 {typ} roundtrip=ok')
 
 def native_http(path, body):
     conn = http.client.HTTPConnection(sys.argv[2], timeout=10)
@@ -925,7 +925,7 @@ def native_http(path, body):
 # padding. The compatibility spellings have no fixed wire width.
 compression = False
 for i, ddl in enumerate(['CHAR(4)', 'BINARY(4)', 'BLOB', 'VARBINARY(4)', 'FixedString(4)']):
-    table = f'tra07_alias_{i}'
+    table = f'tdb_alias_{i}'
     execute(f'CREATE TABLE {table} (k {ddl}) ENGINE = MergeTree ORDER BY k')
     fixed = ddl == 'FixedString(4)'
     typ = 'FixedString(4)' if fixed else 'String'
@@ -948,7 +948,7 @@ for i, ddl in enumerate(['CHAR(4)', 'BINARY(4)', 'BLOB', 'VARBINARY(4)', 'FixedS
     code, body = native_http('/', (sql + ' FORMAT Native').encode())
     expected = b'\x01\x02' + header[2:] + empty[len(header):] + good[len(header):]
     assert (code, body) == (200, expected), (ddl, code, body)
-    print(f'TRA07 http_native {ddl} type={typ} code=271 rejected_count=0 valid_count=2')
+    print(f'tdb http_native {ddl} type={typ} code=271 rejected_count=0 valid_count=2')
 "#;
     let out = python
         .args(["-c", script, &port.to_string(), &http_addr])
@@ -962,5 +962,5 @@ for i, ddl in enumerate(['CHAR(4)', 'BINARY(4)', 'BLOB', 'VARBINARY(4)', 'FixedS
         "clickhouse_driver failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(stdout.lines().filter(|s| s.starts_with("TRA07 ")).count(), 13);
+    assert_eq!(stdout.lines().filter(|s| s.starts_with("tdb ")).count(), 13);
 }

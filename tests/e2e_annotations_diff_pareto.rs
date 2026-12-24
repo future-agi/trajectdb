@@ -43,7 +43,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "tra311_{tag}_{}",
+            "tdb_{tag}_{}",
             TraceId::new_random().to_hex()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -931,7 +931,7 @@ fn membership_fixture(base_ns: u64, a_spans_per_trace: u64) -> (Vec<Span>, Vec<E
     (spans, scores)
 }
 
-///  experiment membership: experiment scores of other metrics only link their traces.
+/// experiment membership: experiment scores of other metrics only link their traces.
 /// Diff and Pareto equal the library functions applied to the input spans and every input
 /// score, with the memtable unflushed and after a flush. Trace X joins `a` through its
 /// `latency_judge` score alone, so summary `a` holds 11 traces, 10 of them scored.
@@ -997,7 +997,7 @@ fn other_metric_experiment_scores_link_traces_like_the_oracle() -> Result<()> {
     Ok(())
 }
 
-/// the budget charged for experiment scores of other metrics is released once they
+/// The budget charged for experiment scores of other metrics is released once they
 /// are dropped, so the spans loaded next fit the same 1 MiB budget.
 ///
 /// Charges to the diff's and Pareto's query budget (1,048,576 bytes), by

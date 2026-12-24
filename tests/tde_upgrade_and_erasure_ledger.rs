@@ -1,4 +1,4 @@
-//! enabling whole-DB TDE on a plaintext database with `rotate_encryption_key` must
+//! Enabling whole-DB TDE on a plaintext database with `rotate_encryption_key` must
 //! not leave a purge ledger in a different mode than the appends that follow a failure.
 //! the same upgrade must re-encrypt cold-remote segments so they stay readable under
 //! the key, and must refuse to start while cold segments are detached.
@@ -76,12 +76,12 @@ fn ledger_frames(bytes: &[u8]) -> (usize, usize) {
     (total, sealed)
 }
 
-/// a failed segment rewrite during the upgrade (an `ENOSPC` stand-in) must leave the
+/// A failed segment rewrite during the upgrade (an `ENOSPC` stand-in) must leave the
 /// tape purge ledger in the mode it had, and the node must stop acknowledging writes instead of
 /// appending purge frames into a half-switched store.
 #[test]
 fn failed_upgrade_rewrite_keeps_ledger_mode_and_latches_read_only() -> Result<()> {
-    let scratch = Scratch::new("tra415");
+    let scratch = Scratch::new("tdb");
     let data = scratch.0.join("data");
     let db = TrajectDb::open(config(&data))?;
     db.ingest_spans(vec![span("alice", 1), span("bob", 2), span("carol", 3)])?;
@@ -136,7 +136,7 @@ fn tier_cold(db: &TrajectDb, spans: &[Span]) -> Result<()> {
     db.ingest_spans(spans.to_vec())?;
     db.flush()?;
     db.set_retention_policy(RetentionPolicy {
-        policy_id: "tra414".into(),
+        policy_id: "tdb".into(),
         warm_after_secs: Some(1),
         cold_after_secs: Some(2),
         tape_after_secs: None,
@@ -176,7 +176,7 @@ fn assert_spans_readable(db: &TrajectDb, spans: &[Span]) -> Result<()> {
 /// and the plaintext object is deleted once the whole upgrade has succeeded.
 #[test]
 fn upgrade_reencrypts_cold_segment_under_new_key_and_reopens() -> Result<()> {
-    let scratch = Scratch::new("tra414_cold");
+    let scratch = Scratch::new("tdb_cold");
     let data = scratch.0.join("data");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let open = |key_ring: Option<KeyRing>| {
@@ -218,7 +218,7 @@ fn upgrade_reencrypts_cold_segment_under_new_key_and_reopens() -> Result<()> {
 /// untouched and readable once the store is attached again.
 #[test]
 fn upgrade_refused_while_cold_segments_are_detached() -> Result<()> {
-    let scratch = Scratch::new("tra414_detached");
+    let scratch = Scratch::new("tdb_detached");
     let data = scratch.0.join("data");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let attached = || {
@@ -271,13 +271,13 @@ fn object_snapshot(store: &dyn ObjectStore) -> Result<Vec<(String, Vec<u8>)>> {
 /// no object or local `MANIFEST` byte changes, and the node keeps serving reads and writes.
 #[test]
 fn upgrade_refused_on_object_store_primary_with_plaintext_cold_segment() -> Result<()> {
-    let scratch = Scratch::new("tra414_primary");
+    let scratch = Scratch::new("tdb_primary");
     let data = scratch.0.join("data");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let mut cfg = config(&data);
     cfg.cold_store = Some(store.clone());
     cfg.object_store_primary = true;
-    cfg.object_store_prefix = "tra414-primary/shard-0".to_string();
+    cfg.object_store_prefix = "tdb-primary/shard-0".to_string();
     let db = TrajectDb::open(cfg)?;
     let spans: Vec<Span> = (1..=3).map(|i| span("alice", i)).collect();
     db.ingest_spans(spans.clone())?;
@@ -484,12 +484,12 @@ fn open_with_failing_cold_store(
     Ok((db, failing))
 }
 
-/// when the sealed copy of a cold segment cannot be uploaded, the upgrade fails before
+/// When the sealed copy of a cold segment cannot be uploaded, the upgrade fails before
 /// the local `MANIFEST` commit. The plaintext object keeps its key and bytes, no sealed object is
 /// left behind, `MANIFEST` is unchanged and every span stays readable.
 #[test]
 fn failed_cold_upload_keeps_plaintext_object_and_manifest() -> Result<()> {
-    let scratch = Scratch::new("tra414_failed_upload");
+    let scratch = Scratch::new("tdb_failed_upload");
     let data = scratch.0.join("data");
     let spans: Vec<Span> = (1..=3).map(|i| span("alice", i)).collect();
     let (db, failing) = open_with_failing_cold_store(&data, &spans)?;
@@ -524,12 +524,12 @@ fn failed_cold_upload_keeps_plaintext_object_and_manifest() -> Result<()> {
     Ok(())
 }
 
-/// a failure after the cold segment was re-encrypted and `MANIFEST` names the sealed
+/// A failure after the cold segment was re-encrypted and `MANIFEST` names the sealed
 /// copy (here an unreadable `ivf_exclusions.bin`, which the upgrade reseals near its end) must
 /// keep the plaintext object: a backup taken before the upgrade still names it.
 #[test]
 fn later_step_failure_keeps_plaintext_cold_object() -> Result<()> {
-    let scratch = Scratch::new("tra414_later_step");
+    let scratch = Scratch::new("tdb_later_step");
     let data = scratch.0.join("data");
     let spans: Vec<Span> = (1..=3).map(|i| span("alice", i)).collect();
     let (db, failing) = open_with_failing_cold_store(&data, &spans)?;

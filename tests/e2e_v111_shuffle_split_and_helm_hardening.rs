@@ -14,7 +14,7 @@
 //!   (self-pruning), rejects new splits while an in-flight/unpruned record exists, persists
 //!   `Preparing` & `Committed` journal snapshots BEFORE in-memory mutation, and deduplicates /
 //!   excludes unpruned source shard traces in `route_scatter_count_spans` & `route_scatter_query`.
-//! - `HttpShardSplitTransport` rejects path traversal, CRLF/header injection,
+//! - `HttpShardSplitTransport` rejects path traversal, CRLF/header control-character validation,
 //!   schemeless endpoints, plaintext `http://` when TLS is configured, fixes bracketed IPv6 port
 //!   parsing, and bounds response header lines (`16 KiB`), header count (`128`), and body size
 //!   (`64 MiB` incremental reads, never upfront `resize`).
@@ -33,7 +33,7 @@
 //!   spill dirs when `spill_dir` is `None`.
 //! - `ShuffleShardServer` bounds concurrency (`503` on saturation), bounds headers
 //!   (`431`) and incremental body reads, supports optional Bearer auth (`401`), and `tcp_post_raw`
-//!   rejects CRLF injection, bounds response headers, and decodes `Transfer-Encoding: chunked`.
+//!   rejects CRLF input validation, bounds response headers, and decodes `Transfer-Encoding: chunked`.
 //! - Heavy delta catch-up & initial verification run OUTSIDE `route_epoch.write()`,
 //!   `HttpShardSplitTransport` fails over on HTTP 5xx for idempotent reads, `release_export_snapshot`
 //!   releases remote snapshots cleanly, and Coordinator `/api/v1/cluster/rebalance` engages skew
@@ -95,7 +95,7 @@ impl Drop for TempDirGuard {
 
 fn make_temp_dir(tag: &str) -> TempDirGuard {
     let dir = std::env::temp_dir().join(format!(
-        "tdb_rt2_fix_{tag}_{}_{}",
+        "tdb_sec_fix_{tag}_{}_{}",
         std::process::id(),
         SpanId::new_random().to_hex()
     ));
@@ -110,7 +110,7 @@ fn make_span(tid: TraceId, sid: SpanId, name: &str, idx: u64) -> Span {
         span_id: sid,
         user_id: format!("user_{}", idx % 5),
         conversation_id: format!("conv_{}", idx % 7),
-        agent_name: "RedTeamAgent".into(),
+        agent_name: "HardeningAgent".into(),
         name: format!("{name}_{idx}"),
         kind: SpanKind::Llm,
         model: "claude-4-sonnet".into(),
@@ -429,7 +429,7 @@ fn test_strict_weak_order_no_sort_panic_and_exact_mixed_int_float_count_distinct
         }
     }
 
-    // ExternalMergeSort multi-run spill with adversarial mixed values (no panic!)
+    // ExternalMergeSort multi-run spill with hardening mixed values (no panic!)
     let tmp = make_temp_dir("p0_3");
     let mut sorter = ExternalMergeSort::new(&tmp.0, vec![SortSpec::asc(0)], 16 * 1024);
     for idx in 0..4_000usize {
@@ -680,7 +680,7 @@ fn test_shard_split_overlap_inflight_atomic_journal_and_unpruned_dedup() {
 }
 
 // ============================================================================
-// HttpShardSplitTransport smuggling, TLS enforcement, IPv6 & bounded reads
+// HttpShardSplitTransport malformed framing, TLS enforcement, IPv6 & bounded reads
 // ============================================================================
 
 fn spawn_one_shot_tcp_server(response: Vec<u8>) -> (String, thread::JoinHandle<()>) {
@@ -706,7 +706,7 @@ fn test_http_shard_split_transport_smuggling_tls_ipv6_and_bounded_response() {
     );
     let dummy_ep = vec!["http://127.0.0.1:1".to_string()];
 
-    // 1. Path traversal / CRLF / query smuggling rejected in `trace_id` & `export_id`!
+    // 1. Path traversal / CRLF / query malformed framing rejected in `trace_id` & `export_id`!
     for bad_id in [
         "../admin/flush",
         "abc/def",
@@ -1350,7 +1350,7 @@ fn test_shuffle_shard_server_concurrency_auth_and_tcp_post_hardening() {
     drop(hold1);
     drop(hold2);
 
-    // 5. `tcp_post_raw` rejects CRLF injection in shard addr!
+    // 5. `tcp_post_raw` rejects CRLF input validation in shard addr!
     let exec_crlf = DistributedJoinExecutor::new(
         vec!["127.0.0.1:4318\r\nX-Injected: evil".into()],
         DistributedJoinPlannerConfig::default(),

@@ -7,7 +7,7 @@
 //!      multi-partition parallel `FlightEndpoint` fanout (`X-TrajectDB-Partitions: N`) pulled
 //!      concurrently across N threads with 0 duplicates and 0 drops, plus `TicketRlvrStream`
 //!      and `TicketVlaStream` Arrow IPC streaming
-//!    - `DoPut`: `CommandStatementUpdate`, `CommandPreparedStatementUpdate` (SQL-injection-proof
+//!    - `DoPut`: `CommandStatementUpdate`, `CommandPreparedStatementUpdate` (SQL-input validation-proof
 //!      parameter binding), `CommandStatementIngest`, direct high-speed Arrow IPC bulk ingest
 //!      into `spans` and custom tables, and strict RBAC + tenant write-scope enforcement
 //! 2. Complete Apache Iceberg Format Version 2:
@@ -1096,7 +1096,7 @@ fn test_2_flight_sql_doput_updates_bulk_ingest_transactions_and_rbac() {
     assert_eq!(cnt_ins, 2);
 
     // 2c. CommandPreparedStatementUpdate with streaming Arrow IPC parameter RecordBatch
-    //     (including SQL-injection payload string stored verbatim!)
+    //     (including SQL-input validation payload string stored verbatim!)
     let mut prep_upd = ProtoWriter::new();
     prep_upd.write_string(
         1,
@@ -1194,7 +1194,7 @@ fn test_2_flight_sql_doput_updates_bulk_ingest_transactions_and_rbac() {
     assert_eq!(st_ing, 0, "CommandStatementIngest failed: {msg_ing}");
     assert_eq!(decode_doput_update_record_count(&msgs_ing[0]), 10);
 
-    // Read back all 15 rows via DoGet and verify exact parity & intact SQL-injection string!
+    // Read back all 15 rows via DoGet and verify exact parity & intact SQL-input validation string!
     let mut q_cmd = ProtoWriter::new();
     q_cmd.write_string(1, "SELECT id, label, score FROM flight_metrics ORDER BY id ASC");
     let q_desc = pb_descriptor_cmd(&pb_any(FLIGHT_SQL_CMD_STATEMENT_QUERY, &q_cmd.into_bytes()));
@@ -2188,7 +2188,7 @@ fn test_6_flight_doput_ingests_stock_field_1000_bodies_padded_to_8_bytes() {
         Arc::clone(&schema),
         vec![
             Arc::new(Int64Array::from(vec![1i64, 2, 3])),
-            Arc::new(StringArray::from(vec!["tra388-a", "tra388-b", "tra388-c"])),
+            Arc::new(StringArray::from(vec!["tdb-a", "tdb-b", "tdb-c"])),
             Arc::new(score_b.finish()),
         ],
     )
@@ -2248,9 +2248,9 @@ fn test_6_flight_doput_ingests_stock_field_1000_bodies_padded_to_8_bytes() {
     assert_eq!(
         got,
         vec![
-            (1, "tra388-a".to_string()),
-            (2, "tra388-b".to_string()),
-            (3, "tra388-c".to_string()),
+            (1, "tdb-a".to_string()),
+            (2, "tdb-b".to_string()),
+            (3, "tdb-c".to_string()),
         ]
     );
     let scores: Vec<f64> = qr.rows.iter().map(|r| r[2].as_f64().unwrap()).collect();

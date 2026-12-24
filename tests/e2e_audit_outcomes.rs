@@ -17,7 +17,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(tag: &str) -> PathBuf {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "tdb_tra206_{tag}_{}_{}",
+        "tdb_e2e_{tag}_{}_{}",
         std::process::id(),
         id
     ));

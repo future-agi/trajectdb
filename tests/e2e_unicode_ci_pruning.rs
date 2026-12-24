@@ -20,7 +20,7 @@ static SEQ: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "tdb_tra183_{tag}_{}_{n}",
+        "tdb_e2e_{tag}_{}_{n}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&p);
@@ -137,7 +137,7 @@ fn test_kelvin_and_turkish_i_repros_before_and_after_flush() {
 
     for (sql, expected) in &checks {
         let (cnt, _) = query_count(&db_iso, sql);
-        assert_eq!(cnt, *expected, "TRA-183: AFTER FLUSH mismatch for {sql}");
+        assert_eq!(cnt, *expected, "AFTER FLUSH mismatch for {sql}");
     }
 
     // Direct BloomFilter unit check for Unicode trigram insertion.
@@ -222,7 +222,7 @@ fn test_property_memtable_vs_flushed_unicode_and_ascii_pruning_control() {
         let after_rows = query_names(&db_flushed, sql);
         assert_eq!(
             &after_rows, expected_rows,
-            "TRA-183 property mismatch (before vs after FLUSH) for {sql}"
+            "property mismatch (before vs after FLUSH) for {sql}"
         );
     }
     assert!(
@@ -258,7 +258,7 @@ fn test_property_memtable_vs_flushed_unicode_and_ascii_pruning_control() {
     assert_eq!(hit_cnt, 1, "control ASCII target must match 1 row");
     assert!(
         pruned_target >= 4,
-        "TRA-183: ASCII Bloom pruning regressed: expected >= 4 pruned segments out of 5, got {pruned_target}"
+        "ASCII Bloom pruning regressed: expected >= 4 pruned segments out of 5, got {pruned_target}"
     );
 
     let (miss_cnt, pruned_kiss) =
@@ -266,7 +266,7 @@ fn test_property_memtable_vs_flushed_unicode_and_ascii_pruning_control() {
     assert_eq!(miss_cnt, 0, "absent 'kiss' must match 0 rows");
     assert!(
         pruned_kiss >= 5,
-        "TRA-183: ASCII Bloom pruning must remain active for 'kiss' (k/i/s): expected >= 5 pruned segments, got {pruned_kiss}"
+        "ASCII Bloom pruning must remain active for 'kiss' (k/i/s): expected >= 5 pruned segments, got {pruned_kiss}"
     );
 
     let _ = std::fs::remove_dir_all(&dir_prune);
@@ -401,7 +401,7 @@ fn test_legacy_zonemap_without_tag10_keeps_unicode_rows_and_tag10_round_trip() {
     for h in all {
         assert!(
             segment_may_match(&legacy_zm, h, true),
-            "TRA-183: a legacy segment holding the Kelvin sign must be kept for 'kiss' ({h:?})"
+            "a legacy segment holding the Kelvin sign must be kept for 'kiss' ({h:?})"
         );
     }
     assert!(segment_may_match(&legacy_zm, &absent, true));
@@ -426,7 +426,7 @@ fn test_legacy_zonemap_without_tag10_keeps_unicode_rows_and_tag10_round_trip() {
     for h in all {
         assert!(
             segment_may_match(&dec, h, true),
-            "TRA-183: a decoded pre-tag-10 zonemap must be kept for 'kiss' ({h:?})"
+            "a decoded pre-tag-10 zonemap must be kept for 'kiss' ({h:?})"
         );
     }
 

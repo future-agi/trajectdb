@@ -1,4 +1,4 @@
-//! `Standalone E2E tests against the shipped `trajectdb serve` and `trajectdb reader`
+//! Standalone E2E tests against the shipped `trajectdb serve` and `trajectdb reader`
 //! binaries (using ONLY Rust imports that predate the fix so the file compiles and runs
 //! verbatim on the pre-fix baseline, failing on `200 != 401` before the fix and passing after):
 //! 1. Exact ticket curl repro: emptying `--api-keys-file` or dropping the flag revokes `OLDKEY_1`
@@ -266,7 +266,7 @@ fn pg_scram_try_connect(port: u16, user: &str, password: &str) -> Result<(), (St
     assert_eq!(tag, b'R', "expected AuthenticationSASL");
     assert_eq!(u32::from_be_bytes(body[0..4].try_into().unwrap()), 10);
 
-    let c_nonce = "tra26scramnonce123456";
+    let c_nonce = "test_scramnonce123456";
     let c_first_bare = format!("n={user},r={c_nonce}");
     let c_first = format!("n,,{c_first_bare}");
     let mut sasl_init = Vec::new();
@@ -320,7 +320,7 @@ fn pg_scram_try_connect(port: u16, user: &str, password: &str) -> Result<(), (St
 
 #[test]
 fn exact_curl_repro_empty_file_and_dropped_flag_return_401() {
-    let tmp = DirGuard::new("tra26_curl_repro");
+    let tmp = DirGuard::new("tdb_curl_repro");
     let data_dir = tmp.0.join("data");
     let keys_file = tmp.0.join("k.txt");
 
@@ -392,7 +392,7 @@ fn exact_curl_repro_empty_file_and_dropped_flag_return_401() {
 
 #[test]
 fn acceptance_empty_comment_and_oidc_migration_revoke_cli_and_preserve_sqlrole() {
-    let tmp = DirGuard::new("tra26_acceptance");
+    let tmp = DirGuard::new("tdb_acceptance");
     let data_dir = tmp.0.join("data");
     let keys_file = tmp.0.join("keys.txt");
 
@@ -530,14 +530,14 @@ fn acceptance_empty_comment_and_oidc_migration_revoke_cli_and_preserve_sqlrole()
     );
     s3.stop();
 
-    let oidc_secret = "tra26-oidc-migration-hs256-secret-32bytes!";
+    let oidc_secret = "tdb-oidc-migration-hs256-secret-32bytes!";
     let p4 = free_loopback_port();
     let mut s4 = spawn_serve(
         &data_dir,
         p4,
         &[
             "--oidc-issuer",
-            "https://idp.tra26.test",
+            "https://idp.tdb.test",
             "--oidc-audience",
             "trajectdb",
             "--oidc-hs256-secret",
@@ -585,9 +585,9 @@ fn acceptance_empty_comment_and_oidc_migration_revoke_cli_and_preserve_sqlrole()
         .unwrap()
         .as_secs() as i64;
     let mut claims = BTreeMap::new();
-    claims.insert("iss".into(), JsonValue::String("https://idp.tra26.test".into()));
+    claims.insert("iss".into(), JsonValue::String("https://idp.tdb.test".into()));
     claims.insert("aud".into(), JsonValue::String("trajectdb".into()));
-    claims.insert("sub".into(), JsonValue::String("ops@tra26.test".into()));
+    claims.insert("sub".into(), JsonValue::String("ops@tdb.test".into()));
     claims.insert("role".into(), JsonValue::String("platform_admin".into()));
     claims.insert("exp".into(), JsonValue::Int(now_s + 600));
     let admin_jwt = sign_jwt_hs256(None, &claims, oidc_secret.as_bytes());
@@ -660,7 +660,7 @@ fn pre_upgrade_legacy_admin_revoked_and_nonempty_list_revokes_unlisted_legacy() 
     // ALL Legacy superusers (`admin`, `superuser`, `root`), `user_1`, and `reader` MUST return 401;
     // custom-named non-superuser `sqlrole` preserved (200)!
     {
-        let (tmp, data_dir) = seed_old_dir("tra26_upg_empty");
+        let (tmp, data_dir) = seed_old_dir("tdb_upg_empty");
         let empty_keys = tmp.0.join("empty.txt");
         fs::write(&empty_keys, "").unwrap();
         let port = free_loopback_port();
@@ -694,7 +694,7 @@ fn pre_upgrade_legacy_admin_revoked_and_nonempty_list_revokes_unlisted_legacy() 
     // ALL Legacy superusers (`admin`, `superuser`, `root`), `user_1`, and `reader` MUST return 401;
     // `sqlrole` preserved (200)!
     {
-        let (_tmp, data_dir) = seed_old_dir("tra26_upg_dropped");
+        let (_tmp, data_dir) = seed_old_dir("tdb_upg_dropped");
         let port = free_loopback_port();
         let mut s = spawn_serve(&data_dir, port, &[]);
         for (label, key) in [
@@ -724,15 +724,15 @@ fn pre_upgrade_legacy_admin_revoked_and_nonempty_list_revokes_unlisted_legacy() 
 
     // Case 3: Boot with flag dropped + OIDC -> ALL Legacy superusers + reader MUST return 401; OIDC JWT returns 200!
     {
-        let (_tmp, data_dir) = seed_old_dir("tra26_upg_oidc");
-        let oidc_secret = "tra26-upgrade-oidc-hs256-secret-32bytes!";
+        let (_tmp, data_dir) = seed_old_dir("tdb_upg_oidc");
+        let oidc_secret = "tdb-upgrade-oidc-hs256-secret-32bytes!";
         let port = free_loopback_port();
         let mut s = spawn_serve(
             &data_dir,
             port,
             &[
                 "--oidc-issuer",
-                "https://idp.tra26upg.test",
+                "https://idp.tdb.test",
                 "--oidc-audience",
                 "trajectdb",
                 "--oidc-hs256-secret",
@@ -758,9 +758,9 @@ fn pre_upgrade_legacy_admin_revoked_and_nonempty_list_revokes_unlisted_legacy() 
         }
         let now_s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
         let mut claims = BTreeMap::new();
-        claims.insert("iss".into(), JsonValue::String("https://idp.tra26upg.test".into()));
+        claims.insert("iss".into(), JsonValue::String("https://idp.tdb.test".into()));
         claims.insert("aud".into(), JsonValue::String("trajectdb".into()));
-        claims.insert("sub".into(), JsonValue::String("ops@tra26upg.test".into()));
+        claims.insert("sub".into(), JsonValue::String("ops@tdb.test".into()));
         claims.insert("role".into(), JsonValue::String("platform_admin".into()));
         claims.insert("exp".into(), JsonValue::Int(now_s + 600));
         let jwt = sign_jwt_hs256(None, &claims, oidc_secret.as_bytes());
@@ -776,7 +776,7 @@ fn pre_upgrade_legacy_admin_revoked_and_nonempty_list_revokes_unlisted_legacy() 
     // Case 4: Boot with NON-EMPTY new `--api-keys-file` (`NEWKEY_1`) -> ALL unlisted Legacy keyed
     // roles (including `superuser`, `root`, `reader`, AND custom-named `ops`!) MUST be revoked (401)!
     {
-        let (tmp, data_dir) = seed_old_dir("tra26_upg_nonempty");
+        let (tmp, data_dir) = seed_old_dir("tdb_upg_nonempty");
         let new_keys = tmp.0.join("new.txt");
         fs::write(&new_keys, "NEWKEY_1\n").unwrap();
         let port = free_loopback_port();
@@ -808,7 +808,7 @@ fn pre_upgrade_legacy_admin_revoked_and_nonempty_list_revokes_unlisted_legacy() 
 
 #[test]
 fn shipped_reader_object_store_revocation_and_tailer_reconcile() {
-    let tmp = DirGuard::new("tra26_shipped_reader");
+    let tmp = DirGuard::new("tdb_shipped_reader");
     let primary_dir = tmp.0.join("primary_data");
     let obj_dir = tmp.0.join("obj_store");
     let keys_file = tmp.0.join("primary_keys.txt");

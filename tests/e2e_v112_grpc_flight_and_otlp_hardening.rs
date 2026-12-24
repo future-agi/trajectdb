@@ -8,7 +8,7 @@
 //!   `WINDOW_UPDATE` trickle + `PING` (full default-config pre-auth worker-pool exhaustion and
 //!   unauthenticated `/grpc.health.v1.Health/Check` pinning defense is covered separately in
 //!   `tests/e2e_grpc_preauth_exhaustion.rs`).
-//! - GDPR crypto-erasure violation, stale reads & post-revocation RBAC bypass in
+//! - GDPR crypto-erasure violation, stale reads & post-revocation RBAC circumvention in
 //!   `single_ticket_cache` & `partition_snapshots` (per-call random nonce, `data_generation`
 //!   invalidation on GDPR delete/write, live RBAC `allowed_tables_hash` invalidation on revocation,
 //!   skip caching inside transaction sessions).
@@ -78,7 +78,7 @@ const H2_ERR_ENHANCE_YOUR_CALM: u32 = 0xb;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_v112_rt4_3b_{tag}_{}_{}",
+        "trajectdb_v112_sec_3b_{tag}_{}_{}",
         std::process::id(),
         now_unix_nanos()
     ));
@@ -569,7 +569,7 @@ fn flight_sql_meta(
 fn test_pending_frames_512kib_cap_and_unknown_frame_rejection() {
     let dir = temp_dir("p0_1_pending_frames");
     let mut cfg = DbConfig::new(&dir);
-    cfg.api_keys = vec!["sk-rt4-p01".into()];
+    cfg.api_keys = vec!["sk-sec_p01".into()];
     let db = TrajectDb::open(cfg).unwrap();
     seed_large_doget_spans(&db, 160);
     let srv = spawn_grpc_server(db, GrpcServerConfig::new("127.0.0.1:0")).unwrap();
@@ -578,7 +578,7 @@ fn test_pending_frames_512kib_cap_and_unknown_frame_rejection() {
     //     MUST emit `GOAWAY(ENHANCE_YOUR_CALM = 0x0b)` and close cleanly!
     {
         let mut s = open_h2_client(&srv.addr, Duration::from_secs(3));
-        enter_wait_for_send_window(&mut s, "sk-rt4-p01");
+        enter_wait_for_send_window(&mut s, "sk-sec_p01");
 
         // Send 5 x 128 KiB DATA frames on stream 3 (= 640 KiB > MAX_QUEUED_H2_BYTES = 512 KiB).
         // Read GOAWAY concurrently on a cloned socket handle so the test observes GOAWAY
@@ -605,7 +605,7 @@ fn test_pending_frames_512kib_cap_and_unknown_frame_rejection() {
     // 1b. Unknown frame type (`0xFE`) during backpressure MUST be rejected BEFORE queueing!
     {
         let mut s = open_h2_client(&srv.addr, Duration::from_secs(3));
-        enter_wait_for_send_window(&mut s, "sk-rt4-p01");
+        enter_wait_for_send_window(&mut s, "sk-sec_p01");
 
         let small_unknown = vec![0x77u8; 512];
         h2_write_frame(&mut s, 0xFE, 0, 0, &small_unknown).unwrap();
@@ -621,7 +621,7 @@ fn test_pending_frames_512kib_cap_and_unknown_frame_rejection() {
     // 1c. Oversized unknown frame (> 512 KiB) emits ENHANCE_YOUR_CALM without reading/queuing body!
     {
         let mut s = open_h2_client(&srv.addr, Duration::from_secs(3));
-        enter_wait_for_send_window(&mut s, "sk-rt4-p01");
+        enter_wait_for_send_window(&mut s, "sk-sec_p01");
 
         // Send only the 9-byte header claiming a 1 MiB unknown frame (0xFE) — server must reject
         // from the header IMMEDIATELY without waiting for 1 MiB of payload bytes!
@@ -659,7 +659,7 @@ fn test_pending_frames_512kib_cap_and_unknown_frame_rejection() {
 fn test_slowloris_control_flood_stall_deadline_and_fast_drain() {
     let dir = temp_dir("p0_2_worker_exhaustion");
     let mut cfg = DbConfig::new(&dir);
-    cfg.api_keys = vec!["sk-rt4-p02".into()];
+    cfg.api_keys = vec!["sk-sec_p02".into()];
     let db = TrajectDb::open(cfg).unwrap();
     seed_large_doget_spans(&db, 160);
 
@@ -790,7 +790,7 @@ fn test_slowloris_control_flood_stall_deadline_and_fast_drain() {
         )
         .unwrap();
         let mut s = open_h2_client(&srv.addr, Duration::from_millis(100));
-        enter_wait_for_send_window(&mut s, "sk-rt4-p02");
+        enter_wait_for_send_window(&mut s, "sk-sec_p02");
 
         let started = Instant::now();
         let mut got_calm_goaway = false;
@@ -1365,7 +1365,7 @@ fn test_handshake_pre_auth_gzip_bomb_capped_at_16kib() {
     let bomb_gz = gzip_compress(&vec![0u8; 256 * 1024]);
     assert!(bomb_gz.len() < 16 * 1024, "expected compact wire size < 16 KiB, got {}", bomb_gz.len());
 
-    // 7a. Unauthenticated Handshake gzip bomb -> GRPC_RESOURCE_EXHAUSTED (8)!
+    // 7a. Unauthenticated Handshake oversized gzip payload -> GRPC_RESOURCE_EXHAUSTED (8)!
     let res_unauth = grpc_call(
         &srv.addr,
         "/arrow.flight.protocol.FlightService/Handshake",
@@ -1378,7 +1378,7 @@ fn test_handshake_pre_auth_gzip_bomb_capped_at_16kib() {
         res_unauth.status, res_unauth.message
     );
 
-    // 7b. Even with valid Authorization header, Handshake gzip bomb -> GRPC_RESOURCE_EXHAUSTED (8)!
+    // 7b. Even with valid Authorization header, Handshake oversized gzip payload -> GRPC_RESOURCE_EXHAUSTED (8)!
     let res_auth = grpc_call(
         &srv.addr,
         "/arrow.flight.protocol.FlightService/Handshake",

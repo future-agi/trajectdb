@@ -19,7 +19,7 @@ const MIB_65: usize = 65 * 1024 * 1024;
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra160_{label}_{}_{}",
+        "trajectdb_e2e_{label}_{}_{}",
         std::process::id(),
         SpanId::new_random().to_hex()
     ));

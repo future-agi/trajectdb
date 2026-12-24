@@ -1,4 +1,4 @@
-//!  E2E tests against the shipped `trajectdb` binary (`serve` + `coordinator`).
+//! E2E tests against the shipped `trajectdb` binary (`serve` + `coordinator`).
 //!
 //! Uses only shipped binary CLI flags and APIs present on the pre-fix baseline so this test file
 //! compiles and runs directly on both the pre-fix baseline (failing on the single-replica bug) and
@@ -340,7 +340,7 @@ fn ch_tcp_query_on_binary(addr: &str, sql: &str) -> Result<(), String> {
     let client_rev: u64 = 54453;
     let mut hello = Vec::new();
     ch_write_varint(&mut hello, 0); // Client::Hello
-    ch_write_str(&mut hello, "tra15-probe");
+    ch_write_str(&mut hello, "tdb-probe");
     ch_write_varint(&mut hello, 24);
     ch_write_varint(&mut hello, 8);
     ch_write_varint(&mut hello, client_rev);
@@ -372,7 +372,7 @@ fn ch_tcp_query_on_binary(addr: &str, sql: &str) -> Result<(), String> {
     // ClientQuery (packet type 1)
     let mut q = Vec::new();
     ch_write_varint(&mut q, 1); // CLIENT_QUERY
-    ch_write_str(&mut q, "q-tra15");
+    ch_write_str(&mut q, "q-tdb");
     q.push(0); // ClientInfo::query_kind = NO_QUERY
     ch_write_str(&mut q, ""); // empty settings terminator
     if rev >= 54441 {
@@ -517,7 +517,7 @@ fn make_otlp_json_batch(prefix: &str, count: usize) -> Vec<u8> {
         ));
     }
     format!(
-        r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"tra15-test"}}}}]}},"scopeSpans":[{{"spans":[{}]}}]}}]}}"#,
+        r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"tdb-test"}}}}]}},"scopeSpans":[{{"spans":[{}]}}]}}]}}"#,
         spans.join(",")
     )
     .into_bytes()
@@ -696,9 +696,9 @@ fn grpc_otlp_export_expect_rejected(addr: &str, auth_header: Option<&str>) {
     );
 }
 
-fn run_tra15_auth_mode_suite(mode: &str) {
+fn run_tdb_auth_mode_suite(mode: &str) {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir(&format!("tra15_{mode}"));
+    let dir = make_temp_dir(&format!("tdb_{mode}"));
 
     let http_ports = [free_port(), free_port(), free_port()];
     let raft_ports = [free_port(), free_port(), free_port()];
@@ -723,11 +723,11 @@ fn run_tra15_auth_mode_suite(mode: &str) {
     );
 
     let keys_file = dir.join("api_keys.json");
-    let writer_key = "tra15_writer_secret_key_01";
-    let admin_key = "tra15_admin_secret_key_01";
-    let oidc_secret = "tra15-oidc-hs256-super-secret-32-bytes!";
-    let oidc_issuer = "https://idp.tra15.local";
-    let oidc_aud = "trajectdb-tra15";
+    let writer_key = "tdb_writer_secret_key_01";
+    let admin_key = "tdb_admin_secret_key_01";
+    let oidc_secret = "tdb-oidc-hs256-super-secret-32-bytes!";
+    let oidc_issuer = "https://idp.tdb.local";
+    let oidc_aud = "trajectdb-tdb";
 
     let mut extra_serve_args: Vec<String> = Vec::new();
     let mut extra_coord_args: Vec<String> = Vec::new();
@@ -772,7 +772,7 @@ fn run_tra15_auth_mode_suite(mode: &str) {
                 oidc_secret,
                 oidc_issuer,
                 oidc_aud,
-                "alice@tra15.local",
+                "alice@tdb.local",
                 &["platform_admin", "writer"],
             );
             caller_auth_header = format!("Bearer {jwt}");
@@ -791,7 +791,7 @@ fn run_tra15_auth_mode_suite(mode: &str) {
             "--data",
             data_dir.to_str().unwrap(),
             "--node-id",
-            &format!("tra15-{mode}-n{node_id}"),
+            &format!("tdb-{mode}-n{node_id}"),
             "--bind",
             &http_addrs[idx],
             "--workers",
@@ -1350,7 +1350,7 @@ fn run_tra15_auth_mode_suite(mode: &str) {
     //     coordinator must still return every acknowledged row. Never pick replica 0, which also
     //     owns the PG / gRPC / ClickHouse TCP ports. Then restart the follower and let it catch up,
     //     so the leader kill below still leaves a quorum of two.
-    let follower_otlp = br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"tra15-test"}}]},"scopeSpans":[{"spans":[{"traceId":"a00000000000000000000000000000fe","spanId":"b0000000000000fe","name":"right_before_follower_sigkill","startTimeUnixNano":"1760000000098000000","endTimeUnixNano":"1760000000098500000","attributes":[{"key":"user.id","value":{"stringValue":"u_otlp_follower_sigkill"}}]}]}]}]}"#;
+    let follower_otlp = br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"tdb-test"}}]},"scopeSpans":[{"spans":[{"traceId":"a00000000000000000000000000000fe","spanId":"b0000000000000fe","name":"right_before_follower_sigkill","startTimeUnixNano":"1760000000098000000","endTimeUnixNano":"1760000000098500000","attributes":[{"key":"user.id","value":{"stringValue":"u_otlp_follower_sigkill"}}]}]}]}]}"#;
     let (st_fol, resp_fol) = http_req(
         &coord_addr,
         "POST",
@@ -1386,7 +1386,7 @@ fn run_tra15_auth_mode_suite(mode: &str) {
 
     // 6b. Write 1 more OTLP span with a fresh unique trace_id/span_id via coordinator and IMMEDIATELY
     //    SIGKILL the current leader right after ACK (WITHOUT waiting for followers first!), verifying zero data loss!
-    let extra_otlp = br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"tra15-test"}}]},"scopeSpans":[{"spans":[{"traceId":"a00000000000000000000000000000ff","spanId":"b0000000000000ff","name":"right_before_sigkill","startTimeUnixNano":"1760000000099000000","endTimeUnixNano":"1760000000099500000","attributes":[{"key":"user.id","value":{"stringValue":"u_otlp_sigkill"}}]}]}]}]}"#;
+    let extra_otlp = br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"tdb-test"}}]},"scopeSpans":[{"spans":[{"traceId":"a00000000000000000000000000000ff","spanId":"b0000000000000ff","name":"right_before_sigkill","startTimeUnixNano":"1760000000099000000","endTimeUnixNano":"1760000000099500000","attributes":[{"key":"user.id","value":{"stringValue":"u_otlp_sigkill"}}]}]}]}]}"#;
     let (st_extra, resp_extra) = http_req(
         &coord_addr,
         "POST",
@@ -1456,16 +1456,16 @@ fn run_tra15_auth_mode_suite(mode: &str) {
 #[test]
 fn test_01_multiraft_all_writes_replicated_across_auth_modes_and_sigkill() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    run_tra15_auth_mode_suite("api_key");
-    run_tra15_auth_mode_suite("oidc");
-    run_tra15_auth_mode_suite("admin");
+    run_tdb_auth_mode_suite("api_key");
+    run_tdb_auth_mode_suite("oidc");
+    run_tdb_auth_mode_suite("admin");
 }
 
 #[test]
 fn test_02_replica_pgwire_and_ch_tcp_reject_direct_writes() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra15_pg_ch_guard");
+    let dir = make_temp_dir("tdb_pg_ch_guard");
     let http_port = free_port();
     let raft_port = free_port();
     let pg_port = free_port();
@@ -1480,7 +1480,7 @@ fn test_02_replica_pgwire_and_ch_tcp_reject_direct_writes() {
             "--data",
             dir.to_str().unwrap(),
             "--node-id",
-            "tra15-pg-guard",
+            "tdb-pg-guard",
             "--bind",
             &http_addr,
             "--pg-bind",
@@ -1538,10 +1538,10 @@ fn test_02_replica_pgwire_and_ch_tcp_reject_direct_writes() {
     }
     // Writes the PG keyword list does not name are refused by the parser allow-list, before the
     // engine runs them (the replica guard's own message, not an engine error).
-    let tape = dir.join("tra15_pg_guard.ttape");
-    let backup = dir.join("tra15_pg_guard_backup");
+    let tape = dir.join("tdb_pg_guard.ttape");
+    let backup = dir.join("tdb_pg_guard_backup");
     for pg_write in [
-        "SHRED ENCRYPTION KEY IF EXISTS k_tra15_pg".to_string(),
+        "SHRED ENCRYPTION KEY IF EXISTS k_tdb_pg".to_string(),
         format!("ARCHIVE TO TAPE '{}'", tape.display()),
         format!("RESTORE FROM TAPE '{}'", tape.display()),
         format!("BACKUP TO '{}'", backup.display()),
@@ -1626,9 +1626,9 @@ fn test_02_replica_pgwire_and_ch_tcp_reject_direct_writes() {
         st_ch_split, 503,
         "ClickHouse HTTP write split across ?query= and the body MUST be rejected with 503 on replica, got {st_ch_split}: {body_ch_split}"
     );
-    let ch_backup = dir.join("tra15_ch_guard_backup");
+    let ch_backup = dir.join("tdb_ch_guard_backup");
     for ch_body in [
-        "SHRED ENCRYPTION KEY IF EXISTS k_tra15_ch FORMAT JSON".to_string(),
+        "SHRED ENCRYPTION KEY IF EXISTS k_tdb_ch FORMAT JSON".to_string(),
         format!("BACKUP TO '{}' FORMAT JSON", ch_backup.display()),
     ] {
         let (st_ch_fmt, body_ch_fmt) = http_req(
@@ -1683,7 +1683,7 @@ fn test_02_replica_pgwire_and_ch_tcp_reject_direct_writes() {
 fn test_03_open_shards_admin_key_write_and_nonadmin_rejected() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra15_open_shards_admin");
+    let dir = make_temp_dir("tdb_open_shards_admin");
 
     let http_ports = [free_port(), free_port(), free_port()];
     let raft_ports = [free_port(), free_port(), free_port()];
@@ -1692,8 +1692,8 @@ fn test_03_open_shards_admin_key_write_and_nonadmin_rejected() {
     let raft_addrs: Vec<String> = raft_ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
     let coord_addr = format!("127.0.0.1:{coord_port}");
 
-    let admin_key = "tra15_open_admin_k";
-    let user_key = "tra15_open_user_k";
+    let admin_key = "tdb_open_admin_k";
+    let user_key = "tdb_open_user_k";
     let coord_keys = dir.join("coord_keys.json");
     fs::write(
         &coord_keys,
@@ -1798,7 +1798,7 @@ fn test_03_open_shards_admin_key_write_and_nonadmin_rejected() {
     .expect("admin annotation");
     assert!(
         st_adm == 200 || st_adm == 201,
-        "TRA-15 admin POST /api/v1/annotations on open shards MUST succeed, got {st_adm}: {resp_adm}"
+        "admin POST /api/v1/annotations on open shards MUST succeed, got {st_adm}: {resp_adm}"
     );
     let ci = max_raft_commit_index(&raft_addrs, 0);
     wait_all_replicas_applied(&raft_addrs, 0, ci);
@@ -1821,7 +1821,7 @@ fn test_03_open_shards_admin_key_write_and_nonadmin_rejected() {
     .expect("non-admin annotation");
     assert_eq!(
         st_usr, 403,
-        "TRA-15 non-admin credential forwarded to open shards MUST fail closed with 403, got {st_usr}: {resp_usr}"
+        "non-admin credential forwarded to open shards MUST fail closed with 403, got {st_usr}: {resp_usr}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -1841,7 +1841,7 @@ fn test_04_follower_snapshot_catchup_replicates_keyed_tables() {
     use trajectdb::multimodal::MediaAsset;
     use trajectdb::{DbConfig, TrajectDb};
 
-    let dir = make_temp_dir("tra15_snap_keyed");
+    let dir = make_temp_dir("tdb_snap_keyed");
     let ports = [free_port(), free_port(), free_port()];
     let addrs: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
     let mut all_peers = HashMap::new();
@@ -1965,7 +1965,7 @@ fn test_04_follower_snapshot_catchup_replicates_keyed_tables() {
             .unwrap()
             .rows[0][0],
         JsonValue::Int(1),
-        "TRA-15 lagging follower MUST receive memories via InstallSnapshot!"
+        "lagging follower MUST receive memories via InstallSnapshot!"
     );
     assert_eq!(
         dbs[lag_idx]
@@ -1973,7 +1973,7 @@ fn test_04_follower_snapshot_catchup_replicates_keyed_tables() {
             .unwrap()
             .rows[0][0],
         JsonValue::Int(1),
-        "TRA-15 lagging follower MUST receive media_assets via InstallSnapshot!"
+        "lagging follower MUST receive media_assets via InstallSnapshot!"
     );
     assert_eq!(
         dbs[lag_idx]
@@ -1981,7 +1981,7 @@ fn test_04_follower_snapshot_catchup_replicates_keyed_tables() {
             .unwrap()
             .rows[0][0],
         JsonValue::Int(1),
-        "TRA-15 lagging follower MUST receive scores/annotations via InstallSnapshot!"
+        "lagging follower MUST receive scores/annotations via InstallSnapshot!"
     );
 
     for n in nodes.into_iter().flatten() {
@@ -1994,7 +1994,7 @@ fn test_04_follower_snapshot_catchup_replicates_keyed_tables() {
 fn test_05_open_shards_clickhouse_default_user_insert() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra15_open_ch_default");
+    let dir = make_temp_dir("tdb_open_ch_default");
 
     let http_ports = [free_port(), free_port(), free_port()];
     let raft_ports = [free_port(), free_port(), free_port()];
@@ -2099,7 +2099,7 @@ fn test_05_open_shards_clickhouse_default_user_insert() {
     .expect("open CH HTTP user=default");
     assert_eq!(
         st_http, 200,
-        "TRA-15 open cluster CH HTTP ?user=default INSERT MUST succeed (not 403): {resp_http}"
+        "open cluster CH HTTP ?user=default INSERT MUST succeed (not 403): {resp_http}"
     );
 
     // ClickHouse Native TCP as default user MUST also succeed & replicate!
@@ -2107,7 +2107,7 @@ fn test_05_open_shards_clickhouse_default_user_insert() {
         &format!("127.0.0.1:{coord_ch_port}"),
         "INSERT INTO t_open_ch (id, label) VALUES (2, 'ch_tcp_default')",
     )
-    .expect("TRA-15 open cluster CH Native TCP INSERT as default MUST succeed");
+    .expect("open cluster CH Native TCP INSERT as default MUST succeed");
 
     let ci = max_raft_commit_index(&raft_addrs, 0);
     wait_all_replicas_applied(&raft_addrs, 0, ci);
@@ -2134,7 +2134,7 @@ fn test_06_follower_catches_up_after_4096_log_entries() {
     use trajectdb::model::span::Span;
     use trajectdb::{DbConfig, TrajectDb};
 
-    let dir = make_temp_dir("tra15_4096_snap");
+    let dir = make_temp_dir("tdb_4096_snap");
     let ports = [free_port(), free_port(), free_port()];
     let addrs: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
     let mut all_peers = HashMap::new();
@@ -2262,7 +2262,7 @@ fn test_06_follower_catches_up_after_4096_log_entries() {
             .unwrap()
             .rows[0][0],
         JsonValue::Int(1),
-        "TRA-15 lagging follower > 4096 entries MUST receive keyed-table memory via auto InstallSnapshot"
+        "lagging follower > 4096 entries MUST receive keyed-table memory via auto InstallSnapshot"
     );
 
     for n in nodes.into_iter().flatten() {
@@ -2275,7 +2275,7 @@ fn test_06_follower_catches_up_after_4096_log_entries() {
 fn test_07_partial_migration_rollback_across_two_shards() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra15_mig_rollback");
+    let dir = make_temp_dir("tdb_mig_rollback");
 
     // 2 Multi-Raft shards (shard 0 and shard 1), 3 replicas each.
     let mut s0_http = Vec::new();
@@ -2290,7 +2290,7 @@ fn test_07_partial_migration_rollback_across_two_shards() {
     }
     let coord_addr = format!("127.0.0.1:{}", free_port());
 
-    let admin_key = "tra15_rb_admin";
+    let admin_key = "tdb_rb_admin";
     let keys_path = dir.join("keys.txt");
     fs::write(&keys_path, format!("admin:{admin_key}\n")).unwrap();
 
@@ -2527,18 +2527,18 @@ fn test_07_partial_migration_rollback_across_two_shards() {
         let (st_q, body_q) = sql_exec(addr, &hdrs, "SELECT count() FROM t_rb_ok");
         assert_ne!(
             st_q, 200,
-            "TRA-15 rolled-back table t_rb_ok MUST NOT exist on shard 0 replica {i}: {body_q}"
+            "rolled-back table t_rb_ok MUST NOT exist on shard 0 replica {i}: {body_q}"
         );
         assert_eq!(
             sql_query_count(addr, &hdrs, "SELECT count() FROM t_keep"),
             Ok(1),
-            "TRA-404 pre-existing t_keep and its row MUST survive rollback on shard 0 replica {i}"
+            "pre-existing t_keep and its row MUST survive rollback on shard 0 replica {i}"
         );
         let (st_m, body_m) = http_req(addr, "GET", "/api/v1/admin/migrations", &hdrs, None).unwrap();
         assert_eq!(st_m, 200);
         assert!(
             !body_m.contains("20261213_rb"),
-            "TRA-15 rolled-back migration version MUST NOT remain recorded on shard 0 replica {i}: {body_m}"
+            "rolled-back migration version MUST NOT remain recorded on shard 0 replica {i}: {body_m}"
         );
     }
 
@@ -2552,18 +2552,18 @@ fn test_07_partial_migration_rollback_across_two_shards() {
         let (st_q, body_q) = sql_exec(addr, &hdrs, "SELECT count() FROM t_rb_ok");
         assert_ne!(
             st_q, 200,
-            "TRA-418 failed shard 1 replica {i} MUST NOT keep t_rb_ok: {body_q}"
+            "failed shard 1 replica {i} MUST NOT keep t_rb_ok: {body_q}"
         );
         let (st_c, body_c) = sql_exec(addr, &hdrs, "SELECT count() FROM t_conflict");
         assert_eq!(
             st_c, 200,
-            "TRA-418 pre-existing t_conflict MUST survive on shard 1 replica {i}: {body_c}"
+            "pre-existing t_conflict MUST survive on shard 1 replica {i}: {body_c}"
         );
         let (st_m, body_m) = http_req(addr, "GET", "/api/v1/admin/migrations", &hdrs, None).unwrap();
         assert_eq!(st_m, 200);
         assert!(
             !body_m.contains("20261213_rb"),
-            "TRA-418 failed shard 1 replica {i} MUST hold no record of the failed migration: {body_m}"
+            "failed shard 1 replica {i} MUST hold no record of the failed migration: {body_m}"
         );
     }
 
@@ -2718,7 +2718,7 @@ fn test_07_partial_migration_rollback_across_two_shards() {
 fn test_07b_deterministic_migration_failure_does_not_halt_replicas() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra15_mig_det_fail");
+    let dir = make_temp_dir("tdb_mig_det_fail");
 
     let mut http = Vec::new();
     let mut raft = Vec::new();
@@ -2727,7 +2727,7 @@ fn test_07b_deterministic_migration_failure_does_not_halt_replicas() {
         raft.push(format!("127.0.0.1:{}", free_port()));
     }
     let coord_addr = format!("127.0.0.1:{}", free_port());
-    let admin_key = "tra15_det_admin";
+    let admin_key = "tdb_det_admin";
     let keys_path = dir.join("keys.txt");
     fs::write(&keys_path, format!("admin:{admin_key}\n")).unwrap();
 
@@ -2863,7 +2863,7 @@ fn test_07b_deterministic_migration_failure_does_not_halt_replicas() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// a score the coordinator forwards for the Multi-Raft group to replay as an HTTP body
+/// A score the coordinator forwards for the Multi-Raft group to replay as an HTTP body
 /// (an OIDC caller, which does not take the direct quorum propose) must store one `created_ns`
 /// on every replica. A body with no timestamp used to let each voter stamp its own clock.
 #[test]
@@ -2892,7 +2892,7 @@ fn test_08_replayed_score_body_has_one_created_ns_on_every_replica() {
 
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra383_score_created_ns");
+    let dir = make_temp_dir("tdb_score_created_ns");
 
     let http_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
     let raft_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
@@ -2903,9 +2903,9 @@ fn test_08_replayed_score_body_has_one_created_ns_on_every_replica() {
         http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
     );
 
-    let oidc_secret = "tra383-oidc-hs256-super-secret-32-bytes!";
-    let oidc_issuer = "https://idp.tra383.local";
-    let oidc_aud = "trajectdb-tra383";
+    let oidc_secret = "tdb-oidc-hs256-super-secret-32-bytes!";
+    let oidc_issuer = "https://idp.tdb.local";
+    let oidc_aud = "trajectdb-tdb";
     let oidc_flags = [
         "--oidc-issuer",
         oidc_issuer,
@@ -2992,20 +2992,20 @@ fn test_08_replayed_score_body_has_one_created_ns_on_every_replica() {
         oidc_secret,
         oidc_issuer,
         oidc_aud,
-        "alice@tra383.local",
+        "alice@tdb.local",
         &["platform_admin", "writer"],
     );
     let auth = format!("Bearer {jwt}");
     let hdrs = [("Authorization", auth.as_str())];
 
     // No created_ns, created_at, version_ns or other timestamp: the time comes from a clock.
-    let body = br#"{"trace_id":"00000000000000000000000000003831","name":"tra383_clock","value":0.5}"#;
+    let body = br#"{"trace_id":"00000000000000000000000000003831","name":"tdb_clock","value":0.5}"#;
     let ci_before = max_raft_commit_index(&raft_addrs, 0);
     let (st, resp) = http_req(&coord_addr, "POST", "/api/v1/scores", &hdrs, Some(body))
         .expect("POST /api/v1/scores");
     assert!(
         (200..300).contains(&st),
-        "TRA-383 POST /api/v1/scores through the coordinator failed HTTP {st}: {resp}"
+        "POST /api/v1/scores through the coordinator failed HTTP {st}: {resp}"
     );
     let ci_after = max_raft_commit_index(&raft_addrs, 0);
     assert!(
@@ -3014,7 +3014,7 @@ fn test_08_replayed_score_body_has_one_created_ns_on_every_replica() {
     );
     wait_all_replicas_applied(&raft_addrs, 0, ci_after);
 
-    let sql = "SELECT created_ns FROM scores WHERE name = 'tra383_clock'";
+    let sql = "SELECT created_ns FROM scores WHERE name = 'tdb_clock'";
     let created: Vec<String> = http_addrs
         .iter()
         .map(|addr| first_cell_text(addr, &hdrs, sql))
@@ -3025,7 +3025,7 @@ fn test_08_replayed_score_body_has_one_created_ns_on_every_replica() {
     );
     assert!(
         created.iter().all(|c| c == &created[0]),
-        "TRA-383: every replica must store the coordinator's created_ns, not its own clock: {created:?}"
+        "every replica must store the coordinator's created_ns, not its own clock: {created:?}"
     );
 
     drop(shards);
@@ -3040,7 +3040,7 @@ fn test_08_replayed_score_body_has_one_created_ns_on_every_replica() {
 fn test_08_multiraft_coordinator_pgwire_sqlstates() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra229_mr_coord_pg");
+    let dir = make_temp_dir("tdb_mr_coord_pg");
 
     let http_ports = [free_port(), free_port(), free_port()];
     let raft_ports = [free_port(), free_port(), free_port()];
@@ -3130,12 +3130,12 @@ fn test_08_multiraft_coordinator_pgwire_sqlstates() {
 
     for sql in [
         "CREATE TABLE !!!",
-        "INSERT INTO t_tra229_cols (id, label) VALUES (1)",
+        "INSERT INTO t_tdb_cols (id, label) VALUES (1)",
     ] {
         let err_txt = pg_simple_query_expect_error(&coord_pg_addr, "postgres", sql);
         assert!(
             err_txt.contains("C42601"),
-            "TRA-229 Multi-Raft coordinator PGwire `{sql}` must return SQLSTATE 42601, got {err_txt:?}"
+            "Multi-Raft coordinator PGwire `{sql}` must return SQLSTATE 42601, got {err_txt:?}"
         );
     }
     // A missing table or database is a definite answer from the shard leader: 42P01 / 3D000

@@ -4,7 +4,7 @@
 //! - 9 Authenticated RBAC/RLS-Enforced HTTP REST Endpoints
 //! - 6 New Built-In MCP Server Tools (`tools/list` + `tools/call`)
 //! - Strict Cross-Tenant Isolation (including non-superuser `can_admin` roles with RLS!)
-//! - Parser Validation, DoS Bounds & Multi-Byte UTF-8 Safety
+//! - Parser Validation, resource-limit Bounds & Multi-Byte UTF-8 Safety
 //! - Live Python & TypeScript SDK Client Verification
 //! - Prebuilt Multi-Arch Container (`deploy/Dockerfile.prebuilt`) & `.github/workflows/release.yml`
 
@@ -956,7 +956,7 @@ fn test_v180_live_http_endpoints_mcp_tools_and_strict_rbac_rls_isolation() {
         );
     }
 
-    // ── B. Live HTTP Server: ALL 9 Endpoints + ALL 6 MCP Tools + RBAC/RLS/DoS ──
+    // ── B. Live HTTP Server: ALL 9 Endpoints + ALL 6 MCP Tools + RBAC/RLS/resource-limit ──
     let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
 
     // Unauthenticated -> 401
@@ -1091,7 +1091,7 @@ fn test_v180_live_http_endpoints_mcp_tools_and_strict_rbac_rls_isolation() {
     assert_eq!(j.get("unique_entities").and_then(|v| v.as_i64()), Some(6));
     assert_eq!(j.get("rows").and_then(|v| v.as_array()).map(|a| a.len()), Some(5));
 
-    // SQL injection attempt in table field -> 400!
+    // SQL literal escaping attempt in table field -> 400!
     let (st_inj, _) = http_post_json(
         &srv.addr,
         "/api/v1/analytics/cohort-retention",
@@ -1100,7 +1100,7 @@ fn test_v180_live_http_endpoints_mcp_tools_and_strict_rbac_rls_isolation() {
     );
     assert_eq!(st_inj, 400);
 
-    // 7. POST /api/v1/analytics/drift (with RLS + DoS bins check)
+    // 7. POST /api/v1/analytics/drift (with RLS + resource-limit bins check)
     let (st, j) = http_post_json(
         &srv.addr,
         "/api/v1/analytics/drift",

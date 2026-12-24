@@ -7,7 +7,7 @@
 //!    direct compressed `eval_cmp_mask` / `eval_between_mask` / `agg_masked`, fuzz rejection,
 //!    and `columnar.rs` transparent auto-selection & roundtrip.
 //! 2. `ZDF3` trained Zstd dictionary + `FDBP` frequency-sorted dictionary + `BP128` IDs roundtrip,
-//!    point random access, zip-bomb rejection, and real compression gain vs LZ4 & plain Zstd.
+//!    point random access, oversized compressed payload rejection, and real compression gain vs LZ4 & plain Zstd.
 //! 3. `SubcolumnarAttrStore` (`SHRD01`) bit-exact JSON reconstruction, KMS `KeyRing` zero-plaintext
 //!    verification, O(1) zone-map pruning, and direct shredded predicate parity vs naive JSON scan.
 //! 4. `.ctseg` multi-segment parallel morsel + direct dict-ID `GROUP BY` + SIMD filters +
@@ -491,7 +491,7 @@ fn test_2_zdf3_trained_dict_and_freq_sorted_dict_bp128_compression_and_random_ac
     let fast_fsst = encode_string_column_fast_fsst(&skewed);
     assert_eq!(decode_string_column(&fast_fsst).unwrap(), skewed);
 
-    // 2C. Corrupt & zip-bomb `ZDF3` / `FDBP` rejection.
+    // 2C. Corrupt & oversized compressed payload `ZDF3` / `FDBP` rejection.
     let mut bad_zdf3 = zdf3.clone();
     bad_zdf3[30] ^= 0x80;
     assert!(decode_string_column(&bad_zdf3).is_err());

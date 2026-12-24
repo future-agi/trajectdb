@@ -28,7 +28,7 @@ impl FuzzTree {
     /// `[[bin]]` in `fuzz/Cargo.toml` and `matrix` the `matrix.target` list in `fuzz.yml`.
     fn new(label: &str, sources: &[&str], bins: &[(&str, &str)], matrix: &[&str]) -> Self {
         let root = std::env::temp_dir().join(format!(
-            "tdb_tra107_{label}_{}_{}",
+            "tdb_e2e_{label}_{}_{}",
             std::process::id(),
             FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));

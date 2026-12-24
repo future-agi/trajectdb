@@ -1172,7 +1172,7 @@ fn test_05_per_tile_aead_pgm_skipping_and_aad_tamper_rejection() {
         .expect("open clean store");
     assert_eq!(store.scan_rows("t_tiled", true).unwrap().len(), 100_000);
 
-    // 5D. Table-swap attack: copy `t_tiled/seg_000001.ctseg` into identical schema `t_other` ->
+    // 5D. Table-swap malformed input: copy `t_tiled/seg_000001.ctseg` into identical schema `t_other` ->
     // rejected immediately on open by `table_name` AAD on encrypted `.ctseg` directory!
     db.query(
         "CREATE TABLE t_other (

@@ -1,4 +1,4 @@
-//! published supply-chain claims must say what CI checks.
+//! Published supply-chain claims must say what CI checks.
 //!
 //! The scan covers every line of `README.md` and `docs/**/*.md`, and every `//!` module doc line
 //! of `src/**/*.rs`.

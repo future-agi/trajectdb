@@ -673,7 +673,7 @@ fn test_04_encrypted_tdfr_forensic_zero_plaintext_and_fail_closed_security() {
                 "1-bit flip at offset {off} was not rejected"
             );
 
-            // Adversarial 1-bit flip WITH attacker recomputing a valid trailing CRC32C!
+            // Hardening 1-bit flip WITH malformed input recomputing a valid trailing CRC32C!
             // Must STILL be caught by XChaCha20-Poly1305 AEAD tag verification!
             if off < sealed_a.len() - TDFR_TRAILER_BYTES {
                 let mut forged = sealed_a.clone();
@@ -687,7 +687,7 @@ fn test_04_encrypted_tdfr_forensic_zero_plaintext_and_fail_closed_security() {
         }
     }
 
-    // Plaintext-downgrade attack: unencrypted bundle given to a cloud receiver expecting encryption
+    // Plaintext-downgrade malformed input: unencrypted bundle given to a cloud receiver expecting encryption
     // (`Some(&key)`) MUST fail closed!
     let plain_bundle = ClipBundle {
         clip_id: [0u8; 32],
@@ -963,7 +963,7 @@ fn test_06_fleet_trigger_policy_hot_deploy_version_upgrade_and_in_flight_safety(
     assert_eq!(drained[1].primary_rule_id, "shadow-v2");
 }
 
-// ── Test 7: Compound Nesting DoS Guard & Corrupt Clip Bundle Rejection ──────────────────────────
+// ── Test 7: Compound Nesting resource-limit Guard & Corrupt Clip Bundle Rejection ──────────────────────────
 
 #[test]
 fn test_07_nesting_dos_guard_and_corrupt_bundle_rejection() {

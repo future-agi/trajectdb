@@ -51,7 +51,7 @@ fn base_cfg(root: &std::path::Path) -> DbConfig {
 #[test]
 fn matches_exact_fallback_stays_within_4mib_budget_at_200k_matching_spans() {
     let root = std::env::temp_dir().join(format!(
-        "tra337_budget_alloc_{}",
+        "tdb_budget_alloc_{}",
         SpanId::new_random().to_hex()
     ));
     {
@@ -108,7 +108,7 @@ fn matches_exact_fallback_stays_within_4mib_budget_at_200k_matching_spans() {
     let res = db.query("SELECT trace_id FROM spans WHERE MATCHES 't' LIMIT 20");
     let peak_growth = PEAK.load(Ordering::Relaxed).saturating_sub(base);
     let decoded = exact_matches_spans_decoded();
-    println!("tra337 budget: decoded={decoded} peak_growth={peak_growth} ok={}", res.is_ok());
+    println!("tdb budget: decoded={decoded} peak_growth={peak_growth} ok={}", res.is_ok());
     assert!(
         decoded > 0,
         "the reopened store must take the exact MATCHES fallback (decoded={decoded})"

@@ -19,7 +19,7 @@ impl Drop for Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("tra343-{}", SpanId::new_random().to_hex()));
+        let root = std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()));
         let store = Arc::new(LocalFsObjectStore::new(root.join("remote")).unwrap());
         Self(root, store)
     }

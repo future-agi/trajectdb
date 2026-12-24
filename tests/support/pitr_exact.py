@@ -201,5 +201,5 @@ def exercise(root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="tra60-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="pitr-exact-") as tmp:
         exercise(Path(tmp).resolve())

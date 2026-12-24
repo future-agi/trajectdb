@@ -1,4 +1,4 @@
-//! compactor daemon health under per-prefix object-store faults and stuck store calls.
+//! Compactor daemon health under per-prefix object-store faults and stuck store calls.
 //!
 //! These tests drive `StatelessCompactor::spawn_daemon_with_health` against a store whose
 //! `list`/`get`/`head`/`exists` return `DbError::Storage` for one prefix only, and against a
@@ -29,7 +29,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "tra374_lib_{tag}_{}_{nanos}",
+            "tdb_lib_{tag}_{}_{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&p).unwrap();
@@ -164,7 +164,7 @@ fn spawn_daemons(
     let mut healths = Vec::with_capacity(prefixes.len());
     for (idx, prefix) in prefixes.iter().enumerate() {
         let compactor = StatelessCompactor::new(
-            format!("tra374-{idx}"),
+            format!("tdb-{idx}"),
             Arc::clone(store),
             *prefix,
             scratch.join(format!("p_{idx}")),

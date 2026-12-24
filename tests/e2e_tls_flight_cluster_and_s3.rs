@@ -1036,8 +1036,8 @@ fn test_s3_https_sigv4_cas_multipart_stateless_compute_and_concurrent_compactors
         endpoint_port: mock_s3.port,
         bucket: "trajectdb-prod".into(),
         region: "us-west-2".into(),
-        access_key: "AKIA_FRONTIER_LAB".into(),
-        secret_key: "SECRET_FRONTIER_LAB".into(),
+        access_key: "AKIA_TEST_S3".into(),
+        secret_key: "SECRET_TEST_S3".into(),
         session_token: None,
         timeout_secs: 5,
         use_tls: true,
@@ -1062,7 +1062,7 @@ fn test_s3_https_sigv4_cas_multipart_stateless_compute_and_concurrent_compactors
 
     // C. Writer pod in AEAD-encrypted Object-Store-Primary mode over HTTPS S3!
     let enc_key = [0xA7u8; 32];
-    let prefix = "frontier_cluster";
+    let prefix = "test_s3_cluster";
     let mut wcfg = DbConfig::new(dir.join("writer_pod"));
     wcfg.cold_store = Some(s3_store.clone());
     wcfg.object_store_primary = true;
@@ -1083,7 +1083,7 @@ fn test_s3_https_sigv4_cas_multipart_stateless_compute_and_concurrent_compactors
                 model: if j % 2 == 0 {
                     "claude-4.5".into()
                 } else {
-                    "o3-frontier".into()
+                    "o3-production".into()
                 },
                 input_messages: vec![ChatMessage::new("user", format!("s3-primary seg={seg_i} j={j}"))],
                 input_tokens: 100,
@@ -1165,7 +1165,7 @@ fn test_s3_https_sigv4_cas_multipart_stateless_compute_and_concurrent_compactors
     assert_eq!(q1.rows[0][0].as_str(), Some("claude-4.5"));
     assert_eq!(q1.rows[0][1].as_i64(), Some(6));
     assert_eq!(q1.rows[0][2].as_i64(), Some(600));
-    assert_eq!(q1.rows[1][0].as_str(), Some("o3-frontier"));
+    assert_eq!(q1.rows[1][0].as_str(), Some("o3-production"));
     assert_eq!(q1.rows[1][1].as_i64(), Some(6));
     assert_eq!(q1.rows[1][2].as_i64(), Some(600));
 

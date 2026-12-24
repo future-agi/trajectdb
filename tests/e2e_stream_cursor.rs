@@ -23,7 +23,7 @@ impl Drop for TempDirGuard {
 
 fn make_temp_dir(tag: &str) -> TempDirGuard {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra365_{}_{}",
+        "trajectdb_e2e_{}_{}",
         tag,
         trajectdb::model::ids::SpanId::new_random().to_hex()
     ));
@@ -134,7 +134,7 @@ fn read_hwm(path: &std::path::Path) -> u64 {
     EventBus::parse_persisted_hwm(&raw)
 }
 
-/// a malformed on-disk mark fails closed. Ids restart far above any earlier
+/// A malformed on-disk mark fails closed. Ids restart far above any earlier
 /// id, so a cursor saved before the restart gets a gap signal instead of matching reused ids.
 #[test]
 fn test_engine_malformed_cdc_hwm_fails_closed() {
@@ -166,7 +166,7 @@ fn test_engine_malformed_cdc_hwm_fails_closed() {
     }
 }
 
-///  follow-up at the engine and HTTP layers: a cursor saved before an unclean restart
+/// follow-up at the engine and HTTP layers: a cursor saved before an unclean restart
 /// is never served silently, in either response format.
 #[test]
 fn test_engine_and_http_stream_cursor_after_unclean_restart() {
@@ -471,7 +471,7 @@ fn test_unclean_crash_hwm_stride_prevents_silent_cursor_overlap() {
     );
 }
 
-/// the head returned with a page is read under the same lock as the page.
+/// The head returned with a page is read under the same lock as the page.
 /// After a page shorter than the limit, a consumer that moves its cursor to that head never
 /// skips an event, even while another thread keeps publishing.
 #[test]
@@ -541,7 +541,7 @@ fn test_poll_head_is_read_with_the_page() {
     });
 }
 
-/// a failed `open:<ceiling>` write is reported instead of being ignored, the
+/// A failed `open:<ceiling>` write is reported instead of being ignored, the
 /// event is still published, and the next successful write clears the state.
 #[test]
 fn test_ceiling_write_failure_is_reported_and_recovers() {

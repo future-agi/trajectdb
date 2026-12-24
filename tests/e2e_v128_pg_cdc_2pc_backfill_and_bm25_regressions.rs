@@ -48,7 +48,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "tdb_w3b1_{tag}_{}_{}_{}",
+            "tdb_cdc_2pc_{tag}_{}_{}_{}",
             std::process::id(),
             nanos,
             NEXT.fetch_add(1, Ordering::Relaxed),
@@ -430,12 +430,12 @@ fn make_mock_cfg(port: u16, slot: &str, ck_path: PathBuf) -> PgMirrorConfig {
 }
 
 // ============================================================================
-//  CHECK 1 & 2: Two-Session 2PC Replay + Unknown-GID Fail-Closed
+// CHECK 1 & 2: Two-Session 2PC Replay + Unknown-GID Fail-Closed
 // ============================================================================
 
 #[test]
 fn test_two_session_2pc_checkpoint_and_unknown_gid_fail_closed() {
-    let tmp = TempDir::new("tra5_mock");
+    let tmp = TempDir::new("tdb_mock");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
     let ck_path = tmp.0.join("slot_2pc.pgcd");
@@ -661,7 +661,7 @@ fn test_two_session_2pc_checkpoint_and_unknown_gid_fail_closed() {
     let ck_after_s1 = PgMirrorCheckpoint::load(&ck_path, None, None).unwrap().unwrap();
     assert!(
         ck_after_s1.confirmed_flush_lsn < prepare_lsn,
-        "TRA-5: confirmed_flush_lsn ({:#x}) MUST stay strictly below pending PREPARE ({:#x})",
+        "confirmed_flush_lsn ({:#x}) MUST stay strictly below pending PREPARE ({:#x})",
         ck_after_s1.confirmed_flush_lsn,
         prepare_lsn
     );
@@ -676,7 +676,7 @@ fn test_two_session_2pc_checkpoint_and_unknown_gid_fail_closed() {
     for a in &s1_acks {
         assert!(
             *a < prepare_lsn,
-            "TRA-5: StandbyStatusUpdate ack {a:#x} MUST stay strictly below prepare_lsn {prepare_lsn:#x}"
+            "StandbyStatusUpdate ack {a:#x} MUST stay strictly below prepare_lsn {prepare_lsn:#x}"
         );
     }
 
@@ -699,7 +699,7 @@ fn test_two_session_2pc_checkpoint_and_unknown_gid_fail_closed() {
             vec![JsonValue::Int(1), JsonValue::String("p".into())],
             vec![JsonValue::Int(2), JsonValue::String("x".into())],
         ],
-        "TRA-5: g1's prepared row (id=1,'p') MUST survive restart and commit cleanly!"
+        "g1's prepared row (id=1,'p') MUST survive restart and commit cleanly!"
     );
     assert_eq!(runner2.metrics().two_phase_committed_total.load(Ordering::Relaxed), 1);
     let ck_after_s2 = PgMirrorCheckpoint::load(&ck_path, None, None).unwrap().unwrap();
@@ -709,7 +709,7 @@ fn test_two_session_2pc_checkpoint_and_unknown_gid_fail_closed() {
     let runner3 = PgMirrorRunner::new(make_mock_cfg(port, "slot_2pc", ck_path.clone()), Arc::clone(&sink)).unwrap();
     let err = runner3
         .run_until_shutdown(Arc::new(AtomicBool::new(false)))
-        .expect_err("TRA-5: COMMIT PREPARED for unknown gid must return Err");
+        .expect_err("COMMIT PREPARED for unknown gid must return Err");
     assert!(
         matches!(err, DbError::Corruption(_)) && err.to_string().contains("ghost_gid"),
         "expected DbError::Corruption naming ghost_gid, got {err:?}"
@@ -735,12 +735,12 @@ fn test_two_session_2pc_checkpoint_and_unknown_gid_fail_closed() {
 }
 
 // ============================================================================
-//  CHECK (Mock): Deterministic TOAST row error fails fast (0 reconnects!)
+// CHECK (Mock): Deterministic TOAST row error fails fast (0 reconnects!)
 // ============================================================================
 
 #[test]
 fn test_deterministic_toast_row_error_does_not_loop_forever() {
-    let tmp = TempDir::new("tra6_det_err");
+    let tmp = TempDir::new("tdb_det_err");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
     let ck_path = tmp.0.join("slot_toast.pgcd");
@@ -868,7 +868,7 @@ fn test_deterministic_toast_row_error_does_not_loop_forever() {
     assert_eq!(
         runner.metrics().reconnects_total.load(Ordering::Relaxed),
         0,
-        "TRA-6: deterministic row error MUST NOT trigger reconnect loop"
+        "deterministic row error MUST NOT trigger reconnect loop"
     );
     assert_eq!(repl_sessions.load(Ordering::Acquire), 1);
 
@@ -877,10 +877,10 @@ fn test_deterministic_toast_row_error_does_not_loop_forever() {
 }
 
 // ============================================================================
-//  (Mock): Replay inside a 2PC hold window skips EVERY already-applied commit kind
+// (Mock): Replay inside a 2PC hold window skips EVERY already-applied commit kind
 // ============================================================================
 
-fn tra5r_enc_truncate(rel_ids: &[u32]) -> Vec<u8> {
+fn tdb_enc_truncate(rel_ids: &[u32]) -> Vec<u8> {
     let mut b = vec![b'T'];
     b.extend_from_slice(&(rel_ids.len() as u32).to_be_bytes());
     b.push(0); // options
@@ -890,18 +890,18 @@ fn tra5r_enc_truncate(rel_ids: &[u32]) -> Vec<u8> {
     b
 }
 
-fn tra5r_enc_stream_start(xid: u32, first: bool) -> Vec<u8> {
+fn tdb_enc_stream_start(xid: u32, first: bool) -> Vec<u8> {
     let mut b = vec![b'S'];
     b.extend_from_slice(&xid.to_be_bytes());
     b.push(u8::from(first));
     b
 }
 
-fn tra5r_enc_stream_stop() -> Vec<u8> {
+fn tdb_enc_stream_stop() -> Vec<u8> {
     vec![b'E']
 }
 
-fn tra5r_enc_stream_insert(xid: u32, rel_id: u32, vals: &[Option<&str>]) -> Vec<u8> {
+fn tdb_enc_stream_insert(xid: u32, rel_id: u32, vals: &[Option<&str>]) -> Vec<u8> {
     let mut b = vec![b'I'];
     b.extend_from_slice(&xid.to_be_bytes());
     b.extend_from_slice(&rel_id.to_be_bytes());
@@ -910,7 +910,7 @@ fn tra5r_enc_stream_insert(xid: u32, rel_id: u32, vals: &[Option<&str>]) -> Vec<
     b
 }
 
-fn tra5r_enc_stream_commit(xid: u32, commit_lsn: u64, end_lsn: u64, ts: i64) -> Vec<u8> {
+fn tdb_enc_stream_commit(xid: u32, commit_lsn: u64, end_lsn: u64, ts: i64) -> Vec<u8> {
     let mut b = vec![b'c'];
     b.extend_from_slice(&xid.to_be_bytes());
     b.push(0);
@@ -925,7 +925,7 @@ fn tra5r_enc_stream_commit(xid: u32, commit_lsn: u64, end_lsn: u64, ts: i64) -> 
 /// COMMIT PREPARED `g_a` (insert 1) -> TRUNCATE -> STREAM COMMIT (insert 9) -> TRUNCATE ->
 /// COMMIT PREPARED `g_b` (TRUNCATE) -> insert 7. PostgreSQL ends with `t` = {7}. Lock order is
 /// realistic: `g_hold` never touches `t`, and `g_b`'s TRUNCATE commits before the insert of 7.
-fn tra5r_replay_frames(rel_cols: &[(bool, &str, u32)]) -> Vec<Vec<u8>> {
+fn tdb_replay_frames(rel_cols: &[(bool, &str, u32)]) -> Vec<Vec<u8>> {
     vec![
         pg_xlog_data(0x1F00, 0x1F10, &enc_relation(16385, "public", "t", rel_cols)),
         pg_xlog_data(0x1F10, 0x1F20, &enc_relation(16386, "public", "u", rel_cols)),
@@ -940,20 +940,20 @@ fn tra5r_replay_frames(rel_cols: &[(bool, &str, u32)]) -> Vec<Vec<u8>> {
         pg_xlog_data(0x21E0, 0x2200, &enc_commit_prepared(0x21E0, 0x2200, 1200, 102, "g_a")),
         // Ordinary TRUNCATE t.
         pg_xlog_data(0x2280, 0x2300, &enc_begin(0x22E0, 1300, 103)),
-        pg_xlog_data(0x2280, 0x2300, &tra5r_enc_truncate(&[16385])),
+        pg_xlog_data(0x2280, 0x2300, &tdb_enc_truncate(&[16385])),
         pg_xlog_data(0x2280, 0x2300, &enc_commit(0x22E0, 0x2300, 1300)),
         // Streamed transaction 104 (insert t.9) + STREAM COMMIT.
-        pg_xlog_data(0x2310, 0x2320, &tra5r_enc_stream_start(104, true)),
-        pg_xlog_data(0x2320, 0x2330, &tra5r_enc_stream_insert(104, 16385, &[Some("9"), Some("s")])),
-        pg_xlog_data(0x2330, 0x2340, &tra5r_enc_stream_stop()),
-        pg_xlog_data(0x23E0, 0x2400, &tra5r_enc_stream_commit(104, 0x23E0, 0x2400, 1400)),
+        pg_xlog_data(0x2310, 0x2320, &tdb_enc_stream_start(104, true)),
+        pg_xlog_data(0x2320, 0x2330, &tdb_enc_stream_insert(104, 16385, &[Some("9"), Some("s")])),
+        pg_xlog_data(0x2330, 0x2340, &tdb_enc_stream_stop()),
+        pg_xlog_data(0x23E0, 0x2400, &tdb_enc_stream_commit(104, 0x23E0, 0x2400, 1400)),
         // Ordinary TRUNCATE t.
         pg_xlog_data(0x2480, 0x2500, &enc_begin(0x24E0, 1500, 105)),
-        pg_xlog_data(0x2480, 0x2500, &tra5r_enc_truncate(&[16385])),
+        pg_xlog_data(0x2480, 0x2500, &tdb_enc_truncate(&[16385])),
         pg_xlog_data(0x2480, 0x2500, &enc_commit(0x24E0, 0x2500, 1500)),
         // g_b: prepared TRUNCATE t, then committed.
         pg_xlog_data(0x2540, 0x2560, &enc_begin_prepare(0x2540, 0x2560, 1550, 106, "g_b")),
-        pg_xlog_data(0x2540, 0x2560, &tra5r_enc_truncate(&[16385])),
+        pg_xlog_data(0x2540, 0x2560, &tdb_enc_truncate(&[16385])),
         pg_xlog_data(0x2540, 0x2560, &enc_prepare(0x2540, 0x2560, 1550, 106, "g_b")),
         pg_xlog_data(0x25E0, 0x2600, &enc_commit_prepared(0x25E0, 0x2600, 1600, 106, "g_b")),
         // Ordinary insert t.7 after g_b's TRUNCATE.
@@ -965,7 +965,7 @@ fn tra5r_replay_frames(rel_cols: &[(bool, &str, u32)]) -> Vec<Vec<u8>> {
 
 #[test]
 fn test_hold_window_replay_skips_applied_stream_and_2pc_commits_around_truncate() {
-    let tmp = TempDir::new("tra5_replay_trunc");
+    let tmp = TempDir::new("tdb_replay_trunc");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
     let ck_path = tmp.0.join("slot_2pc_trunc.pgcd");
@@ -974,7 +974,7 @@ fn test_hold_window_replay_skips_applied_stream_and_2pc_commits_around_truncate(
     let hold_prepare_lsn = 0x2000u64;
     let last_applied_end = 0x2700u64;
     let hold_commit_end = 0x2800u64;
-    let shared_frames = Arc::new(tra5r_replay_frames(&rel_cols));
+    let shared_frames = Arc::new(tdb_replay_frames(&rel_cols));
 
     let session_num = Arc::new(AtomicUsize::new(0));
     let observed_start_lsns = Arc::new(Mutex::new(Vec::<(usize, u64)>::new()));
@@ -1158,7 +1158,7 @@ fn test_hold_window_replay_skips_applied_stream_and_2pc_commits_around_truncate(
     assert_eq!(
         live_rows("t"),
         vec![vec![JsonValue::Int(7), JsonValue::String("keep".into())]],
-        "TRA-5: replayed STREAM COMMIT / COMMIT PREPARED must not re-apply across an already-applied TRUNCATE"
+        "replayed STREAM COMMIT / COMMIT PREPARED must not re-apply across an already-applied TRUNCATE"
     );
     assert_eq!(
         live_rows("u"),
@@ -1173,7 +1173,7 @@ fn test_hold_window_replay_skips_applied_stream_and_2pc_commits_around_truncate(
 }
 
 // ============================================================================
-//  (Mock): The OLDER prepared tx resolves first; its hold carries to the younger one
+// (Mock): The OLDER prepared tx resolves first; its hold carries to the younger one
 // ============================================================================
 
 /// WAL for the hold-carry test. An ordinary commit ends (0x2100) between PREPARE `g1` (0x2000)
@@ -1182,7 +1182,7 @@ fn test_hold_window_replay_skips_applied_stream_and_2pc_commits_around_truncate(
 /// own PREPARE, the flush advances the checkpoint to the ordinary commit's end (past `g1`'s
 /// PREPARE), and a restart there receives COMMIT PREPARED `g1` without its PREPARE and halts on
 /// the unknown gid.
-fn tra5c_carry_frames(rel_cols: &[(bool, &str, u32)]) -> Vec<Vec<u8>> {
+fn tdb_carry_frames(rel_cols: &[(bool, &str, u32)]) -> Vec<Vec<u8>> {
     vec![
         pg_xlog_data(0x1F00, 0x1F10, &enc_relation(16385, "public", "t", rel_cols)),
         // g1: prepared first (insert t.1).
@@ -1204,7 +1204,7 @@ fn tra5c_carry_frames(rel_cols: &[(bool, &str, u32)]) -> Vec<Vec<u8>> {
 
 #[test]
 fn test_hold_carry_keeps_checkpoint_below_older_prepare_resolved_first() {
-    let tmp = TempDir::new("tra5_hold_carry");
+    let tmp = TempDir::new("tdb_hold_carry");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
     let ck_path = tmp.0.join("slot_2pc_carry.pgcd");
@@ -1213,7 +1213,7 @@ fn test_hold_carry_keeps_checkpoint_below_older_prepare_resolved_first() {
     let g1_prepare_lsn = 0x2000u64;
     let g1_commit_end = 0x2300u64;
     let g2_commit_end = 0x2400u64;
-    let shared_frames = Arc::new(tra5c_carry_frames(&rel_cols));
+    let shared_frames = Arc::new(tdb_carry_frames(&rel_cols));
 
     let session_num = Arc::new(AtomicUsize::new(0));
     let observed_acks = Arc::new(Mutex::new(Vec::<(usize, u64)>::new()));
@@ -1386,7 +1386,7 @@ fn test_hold_carry_keeps_checkpoint_below_older_prepare_resolved_first() {
     );
     assert!(
         ck1.confirmed_flush_lsn < g1_prepare_lsn,
-        "TRA-5 hold carry: with g2 still prepared, confirmed_flush_lsn ({:#x}) must stay below g1's PREPARE ({g1_prepare_lsn:#x}) after g1 resolves, not advance to the ordinary commit's end (0x2100)",
+        "hold carry: with g2 still prepared, confirmed_flush_lsn ({:#x}) must stay below g1's PREPARE ({g1_prepare_lsn:#x}) after g1 resolves, not advance to the ordinary commit's end (0x2100)",
         ck1.confirmed_flush_lsn
     );
     {
@@ -1396,7 +1396,7 @@ fn test_hold_carry_keeps_checkpoint_below_older_prepare_resolved_first() {
         for a in &s1_acks {
             assert!(
                 *a < g1_prepare_lsn,
-                "TRA-5 hold carry: session 1 ACK {a:#x} must stay below g1's PREPARE ({g1_prepare_lsn:#x})"
+                "hold carry: session 1 ACK {a:#x} must stay below g1's PREPARE ({g1_prepare_lsn:#x})"
             );
         }
     }
@@ -1433,27 +1433,27 @@ fn test_hold_carry_keeps_checkpoint_below_older_prepare_resolved_first() {
 }
 
 // ============================================================================
-//  (Mock): scripted multi-session replication server for the tests below
+// (Mock): scripted multi-session replication server for the tests below
 // ============================================================================
 
 /// Frames one replication session streams, given its 1-based session number and the LSN the
 /// mirror asked to start from.
-type Tra5Script = dyn Fn(usize, u64) -> Vec<Vec<u8>> + Send + Sync;
+type TwoPhaseScript = dyn Fn(usize, u64) -> Vec<Vec<u8>> + Send + Sync;
 
 /// How long a mock session reads standby status updates after its last frame, at least.
-const TRA5_ACK_MIN_WINDOW: Duration = Duration::from_millis(400);
+const TWO_PHASE_ACK_MIN_WINDOW: Duration = Duration::from_millis(400);
 /// Upper bound on waiting for the expected final ack, for a slow runner.
-const TRA5_ACK_MAX_WAIT: Duration = Duration::from_secs(10);
+const TWO_PHASE_ACK_MAX_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
-struct Tra5MockState {
+struct TwoPhaseMockState {
     slot: &'static str,
     system_id: &'static str,
     tables: &'static [&'static str],
     session_num: Arc<AtomicUsize>,
     acks: Arc<Mutex<Vec<(usize, u64)>>>,
     starts: Arc<Mutex<Vec<(usize, u64)>>>,
-    script: Arc<Tra5Script>,
+    script: Arc<TwoPhaseScript>,
     final_ack: Option<u64>,
 }
 
@@ -1461,24 +1461,24 @@ struct Tra5MockState {
 /// `id bigint` primary key and `val text`), streams the `script` frames on every
 /// START_REPLICATION, records every standby status update the mirror sends in that session,
 /// then ends the session with CopyDone. With `final_ack` set, each session keeps collecting
-/// acks until one at or above it arrives (up to `TRA5_ACK_MAX_WAIT`) instead of for a fixed
+/// acks until one at or above it arrives (up to `TWO_PHASE_ACK_MAX_WAIT`) instead of for a fixed
 /// window, so a test that asserts the final ack does not depend on runner speed.
-struct Tra5ScriptedMock {
+struct TwoPhaseScriptedMock {
     port: u16,
     stop: Arc<AtomicBool>,
-    state: Tra5MockState,
+    state: TwoPhaseMockState,
     srv: Option<thread::JoinHandle<()>>,
 }
 
-impl Tra5ScriptedMock {
+impl TwoPhaseScriptedMock {
     fn spawn(
         slot: &'static str,
         system_id: &'static str,
         tables: &'static [&'static str],
         final_ack: Option<u64>,
-        script: Arc<Tra5Script>,
+        script: Arc<TwoPhaseScript>,
     ) -> Self {
-        let state = Tra5MockState {
+        let state = TwoPhaseMockState {
             slot,
             system_id,
             tables,
@@ -1502,7 +1502,7 @@ impl Tra5ScriptedMock {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let st = state_c.clone();
-                        workers.push(thread::spawn(move || tra5_mock_serve(stream, st)));
+                        workers.push(thread::spawn(move || two_phase_mock_serve(stream, st)));
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -1545,7 +1545,7 @@ impl Tra5ScriptedMock {
     }
 }
 
-impl Drop for Tra5ScriptedMock {
+impl Drop for TwoPhaseScriptedMock {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(srv) = self.srv.take() {
@@ -1554,7 +1554,7 @@ impl Drop for Tra5ScriptedMock {
     }
 }
 
-fn tra5_mock_serve(mut stream: TcpStream, st: Tra5MockState) {
+fn two_phase_mock_serve(mut stream: TcpStream, st: TwoPhaseMockState) {
     if !read_startup(&mut stream) {
         return;
     }
@@ -1613,12 +1613,12 @@ fn tra5_mock_serve(mut stream: TcpStream, st: Tra5MockState) {
             let start_lsn = parse_start_repl_lsn(&sql);
             st.starts.lock().unwrap().push((sess, start_lsn));
             let _ = stream.write_all(&pg_copy_both_resp());
-            let script: &Tra5Script = st.script.as_ref();
+            let script: &TwoPhaseScript = st.script.as_ref();
             for f in script(sess, start_lsn) {
                 let _ = stream.write_all(&f);
             }
             let _ = stream.flush();
-            let (min, max) = (TRA5_ACK_MIN_WINDOW, TRA5_ACK_MAX_WAIT);
+            let (min, max) = (TWO_PHASE_ACK_MIN_WINDOW, TWO_PHASE_ACK_MAX_WAIT);
             let acks = match st.final_ack {
                 Some(lsn) => read_standby_acks_until(&mut stream, lsn, min, max),
                 None => read_standby_acks(&mut stream, min),
@@ -1638,7 +1638,7 @@ fn tra5_mock_serve(mut stream: TcpStream, st: Tra5MockState) {
 }
 
 // ============================================================================
-//  (Mock): standby status updates never decrease across commit-then-PREPARE adjacency
+// (Mock): standby status updates never decrease across commit-then-PREPARE adjacency
 // ============================================================================
 
 /// An ordinary commit is acknowledged at E, then a PREPARE starts exactly at E. While it is
@@ -1647,7 +1647,7 @@ fn tra5_mock_serve(mut stream: TcpStream, st: Tra5MockState) {
 /// must repeat the already-sent E: without the `last_acked_lsn` floor, each sends E - 1 after E.
 #[test]
 fn test_acks_never_decrease_across_commit_then_prepare_adjacency() {
-    let tmp = TempDir::new("tra5_ack_mono");
+    let tmp = TempDir::new("tdb_ack_mono");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
     let ck_path = tmp.0.join("slot_2pc_ackmono.pgcd");
@@ -1688,7 +1688,7 @@ fn test_acks_never_decrease_across_commit_then_prepare_adjacency() {
         pg_keepalive(commit_prepared_end, true),
     ];
     // The asserts below need the final ack at COMMIT PREPARED's end, so wait for it.
-    let mock = Tra5ScriptedMock::spawn(
+    let mock = TwoPhaseScriptedMock::spawn(
         "slot_2pc_ackmono",
         "5555558",
         &["t"],
@@ -1714,7 +1714,7 @@ fn test_acks_never_decrease_across_commit_then_prepare_adjacency() {
     for w in acks.windows(2) {
         assert!(
             w[1] >= w[0],
-            "TRA-5: standby status update {:#x} sent after {:#x}; acks must never decrease \
+            "standby status update {:#x} sent after {:#x}; acks must never decrease \
              across commit-then-PREPARE adjacency: {acks:#x?}",
             w[1],
             w[0]
@@ -1723,7 +1723,7 @@ fn test_acks_never_decrease_across_commit_then_prepare_adjacency() {
     for a in &acks {
         assert!(
             *a <= adj || *a >= commit_prepared_end,
-            "TRA-5: ack {a:#x} passed the PREPARE at {adj:#x} before COMMIT PREPARED: {acks:#x?}"
+            "ack {a:#x} passed the PREPARE at {adj:#x} before COMMIT PREPARED: {acks:#x?}"
         );
     }
     assert_eq!(
@@ -1745,7 +1745,7 @@ fn test_acks_never_decrease_across_commit_then_prepare_adjacency() {
 }
 
 // ============================================================================
-//  (Mock): a replayed ordinary TRUNCATE must not wipe an applied two-phase insert
+// (Mock): a replayed ordinary TRUNCATE must not wipe an applied two-phase insert
 // ============================================================================
 
 /// `g_hold` (on `u`) pins the restart point below its PREPARE. Behind it, an ordinary TRUNCATE
@@ -1756,7 +1756,7 @@ fn test_acks_never_decrease_across_commit_then_prepare_adjacency() {
 /// commits in order does not hide a missing skip, as it does when an ordinary insert comes last.
 #[test]
 fn test_replay_skips_applied_ordinary_truncate_before_two_phase_insert() {
-    let tmp = TempDir::new("tra5_trunc_2pc");
+    let tmp = TempDir::new("tdb_trunc_2pc");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
     let ck_path = tmp.0.join("slot_2pc_trunc2.pgcd");
@@ -1774,7 +1774,7 @@ fn test_replay_skips_applied_ordinary_truncate_before_two_phase_insert() {
         pg_xlog_data(0x2000, 0x2040, &enc_prepare(0x2000, 0x2040, 1000, 401, "g_hold")),
         // Ordinary TRUNCATE t.
         pg_xlog_data(0x2080, 0x2100, &enc_begin(0x20E0, 1100, 402)),
-        pg_xlog_data(0x2080, 0x2100, &tra5r_enc_truncate(&[16385])),
+        pg_xlog_data(0x2080, 0x2100, &tdb_enc_truncate(&[16385])),
         pg_xlog_data(0x2080, 0x2100, &enc_commit(0x20E0, 0x2100, 1100)),
         // g_x: prepared insert t.5, committed after the TRUNCATE.
         pg_xlog_data(0x2140, 0x2180, &enc_begin_prepare(0x2140, 0x2180, 1200, 403, "g_x")),
@@ -1786,7 +1786,7 @@ fn test_replay_skips_applied_ordinary_truncate_before_two_phase_insert() {
             &enc_commit_prepared(0x21E0, gx_commit_end, 1300, 403, "g_x"),
         ),
     ];
-    let mock = Tra5ScriptedMock::spawn(
+    let mock = TwoPhaseScriptedMock::spawn(
         "slot_2pc_trunc2",
         "5555559",
         &["t", "u"],
@@ -1859,7 +1859,7 @@ fn test_replay_skips_applied_ordinary_truncate_before_two_phase_insert() {
     assert_eq!(
         live_rows("t"),
         only_gx_row,
-        "TRA-5: the replayed ordinary TRUNCATE was already applied and must be skipped; \
+        "the replayed ordinary TRUNCATE was already applied and must be skipped; \
          applying it again wipes g_x's row, and g_x's skipped COMMIT PREPARED does not restore it"
     );
     assert_eq!(
@@ -1872,12 +1872,12 @@ fn test_replay_skips_applied_ordinary_truncate_before_two_phase_insert() {
 }
 
 // ============================================================================
-//  (Mock): Retrying an interrupted backfill into a SHARED destination fails closed
+// (Mock): Retrying an interrupted backfill into a SHARED destination fails closed
 // ============================================================================
 
 #[test]
 fn test_shared_destination_interrupted_backfill_retry_fails_closed() {
-    let tmp = TempDir::new("tra6_shared");
+    let tmp = TempDir::new("tdb_shared");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
     let ck_path = tmp.0.join("slot_shared.pgcd");
@@ -1893,7 +1893,7 @@ fn test_shared_destination_interrupted_backfill_retry_fails_closed() {
         r.insert("_peerdb_synced_at".to_string(), JsonValue::String(String::new()));
         r
     };
-    sink.insert_rows("events", vec![seed(1, "p1"), seed(2, "p2_partial")], "tra6-shared-seed")
+    sink.insert_rows("events", vec![seed(1, "p1"), seed(2, "p2_partial")], "tdb-shared-seed")
         .unwrap();
 
     let meta = |tbl: &str, done: bool| trajectdb::streaming::pg_cdc::PgMirroredTableMeta {
@@ -2015,9 +2015,9 @@ fn test_shared_destination_interrupted_backfill_retry_fails_closed() {
 
     assert!(
         finished_in_time,
-        "TRA-6: retrying an interrupted shared-destination backfill must fail fast instead of retrying or streaming"
+        "retrying an interrupted shared-destination backfill must fail fast instead of retrying or streaming"
     );
-    let err = res.expect_err("TRA-6: shared-destination backfill retry must return Err");
+    let err = res.expect_err("shared-destination backfill retry must return Err");
     let msg = err.to_string();
     assert!(
         matches!(err, DbError::InvalidArgument(_))
@@ -2029,7 +2029,7 @@ fn test_shared_destination_interrupted_backfill_retry_fails_closed() {
     assert_eq!(
         runner.metrics().reconnects_total.load(Ordering::Relaxed),
         0,
-        "TRA-6: the refusal must not loop behind reconnects"
+        "the refusal must not loop behind reconnects"
     );
     // The sibling's rows were not truncated away, and nothing was copied over them.
     let rows = db
@@ -2052,7 +2052,7 @@ fn test_shared_destination_interrupted_backfill_retry_fails_closed() {
 /// Scripted PostgreSQL for the shared-destination tests: two route-overridden sources
 /// `public.ev_p1` / `public.ev_p2` with columns `(id int8 PK, val text)`, an empty `COPY`, and a
 /// `START_REPLICATION` that closes the stream after 300 ms.
-fn spawn_tra6_shared_destination_mock(stop: Arc<AtomicBool>) -> (u16, thread::JoinHandle<()>) {
+fn spawn_backfill_shared_destination_mock(stop: Arc<AtomicBool>) -> (u16, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
@@ -2125,13 +2125,13 @@ fn spawn_tra6_shared_destination_mock(stop: Arc<AtomicBool>) -> (u16, thread::Jo
 }
 
 // ============================================================================
-//  (Mock): A shared-destination source pruned on one warm restart and re-added on a later
+// (Mock): A shared-destination source pruned on one warm restart and re-added on a later
 //               one fails closed instead of being re-copied without a truncate
 // ============================================================================
 
 #[test]
 fn test_shared_destination_source_pruned_then_readded_fails_closed() {
-    let tmp = TempDir::new("tra6_shared_readd");
+    let tmp = TempDir::new("tdb_shared_readd");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
     let ck_path = tmp.0.join("slot_shared.pgcd");
@@ -2149,7 +2149,7 @@ fn test_shared_destination_source_pruned_then_readded_fails_closed() {
         r.insert("_peerdb_synced_at".to_string(), JsonValue::String(String::new()));
         r
     };
-    sink.insert_rows("events", vec![seed(1, "p1"), seed(2, "p2_deleted_in_pg")], "tra6-readd-seed")
+    sink.insert_rows("events", vec![seed(1, "p1"), seed(2, "p2_deleted_in_pg")], "tdb-readd-seed")
         .unwrap();
 
     let meta = |tbl: &str| trajectdb::streaming::pg_cdc::PgMirroredTableMeta {
@@ -2176,7 +2176,7 @@ fn test_shared_destination_source_pruned_then_readded_fails_closed() {
     init_ck.save(&ck_path, None, None).unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
-    let (port, srv) = spawn_tra6_shared_destination_mock(Arc::clone(&stop));
+    let (port, srv) = spawn_backfill_shared_destination_mock(Arc::clone(&stop));
     let make_cfg = |tables: &[&str]| -> PgMirrorConfig {
         let mut cfg = make_mock_cfg(port, "slot_shared", ck_path.clone());
         cfg.pgoutput_two_phase = false;
@@ -2194,7 +2194,7 @@ fn test_shared_destination_source_pruned_then_readded_fails_closed() {
     let res1 = runner1.run_single_session(&AtomicBool::new(false));
     assert!(
         !matches!(res1, Err(DbError::InvalidArgument(_))),
-        "TRA-6: the restart that drops ev_p2 must keep mirroring ev_p1, got {res1:?}"
+        "the restart that drops ev_p2 must keep mirroring ev_p1, got {res1:?}"
     );
     let ck_mid = PgMirrorCheckpoint::load(&ck_path, None, None).unwrap().unwrap();
     assert!(ck_mid.tables.contains_key("public.ev_p1"));
@@ -2205,7 +2205,7 @@ fn test_shared_destination_source_pruned_then_readded_fails_closed() {
     assert_eq!(
         ck_mid.pub_membership_ids.get("public.ev_p2").map(String::as_str),
         Some("__pruned_shared__:events"),
-        "TRA-6: a pruned source of a shared destination must keep a token naming that destination"
+        "a pruned source of a shared destination must keep a token naming that destination"
     );
 
     // Restart 2: ev_p2 is back in --tables. Its re-copy cannot truncate `events` (ev_p1 shares it)
@@ -2233,9 +2233,9 @@ fn test_shared_destination_source_pruned_then_readded_fails_closed() {
 
     assert!(
         finished_in_time,
-        "TRA-6: re-adding a pruned shared-destination source must fail fast instead of re-copying and streaming"
+        "re-adding a pruned shared-destination source must fail fast instead of re-copying and streaming"
     );
-    let err = res2.expect_err("TRA-6: re-adding a pruned shared-destination source must return Err");
+    let err = res2.expect_err("re-adding a pruned shared-destination source must return Err");
     let msg = err.to_string();
     assert!(
         matches!(err, DbError::InvalidArgument(_))
@@ -2247,7 +2247,7 @@ fn test_shared_destination_source_pruned_then_readded_fails_closed() {
     assert_eq!(
         runner2.metrics().reconnects_total.load(Ordering::Relaxed),
         0,
-        "TRA-6: the refusal must not loop behind reconnects"
+        "the refusal must not loop behind reconnects"
     );
     // Nothing was truncated or copied: the refusal ran before the sink was touched.
     let rows = db
@@ -2683,20 +2683,20 @@ impl Drop for CuttableProxy {
 }
 
 // ============================================================================
-//  CHECK 3: Live PostgreSQL 17 2PC — 3 GIDs × 2 Tables Across Graceful,
+// CHECK 3: Live PostgreSQL 17 2PC — 3 GIDs × 2 Tables Across Graceful,
 // Network Cut, and Hard Restart with Ordinary Commits Advancing WAL In Between
 // ============================================================================
 
 #[test]
 fn test_live_postgres_2pc_three_gids_two_tables_all_restarts() {
-    let pg = LivePgInstance::start("tra5_live_pg");
+    let pg = LivePgInstance::start("tdb_live_pg");
     pg.psql(
         "CREATE TABLE t1 (id int primary key, tag text); \
          CREATE TABLE t2 (id int primary key, tag text); \
          CREATE PUBLICATION p_2pc FOR TABLE t1, t2;",
     );
 
-    let tmp = TempDir::new("tra5_live_tdb");
+    let tmp = TempDir::new("tdb_live_tdb");
     let db_dir = tmp.0.join("db");
     let ck_path = tmp.0.join("slot_live_2pc.pgcd");
     let proxy = CuttableProxy::start(pg.port);
@@ -2833,20 +2833,20 @@ fn test_live_postgres_2pc_three_gids_two_tables_all_restarts() {
     };
     let mut child3 = Command::new(&exe)
         .args(["--exact", &exact3, "--nocapture"])
-        .env("TRA5_WORKER_PG_PORT", pg.port.to_string())
-        .env("TRA5_WORKER_DB_DIR", db_dir.to_str().unwrap())
-        .env("TRA5_WORKER_CK_PATH", ck_path.to_str().unwrap())
-        .env("TRA5_WORKER_SLOT", "slot_live_2pc")
-        .env("TRA5_WORKER_PUB", "p_2pc")
-        .env("TRA5_WORKER_PROTO", proto.to_string())
-        .env("TRA5_WORKER_STREAMING", "0")
-        .env("TRA5_WORKER_READY_FILE", ready_file_3.to_str().unwrap())
-        .env("TRA5_WORKER_MIN_PREPARED", "3")
-        .env("TRA5_WORKER_MIN_INSERTED", "1")
+        .env("TWO_PHASE_WORKER_PG_PORT", pg.port.to_string())
+        .env("TWO_PHASE_WORKER_DB_DIR", db_dir.to_str().unwrap())
+        .env("TWO_PHASE_WORKER_CK_PATH", ck_path.to_str().unwrap())
+        .env("TWO_PHASE_WORKER_SLOT", "slot_live_2pc")
+        .env("TWO_PHASE_WORKER_PUB", "p_2pc")
+        .env("TWO_PHASE_WORKER_PROTO", proto.to_string())
+        .env("TWO_PHASE_WORKER_STREAMING", "0")
+        .env("TWO_PHASE_WORKER_READY_FILE", ready_file_3.to_str().unwrap())
+        .env("TWO_PHASE_WORKER_MIN_PREPARED", "3")
+        .env("TWO_PHASE_WORKER_MIN_INSERTED", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn TRA-5 real SIGKILL child for 3-gid 2-table test");
+        .expect("spawn real SIGKILL child for 3-gid 2-table test");
     // Advance WAL with another ordinary commit while the child process holds all 3 prepared gids!
     pg.psql("INSERT INTO t1 VALUES (3, 'ord_3');");
     let dl = Instant::now() + Duration::from_secs(20);
@@ -2937,42 +2937,42 @@ fn test_live_postgres_2pc_three_gids_two_tables_all_restarts() {
 }
 
 /// Child-process worker entrypoint for the real OS `kill -9` (`SIGKILL`) test.
-/// No-op when `TRA5_WORKER_PG_PORT` is unset so normal test runs return immediately.
+/// No-op when `TWO_PHASE_WORKER_PG_PORT` is unset so normal test runs return immediately.
 #[test]
 fn test_two_phase_sigkill_worker_helper() {
-    let Ok(port_str) = std::env::var("TRA5_WORKER_PG_PORT") else {
+    let Ok(port_str) = std::env::var("TWO_PHASE_WORKER_PG_PORT") else {
         return;
     };
-    let port: u16 = port_str.parse().expect("valid TRA5_WORKER_PG_PORT");
-    let db_dir = PathBuf::from(std::env::var("TRA5_WORKER_DB_DIR").expect("TRA5_WORKER_DB_DIR"));
-    let ck_path = PathBuf::from(std::env::var("TRA5_WORKER_CK_PATH").expect("TRA5_WORKER_CK_PATH"));
-    let slot = std::env::var("TRA5_WORKER_SLOT").expect("TRA5_WORKER_SLOT");
-    let pub_name = std::env::var("TRA5_WORKER_PUB").expect("TRA5_WORKER_PUB");
-    let proto: u8 = std::env::var("TRA5_WORKER_PROTO")
+    let port: u16 = port_str.parse().expect("valid TWO_PHASE_WORKER_PG_PORT");
+    let db_dir = PathBuf::from(std::env::var("TWO_PHASE_WORKER_DB_DIR").expect("TWO_PHASE_WORKER_DB_DIR"));
+    let ck_path = PathBuf::from(std::env::var("TWO_PHASE_WORKER_CK_PATH").expect("TWO_PHASE_WORKER_CK_PATH"));
+    let slot = std::env::var("TWO_PHASE_WORKER_SLOT").expect("TWO_PHASE_WORKER_SLOT");
+    let pub_name = std::env::var("TWO_PHASE_WORKER_PUB").expect("TWO_PHASE_WORKER_PUB");
+    let proto: u8 = std::env::var("TWO_PHASE_WORKER_PROTO")
         .unwrap_or_else(|_| "4".into())
         .parse()
         .unwrap();
-    let streaming = std::env::var("TRA5_WORKER_STREAMING").as_deref() == Ok("1");
+    let streaming = std::env::var("TWO_PHASE_WORKER_STREAMING").as_deref() == Ok("1");
     let ready_file =
-        PathBuf::from(std::env::var("TRA5_WORKER_READY_FILE").expect("TRA5_WORKER_READY_FILE"));
-    let min_prepared: u64 = std::env::var("TRA5_WORKER_MIN_PREPARED")
+        PathBuf::from(std::env::var("TWO_PHASE_WORKER_READY_FILE").expect("TWO_PHASE_WORKER_READY_FILE"));
+    let min_prepared: u64 = std::env::var("TWO_PHASE_WORKER_MIN_PREPARED")
         .unwrap_or_else(|_| "1".into())
         .parse()
         .unwrap();
-    let min_inserted: u64 = std::env::var("TRA5_WORKER_MIN_INSERTED")
+    let min_inserted: u64 = std::env::var("TWO_PHASE_WORKER_MIN_INSERTED")
         .unwrap_or_else(|_| "0".into())
         .parse()
         .unwrap();
-    let min_committed_2pc: u64 = std::env::var("TRA5_WORKER_MIN_COMMITTED_2PC")
+    let min_committed_2pc: u64 = std::env::var("TWO_PHASE_WORKER_MIN_COMMITTED_2PC")
         .unwrap_or_else(|_| "0".into())
         .parse()
         .unwrap();
-    let min_truncates: u64 = std::env::var("TRA5_WORKER_MIN_TRUNCATES")
+    let min_truncates: u64 = std::env::var("TWO_PHASE_WORKER_MIN_TRUNCATES")
         .unwrap_or_else(|_| "0".into())
         .parse()
         .unwrap();
     // Prepares that must arrive as pgoutput StreamPrepare, not as an ordinary Prepare.
-    let min_stream_prepared: u64 = std::env::var("TRA5_WORKER_MIN_STREAM_PREPARED")
+    let min_stream_prepared: u64 = std::env::var("TWO_PHASE_WORKER_MIN_STREAM_PREPARED")
         .unwrap_or_else(|_| "0".into())
         .parse()
         .unwrap();
@@ -3040,13 +3040,13 @@ fn test_two_phase_sigkill_worker_helper() {
 
 #[test]
 fn test_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() {
-    let pg = LivePgInstance::start("tra5_sigkill_stream");
+    let pg = LivePgInstance::start("tdb_sigkill_stream");
     pg.psql(
         "CREATE TABLE s_t (id int primary key, tag text, pad text); \
          CREATE PUBLICATION p_sp FOR TABLE s_t;",
     );
 
-    let tmp = TempDir::new("tra5_sigkill_tdb");
+    let tmp = TempDir::new("tdb_sigkill_tdb");
     let db_dir = tmp.0.join("db");
     let ck_path = tmp.0.join("slot_sp.pgcd");
     let ready_file = tmp.0.join("worker_ready.txt");
@@ -3060,21 +3060,21 @@ fn test_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() {
     };
     let mut child = Command::new(&exe)
         .args(["--exact", &exact, "--nocapture"])
-        .env("TRA5_WORKER_PG_PORT", pg.port.to_string())
-        .env("TRA5_WORKER_DB_DIR", db_dir.to_str().unwrap())
-        .env("TRA5_WORKER_CK_PATH", ck_path.to_str().unwrap())
-        .env("TRA5_WORKER_SLOT", "slot_sp")
-        .env("TRA5_WORKER_PUB", "p_sp")
-        .env("TRA5_WORKER_PROTO", proto.to_string())
-        .env("TRA5_WORKER_STREAMING", "1")
-        .env("TRA5_WORKER_READY_FILE", ready_file.to_str().unwrap())
-        .env("TRA5_WORKER_MIN_PREPARED", "2")
-        .env("TRA5_WORKER_MIN_STREAM_PREPARED", "1")
-        .env("TRA5_WORKER_MIN_INSERTED", "2")
+        .env("TWO_PHASE_WORKER_PG_PORT", pg.port.to_string())
+        .env("TWO_PHASE_WORKER_DB_DIR", db_dir.to_str().unwrap())
+        .env("TWO_PHASE_WORKER_CK_PATH", ck_path.to_str().unwrap())
+        .env("TWO_PHASE_WORKER_SLOT", "slot_sp")
+        .env("TWO_PHASE_WORKER_PUB", "p_sp")
+        .env("TWO_PHASE_WORKER_PROTO", proto.to_string())
+        .env("TWO_PHASE_WORKER_STREAMING", "1")
+        .env("TWO_PHASE_WORKER_READY_FILE", ready_file.to_str().unwrap())
+        .env("TWO_PHASE_WORKER_MIN_PREPARED", "2")
+        .env("TWO_PHASE_WORKER_MIN_STREAM_PREPARED", "1")
+        .env("TWO_PHASE_WORKER_MIN_INSERTED", "2")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn TRA-5 real child process");
+        .expect("spawn real child process");
 
     // Wait until slot is created with two_phase = t!
     let slot_dl = Instant::now() + Duration::from_secs(15);
@@ -3099,7 +3099,7 @@ fn test_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() {
         if let Some(&prev) = samples.last() {
             assert!(
                 lsn >= prev,
-                "TRA-5: pg_replication_slots.confirmed_flush_lsn REGRESSED from {prev:#x} to {lsn:#x}!"
+                "pg_replication_slots.confirmed_flush_lsn REGRESSED from {prev:#x} to {lsn:#x}!"
             );
         }
         samples.push(lsn);
@@ -3219,7 +3219,7 @@ fn test_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() {
             let _ = child.kill();
             let result = child.wait_with_output().unwrap();
             panic!(
-                "TRA-5 child worker did not observe 2 prepares (1 via StreamPrepare) + 2 ordinary inserts: {}",
+                "child worker did not observe 2 prepares (1 via StreamPrepare) + 2 ordinary inserts: {}",
                 String::from_utf8_lossy(&result.stderr)
             );
         }
@@ -3247,11 +3247,11 @@ fn test_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() {
         .unwrap_or(0);
     assert!(
         stream_txns >= 1,
-        "TRA-5 StreamPrepare must trigger actual PostgreSQL streaming (pg_stat_replication_slots.stream_txns >= 1, got {stream_txns})"
+        "StreamPrepare must trigger actual PostgreSQL streaming (pg_stat_replication_slots.stream_txns >= 1, got {stream_txns})"
     );
 
     // 3. REAL OS SIGKILL (`kill -9`) between PREPARE / STREAM PREPARE and COMMIT PREPARED!
-    child.kill().expect("send SIGKILL to TRA-5 worker child");
+    child.kill().expect("send SIGKILL to worker child");
     let status = child.wait().expect("wait for SIGKILLed child");
     assert!(
         !status.success(),
@@ -3330,7 +3330,7 @@ fn test_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() {
         .unwrap();
     assert_eq!(
         total_cnt, 203,
-        "TRA-5 real SIGKILL + StreamPrepare: expected 203 rows (2 ord + 1 normal 2PC + 200 stream 2PC)"
+        "real SIGKILL + StreamPrepare: expected 203 rows (2 ord + 1 normal 2PC + 200 stream 2PC)"
     );
     let norm_row = db2
         .query("SELECT tag FROM s_t FINAL WHERE id = 10")
@@ -3347,7 +3347,7 @@ fn test_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() {
     assert_eq!(parity.len(), 1);
     assert!(parity[0].matched, "parity mismatch: {parity:?}");
     eprintln!(
-        "[tra5] real SIGKILL + StreamPrepare (stream_txns={stream_txns}) + commit-PREPARE adjacency verified: {} monotonic flush_lsn samples, 203/203 rows",
+        "[2pc] real SIGKILL + StreamPrepare (stream_txns={stream_txns}) + commit-PREPARE adjacency verified: {} monotonic flush_lsn samples, 203/203 rows",
         lsn_samples.len()
     );
 
@@ -3402,7 +3402,7 @@ fn test_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() {
 
 #[test]
 fn test_2pc_replay_consistency_with_truncate_and_hold_carry() {
-    let pg = LivePgInstance::start("tra5_replay_consistency");
+    let pg = LivePgInstance::start("tdb_replay_consistency");
     pg.psql(
         "CREATE TABLE t_rep (id int primary key, tag text); \
          CREATE TABLE t_aux (id int primary key, v text); \
@@ -3424,24 +3424,24 @@ fn test_2pc_replay_consistency_with_truncate_and_hold_carry() {
     // `test_hold_carry_keeps_checkpoint_below_older_prepare_resolved_first`.
     // =========================================================================
     {
-        let tmp = TempDir::new("tra5_probe1a");
+        let tmp = TempDir::new("tdb_probe1a");
         let db_dir = tmp.0.join("db");
         let ck_path = tmp.0.join("slot_p1a.pgcd");
         let ready_file = tmp.0.join("ready_p1a.txt");
 
         let mut child = Command::new(&exe)
             .args(["--exact", &exact, "--nocapture"])
-            .env("TRA5_WORKER_PG_PORT", pg.port.to_string())
-            .env("TRA5_WORKER_DB_DIR", db_dir.to_str().unwrap())
-            .env("TRA5_WORKER_CK_PATH", ck_path.to_str().unwrap())
-            .env("TRA5_WORKER_SLOT", "slot_p1a")
-            .env("TRA5_WORKER_PUB", "p_rep")
-            .env("TRA5_WORKER_PROTO", proto.to_string())
-            .env("TRA5_WORKER_STREAMING", "1")
-            .env("TRA5_WORKER_READY_FILE", ready_file.to_str().unwrap())
-            .env("TRA5_WORKER_MIN_PREPARED", "2")
-            .env("TRA5_WORKER_MIN_COMMITTED_2PC", "1")
-            .env("TRA5_WORKER_MIN_TRUNCATES", "1")
+            .env("TWO_PHASE_WORKER_PG_PORT", pg.port.to_string())
+            .env("TWO_PHASE_WORKER_DB_DIR", db_dir.to_str().unwrap())
+            .env("TWO_PHASE_WORKER_CK_PATH", ck_path.to_str().unwrap())
+            .env("TWO_PHASE_WORKER_SLOT", "slot_p1a")
+            .env("TWO_PHASE_WORKER_PUB", "p_rep")
+            .env("TWO_PHASE_WORKER_PROTO", proto.to_string())
+            .env("TWO_PHASE_WORKER_STREAMING", "1")
+            .env("TWO_PHASE_WORKER_READY_FILE", ready_file.to_str().unwrap())
+            .env("TWO_PHASE_WORKER_MIN_PREPARED", "2")
+            .env("TWO_PHASE_WORKER_MIN_COMMITTED_2PC", "1")
+            .env("TWO_PHASE_WORKER_MIN_TRUNCATES", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -3547,25 +3547,25 @@ fn test_2pc_replay_consistency_with_truncate_and_hold_carry() {
     // =========================================================================
     {
         pg.psql("TRUNCATE TABLE t_rep, t_aux; INSERT INTO t_rep VALUES (1, 'seed');");
-        let tmp = TempDir::new("tra5_probe1b_two_tbl");
+        let tmp = TempDir::new("tdb_probe1b_two_tbl");
         let db_dir = tmp.0.join("db");
         let ck_path = tmp.0.join("slot_p1b2.pgcd");
         let ready_file = tmp.0.join("ready_p1b2.txt");
 
         let mut child = Command::new(&exe)
             .args(["--exact", &exact, "--nocapture"])
-            .env("TRA5_WORKER_PG_PORT", pg.port.to_string())
-            .env("TRA5_WORKER_DB_DIR", db_dir.to_str().unwrap())
-            .env("TRA5_WORKER_CK_PATH", ck_path.to_str().unwrap())
-            .env("TRA5_WORKER_SLOT", "slot_p1b2")
-            .env("TRA5_WORKER_PUB", "p_rep")
-            .env("TRA5_WORKER_PROTO", proto.to_string())
-            .env("TRA5_WORKER_STREAMING", "1")
-            .env("TRA5_WORKER_READY_FILE", ready_file.to_str().unwrap())
-            .env("TRA5_WORKER_MIN_PREPARED", "2")
-            .env("TRA5_WORKER_MIN_COMMITTED_2PC", "1")
-            .env("TRA5_WORKER_MIN_TRUNCATES", "1")
-            .env("TRA5_WORKER_MIN_INSERTED", "1")
+            .env("TWO_PHASE_WORKER_PG_PORT", pg.port.to_string())
+            .env("TWO_PHASE_WORKER_DB_DIR", db_dir.to_str().unwrap())
+            .env("TWO_PHASE_WORKER_CK_PATH", ck_path.to_str().unwrap())
+            .env("TWO_PHASE_WORKER_SLOT", "slot_p1b2")
+            .env("TWO_PHASE_WORKER_PUB", "p_rep")
+            .env("TWO_PHASE_WORKER_PROTO", proto.to_string())
+            .env("TWO_PHASE_WORKER_STREAMING", "1")
+            .env("TWO_PHASE_WORKER_READY_FILE", ready_file.to_str().unwrap())
+            .env("TWO_PHASE_WORKER_MIN_PREPARED", "2")
+            .env("TWO_PHASE_WORKER_MIN_COMMITTED_2PC", "1")
+            .env("TWO_PHASE_WORKER_MIN_TRUNCATES", "1")
+            .env("TWO_PHASE_WORKER_MIN_INSERTED", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -3803,14 +3803,14 @@ fn test_stream_prepare_and_stream_commit_missing_buffer_fail_closed() {
 }
 
 // ============================================================================
-//  LIVE POSTGRESQL 17 REPRO (Shipped `trajectdb pg-mirror` Binary):
+// LIVE POSTGRESQL 17 REPRO (Shipped `trajectdb pg-mirror` Binary):
 // Dynamic `ALTER PUBLICATION ADD TABLE` + Warm-Restart `--tables` + `kill -9`
 // Mid-Backfill Resume + External TOAST Hydration + `--verify-parity`
 // ============================================================================
 
 #[test]
 fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
-    let pg = LivePgInstance::start("tra6_live_pg");
+    let pg = LivePgInstance::start("tdb_live_pg");
     let d_rows: i64 = 6000;
     pg.psql("CREATE TABLE a(id int primary key, n int, v text);");
     pg.psql("CREATE TABLE b(id int primary key, n int, v text);");
@@ -3833,7 +3833,7 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
 
     // --- Path 1: Dynamic `ALTER PUBLICATION p_dyn ADD TABLE b` + separate-TX INSERT & TOAST UPDATE ---
     {
-        let tmp = TempDir::new("tra6_dyn");
+        let tmp = TempDir::new("tdb_dyn");
         let data_dir = tmp.0.join("data");
         let ck_dyn = tmp.0.join("s_dyn.pgcd");
         let mport = free_port();
@@ -3914,7 +3914,7 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
         let verr = String::from_utf8_lossy(&verify.stderr);
         assert!(
             verify.status.success(),
-            "TRA-6 dynamic --verify-parity must exit 0; stdout={vout} stderr={verr}"
+            "dynamic --verify-parity must exit 0; stdout={vout} stderr={verr}"
         );
 
         let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
@@ -3924,7 +3924,7 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
         assert_eq!(
             row7.rows,
             vec![vec![JsonValue::Int(1), JsonValue::Int(5000)]],
-            "TRA-6 dynamic path: id=7 must have n=1 and full 5000B TOAST column v"
+            "dynamic path: id=7 must have n=1 and full 5000B TOAST column v"
         );
         let cnt_b = db
             .query("SELECT count() FROM b FINAL WHERE _peerdb_is_deleted = 0")
@@ -3935,7 +3935,7 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
     // --- Path 2: Warm-restart adding `public.c` via `--tables`, including pre-copy TOAST
     //     UPDATE + DELETE alignment check (verdict check #5) + genuine mid-copy `kill -9` on `d` ---
     {
-        let tmp = TempDir::new("tra6_rst");
+        let tmp = TempDir::new("tdb_rst");
         let data_dir = tmp.0.join("data");
         let ck_path = tmp.0.join("s_rst.pgcd");
         let mport1 = free_port();
@@ -4042,7 +4042,7 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
             .expect("run --verify-parity (warm restart)");
         assert!(
             verify2.status.success(),
-            "TRA-6 warm-restart --verify-parity must exit 0: {}",
+            "warm-restart --verify-parity must exit 0: {}",
             String::from_utf8_lossy(&verify2.stderr)
         );
         {
@@ -4053,14 +4053,14 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
             assert_eq!(
                 row7.rows,
                 vec![vec![JsonValue::Int(1), JsonValue::Int(5000)]],
-                "TRA-6 warm-restart path: c id=7 must have n=1 and length(v)=5000"
+                "warm-restart path: c id=7 must have n=1 and length(v)=5000"
             );
             let row9 = db
                 .query("SELECT id FROM c FINAL WHERE id = 9 AND _peerdb_is_deleted = 0")
                 .unwrap();
             assert!(
                 row9.rows.is_empty(),
-                "TRA-6 alignment check #5: pre-copy deleted id=9 must remain absent"
+                "alignment check #5: pre-copy deleted id=9 must remain absent"
             );
             let cnt_c = db
                 .query("SELECT count() FROM c FINAL WHERE _peerdb_is_deleted = 0")
@@ -4129,7 +4129,7 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
             .expect("checkpoint must contain public.d entry after mid-copy kill -9");
         assert!(
             !dm.snapshot_completed,
-            "TRA-6 genuine mid-copy kill -9: expected public.d snapshot_completed=false (no forging!), saw_partial_batch={saw_partial_batch}"
+            "genuine mid-copy kill -9: expected public.d snapshot_completed=false (no forging!), saw_partial_batch={saw_partial_batch}"
         );
         {
             let db_mid = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
@@ -4141,9 +4141,9 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
                 .unwrap();
             assert!(
                 raw_cnt > 0 && raw_cnt < d_rows,
-                "TRA-6 genuine mid-copy kill -9: expected 0 < non-FINAL count(d) < {d_rows}, got {raw_cnt}"
+                "genuine mid-copy kill -9: expected 0 < non-FINAL count(d) < {d_rows}, got {raw_cnt}"
             );
-            eprintln!("[tra6] genuine mid-copy kill -9 verified: snapshot_completed=false, partial non-FINAL count(d)={raw_cnt}/{d_rows}");
+            eprintln!("[backfill] genuine mid-copy kill -9 verified: snapshot_completed=false, partial non-FINAL count(d)={raw_cnt}/{d_rows}");
         }
 
         // Between kill -9 and restart, DELETE one already-copied row (id=1) and re-key another
@@ -4212,7 +4212,7 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
             .expect("run --verify-parity (post-kill9)");
         assert!(
             verify4.status.success(),
-            "TRA-6 post-kill9 --verify-parity must exit 0: stdout={} stderr={}",
+            "post-kill9 --verify-parity must exit 0: stdout={} stderr={}",
             String::from_utf8_lossy(&verify4.stdout),
             String::from_utf8_lossy(&verify4.stderr)
         );
@@ -4251,7 +4251,7 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
              INSERT INTO a4 VALUES (1, 0); \
              CREATE PUBLICATION p_drop FOR TABLE a4;",
         );
-        let tmp4 = TempDir::new("tra6_drop_before_decode");
+        let tmp4 = TempDir::new("tdb_drop_before_decode");
         let data_dir4 = tmp4.0.join("data");
         let ck_path4 = tmp4.0.join("s_drop.pgcd");
         let mport = free_port();
@@ -4327,15 +4327,15 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let st = status.unwrap_or_else(|| {
-            panic!("TRA-6 drop-before-decode MUST exit fatally instead of looping! stdout={stdout} stderr={stderr}")
+            panic!("drop-before-decode MUST exit fatally instead of looping! stdout={stdout} stderr={stderr}")
         });
         assert!(
             !st.success(),
-            "TRA-6 drop-before-decode must exit non-zero, got {st}; stderr={stderr}"
+            "drop-before-decode must exit non-zero, got {st}; stderr={stderr}"
         );
         assert!(
             stderr.contains("public.e") || stdout.contains("public.e"),
-            "TRA-6 fatal error must name public.e; stdout={stdout} stderr={stderr}"
+            "fatal error must name public.e; stdout={stdout} stderr={stderr}"
         );
     }
 }
@@ -4346,7 +4346,7 @@ fn test_live_postgres_added_tables_backfill_toast_and_kill9_recovery() {
 
 #[test]
 fn test_exact_bm25_and_matches_275k_cap_truncation_multimsg_and_50k_hits() {
-    let tmp = TempDir::new("tra11_275k");
+    let tmp = TempDir::new("tdb_275k");
     let mut cfg = DbConfig::new(tmp.0.join("db"));
     cfg.auto_sketch_embeddings = false;
     let db = TrajectDb::open(cfg).unwrap();
@@ -4628,7 +4628,7 @@ fn test_exact_bm25_and_matches_275k_cap_truncation_multimsg_and_50k_hits() {
                 .collect();
             assert_eq!(
                 got_ids, exp_ids,
-                "TRA-11 BM25 top-{k} mismatch for term '{term}' (tidx={tidx}): got {} rows, exp {} rows",
+                "BM25 top-{k} mismatch for term '{term}' (tidx={tidx}): got {} rows, exp {} rows",
                 got_ids.len(),
                 exp_ids.len()
             );
@@ -4637,7 +4637,7 @@ fn test_exact_bm25_and_matches_275k_cap_truncation_multimsg_and_50k_hits() {
                 let got_score = row[1].as_f64().unwrap();
                 assert!(
                     (got_score - exp.3).abs() < 1e-9,
-                    "TRA-11 BM25 score mismatch for '{term}': got {got_score}, exp {}",
+                    "BM25 score mismatch for '{term}': got {got_score}, exp {}",
                     exp.3
                 );
             }
@@ -4658,13 +4658,13 @@ fn test_exact_bm25_and_matches_275k_cap_truncation_multimsg_and_50k_hits() {
         assert_eq!(
             got_set.len(),
             exp_set.len(),
-            "TRA-11 WHERE MATCHES count mismatch for '{term}' (tidx={tidx}): got {}, exp {}",
+            "WHERE MATCHES count mismatch for '{term}' (tidx={tidx}): got {}, exp {}",
             got_set.len(),
             exp_set.len()
         );
         assert_eq!(
             got_set, exp_set,
-            "TRA-11 WHERE MATCHES set mismatch for '{term}' (tidx={tidx})"
+            "WHERE MATCHES set mismatch for '{term}' (tidx={tidx})"
         );
     }
 

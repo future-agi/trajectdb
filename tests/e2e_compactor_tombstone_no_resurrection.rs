@@ -1,4 +1,4 @@
-//! `Standalone E2E tests (only APIs & CLI flags that predate the fix) proving
+//! Standalone E2E tests (only APIs & CLI flags that predate the fix) proving
 //! `StatelessCompactor::compact_once` NEVER drops a winning LWW tombstone while ANY segment
 //! outside `selected` remains in the manifest (another time bucket, a large segment
 //! `>= target_segment_rows`, or a pinned segment), and NEVER drops RLS-stamped tombstones or live
@@ -6,7 +6,7 @@
 //! - Test A: Old (>7 days behind newest segment) tombstone in Bucket 2 with uncompacted live v1 in
 //!   Bucket 1 (Round 1 keeps v3 tombstone + keep1/keep2; Round 2 full compaction purges tombstone
 //!   cleanly while retaining keep1/keep2/newer_8d).
-//! - Test A-RLS: RLS-stamped (`__trajectdb_rls_scope="project_id=proj_tra38"`) variant of Test A
+//! - Test A-RLS: RLS-stamped (`__trajectdb_rls_scope="project_id=proj_tdb"`) variant of Test A
 //!   verifying Round 1 keeps v3 tombstone + keep1/keep2 and Round 2 full compaction purges v3
 //!   tombstone cleanly while retaining keep1/keep2/newer_8d.
 //! - Test B: Large unselected segment (`row_count >= target_segment_rows`) holding live v1 alongside
@@ -198,7 +198,7 @@ fn mk_lww_span(
     del: bool,
 ) -> Span {
     let mut attrs = BTreeMap::new();
-    attrs.insert("project_id".into(), JsonValue::String("proj_tra38".into()));
+    attrs.insert("project_id".into(), JsonValue::String("proj_tdb".into()));
     attrs.insert("_version".into(), JsonValue::Int(ver as i64));
     if del {
         attrs.insert("is_deleted".into(), JsonValue::Bool(true));
@@ -305,7 +305,7 @@ fn assert_victim_highest_version_deleted_or_absent(
 }
 
 fn run_test_a_layout(rls_scope: Option<&str>, suffix: &str) {
-    let tmp = DirGuard::new(&format!("tra38_test_a_{suffix}"));
+    let tmp = DirGuard::new(&format!("tdb_test_a_{suffix}"));
     let obj_dir = tmp.0.join("obj");
     let seg_dir = tmp.0.join("segs");
     let scratch_dir = tmp.0.join("scratch");
@@ -313,7 +313,7 @@ fn run_test_a_layout(rls_scope: Option<&str>, suffix: &str) {
     fs::create_dir_all(&scratch_dir).unwrap();
 
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
-    let prefix = format!("trajectdb/tra38_a_{suffix}");
+    let prefix = format!("trajectdb/tdb_a_{suffix}");
     let catalog = ManifestCatalog::new(store.clone(), &prefix);
     let hour_ns: u64 = 3_600_000_000_000;
     let base_ns = 1_780_300_000_000_000_000u64;
@@ -392,7 +392,7 @@ fn run_test_a_layout(rls_scope: Option<&str>, suffix: &str) {
     );
 
     let mut compactor = StatelessCompactor::new(
-        format!("worker-tra38-a-{suffix}"),
+        format!("worker-tdb-a-{suffix}"),
         store.clone(),
         &prefix,
         &scratch_dir,
@@ -463,12 +463,12 @@ fn test_a_old_tombstone_beyond_7d_ttl_retained_across_buckets() {
 
 #[test]
 fn test_a_rls_stamped_tombstone_and_live_spans_survive_compaction() {
-    run_test_a_layout(Some("project_id=proj_tra38"), "rls");
+    run_test_a_layout(Some("project_id=proj_tdb"), "rls");
 }
 
 #[test]
 fn test_b_large_unselected_segment_never_resurrects_deleted_span() {
-    let tmp = DirGuard::new("tra38_test_b");
+    let tmp = DirGuard::new("tdb_test_b");
     let obj_dir = tmp.0.join("obj");
     let seg_dir = tmp.0.join("segs");
     let scratch_dir = tmp.0.join("scratch");
@@ -476,7 +476,7 @@ fn test_b_large_unselected_segment_never_resurrects_deleted_span() {
     fs::create_dir_all(&scratch_dir).unwrap();
 
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
-    let prefix = "trajectdb/tra38_b";
+    let prefix = "trajectdb/tdb_b";
     let catalog = ManifestCatalog::new(store.clone(), prefix);
     let hour_ns: u64 = 3_600_000_000_000;
     let base_ns = 1_780_300_000_000_000_000u64;
@@ -521,7 +521,7 @@ fn test_b_large_unselected_segment_never_resurrects_deleted_span() {
     );
 
     let mut compactor =
-        StatelessCompactor::new("worker-tra38-b", store.clone(), prefix, &scratch_dir, None)
+        StatelessCompactor::new("worker-tdb-b", store.clone(), prefix, &scratch_dir, None)
             .unwrap();
     compactor.target_segment_rows = 2;
     let rep = compactor.compact_once(4, 100_000).unwrap();
@@ -552,7 +552,7 @@ fn test_b_large_unselected_segment_never_resurrects_deleted_span() {
 #[test]
 fn test_c_e2e_object_store_primary_30d_old_deleted_span_stays_deleted_after_compaction_and_restart()
 {
-    let tmp = DirGuard::new("tra38_test_c");
+    let tmp = DirGuard::new("tdb_test_c");
     let obj_dir = tmp.0.join("obj");
     let db_dir = tmp.0.join("db");
     let scratch_dir = tmp.0.join("scratch");
@@ -560,7 +560,7 @@ fn test_c_e2e_object_store_primary_30d_old_deleted_span_stays_deleted_after_comp
     fs::create_dir_all(&scratch_dir).unwrap();
 
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
-    let prefix = "trajectdb/tra38_e2e";
+    let prefix = "trajectdb/tdb_e2e";
 
     let now_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -624,7 +624,7 @@ fn test_c_e2e_object_store_primary_30d_old_deleted_span_stays_deleted_after_comp
 
     // Run StatelessCompactor::compact_once + GC
     let compactor =
-        StatelessCompactor::new("worker-tra38-e2e", store.clone(), prefix, &scratch_dir, None)
+        StatelessCompactor::new("worker-tdb-e2e", store.clone(), prefix, &scratch_dir, None)
             .unwrap();
     let rep = compactor.compact_once(4, 100_000).unwrap();
     assert!(rep.committed, "compactor must compact the 2 small segments in old_ns+2h bucket");
@@ -679,22 +679,22 @@ fn test_d_shipped_serve_and_cli_compactor_superuser_and_rls() {
 
     for use_rls in [false, true] {
         let mode = if use_rls { "rls" } else { "superuser" };
-        let tmp = DirGuard::new(&format!("tra38_cli_{mode}"));
+        let tmp = DirGuard::new(&format!("tdb_cli_{mode}"));
         let obj_dir = tmp.0.join("obj");
         let data_dir1 = tmp.0.join("data1");
         let data_dir2 = tmp.0.join("data2");
         let keys_file = tmp.0.join("keys.txt");
         fs::create_dir_all(&obj_dir).unwrap();
 
-        let admin_key = "tra38_admin_key";
-        let writer_key = "tra38_writer_key";
+        let admin_key = "tdb_admin_key";
+        let writer_key = "tdb_writer_key";
         fs::write(
             &keys_file,
             format!("admin:{admin_key}\nwriter:{writer_key}\n"),
         )
         .unwrap();
 
-        let prefix = format!("tra38_cli_{mode}");
+        let prefix = format!("tdb_cli_{mode}");
         let obj_uri = format!("file://{}", obj_dir.display());
         let port1 = free_port();
         let addr1 = format!("127.0.0.1:{port1}");
@@ -745,7 +745,7 @@ fn test_d_shipped_serve_and_cli_compactor_superuser_and_rls() {
             m.insert(
                 "query".into(),
                 JsonValue::String(
-                    "CREATE POLICY p_tra38 ON spans FOR writer USING (project_id = 'proj_tra38')"
+                    "CREATE POLICY p_tdb ON spans FOR writer USING (project_id = 'proj_tdb')"
                         .into(),
                 ),
             );
@@ -778,7 +778,7 @@ fn test_d_shipped_serve_and_cli_compactor_superuser_and_rls() {
                 ""
             };
             let body = format!(
-                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid_hex}","spanId":"{sid_hex}","name":"{name}","startTimeUnixNano":"{start_ns}","endTimeUnixNano":"{}","attributes":[{{"key":"project_id","value":{{"stringValue":"proj_tra38"}}}},{{"key":"_version","value":{{"intValue":"{ver}"}}}}{del_attr}]}}]}}]}}]}}"#,
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid_hex}","spanId":"{sid_hex}","name":"{name}","startTimeUnixNano":"{start_ns}","endTimeUnixNano":"{}","attributes":[{{"key":"project_id","value":{{"stringValue":"proj_tdb"}}}},{{"key":"_version","value":{{"intValue":"{ver}"}}}}{del_attr}]}}]}}]}}]}}"#,
                 start_ns + 1_000
             );
             let (st, resp) = http_req(
@@ -814,14 +814,14 @@ fn test_d_shipped_serve_and_cli_compactor_superuser_and_rls() {
         let total_before = sql_query_count(&addr1, &writer_auth, "SELECT count() FROM spans");
         assert_eq!(
             total_before, 2,
-            "TRA-38 ({mode}): expected 2 live rows before compaction, got {total_before}"
+            "({mode}): expected 2 live rows before compaction, got {total_before}"
         );
         let victim_before = sql_query_count(
             &addr1,
             &writer_auth,
             &format!("SELECT count() FROM spans WHERE span_id = '{victim_sid_hex}'"),
         );
-        assert_eq!(victim_before, 0, "TRA-38 ({mode}): victim R must be 0 before compaction");
+        assert_eq!(victim_before, 0, "({mode}): victim R must be 0 before compaction");
 
         srv1.stop();
 
@@ -848,7 +848,7 @@ fn test_d_shipped_serve_and_cli_compactor_superuser_and_rls() {
         );
         assert!(
             stdout.contains("merged_segments=2"),
-            "TRA-38 ({mode}): compactor --once MUST actually merge 2 segments; stdout={stdout} stderr={stderr}"
+            "({mode}): compactor --once MUST actually merge 2 segments; stdout={stdout} stderr={stderr}"
         );
 
         // Restart fresh `trajectdb serve` mounting the compacted manifest!
@@ -866,12 +866,12 @@ fn test_d_shipped_serve_and_cli_compactor_superuser_and_rls() {
         );
         assert_eq!(
             victim_after, 0,
-            "TRA-38 ({mode}): deleted 30d-old span R resurrected after CLI compactor + restart!"
+            "({mode}): deleted 30d-old span R resurrected after CLI compactor + restart!"
         );
         let total_after = sql_query_count(&addr2, &writer_auth, "SELECT count() FROM spans");
         assert_eq!(
             total_after, total_before,
-            "TRA-38 ({mode}): live row count changed across compaction! before={total_before}, after={total_after}"
+            "({mode}): live row count changed across compaction! before={total_before}, after={total_after}"
         );
     }
 }

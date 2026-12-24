@@ -990,7 +990,7 @@ fn test_7_automatic_transparent_mv_query_rewrite_rollups_and_freshness_guards() 
     assert_eq!(mv_proj.segments_scanned, 0);
     assert_eq!(mv_proj.rows.len(), 2);
 
-    // 4. Boundary-aligned time-range pushdown hits MV; unaligned time bypasses MV safely!
+    // 4. Boundary-aligned time-range pushdown hits MV; unaligned time circumvention MV safely!
     let q_aligned = format!(
         "SELECT count() AS cnt, sum(cost) AS tc FROM spans \
          WHERE project_id = 'proj_alpha' AND start_time >= {} AND start_time < {}",
@@ -1045,7 +1045,7 @@ fn test_7_automatic_transparent_mv_query_rewrite_rollups_and_freshness_guards() 
             < 1e-6
     );
 
-    // 6. Safety guard: MV created AFTER existing spans WITHOUT POPULATE must NOT hijack queries!
+    // 6. Safety guard: MV created AFTER existing spans WITHOUT POPULATE must NOT unauthorized override queries!
     let unpop_def = MaterializedViewDef::new(
         "mv_unpopulated",
         MvSourceTable::Spans,
@@ -1101,7 +1101,7 @@ fn test_8_fsst_dfa_alp_fastlanes_and_merkle_credit_e2e() {
     use trajectdb::storage::merkle_dag::MerkleDagStore;
 
     // 1. End-to-end DaMoN '26 FSST Symbol-DFA LIKE/ILIKE over core & shredded FSST columns
-    let dir = temp_dir("p8_frontier_innovations");
+    let dir = temp_dir("p8_e2e_innovations");
     let mut cfg = DbConfig::new(&dir);
     cfg.enable_query_cache = false;
     let db = TrajectDb::open(cfg).unwrap();
@@ -1187,10 +1187,10 @@ fn test_8_fsst_dfa_alp_fastlanes_and_merkle_credit_e2e() {
     assert!((asum - expected_sum).abs() < 1e-6);
     assert!(amin > 15.05 && amax >= amin);
 
-    // 3. Frontier #3A: Zero-Decompression MerkleRolloutForest + DAG-Memoized Fleet Search
+    // 3. Production #3A: Zero-Decompression MerkleRolloutForest + DAG-Memoized Fleet Search
     let mdir = temp_dir("p8_merkle_forest");
     let mut merkle = MerkleDagStore::open(&mdir).unwrap();
-    let shared_sys = ChatMessage::new("system", "You are a frontier robotics safety planner with shared prompt schema v9.");
+    let shared_sys = ChatMessage::new("system", "You are a production robotics safety planner with shared prompt schema v9.");
     let shared_usr = ChatMessage::new("user", "Inspect joint torque telemetry and plan safe trajectory.");
     let win_step = ChatMessage::new("assistant", "Tool call: apply_torque_clamp(limit=45.0) -> SAFE_CONVERGED");
     let lose_step = ChatMessage::new("assistant", "Tool call: ignore_torque_warning() -> EMERGENCY_FAULT_99");

@@ -21,7 +21,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra234_{tag}_{}_{}",
+            "trajectdb_e2e_{tag}_{}_{}",
             std::process::id(),
             trajectdb::model::ids::now_unix_nanos()
         ));
@@ -254,7 +254,7 @@ fn test_distributed_two_shards_quantile_exact() {
     let base: u64 = 1_760_000_000_000_000_000;
     for (sid, durs) in [(0u32, [1000u64, 2000]), (1u32, [3000u64, 4000])] {
         let mut cfg = DbConfig::new(dir.0.join(format!("shard_{sid}")));
-        cfg.node_id = format!("tra234-shard-{sid}");
+        cfg.node_id = format!("tdb-shard-{sid}");
         cfg.enable_query_cache = false;
         let db = Arc::new(TrajectDb::open(cfg).unwrap());
         let spans: Vec<Span> = durs
@@ -326,7 +326,7 @@ fn ch_exact_oracle(sorted: &[f64], p: f64) -> f64 {
 }
 
 /// Levels from the acceptance check, as SQL literal text and as the oracle's f64.
-const TRA234_LEVELS: [(&str, f64); 7] = [
+const TDB_LEVELS: [(&str, f64); 7] = [
     ("0", 0.0),
     ("0.01", 0.01),
     ("0.25", 0.25),
@@ -337,7 +337,7 @@ const TRA234_LEVELS: [(&str, f64); 7] = [
 ];
 
 /// Sizes from 1 to 10,000, including both sides of the vectorized exact cap (2,048).
-const TRA234_SIZES: [usize; 8] = [1, 2, 7, 2047, 2048, 2049, 5000, 10_000];
+const TDB_SIZES: [usize; 8] = [1, 2, 7, 2047, 2048, 2049, 5000, 10_000];
 
 fn assert_is_oracle_element(got: &JsonValue, sorted: &[f64], p: f64, what: &str) {
     let g = got
@@ -363,15 +363,15 @@ fn test_property_random_multisets_across_flushed_segments() {
     cfg.enable_query_cache = false;
     let db = TrajectDb::open(cfg).unwrap();
     let mut rng = SplitMix64(0x7A23_4C0D_E5EE_D001);
-    let all_levels = TRA234_LEVELS
+    let all_levels = TDB_LEVELS
         .iter()
         .map(|(s, _)| *s)
         .collect::<Vec<_>>()
         .join(", ");
 
     // 1. Custom tables (row path), each multiset split over up to 4 flushed segments.
-    for &n in &TRA234_SIZES {
-        let table = format!("tra234_prop_{n}");
+    for &n in &TDB_SIZES {
+        let table = format!("tdb_prop_{n}");
         db.query(&format!(
             "CREATE TABLE {table} (id UInt64, x Float64) ENGINE = MergeTree ORDER BY id"
         ))
@@ -402,7 +402,7 @@ fn test_property_random_multisets_across_flushed_segments() {
         let cnt = db.query(&format!("SELECT count() FROM {table}")).unwrap();
         assert_eq!(cnt.rows[0][0].as_i64(), Some(n as i64), "{table}: row count");
 
-        for &(ps, p) in &TRA234_LEVELS {
+        for &(ps, p) in &TDB_LEVELS {
             let r = db
                 .query(&format!(
                     "SELECT quantileExact({ps})(x), quantileExact({ps}, x), \
@@ -432,8 +432,8 @@ fn test_property_random_multisets_across_flushed_segments() {
         let arr = qs.rows[0][0]
             .as_array()
             .unwrap_or_else(|| panic!("{table} quantilesExact: expected an array"));
-        assert_eq!(arr.len(), TRA234_LEVELS.len(), "{table} quantilesExact: one value per level");
-        for (got, &(ps, p)) in arr.iter().zip(TRA234_LEVELS.iter()) {
+        assert_eq!(arr.len(), TDB_LEVELS.len(), "{table} quantilesExact: one value per level");
+        for (got, &(ps, p)) in arr.iter().zip(TDB_LEVELS.iter()) {
             assert_is_oracle_element(got, &sorted, p, &format!("{table} quantilesExact level {ps}"));
         }
     }
@@ -442,8 +442,8 @@ fn test_property_random_multisets_across_flushed_segments() {
     let base: u64 = 1_760_000_000_000_000_000;
     let mut by_model: Vec<(String, Vec<f64>)> = Vec::new();
     let mut chunks: Vec<Vec<Span>> = vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for &n in &TRA234_SIZES {
-        let model = format!("tra234-prop-{n}");
+    for &n in &TDB_SIZES {
+        let model = format!("tdb-prop-{n}");
         let range = (n as u64 / 4).max(1) + 1;
         let mut durs = Vec::with_capacity(n);
         for i in 0..n {
@@ -475,7 +475,7 @@ fn test_property_random_multisets_across_flushed_segments() {
             .cloned()
             .unwrap_or_else(|| panic!("no GROUP BY row for model {model}"))
     };
-    for &(ps, p) in &TRA234_LEVELS {
+    for &(ps, p) in &TDB_LEVELS {
         let r = db
             .query(&format!(
                 "SELECT model, count(), quantileExact({ps})(duration_ns), \
@@ -499,8 +499,8 @@ fn test_property_random_multisets_across_flushed_segments() {
         let arr = row[1]
             .as_array()
             .unwrap_or_else(|| panic!("{model} quantilesExact: expected an array"));
-        assert_eq!(arr.len(), TRA234_LEVELS.len(), "{model} quantilesExact: one value per level");
-        for (got, &(ps, p)) in arr.iter().zip(TRA234_LEVELS.iter()) {
+        assert_eq!(arr.len(), TDB_LEVELS.len(), "{model} quantilesExact: one value per level");
+        for (got, &(ps, p)) in arr.iter().zip(TDB_LEVELS.iter()) {
             assert_is_oracle_element(got, sorted, p, &format!("{model} quantilesExact level {ps}"));
         }
     }

@@ -1,4 +1,4 @@
-//! `Standalone shipped-binary E2E tests covering ClickHouse string/LIKE dialect across:
+//! Standalone shipped-binary E2E tests covering ClickHouse string/LIKE dialect across:
 //! 1. Flushed span planner needle pruning (`name LIKE '%foo\\_bar%'`).
 //! 2. DML (`ALTER TABLE DELETE`, `DELETE FROM`, `UPDATE`, `DELETE FROM spans`) under ClickHouse LIKE.
 //! 3. `CREATE VIEW v AS SELECT 'it\'s' AS s` + `SELECT s FROM v` & `?database=d1` `'x\'database()'`.
@@ -98,7 +98,7 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, desc: &str, mut f: F) {
 #[test]
 fn test_flushed_like_needles_dml_views_database_rewrite_and_cluster() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra21_full");
+    let dir = make_temp_dir("tdb_full");
 
     let s0_addr = format!("127.0.0.1:{}", free_port());
     let s1_addr = format!("127.0.0.1:{}", free_port());

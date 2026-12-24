@@ -1,6 +1,6 @@
 //! End-to-end wire protocol hardening tests:
 //! 1. PGwire SCRAM-SHA-256 returns deterministic salt + i=4096 for unknown roles.
-//! 2. Open-mode HTTP rate limiter falls back to peer IP so X-API-Key header rotation cannot bypass limits.
+//! 2. Open-mode HTTP rate limiter falls back to peer IP so X-API-Key header rotation cannot circumvention limits.
 //! 3. ClickHouse Native TCP enforces MIN_TCP_PROTOCOL_VERSION (54405): rejects 54404, accepts 54405.
 //! 4. HTTP 413 body reports the 96 MiB MAX_BODY_BYTES limit.
 
@@ -38,7 +38,7 @@ impl Drop for ChildGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("trajectdb_tra169_{prefix}_{pid}_{n}"));
+    let dir = std::env::temp_dir().join(format!("trajectdb_e2e_{prefix}_{pid}_{n}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -266,7 +266,7 @@ fn send_ch_hello(addr: std::net::SocketAddr, rev: u64) -> TcpStream {
     s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut hello = Vec::new();
     write_varint(&mut hello, 0); // CLIENT_HELLO
-    write_ch_str(&mut hello, "tra169-test");
+    write_ch_str(&mut hello, "tdb-test");
     write_varint(&mut hello, 24);
     write_varint(&mut hello, 8);
     write_varint(&mut hello, rev);

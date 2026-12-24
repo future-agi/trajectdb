@@ -78,7 +78,7 @@ fn query_base_count_sum(db: &TrajectDb) -> (i64, f64) {
 
 #[test]
 fn rollup_lww_updates_deletes_tombstones_max_stale_and_restart() {
-    let dir = TempDirGuard::new("tdb_tra282_local");
+    let dir = TempDirGuard::new("tdb_local");
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
@@ -150,9 +150,9 @@ fn rollup_lww_updates_deletes_tombstones_max_stale_and_restart() {
 
 #[test]
 fn stateless_s3_lww_rollup_dedup_and_tombstone_retraction() {
-    let dir = TempDirGuard::new("tdb_tra282_s3");
+    let dir = TempDirGuard::new("tdb_s3");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
-    let s3_cfg = StatelessS3Config::new("tra282-bucket", "tra282-prefix");
+    let s3_cfg = StatelessS3Config::new("tdb-bucket", "tdb-prefix");
     let cfg = DbConfig::new(&dir.0).with_stateless_s3(store, s3_cfg);
     let db = TrajectDb::open(cfg).expect("open stateless s3");
 
@@ -189,7 +189,7 @@ fn stateless_s3_lww_rollup_dedup_and_tombstone_retraction() {
 // the local LWW tombstone and the plain-ingested tombstone.
 #[test]
 fn rollup_lww_state_survives_reopen_without_flush() {
-    let dir = TempDirGuard::new("tdb_tra282_noflush");
+    let dir = TempDirGuard::new("tdb_noflush");
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
@@ -231,8 +231,8 @@ fn make_plain_span(span_hex: &str, cost: f64) -> Span {
 #[test]
 fn stateless_replacement_node_restores_current_rollup_totals() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
-    let s3_cfg = StatelessS3Config::new("tra282-bucket", "tra282-handoff");
-    let first = TempDirGuard::new("tdb_tra282_s3_first");
+    let s3_cfg = StatelessS3Config::new("tdb-bucket", "tdb-handoff");
+    let first = TempDirGuard::new("tdb_s3_first");
     {
         let cfg = DbConfig::new(&first.0).with_stateless_s3(Arc::clone(&store), s3_cfg.clone());
         let db = TrajectDb::open(cfg).expect("open first node");
@@ -249,7 +249,7 @@ fn stateless_replacement_node_restores_current_rollup_totals() {
         assert_eq!(query_rollup_count_sum(&db, "per_min"), (3, 8.0));
         // Dropped with no FLUSH, as when a pod is replaced.
     }
-    let second = TempDirGuard::new("tdb_tra282_s3_second");
+    let second = TempDirGuard::new("tdb_s3_second");
     let cfg = DbConfig::new(&second.0).with_stateless_s3(store, s3_cfg);
     let db = TrajectDb::open(cfg).expect("open replacement node");
     assert_eq!(query_rollup_count_sum(&db, "per_min"), (3, 8.0));
@@ -259,9 +259,9 @@ fn stateless_replacement_node_restores_current_rollup_totals() {
 // object store, so tombstones and superseded versions are not counted.
 #[test]
 fn stateless_create_rollup_view_backfills_lww_winners() {
-    let dir = TempDirGuard::new("tdb_tra282_s3_backfill");
+    let dir = TempDirGuard::new("tdb_s3_backfill");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
-    let s3_cfg = StatelessS3Config::new("tra282-bucket", "tra282-backfill");
+    let s3_cfg = StatelessS3Config::new("tdb-bucket", "tdb-backfill");
     let cfg = DbConfig::new(&dir.0).with_stateless_s3(store, s3_cfg);
     let db = TrajectDb::open(cfg).expect("open stateless s3");
     db.ingest_spans_lww(vec![make_lww_span("000000000000000a", 5.0, 1, false)])
@@ -305,7 +305,7 @@ fn make_cost_rule(name: &str, consecutive_breaches: u32) -> AlertRule {
 fn streaming_alerts_dedup_lww_updates_and_ignore_tombstones() {
     // 9a. consecutive_breaches = 1: D (v1, 1.0) then D (v2, 1.0) -> exactly 1 alert.
     {
-        let dir = TempDirGuard::new("tdb_tra282_alert_9a");
+        let dir = TempDirGuard::new("tdb_alert_9a");
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.create_continuous_alert(make_cost_rule("r9a", 1), true)
             .expect("create rule");
@@ -319,7 +319,7 @@ fn streaming_alerts_dedup_lww_updates_and_ignore_tombstones() {
 
     // 9b. consecutive_breaches = 2: D (v1, 1.0) then D (v2, 1.0) -> 0 alerts.
     {
-        let dir = TempDirGuard::new("tdb_tra282_alert_9b");
+        let dir = TempDirGuard::new("tdb_alert_9b");
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.create_continuous_alert(make_cost_rule("r9b", 2), true)
             .expect("create rule");
@@ -333,7 +333,7 @@ fn streaming_alerts_dedup_lww_updates_and_ignore_tombstones() {
 
     // 9c. Plain-ingested tombstone with cost 1.0 -> 0 alerts.
     {
-        let dir = TempDirGuard::new("tdb_tra282_alert_9c");
+        let dir = TempDirGuard::new("tdb_alert_9c");
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.create_continuous_alert(make_cost_rule("r9c", 1), true)
             .expect("create rule");
@@ -345,7 +345,7 @@ fn streaming_alerts_dedup_lww_updates_and_ignore_tombstones() {
 
     // 9d. Positive control: two distinct spans E and F (cost 1.0 each), consecutive_breaches = 2 -> 1 alert.
     {
-        let dir = TempDirGuard::new("tdb_tra282_alert_9d");
+        let dir = TempDirGuard::new("tdb_alert_9d");
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.create_continuous_alert(make_cost_rule("r9d", 2), true)
             .expect("create rule");
@@ -362,7 +362,7 @@ fn streaming_alerts_dedup_lww_updates_and_ignore_tombstones() {
 // Control: a later version that changes the rule's metric is evaluated and fires again.
 #[test]
 fn alert_v2_changing_only_end_ns_does_not_refire() {
-    let dir = TempDirGuard::new("tdb_tra282_alert_end_ns");
+    let dir = TempDirGuard::new("tdb_alert_end_ns");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
     db.create_continuous_alert(make_cost_rule("r_end_ns", 1), true)
         .expect("create rule");
@@ -387,7 +387,7 @@ fn span_hex(i: u64) -> String {
 #[test]
 fn rollup_records_in_on_disk_runs_stay_exact_across_restart() {
     const N: u64 = 70_000;
-    let dir = TempDirGuard::new("tdb_tra282_runs");
+    let dir = TempDirGuard::new("tdb_runs");
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
@@ -427,7 +427,7 @@ fn rollup_records_in_on_disk_runs_stay_exact_across_restart() {
 // reopen does not fire again, and a changed metric still does.
 #[test]
 fn alert_dedup_survives_flush_and_restart() {
-    let dir = TempDirGuard::new("tdb_tra282_alert_restart");
+    let dir = TempDirGuard::new("tdb_alert_restart");
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.create_continuous_alert(make_cost_rule("r_restart", 1), true)

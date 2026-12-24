@@ -24,7 +24,7 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(label: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "tdb_tra254_{label}_{}_{}_{}",
+        "tdb_e2e_{label}_{}_{}_{}",
         std::process::id(),
         seq,
         now_unix_nanos()
@@ -103,7 +103,7 @@ impl LivePostgresGuard {
 
         let pgdata = root.join("pgdata");
         let pwfile = root.join("pgpass.txt");
-        let password = "pg_tra254_pw_42".to_string();
+        let password = "pg_tdb_pw_42".to_string();
         let user = "pgmirror_user".to_string();
         fs::write(&pwfile, format!("{password}\n")).unwrap();
 
@@ -259,7 +259,7 @@ fn test_live_pg_pk_plus_replica_identity_using_index() {
 
         INSERT INTO r SELECT g, 1, g::text, 'x' FROM generate_series(1, 20) g;
         INSERT INTO nopk VALUES (1, 'a', 'v1'), (1, 'b', 'v2');
-        CREATE PUBLICATION p_tra254 FOR TABLE r, o, nopk;
+        CREATE PUBLICATION p_tdb FOR TABLE r, o, nopk;
         "#,
     );
 
@@ -271,9 +271,9 @@ fn test_live_pg_pk_plus_replica_identity_using_index() {
         "postgres",
         &pg.user,
         &pg.password,
-        "slot_tra254",
-        "p_tra254",
-        dir.join("slot_tra254.pgcd"),
+        "slot_tdb",
+        "p_tdb",
+        dir.join("slot_tdb.pgcd"),
     );
     cfg.pg_tls_mode = PgTlsMode::Disable;
     cfg.network_policy = NetworkEndpointPolicy {
@@ -383,7 +383,7 @@ fn test_live_pg_pk_plus_replica_identity_using_index() {
 fn test_live_pg_post_bootstrap_replica_identity_change_fails_with_key_mismatch() {
     let dir = temp_dir("ri_change");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        eprintln!("SKIPPING test_tra254_live_pg_post_bootstrap_replica_identity_change: local postgres unavailable");
+        eprintln!("SKIPPING test_tdb_live_pg_post_bootstrap_replica_identity_change: local postgres unavailable");
         let _ = fs::remove_dir_all(&dir);
         return;
     };
@@ -393,7 +393,7 @@ fn test_live_pg_post_bootstrap_replica_identity_change_fails_with_key_mismatch()
         CREATE TABLE r(id bigint PRIMARY KEY, tenant_id int NOT NULL, ext_id text NOT NULL, v text);
         CREATE UNIQUE INDEX r_nat ON r(tenant_id, ext_id);
         INSERT INTO r VALUES (1, 1, 'e1', 'x'), (2, 1, 'e2', 'x');
-        CREATE PUBLICATION p_tra254_chg FOR TABLE r;
+        CREATE PUBLICATION p_tdb_chg FOR TABLE r;
         "#,
     );
 
@@ -405,9 +405,9 @@ fn test_live_pg_post_bootstrap_replica_identity_change_fails_with_key_mismatch()
         "postgres",
         &pg.user,
         &pg.password,
-        "slot_tra254_chg",
-        "p_tra254_chg",
-        dir.join("slot_tra254_chg.pgcd"),
+        "slot_tdb_chg",
+        "p_tdb_chg",
+        dir.join("slot_tdb_chg.pgcd"),
     );
     cfg.pg_tls_mode = PgTlsMode::Disable;
     cfg.network_policy = NetworkEndpointPolicy {

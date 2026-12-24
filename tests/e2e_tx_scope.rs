@@ -38,7 +38,7 @@ impl TempDirGuard {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra23_{prefix}_{}_{}",
+            "trajectdb_e2e_{prefix}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -524,7 +524,7 @@ fn ch_connect(addr: &str) -> TcpStream {
     // Client::Hello (0), rev 54453 (pre-addendum for clean minimal handshake)
     let mut hello = Vec::new();
     ch_write_varint(&mut hello, 0); // CLIENT_HELLO
-    ch_write_str(&mut hello, "tra23-test");
+    ch_write_str(&mut hello, "tdb-test");
     ch_write_varint(&mut hello, 24);
     ch_write_varint(&mut hello, 8);
     ch_write_varint(&mut hello, 54453);
@@ -1167,21 +1167,21 @@ fn inprocess_ch_tcp_session_state_mcp_isolation_and_grant_oracle() {
     // 4. Table-grant existence oracle check: a non-admin write role granted ONLY `allowed_rel`
     //    inside an active tx MUST get `permission denied` (NEVER `0A000`) when targeting an
     //    ungranted custom table `secret_ct`, matching its error for a nonexistent table!
-    db.query("CREATE ROLE tra23_writer").unwrap();
-    db.query("GRANT INSERT ON allowed_rel TO tra23_writer").unwrap();
-    db.query_in_session("BEGIN", Some("tra23_writer"), "oracle-sess")
-        .expect("tra23_writer BEGIN");
+    db.query("CREATE ROLE tdb_writer").unwrap();
+    db.query("GRANT INSERT ON allowed_rel TO tdb_writer").unwrap();
+    db.query_in_session("BEGIN", Some("tdb_writer"), "oracle-sess")
+        .expect("tdb_writer BEGIN");
     let err_secret = db
         .query_in_session(
             "INSERT INTO secret_ct VALUES (1)",
-            Some("tra23_writer"),
+            Some("tdb_writer"),
             "oracle-sess",
         )
         .expect_err("ungranted custom table must fail");
     let err_missing = db
         .query_in_session(
             "INSERT INTO no_such_table_xyz VALUES (1)",
-            Some("tra23_writer"),
+            Some("tdb_writer"),
             "oracle-sess",
         )
         .expect_err("ungranted missing table must fail");
@@ -1195,7 +1195,7 @@ fn inprocess_ch_tcp_session_state_mcp_isolation_and_grant_oracle() {
         s_missing.contains("permission denied") && !s_missing.contains("0a000"),
         "expected permission denied on nonexistent ungranted table, got: {err_missing}"
     );
-    db.query_in_session("ROLLBACK", Some("tra23_writer"), "oracle-sess")
+    db.query_in_session("ROLLBACK", Some("tdb_writer"), "oracle-sess")
         .unwrap();
 
     ch_srv.stop();
@@ -1241,7 +1241,7 @@ fn failed_migration_rolls_back_and_does_not_lock_out_writes() {
     // runner actually executes the failing transaction.
     fs::write(
         mig_dir.join("0001_bad.sql"),
-        "BEGIN;\nINSERT INTO rel_m (id) VALUES (1);\nSELECT * FROM no_such_table_tra23;\nCOMMIT;\n",
+        "BEGIN;\nINSERT INTO rel_m (id) VALUES (1);\nSELECT * FROM no_such_table_tdb;\nCOMMIT;\n",
     )
     .unwrap();
     let err = db
@@ -1249,7 +1249,7 @@ fn failed_migration_rolls_back_and_does_not_lock_out_writes() {
         .expect_err("bad migration must fail");
     let message = err.to_string();
     assert!(
-        message.contains("0001_bad") && message.contains("no_such_table_tra23"),
+        message.contains("0001_bad") && message.contains("no_such_table_tdb"),
         "expected the failing query to run, got {err}"
     );
 

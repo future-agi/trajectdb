@@ -12,7 +12,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra52_{tag}_{}_{}",
+            "trajectdb_e2e_{tag}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -112,8 +112,8 @@ fn verify_no_auth_origin_and_host_defense(mode_label: &str, addr: &str, port: u1
     let default_host = format!("127.0.0.1:{port}");
 
     // 1. Positive control: CREATE TABLE with no Origin and default Host succeeds.
-    //    (Note: ACAO header checks are intentionally run AFTER the CSRF exploit assertions so
-    //    the pre-fix baseline fails directly on the CSRF exploit, not merely on wildcard ACAO!)
+    //    (Note: ACAO header checks are intentionally run AFTER the CSRF edge case assertions so
+    //    the pre-fix baseline fails directly on the CSRF edge case, not merely on wildcard ACAO!)
     let (st, ctrl_head, body) = raw_http(
         addr,
         "POST",
@@ -754,7 +754,7 @@ fn test_studio_proxy_with_origin_succeeds_without_403_regression() {
     let studio_port = free_port();
     let db_addr = format!("127.0.0.1:{db_port}");
     let studio_addr = format!("127.0.0.1:{studio_port}");
-    let studio_secret = "tra52-studio-test-secret-xyz";
+    let studio_secret = "tdb-studio-test-secret-xyz";
 
     let db_child = Command::new(bin)
         .args([

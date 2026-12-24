@@ -540,7 +540,7 @@ fn test_v111_http_01_compliance_report_offline_pq_rbac_and_cli() {
 }
 
 // =================================================================================================
-// TEST 2: Rollup MVs, Stream Sources, Outbound CDC Sinks (Redacted + SSRF), & Geo-Residency HTTP
+// TEST 2: Rollup MVs, Stream Sources, Outbound CDC Sinks (Redacted + destination-host validation), & Geo-Residency HTTP
 // =================================================================================================
 
 #[test]
@@ -714,7 +714,7 @@ fn test_v111_http_02_rollups_streaming_cdc_geo_residency_and_rbac() {
     assert_eq!(st_del, 200);
     assert_eq!(del_val.get("dropped"), Some(&JsonValue::Bool(true)));
 
-    // ── B. Stream Sources & Outbound CDC Sinks (Admin-Only + Secret Redaction + SSRF) ──
+    // ── B. Stream Sources & Outbound CDC Sinks (Admin-Only + Secret Redaction + destination-host validation) ──
     let kafka_secret = "ultra-secret-kafka-pw-9988";
     let webhook_hmac = "ultra-secret-webhook-hmac-7766";
     let secret_hdr_val = "Bearer ultra-secret-hdr-5544";
@@ -755,7 +755,7 @@ fn test_v111_http_02_rollups_streaming_cdc_geo_residency_and_rbac() {
     assert!(!raw_s_ok.contains(kafka_secret), "Kafka secret leaked in POST response!");
     assert!(raw_s_ok.contains("[REDACTED]"));
 
-    // SSRF rejection even if caller injects `allow_private_endpoints_for_test: true`!
+    // destination-host validation rejection even if caller injects `allow_private_endpoints_for_test: true`!
     let (st_ssrf_src, _, _) = http_json(
         &srv.addr,
         "POST",
@@ -826,7 +826,7 @@ fn test_v111_http_02_rollups_streaming_cdc_geo_residency_and_rbac() {
     assert!(!raw_cdc_ok.contains(secret_hdr_val), "Secret header leaked!");
     assert!(raw_cdc_ok.contains("[REDACTED]"));
 
-    // SSRF metadata endpoint rejection on webhook CDC sink!
+    // destination-host validation metadata endpoint rejection on webhook CDC sink!
     let (st_ssrf_cdc, _, _) = http_json(
         &srv.addr,
         "POST",
@@ -1431,7 +1431,7 @@ fn test_v111_mcp_04_all_five_tools_and_rbac() {
     );
     assert!(
         err_geo_st_ops,
-        "non-superuser ops_admin must be denied manage_geo_residency(status) [RT5-P0-2]"
+        "non-superuser ops_admin must be denied manage_geo_residency(status) "
     );
 
     let (_, err_geo_st, txt_geo_st) = mcp_tool_call(

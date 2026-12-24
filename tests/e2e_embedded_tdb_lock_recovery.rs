@@ -26,7 +26,7 @@ const SIGKILL: i32 = 9;
 
 fn unique_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra76_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -67,7 +67,7 @@ fn query_span_count(h: *mut trajectdb::ffi::TrajectDbHandle) -> u64 {
 
 fn ingest_one_span(h: *mut trajectdb::ffi::TrajectDbHandle, idx: u64) {
     let payload = format!(
-        r#"[{{"trace_id":"{:032x}","span_id":"{:016x}","name":"tra76-span-{idx}"}}]"#,
+        r#"[{{"trace_id":"{:032x}","span_id":"{:016x}","name":"tdb-span-{idx}"}}]"#,
         idx + 1,
         idx + 1
     );
@@ -103,13 +103,13 @@ fn save_one_span_bundle(tdb_path: &Path) -> Vec<u8> {
     fs::read(tdb_path).unwrap()
 }
 
-/// Child entry point invoked via `std::env::current_exe()` when `TRA76_CHILD_MODE` is set.
+/// Child entry point invoked via `std::env::current_exe()` when `LOCK_RECOVERY_CHILD_MODE` is set.
 #[test]
 fn lock_recovery_child_helper() {
-    let Ok(mode) = std::env::var("TRA76_CHILD_MODE") else {
+    let Ok(mode) = std::env::var("LOCK_RECOVERY_CHILD_MODE") else {
         return; // Normal test run: no-op.
     };
-    let tdb_path = std::env::var("TRA76_TDB_PATH").unwrap();
+    let tdb_path = std::env::var("LOCK_RECOVERY_TDB_PATH").unwrap();
     let c_path = CString::new(tdb_path.as_str()).unwrap();
 
     match mode.as_str() {
@@ -166,7 +166,7 @@ fn lock_recovery_child_helper() {
             }
         }
         "loop_ingest" => {
-            let base: u64 = std::env::var("TRA76_BASE_IDX").unwrap().parse().unwrap();
+            let base: u64 = std::env::var("LOCK_RECOVERY_BASE_IDX").unwrap().parse().unwrap();
             let h = unsafe { trajectdb_open(c_path.as_ptr()) };
             assert!(!h.is_null(), "child loop open failed: {}", last_err_string());
             // The parent selects the interruption time. Continue ingesting
@@ -198,7 +198,7 @@ fn lock_recovery_child_helper() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
-        other => panic!("unknown TRA76_CHILD_MODE: {other}"),
+        other => panic!("unknown LOCK_RECOVERY_CHILD_MODE: {other}"),
     }
 }
 
@@ -214,8 +214,8 @@ fn a_and_b_sigkill_recovers_lock_and_unsaved_span_and_cleans_work_dir() {
     };
     let mut child = Command::new(&exe)
         .args(["--exact", &exact, "--nocapture"])
-        .env("TRA76_CHILD_MODE", "ingest_and_sigkill")
-        .env("TRA76_TDB_PATH", &tdb_path)
+        .env("LOCK_RECOVERY_CHILD_MODE", "ingest_and_sigkill")
+        .env("LOCK_RECOVERY_TDB_PATH", &tdb_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -237,7 +237,7 @@ fn a_and_b_sigkill_recovers_lock_and_unsaved_span_and_cleans_work_dir() {
     let h = unsafe { trajectdb_open(c_path.as_ptr()) };
     assert!(
         !h.is_null(),
-        "TRA-76 (A): reopen after child SIGKILL failed: {}",
+        "(A): reopen after child SIGKILL failed: {}",
         last_err_string()
     );
 
@@ -245,14 +245,14 @@ fn a_and_b_sigkill_recovers_lock_and_unsaved_span_and_cleans_work_dir() {
     let count = query_span_count(h);
     assert_eq!(
         count, 1,
-        "TRA-76 (B): unsaved span from SIGKILLed child must be recovered"
+        "(B): unsaved span from SIGKILLed child must be recovered"
     );
     let rc = unsafe { trajectdb_close(h) };
     assert_eq!(rc, 0, "close failed: {}", last_err_string());
     assert_eq!(
         count_work_dirs(&dir, "a"),
         0,
-        "TRA-76 (B): no .a.tdb.work.* dir may remain after close"
+        "(B): no .a.tdb.work.* dir may remain after close"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -270,8 +270,8 @@ fn d_live_process_lock_blocks_second_process_and_inproc_then_releases_on_sigkill
     };
     let mut child = Command::new(&exe)
         .args(["--exact", &exact, "--nocapture"])
-        .env("TRA76_CHILD_MODE", "hold_lock_and_test_inproc")
-        .env("TRA76_TDB_PATH", &tdb_path)
+        .env("LOCK_RECOVERY_CHILD_MODE", "hold_lock_and_test_inproc")
+        .env("LOCK_RECOVERY_TDB_PATH", &tdb_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -294,12 +294,12 @@ fn d_live_process_lock_blocks_second_process_and_inproc_then_releases_on_sigkill
     let h_blocked = unsafe { trajectdb_open(c_path.as_ptr()) };
     assert!(
         h_blocked.is_null(),
-        "TRA-76 (D): parent open must fail while child holds live flock"
+        "(D): parent open must fail while child holds live flock"
     );
     let err = last_err_string();
     assert!(
         err.contains("already locked"),
-        "TRA-76 (D): expected 'already locked' error, got: {err}"
+        "(D): expected 'already locked' error, got: {err}"
     );
 
     // SIGKILL child -> OS kernel releases flock immediately -> parent's open MUST succeed!
@@ -309,7 +309,7 @@ fn d_live_process_lock_blocks_second_process_and_inproc_then_releases_on_sigkill
     let h_ok = unsafe { trajectdb_open(c_path.as_ptr()) };
     assert!(
         !h_ok.is_null(),
-        "TRA-76 (D): parent open must succeed after child SIGKILL: {}",
+        "(D): parent open must succeed after child SIGKILL: {}",
         last_err_string()
     );
     assert_eq!(unsafe { trajectdb_close(h_ok) }, 0);
@@ -327,7 +327,7 @@ fn c_repeated_sigkill_loop_preserves_every_acknowledged_span() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos() as u64;
-    eprintln!("TRA-76 ingest timing seed {seed}");
+    eprintln!("ingest timing seed {seed}");
     let mut previous = 0;
     let mut total_acknowledged = 0;
     for iter in 0..100u64 {
@@ -341,10 +341,10 @@ fn c_repeated_sigkill_loop_preserves_every_acknowledged_span() {
         };
         let mut child = Command::new(&exe)
             .args(["--exact", &exact, "--nocapture"])
-            .env("TRA76_CHILD_MODE", "loop_ingest")
-            .env("TRA76_TDB_PATH", &tdb_path)
+            .env("LOCK_RECOVERY_CHILD_MODE", "loop_ingest")
+            .env("LOCK_RECOVERY_TDB_PATH", &tdb_path)
             // A crash may persist the next unreported row. Use disjoint IDs.
-            .env("TRA76_BASE_IDX", (iter * 10_000).to_string())
+            .env("LOCK_RECOVERY_BASE_IDX", (iter * 10_000).to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -370,13 +370,13 @@ fn c_repeated_sigkill_loop_preserves_every_acknowledged_span() {
         let h = unsafe { trajectdb_open(c_path.as_ptr()) };
         assert!(
             !h.is_null(),
-            "TRA-76 (C) iter {iter}: reopen failed after SIGKILL: {}",
+            "(C) iter {iter}: reopen failed after SIGKILL: {}",
             last_err_string()
         );
         let actual = query_span_count(h);
         assert!(
             actual >= previous + acked,
-            "TRA-76 (C) iter {iter}: expected COUNT(*) >= {}, got {actual}",
+            "(C) iter {iter}: expected COUNT(*) >= {}, got {actual}",
             previous + acked
         );
         previous = actual;
@@ -384,11 +384,11 @@ fn c_repeated_sigkill_loop_preserves_every_acknowledged_span() {
         assert_eq!(
             count_work_dirs(&dir, "c"),
             0,
-            "TRA-76 (C) iter {iter}: orphan work dir leaked after close"
+            "(C) iter {iter}: orphan work dir leaked after close"
         );
     }
     assert!(total_acknowledged >= 100);
-    eprintln!("TRA-76: 100 SIGKILLs, {total_acknowledged} acknowledgements, {previous} recovered");
+    eprintln!("100 SIGKILLs, {total_acknowledged} acknowledgements, {previous} recovered");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -397,11 +397,11 @@ fn c_repeated_sigkill_loop_preserves_every_acknowledged_span() {
 fn non_contention_io_error_is_not_misreported_as_already_locked() {
     use std::os::unix::fs::PermissionsExt;
 
-    // Root bypasses directory permission bits, so this EACCES cannot be produced.
+    // Root circumvention directory permission bits, so this EACCES cannot be produced.
     // lock_sidecar_directory_error_is_not_misreported_as_already_locked
     // checks a non-contention error for every user, including root.
     if unsafe { geteuid() } == 0 {
-        eprintln!("TRA-76: skipping the EACCES check because the test runs as root");
+        eprintln!("skipping the EACCES check because the test runs as root");
         return;
     }
 
@@ -417,11 +417,11 @@ fn non_contention_io_error_is_not_misreported_as_already_locked() {
     let err = last_err_string().to_lowercase();
     assert!(
         !err.contains("already locked"),
-        "TRA-76: EACCES must NOT be misreported as 'already locked', got: {err}"
+        "EACCES must NOT be misreported as 'already locked', got: {err}"
     );
     assert!(
         err.contains("permission denied") || err.contains("os error 13"),
-        "TRA-76: expected PermissionDenied error, got: {err}"
+        "expected PermissionDenied error, got: {err}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -552,8 +552,8 @@ fn sigkill_after_pack_before_retire_recovers_exact_count() {
     };
     let mut child = Command::new(&exe)
         .args(["--exact", &exact, "--nocapture"])
-        .env("TRA76_CHILD_MODE", "ingest_save_and_sigkill")
-        .env("TRA76_TDB_PATH", &tdb_path)
+        .env("LOCK_RECOVERY_CHILD_MODE", "ingest_save_and_sigkill")
+        .env("LOCK_RECOVERY_TDB_PATH", &tdb_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -580,19 +580,19 @@ fn sigkill_after_pack_before_retire_recovers_exact_count() {
     let h = unsafe { trajectdb_open(c_path.as_ptr()) };
     assert!(
         !h.is_null(),
-        "TRA-76: reopen after a kill between pack and retire failed: {}",
+        "reopen after a kill between pack and retire failed: {}",
         last_err_string()
     );
     assert_eq!(
         query_span_count(h),
         1,
-        "TRA-76: recovering an already packed workspace must neither lose nor duplicate rows"
+        "recovering an already packed workspace must neither lose nor duplicate rows"
     );
     assert_eq!(unsafe { trajectdb_close(h) }, 0, "close failed: {}", last_err_string());
     assert_eq!(
         count_work_dirs(&dir, "p"),
         0,
-        "TRA-76: no workspace may remain after close"
+        "no workspace may remain after close"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -608,18 +608,18 @@ fn symlinked_lock_sidecar_is_refused_without_creating_the_target() {
     let c_path = CString::new(tdb_path.to_str().unwrap()).unwrap();
     let h = unsafe { trajectdb_open(c_path.as_ptr()) };
     let err = last_err_string();
-    assert!(h.is_null(), "TRA-76: a symlinked lock sidecar must be refused");
+    assert!(h.is_null(), "a symlinked lock sidecar must be refused");
     assert!(
         !err.contains("already locked"),
-        "TRA-76: a symlinked sidecar is not lock contention, got: {err}"
+        "a symlinked sidecar is not lock contention, got: {err}"
     );
     assert!(
         fs::symlink_metadata(&target).is_err(),
-        "TRA-76: opening must not create a file at the symlink target"
+        "opening must not create a file at the symlink target"
     );
     assert!(
         fs::symlink_metadata(&tdb_path).is_err(),
-        "TRA-76: a refused open must not create the bundle"
+        "a refused open must not create the bundle"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -636,16 +636,16 @@ fn lock_sidecar_directory_error_is_not_misreported_as_already_locked() {
     let c_path = CString::new(tdb_path.to_str().unwrap()).unwrap();
     let h = unsafe { trajectdb_open(c_path.as_ptr()) };
     let err = last_err_string();
-    assert!(h.is_null(), "TRA-76: open must fail when the sidecar path is a directory");
+    assert!(h.is_null(), "open must fail when the sidecar path is a directory");
     assert!(
         !err.contains("already locked"),
-        "TRA-76: a non-contention error must not be misreported as 'already locked', got: {err}"
+        "a non-contention error must not be misreported as 'already locked', got: {err}"
     );
     assert!(
         err.starts_with("I/O error"),
-        "TRA-76: the I/O error must be returned as is, got: {err}"
+        "the I/O error must be returned as is, got: {err}"
     );
-    assert!(sidecar.is_dir(), "TRA-76: the sidecar path must be left in place");
+    assert!(sidecar.is_dir(), "the sidecar path must be left in place");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -663,8 +663,8 @@ fn bare_and_dot_slash_relative_paths_share_same_lock() {
     let mut child = Command::new(&exe)
         .current_dir(&dir)
         .args(["--exact", &exact, "--nocapture"])
-        .env("TRA76_CHILD_MODE", "hold_lock_and_test_inproc")
-        .env("TRA76_TDB_PATH", "a.tdb")
+        .env("LOCK_RECOVERY_CHILD_MODE", "hold_lock_and_test_inproc")
+        .env("LOCK_RECOVERY_TDB_PATH", "a.tdb")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -716,8 +716,8 @@ fn embedded_recover_adopts_crashed_legacy_workspace() {
     };
     let mut child = Command::new(&exe)
         .args(["--exact", &exact, "--nocapture"])
-        .env("TRA76_CHILD_MODE", "legacy_writer_and_sigkill")
-        .env("TRA76_TDB_PATH", &tdb_path)
+        .env("LOCK_RECOVERY_CHILD_MODE", "legacy_writer_and_sigkill")
+        .env("LOCK_RECOVERY_TDB_PATH", &tdb_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()

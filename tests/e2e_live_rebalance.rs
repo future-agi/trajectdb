@@ -57,7 +57,7 @@ fn free_port() -> u16 {
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra66_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -302,7 +302,7 @@ fn test_external_raft_endpoints_rebalance_converges_and_survives_restart() {
     let coord_b_addr = format!("127.0.0.1:{}", free_port());
     let coord_b = spawn_coord(&coord_b_addr);
 
-    ingest_n_spans(&coord_a_addr, 50, "tra66_ext");
+    ingest_n_spans(&coord_a_addr, 50, "tdb_ext");
     assert_eq!(query_span_count(&coord_a_addr), 50);
     assert_eq!(query_span_count(&coord_b_addr), 50);
 
@@ -315,7 +315,7 @@ fn test_external_raft_endpoints_rebalance_converges_and_survives_restart() {
     );
     assert_eq!(
         st, 200,
-        "TRA-66(1) violation: rebalance in --raft-endpoints mode failed with HTTP {st}: {body}"
+        "regression(1) violation: rebalance in --raft-endpoints mode failed with HTTP {st}: {body}"
     );
     assert!(
         body.to_ascii_lowercase().contains("\"committed\""),
@@ -416,7 +416,7 @@ fn test_single_coordinator_shards_restart_preserves_ring_and_count() {
     };
 
     let coord = spawn_coord(&initial_shards_arg);
-    ingest_n_spans(&coord_addr, 50, "tra66_single");
+    ingest_n_spans(&coord_addr, 50, "tdb_single");
     assert_eq!(query_span_count(&coord_addr), 50);
 
     let rebal_body = format!(r#"{{"shard_id":3,"endpoints":["{}"]}}"#, shard_urls[3]);
@@ -432,12 +432,12 @@ fn test_single_coordinator_shards_restart_preserves_ring_and_count() {
 
     assert!(
         topology_has_shard(&coord_addr, 3),
-        "TRA-66(2) violation: restarted single coordinator lost shard 3 from topology!"
+        "regression(2) violation: restarted single coordinator lost shard 3 from topology!"
     );
     let after_count = query_span_count(&coord_addr);
     assert_eq!(
         after_count, 50,
-        "TRA-66(2) violation: restarted single coordinator lost spans after prune (got {after_count}, expected 50)!"
+        "regression(2) violation: restarted single coordinator lost spans after prune (got {after_count}, expected 50)!"
     );
 
     drop(_coord2);
@@ -449,7 +449,7 @@ fn test_single_coordinator_shards_restart_preserves_ring_and_count() {
     let other = spawn_coord(&different);
     assert!(
         !topology_has_shard(&coord_addr, 3),
-        "TRA-66(2) violation: a different cluster on the same port inherited a different cluster's migration"
+        "regression(2) violation: a different cluster on the same port inherited a different cluster's migration"
     );
     assert!(!topology_has_shard(&coord_addr, 0));
     assert!(topology_has_shard(&coord_addr, 2));
@@ -458,7 +458,7 @@ fn test_single_coordinator_shards_restart_preserves_ring_and_count() {
     let original = spawn_coord(&initial_shards_arg);
     assert!(
         topology_has_shard(&coord_addr, 3),
-        "TRA-66(2) violation: the original cluster lost shard 3 after another cluster used its port"
+        "regression(2) violation: the original cluster lost shard 3 after another cluster used its port"
     );
     assert_eq!(query_span_count(&coord_addr), 50);
     drop(original);
@@ -533,7 +533,7 @@ fn test_two_coordinators_without_raft_refuses_rebalance_with_no_prune() {
     assert_own_coordinator(&mut _coord_a, &coord_a_addr, &shard_urls);
     assert_own_coordinator(&mut _coord_b, &coord_b_addr, &shard_urls);
 
-    ingest_n_spans(&coord_a_addr, 30, "tra66_noraft");
+    ingest_n_spans(&coord_a_addr, 30, "tdb_noraft");
     assert_eq!(query_span_count(&coord_a_addr), 30);
     assert_eq!(query_span_count(&coord_b_addr), 30);
 
@@ -546,7 +546,7 @@ fn test_two_coordinators_without_raft_refuses_rebalance_with_no_prune() {
     );
     assert_eq!(
         st, 400,
-        "TRA-66(3) violation: 2 coordinators without Raft must refuse rebalance with HTTP 400 (got {st}: {body})"
+        "regression(3) violation: 2 coordinators without Raft must refuse rebalance with HTTP 400 (got {st}: {body})"
     );
     assert!(
         body.contains("coordinator_replicas") || body.contains("Raft"),
@@ -589,7 +589,7 @@ fn test_raft_control_plane_with_multi_raft_shards_refuses_rebalance() {
     );
     wait_ready(&raft_http_addr, "/readyz", Duration::from_secs(15));
 
-    let tok = "tra66-mr-peer-tok";
+    let tok = "tdb-mr-peer-tok";
     let s0_http = format!("127.0.0.1:{}", free_port());
     let s0_raft = format!("127.0.0.1:{}", free_port());
     let _s0 = ChildGuard(
@@ -662,7 +662,7 @@ fn test_raft_control_plane_with_multi_raft_shards_refuses_rebalance() {
     let (st, body) = http_request(&coord_addr, "POST", "/api/v1/cluster/rebalance", &rebal_body);
     assert_eq!(
         st, 400,
-        "TRA-66(4) violation: --multi-raft-shards with --raft-endpoints must refuse rebalance with HTTP 400 (got {st}: {body})"
+        "regression(4) violation: --multi-raft-shards with --raft-endpoints must refuse rebalance with HTTP 400 (got {st}: {body})"
     );
     assert!(
         body.contains("--multi-raft-shards") && body.contains("is not supported"),
@@ -731,7 +731,7 @@ fn test_invalid_coordinator_replicas_fails_startup() {
     }
 }
 
-/// the Helm chart runs a Raft-less coordinator with `/tmp` on an `emptyDir` and sets
+/// The Helm chart runs a Raft-less coordinator with `/tmp` on an `emptyDir` and sets
 /// `TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR`. Without an explicit `--state-dir` the journal would
 /// land in that temp dir and a pod replacement after the prune would restore the old ring, so
 /// rebalance must be refused before anything moves. With an explicit `--state-dir` it proceeds.
@@ -785,13 +785,13 @@ fn test_require_state_dir_env_refuses_temp_fallback_rebalance() {
     );
     wait_ready(&coord_addr, "/health", Duration::from_secs(15));
     assert_own_coordinator(&mut coord, &coord_addr, &shard_urls);
-    ingest_spans_range(&coord_addr, 1, 40, "tra66_require_state_dir");
+    ingest_spans_range(&coord_addr, 1, 40, "tdb_require_state_dir");
     assert_eq!(query_span_count(&coord_addr), 40);
 
     let (st, body) = http_request(&coord_addr, "POST", "/api/v1/cluster/rebalance", &rebal_body);
     assert_eq!(
         st, 400,
-        "TRA-66 violation: rebalance with only a temp-dir journal must be refused when TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR is set (got {st}: {body})"
+        "violation: rebalance with only a temp-dir journal must be refused when TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR is set (got {st}: {body})"
     );
     assert!(
         body.contains("--state-dir"),
@@ -860,12 +860,12 @@ fn test_require_state_dir_env_refuses_temp_fallback_rebalance() {
     assert_own_coordinator(&mut _coord3, &coord2_addr, &shard_urls);
     assert!(
         topology_has_shard(&coord2_addr, 3),
-        "TRA-66 violation: coordinator restarted with the same --state-dir lost shard 3"
+        "violation: coordinator restarted with the same --state-dir lost shard 3"
     );
     assert_eq!(
         query_span_count(&coord2_addr),
         40,
-        "TRA-66 violation: coordinator restarted with the same --state-dir lost spans"
+        "violation: coordinator restarted with the same --state-dir lost spans"
     );
 
     drop(_coord3);
@@ -905,7 +905,7 @@ fn test_standalone_multi_raft_shards_restart_keeps_new_shard_replicas() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir = make_temp_dir("mr_standalone_restart");
     let state_dir = dir.join("coord_state");
-    let tok = "tra66-mr-standalone-tok";
+    let tok = "tdb-mr-standalone-tok";
 
     let spawn_mr_shard = |name: &str, shard_id: u32, node_id: u64, http: &str, raft: &str| {
         ChildGuard(
@@ -988,7 +988,7 @@ fn test_standalone_multi_raft_shards_restart_keeps_new_shard_replicas() {
     };
 
     let coord = spawn_coord();
-    ingest_spans_range(&coord_addr, 1, 30, "tra66_mr_before");
+    ingest_spans_range(&coord_addr, 1, 30, "tdb_mr_before");
     assert_eq!(query_span_count(&coord_addr), 30);
 
     let rebal_body = format!(
@@ -1018,11 +1018,11 @@ fn test_standalone_multi_raft_shards_restart_keeps_new_shard_replicas() {
     assert_eq!(query_span_count(&coord_addr), 30);
 
     // New writes after the restart must reach shard 1 through its re-registered replicas.
-    ingest_spans_range(&coord_addr, 1_000, 30, "tra66_mr_after");
+    ingest_spans_range(&coord_addr, 1_000, 30, "tdb_mr_after");
     assert_eq!(
         query_span_count(&coord_addr),
         60,
-        "TRA-66(4) violation: writes after restart did not all commit (shard 1 has no candidate replicas?)"
+        "regression(4) violation: writes after restart did not all commit (shard 1 has no candidate replicas?)"
     );
 
     drop(_coord2);
@@ -1031,7 +1031,7 @@ fn test_standalone_multi_raft_shards_restart_keeps_new_shard_replicas() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// a standalone `--multi-raft-shards` coordinator persists the new shard's Multi-Raft
+/// A standalone `--multi-raft-shards` coordinator persists the new shard's Multi-Raft
 /// replicas before any data moves. When that write fails, the rebalance must abort before the
 /// cutover. Before the fix the file was written only after the ring swap and a failure was only
 /// logged, so this request returned 200 COMMITTED, and a crash or failed write in that window
@@ -1041,7 +1041,7 @@ fn test_multi_raft_replicas_persist_failure_aborts_before_cutover() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir = make_temp_dir("mr_persist_fail");
     let state_dir = dir.join("coord_state");
-    let tok = "tra66-mr-persist-fail-tok";
+    let tok = "tdb-mr-persist-fail-tok";
 
     let spawn_mr_shard = |name: &str, shard_id: u32, node_id: u64, http: &str, raft: &str| {
         ChildGuard(
@@ -1124,7 +1124,7 @@ fn test_multi_raft_replicas_persist_failure_aborts_before_cutover() {
     };
 
     let coord = spawn_coord();
-    ingest_spans_range(&coord_addr, 1, 30, "tra66_mr_persist_fail");
+    ingest_spans_range(&coord_addr, 1, 30, "tdb_mr_persist_fail");
     assert_eq!(query_span_count(&coord_addr), 30);
 
     // The replicas file is written through `multi_raft_replicas.json.tmp`. A directory at that
@@ -1138,7 +1138,7 @@ fn test_multi_raft_replicas_persist_failure_aborts_before_cutover() {
     let (st, body) = http_request(&coord_addr, "POST", "/api/v1/cluster/rebalance", &rebal_body);
     assert_eq!(
         st, 500,
-        "TRA-66 violation: a rebalance whose Multi-Raft replicas cannot be persisted must abort before cutover (got {st}: {body})"
+        "violation: a rebalance whose Multi-Raft replicas cannot be persisted must abort before cutover (got {st}: {body})"
     );
     assert!(
         body.contains("multi_raft_replicas"),
@@ -1286,7 +1286,7 @@ fn test_external_raft_prune_source_false_counts_once_on_siblings_and_after_resta
     // Pick B's port only now, so it stays free for as short a time as possible.
     let coord_b_addr = format!("127.0.0.1:{}", free_port());
     let coord_b = spawn_coord(&coord_b_addr);
-    ingest_n_spans(&coord_a_addr, 50, "tra66_keep_sources");
+    ingest_n_spans(&coord_a_addr, 50, "tdb_keep_sources");
     assert_eq!(query_span_count(&coord_a_addr), 50);
     assert_eq!(query_span_count(&coord_b_addr), 50);
 
@@ -1333,7 +1333,7 @@ fn test_external_raft_prune_source_false_counts_once_on_siblings_and_after_resta
             let c = query_span_count(addr);
             assert_eq!(
                 c, 50,
-                "TRA-66 violation ({stage}): coordinator {addr} counted {c} spans, expected 50 (retained source copies double-counted or lost)"
+                "violation ({stage}): coordinator {addr} counted {c} spans, expected 50 (retained source copies double-counted or lost)"
             );
         }
     };
@@ -1354,7 +1354,7 @@ fn test_external_raft_prune_source_false_counts_once_on_siblings_and_after_resta
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// the first rebalance under `--raft-endpoints` seeds the CLI source shards into the Raft
+/// The first rebalance under `--raft-endpoints` seeds the CLI source shards into the Raft
 /// catalog with one `RegisterShard` each, after `rebalance.dual_write` is already active. A
 /// coordinator that syncs between two of those commands sees a catalog with only some sources and
 /// must not drop the rest from its ring. This reproduces the gap after the first source
@@ -1452,7 +1452,7 @@ fn source_ring_survives_partial_raft_seed_during_dual_write() {
     for sid in 0..3 {
         assert!(
             topology_has_shard(&coord_addr, sid),
-            "TRA-18 violation: partial Raft seed dropped source {sid} from the coordinator ring"
+            "violation: partial Raft seed dropped source {sid} from the coordinator ring"
         );
     }
     assert!(
@@ -1682,7 +1682,7 @@ impl MultiRaftGroup {
 /// and new writes routed to the new shard must commit on the re-elected group.
 #[test]
 fn test_new_multi_raft_group_serves_reads_and_writes_after_target_leader_loss() {
-    const PREFIX: &str = "tra66_mr_leader_loss";
+    const PREFIX: &str = "tdb_mr_leader_loss";
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir = make_temp_dir("mr_target_leader_loss");
 
@@ -1861,7 +1861,7 @@ fn test_external_raft_mtls_propose_commits_and_siblings_converge() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir = make_temp_dir("ext_raft_mtls");
 
-    let (ca_cert, ca_key) = make_tls_identity("TRA66 Raft CA", None);
+    let (ca_cert, ca_key) = make_tls_identity("tdb Raft CA", None);
     let (srv_cert, srv_key) = make_tls_identity("raft-1", Some((&ca_cert, &ca_key)));
     let (coord_cert, coord_key) = make_tls_identity("coordinator", Some((&ca_cert, &ca_key)));
     let write_pem = |name: &str, pem: String| -> String {
@@ -1979,7 +1979,7 @@ fn test_external_raft_mtls_propose_commits_and_siblings_converge() {
     let coord_b_addr = format!("127.0.0.1:{}", free_port());
     let coord_b = spawn_coord(&coord_b_addr);
 
-    ingest_n_spans(&coord_a_addr, 50, "tra66_mtls");
+    ingest_n_spans(&coord_a_addr, 50, "tdb_mtls");
     assert_eq!(query_span_count(&coord_a_addr), 50);
     assert_eq!(query_span_count(&coord_b_addr), 50);
 
@@ -1992,7 +1992,7 @@ fn test_external_raft_mtls_propose_commits_and_siblings_converge() {
     );
     assert_eq!(
         st, 200,
-        "TRA-66 rebalance through an mTLS Raft /propose failed with HTTP {st}: {body}"
+        "rebalance through an mTLS Raft /propose failed with HTTP {st}: {body}"
     );
     assert!(
         body.to_ascii_lowercase().contains("\"committed\""),

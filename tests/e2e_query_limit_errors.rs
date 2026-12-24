@@ -29,7 +29,7 @@ impl Drop for TempDirGuard {
 
 fn make_temp_dir(tag: &str) -> TempDirGuard {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra220_{}_{}",
+        "trajectdb_e2e_{}_{}",
         tag,
         SpanId::new_random().to_hex()
     ));
@@ -109,7 +109,7 @@ fn ch_tcp_query(addr: std::net::SocketAddr, sql: &str) -> Result<(), (i32, Strin
 
     let rev = 54405u64;
     write_varint(&mut writer, 0).unwrap();
-    write_ch_string(&mut writer, "tra220-ch").unwrap();
+    write_ch_string(&mut writer, "tdb-ch").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, rev).unwrap();
@@ -152,15 +152,15 @@ fn ch_tcp_query(addr: std::net::SocketAddr, sql: &str) -> Result<(), (i32, Strin
 
     // Client::Query (1)
     write_varint(&mut writer, 1).unwrap();
-    write_ch_string(&mut writer, "tra220-q").unwrap();
+    write_ch_string(&mut writer, "tdb-q").unwrap();
     writer.write_all(&[1u8]).unwrap();
     write_ch_string(&mut writer, "tester").unwrap();
-    write_ch_string(&mut writer, "tra220-q").unwrap();
+    write_ch_string(&mut writer, "tdb-q").unwrap();
     write_ch_string(&mut writer, "127.0.0.1:0").unwrap();
     writer.write_all(&[1u8]).unwrap();
-    write_ch_string(&mut writer, "tra220").unwrap();
-    write_ch_string(&mut writer, "tra220").unwrap();
-    write_ch_string(&mut writer, "tra220-ch").unwrap();
+    write_ch_string(&mut writer, "tdb").unwrap();
+    write_ch_string(&mut writer, "tdb").unwrap();
+    write_ch_string(&mut writer, "tdb-ch").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, used_rev).unwrap();

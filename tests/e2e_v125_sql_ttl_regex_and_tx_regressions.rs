@@ -47,7 +47,7 @@ impl Drop for DirGuard {
 
 #[test]
 fn correlated_subquery_errors_propagate_for_rbac_and_eval_failures() {
-    let g = DirGuard(temp_dir("tra8_corr_subq"));
+    let g = DirGuard(temp_dir("tdb_corr_subq"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
 
     db.query("CREATE TABLE t (id Int64) ENGINE = MergeTree() ORDER BY id")
@@ -87,12 +87,12 @@ fn correlated_subquery_errors_propagate_for_rbac_and_eval_failures() {
         let res = db.query_as_role(sql, Some("analyst"));
         assert!(
             res.is_err(),
-            "TRA-8 {label} must return Err for denied table `secret`, got {res:?}"
+            "{label} must return Err for denied table `secret`, got {res:?}"
         );
         let msg = res.unwrap_err().to_string().to_ascii_lowercase();
         assert!(
             msg.contains("permission denied"),
-            "TRA-8 {label} error must contain 'permission denied', got: {msg}"
+            "{label} error must contain 'permission denied', got: {msg}"
         );
     }
 
@@ -101,7 +101,7 @@ fn correlated_subquery_errors_propagate_for_rbac_and_eval_failures() {
         "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM t s WHERE s.id = t.id AND match('a1', E'(a)\\\\1'))";
     assert!(
         db.query_as_role(q_inner_err, Some("analyst")).is_err(),
-        "TRA-8 non-RBAC inner error in correlated NOT EXISTS must fail outer query"
+        "non-RBAC inner error in correlated NOT EXISTS must fail outer query"
     );
 
     // 3. After GRANT SELECT ON secret TO analyst: exact relational semantics!
@@ -122,7 +122,7 @@ fn correlated_subquery_errors_propagate_for_rbac_and_eval_failures() {
 
 #[test]
 fn custom_table_ttl_strict_validation_delete_where_and_compaction() {
-    let g = DirGuard(temp_dir("tra9_ttl"));
+    let g = DirGuard(temp_dir("tdb_ttl"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
 
     let now_s = (now_unix_nanos() / 1_000_000_000) as i64;
@@ -155,7 +155,7 @@ fn custom_table_ttl_strict_validation_delete_where_and_compaction() {
         );
         assert!(
             db.query(&create_sql).is_err(),
-            "TRA-9 CREATE TABLE ({label}) must fail closed for unsupported TTL: {ttl_clause}"
+            "CREATE TABLE ({label}) must fail closed for unsupported TTL: {ttl_clause}"
         );
 
         // ALTER ... MODIFY TTL path must fail closed and leave existing rows untouched on OPTIMIZE & VACUUM
@@ -173,7 +173,7 @@ fn custom_table_ttl_strict_validation_delete_where_and_compaction() {
         let alter_sql = format!("ALTER TABLE {tbl} MODIFY TTL {ttl_clause}");
         assert!(
             db.query(&alter_sql).is_err(),
-            "TRA-9 ALTER MODIFY TTL ({label}) must fail closed for unsupported TTL: {ttl_clause}"
+            "ALTER MODIFY TTL ({label}) must fail closed for unsupported TTL: {ttl_clause}"
         );
         db.query(&format!("OPTIMIZE TABLE {tbl} FINAL")).unwrap();
         db.query(&format!("VACUUM TABLE {tbl}")).unwrap();
@@ -183,7 +183,7 @@ fn custom_table_ttl_strict_validation_delete_where_and_compaction() {
             .rows[0][0]
             .as_i64()
             .unwrap();
-        assert_eq!(cnt, 2, "TRA-9 ({label}) rejected MODIFY TTL must preserve all rows");
+        assert_eq!(cnt, 2, "({label}) rejected MODIFY TTL must preserve all rows");
     }
 
     // Case 2 (`DELETE WHERE cond`): tested via BOTH CREATE and ALTER MODIFY TTL, triggered by BOTH
@@ -234,7 +234,7 @@ fn custom_table_ttl_strict_validation_delete_where_and_compaction() {
         assert_eq!(
             ids,
             vec![1, 3],
-            "TRA-9 Case 2 ({compact_cmd}, via_alter={via_alter}) must evict ONLY expired msg='drop' row (id=2), keeping id=1 and live id=3"
+            "Case 2 ({compact_cmd}, via_alter={via_alter}) must evict ONLY expired msg='drop' row (id=2), keeping id=1 and live id=3"
         );
     }
 
@@ -261,7 +261,7 @@ fn custom_table_ttl_strict_validation_delete_where_and_compaction() {
     assert_eq!(
         multi_ids,
         vec![2, 4],
-        "TRA-9 multi-rule DELETE TTL must enforce each rule independently"
+        "multi-rule DELETE TTL must enforce each rule independently"
     );
 }
 
@@ -341,7 +341,7 @@ fn ns_to_iso_utc(ts_ns: i64) -> String {
 
 #[test]
 fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
-    let g = DirGuard(temp_dir("tra10_date_trunc"));
+    let g = DirGuard(temp_dir("tdb_date_trunc"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
 
     // Repro 1-3: exact expected values on 2024-03-15
@@ -351,7 +351,7 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
             .rows[0][0]
             .as_i64(),
         Some(1_709_251_200_000_000_000),
-        "TRA-10 repro 1 (month)"
+        "repro 1 (month)"
     );
     assert_eq!(
         db.query("SELECT DATE_TRUNC('week', '2024-03-15 12:00:00')")
@@ -359,7 +359,7 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
             .rows[0][0]
             .as_i64(),
         Some(1_710_115_200_000_000_000),
-        "TRA-10 repro 2 (week = Mon 2024-03-11)"
+        "repro 2 (week = Mon 2024-03-11)"
     );
     assert_eq!(
         db.query("SELECT DATE_TRUNC('quarter', '2024-03-15 12:34:56')")
@@ -367,13 +367,13 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
             .rows[0][0]
             .as_i64(),
         Some(1_704_067_200_000_000_000),
-        "TRA-10 repro 3 (quarter = 2024-01-01)"
+        "repro 3 (quarter = 2024-01-01)"
     );
     // Unknown unit MUST return an error (NOT fall back to 1 second!)
     assert!(
         db.query("SELECT DATE_TRUNC('bogus', '2024-03-15 12:34:56')")
             .is_err(),
-        "TRA-10 DATE_TRUNC('bogus', ...) must return an error"
+        "DATE_TRUNC('bogus', ...) must return an error"
     );
 
     // Repro 4-5: 1,000 spans over 3 days of 2024 -> vectorized GROUP BY year == 1 row,
@@ -397,7 +397,7 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
     let r4 = db
         .query("SELECT DATE_TRUNC('year', start_ns) AS y, count(*) FROM spans GROUP BY y")
         .unwrap();
-    assert_eq!(r4.rows.len(), 1, "TRA-10 repro 4: expected 1 year bucket");
+    assert_eq!(r4.rows.len(), 1, "repro 4: expected 1 year bucket");
     assert_eq!(r4.rows[0][0].as_i64(), Some(1_704_067_200_000_000_000));
     assert_eq!(r4.rows[0][1].as_i64(), Some(1_000));
 
@@ -413,8 +413,8 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
     let gb_weeks: Vec<i64> = r5_gb.rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
     let dist_weeks: Vec<i64> = r5_dist.rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
     let mon_weeks: Vec<i64> = r5_mon.rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
-    assert_eq!(gb_weeks, dist_weeks, "TRA-10 repro 5: GROUP BY toStartOfWeek(x, 1) must match DISTINCT");
-    assert_eq!(gb_weeks, mon_weeks, "TRA-10 repro 5: toStartOfWeek(x, 1) must equal toMonday");
+    assert_eq!(gb_weeks, dist_weeks, "repro 5: GROUP BY toStartOfWeek(x, 1) must match DISTINCT");
+    assert_eq!(gb_weeks, mon_weeks, "repro 5: toStartOfWeek(x, 1) must equal toMonday");
     assert_eq!(
         gb_weeks[0], 1_710_115_200_000_000_000,
         "2024-03-15 Friday must truncate to Monday 2024-03-11"
@@ -487,7 +487,7 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
         for (ui, &u) in units.iter().enumerate() {
             let got = qr.rows[0][ui].as_i64().unwrap();
             let want = ref_date_trunc_ns(ts, u);
-            assert_eq!(got, want, "TRA-10 form (a) scalar mismatch for unit={u} ts={iso}");
+            assert_eq!(got, want, "form (a) scalar mismatch for unit={u} ts={iso}");
         }
     }
 
@@ -525,7 +525,7 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
             let want = ref_date_trunc_ns(ts, u);
             assert_eq!(
                 got, want,
-                "TRA-10 form (d) custom table mismatch idx={idx} unit={u} ts={}",
+                "form (d) custom table mismatch idx={idx} unit={u} ts={}",
                 ns_to_iso_utc(ts)
             );
         }
@@ -544,7 +544,7 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
         assert_eq!(
             qr.rows.len(),
             expected_counts.len(),
-            "TRA-10 custom table GROUP BY bucket count mismatch for unit={u}"
+            "custom table GROUP BY bucket count mismatch for unit={u}"
         );
         for row in &qr.rows {
             let b = row[0].as_i64().unwrap();
@@ -552,14 +552,14 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
             assert_eq!(
                 expected_counts.get(&b).copied(),
                 Some(c),
-                "TRA-10 custom table GROUP BY count mismatch for unit={u} bucket={b}"
+                "custom table GROUP BY count mismatch for unit={u} bucket={b}"
             );
         }
     }
 
     // Forms (b) & (c): Separate DB with 10,000 spans covering 1970-01-01..2100-12-31 (`start_ns > 0`,
     // since `start_ns == 0` is the Span ingest unset-timestamp sentinel; `ts == 0` is verified in forms (a) & (d)!)
-    let g_sp = DirGuard(temp_dir("tra10_spans"));
+    let g_sp = DirGuard(temp_dir("tdb_spans"));
     let db_sp = TrajectDb::open(DbConfig::new(&g_sp.0)).unwrap();
     let mut pos_timestamps: Vec<i64> = timestamps_all
         .iter()
@@ -606,7 +606,7 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
         assert_eq!(
             qr_gb.rows.len(),
             expected_counts.len(),
-            "TRA-10 form (b) spans GROUP BY bucket count mismatch for unit={u}"
+            "form (b) spans GROUP BY bucket count mismatch for unit={u}"
         );
         for row in &qr_gb.rows {
             let b = row[0].as_i64().unwrap();
@@ -614,7 +614,7 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
             assert_eq!(
                 expected_counts.get(&b).copied(),
                 Some(c),
-                "TRA-10 form (b) spans GROUP BY count mismatch for unit={u} bucket={b}"
+                "form (b) spans GROUP BY count mismatch for unit={u} bucket={b}"
             );
         }
 
@@ -625,13 +625,13 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
         assert_eq!(
             qr_dist.rows.len(),
             expected_counts.len(),
-            "TRA-10 form (c) spans DISTINCT bucket count mismatch for unit={u}"
+            "form (c) spans DISTINCT bucket count mismatch for unit={u}"
         );
         for row in &qr_dist.rows {
             let b = row[0].as_i64().unwrap();
             assert!(
                 expected_counts.contains_key(&b),
-                "TRA-10 form (c) spans DISTINCT returned unexpected bucket {b} for unit={u}"
+                "form (c) spans DISTINCT returned unexpected bucket {b} for unit={u}"
             );
         }
     }
@@ -641,7 +641,7 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
         db_sp
             .query("SELECT DATE_TRUNC('bogus', start_ns) AS b, count(*) FROM spans GROUP BY b")
             .is_err(),
-        "TRA-10 unknown unit in spans GROUP BY must return error"
+        "unknown unit in spans GROUP BY must return error"
     );
 }
 
@@ -651,7 +651,7 @@ fn date_trunc_calendar_exact_10000_timestamps_all_four_forms() {
 
 #[test]
 fn regex_sql_repro_matrix_and_controls() {
-    let g = DirGuard(temp_dir("tra12_regex"));
+    let g = DirGuard(temp_dir("tdb_regex"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
 
     // 1. Supported RE2 escapes (\A, \z, \xHH) must return exact RE2 values!
@@ -709,7 +709,7 @@ fn regex_sql_repro_matrix_and_controls() {
         let res = db.query(sql);
         assert!(
             res.is_err(),
-            "TRA-12 unsupported regex escape MUST error for `{sql}`, got {res:?}"
+            "unsupported regex escape MUST error for `{sql}`, got {res:?}"
         );
     }
 
@@ -729,7 +729,7 @@ fn regex_sql_repro_matrix_and_controls() {
         let res = db.query(sql);
         assert!(
             res.is_err(),
-            "TRA-12 non-constant invalid pattern MUST error for `{sql}`, got {res:?}"
+            "non-constant invalid pattern MUST error for `{sql}`, got {res:?}"
         );
     }
 
@@ -752,29 +752,29 @@ fn regex_sql_repro_matrix_and_controls() {
 fn named_encryption_keys_rejected_without_master_keyring() {
     // Full WAL and flushed restart cases are covered in e2e_named_key_persistence;
     // this test verifies rejected DDL and clean reopen without a master key.
-    let g = DirGuard(temp_dir("tra16_ddl"));
+    let g = DirGuard(temp_dir("tdb_ddl"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
-    assert!(!db.has_key_ring(), "TRA-16 must open with no master key");
+    assert!(!db.has_key_ring(), "must open with no master key");
 
     // SQL CREATE ENCRYPTION KEY (no FROM SECRET) must fail closed!
     let sql_err = db.query("CREATE ENCRYPTION KEY 'pii'");
     assert!(
         matches!(sql_err, Err(DbError::PermissionDenied(_))),
-        "TRA-16: CREATE ENCRYPTION KEY without master key must fail closed, got {sql_err:?}"
+        "CREATE ENCRYPTION KEY without master key must fail closed, got {sql_err:?}"
     );
 
     // SQL CREATE ENCRYPTION KEY ... FROM SECRET must also fail closed!
     let secret_err = db.query("CREATE ENCRYPTION KEY 'pii' FROM SECRET 'pass'");
     assert!(
         matches!(secret_err, Err(DbError::PermissionDenied(_))),
-        "TRA-16: CREATE ENCRYPTION KEY FROM SECRET without master key must fail closed, got {secret_err:?}"
+        "CREATE ENCRYPTION KEY FROM SECRET without master key must fail closed, got {secret_err:?}"
     );
 
     // Rust API create_named_encryption_key must also fail closed!
     let api_err = db.create_named_encryption_key("pii", [0x5Au8; 32]);
     assert!(
         matches!(api_err, Err(DbError::PermissionDenied(_))),
-        "TRA-16: Rust API create_named_encryption_key without master key must fail closed, got {api_err:?}"
+        "Rust API create_named_encryption_key without master key must fail closed, got {api_err:?}"
     );
 
     // CREATE TABLE ... ENCRYPTED WITH KEY must also fail closed!
@@ -783,7 +783,7 @@ fn named_encryption_keys_rejected_without_master_keyring() {
     );
     assert!(
         matches!(tbl_err, Err(DbError::PermissionDenied(_))),
-        "TRA-16: CREATE TABLE ENCRYPTED WITH KEY without master key must fail closed, got {tbl_err:?}"
+        "CREATE TABLE ENCRYPTED WITH KEY without master key must fail closed, got {tbl_err:?}"
     );
 
     drop(db);
@@ -1053,7 +1053,7 @@ fn pb_any(type_url: &str, value: &[u8]) -> Vec<u8> {
 
 #[test]
 fn pgwire_and_flight_sql_tx_guard_and_relational_rollback() {
-    let g = DirGuard(temp_dir("tra23_tx_wire"));
+    let g = DirGuard(temp_dir("tdb_tx_wire"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
 
     // Seed all 5 non-transactional targets + 1 plain relational control table
@@ -1123,7 +1123,7 @@ fn pgwire_and_flight_sql_tx_guard_and_relational_rollback() {
         assert_eq!(
             code_a.as_deref(),
             Some("0A000"),
-            "TRA-23 PGwire {label} BEGIN; write must return SQLSTATE 0A000, got {code_a:?}"
+            "PGwire {label} BEGIN; write must return SQLSTATE 0A000, got {code_a:?}"
         );
         let _ = pg_query(&mut conn, "ROLLBACK");
 
@@ -1131,12 +1131,12 @@ fn pgwire_and_flight_sql_tx_guard_and_relational_rollback() {
         assert_eq!(pg_query(&mut conn, "BEGIN").0, None);
         assert_eq!(pg_query(&mut conn, "SAVEPOINT s").0, None);
         let (code_sp_a, _) = pg_query(&mut conn, stmt_a);
-        assert_eq!(code_sp_a.as_deref(), Some("0A000"), "TRA-23 PGwire {label} savepoint flow write A");
+        assert_eq!(code_sp_a.as_deref(), Some("0A000"), "PGwire {label} savepoint flow write A");
         // Verify PGwire enters aborted-tx state (`25P02`) until ROLLBACK TO SAVEPOINT clears it
         assert_eq!(pg_query(&mut conn, "SELECT 1").0.as_deref(), Some("25P02"));
         assert_eq!(pg_query(&mut conn, "ROLLBACK TO SAVEPOINT s").0, None);
         let (code_sp_b, _) = pg_query(&mut conn, stmt_b);
-        assert_eq!(code_sp_b.as_deref(), Some("0A000"), "TRA-23 PGwire {label} savepoint flow write B");
+        assert_eq!(code_sp_b.as_deref(), Some("0A000"), "PGwire {label} savepoint flow write B");
         let _ = pg_query(&mut conn, "ROLLBACK");
     }
 
@@ -1165,7 +1165,7 @@ fn pgwire_and_flight_sql_tx_guard_and_relational_rollback() {
         .iter()
         .filter_map(|r| r[0].as_i64())
         .collect();
-    assert_eq!(r_ids, vec![10], "TRA-23 PGwire relational control must keep only id=10");
+    assert_eq!(r_ids, vec![10], "PGwire relational control must keep only id=10");
 
     // ── PART 2: Real Arrow Flight SQL gRPC client ────────────────────────────
     let begin_tx = || -> Vec<u8> {
@@ -1243,11 +1243,11 @@ fn pgwire_and_flight_sql_tx_guard_and_relational_rollback() {
         let (st, msg) = flight_update(stmt_a, &tx);
         assert_ne!(
             st, 0,
-            "TRA-23 Flight SQL {label} inside active tx must fail closed, got status 0"
+            "Flight SQL {label} inside active tx must fail closed, got status 0"
         );
         assert!(
             msg.contains("0A000"),
-            "TRA-23 Flight SQL {label} error must report SQLSTATE 0A000, got: {msg}"
+            "Flight SQL {label} error must report SQLSTATE 0A000, got: {msg}"
         );
         end_tx(&tx, 2 /* ROLLBACK */);
     }
@@ -1270,7 +1270,7 @@ fn pgwire_and_flight_sql_tx_guard_and_relational_rollback() {
         .iter()
         .filter_map(|r| r[0].as_i64())
         .collect();
-    assert_eq!(r_ids_after, vec![10], "TRA-23 Flight SQL relational ROLLBACK must undo id=99");
+    assert_eq!(r_ids_after, vec![10], "Flight SQL relational ROLLBACK must undo id=99");
 
     flight.stop();
     pg.stop();

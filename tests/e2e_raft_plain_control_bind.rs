@@ -25,7 +25,7 @@ struct DirGuard(PathBuf);
 impl DirGuard {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_tra371_{}_{}_{}",
+            "trajectdb_e2e_{}_{}_{}",
             tag,
             std::process::id(),
             std::time::SystemTime::now()
@@ -128,14 +128,14 @@ fn test_raft_env_health_bind_on_all_interfaces_serves_probes_only() {
     let (st_topo, body_topo) = http_request(&probe_addr, "GET", "/topology", "").expect("GET /topology");
     assert_eq!(
         st_topo, 404,
-        "TRA-371: plaintext raft must not serve /topology on a non-loopback health bind (got {st_topo}: {body_topo})"
+        "plaintext raft must not serve /topology on a non-loopback health bind (got {st_topo}: {body_topo})"
     );
     // With the propose callback wired, a garbage body is answered 400 "invalid catalog command".
     let (st_prop, body_prop) =
         http_request(&probe_addr, "POST", "/propose", "not-a-catalog-command").expect("POST /propose");
     assert_eq!(
         st_prop, 404,
-        "TRA-371: plaintext raft must not serve POST /propose on a non-loopback health bind (got {st_prop}: {body_prop})"
+        "plaintext raft must not serve POST /propose on a non-loopback health bind (got {st_prop}: {body_prop})"
     );
 
     // Probes keep working on the same listener.
@@ -214,7 +214,7 @@ fn test_raft_refuses_plaintext_non_loopback_topology_bind() {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!(
-                    "TRA-371: raft kept running with a plaintext non-loopback --topology-bind and no --allow-insecure-bind"
+                    "raft kept running with a plaintext non-loopback --topology-bind and no --allow-insecure-bind"
                 );
             }
             None => std::thread::sleep(Duration::from_millis(50)),

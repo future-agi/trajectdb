@@ -1,4 +1,4 @@
-//!  Live PostgreSQL V2 Shipped-Binary E2E Suite
+//! Live PostgreSQL V2 Shipped-Binary E2E Suite
 //!
 //! Exercises the shipped `trajectdb pg-mirror` binary end-to-end against a real local
 //! PostgreSQL 15+ server (zero mock protocol shortcuts, zero silent `SKIPPING` when
@@ -38,7 +38,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "tdb_tra95_{tag}_{}_{}",
+        "tdb_e2e_{tag}_{}_{}",
         std::process::id(),
         nanos
     ));
@@ -355,7 +355,7 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
         ALTER TABLE public.dlq_src ALTER COLUMN payload SET STORAGE EXTERNAL;
         INSERT INTO public.dlq_src VALUES (1, 'init', (SELECT string_agg(md5('dlq_' || g::text), '') FROM generate_series(1, 800) g));
 
-        CREATE PUBLICATION pub_tra95 FOR TABLE
+        CREATE PUBLICATION pub_tdb FOR TABLE
             public.big_docs,
             public.events_p1,
             public.events_p2,
@@ -372,7 +372,7 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
     let target_url = format!("http://{}", srv.addr);
 
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let ck_path = dir.join("tra95.pgcd");
+    let ck_path = dir.join("tdb.pgcd");
     let metrics_port = free_port();
     let route_spec = "public.events_p1=events,public.events_p2=events,public.events_p3=events,\
                       public.events_c3=events";
@@ -394,9 +394,9 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
                 "disable",
                 "--allow-private-endpoints",
                 "--slot",
-                "slot_tra95_v2",
+                "slot_tdb_v2",
                 "--publication",
-                "pub_tra95",
+                "pub_tdb",
                 "--target-url",
                 &target_url,
                 "--checkpoint",
@@ -444,7 +444,7 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
         .unwrap_or(0);
     assert!(
         snap_chunks > 1,
-        "TRA-35/TRA-95: expected snapshot_parallel_chunks_total > 1, got {snap_chunks}\n{m_snap}"
+        "expected snapshot_parallel_chunks_total > 1, got {snap_chunks}\n{m_snap}"
     );
     let events_cnt = db
         .query("SELECT count() FROM events FINAL WHERE _peerdb_is_deleted = 0")
@@ -452,7 +452,7 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
     assert_eq!(
         events_cnt.rows[0][0],
         JsonValue::Int(30),
-        "TRA-154: 3 partition tables routed to `events` must total 30 rows"
+        "3 partition tables routed to `events` must total 30 rows"
     );
 
     // 3b. TRUNCATE one routed partition (`public.events_p1`) on the shared destination:
@@ -655,7 +655,7 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
     pg.exec(
         "BEGIN; \
          INSERT INTO public.big_docs VALUES (20001, 'two_phase_row', '2026-06-17 00:00:00+00'::timestamptz, 7); \
-         PREPARE TRANSACTION 'gid_tra95_live';",
+         PREPARE TRANSACTION 'gid_tdb_live';",
     );
     wait_until(Duration::from_secs(20), "2PC prepared", || {
         http_get_text(metrics_port, "/metrics")
@@ -677,7 +677,7 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
             .and_then(|m| prom_metric_value(&m, "trajectdb_pg_mirror_ready"))
             == Some(1)
     });
-    pg.exec("COMMIT PREPARED 'gid_tra95_live';");
+    pg.exec("COMMIT PREPARED 'gid_tdb_live';");
     pg.exec("UPDATE public.dlq_src SET note = 'changed_without_toast' WHERE id = 1;");
 
     wait_until(
@@ -698,11 +698,11 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
     assert!(
         prom_metric_value(&m_phase2, "trajectdb_pg_mirror_two_phase_committed_total").unwrap_or(0)
             > 0,
-        "TRA-35/TRA-95: expected two_phase_committed_total > 0\n{m_phase2}"
+        "expected two_phase_committed_total > 0\n{m_phase2}"
     );
     assert!(
         prom_metric_value(&m_phase2, "trajectdb_pg_mirror_dlq_rows_total").unwrap_or(0) > 0,
-        "TRA-35/TRA-95: expected dlq_rows_total > 0\n{m_phase2}"
+        "expected dlq_rows_total > 0\n{m_phase2}"
     );
     let _stderr2 = stop_child(&mut mirror2);
 
@@ -737,9 +737,9 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
             "disable",
             "--allow-private-endpoints",
             "--slot",
-            "slot_tra95_v2",
+            "slot_tdb_v2",
             "--publication",
-            "pub_tra95",
+            "pub_tdb",
             "--tables",
             "public.big_docs",
             "--target-url",
@@ -752,7 +752,7 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
         .expect("run --verify-parity-deep --target-url");
     assert!(
         parity_http.status.success(),
-        "TRA-29/TRA-35: --verify-parity-deep on --target-url failed:\nstdout: {}\nstderr: {}",
+        "--verify-parity-deep on --target-url failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&parity_http.stdout),
         String::from_utf8_lossy(&parity_http.stderr)
     );
@@ -779,9 +779,9 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
             "disable",
             "--allow-private-endpoints",
             "--slot",
-            "slot_tra95_local",
+            "slot_tdb_local",
             "--publication",
-            "pub_tra95",
+            "pub_tdb",
             "--tables",
             "public.events_p1",
             "--data",
@@ -818,9 +818,9 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
             "disable",
             "--allow-private-endpoints",
             "--slot",
-            "slot_tra95_local",
+            "slot_tdb_local",
             "--publication",
-            "pub_tra95",
+            "pub_tdb",
             "--tables",
             "public.events_p1",
             "--data",
@@ -833,7 +833,7 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
         .expect("run --verify-parity-deep --data");
     assert!(
         parity_local.status.success(),
-        "TRA-35: --verify-parity-deep on --data failed:\nstdout: {}\nstderr: {}",
+        "--verify-parity-deep on --data failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&parity_local.stdout),
         String::from_utf8_lossy(&parity_local.stderr)
     );
@@ -843,7 +843,7 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
 
 #[test]
 fn test_02_live_pg_shipped_binary_default_spill_pk_updates_and_large_toast() {
-    let dir = temp_dir("tra32_defaults");
+    let dir = temp_dir("tdb_defaults");
     let Some(pg) = require_or_spawn_pg(&dir, "test_02_live_pg_shipped_binary_default_spill") else {
         let _ = fs::remove_dir_all(&dir);
         return;
@@ -856,14 +856,14 @@ fn test_02_live_pg_shipped_binary_default_spill_pk_updates_and_large_toast() {
             payload TEXT NOT NULL
         );
         ALTER TABLE public.bulk_items ALTER COLUMN payload SET STORAGE EXTERNAL;
-        CREATE PUBLICATION pub_tra32_def FOR TABLE public.bulk_items;
+        CREATE PUBLICATION pub_tdb_def FOR TABLE public.bulk_items;
         "#,
     );
 
     let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("server_db"))).unwrap());
     let srv = spawn_server(db.as_ref().clone(), "127.0.0.1:0", 4).expect("spawn HTTP server");
     let target_url = format!("http://{}", srv.addr);
-    let ck_path = dir.join("tra32_def.pgcd");
+    let ck_path = dir.join("tdb_def.pgcd");
     let mport = free_port();
     let bin = env!("CARGO_BIN_EXE_trajectdb");
 
@@ -884,9 +884,9 @@ fn test_02_live_pg_shipped_binary_default_spill_pk_updates_and_large_toast() {
             "disable",
             "--allow-private-endpoints",
             "--slot",
-            "slot_tra32_def",
+            "slot_tdb_def",
             "--publication",
-            "pub_tra32_def",
+            "pub_tdb_def",
             "--target-url",
             &target_url,
             "--checkpoint",
@@ -931,7 +931,7 @@ fn test_02_live_pg_shipped_binary_default_spill_pk_updates_and_large_toast() {
         "marker mirrored and slot confirmed_flush_lsn past the bulk commit",
         || {
             live_row_count(&db, "bulk_items") == Some(JsonValue::Int(2565))
-                && slot_confirmed_flush_passed(&pg, "slot_tra32_def", &bulk_commit_lsn)
+                && slot_confirmed_flush_passed(&pg, "slot_tdb_def", &bulk_commit_lsn)
         },
     );
 
@@ -939,7 +939,7 @@ fn test_02_live_pg_shipped_binary_default_spill_pk_updates_and_large_toast() {
     assert_eq!(
         prom_metric_value(&metrics, "trajectdb_pg_mirror_reconnects_total").unwrap_or(99),
         0,
-        "TRA-32: default spill settings must mirror large TX with zero reconnects\n{metrics}"
+        "default spill settings must mirror large TX with zero reconnects\n{metrics}"
     );
     let _ = stop_child(&mut mirror);
 
@@ -960,9 +960,9 @@ fn test_02_live_pg_shipped_binary_default_spill_pk_updates_and_large_toast() {
             "disable",
             "--allow-private-endpoints",
             "--slot",
-            "slot_tra32_def",
+            "slot_tdb_def",
             "--publication",
-            "pub_tra32_def",
+            "pub_tdb_def",
             "--target-url",
             &target_url,
             "--checkpoint",
@@ -973,7 +973,7 @@ fn test_02_live_pg_shipped_binary_default_spill_pk_updates_and_large_toast() {
         .expect("run --verify-parity-deep");
     assert!(
         parity.status.success(),
-        "TRA-32: deep parity failed after bulk insert + PK updates + TOAST:\nstdout: {}\nstderr: {}",
+        "deep parity failed after bulk insert + PK updates + TOAST:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&parity.stdout),
         String::from_utf8_lossy(&parity.stderr)
     );
@@ -982,7 +982,7 @@ fn test_02_live_pg_shipped_binary_default_spill_pk_updates_and_large_toast() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// the same mixed transaction as test_02 (3,564 buffered ops: 2,500 inserts, 500
+/// The same mixed transaction as test_02 (3,564 buffered ops: 2,500 inserts, 500
 /// PK-changing UPDATEs at 2 ops each, 64 TOAST rows), but with `--max-tx-buffer-ops 1000` so the
 /// transaction is over the ops cap while every other flag stays at the shipped default (spill on at
 /// 32 MiB). The cap is lowered rather than the load raised so the test stays CI-sized; the
@@ -993,7 +993,7 @@ fn test_02_live_pg_shipped_binary_default_spill_pk_updates_and_large_toast() {
 /// row, advance the slot past the commit, leave no spill file and not reconnect.
 #[test]
 fn test_03_live_pg_shipped_binary_over_ops_cap_spills_and_advances_slot() {
-    let dir = temp_dir("tra32_over_cap");
+    let dir = temp_dir("tdb_over_cap");
     let Some(pg) = require_or_spawn_pg(&dir, "test_03_live_pg_shipped_binary_over_ops_cap") else {
         let _ = fs::remove_dir_all(&dir);
         return;
@@ -1006,17 +1006,17 @@ fn test_03_live_pg_shipped_binary_over_ops_cap_spills_and_advances_slot() {
             payload TEXT NOT NULL
         );
         ALTER TABLE public.cap_items ALTER COLUMN payload SET STORAGE EXTERNAL;
-        CREATE PUBLICATION pub_tra32_cap FOR TABLE public.cap_items;
+        CREATE PUBLICATION pub_tdb_cap FOR TABLE public.cap_items;
         "#,
     );
 
     let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("server_db"))).unwrap());
     let srv = spawn_server(db.as_ref().clone(), "127.0.0.1:0", 4).expect("spawn HTTP server");
     let target_url = format!("http://{}", srv.addr);
-    let ck_path = dir.join("tra32_cap.pgcd");
+    let ck_path = dir.join("tdb_cap.pgcd");
     let mport = free_port();
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let slot = "slot_tra32_cap";
+    let slot = "slot_tdb_cap";
 
     let mut mirror = Command::new(bin)
         .env("TRAJECTDB_PG_PASSWORD", &pg.password)
@@ -1036,7 +1036,7 @@ fn test_03_live_pg_shipped_binary_over_ops_cap_spills_and_advances_slot() {
             "--slot",
             slot,
             "--publication",
-            "pub_tra32_cap",
+            "pub_tdb_cap",
             "--target-url",
             &target_url,
             "--checkpoint",
@@ -1088,7 +1088,7 @@ fn test_03_live_pg_shipped_binary_over_ops_cap_spills_and_advances_slot() {
     assert_eq!(
         moved.rows[0][0],
         JsonValue::Int(500),
-        "TRA-32: all 500 PK-changed rows must be live under their new ids"
+        "all 500 PK-changed rows must be live under their new ids"
     );
     let old_ids = db
         .query("SELECT count() FROM cap_items FINAL WHERE _peerdb_is_deleted = 0 AND id <= 500")
@@ -1096,7 +1096,7 @@ fn test_03_live_pg_shipped_binary_over_ops_cap_spills_and_advances_slot() {
     assert_eq!(
         old_ids.rows[0][0],
         JsonValue::Int(0),
-        "TRA-32: the 500 pre-UPDATE ids must be tombstoned"
+        "the 500 pre-UPDATE ids must be tombstoned"
     );
 
     pg.exec("INSERT INTO public.cap_items VALUES (900001, 'post_cap_marker');");
@@ -1112,12 +1112,12 @@ fn test_03_live_pg_shipped_binary_over_ops_cap_spills_and_advances_slot() {
     let metrics = http_get_text(mport, "/metrics").unwrap();
     assert!(
         prom_metric_value(&metrics, "trajectdb_pg_mirror_tx_spills_total").unwrap_or(0) > 0,
-        "TRA-32: the over-cap TX must spill under the default CLI spill setting\n{metrics}"
+        "the over-cap TX must spill under the default CLI spill setting\n{metrics}"
     );
     assert_eq!(
         prom_metric_value(&metrics, "trajectdb_pg_mirror_reconnects_total").unwrap_or(99),
         0,
-        "TRA-32: the over-cap TX must apply without a reconnect/replay loop\n{metrics}"
+        "the over-cap TX must apply without a reconnect/replay loop\n{metrics}"
     );
     let _ = stop_child(&mut mirror);
 
@@ -1129,7 +1129,7 @@ fn test_03_live_pg_shipped_binary_over_ops_cap_spills_and_advances_slot() {
         .collect();
     assert!(
         leaked.is_empty(),
-        "TRA-32: spill files must be removed after the commit is applied: {leaked:?}"
+        "spill files must be removed after the commit is applied: {leaked:?}"
     );
 
     let parity = Command::new(bin)
@@ -1150,7 +1150,7 @@ fn test_03_live_pg_shipped_binary_over_ops_cap_spills_and_advances_slot() {
             "--slot",
             slot,
             "--publication",
-            "pub_tra32_cap",
+            "pub_tdb_cap",
             "--target-url",
             &target_url,
             "--checkpoint",
@@ -1161,7 +1161,7 @@ fn test_03_live_pg_shipped_binary_over_ops_cap_spills_and_advances_slot() {
         .expect("run --verify-parity-deep");
     assert!(
         parity.status.success(),
-        "TRA-32: deep parity failed after the over-cap TX:\nstdout: {}\nstderr: {}",
+        "deep parity failed after the over-cap TX:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&parity.stdout),
         String::from_utf8_lossy(&parity.stderr)
     );

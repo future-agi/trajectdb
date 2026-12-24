@@ -29,7 +29,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let p = std::env::temp_dir().join(format!(
-        "tdb_tra331_{tag}_{}_{}",
+        "tdb_e2e_{tag}_{}_{}",
         std::process::id(),
         nanos
     ));
@@ -370,7 +370,7 @@ fn forest_tuples_from_batches(batches: &[RecordBatch]) -> Vec<ForestTuple> {
 fn test_e2e_sql_and_http_rollout_forest_multiturn() {
     let dir = temp_dir("e2e_sql_http");
     let mut cfg = DbConfig::new(&dir);
-    cfg.api_keys = vec!["admin_tra331".into()];
+    cfg.api_keys = vec!["admin_tdb".into()];
     let db = TrajectDb::open(cfg).unwrap();
 
     let ta = TraceId::new_random();
@@ -456,7 +456,7 @@ fn test_e2e_sql_and_http_rollout_forest_multiturn() {
         "/api/v1/rl/rollout-forest",
         &[
             ("Content-Type", "application/json"),
-            ("X-API-Key", "admin_tra331"),
+            ("X-API-Key", "admin_tdb"),
         ],
         req_body,
     );
@@ -496,7 +496,7 @@ fn test_e2e_sql_and_http_rollout_forest_multiturn() {
         &[
             ("Content-Type", "application/json"),
             ("Accept", "application/vnd.apache.arrow.stream"),
-            ("X-API-Key", "admin_tra331"),
+            ("X-API-Key", "admin_tdb"),
         ],
         req_body,
     );

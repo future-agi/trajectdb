@@ -16,7 +16,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_trajectdb");
 
 fn unique_root(tag: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
-        "trajectdb_tra293_{tag}_{}",
+        "trajectdb_e2e_{tag}_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = fs::remove_dir_all(&root);
@@ -121,11 +121,11 @@ impl Drop for Session {
 
 fn assert_locked(target: &Path, work: &Path) {
     match LockedBundle::acquire(target, None) {
-        Ok(_) => panic!("TRA-293: a second acquire must fail while a session holds the bundle"),
+        Ok(_) => panic!("a second acquire must fail while a session holds the bundle"),
         Err(err) => assert!(err.to_string().contains("already locked"), "{err}"),
     }
     match pack_dir_to_tdb(work, target) {
-        Ok(_) => panic!("TRA-293: a standalone pack must be refused while a session holds the bundle"),
+        Ok(_) => panic!("a standalone pack must be refused while a session holds the bundle"),
         Err(err) => assert!(err.to_string().contains("already locked"), "{err}"),
     }
 }
@@ -195,7 +195,7 @@ fn embedded_session_locks_packs_and_releases_on_close_and_stdin_eof() {
     assert_eq!(first.send("CLOSE"), "OK");
     match LockedBundle::acquire(&target, None) {
         Ok(reopened) => drop(reopened),
-        Err(err) => panic!("TRA-293: the lock must be free once CLOSE replies: {err}"),
+        Err(err) => panic!("the lock must be free once CLOSE replies: {err}"),
     }
     assert!(first.wait_exit().success());
 
@@ -220,7 +220,7 @@ fn embedded_session_locks_packs_and_releases_on_close_and_stdin_eof() {
     assert!(second.wait_exit().success());
     match LockedBundle::acquire(&target, None) {
         Ok(reopened) => drop(reopened),
-        Err(err) => panic!("TRA-293: stdin EOF must release the lock: {err}"),
+        Err(err) => panic!("stdin EOF must release the lock: {err}"),
     }
     assert_eq!(bundle_names(&target, &root), ["first_step"]);
 

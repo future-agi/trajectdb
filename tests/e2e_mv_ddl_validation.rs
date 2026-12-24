@@ -47,7 +47,7 @@ fn make_span(idx: u64, model: &str, team: &str, start_ns: u64) -> Span {
 
 #[test]
 fn rejects_unsupported_clauses_qualifiers_and_functions_at_create() {
-    let dir = TempDirGuard::new("tdb_tra276");
+    let dir = TempDirGuard::new("tdb_tdb");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
 
     db.query("CREATE TABLE model_owner (model String, team String, tier String) ENGINE = MergeTree ORDER BY model")
@@ -232,7 +232,7 @@ fn rejects_unsupported_clauses_qualifiers_and_functions_at_create() {
 /// refuse them and create nothing; computable keys must still match the base SELECT.
 #[test]
 fn rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
-    let dir = TempDirGuard::new("tdb_tra276_eval");
+    let dir = TempDirGuard::new("tdb_eval");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
 
     let rejected = [

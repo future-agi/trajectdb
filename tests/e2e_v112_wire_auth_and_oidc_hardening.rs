@@ -1,7 +1,7 @@
 //! Comprehensive Hardening Regression Suite for Wire, Auth & Reader Fixes
 //! covering ALL 15 verified findings:
 //! 1. PGwire binary array bounded recursion depth (max 8) + strict `22P02` on malformed binary params
-//! 2. ClickHouse HTTP `FORMAT Native` & TCP 4-byte 0-col/1M-row bomb + 64× row-map amplification cap
+//! 2. ClickHouse HTTP `FORMAT Native` & TCP 4-byte 0-col/1M-row malformed block + 64× row-map amplification cap
 //! 3. ClickHouse HTTP `INSERT INTO spans` Native/JSONEachRow & OTLP/HTTP `allowed_tables` RBAC gate
 //! 4. ZSTD streaming `window_log_max(23)` / `window_log_max(16)` capping 10-byte `windowLog=27` bombs
 //! 5. ClickHouse HTTP parameter quote-breakout & `replace_current_database_calls` backslash desync
@@ -10,7 +10,7 @@
 //! 8. PGwire `db.is_read_only()`, comment-stripped `BEGIN READ ONLY`, & real `RELEASE SAVEPOINT`
 //! 9. `pg_catalog.pg_matviews` legacy MV owner & explicit `allowed_tables` filtering
 //! 10. PGwire UTF-8 slice panics (`+€a`, `SET\u{00A0}`), `i64::MIN` overflows, & non-finite `NaN`/`Infinity` float params
-//! 11. OIDC JWKS SSRF IPv6 transition/translation prefixes (`64:ff9b:/96`, `:ffff:0:0/96`, `2002:/16`, etc.)
+//! 11. OIDC JWKS destination-host validation IPv6 transition/translation prefixes (`64:ff9b:/96`, `:ffff:0:0/96`, `2002:/16`, etc.)
 //! 12. OIDC `configure()` vs in-flight JWKS refresh generation race + mixed-`kty` JWKS parsing
 //! 13. HTTP chained decompression cumulative cap (max 2 layers) & pre-decompression rate-limit ordering
 //! 14. Read-only MCP (`-32003`), trailing-slash dict/export REST (`403`), TCP dict insert (`497`), & unified `VERSION()` (`24.8.1.1`)
@@ -446,7 +446,7 @@ fn ch_read_exception(s: &mut TcpStream) -> (i32, String) {
 }
 
 // ============================================================================
-// TEST 1: hardening check — PGwire Deeply Nested Binary Array (No Crash, Clean `22P02`)
+// TEST 1: PGwire Deeply Nested Binary Array (No Crash, Clean `22P02`)
 //         + Strict Malformed Binary Parameter Rejection
 // ============================================================================
 
@@ -521,7 +521,7 @@ fn test_pgwire_binary_array_recursion_depth_and_malformed_22p02() {
 }
 
 // ============================================================================
-// TEST 2: hardening check — ClickHouse HTTP `FORMAT Native` & TCP Native Block OOM
+// TEST 2: ClickHouse HTTP `FORMAT Native` & TCP Native Block OOM
 //         (4-Byte 0-Col/1M-Row Bomb + 64× Row-Map Amplification Cap)
 // ============================================================================
 
@@ -567,7 +567,7 @@ fn test_clickhouse_native_zero_col_bomb_and_64x_rowmap_amplification() {
     );
 
     // Verify live ClickHouse HTTP endpoint returns 413 / CH code 241 for the amplification bomb
-    // and 400 for the 4-byte 0-col/1M-row bomb!
+    // and 400 for the 4-byte 0-col/1M-row malformed block!
     let dir = temp_dir("ch_native_oom");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
@@ -695,7 +695,7 @@ fn test_clickhouse_native_zero_col_bomb_and_64x_rowmap_amplification() {
 }
 
 // ============================================================================
-// TEST 3: hardening check — ClickHouse HTTP `INSERT INTO spans` Native/JSONEachRow
+// TEST 3: ClickHouse HTTP `INSERT INTO spans` Native/JSONEachRow
 //         & OTLP/HTTP `allowed_tables` RBAC Gate
 // ============================================================================
 
@@ -830,7 +830,7 @@ fn test_clickhouse_http_and_otlp_span_write_rbac_allowed_tables() {
 }
 
 // ============================================================================
-// TEST 4: hardening check — Unbounded ZSTD `windowLog=27` (128 MiB) 10-Byte Bomb Capped
+// TEST 4: Unbounded ZSTD `windowLog=27` (128 MiB) 10-Byte Oversized Window Payload Capped
 // ============================================================================
 
 #[test]
@@ -900,7 +900,7 @@ fn test_zstd_window_log_27_10byte_bomb_capped_http_and_clickhouse() {
 }
 
 // ============================================================================
-// TEST 5: hardening check — ClickHouse HTTP Parameter Quote-Breakout & Backslash Desync
+// TEST 5: ClickHouse HTTP Parameter Quote-Breakout & Backslash Desync
 // ============================================================================
 
 #[test]
@@ -913,7 +913,7 @@ fn test_clickhouse_http_param_quote_breakout_and_backslash_desync() {
     let r_db = send_raw_http(&srv.addr, "POST", "/", &[], b"CREATE DATABASE tenant_db");
     assert_eq!(r_db.status, 200);
 
-    // 1. Exact hardening check exploit: `param_a=\` + `param_b=a'database()` under `?database=tenant_db`!
+    // 1. Escaped-backslash parameter case: `param_a=\` + `param_b=a'database()` under `?database=tenant_db`!
     //    Previously caused quote breakout because `replace_current_database_calls` ran AFTER
     //    substitution and treated `\` as escaping the closing quote of `'\'`!
     let r_exp = send_raw_http(
@@ -1041,8 +1041,8 @@ fn test_clickhouse_http_param_quote_breakout_and_backslash_desync() {
 }
 
 // ============================================================================
-// TEST 6: hardening check + hardening check + hardening check — OIDC JWKS Slowloris Concurrency,
-//         IPv6 SSRF Transition Prefixes, `configure()` Generation Race & Mixed `kty`
+// TEST 6: OIDC JWKS Slowloris Concurrency,
+//         IPv6 destination-host validation Transition Prefixes, `configure()` Generation Race & Mixed `kty`
 // ============================================================================
 
 fn build_jwks_json(keys: &[(&str, &[u8])]) -> String {
@@ -1076,7 +1076,7 @@ fn make_oidc_claims(sub: &str, exp: i64) -> BTreeMap<String, JsonValue> {
 
 #[test]
 fn test_oidc_jwks_slowloris_ssrf_and_generation_race() {
-    // --- A. hardening check: IPv6 Transition/Translation SSRF Prefixes Blocked ---
+    // --- A. IPv6 Transition/Translation destination-host validation Prefixes Blocked ---
     for blocked_v6 in [
         "https://[64:ff9b::a9fe:a9fe]/jwks.json",     // NAT64 well-known 64:ff9b::/96
         "https://[64:ff9b:1::a9fe:a9fe]/jwks.json",   // NAT64 local-use 64:ff9b:1::/48
@@ -1101,7 +1101,7 @@ fn test_oidc_jwks_slowloris_ssrf_and_generation_race() {
         );
     }
 
-    // --- B. hardening check: Slowloris Hard Deadline + Non-Blocking Concurrent Valid JWTs ---
+    // --- B. Slowloris Hard Deadline + Non-Blocking Concurrent Valid JWTs ---
     let secret_k1 = b"rt3a-oidc-k1-valid-secret-32byte";
     let body_k1 = build_jwks_json(&[("k1", secret_k1)]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1167,13 +1167,13 @@ fn test_oidc_jwks_slowloris_ssrf_and_generation_race() {
     let jwt_k1 = sign_jwt_hs256(Some("k1"), &claims, secret_k1);
     assert!(verifier.verify_jwt_at(&jwt_k1, 1_800_000_000).is_ok());
 
-    // Spawn attacker thread triggering unknown-`kid` slowloris refresh!
+    // Spawn malformed input thread triggering unknown-`kid` slowloris refresh!
     let v_att = verifier.clone();
     let jwt_unknown = sign_jwt_hs256(Some("attacker-slowloris-kid"), &claims, b"wrong");
     let att_start = Instant::now();
     let att_handle = thread::spawn(move || v_att.verify_jwt_at(&jwt_unknown, 1_800_000_000));
 
-    // Wait until attacker is actively blocked inside the slowloris read
+    // Wait until malformed input is actively blocked inside the slowloris read
     let wait_start = Instant::now();
     while !slow_entered.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(2) {
         thread::sleep(Duration::from_millis(10));
@@ -1204,7 +1204,7 @@ fn test_oidc_jwks_slowloris_ssrf_and_generation_race() {
     stop_srv.store(true, Ordering::Release);
     srv_handle.join().unwrap();
 
-    // --- C. hardening check: `configure()` vs In-Flight JWKS Refresh Generation Race + Mixed `kty` ---
+    // --- C. `configure()` vs In-Flight JWKS Refresh Generation Race + Mixed `kty` ---
     let secret_stale = b"stale-idp-key-must-be-discarded!";
     let secret_fresh = b"fresh-configured-key-32-bytes!!!";
     let stale_body = build_jwks_json(&[("stale_kid", secret_stale)]);
@@ -1279,7 +1279,7 @@ fn test_oidc_jwks_slowloris_ssrf_and_generation_race() {
 }
 
 // ============================================================================
-// TEST 7: hardening check — `__trajectdb_raw_*` Anti-Spoofing via JSON String Columns
+// TEST 7: `__trajectdb_raw_*` Anti-Spoofing via JSON String Columns
 // ============================================================================
 
 #[test]
@@ -1336,7 +1336,7 @@ fn test_span_raw_id_anti_spoofing_via_json_string_columns() {
 }
 
 // ============================================================================
-// TEST 8: hardening check + hardening check + hardening check + hardening check — PGwire Read-Only Replica,
+// TEST 8: PGwire Read-Only Replica,
 //         Comment-Stripped `BEGIN READ ONLY`, Real `RELEASE SAVEPOINT`,
 //         `pg_matviews` Owner Filter, & UTF-8 / `NaN` / `i64::MIN` Hardening
 // ============================================================================
@@ -1548,7 +1548,7 @@ fn test_pgwire_readonly_savepoints_matviews_and_utf8_panics() {
 }
 
 // ============================================================================
-// TEST 9: hardening check — HTTP Chained Decompression Cumulative Cap (Max 2 Layers)
+// TEST 9: HTTP Chained Decompression Cumulative Cap (Max 2 Layers)
 //         & Pre-Decompression Rate-Limit Ordering
 // ============================================================================
 
@@ -1648,7 +1648,7 @@ fn test_http_chained_decompression_cap_and_pre_decomp_rate_limit() {
 }
 
 // ============================================================================
-// TEST 10: hardening check + hardening check — Read-Only MCP (`-32003`), Trailing-Slash Dict &
+// TEST 10: Read-Only MCP (`-32003`), Trailing-Slash Dict &
 //          Export REST (`403`), ClickHouse TCP Dict Insert (`497`), & Unified `VERSION()`
 // ============================================================================
 
@@ -1815,7 +1815,7 @@ fn test_readonly_mcp_rest_ch_tcp_and_unified_version() {
 }
 
 // ============================================================================
-// TEST 11: hardening check — Multi-Shard Reader `X-TrajectDB-Target-Shard` Dispatch
+// TEST 11: Multi-Shard Reader `X-TrajectDB-Target-Shard` Dispatch
 //          + `X-TrajectDB-Served-Shard` + Fail-Closed 400/404
 // ============================================================================
 
@@ -1935,7 +1935,7 @@ fn test_multi_shard_reader_target_shard_dispatch_and_fail_closed() {
 
 #[test]
 fn pgwire_enforces_session_and_transaction_read_only_for_simple_and_extended() {
-    let dir = temp_dir("tra129");
+    let dir = temp_dir("tdb");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let trace_id = TraceId::new_random();
     db.ingest_span(Span {
@@ -2020,7 +2020,7 @@ fn pgwire_enforces_session_and_transaction_read_only_for_simple_and_extended() {
 
 #[test]
 fn no_chain_transaction_end_keeps_default_read_only_enforced() {
-    let dir = temp_dir("tra129_chain");
+    let dir = temp_dir("tdb_chain");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.set_api_key(vec!["local_admin".into()]).unwrap();
     db.create_role(RoleDef {
@@ -2084,7 +2084,7 @@ fn no_chain_transaction_end_keeps_default_read_only_enforced() {
 
 #[test]
 fn engine_begin_under_default_read_only_opens_read_only_transaction() {
-    let dir = temp_dir("tra129_explain_begin");
+    let dir = temp_dir("tdb_explain_begin");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.set_api_key(vec!["local_admin".into()]).unwrap();
     db.create_role(RoleDef {

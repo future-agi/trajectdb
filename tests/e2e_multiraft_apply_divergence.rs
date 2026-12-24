@@ -22,7 +22,7 @@ use trajectdb::error::DbError;
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra62_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -174,7 +174,7 @@ fn test_missing_table_on_follower_halts_apply_and_recovers_on_repair() {
         assert_eq!(query_count(db, "t_ok"), 10, "positive control node {i}");
     }
 
-    //  repro: create custom table `t` locally (not via Raft) on leader and f1 ONLY.
+    // repro: create custom table `t` locally (not via Raft) on leader and f1 ONLY.
     let create_sql = "CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id";
     dbs[leader_idx].query(create_sql).expect("create t on leader");
     dbs[f1_idx].query(create_sql).expect("create t on f1");
@@ -208,7 +208,7 @@ fn test_missing_table_on_follower_halts_apply_and_recovers_on_repair() {
         let f2_st = nodes[f2_idx].shard_status(0).expect("f2 status");
         assert!(
             f2_st.last_applied < ins_idx,
-            "TRA-62 violation: follower f2 silently advanced last_applied={} >= ins_idx={} while table `t` is missing!",
+            "violation: follower f2 silently advanced last_applied={} >= ins_idx={} while table `t` is missing!",
             f2_st.last_applied,
             ins_idx
         );
@@ -219,7 +219,7 @@ fn test_missing_table_on_follower_halts_apply_and_recovers_on_repair() {
     }
     assert!(
         saw_halted_flag && dbs[f2_idx].is_multi_raft_apply_halted(),
-        "TRA-62 violation: halted follower f2 must set multi_raft_apply_halted so /readyz returns 503"
+        "violation: halted follower f2 must set multi_raft_apply_halted so /readyz returns 503"
     );
     let readyz_halted = trajectdb::server::routes::handle_request(
         &dbs[f2_idx],
@@ -233,7 +233,7 @@ fn test_missing_table_on_follower_halts_apply_and_recovers_on_repair() {
     );
     assert_eq!(
         readyz_halted.status, 503,
-        "TRA-62 violation: /readyz must return 503 while follower apply is halted, got {}",
+        "violation: /readyz must return 503 while follower apply is halted, got {}",
         readyz_halted.status
     );
 
@@ -310,7 +310,7 @@ fn test_missing_table_on_follower_halts_apply_and_recovers_on_repair() {
 #[test]
 fn test_tde_locked_keyring_on_follower_halts_apply_and_recovers_on_unlock() {
     let dir = make_temp_dir("tde_locked");
-    let master_key = derive_key_from_secret("tra62-tde-master-secret");
+    let master_key = derive_key_from_secret("tdb-tde-master-secret");
     let mut nodes = Vec::new();
     for node_id in 1..=3u64 {
         let mut cfg =
@@ -400,7 +400,7 @@ fn test_tde_locked_keyring_on_follower_halts_apply_and_recovers_on_unlock() {
         let f2_st = nodes[f2_idx].shard_status(0).expect("f2 status");
         assert!(
             f2_st.last_applied < ins_idx,
-            "TRA-62 TDE violation: locked follower f2 silently advanced last_applied={} >= ins_idx={}!",
+            "TDE violation: locked follower f2 silently advanced last_applied={} >= ins_idx={}!",
             f2_st.last_applied,
             ins_idx
         );
@@ -408,7 +408,7 @@ fn test_tde_locked_keyring_on_follower_halts_apply_and_recovers_on_unlock() {
     }
     assert!(
         dbs[f2_idx].is_multi_raft_apply_halted(),
-        "TRA-62 TDE violation: locked follower f2 must set multi_raft_apply_halted"
+        "TDE violation: locked follower f2 must set multi_raft_apply_halted"
     );
 
     // Unlock f2's KeyRing and verify it applies the 100 rows cleanly.

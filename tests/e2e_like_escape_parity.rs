@@ -33,7 +33,7 @@ impl Drop for DirGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra118_{prefix}_{}_{n}",
+        "trajectdb_e2e_{prefix}_{}_{n}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -235,10 +235,10 @@ fn like_escape_and_coordinator_single_node_parity() {
 }
 
 /// Fixture values, already in byte order: `%` < `\` and `_` < `x`.
-const TRA118_VALUES: [&str; 4] = ["100%", r"100\x", "a_b", "axb"];
+const TDB_VALUES: [&str; 4] = ["100%", r"100\x", "a_b", "axb"];
 
-/// `(operator, pattern and optional ESCAPE, indexes of the matching TRA118_VALUES)`.
-const TRA118_CHECKS: [(&str, &[usize]); 10] = [
+/// `(operator, pattern and optional ESCAPE, indexes of the matching TDB_VALUES)`.
+const TDB_CHECKS: [(&str, &[usize]); 10] = [
     ("LIKE 'a#_b' ESCAPE '#'", &[2]),
     ("LIKE '100#%' ESCAPE '#'", &[0]),
     ("NOT LIKE 'a#_b' ESCAPE '#'", &[0, 1, 3]),
@@ -254,17 +254,17 @@ const TRA118_CHECKS: [(&str, &[usize]); 10] = [
     (r"LIKE '100\%' ESCAPE '\'", &[0]),
 ];
 
-fn tra118_expected(ids: &[usize]) -> Vec<String> {
-    ids.iter().map(|&i| TRA118_VALUES[i].to_string()).collect()
+fn tdb_expected(ids: &[usize]) -> Vec<String> {
+    ids.iter().map(|&i| TDB_VALUES[i].to_string()).collect()
 }
 
 /// Insert the chosen fixtures into a `samples` custom table and as spans (`name` and
 /// `attributes['k']`).
-fn tra118_seed(db: &TrajectDb, ids: &[usize]) {
+fn tdb_seed(db: &TrajectDb, ids: &[usize]) {
     db.query("CREATE TABLE samples (s String) ENGINE = MergeTree ORDER BY s")
         .unwrap();
     for &i in ids {
-        let value = TRA118_VALUES[i];
+        let value = TDB_VALUES[i];
         db.query(&format!("INSERT INTO samples VALUES ('{value}')"))
             .unwrap();
         let mut sp = Span {
@@ -282,7 +282,7 @@ fn tra118_seed(db: &TrajectDb, ids: &[usize]) {
 }
 
 /// SQL truth value of a result cell (`NULL` is `None`).
-fn tra118_truth(sql: &str, cell: &JsonValue) -> Option<bool> {
+fn tdb_truth(sql: &str, cell: &JsonValue) -> Option<bool> {
     match cell {
         JsonValue::Bool(b) => Some(*b),
         JsonValue::Int(i) => Some(*i != 0),
@@ -295,14 +295,14 @@ fn tra118_truth(sql: &str, cell: &JsonValue) -> Option<bool> {
 fn escaped_patterns_before_and_after_flush() {
     let g = DirGuard(temp_dir("flush"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
-    tra118_seed(&db, &[0, 1, 2, 3]);
+    tdb_seed(&db, &[0, 1, 2, 3]);
 
     for flushed in [false, true] {
         if flushed {
             db.custom_tables().flush_table("samples").unwrap();
             db.flush().unwrap();
         }
-        for (pattern, ids) in TRA118_CHECKS {
+        for (pattern, ids) in TDB_CHECKS {
             for (table, key, filter) in [
                 ("samples", "s", "s"),
                 ("spans", "name", "name"),
@@ -311,7 +311,7 @@ fn escaped_patterns_before_and_after_flush() {
                 let sql = format!("SELECT {key} FROM {table} WHERE {filter} {pattern}");
                 assert_eq!(
                     query_strings(&db, &sql),
-                    tra118_expected(ids),
+                    tdb_expected(ids),
                     "`{sql}` (flushed={flushed})"
                 );
                 let count = format!("SELECT count(*) FROM {table} WHERE {filter} {pattern}");
@@ -336,7 +336,7 @@ fn escaped_patterns_before_and_after_flush() {
         .query(sql)
         .unwrap_or_else(|e| panic!("SQL `{sql}` failed: {e}"))
         .rows;
-    let truth: Vec<Option<bool>> = rows[0].iter().map(|c| tra118_truth(sql, c)).collect();
+    let truth: Vec<Option<bool>> = rows[0].iter().map(|c| tdb_truth(sql, c)).collect();
     assert_eq!(truth, vec![Some(true), Some(true), None, Some(true)], "{sql}");
 
     // A multi-character escape string is an error.
@@ -354,7 +354,7 @@ fn two_shard_coordinator_direct_derived_and_having() {
     for sid in 0..2usize {
         let db = TrajectDb::open(DbConfig::new(g.0.join(sid.to_string()))).unwrap();
         // Shard 0 holds `100%` and `a_b`; shard 1 holds `100\x` and `axb`.
-        tra118_seed(&db, &[sid, sid + 2]);
+        tdb_seed(&db, &[sid, sid + 2]);
         db.custom_tables().flush_table("samples").unwrap();
         db.flush().unwrap();
         let srv = spawn_server_with_config(db, HttpServerConfig::new("127.0.0.1:0")).unwrap();
@@ -364,7 +364,7 @@ fn two_shard_coordinator_direct_derived_and_having() {
     let coord_addr = format!("127.0.0.1:{}", free_port());
     let coord = spawn_coordinator(ring, &coord_addr).unwrap();
 
-    for (pattern, ids) in TRA118_CHECKS {
+    for (pattern, ids) in TDB_CHECKS {
         for (src, col, filter) in [
             ("spans", "name", "name"),
             ("(SELECT name FROM spans)", "name", "name"),
@@ -374,7 +374,7 @@ fn two_shard_coordinator_direct_derived_and_having() {
             let sql = format!("SELECT {col} FROM {src} WHERE {filter} {pattern}");
             assert_eq!(
                 post_coord_query(&coord_addr, &sql),
-                tra118_expected(ids),
+                tdb_expected(ids),
                 "coordinator `{sql}`"
             );
         }
@@ -399,7 +399,7 @@ fn two_shard_coordinator_direct_derived_and_having() {
             })
             .collect();
         names.sort();
-        assert_eq!(names, tra118_expected(ids), "coordinator `{sql}`");
+        assert_eq!(names, tdb_expected(ids), "coordinator `{sql}`");
     }
 
     coord.stop();

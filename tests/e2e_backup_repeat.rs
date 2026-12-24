@@ -4,7 +4,7 @@ use trajectdb::storage::backup::{create_backup, restore_backup, verify_backup};
 
 #[test]
 fn repeat_backup_never_damages_the_last_verified_generation() -> trajectdb::Result<()> {
-    let dir = std::env::temp_dir().join(format!("tra246-{}", SpanId::new_random().to_hex()));
+    let dir = std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()));
     let src = dir.join("db");
     let dst = dir.join("backup");
     fs::create_dir_all(src.join("custom_tables"))?;

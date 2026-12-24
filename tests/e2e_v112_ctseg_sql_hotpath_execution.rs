@@ -16,7 +16,7 @@
 //!    `SUM(a*(1-b)*(1+c))`) with and without NULLs.
 //! 5. Persistent `ScopedWorkerPool` panic propagation + recovery, nested re-entrancy, and
 //!    multi-threaded concurrency stress.
-//! 6. TDE-safe bounded CLOCK-LRU `CtBlockCache`: warm hits, capacity eviction, `NamedKey` bypass,
+//! 6. TDE-safe bounded CLOCK-LRU `CtBlockCache`: warm hits, capacity eviction, `NamedKey` circumvention,
 //!    TDE fail-closed enforcement, and invalidation across mutations/DDL/shredding.
 //! 7. Streaming fact-table join probe API (`scan_segment_tiles_for_join`) AND remote
 //!    object-store `publish_to_object_store` -> zero-local-copy `mount_from_object_store` -> lazy Range-GET
@@ -1366,7 +1366,7 @@ fn test_06_clock_lru_block_cache_tde_safety_eviction_and_invalidation() {
         .unwrap();
     store.compact_table("cache_tbl").unwrap();
 
-    // 6A. NamedKey column MUST bypass CLOCK-LRU cache completely (0 cache hits & 0 entries added)!
+    // 6A. NamedKey column MUST circumvention CLOCK-LRU cache completely (0 cache hits & 0 entries added)!
     let (h0, _, _, e0) = store.block_cache_stats();
     for _ in 0..3 {
         let r = store

@@ -1,4 +1,4 @@
-//!  upgrade coverage. These tiny fixtures were produced by the historical
+//! Upgrade coverage. These tiny fixtures were produced by the historical
 //! open_persistent and open_persistent_encrypted writers, dropped without a
 //! checkpoint. Each stream has finite IMU readings on either side of a dropout.
 //! The ABI case submitted 1e39 via traject_edge_exec_json, overflowing f32.

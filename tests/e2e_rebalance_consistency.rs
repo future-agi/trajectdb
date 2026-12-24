@@ -1,4 +1,4 @@
-//!  E2E tests against the shipped `trajectdb` binary (`serve` + `coordinator`).
+//! E2E tests against the shipped `trajectdb` binary (`serve` + `coordinator`).
 //!
 //! The coordinator's rebalance state dir is passed through the `TRAJECTDB_STATE_DIR` env var, and
 //! the quiescence-timeout case sends `quiescence_timeout_ms` in the rebalance body. Both were
@@ -663,7 +663,7 @@ enum PostCutoverFault {
     QuiescenceTimeout,
 }
 
-fn run_tra18_post_cutover_fault_scenario(fault: PostCutoverFault, use_raft: bool) {
+fn run_tdb_post_cutover_fault_scenario(fault: PostCutoverFault, use_raft: bool) {
     let label = match fault {
         PostCutoverFault::Prune500 => "prune_500",
         PostCutoverFault::PartialPrune => "partial_prune",
@@ -673,7 +673,7 @@ fn run_tra18_post_cutover_fault_scenario(fault: PostCutoverFault, use_raft: bool
     };
     let mode = if use_raft { "raft" } else { "standalone" };
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir(&format!("tra18_{mode}_{label}"));
+    let dir = make_temp_dir(&format!("tdb_{mode}_{label}"));
 
     let shard_addrs: Vec<String> = (0..4)
         .map(|_| format!("127.0.0.1:{}", free_port()))
@@ -995,19 +995,19 @@ fn run_tra18_post_cutover_fault_scenario(fault: PostCutoverFault, use_raft: bool
 fn test_03_post_cutover_failures_and_restart_standalone_and_raft() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for &use_raft in &[false, true] {
-        run_tra18_post_cutover_fault_scenario(PostCutoverFault::Prune500, use_raft);
-        run_tra18_post_cutover_fault_scenario(PostCutoverFault::PartialPrune, use_raft);
-        run_tra18_post_cutover_fault_scenario(PostCutoverFault::FinalFlush500, use_raft);
-        run_tra18_post_cutover_fault_scenario(PostCutoverFault::FinalDeltaExport500, use_raft);
-        run_tra18_post_cutover_fault_scenario(PostCutoverFault::QuiescenceTimeout, use_raft);
+        run_tdb_post_cutover_fault_scenario(PostCutoverFault::Prune500, use_raft);
+        run_tdb_post_cutover_fault_scenario(PostCutoverFault::PartialPrune, use_raft);
+        run_tdb_post_cutover_fault_scenario(PostCutoverFault::FinalFlush500, use_raft);
+        run_tdb_post_cutover_fault_scenario(PostCutoverFault::FinalDeltaExport500, use_raft);
+        run_tdb_post_cutover_fault_scenario(PostCutoverFault::QuiescenceTimeout, use_raft);
     }
 }
 
-fn run_tra18_deletes_across_phases(abort_before_cutover: bool, use_raft: bool) {
+fn run_tdb_deletes_across_phases(abort_before_cutover: bool, use_raft: bool) {
     let mode = if use_raft { "raft" } else { "standalone" };
     let outcome = if abort_before_cutover { "aborted" } else { "committed" };
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir(&format!("tra18_del_{mode}_{outcome}"));
+    let dir = make_temp_dir(&format!("tdb_del_{mode}_{outcome}"));
 
     let shard_addrs: Vec<String> = (0..4)
         .map(|_| format!("127.0.0.1:{}", free_port()))
@@ -1270,8 +1270,8 @@ fn run_tra18_deletes_across_phases(abort_before_cutover: bool, use_raft: bool) {
 fn test_04_deletes_in_every_phase_zero_resurrection() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for &use_raft in &[false, true] {
-        run_tra18_deletes_across_phases(false, use_raft);
-        run_tra18_deletes_across_phases(true, use_raft);
+        run_tdb_deletes_across_phases(false, use_raft);
+        run_tdb_deletes_across_phases(true, use_raft);
     }
 }
 
@@ -1282,7 +1282,7 @@ fn test_04_deletes_in_every_phase_zero_resurrection() {
 fn test_05_all_read_paths_during_pruning_and_prune_source_false() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra18_read_paths");
+    let dir = make_temp_dir("tdb_read_paths");
 
     let shard_addrs: Vec<String> = (0..5)
         .map(|_| format!("127.0.0.1:{}", free_port()))
@@ -1331,7 +1331,7 @@ fn test_05_all_read_paths_during_pruning_and_prune_source_false() {
         }
         let sid = format!("{:016x}", 0x5000_0000_0000_0001u64 + (i as u64));
         batch.push(format!(
-            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"tra18_search_span_{i}","user_id":"u_readpath","start_ns":{},"end_ns":{},"embedding":[1.0,0.0,0.0,0.0]}}"#,
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"tdb_search_span_{i}","user_id":"u_readpath","start_ns":{},"end_ns":{},"embedding":[1.0,0.0,0.0,0.0]}}"#,
             1_760_000_000_000_000_000u64 + (i as u64) * 1000,
             1_760_000_000_000_000_500u64 + (i as u64) * 1000,
         ));
@@ -1349,7 +1349,7 @@ fn test_05_all_read_paths_during_pruning_and_prune_source_false() {
 
     // Insert 1 unmigrated `media_assets` row on the migrating trace!
     let media_body = format!(
-        r#"{{"trace_id":"{migrating_tid}","media_type":"text","mime_type":"text/plain","data_text":"tra18_unmigrated_media"}}"#
+        r#"{{"trace_id":"{migrating_tid}","media_type":"text","mime_type":"text/plain","data_text":"tdb_unmigrated_media"}}"#
     );
     let (mst, mresp) = http_req(
         &coord_addr,
@@ -1447,7 +1447,7 @@ fn test_05_all_read_paths_during_pruning_and_prune_source_false() {
         let (hst, hbody) = sql_exec(
             &coord_addr,
             &[],
-            "SELECT trace_id, span_id FROM spans ORDER BY bm25(name, 'tra18_search_span') DESC LIMIT 200",
+            "SELECT trace_id, span_id FROM spans ORDER BY bm25(name, 'tdb_search_span') DESC LIMIT 200",
         );
         assert_eq!(hst, 200, "[{stage}] hybrid search failed: {hbody}");
         let hv = json::parse(&hbody).unwrap();
@@ -1510,9 +1510,9 @@ fn test_05_all_read_paths_during_pruning_and_prune_source_false() {
 fn test_06_standalone_default_state_dir_apikeys_auto_rollforward_and_concurrent_writers() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra18_standalone_auth");
+    let dir = make_temp_dir("tdb_standalone_auth");
     let keys_file = dir.join("api_keys.txt");
-    let admin_key = "tra18-admin-rollforward-secret";
+    let admin_key = "tdb-admin-rollforward-secret";
     fs::write(&keys_file, format!("admin:{admin_key}\n")).unwrap();
     let auth_hdr = format!("Bearer {admin_key}");
     let auth_headers = [("Authorization", auth_hdr.as_str())];
@@ -1708,13 +1708,13 @@ fn test_06_standalone_default_state_dir_apikeys_auto_rollforward_and_concurrent_
 fn test_07_multi_raft_shards_rebalance_commit() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("tra18_multiraft_rebal");
+    let dir = make_temp_dir("tdb_multiraft_rebal");
 
     let s0_http = format!("127.0.0.1:{}", free_port());
     let s0_raft = format!("127.0.0.1:{}", free_port());
     let s1_http = format!("127.0.0.1:{}", free_port());
     let s1_raft = format!("127.0.0.1:{}", free_port());
-    let tok = "tra18-mr-peer-tok";
+    let tok = "tdb-mr-peer-tok";
 
     let spawn_mr_shard = |name: &str, shard_id: u32, node_id: u64, http: &str, raft: &str| {
         let child = Command::new(bin)
@@ -1835,7 +1835,7 @@ fn test_07_multi_raft_shards_rebalance_commit() {
 #[test]
 fn test_08_prune_source_false_chained_migration_and_fanouts() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = make_temp_dir("tra18_fanouts");
+    let dir = make_temp_dir("tdb_fanouts");
     let bin = env!("CARGO_BIN_EXE_trajectdb");
 
     let s0_addr = format!("127.0.0.1:{}", free_port());
@@ -1873,7 +1873,7 @@ fn test_08_prune_source_false_chained_migration_and_fanouts() {
         let tid = format!("{:032x}", base_tid + i);
         let sid = format!("{:016x}", 0x1000u64 + i as u64);
         let span_json = format!(
-            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"tra18_op","kind":"LLM","status":"ERROR","status_message":"tra18 token needle failure","start_ns":{},"end_ns":{},"user_id":"user_{}","model":"tra18-model-{}","output_text":"tra18 unique haystack alpha beta","cost_usd":0.01}}]"#,
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"tdb_op","kind":"LLM","status":"ERROR","status_message":"tdb token needle failure","start_ns":{},"end_ns":{},"user_id":"user_{}","model":"tdb-model-{}","output_text":"tdb unique haystack alpha beta","cost_usd":0.01}}]"#,
             1_700_000_000_000_000_000u64 + (i as u64) * 1_000,
             1_700_000_000_000_000_500u64 + (i as u64) * 1_000,
             i % 4,
@@ -1890,7 +1890,7 @@ fn test_08_prune_source_false_chained_migration_and_fanouts() {
         assert!(c == 200 || c == 201 || c == 202, "span ingest {c}: {b}");
 
         let ann_json = format!(
-            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"tra18_human_eval","score":0.9,"label":"pass","source":"HUMAN","evaluator_version":"ann_1","comment":"human note {i}"}}"#
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"tdb_human_eval","score":0.9,"label":"pass","source":"HUMAN","evaluator_version":"ann_1","comment":"human note {i}"}}"#
         );
         let (ac, ab) = http_req(
             &coord_addr,
@@ -2041,7 +2041,7 @@ fn test_08_prune_source_false_chained_migration_and_fanouts() {
 #[test]
 fn test_09_restart_in_preparing_auto_abort_and_explicit_abort() {
     let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = make_temp_dir("tra18_abort");
+    let dir = make_temp_dir("tdb_abort");
     let bin = env!("CARGO_BIN_EXE_trajectdb");
 
     let s0_addr = format!("127.0.0.1:{}", free_port());
@@ -2161,7 +2161,7 @@ fn test_10_stats_cold_segments_and_aux_prune_target_ring_filter() {
     use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
     use trajectdb::storage::tiering::RetentionPolicy;
 
-    let dir = make_temp_dir("tra18_cold_aux");
+    let dir = make_temp_dir("tdb_cold_aux");
     let data_dir = dir.join("db");
     let cold_dir = dir.join("cold_obj");
     fs::create_dir_all(&cold_dir).unwrap();

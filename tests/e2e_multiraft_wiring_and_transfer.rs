@@ -19,7 +19,7 @@ use trajectdb::model::span::Span;
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra155_{label}_{}_{}",
+        "trajectdb_e2e_{label}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -127,7 +127,7 @@ fn reported_base_term(body: &[u8]) -> Option<u64> {
 fn test_shipped_binary_wires_delete_by_filter_and_epoch_fence() {
     let dir = make_temp_dir("shipped_wiring");
     let bin = trajectdb_bin();
-    let admin_key = "tra155_admin_secret_key";
+    let admin_key = "tdb_admin_secret_key";
 
     let mut shard_http_addrs = Vec::new();
     let mut raft_addrs = Vec::new();
@@ -207,7 +207,7 @@ fn test_shipped_binary_wires_delete_by_filter_and_epoch_fence() {
         .expect("spawn coordinator");
     _children.push(ChildGuard(Some(coord)));
 
-    let auth_hdr = [("Authorization", "Bearer tra155_admin_secret_key")];
+    let auth_hdr = [("Authorization", "Bearer tdb_admin_secret_key")];
     wait_until(Duration::from_secs(15), "coordinator ready", || {
         http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
     });
@@ -224,7 +224,7 @@ fn test_shipped_binary_wires_delete_by_filter_and_epoch_fence() {
     // Ingest a trace through coordinator
     let trace_hex = "15500000000000000000000000000001";
     let otlp = format!(
-        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{trace_hex}","spanId":"1550000000000001","name":"tra155_span","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000"}}]}}]}}]}}"#
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{trace_hex}","spanId":"1550000000000001","name":"tdb_span","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000"}}]}}]}}]}}"#
     );
     let (st, body) = http_req(&coord_addr, "POST", "/v1/traces", &auth_hdr, Some(otlp.as_bytes())).unwrap();
     assert_eq!(st, 200, "OTLP ingest failed: {}", String::from_utf8_lossy(&body));
@@ -921,7 +921,7 @@ fn test_graceful_transfer_aborts_and_skips_timeout_now_when_followers_lag() {
     let sp = Span {
         trace_id: TraceId::new_random(),
         span_id: SpanId::new_random(),
-        name: "tra155_commit".into(),
+        name: "tdb_commit".into(),
         ..Default::default()
     };
     let (idx, term, _) = g1

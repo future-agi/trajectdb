@@ -23,7 +23,7 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(label: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "tdb_tra252_{label}_{}_{}_{}",
+        "tdb_e2e_{label}_{}_{}_{}",
         std::process::id(),
         seq,
         now_unix_nanos()
@@ -118,7 +118,7 @@ impl LivePostgresGuard {
 
         let pgdata = root.join("pgdata");
         let pwfile = root.join("pgpass.txt");
-        let password = "pg_tra252_pw_42".to_string();
+        let password = "pg_tdb_pw_42".to_string();
         let user = "pgmirror_user".to_string();
         fs::write(&pwfile, format!("{password}\n")).unwrap();
 
@@ -277,7 +277,7 @@ fn test_live_pg_retype_using_and_numeric_typmod() {
         INSERT INTO vc VALUES (1, 'hello', 0);
         CREATE TABLE plain_widen(id int PRIMARY KEY, amount int, note text);
         INSERT INTO plain_widen SELECT g, g, '' FROM generate_series(1, 50) g;
-        CREATE PUBLICATION p_tra252_a FOR TABLE o, prices, vc, plain_widen;
+        CREATE PUBLICATION p_tdb_a FOR TABLE o, prices, vc, plain_widen;
         "#,
     );
 
@@ -289,9 +289,9 @@ fn test_live_pg_retype_using_and_numeric_typmod() {
         "postgres",
         &pg.user,
         &pg.password,
-        "slot_tra252_a",
-        "p_tra252_a",
-        dir.join("slot_tra252_a.pgcd"),
+        "slot_tdb_a",
+        "p_tdb_a",
+        dir.join("slot_tdb_a.pgcd"),
     );
     cfg.pg_tls_mode = PgTlsMode::Disable;
     cfg.network_policy = NetworkEndpointPolicy {
@@ -400,7 +400,7 @@ fn test_live_pg_drop_and_readd_online_restart_and_back_to_back() {
         if require_live_pg() {
             panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
         }
-        eprintln!("SKIPPING test_tra252_live_pg_drop_and_readd: local postgres unavailable");
+        eprintln!("SKIPPING test_tdb_live_pg_drop_and_readd: local postgres unavailable");
         let _ = fs::remove_dir_all(&dir);
         return;
     };
@@ -413,13 +413,13 @@ fn test_live_pg_drop_and_readd_online_restart_and_back_to_back() {
         INSERT INTO s_b2b SELECT g, 'old' FROM generate_series(1, 100) g;
         CREATE TABLE s_restart(id int PRIMARY KEY, status text);
         INSERT INTO s_restart SELECT g, 'old' FROM generate_series(1, 100) g;
-        CREATE PUBLICATION p_tra252_b FOR TABLE s, s_b2b, s_restart;
+        CREATE PUBLICATION p_tdb_b FOR TABLE s, s_b2b, s_restart;
         "#,
     );
 
     let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb"))).unwrap());
     let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
-    let ck_path = dir.join("slot_tra252_b.pgcd");
+    let ck_path = dir.join("slot_tdb_b.pgcd");
 
     let make_cfg = || {
         let mut cfg = PgMirrorConfig::new(
@@ -428,8 +428,8 @@ fn test_live_pg_drop_and_readd_online_restart_and_back_to_back() {
             "postgres",
             &pg.user,
             &pg.password,
-            "slot_tra252_b",
-            "p_tra252_b",
+            "slot_tdb_b",
+            "p_tdb_b",
             &ck_path,
         );
         cfg.pg_tls_mode = PgTlsMode::Disable;
@@ -637,7 +637,7 @@ fn assert_retype_reconciled(db: &TrajectDb, table: &str, label: &str) {
     );
 }
 
-/// a change in the SAME transaction as `ALTER COLUMN TYPE... USING`, decoded before the
+/// A change in the SAME transaction as `ALTER COLUMN TYPE... USING`, decoded before the
 /// post-ALTER Relation message triggers the re-snapshot, is already reflected in the copy and must
 /// not be applied on top of it at the transaction's commit LSN (deterministic: one transaction).
 #[test]
@@ -654,14 +654,14 @@ fn test_live_pg_same_tx_change_before_retype_not_reverted() {
         r#"
         CREATE TABLE o2(id int PRIMARY KEY, amount int, note text);
         INSERT INTO o2 SELECT g, 10, '' FROM generate_series(1, 20) g;
-        CREATE PUBLICATION p_tra252_c FOR TABLE o2;
+        CREATE PUBLICATION p_tdb_c FOR TABLE o2;
         "#,
     );
     let (db, shutdown, handle) = start_retype_mirror(
         &pg,
         &dir,
-        "slot_tra252_c",
-        "p_tra252_c",
+        "slot_tdb_c",
+        "p_tdb_c",
         "o2",
         Duration::from_millis(50),
     );
@@ -689,7 +689,7 @@ fn test_live_pg_same_tx_change_before_retype_not_reverted() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// a committed change still buffered (not yet flushed) when the post-ALTER
+/// A committed change still buffered (not yet flushed) when the post-ALTER
 /// Relation message triggers the re-snapshot must be flushed before the truncate-and-recopy, not
 /// after it. A long flush interval plus a large unpublished transaction committed first (which keeps
 /// the walsender busy decoding, so no keepalive flush lands in between) puts the pre-DDL update,
@@ -709,14 +709,14 @@ fn test_live_pg_buffered_update_before_retype_not_reverted() {
         CREATE TABLE o3(id int PRIMARY KEY, amount int, note text);
         INSERT INTO o3 SELECT g, 10, '' FROM generate_series(1, 20) g;
         CREATE TABLE filler_unpublished(id bigint PRIMARY KEY, pad text);
-        CREATE PUBLICATION p_tra252_d FOR TABLE o3;
+        CREATE PUBLICATION p_tdb_d FOR TABLE o3;
         "#,
     );
     let (db, shutdown, handle) = start_retype_mirror(
         &pg,
         &dir,
-        "slot_tra252_d",
-        "p_tra252_d",
+        "slot_tdb_d",
+        "p_tdb_d",
         "o3",
         Duration::from_secs(600),
     );
@@ -768,14 +768,14 @@ fn test_live_pg_same_tx_change_before_back_to_back_drop_readd() {
         r#"
         CREATE TABLE s_tx_b2b(id int PRIMARY KEY, status text, note text);
         INSERT INTO s_tx_b2b SELECT g, 'old', '' FROM generate_series(1, 20) g;
-        CREATE PUBLICATION p_tra252_e FOR TABLE s_tx_b2b;
+        CREATE PUBLICATION p_tdb_e FOR TABLE s_tx_b2b;
         "#,
     );
     let (db, shutdown, handle) = start_retype_mirror(
         &pg,
         &dir,
-        "slot_tra252_e",
-        "p_tra252_e",
+        "slot_tdb_e",
+        "p_tdb_e",
         "s_tx_b2b",
         Duration::from_millis(50),
     );
@@ -848,14 +848,14 @@ fn test_live_pg_restart_before_same_tx_drop_readd_relation_sent_first() {
         r#"
         CREATE TABLE s_early(id int PRIMARY KEY, status text, note text);
         INSERT INTO s_early SELECT g, 'old', '' FROM generate_series(1, 20) g;
-        CREATE PUBLICATION p_tra252_g FOR TABLE s_early;
+        CREATE PUBLICATION p_tdb_g FOR TABLE s_early;
         "#,
     );
     let (db, shutdown, handle) = start_retype_mirror(
         &pg,
         &dir,
-        "slot_tra252_g",
-        "p_tra252_g",
+        "slot_tdb_g",
+        "p_tdb_g",
         "s_early",
         Duration::from_millis(50),
     );
@@ -876,8 +876,8 @@ fn test_live_pg_restart_before_same_tx_drop_readd_relation_sent_first() {
     let (db, shutdown, handle) = start_retype_mirror(
         &pg,
         &dir,
-        "slot_tra252_g",
-        "p_tra252_g",
+        "slot_tdb_g",
+        "p_tdb_g",
         "s_early",
         Duration::from_millis(50),
     );
@@ -1243,14 +1243,14 @@ fn test_live_pg_same_tx_change_before_drop_change_readd() {
         r#"
         CREATE TABLE s_tx_mid(id int PRIMARY KEY, status text, note text);
         INSERT INTO s_tx_mid SELECT g, 'old', '' FROM generate_series(1, 20) g;
-        CREATE PUBLICATION p_tra252_f FOR TABLE s_tx_mid;
+        CREATE PUBLICATION p_tdb_f FOR TABLE s_tx_mid;
         "#,
     );
     let (db, shutdown, handle) = start_retype_mirror(
         &pg,
         &dir,
-        "slot_tra252_f",
-        "p_tra252_f",
+        "slot_tdb_f",
+        "p_tdb_f",
         "s_tx_mid",
         Duration::from_millis(50),
     );

@@ -1,4 +1,4 @@
-//!  timing checks for OIDC first sign-ins, through `authenticate_http_bearer` with signed
+//! Timing checks for OIDC first sign-ins, through `authenticate_http_bearer` with signed
 //! HS256 tokens (tenant claim and RLS column `project_id`).
 //!
 //! 1. Growth: the second block of first sign-ins takes at most 2x the first block (confirmed across
@@ -22,15 +22,15 @@ use trajectdb::codec::json::JsonValue;
 use trajectdb::security::{sign_jwt_hs256, OidcConfig};
 use trajectdb::{DbConfig, SpanId, SyncMode, TrajectDb};
 
-const ISSUER: &str = "https://idp.tra369-timing.example";
-const AUDIENCE: &str = "trajectdb-tra369-timing";
-const SECRET: &str = "tra369-timing-hs256-secret-of-at-least-32-bytes";
+const ISSUER: &str = "https://idp.tdb-timing.example";
+const AUDIENCE: &str = "trajectdb-timing";
+const SECRET: &str = "tdb-timing-hs256-secret-of-at-least-32-bytes";
 
 struct Directory(PathBuf);
 
 impl Directory {
     fn new() -> Self {
-        let name = format!("tra369-timing-{}", SpanId::new_random().to_hex());
+        let name = format!("tdb-timing-{}", SpanId::new_random().to_hex());
         Self(std::env::temp_dir().join(name))
     }
 

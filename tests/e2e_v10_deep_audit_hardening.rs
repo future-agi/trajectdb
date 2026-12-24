@@ -823,7 +823,7 @@ fn e2e_tcp_native_multitype_inserts_renamed_spans_ext_and_cross_tenant_rejection
         .expect_err("cross-tenant dictionary INSERT must fail with 497");
     assert_eq!(ex_dict.code, CH_ERR_ACCESS_DENIED, "got: {ex_dict:?}");
 
-    // 4d. SQL injection attempt in INSERT target name must fail cleanly (never drop `spans`)!
+    // 4d. SQL literal escaping attempt in INSERT target name must fail cleanly (never drop `spans`)!
     let ex_sqli = admin
         .execute_streaming_insert("INSERT INTO bad; DROP TABLE spans VALUES", &[])
         .expect_err("SQLi INSERT target must fail");

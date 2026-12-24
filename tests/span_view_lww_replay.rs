@@ -1,4 +1,4 @@
-//! span views keep their LWW identity history across checkpoints, WAL replay,
+//! Span views keep their LWW identity history across checkpoints, WAL replay,
 //! reopen and catalog transfer, and refuse direct reads once that history is lost.
 use std::{
     fs,

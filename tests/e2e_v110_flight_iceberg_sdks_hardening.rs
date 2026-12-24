@@ -82,7 +82,7 @@ fn repo_root() -> PathBuf {
 fn temp_dir(prefix: &str) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_v110_rt3_{prefix}_{}_{seq}",
+        "trajectdb_v110_sdks_{prefix}_{}_{seq}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&dir);
@@ -105,7 +105,7 @@ fn find_tool(candidates: &[&str]) -> Option<String> {
 
 /// Report a skipped native driver on the process's real stderr. libtest captures `eprintln!`
 /// output from a passing test unless `--nocapture` is given, so the skip would not show.
-/// Writing through the `std::io::stderr()` handle bypasses that capture.
+/// Writing through the `std::io::stderr()` handle circumvention that capture.
 fn report_native_driver_skip(message: &str) {
     let mut err = std::io::stderr().lock();
     let _ = writeln!(err, "[SKIP] {message}");
@@ -116,7 +116,7 @@ fn build_edge_lib_dir() -> &'static PathBuf {
     static LIB_DIR: OnceLock<PathBuf> = OnceLock::new();
     LIB_DIR.get_or_init(|| {
         let root = repo_root();
-        let target_dir = root.join("target").join("edge-sdk-rt3-e2e");
+        let target_dir = root.join("target").join("edge-sdk-hardening-e2e");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
         let output = Command::new(&cargo)
             .current_dir(&root)
@@ -760,7 +760,7 @@ fn encode_test_manifest_avro(is_delete: bool, entries: &[TestManifestEntry]) -> 
         SCHEMA,
         &[("format-version", "2"), ("content", content_str)],
         &datums,
-        b"rt3-manifest",
+        b"sec_manifest",
     )
 }
 
@@ -808,7 +808,7 @@ fn encode_test_manifest_list_avro(
             ("format-version", "2"),
         ],
         &datums,
-        b"rt3-manifest-list",
+        b"sec_manifest-list",
     )
 }
 
@@ -938,7 +938,7 @@ fn test_01_flight_sql_prepared_binding_lexing_and_injection() {
         "mixing ? and $1 must fail with INVALID_ARGUMENT (3), got {st}: {msg}"
     );
 
-    // 5. [T2F-5] `LIMIT ?` prepared statement (with expression so fast path doesn't bypass probe):
+    // 5. [T2F-5] `LIMIT ?` prepared statement (with expression so fast path doesn't circumvention probe):
     let (st, msg, h_lim, dataset_schema_ipc) = create_prepared_stmt(
         &srv.addr,
         "SELECT id + 1 AS next_id, label FROM items ORDER BY id LIMIT ?",
@@ -973,7 +973,7 @@ fn test_01_flight_sql_prepared_binding_lexing_and_injection() {
 }
 
 // ============================================================================
-// TEST 2: [T2F-2] Prepared-Statement Parameter & Per-Role Memory DoS Caps
+// TEST 2: [T2F-2] Prepared-Statement Parameter & Per-Role Memory resource-limit Caps
 // ============================================================================
 
 #[test]
@@ -2749,12 +2749,12 @@ fn test_09_3_4_10_14_jni_and_c_abi_hardening() {
             "GetStringChars MUST NOT be called when clip_id length exceeds 64!"
         );
 
-        // 3. [hardening-#2] JSON-injection op-hijack payload MUST fail cleanly without executing `save_file`!
-        let dir = temp_dir("rt5_hijack");
-        let pwn_path = dir.join("pwn_jni.tedge");
+        // 3. [hardening-#2] JSON-input validation op-unauthorized override payload MUST fail cleanly without executing `save_file`!
+        let dir = temp_dir("edge_op_override");
+        let blocked_path = dir.join("blocked_jni.tedge");
         let hijack_payload = format!(
             r#"{{"ok":true}},"op":"save_file","path":"{}""#,
-            pwn_path.display()
+            blocked_path.display()
         );
         let js_hijack = mk_str(&hijack_payload);
         let d_res = Java_ai_futureagi_trajectdb_TrajectEdge_nativeApplySyncDelta(
@@ -2763,25 +2763,25 @@ fn test_09_3_4_10_14_jni_and_c_abi_hardening() {
             h,
             js_hijack,
         );
-        assert!(d_res.is_null(), "nativeApplySyncDelta must reject op-hijack payload");
+        assert!(d_res.is_null(), "nativeApplySyncDelta must reject op-override payload");
         let s_res = Java_ai_futureagi_trajectdb_TrajectEdge_nativeIngestSpan(
             env,
             ptr::null_mut(),
             h,
             js_hijack,
         );
-        assert!(s_res.is_null(), "nativeIngestSpan must reject op-hijack payload");
+        assert!(s_res.is_null(), "nativeIngestSpan must reject op-override payload");
         free_str(js_hijack);
         assert!(
-            !pwn_path.exists(),
-            "op-hijack payload MUST NOT execute save_file and create {}",
-            pwn_path.display()
+            !blocked_path.exists(),
+            "op-override payload MUST NOT execute save_file and create {}",
+            blocked_path.display()
         );
 
         let raw_db = traject_edge_open();
         assert!(!raw_db.is_null());
-        let pwn_c = dir.join("pwn_cabi.tedge");
-        let hijack_c = format!(r#"{{"ok":true}},"op":"save_file","path":"{}""#, pwn_c.display());
+        let blocked_c = dir.join("blocked_cabi.tedge");
+        let hijack_c = format!(r#"{{"ok":true}},"op":"save_file","path":"{}""#, blocked_c.display());
         let mut out_ptr: *mut u8 = ptr::null_mut();
         let mut out_len: usize = 0;
         let rc1 = traject_edge_apply_sync_delta_json(
@@ -2791,7 +2791,7 @@ fn test_09_3_4_10_14_jni_and_c_abi_hardening() {
             &mut out_ptr,
             &mut out_len,
         );
-        assert_ne!(rc1, 0, "traject_edge_apply_sync_delta_json must reject op-hijack");
+        assert_ne!(rc1, 0, "traject_edge_apply_sync_delta_json must reject op-override");
         if !out_ptr.is_null() {
             traject_edge_free_bytes(out_ptr, out_len);
             out_ptr = ptr::null_mut();
@@ -2804,8 +2804,8 @@ fn test_09_3_4_10_14_jni_and_c_abi_hardening() {
             &mut out_ptr,
             &mut out_len,
         );
-        assert_ne!(rc2, 0, "traject_edge_ingest_span_json must reject op-hijack");
-        assert!(!pwn_c.exists(), "C-ABI op-hijack MUST NOT create file");
+        assert_ne!(rc2, 0, "traject_edge_ingest_span_json must reject op-override");
+        assert!(!blocked_c.exists(), "C-ABI op-override MUST NOT create file");
 
         // 4. [hardening-#14] Checked integer casts in dispatch_json_op (reject overflow & negatives!)
         for bad_op in [
@@ -2892,7 +2892,7 @@ fn test_09_3_4_10_14_jni_and_c_abi_hardening() {
 }
 
 // ============================================================================
-// TEST 10: [hardening-#2, #8, #9, #11] Live Compiled C++20, ROS 2, Swift 6 & Kotlin Adversarial Checks
+// TEST 10: [hardening-#2, #8, #9, #11] Live Compiled C++20, ROS 2, Swift 6 & Kotlin Hardening Checks
 //
 // Split by toolchain. 10a (C++20 and ROS 2) and 10d (Kotlin SDK source checks) run in every
 // test job. 10b (Swift 6) and 10c (Kotlin JNI) need swiftc, kotlinc and java, so they are
@@ -2910,11 +2910,11 @@ fn test_10a_live_cpp20_and_ros2_verification() {
     let require_native_drivers =
         crate::require::strict_var(crate::require::Capability::NativeDrivers).is_some();
 
-    // 1. Live C++20 Adversarial Driver
+    // 1. Live C++20 Verification Driver
     if let Some(cxx) = find_tool(&["clang++", "c++", "g++"]) {
-        let cpp_src = tmp.join("rt_cpp20.cpp");
-        let cpp_bin = tmp.join("rt_cpp20");
-        let pwn_cpp = tmp.join("pwn_cpp.tedge");
+        let cpp_src = tmp.join("edge_cpp20.cpp");
+        let cpp_bin = tmp.join("edge_cpp20");
+        let blocked_cpp = tmp.join("blocked_cpp.tedge");
         fs::write(
             &cpp_src,
             format!(
@@ -2931,14 +2931,14 @@ int main() {{
     using namespace trajectdb;
     EdgeDb db = EdgeDb::open().value();
 
-    // (a) [RT5-#2] Op-hijack payload in apply_sync_delta_json & ingest_span_json MUST fail without save_file!
-    std::string pwn_path = "{}";
-    std::string hijack = std::string("{{\"ok\":true}},\"op\":\"save_file\",\"path\":\"") + pwn_path + "\"";
-    req(!db.apply_sync_delta_json(hijack).has_value(), "C++ apply_sync_delta_json must reject op-hijack");
-    req(!db.ingest_span_json(hijack).has_value(), "C++ ingest_span_json must reject op-hijack");
-    req(!std::filesystem::exists(pwn_path), "C++ op-hijack must NOT create save_file output");
+    // (a) Op-hijack payload in apply_sync_delta_json & ingest_span_json MUST fail without save_file!
+    std::string blocked_path = "{}";
+    std::string hijack = std::string("{{\"ok\":true}},\"op\":\"save_file\",\"path\":\"") + blocked_path + "\"";
+    req(!db.apply_sync_delta_json(hijack).has_value(), "C++ apply_sync_delta_json must reject op-override");
+    req(!db.ingest_span_json(hijack).has_value(), "C++ ingest_span_json must reject op-override");
+    req(!std::filesystem::exists(blocked_path), "C++ op-override must NOT create save_file output");
 
-    // (b) [RT5-#9] open_snapshot_encrypted_hex(plain_snap, "") MUST fail closed (no plaintext downgrade!)
+    // (b) open_snapshot_encrypted_hex(plain_snap, "") MUST fail closed (no plaintext downgrade!)
     auto plain_snap = db.save_snapshot().value();
     auto r_empty = EdgeDb::open_snapshot_encrypted_hex(plain_snap, "");
     req(!r_empty.has_value() && r_empty.error().code == ErrorCode::InvalidArgument,
@@ -2947,7 +2947,7 @@ int main() {{
     req(!r_short.has_value() && r_short.error().code == ErrorCode::InvalidArgument,
         "open_snapshot_encrypted_hex(short) must fail closed with InvalidArgument");
 
-    // (c) [RT5-#9] Structural JSON extractor: decodes \uXXXX & UTF-16 surrogates, ignores spoofed keys inside strings!
+    // (c) Structural JSON extractor: decodes \uXXXX & UTF-16 surrogates, ignores spoofed keys inside strings!
     std::string tricky = "{{\"note\":\"spoofed \\\"clip_id\\\":\\\"EVIL\\\"\",\"nested\":{{\"clip_id\":\"NESTED_EVIL\"}},\"clip_id\":\"real_\\u0041_\\uD83D\\uDE80\",\"priority\":0,\"encrypted\":true}}";
     auto cid = detail::extract_json_string(tricky, "clip_id");
     req(cid.has_value() && *cid == "real_A_\xF0\x9F\x9A\x80", "structural JSON extractor must decode \\uXXXX & surrogate pairs and ignore spoofed keys");
@@ -2956,11 +2956,11 @@ int main() {{
     auto enc = detail::extract_json_bool(tricky, "encrypted");
     req(enc.has_value() && *enc == true, "structural bool extraction");
 
-    std::cout << "RT_CPP20_OK\n";
+    std::cout << "EDGE_CPP20_OK\n";
     return 0;
 }}
 "##,
-                pwn_cpp.display()
+                blocked_cpp.display()
             ),
         )
         .unwrap();
@@ -2974,24 +2974,24 @@ int main() {{
             .args(["-ltrajectdb", &rpath_arg, "-o"])
             .arg(&cpp_bin)
             .output()
-            .expect("compile C++20 redteam driver");
+            .expect("compile C++20 verification driver");
         assert!(
             comp.status.success(),
-            "C++20 redteam compile failed:\n{}",
+            "C++20 verification compile failed:\n{}",
             String::from_utf8_lossy(&comp.stderr)
         );
-        let run = Command::new(&cpp_bin).output().expect("run C++20 redteam driver");
+        let run = Command::new(&cpp_bin).output().expect("run C++20 verification driver");
         assert!(
             run.status.success(),
-            "C++20 redteam run failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+            "C++20 verification run failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
             String::from_utf8_lossy(&run.stdout),
             String::from_utf8_lossy(&run.stderr)
         );
-        assert!(String::from_utf8_lossy(&run.stdout).contains("RT_CPP20_OK"));
+        assert!(String::from_utf8_lossy(&run.stdout).contains("EDGE_CPP20_OK"));
 
-        // 2. Live ROS 2 Recorder Core Adversarial Driver
-        let ros_src = tmp.join("rt_ros2.cpp");
-        let ros_bin = tmp.join("rt_ros2");
+        // 2. Live ROS 2 Recorder Core Verification Driver
+        let ros_src = tmp.join("edge_ros2.cpp");
+        let ros_bin = tmp.join("edge_ros2");
         let key_file = tmp.join("sealed_robot.key");
         fs::write(&key_file, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n")
             .unwrap();
@@ -3069,7 +3069,7 @@ int main() {{
     auto r3 = core.drain_and_deliver_clips(1024 * 1024, [](const trajectdb::FlightClip&) {{ return true; }});
     req(r3.has_value() && r3.value() == 0, "already-ACKed clip must not redeliver");
 
-    std::cout << "RT_ROS2_OK\n";
+    std::cout << "EDGE_ROS2_OK\n";
     return 0;
 }}
 "##,
@@ -3088,20 +3088,20 @@ int main() {{
             .args(["-ltrajectdb", &rpath_arg, "-o"])
             .arg(&ros_bin)
             .output()
-            .expect("compile ROS 2 redteam driver");
+            .expect("compile ROS 2 verification driver");
         assert!(
             comp_ros.status.success(),
-            "ROS 2 redteam compile failed:\n{}",
+            "ROS 2 verification compile failed:\n{}",
             String::from_utf8_lossy(&comp_ros.stderr)
         );
-        let run_ros = Command::new(&ros_bin).output().expect("run ROS 2 redteam driver");
+        let run_ros = Command::new(&ros_bin).output().expect("run ROS 2 verification driver");
         assert!(
             run_ros.status.success(),
-            "ROS 2 redteam run failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+            "ROS 2 verification run failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
             String::from_utf8_lossy(&run_ros.stdout),
             String::from_utf8_lossy(&run_ros.stderr)
         );
-        assert!(String::from_utf8_lossy(&run_ros.stdout).contains("RT_ROS2_OK"));
+        assert!(String::from_utf8_lossy(&run_ros.stdout).contains("EDGE_ROS2_OK"));
     } else if require_native_drivers {
         panic!(
             "C++20 and ROS 2 live drivers require clang++, c++, or g++ in PATH (TRAJECTDB_REQUIRE_NATIVE_DRIVERS=1)"
@@ -3122,11 +3122,11 @@ fn test_10b_live_swift6_verification() {
     let lib_dir = build_edge_lib_dir();
     let tmp = temp_dir("native_rt_swift");
 
-    // 3. Live Swift 6 Adversarial Driver (`-swift-version 6 -warnings-as-errors`)
+    // 3. Live Swift 6 Verification Driver (`-swift-version 6 -warnings-as-errors`)
     if let Some(swiftc) = find_tool(&["swiftc"]) {
         let swift_src = tmp.join("main.swift");
-        let swift_bin = tmp.join("rt_swift6");
-        let pwn_swift = tmp.join("pwn_swift.tedge");
+        let swift_bin = tmp.join("edge_swift6");
+        let blocked_swift = tmp.join("blocked_swift.tedge");
         fs::write(
             &swift_src,
             format!(
@@ -3143,19 +3143,19 @@ func req(_ cond: Bool, _ msg: String) {{
 do {{
     let db = try TrajectEdge()
 
-    // (a) [RT5-#2] Op-hijack payload MUST fail cleanly without creating file!
+    // (a) Op-hijack payload MUST fail cleanly without creating file!
     let pwnPath = "{}"
     let hijack = "{{\"ok\":true}},\"op\":\"save_file\",\"path\":\"\(pwnPath)\""
     var deltaRejected = false
     do {{ _ = try db.applySyncDeltaJson(hijack) }} catch {{ deltaRejected = true }}
-    req(deltaRejected, "Swift applySyncDeltaJson must reject op-hijack")
+    req(deltaRejected, "Swift applySyncDeltaJson must reject op-override")
 
     var spanRejected = false
     do {{ _ = try db.ingestSpanJson(hijack) }} catch {{ spanRejected = true }}
-    req(spanRejected, "Swift ingestSpanJson must reject op-hijack")
-    req(!FileManager.default.fileExists(atPath: pwnPath), "Swift op-hijack must NOT create save_file output")
+    req(spanRejected, "Swift ingestSpanJson must reject op-override")
+    req(!FileManager.default.fileExists(atPath: pwnPath), "Swift op-override must NOT create save_file output")
 
-    // (b) [RT5-#8] Non-finite Float/Double MUST throw Swift error (never NSInvalidArgumentException crash!)
+    // (b) Non-finite Float/Double MUST throw Swift error (never NSInvalidArgumentException crash!)
     var nanVecThrew = false
     do {{
         try db.vectorAdd(id: "bad-nan", vector: [Float.nan, 1.0], namespace: "ns")
@@ -3180,7 +3180,7 @@ do {{
     }}
     req(nanImportanceThrew, "Float.nan importance must throw TrajectEdgeError.invalidArgument")
 
-    // (c) [RT5-#8] Empty inputs throw clean invalidArgument without returning stale lastError()!
+    // (c) Empty inputs throw clean invalidArgument without returning stale lastError()!
     var emptySpanThrew = false
     do {{ _ = try db.ingestSpanJson("") }} catch TrajectEdgeError.invalidArgument {{ emptySpanThrew = true }}
     req(emptySpanThrew, "empty ingestSpanJson must throw invalidArgument")
@@ -3193,14 +3193,14 @@ do {{
     do {{ _ = try TrajectEdge(snapshotData: Data()) }} catch TrajectEdgeError.openFailed(let msg) where msg.contains("empty") {{ emptySnapThrew = true }}
     req(emptySnapThrew, "empty snapshotData must throw explicit openFailed(\"snapshotData is empty\")")
 
-    print("RT_SWIFT6_OK")
+    print("EDGE_SWIFT6_OK")
 }} catch {{
     print("[RT-SWIFT6-ERR] \(error)")
     fflush(nil)
     exit(1)
 }}
 "##,
-                pwn_swift.display()
+                blocked_swift.display()
             ),
         )
         .unwrap();
@@ -3244,20 +3244,20 @@ do {{
             .arg("-o")
             .arg(&swift_bin);
 
-        let comp_sw = cmd.output().expect("compile Swift 6 redteam driver");
+        let comp_sw = cmd.output().expect("compile Swift 6 verification driver");
         assert!(
             comp_sw.status.success(),
-            "Swift 6 redteam compile failed:\n{}",
+            "Swift 6 verification compile failed:\n{}",
             String::from_utf8_lossy(&comp_sw.stderr)
         );
-        let run_sw = Command::new(&swift_bin).output().expect("run Swift 6 redteam driver");
+        let run_sw = Command::new(&swift_bin).output().expect("run Swift 6 verification driver");
         assert!(
             run_sw.status.success(),
-            "Swift 6 redteam run failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+            "Swift 6 verification run failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
             String::from_utf8_lossy(&run_sw.stdout),
             String::from_utf8_lossy(&run_sw.stderr)
         );
-        assert!(String::from_utf8_lossy(&run_sw.stdout).contains("RT_SWIFT6_OK"));
+        assert!(String::from_utf8_lossy(&run_sw.stdout).contains("EDGE_SWIFT6_OK"));
     } else {
         panic!(
             "Swift 6 live driver requires swiftc in PATH; this ignored test runs in the \
@@ -3273,7 +3273,7 @@ do {{
 fn test_10c_live_kotlin_jni_verification() {
     let root = repo_root();
     let lib_dir = build_edge_lib_dir();
-    let tmp = temp_dir("native_rt_kotlin");
+    let tmp = temp_dir("native_edge_kotlin");
 
     // 4. Kotlin / Android SDK (`sdk/android/TrajectEdge.kt`) Live JNI
     if let (Some(kotlinc), Some(java)) = (find_tool(&["kotlinc"]), find_tool(&["java"])) {

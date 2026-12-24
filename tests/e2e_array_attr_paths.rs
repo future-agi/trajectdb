@@ -16,7 +16,7 @@ struct TestDir(PathBuf);
 
 impl TestDir {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("tra289-{}-{tag}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("tdb-{}-{tag}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }

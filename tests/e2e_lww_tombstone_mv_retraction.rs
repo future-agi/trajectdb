@@ -87,7 +87,7 @@ fn query_base_count_sum(db: &TrajectDb) -> Vec<(String, i64, f64)> {
 
 #[test]
 fn lww_tombstones_retract_span_mv_local_and_survive_restart() {
-    let dir = TempDirGuard::new("tdb_tra275_local");
+    let dir = TempDirGuard::new("tdb_local");
     let mv_ddl = "CREATE MATERIALIZED VIEW mv_cost ENGINE = AggregatingMergeTree() ORDER BY model \
                   AS SELECT model, countState() AS c, sumState(cost_usd) AS cost FROM spans GROUP BY model";
 
@@ -110,7 +110,7 @@ fn lww_tombstones_retract_span_mv_local_and_survive_restart() {
         assert_eq!(
             query_mv_count_sum(&db),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275: MV must retract tombstoned span b7"
+            "MV must retract tombstoned span b7"
         );
         assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
         assert!(
@@ -148,7 +148,7 @@ fn lww_tombstones_retract_span_mv_local_and_survive_restart() {
         .expect("tombstone b8");
         assert!(
             query_mv_count_sum(&db).is_empty(),
-            "TRA-275: gpt-4o group must disappear when all spans are tombstoned"
+            "gpt-4o group must disappear when all spans are tombstoned"
         );
         assert!(query_base_count_sum(&db).is_empty());
     }
@@ -174,14 +174,14 @@ fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
     }
 }
 
-///  closure item: a tombstone that is durable in the main WAL but whose MV
+/// closure item: a tombstone that is durable in the main WAL but whose MV
 /// retraction never reached disk (crash between the WAL commit and the MV's own
 /// write) must be replayed into the MV on open. Open-time replay used to skip
 /// deleted spans, so the MV kept counting the deleted span forever.
 #[test]
 fn wal_tombstone_missed_by_mv_is_replayed_on_open() {
-    let dir = TempDirGuard::new("tdb_tra275_replay");
-    let bak = TempDirGuard::new("tdb_tra275_replay_bak");
+    let dir = TempDirGuard::new("tdb_replay");
+    let bak = TempDirGuard::new("tdb_replay_bak");
     let mv_ddl = "CREATE MATERIALIZED VIEW mv_cost ENGINE = AggregatingMergeTree() ORDER BY model \
                   AS SELECT model, countState() AS c, sumState(cost_usd) AS cost FROM spans GROUP BY model";
 
@@ -231,7 +231,7 @@ fn wal_tombstone_missed_by_mv_is_replayed_on_open() {
         assert_eq!(
             query_mv_count_sum(&db),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275: open-time WAL replay must apply the tombstone the MV missed"
+            "open-time WAL replay must apply the tombstone the MV missed"
         );
         assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
     }
@@ -245,10 +245,10 @@ fn wal_tombstone_missed_by_mv_is_replayed_on_open() {
 
 #[test]
 fn lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
-    let pod_a_dir = TempDirGuard::new("tdb_tra275_s3_a");
-    let pod_b_dir = TempDirGuard::new("tdb_tra275_s3_b");
+    let pod_a_dir = TempDirGuard::new("tdb_s3_a");
+    let pod_b_dir = TempDirGuard::new("tdb_s3_b");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
-    let s3_cfg = StatelessS3Config::new("tra275-bucket", "tra275-prefix");
+    let s3_cfg = StatelessS3Config::new("tdb-bucket", "tdb-prefix");
 
     let mv_ddl = "CREATE MATERIALIZED VIEW mv_cost ENGINE = AggregatingMergeTree() ORDER BY model \
                   AS SELECT model, countState() AS c, sumState(cost_usd) AS cost FROM spans GROUP BY model";
@@ -272,12 +272,12 @@ fn lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
         assert_eq!(
             query_mv_count_sum(&pod_a),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275 stateless S3 Pod A must retract b7"
+            "stateless S3 Pod A must retract b7"
         );
         assert_eq!(
             query_base_count_sum(&pod_a),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275 stateless S3 Pod A base table must match the MV after the b7 tombstone"
+            "stateless S3 Pod A base table must match the MV after the b7 tombstone"
         );
     }
 
@@ -289,12 +289,12 @@ fn lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
         assert_eq!(
             query_mv_count_sum(&pod_b),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275 stateless S3 Pod B must see retracted MV state"
+            "stateless S3 Pod B must see retracted MV state"
         );
         assert_eq!(
             query_base_count_sum(&pod_b),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275 stateless S3 Pod B base table must match the MV"
+            "stateless S3 Pod B base table must match the MV"
         );
     }
 
@@ -307,23 +307,23 @@ fn lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
         assert_eq!(
             query_mv_count_sum(&pod_a),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275 stateless S3 Pod A must keep the b7 retraction across its own restart"
+            "stateless S3 Pod A must keep the b7 retraction across its own restart"
         );
         assert_eq!(
             query_base_count_sum(&pod_a),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275 stateless S3 Pod A base table must match the MV across its own restart"
+            "stateless S3 Pod A base table must match the MV across its own restart"
         );
         pod_a
             .ingest_spans_lww(vec![make_repro_span("00f067aa0ba902b8", 0.0, 2, true)])
             .expect("tombstone b8 s3");
         assert!(
             query_mv_count_sum(&pod_a).is_empty(),
-            "TRA-275 stateless S3: the gpt-4o group must disappear when b8 is tombstoned too"
+            "stateless S3: the gpt-4o group must disappear when b8 is tombstoned too"
         );
         assert!(
             query_base_count_sum(&pod_a).is_empty(),
-            "TRA-275 stateless S3: the base gpt-4o group must disappear when b8 is tombstoned too"
+            "stateless S3: the base gpt-4o group must disappear when b8 is tombstoned too"
         );
     }
 
@@ -334,11 +334,11 @@ fn lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
         let pod_a = TrajectDb::open(cfg_a).expect("reopen pod A again");
         assert!(
             query_mv_count_sum(&pod_a).is_empty(),
-            "TRA-275 stateless S3 Pod A must keep the empty MV across a restart"
+            "stateless S3 Pod A must keep the empty MV across a restart"
         );
         assert!(
             query_base_count_sum(&pod_a).is_empty(),
-            "TRA-275 stateless S3 Pod A base table must stay empty across a restart"
+            "stateless S3 Pod A base table must stay empty across a restart"
         );
     }
     {
@@ -346,11 +346,11 @@ fn lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
         let pod_b = TrajectDb::open(cfg_b).expect("reopen pod B");
         assert!(
             query_mv_count_sum(&pod_b).is_empty(),
-            "TRA-275 stateless S3 Pod B must see the empty MV written by Pod A"
+            "stateless S3 Pod B must see the empty MV written by Pod A"
         );
         assert!(
             query_base_count_sum(&pod_b).is_empty(),
-            "TRA-275 stateless S3 Pod B must see the empty base table written by Pod A"
+            "stateless S3 Pod B must see the empty base table written by Pod A"
         );
     }
 }
@@ -403,7 +403,7 @@ fn clickhouse_http_insert_spans(addr: &str, rows: &[String]) {
 /// exactly as far as the base table drops.
 #[test]
 fn clickhouse_http_jsoneachrow_tombstone_retracts_span_mv() {
-    let dir = TempDirGuard::new("tdb_tra275_ch_http");
+    let dir = TempDirGuard::new("tdb_ch_http");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
     db.query(MV_COST_DDL).expect("create mv");
     let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn server");
@@ -423,14 +423,14 @@ fn clickhouse_http_jsoneachrow_tombstone_retracts_span_mv() {
     assert_eq!(
         query_mv_count_sum(&db),
         vec![("gpt-4o".into(), 1, 2.0)],
-        "TRA-275: ClickHouse HTTP is_deleted tombstone must retract b7 from the MV"
+        "ClickHouse HTTP is_deleted tombstone must retract b7 from the MV"
     );
     assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
 
     clickhouse_http_insert_spans(&addr, &[repro_json_row("00f067aa0ba902b8", 0.0, 2, true)]);
     assert!(
         query_mv_count_sum(&db).is_empty(),
-        "TRA-275: the gpt-4o group must disappear when b8 is tombstoned over ClickHouse HTTP"
+        "the gpt-4o group must disappear when b8 is tombstoned over ClickHouse HTTP"
     );
     assert!(query_base_count_sum(&db).is_empty());
 
@@ -443,7 +443,7 @@ fn clickhouse_http_jsoneachrow_tombstone_retracts_span_mv() {
 /// `INSERT INTO spans` does.
 #[test]
 fn clickhouse_tcp_insert_tombstone_retracts_span_mv() {
-    let dir = TempDirGuard::new("tdb_tra275_ch_tcp");
+    let dir = TempDirGuard::new("tdb_ch_tcp");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
     db.query(MV_COST_DDL).expect("create mv");
     let handler = LocalDbClickHouseHandler::new(db.clone());
@@ -480,7 +480,7 @@ fn clickhouse_tcp_insert_tombstone_retracts_span_mv() {
     assert_eq!(
         query_mv_count_sum(&db),
         vec![("gpt-4o".into(), 1, 2.0)],
-        "TRA-275: ClickHouse native tombstone must retract b7 from the MV"
+        "ClickHouse native tombstone must retract b7 from the MV"
     );
     assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
 
@@ -493,19 +493,19 @@ fn clickhouse_tcp_insert_tombstone_retracts_span_mv() {
         .expect("native insert tombstone b8");
     assert!(
         query_mv_count_sum(&db).is_empty(),
-        "TRA-275: the gpt-4o group must disappear when b8 is tombstoned over ClickHouse TCP"
+        "the gpt-4o group must disappear when b8 is tombstoned over ClickHouse TCP"
     );
     assert!(query_base_count_sum(&db).is_empty());
 }
 
-///  closure item: the LWW path (`ingest_spans_dedup`, used by `?dedup_span_id=1`)
+/// closure item: the LWW path (`ingest_spans_dedup`, used by `?dedup_span_id=1`)
 /// appends each winning tombstone to the main WAL when span MVs exist. If the MV's own
 /// retraction never reaches disk, open-time replay of that WAL record must retract it.
 /// The MV files are rolled back to their pre-tombstone state to model that crash.
 #[test]
 fn lww_path_wal_tombstone_missed_by_mv_is_replayed_on_open() {
-    let dir = TempDirGuard::new("tdb_tra275_lww_replay");
-    let bak = TempDirGuard::new("tdb_tra275_lww_replay_bak");
+    let dir = TempDirGuard::new("tdb_lww_replay");
+    let bak = TempDirGuard::new("tdb_lww_replay_bak");
 
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
@@ -555,7 +555,7 @@ fn lww_path_wal_tombstone_missed_by_mv_is_replayed_on_open() {
         assert_eq!(
             query_mv_count_sum(&db),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275: open-time replay must apply the LWW-path WAL tombstone the MV missed"
+            "open-time replay must apply the LWW-path WAL tombstone the MV missed"
         );
         assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
     }
@@ -575,8 +575,8 @@ fn lww_path_wal_tombstone_missed_by_mv_is_replayed_on_open() {
 /// checked until the attach.
 #[test]
 fn tombstone_while_cold_segment_pending_retracts_mv_through_attach() {
-    let dir = TempDirGuard::new("tdb_tra275_pending_cold");
-    let cold = TempDirGuard::new("tdb_tra275_pending_cold_store");
+    let dir = TempDirGuard::new("tdb_pending_cold");
+    let cold = TempDirGuard::new("tdb_pending_cold_store");
     let store: Arc<dyn ObjectStore> =
         Arc::new(LocalFsObjectStore::new(&cold.0).expect("open cold store"));
     let cfg_with_cold = || {
@@ -597,7 +597,7 @@ fn tombstone_while_cold_segment_pending_retracts_mv_through_attach() {
         .expect("ingest v1");
         db.flush().expect("flush");
         db.set_retention_policy(RetentionPolicy {
-            policy_id: "tra275_cold_1h".into(),
+            policy_id: "tdb_cold_1h".into(),
             warm_after_secs: Some(60),
             cold_after_secs: Some(3_600),
             tape_after_secs: None,
@@ -627,7 +627,7 @@ fn tombstone_while_cold_segment_pending_retracts_mv_through_attach() {
         assert_eq!(
             query_mv_count_sum(&db),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275: a tombstone for a pending-cold-only key must retract the MV"
+            "a tombstone for a pending-cold-only key must retract the MV"
         );
     }
 
@@ -637,7 +637,7 @@ fn tombstone_while_cold_segment_pending_retracts_mv_through_attach() {
         assert_eq!(
             query_mv_count_sum(&db),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275: the pending-cold retraction must survive a restart"
+            "the pending-cold retraction must survive a restart"
         );
         db.flush().expect("flush while cold is pending");
     }
@@ -652,7 +652,7 @@ fn tombstone_while_cold_segment_pending_retracts_mv_through_attach() {
         assert_eq!(
             query_mv_count_sum(&db),
             vec![("gpt-4o".into(), 1, 2.0)],
-            "TRA-275: attaching the cold segment must not bring b7 back into the MV"
+            "attaching the cold segment must not bring b7 back into the MV"
         );
         assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
     }
@@ -680,7 +680,7 @@ fn seed_pending_cold_segment(dir: &std::path::Path, store: &Arc<dyn ObjectStore>
     .expect("ingest v1");
     db.flush().expect("flush");
     db.set_retention_policy(RetentionPolicy {
-        policy_id: "tra275_cold_crash".into(),
+        policy_id: "tdb_cold_crash".into(),
         warm_after_secs: Some(60),
         cold_after_secs: Some(3_600),
         tape_after_secs: None,
@@ -704,8 +704,8 @@ fn seed_pending_cold_segment(dir: &std::path::Path, store: &Arc<dyn ObjectStore>
 /// memtable copies that keep the tombstones through flushes reuse the logged LSNs.
 #[test]
 fn pending_cold_tombstones_are_logged_once() {
-    let dir = TempDirGuard::new("tdb_tra275_logged_once");
-    let cold = TempDirGuard::new("tdb_tra275_logged_once_store");
+    let dir = TempDirGuard::new("tdb_logged_once");
+    let cold = TempDirGuard::new("tdb_logged_once_store");
     let store: Arc<dyn ObjectStore> =
         Arc::new(LocalFsObjectStore::new(&cold.0).expect("open cold store"));
     seed_pending_cold_segment(&dir.0, &store);
@@ -768,7 +768,7 @@ const LWW_CRASH_POINTS: [&str; 2] = ["lww_after_wal_before_delete", "lww_after_d
 fn crash_at_each_lww_point_keeps_mv_equal_to_base() {
     for point in LWW_CRASH_POINTS {
         for flushed in [false, true] {
-            let dir = TempDirGuard::new("tdb_tra275_crash");
+            let dir = TempDirGuard::new("tdb_crash");
             {
                 let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
                 db.query(MV_COST_DDL).expect("create mv");
@@ -805,8 +805,8 @@ fn crash_at_each_lww_point_keeps_mv_equal_to_base() {
 #[test]
 fn crash_at_each_lww_point_with_pending_cold_segment() {
     for point in LWW_CRASH_POINTS {
-        let dir = TempDirGuard::new("tdb_tra275_crash_cold");
-        let cold = TempDirGuard::new("tdb_tra275_crash_cold_store");
+        let dir = TempDirGuard::new("tdb_crash_cold");
+        let cold = TempDirGuard::new("tdb_crash_cold_store");
         let store: Arc<dyn ObjectStore> =
             Arc::new(LocalFsObjectStore::new(&cold.0).expect("open cold store"));
         seed_pending_cold_segment(&dir.0, &store);

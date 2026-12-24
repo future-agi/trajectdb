@@ -13,7 +13,7 @@ use trajectdb::{
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        Self(std::env::temp_dir().join(format!("tra340-{}", SpanId::new_random().to_hex())))
+        Self(std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex())))
     }
 
     fn open(&self) -> TrajectDb {

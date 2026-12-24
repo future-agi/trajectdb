@@ -30,7 +30,7 @@ use trajectdb::model::ids::SpanId;
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra172_{label}_{}",
+        "trajectdb_e2e_{label}_{}",
         SpanId::new_random().to_hex()
     ));
     fs::create_dir_all(&dir).unwrap();
@@ -52,9 +52,9 @@ fn test_native_tcp_insert_any_format_name_real_client() {
     let http_port = free_port();
     let tcp_port = free_port();
     let http_addr = format!("127.0.0.1:{http_port}");
-    let admin_key = format!("tra172admin{}", SpanId::new_random().to_hex());
-    let ingestor_key = format!("tra172ingestor{}", SpanId::new_random().to_hex());
-    let reader_key = format!("tra172reader{}", SpanId::new_random().to_hex());
+    let admin_key = format!("tdb{}", SpanId::new_random().to_hex());
+    let ingestor_key = format!("tdb{}", SpanId::new_random().to_hex());
+    let reader_key = format!("tdb{}", SpanId::new_random().to_hex());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
 
     let mut child = Command::new(bin)
@@ -232,7 +232,7 @@ try:
 finally:
     admin.disconnect()
     reader.disconnect()
-print('TRA172_NATIVE_TCP_FORMATS_OK')
+print('tdb_NATIVE_TCP_FORMATS_OK')
 "#
     );
 
@@ -260,8 +260,8 @@ print('TRA172_NATIVE_TCP_FORMATS_OK')
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("TRA172_NATIVE_TCP_FORMATS_OK"),
-        "TRA-172 Native TCP INSERT ... FORMAT test failed!\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.success() && stdout.contains("tdb_NATIVE_TCP_FORMATS_OK"),
+        "Native TCP INSERT ... FORMAT test failed!\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status
     );
 }

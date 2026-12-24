@@ -29,7 +29,7 @@ impl Drop for DirGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra87_interval_{prefix}_{}_{n}",
+        "trajectdb_interval_{prefix}_{}_{n}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);

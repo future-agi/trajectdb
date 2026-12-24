@@ -167,7 +167,7 @@ fn third_branch_writes_propagate_and_new_conflicts_still_abort() {
     );
 }
 
-///  checks 1 and 3: one edit replaces only its own trace; a batch with
+/// checks 1 and 3: one edit replaces only its own trace; a batch with
 /// both corrected spans keeps both. Run on the fresh catalog and after reopen.
 fn assert_same_id_views(cat: &BranchCatalog, base: &[Span]) {
     for name in ["exp", "child", "batch"] {
@@ -242,7 +242,7 @@ fn same_id_edits_and_batches_survive_diff_fork_and_merge() {
     assert_eq!(resolved.spans[1].output_text, "b");
 }
 
-///  check 2 with canonical hex IDs: span 0000000000000001 exists in
+/// check 2 with canonical hex IDs: span 0000000000000001 exists in
 /// traces 1 and 2, and the trace-scoped delete removes only trace 1's span.
 fn assert_hex_scoped_delete(cat: &BranchCatalog, base: &[Span]) {
     for branch in ["hexdel", "hexchild"] {

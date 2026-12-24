@@ -21,7 +21,7 @@ impl DirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let p = std::env::temp_dir().join(format!("tra344_{tag}_{}_{nanos}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("tdb_{tag}_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&p).unwrap();
         Self(p)
     }
@@ -322,8 +322,8 @@ fn bin_serve_and_reader_empty_prefix_positive_controls() {
 // GCS JSON API stub (`--object-store gs://... --gcs-endpoint http://127.0.0.1:...`) that sleeps
 // before answering every ranged object read, the same requests the segment mount issues.
 
-const GCS_BUCKET: &str = "tra344-bucket";
-const GCS_TOKEN: &str = "tra344-token";
+const GCS_BUCKET: &str = "tdb-bucket";
+const GCS_TOKEN: &str = "tdb-token";
 /// Delay added to every ranged GCS read once seeding is done. Each segment open makes at least
 /// four dependent ranged reads (trailer, footer, zonemap block, then the `.tidx` header, which
 /// the stub delays even when no `.tidx` exists; non-contiguous metadata sections add more), and
@@ -767,7 +767,7 @@ fn bin_serve_slow_gcs_mount_answers_healthz_while_readyz_waits() {
     let tmp = DirGuard::new("bin_slow_serve");
     let gcs = SlowGcsStub::start();
     let seg_count = SLOW_MOUNT_SEGMENTS;
-    seed_gcs_prefix(&gcs.store(), &tmp.path().join("seed"), "slow-shard", "tra344-slow", seg_count);
+    seed_gcs_prefix(&gcs.store(), &tmp.path().join("seed"), "slow-shard", "tdb-slow", seg_count);
     gcs.state.range_delay_ms.store(SLOW_RANGE_MS, Ordering::Release);
 
     let data_dir = tmp.path().join("serve-data");
@@ -781,7 +781,7 @@ fn bin_serve_slow_gcs_mount_answers_healthz_while_readyz_waits() {
             .args([
                 "serve",
                 "--node-id",
-                "tra344-slow",
+                "tdb-slow",
                 "--data",
                 data_dir.to_str().unwrap(),
                 "--bind",
@@ -860,7 +860,7 @@ const SCRUB_SHUTDOWN_SEGMENTS: usize = 40;
 #[cfg(unix)]
 const SCRUB_SHUTDOWN_RANGE_MS: u64 = 200;
 
-///  check 2: `serve` stops within 5 s of SIGTERM while a background scrub pass is in
+/// check 2: `serve` stops within 5 s of SIGTERM while a background scrub pass is in
 /// its slow remote segment reads, and still runs the final flush and exits 0. Before the scrub
 /// pass checked the stop flag, shutdown joined the scrub thread first and waited for the whole
 /// pass (over 30 s here), so the final flush lines and the exit came far too late.
@@ -874,7 +874,7 @@ fn bin_serve_sigterm_during_slow_remote_scrub_pass_flushes_and_exits_promptly() 
         &gcs.store(),
         &tmp.path().join("seed"),
         "scrub-shard",
-        "tra370-scrub",
+        "tdb-scrub",
         SCRUB_SHUTDOWN_SEGMENTS,
     );
 
@@ -888,7 +888,7 @@ fn bin_serve_sigterm_during_slow_remote_scrub_pass_flushes_and_exits_promptly() 
             .args([
                 "serve",
                 "--node-id",
-                "tra370-scrub",
+                "tdb-scrub",
                 "--data",
                 data_dir.to_str().unwrap(),
                 "--bind",
@@ -1003,7 +1003,7 @@ fn bin_reader_slow_gcs_mount_of_three_prefixes_answers_healthz_while_readyz_wait
             &store,
             &tmp.path().join(format!("seed-{i}")),
             prefix,
-            &format!("tra344-r{i}"),
+            &format!("tdb-r{i}"),
             per_prefix,
         );
     }

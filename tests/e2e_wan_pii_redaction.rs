@@ -1,4 +1,4 @@
-//! with PII redaction on, spans queued for WAN replication carry the same redaction
+//! With PII redaction on, spans queued for WAN replication carry the same redaction
 //! as local storage. The redaction-off run is the positive control: the planted values must
 //! reach the outbound frame there.
 use std::collections::BTreeMap;
@@ -36,7 +36,7 @@ fn planted_span(tenant: &str) -> Span {
 /// payload of the batch queued for the peer region.
 fn queued_wan_payload(redact: bool) -> (u64, String) {
     let dir = std::env::temp_dir().join(format!(
-        "tra59-wan-{redact}-{}",
+        "tdb-wan-{redact}-{}",
         SpanId::new_random().to_hex()
     ));
     let mut cfg = DbConfig::new(&dir);
@@ -86,8 +86,8 @@ fn wan_outbound_spans_are_redacted() {
     // Whether a tenant id that redaction rewrites is still queued awaits an owner ruling,
     // so the redacted run checks the payload only, not the record count.
     let (_, redacted) = queued_wan_payload(true);
-    assert!(!redacted.contains(EMAIL), "TRA-59: WAN frame carries the raw email");
-    assert!(!redacted.contains(SSN), "TRA-59: WAN frame carries the raw SSN");
+    assert!(!redacted.contains(EMAIL), "WAN frame carries the raw email");
+    assert!(!redacted.contains(SSN), "WAN frame carries the raw SSN");
     assert!(redacted.contains("[REDACTED_EMAIL]"));
     assert!(redacted.contains("[REDACTED_SSN]"));
 }

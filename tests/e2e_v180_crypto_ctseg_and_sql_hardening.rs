@@ -2,7 +2,7 @@
 //!
 //! Verifies all 12 security & cryptographic fixes across `custom_tables.rs`,
 //! `executor.rs`, and `routes.rs`:
-//! 1.  [P0-1]  `WAL_OP_INSERT_BATCH_SEALED_COLS` (`op=3`) plaintext downgrade & missing-field bypass
+//! 1.  [P0-1]  `WAL_OP_INSERT_BATCH_SEALED_COLS` (`op=3`) plaintext downgrade & missing-field circumvention
 //! 2.  [P0-2]  `TAE3` multi-cipher wrong-key WAL fails closed without quarantining `.wal`
 //! 3.  [P0-3]  Whole-DB TDE `.ctseg` plaintext downgrade, V1 `.pgm` forgery & `seg_id` swap/replay
 //! 4.  [P0-4]  Post-shred memtable purge (no resurrection on key recreate) & post-lock memtable block
@@ -48,7 +48,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "trajectdb_rt2_ctseg_sql_{name}_{}_{nanos}",
+            "trajectdb_sec_ctseg_sql_{name}_{}_{nanos}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);
@@ -688,7 +688,7 @@ fn ctseg_plaintext_downgrade_pgm_v1_forgery_and_seg_id_swap() {
         fs::write(&pgm1_path, &orig_pgm1).unwrap();
     }
 
-    // 3C. `seg_id` swap/replay attack: copy seg_000001.ctseg into seg_000002.ctseg!
+    // 3C. `seg_id` swap/replay malformed input: copy seg_000001.ctseg into seg_000002.ctseg!
     {
         // First open cleanly, then swap seg2 on disk before CHECK TABLE and before reopen!
         let s_open = CustomTableStore::open_with_keyring(&tmp.0, Some(kr.clone())).unwrap();
@@ -725,7 +725,7 @@ fn ctseg_plaintext_downgrade_pgm_v1_forgery_and_seg_id_swap() {
 // would otherwise short-circuit once name reuse is refused.
 #[test]
 fn purged_memtable_still_rejects_reads_with_column_metadata_present() {
-    let tmp = TempDir::new("tra99_memtable");
+    let tmp = TempDir::new("tdb_memtable");
     let mut cfg = DbConfig::new(&tmp.0);
     cfg.key_ring = Some(KeyRing::new(1, [0x29; 32]));
     let db = TrajectDb::open(cfg).unwrap();

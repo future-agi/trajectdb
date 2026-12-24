@@ -22,7 +22,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra57_{tag}_{}_{}",
+            "trajectdb_e2e_{tag}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -649,7 +649,7 @@ fn test_distributed_two_shards_150k_group_exact_and_50k_control() {
     let mut ring = ConsistentHashRing::new(64);
     for sid in 0..2u32 {
         let mut cfg = DbConfig::new(dir.0.join(format!("shard_{sid}")));
-        cfg.node_id = format!("tra57-shard-{sid}");
+        cfg.node_id = format!("tdb-shard-{sid}");
         cfg.auto_cost_estimation = false;
         cfg.auto_sketch_embeddings = false;
         cfg.async_secondary_indexing = false;

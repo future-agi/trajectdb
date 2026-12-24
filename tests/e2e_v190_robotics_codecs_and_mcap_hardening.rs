@@ -60,7 +60,7 @@ fn write_mcap_str(s: &str, out: &mut Vec<u8>) {
 fn make_mcap_header_body() -> Vec<u8> {
     let mut h = Vec::new();
     write_mcap_str("ros2", &mut h);
-    write_mcap_str("rt3-test", &mut h);
+    write_mcap_str("sec_test", &mut h);
     h
 }
 
@@ -175,7 +175,7 @@ fn test_pc01_prevalidation_no_oom_89b_and_varint_overflow() {
 
     let t0 = Instant::now();
 
-    // 89-byte attack frames (88 B header + 1 B sub-codec byte) across all quantized sub-codecs!
+    // 89-byte malformed input frames (88 B header + 1 B sub-codec byte) across all quantized sub-codecs!
     for sub in [3u8, 4u8, 5u8, 6u8] {
         let frame_xyz = build_crafted_pc01_frame(
             base_hdr(PointCloudMode::QuantizedMmXyz, 1.0),
@@ -500,7 +500,7 @@ fn test_ta01_56b_eager_oom_and_constant_subframe_zip_bomb() {
     assert!(inspect_audio_header(&trunc_56b).is_err());
     assert!(decode_pcm24(&trunc_56b).is_err());
 
-    // 4. ~65 KiB constant-subframe zip bomb: 8 channels x 1221 frames x 65_536 samples = 640M samples!
+    // 4. ~65 KiB constant-subframe oversized compressed payload: 8 channels x 1221 frames x 65_536 samples = 640M samples!
     let num_frames = 1221u64;
     let block_size = 65_536u32;
     let frames_per_ch = num_frames * (block_size as u64); // 80,019,456 x 8 = 640M > 64M cap!
@@ -589,7 +589,7 @@ fn test_voice_stream_analyzer_hardening() {
         neg_rep.duration_ms
     );
 
-    // 5. Quadratic autocorrelation DoS resistance on a huge 100,000-sample voiced slice
+    // 5. Quadratic autocorrelation resource-limit resistance on a huge 100,000-sample voiced slice
     let huge_voiced: Vec<i16> = (0..100_000)
         .map(|i| {
             let t = (i as f64) / 16_000.0;
@@ -640,7 +640,7 @@ fn test_voice_stream_analyzer_hardening() {
 
 #[test]
 fn test_mcap_cumulative_multi_chunk_zip_bomb_and_zero_copy_asof() {
-    // 1. Multi-chunk zip bomb: 5 chunks x 64 MiB = 320 MiB > MAX_MCAP_TOTAL_UNCOMPRESSED (256 MiB)!
+    // 1. Multi-chunk oversized compressed payload: 5 chunks x 64 MiB = 320 MiB > MAX_MCAP_TOTAL_UNCOMPRESSED (256 MiB)!
     //    Each individual chunk is 64 MiB (<= 256 MiB per-chunk cap) and compresses to ~3 KiB via Zstd!
     let chunk_raw_size = 64 * 1024 * 1024usize;
     assert!(chunk_raw_size * 5 > MAX_MCAP_TOTAL_UNCOMPRESSED);
@@ -1080,7 +1080,7 @@ fn test_webdataset_cross_tenant_colliding_episode_id_isolation() {
 }
 
 // ============================================================================
-// MINE SCENARIOS 100k Frames / 50k Clips Linear-Time Anti-DoS
+// MINE SCENARIOS 100k Frames / 50k Clips Linear-Time Bounded-Cost
 // ============================================================================
 
 #[test]

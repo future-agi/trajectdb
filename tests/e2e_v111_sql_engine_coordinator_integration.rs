@@ -6,7 +6,7 @@
 //!    (`ML-DSA-65 + Ed25519`) verification against `SHOW ATTESTATION PUBLIC KEY` + zero-secret
 //!    hygiene + tamper rejection + RBAC superuser enforcement.
 //! 2. Zero-ETL External Parquet & Iceberg v2 Lakehouse Federation: fail-closed default sandbox,
-//!    path-traversal / symlink / SSRF rejection, `CREATE EXTERNAL TABLE ... FORMAT PARQUET|ICEBERG`,
+//!    path-traversal / symlink / destination-host validation rejection, `CREATE EXTERNAL TABLE ... FORMAT PARQUET|ICEBERG`,
 //!    `SHOW EXTERNAL TABLES`, `DROP EXTERNAL TABLE`, KMS-encrypted `TEXT01` catalog restart,
 //!    inline `parquet('<uri>')` + `WHERE` pushdown, inline `iceberg('<uri>') AS OF SNAPSHOT`,
 //!    and live federated `SELECT ... FROM spans s [INNER|LEFT] JOIN parquet('<uri>') e ON ...`.
@@ -320,7 +320,7 @@ fn test_v111_e2e_02_external_parquet_iceberg_federated_join_and_sandbox() {
     };
     let db = TrajectDb::open(make_cfg()).unwrap();
 
-    // 3. Adversarial sandbox path-traversal, outside-root, symlink escape, and SSRF checks!
+    // 3. Hardening sandbox path-traversal, outside-root, symlink escape, and destination-host validation checks!
     assert!(db
         .query("SELECT * FROM parquet('../../etc/passwd')")
         .is_err());

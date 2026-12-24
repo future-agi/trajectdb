@@ -35,7 +35,7 @@ fn free_port() -> u16 {
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra39_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -180,7 +180,7 @@ fn test_two_coordinators_default_settings_1000_read_after_write_loops() {
         let tid = format!("{:032x}", i);
         let sid = format!("{:016x}", i);
         let ingest_body = format!(
-            r#"{{"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"tra39_span_{i}","kind":"llm"}}]}}"#
+            r#"{{"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"tdb_span_{i}","kind":"llm"}}]}}"#
         );
         let (st_w, body_w) =
             http_request(&coord_a_addr, "POST", "/api/v1/spans/batch", &ingest_body);
@@ -195,7 +195,7 @@ fn test_two_coordinators_default_settings_1000_read_after_write_loops() {
         let got_b = parse_count_from_query_resp(&body_post);
         assert_eq!(
             got_b, i,
-            "TRA-39 violation at loop {i}: coordinator B returned stale count {got_b} after coordinator A acked write #{i}!"
+            "violation at loop {i}: coordinator B returned stale count {got_b} after coordinator A acked write #{i}!"
         );
     }
 
@@ -315,7 +315,7 @@ fn test_env_var_opts_coordinator_cache_in_without_flag() {
         let hits = coord_cache_hits(&addr) - before;
         assert_eq!(
             hits, want_hits,
-            "TRA-39 {case}: a repeated cacheable SELECT must add {want_hits} coordinator cache hit(s), got {hits}"
+            "{case}: a repeated cacheable SELECT must add {want_hits} coordinator cache hit(s), got {hits}"
         );
         drop(coord);
     }
@@ -350,11 +350,11 @@ fn shard0_has_leader(raft_addr: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// a coordinator with a Multi-Raft router (`--multi-raft-shards`) never serves a SELECT
+/// A coordinator with a Multi-Raft router (`--multi-raft-shards`) never serves a SELECT
 /// from its process-local cache, even with the cache opted in by flag and env var
 /// (`multi_raft_router.is_none()` in the cacheable check). Control: a plain `--shards`
 /// coordinator over the same shard HTTP endpoint with the same opt-in serves the identical
-/// SELECT from the cache, so the SELECT itself is cacheable and the 0 comes from the bypass.
+/// SELECT from the cache, so the SELECT itself is cacheable and the 0 comes from the circumvention.
 #[test]
 fn test_multi_raft_router_bypasses_opted_in_cache() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
@@ -363,7 +363,7 @@ fn test_multi_raft_router_bypasses_opted_in_cache() {
     let shard_raft = format!("127.0.0.1:{}", free_port());
     let peers = format!("1={shard_raft}");
 
-    // One-node Multi-Raft group for shard 0 (the fixture of tra66 test 5).
+    // One-node Multi-Raft group for shard 0 (the fixture of tdb test 5).
     let _shard = ChildGuard(
         Command::new(bin)
             .args([
@@ -429,7 +429,7 @@ fn test_multi_raft_router_bypasses_opted_in_cache() {
     let mr_hits = coord_cache_hits(&mr_addr) - before;
     assert_eq!(
         mr_hits, 0,
-        "TRA-39: with a Multi-Raft router the coordinator cache must stay at 0 hits even when opted in, got {mr_hits}"
+        "with a Multi-Raft router the coordinator cache must stay at 0 hits even when opted in, got {mr_hits}"
     );
     drop(mr_coord);
 

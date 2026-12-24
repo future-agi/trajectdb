@@ -471,7 +471,7 @@ fn test_1_all_five_cipher_suites_coexistence_and_exhaustive_tamper_rejection() {
 
     let master_key = generate_random_key().unwrap();
     let wrong_key = generate_random_key().unwrap();
-    let aad = b"tenant=frontier:table=spans:seg=77";
+    let aad = b"tenant=production:table=spans:seg=77";
     let pt = b"TOP_SECRET_AGENT_TRAJECTORY_PAYLOAD_V180_AGILITY";
 
     // 1B. Roundtrip + EVERY SINGLE BYTE 1-bit tamper rejection across all 5 TAE3 suites!
@@ -509,7 +509,7 @@ fn test_1_all_five_cipher_suites_coexistence_and_exhaustive_tamper_rejection() {
             );
         }
 
-        // Explicit cipher-downgrade attack: rewrite cipher_id byte to Aes256Gcm (1) or XChaCha20 (2)
+        // Explicit cipher-downgrade malformed input: rewrite cipher_id byte to Aes256Gcm (1) or XChaCha20 (2)
         for target_id in 1u8..=5u8 {
             if target_id != suite.cipher_id() {
                 let mut downgraded = sealed.clone();
@@ -522,7 +522,7 @@ fn test_1_all_five_cipher_suites_coexistence_and_exhaustive_tamper_rejection() {
             }
         }
 
-        // Explicit KDF-downgrade attack: rewrite kdf_id byte to HkdfSha256 (1)
+        // Explicit KDF-downgrade malformed input: rewrite kdf_id byte to HkdfSha256 (1)
         let mut kdf_down = sealed.clone();
         kdf_down[5] = KdfSuite::HkdfSha256.kdf_id();
         assert!(
@@ -985,7 +985,7 @@ fn test_6_apple_data_protection_class_manager_lock_unlock_and_shred() {
     let kc_path = dir.path().join("apple_keychain.tae3");
     let dp_state = dir.path().join("dp_classes.json");
 
-    // Reject shell/flag injection in Apple Keychain service/key identifiers
+    // Reject shell/flag input validation in Apple Keychain service/key identifiers
     assert!(AppleKeychainKmsProvider::new_portable("-evil-flag", "secret").is_err());
     assert!(AppleKeychainKmsProvider::new_portable("svc;rm -rf /", "secret").is_err());
 

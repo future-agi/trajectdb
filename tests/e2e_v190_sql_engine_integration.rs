@@ -1,12 +1,12 @@
 //! End-to-End v1.9.0 SQL + `TrajectDb` Engine Unified Integration Suite.
 //!
-//! Covers all 7 merged v1.9.0 frontier tracks wired end-to-end through `TrajectDb` and SQL:
+//! Covers all 7 merged v1.9.0 production tracks wired end-to-end through `TrajectDb` and SQL:
 //! 1. Native AI Context-Compaction (`REHYDRATE TRAJECTORY`, `ANALYZE COMPACTION`) + tenant isolation.
 //! 2. Post-Quantum `PQ_HYBRID_MLKEM768_XCHACHA20` (`TAE3` Suite 6) across `.ctseg` & `.tivf` +
 //!    `SHRED ENCRYPTION KEY` + `PROVE ERASURE` + `PROVE TRACE` + `VERIFY PROOF`.
 //! 3. Zero-Copy CoW Branching (`CREATE/SHOW/DIFF/MERGE/DROP BRANCH`) + GC segment pinning during `COMPACT`.
 //! 4. Streaming Continuous Alerts (`CREATE/SHOW/DROP CONTINUOUS ALERT`, `SHOW ALERT HISTORY`) +
-//!    live inline ingest evaluation + SSRF rejection + RBAC.
+//!    live inline ingest evaluation + destination-host validation rejection + RBAC.
 //! 5. Native MCAP v0 ingest + nanosecond multi-sensor `ASOF` sync + `MINE SCENARIOS` SQL +
 //!    flight trigger policy deployment.
 //! 6. Zero-copy DLPack v1.0 RLVR `ShmTensorRing` training export (`export_rlvr_dlpack_shm`).
@@ -680,7 +680,7 @@ fn test_v190_e2e_03_cow_branching_sql_and_gc_segment_pin_protection() {
 }
 
 // =================================================================================================
-// Test 4: Streaming Continuous Alerts + Live Inline Ingest Firing + SSRF Rejection
+// Test 4: Streaming Continuous Alerts + Live Inline Ingest Firing + destination-host validation Rejection
 // =================================================================================================
 
 #[test]
@@ -707,7 +707,7 @@ fn test_v190_e2e_04_streaming_alerts_inline_ingest_ssrf_and_rbac() {
     let show_a = db.query("SHOW CONTINUOUS ALERTS").unwrap();
     assert_eq!(show_a.rows.len(), 2);
 
-    // SSRF webhook rejection (AWS IMDS metadata IP + loopback IP)
+    // destination-host validation webhook rejection (AWS IMDS metadata IP + loopback IP)
     assert!(
         db.query(
             "CREATE CONTINUOUS ALERT 'bad_imds' ON 'latency_ms' CONDITION 'GT' THRESHOLD 1.0 WEBHOOK 'http://169.254.169.254/latest/meta-data/'"
@@ -1110,7 +1110,7 @@ fn run_reopen_persistence_scenario(use_kms_tde: bool) {
             assert!(
                 db.query("CREATE ENCRYPTION KEY 'ephem_k' USING CIPHER 'PQ_HYBRID_MLKEM768_XCHACHA20'")
                     .is_err(),
-                "CREATE ENCRYPTION KEY without a master KeyRing must fail closed (TRA-16)"
+                "CREATE ENCRYPTION KEY without a master KeyRing must fail closed "
             );
             None
         };

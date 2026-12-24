@@ -179,7 +179,7 @@ fn test_unit_type_widening_bool_empty_and_incompatible() {
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra352_{label}_{}_{}",
+        "trajectdb_e2e_{label}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

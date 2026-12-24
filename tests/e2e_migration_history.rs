@@ -108,7 +108,7 @@ impl Drop for Cluster {
 
 impl Cluster {
     fn fixture() -> Self {
-        let dir = std::env::temp_dir().join(format!("tra211-{}", SpanId::new_random().to_hex()));
+        let dir = std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()));
         fs::create_dir_all(dir.join("migrations")).unwrap();
         fs::write(dir.join("migrations/001_events.sql"), EVENTS_SQL).unwrap();
         Self {

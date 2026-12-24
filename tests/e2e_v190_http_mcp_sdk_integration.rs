@@ -1,6 +1,6 @@
 //! End-to-End Integration Suite for TrajectDB v1.9.0 Wave 2C:
 //! HTTP REST API, Live SSE Alert Stream, Built-In MCP Tools, Auth/RBAC/Tenant Isolation,
-//! Path-Traversal/SSRF Hardening, and Live Python & TypeScript SDK Verification.
+//! Path-Traversal/destination-host validation Hardening, and Live Python & TypeScript SDK Verification.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -1028,7 +1028,7 @@ fn test_v190_http_03_cow_branching_slash_names_merge_and_tenant_isolation() {
 }
 
 // =================================================================================================
-// Test 4: Continuous Alerts + Live Firing + SSE text/event-stream + SSRF 400 + Non-Admin 403
+// Test 4: Continuous Alerts + Live Firing + SSE text/event-stream + destination-host validation 400 + Non-Admin 403
 // =================================================================================================
 
 #[test]
@@ -1086,7 +1086,7 @@ fn test_v190_http_04_continuous_alerts_live_sse_ssrf_and_rbac() {
     );
     assert_eq!(st, 403);
 
-    // SSRF webhook URLs MUST be rejected with HTTP 400!
+    // destination-host validation webhook URLs MUST be rejected with HTTP 400!
     for bad_url in [
         "http://169.254.169.254/latest/meta-data/",
         "http://127.0.0.1:9000/hook",
@@ -1464,7 +1464,7 @@ fn test_v190_http_05_robotics_mcap_scenarios_and_flight_policies() {
     );
     assert_eq!(dep.get("rule_count").and_then(|v| v.as_i64()), Some(1));
 
-    // Non-admin reader MUST be denied GET /api/v1/robotics/flight-recorder/policies (403, hardening check)
+    // Non-admin reader MUST be denied GET /api/v1/robotics/flight-recorder/policies (403, verification)
     let (st, _, _) = http_json(
         &srv.addr,
         "GET",

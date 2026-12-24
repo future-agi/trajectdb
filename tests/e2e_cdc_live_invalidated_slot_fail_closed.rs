@@ -26,7 +26,7 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(label: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "tdb_tra251_{label}_{}_{}_{}",
+        "tdb_e2e_{label}_{}_{}_{}",
         std::process::id(),
         seq,
         now_unix_nanos()
@@ -123,7 +123,7 @@ impl LivePostgresGuard {
 
         let pgdata = root.join("pgdata");
         let pwfile = root.join("pgpass.txt");
-        let password = "pg_tra251_pw_42".to_string();
+        let password = "pg_tdb_pw_42".to_string();
         let user = "pgmirror_user".to_string();
         fs::write(&pwfile, format!("{password}\n")).unwrap();
 
@@ -266,7 +266,7 @@ fn test_live_pg_invalidated_slot_exits_fast_zero_reconnects() {
             "min_wal_size=32MB",
         ],
     ) else {
-        eprintln!("SKIPPING test_tra251_live_pg_invalidated_slot: local postgres unavailable");
+        eprintln!("SKIPPING test_tdb_live_pg_invalidated_slot: local postgres unavailable");
         let _ = fs::remove_dir_all(&dir);
         return;
     };

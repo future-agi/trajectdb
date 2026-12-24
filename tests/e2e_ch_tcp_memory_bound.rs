@@ -1,4 +1,4 @@
-//! heap bound for the live ClickHouse Native TCP server at the shipped caps.
+//! Heap bound for the live ClickHouse Native TCP server at the shipped caps.
 //!
 //! The server runs with `ClickHouseTcpConfig::new` defaults: 64 MiB `max_packet_bytes` and
 //! `max_query_decoded_bytes`, 256 connections. Every connection completes the handshake and
@@ -95,7 +95,7 @@ impl Drop for TempDir {
 fn hello_frame() -> Vec<u8> {
     let mut frame = Vec::new();
     write_varint(&mut frame, 0).unwrap(); // Client::Hello
-    write_ch_string(&mut frame, "tra96-memory-bound").unwrap();
+    write_ch_string(&mut frame, "tdb-memory-bound").unwrap();
     write_varint(&mut frame, 24).unwrap();
     write_varint(&mut frame, 8).unwrap();
     write_varint(&mut frame, SERVER_TCP_PROTOCOL_VERSION).unwrap();
@@ -111,7 +111,7 @@ fn hello_frame() -> Vec<u8> {
 fn query_frame(sql_len: usize) -> Vec<u8> {
     let mut frame = hello_frame();
     write_varint(&mut frame, 1).unwrap(); // Client::Query
-    write_ch_string(&mut frame, "tra96").unwrap(); // query_id
+    write_ch_string(&mut frame, "tdb").unwrap(); // query_id
     frame.push(0); // ClientInfo kind 0: no client info body
     write_ch_string(&mut frame, "").unwrap(); // end of settings
     write_ch_string(&mut frame, "").unwrap(); // interserver secret
@@ -196,7 +196,7 @@ fn assert_ping(addr: SocketAddr, label: &str) {
 #[test]
 fn clickhouse_tcp_shipped_caps_bound_heap_while_connections_are_held() {
     let tmp = TempDir(std::env::temp_dir().join(format!(
-        "trajectdb_tra96_ch_memory_{}",
+        "trajectdb_ch_memory_{}",
         SpanId::new_random().to_hex()
     )));
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).expect("open trajectdb");

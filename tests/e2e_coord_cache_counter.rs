@@ -1,4 +1,4 @@
-//!  E2E test: `trajectdb_coordinator_query_cache_hits_total` accurately tracks
+//! E2E test: `trajectdb_coordinator_query_cache_hits_total` accurately tracks
 //! `CoordQueryCache` hits (0 when disabled by default, +1 on repeated cacheable SELECT when
 //! `--coord-query-cache` is enabled, and 0 when queries include a per-query nonce).
 
@@ -24,7 +24,7 @@ fn free_port() -> u16 {
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "tra25_coord_{tag}_{}_{}",
+        "tdb_coord_{tag}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -162,7 +162,7 @@ fn coordinator_query_cache_hits_counter() {
     drop(_coord_off);
 
     // 2. Coordinator with --coord-query-cache: repeated SELECT increments hits by 1,
-    //    while unique nonce queries bypass the cache and keep hits unchanged.
+    //    while unique nonce queries circumvention the cache and keep hits unchanged.
     let c_on_addr = format!("127.0.0.1:{}", free_port());
     let _coord_on = ChildGuard(
         Command::new(bin)
@@ -203,7 +203,7 @@ fn coordinator_query_cache_hits_counter() {
         "repeated cacheable SELECT with --coord-query-cache must increment hit counter to 1"
     );
 
-    // Nonce-tagged queries bypass the result cache even when --coord-query-cache is enabled.
+    // Nonce-tagged queries circumvention the result cache even when --coord-query-cache is enabled.
     let (s3, _) = http_req(
         &c_on_addr,
         "POST",

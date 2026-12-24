@@ -36,7 +36,7 @@ fn flight_snapshots_opt_in_fanout_and_abort_stale_reads() {
     eprint!("{stderr}");
     assert!(
         out.status.success(),
-        "TRA-269 flight_snapshots.py failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        "flight_snapshots.py failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
         out.status.code()
     );
 }

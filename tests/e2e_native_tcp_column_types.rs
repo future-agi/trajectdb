@@ -15,7 +15,7 @@ use trajectdb::server::clickhouse_tcp::spawn_clickhouse_tcp_server;
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra36_{label}_{}",
+        "trajectdb_e2e_{label}_{}",
         SpanId::new_random().to_hex()
     ));
     fs::create_dir_all(&dir).unwrap();
@@ -225,7 +225,7 @@ try:
     assert row['c_vec'] == [0.5, 0.25], f"bad c_vec: {{row['c_vec']!r}}"
 finally:
     c.disconnect()
-print('TRA36_TCP_ALL_TYPES_OK')
+print('tdb_TCP_ALL_TYPES_OK')
 "#
     );
 
@@ -252,8 +252,8 @@ print('TRA36_TCP_ALL_TYPES_OK')
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("TRA36_TCP_ALL_TYPES_OK"),
-        "TRA-36 clickhouse_driver verification failed!\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.success() && stdout.contains("tdb_TCP_ALL_TYPES_OK"),
+        "clickhouse_driver verification failed!\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status
     );
 }
@@ -359,7 +359,7 @@ try:
     assert dec_rows == [(Decimal('12345678901234.5678'), Decimal('12345678901234567890123456.7890123456'))], f"Decimal >53-bit precision lost: {{dec_rows}}"
 finally:
     c.disconnect()
-print('TRA36_SHIPPED_TZ_HTTP_NATIVE_OK')
+print('tdb_SHIPPED_TZ_HTTP_NATIVE_OK')
 "#
     );
 
@@ -386,8 +386,8 @@ print('TRA36_SHIPPED_TZ_HTTP_NATIVE_OK')
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("TRA36_SHIPPED_TZ_HTTP_NATIVE_OK"),
-        "TRA-36 shipped-binary TZ/small-ns/HTTP Native test failed!\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.success() && stdout.contains("tdb_SHIPPED_TZ_HTTP_NATIVE_OK"),
+        "shipped-binary TZ/small-ns/HTTP Native test failed!\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status
     );
 }
@@ -602,7 +602,7 @@ try:
     ], f'HTTP Native Int64 arithmetic lost precision: {{h_rows}}'
 finally:
     c.disconnect()
-print('TRA36_WIRE_REGRESSIONS_OK')
+print('tdb_WIRE_REGRESSIONS_OK')
 "#
     );
 
@@ -629,13 +629,13 @@ print('TRA36_WIRE_REGRESSIONS_OK')
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("TRA36_WIRE_REGRESSIONS_OK"),
-        "TRA-36 wire regressions test failed!\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.success() && stdout.contains("tdb_WIRE_REGRESSIONS_OK"),
+        "wire regressions test failed!\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status
     );
 }
 
-fn tra36_result(columns: &[&str], rows: Vec<Vec<JsonValue>>) -> trajectdb::query::executor::QueryResult {
+fn tdb_result(columns: &[&str], rows: Vec<Vec<JsonValue>>) -> trajectdb::query::executor::QueryResult {
     trajectdb::query::executor::QueryResult {
         columns: columns.iter().map(|c| c.to_string()).collect(),
         rows,
@@ -647,7 +647,7 @@ fn tra36_result(columns: &[&str], rows: Vec<Vec<JsonValue>>) -> trajectdb::query
     }
 }
 
-fn tra36_nums_schema() -> Vec<(String, String)> {
+fn tdb_nums_schema() -> Vec<(String, String)> {
     [
         ("c_i32", "Int32"),
         ("c_u8", "UInt8"),
@@ -672,7 +672,7 @@ fn test_arithmetic_unknown_operand_and_mod_wire_types() {
     )
     .unwrap();
     let types = |sql: &str, rows: Vec<Vec<JsonValue>>, col: &str| {
-        tra36_result(&[col], rows).clickhouse_column_types_with_db(&db, Some(sql))
+        tdb_result(&[col], rows).clickhouse_column_types_with_db(&db, Some(sql))
     };
 
     // Known operand types decide the type for 0-row and non-empty results alike.
@@ -710,7 +710,7 @@ fn test_arithmetic_unknown_operand_and_mod_wire_types() {
 /// expression, never an output label that matches another column.
 #[test]
 fn test_remote_schema_hints_follow_source_not_label() {
-    let schema = tra36_nums_schema();
+    let schema = tdb_nums_schema();
     for (sql, col, row, expected) in [
         ("SELECT c_i64 + 2 AS col_add FROM nums", "col_add", JsonValue::Int(1_700_000_000_000_000_003), "Int64"),
         ("SELECT sum(c_u8) AS c_u8 FROM nums", "c_u8", JsonValue::Int(300), "UInt64"),
@@ -721,8 +721,8 @@ fn test_remote_schema_hints_follow_source_not_label() {
         ("SELECT c_i32 AS zz FROM nums", "zz", JsonValue::Int(1), "Int32"),
         ("SELECT c_i64 % 3 AS m FROM nums", "m", JsonValue::Int(1), "Int64"),
     ] {
-        let full = tra36_result(&[col], vec![vec![row]]);
-        let empty = tra36_result(&[col], Vec::new());
+        let full = tdb_result(&[col], vec![vec![row]]);
+        let empty = tdb_result(&[col], Vec::new());
         assert_eq!(
             full.clickhouse_column_types_with_table_schema(Some(sql), "nums", &schema),
             vec![expected.to_string()],
@@ -735,7 +735,7 @@ fn test_remote_schema_hints_follow_source_not_label() {
         );
     }
     let cols = ["c_i32", "c_u8", "c_i64", "c_f64", "c_str"];
-    let star = tra36_result(&cols, Vec::new());
+    let star = tdb_result(&cols, Vec::new());
     assert_eq!(
         star.clickhouse_column_types_with_table_schema(Some("SELECT * FROM nums"), "nums", &schema),
         ["Int32", "UInt8", "Int64", "Float64", "String"].map(String::from).to_vec()
@@ -836,20 +836,20 @@ fn test_coordinator_tcp_types_use_forwarded_key_and_session_database() {
     };
     use trajectdb::server::http::spawn_server;
 
-    const KEY: &str = "tra36-shard-key";
+    const KEY: &str = "tdb-shard-key";
     let dir = temp_dir("coord_keyed_db");
     let mut cfg = DbConfig::new(dir.join("shard0"));
     cfg.api_keys = vec![KEY.into()];
     let shard_db = TrajectDb::open(cfg).unwrap();
-    shard_db.query("CREATE DATABASE tra36db").unwrap();
+    shard_db.query("CREATE DATABASE native_tcp_db").unwrap();
     shard_db
         .query(
-            "CREATE TABLE tra36db.wide (c_i32 Int32, c_u8 UInt8, c_f64 Float64, c_str String) \
+            "CREATE TABLE native_tcp_db.wide (c_i32 Int32, c_u8 UInt8, c_f64 Float64, c_str String) \
              ENGINE = MergeTree ORDER BY c_i32",
         )
         .unwrap();
     shard_db
-        .query("INSERT INTO tra36db.wide VALUES (1, 200, 0.5, 'a'), (2, 100, 2.5, 'b')")
+        .query("INSERT INTO native_tcp_db.wide VALUES (1, 200, 0.5, 'a'), (2, 100, 2.5, 'b')")
         .unwrap();
     let shard_srv = spawn_server(shard_db.clone(), "127.0.0.1:0", 4).unwrap();
     let mut ring = ConsistentHashRing::new(128);
@@ -875,10 +875,10 @@ fn test_coordinator_tcp_types_use_forwarded_key_and_session_database() {
     for (sql, expected) in cases {
         let empty_sql = format!("{sql} WHERE 1 = 0");
         let full = handler
-            .execute_query_in_database(sql, &principal, "tra36-session", "tra36db")
+            .execute_query_in_database(sql, &principal, "tdb-session", "native_tcp_db")
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
         let empty = handler
-            .execute_query_in_database(&empty_sql, &principal, "tra36-session", "tra36db")
+            .execute_query_in_database(&empty_sql, &principal, "tdb-session", "native_tcp_db")
             .unwrap_or_else(|e| panic!("{empty_sql}: {e}"));
         assert!(!full.rows.is_empty(), "{sql} returned no rows");
         assert_eq!(empty.columns, full.columns, "{sql}");
@@ -889,7 +889,7 @@ fn test_coordinator_tcp_types_use_forwarded_key_and_session_database() {
             expected.iter().map(|t| t.to_string()).collect()
         };
         assert_eq!(
-            handler.column_types_hint_in_database(&full, Some(sql), &principal, "tra36db"),
+            handler.column_types_hint_in_database(&full, Some(sql), &principal, "native_tcp_db"),
             expected,
             "{sql}"
         );
@@ -898,7 +898,7 @@ fn test_coordinator_tcp_types_use_forwarded_key_and_session_database() {
                 &empty,
                 Some(empty_sql.as_str()),
                 &principal,
-                "tra36db"
+                "native_tcp_db"
             ),
             expected,
             "{empty_sql}"
@@ -918,7 +918,7 @@ fn test_coordinator_tcp_types_use_forwarded_key_and_session_database() {
         r#"
 from clickhouse_driver import Client
 
-c = Client(host='127.0.0.1', port={tcp_port}, database='tra36db', password='{KEY}')
+c = Client(host='127.0.0.1', port={tcp_port}, database='native_tcp_db', password='{KEY}')
 try:
     cases = [
         ('SELECT c_i32 AS zz, c_u8 FROM wide', [('zz', 'Int32'), ('c_u8', 'UInt8')]),
@@ -937,7 +937,7 @@ try:
     assert rows == [(300,)], rows
 finally:
     c.disconnect()
-print('TRA36_COORD_TCP_OK')
+print('tdb_COORD_TCP_OK')
 "#
     );
     let has_uv = Command::new("uv")
@@ -965,8 +965,8 @@ print('TRA36_COORD_TCP_OK')
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("TRA36_COORD_TCP_OK"),
-        "TRA-36 coordinator :9000 types failed\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.success() && stdout.contains("tdb_COORD_TCP_OK"),
+        "coordinator :9000 types failed\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status
     );
 }

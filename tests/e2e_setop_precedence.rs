@@ -18,7 +18,7 @@ impl TempDirGuard {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra265_{tag}_{}_{id}",
+            "trajectdb_e2e_{tag}_{}_{id}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&p);
@@ -100,13 +100,13 @@ fn test_intersect_precedence_single_node_and_subqueries() {
     // Nested set-op subqueries recurse through `execute_select_with_ctes_depth`, whose
     // unoptimized debug stack frame exceeds Rust's default 2 MiB test-thread stack.
     let handle = std::thread::Builder::new()
-        .name("tra265-single".into())
+        .name("tdb-single".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(|| {
             run_single_node_setop_checks();
         })
-        .expect("spawn tra265 test thread");
-    handle.join().expect("tra265 test thread panicked");
+        .expect("spawn tdb test thread");
+    handle.join().expect("tdb test thread panicked");
 }
 
 fn run_single_node_setop_checks() {

@@ -6,7 +6,7 @@
 //!
 //! The cross-segment check compares every exact rank and shorthand with `SELECT DISTINCT` and
 //! with a sorted oracle at 3,000 and 50,000 rows, grouped (with a forced spill and a one-row
-//! control group) and ungrouped. Set `TRA84_FULL=1` to add a 1,000,000-row run.
+//! control group) and ungrouped. Set `tdb_FULL=1` to add a 1,000,000-row run.
 
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
@@ -15,7 +15,7 @@ use trajectdb::model::span::{Span, SpanKind};
 
 fn make_temp_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "tdb_tra84_{tag}_{}_{}",
+        "tdb_e2e_{tag}_{}_{}",
         std::process::id(),
         trajectdb::model::ids::now_unix_nanos()
     ));
@@ -68,7 +68,7 @@ fn test_exact_quantiles_and_percentiles_above_2048_rows() {
     let res = db.query(sql).unwrap();
     let res_distinct = db.query(&sql.replacen("SELECT ", "SELECT DISTINCT ", 1)).unwrap();
     assert_eq!(res.rows.len(), 1);
-    assert_eq!(res.rows, res_distinct.rows, "TRA-84: fast path must match SELECT DISTINCT bit-for-bit");
+    assert_eq!(res.rows, res_distinct.rows, "fast path must match SELECT DISTINCT bit-for-bit");
     let row = &res.rows[0];
     let med = row[0].as_f64().expect("median float");
     let p50 = row[1].as_f64().expect("p50 float");
@@ -77,12 +77,12 @@ fn test_exact_quantiles_and_percentiles_above_2048_rows() {
     let qe99 = row[4].as_f64().expect("quantileExact(0.99) float");
     let qe99_two = row[5].as_f64().expect("quantileExact(0.99, duration_ns) float");
 
-    assert_eq!(med.to_bits(), 2_500_500_000.0_f64.to_bits(), "TRA-84: median got {med}");
-    assert_eq!(p50.to_bits(), 2_500_500_000.0_f64.to_bits(), "TRA-84: p50 got {p50}");
-    assert_eq!(p95.to_bits(), 4_750_050_000.0_f64.to_bits(), "TRA-84: p95 got {p95}");
-    assert_eq!(p99.to_bits(), 4_950_010_000.0_f64.to_bits(), "TRA-84: p99 got {p99}");
-    assert_eq!(qe99.to_bits(), 4_951_000_000.0_f64.to_bits(), "TRA-84/234: quantileExact(0.99) got {qe99}");
-    assert_eq!(qe99_two.to_bits(), 4_951_000_000.0_f64.to_bits(), "TRA-84/234: quantileExact(0.99, col) got {qe99_two}");
+    assert_eq!(med.to_bits(), 2_500_500_000.0_f64.to_bits(), "median got {med}");
+    assert_eq!(p50.to_bits(), 2_500_500_000.0_f64.to_bits(), "p50 got {p50}");
+    assert_eq!(p95.to_bits(), 4_750_050_000.0_f64.to_bits(), "p95 got {p95}");
+    assert_eq!(p99.to_bits(), 4_950_010_000.0_f64.to_bits(), "p99 got {p99}");
+    assert_eq!(qe99.to_bits(), 4_951_000_000.0_f64.to_bits(), "quantileExact(0.99) got {qe99}");
+    assert_eq!(qe99_two.to_bits(), 4_951_000_000.0_f64.to_bits(), "quantileExact(0.99, col) got {qe99_two}");
     let JsonValue::Array(ref qarr) = row[6] else {
         panic!("expected Array from quantilesExact, got {:?}", row[6]);
     };
@@ -258,9 +258,9 @@ fn check_exact_quantiles_across_segments(n: u64) {
 
 #[test]
 fn exact_quantiles_and_shorthands_match_distinct_across_segments() {
-    // Set TRA84_FULL=1 to add the one-million-row run. Its SELECT DISTINCT
+    // Set tdb_FULL=1 to add the one-million-row run. Its SELECT DISTINCT
     // reference materializes every row.
-    let full = std::env::var_os("TRA84_FULL").is_some();
+    let full = std::env::var_os("tdb_FULL").is_some();
     let sizes: &[u64] = if full {
         &[3000, 50_000, 1_000_000]
     } else {

@@ -14,7 +14,7 @@ use trajectdb::multimodal::stream::{ChunkEncoding, MediaTrack};
 
 fn unique_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra56_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -93,11 +93,11 @@ fn verify_track_lossless(sample_rate_hz: u32, channels: u16, label: &str) {
     assert_eq!(
         raw_a.len(),
         1,
-        "TRA-56 ({label} A): expected 1 chunk from slice_media_track_raw"
+        "({label} A): expected 1 chunk from slice_media_track_raw"
     );
     assert_eq!(
         raw_a[0].1, input_a,
-        "TRA-56 ({label} A): quiet PCM16 chunk must round-trip bit-exactly via slice_media_track_raw"
+        "({label} A): quiet PCM16 chunk must round-trip bit-exactly via slice_media_track_raw"
     );
 
     let wav_a = db
@@ -107,7 +107,7 @@ fn verify_track_lossless(sample_rate_hz: u32, channels: u16, label: &str) {
     assert_eq!(
         &wav_a[44..],
         input_a.as_slice(),
-        "TRA-56 ({label} A): quiet PCM16 chunk must round-trip bit-exactly via slice_media_track_wav"
+        "({label} A): quiet PCM16 chunk must round-trip bit-exactly via slice_media_track_wav"
     );
 
     // : Input B (500 ms sine + 500 ms quiet +/-150)
@@ -124,7 +124,7 @@ fn verify_track_lossless(sample_rate_hz: u32, channels: u16, label: &str) {
     assert_eq!(raw_b.len(), 1);
     assert_eq!(
         raw_b[0].1, input_b,
-        "TRA-56 ({label} B): quiet 20 ms frames inside active chunk must round-trip bit-exactly via slice_media_track_raw"
+        "({label} B): quiet 20 ms frames inside active chunk must round-trip bit-exactly via slice_media_track_raw"
     );
 
     let wav_b = db
@@ -134,7 +134,7 @@ fn verify_track_lossless(sample_rate_hz: u32, channels: u16, label: &str) {
     assert_eq!(
         &wav_b[44..],
         input_b.as_slice(),
-        "TRA-56 ({label} B): quiet 20 ms frames inside active chunk must round-trip bit-exactly via slice_media_track_wav"
+        "({label} B): quiet 20 ms frames inside active chunk must round-trip bit-exactly via slice_media_track_wav"
     );
 
     // Positive control: all-zero digital silence still uses zero-byte SilenceDtx and decodes bit-exactly!

@@ -20,7 +20,7 @@ use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra80_{label}_{}",
+        "trajectdb_e2e_{label}_{}",
         SpanId::new_random().to_hex()
     ));
     fs::create_dir_all(&dir).unwrap();
@@ -551,7 +551,7 @@ fn legacy_zonemap_damage_fails_deletes_before_logging() {
     let root = temp_dir("legacy_live_deletes");
     let control_root = temp_dir("legacy_live_deletes_control");
     let mut spans = make_spans(512);
-    spans[7].user_id = "tra80-user".into();
+    spans[7].user_id = "tdb-user".into();
     let target = spans[7].trace_id;
     let open = |dir: &PathBuf| {
         let mut cfg = DbConfig::new(dir);
@@ -609,7 +609,7 @@ fn legacy_zonemap_damage_fails_deletes_before_logging() {
             .map(|_| ()),
             "SQL DELETE by trace_id",
         );
-        crc_error(db.delete_user_data("tra80-user").map(|_| ()), "DELETE USER");
+        crc_error(db.delete_user_data("tdb-user").map(|_| ()), "DELETE USER");
         crc_error(db.purge_trace(&target).map(|_| ()), "PURGE TRACE");
     }
 
@@ -619,14 +619,14 @@ fn legacy_zonemap_damage_fails_deletes_before_logging() {
         let db = open(&root).unwrap();
         let found = db.get_trace_spans(&target).unwrap();
         assert_eq!(found.len(), 1, "a failed delete must not be logged and replayed");
-        assert_eq!(found[0].user_id, "tra80-user");
+        assert_eq!(found[0].user_id, "tdb-user");
     }
 
     // Positive control: on the intact legacy segment, DELETE USER deletes the user's span.
     setup(&control_root);
     {
         let db = open(&control_root).unwrap();
-        db.delete_user_data("tra80-user").unwrap();
+        db.delete_user_data("tdb-user").unwrap();
         assert!(
             db.get_trace_spans(&target).unwrap().is_empty(),
             "DELETE USER on an intact legacy segment must delete the span"
@@ -671,7 +671,7 @@ fn replayed_deletes_refuse_open_on_damaged_legacy_zonemap() {
         {
             let db = open().unwrap();
             if leg == "user" {
-                db.delete_user_data("tra80-absent-user").unwrap();
+                db.delete_user_data("tdb-absent-user").unwrap();
             } else {
                 db.query(&format!(
                     "DELETE FROM spans WHERE trace_id = '{}'",
@@ -733,7 +733,7 @@ fn stateless_trace_scan_does_not_prune_on_an_unverified_legacy_zonemap() {
     };
 
     let root = temp_dir("stateless_legacy_zonemap");
-    let prefix = "tra80-stateless-legacy";
+    let prefix = "tdb-stateless-legacy";
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let spans = make_spans(64);
     let target = spans[7].trace_id;
@@ -856,7 +856,7 @@ fn stateless_tenant_catalog_does_not_prune_on_an_unverified_legacy_zonemap() {
     use trajectdb::storage::stateless_ingest::{StatelessS3Config, StatelessS3Ingestor};
 
     let root = temp_dir("stateless_legacy_catalog");
-    let prefix = "tra80-stateless-catalog";
+    let prefix = "tdb-stateless-catalog";
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let mut spans = make_spans(64);
     for sp in &mut spans {
@@ -874,9 +874,9 @@ fn stateless_tenant_catalog_does_not_prune_on_an_unverified_legacy_zonemap() {
 
     let catalog = |bytes: &[u8], label: &str| -> Result<Vec<Vec<JsonValue>>, DbError> {
         let db = stateless_db(store.as_ref(), prefix, &object_key, bytes, root.join(label));
-        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'tra80_owner'")?;
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'tdb_owner'")?;
         for sql in [
-            "CREATE ROLE tenant_reader API_KEY 'tra80_reader'",
+            "CREATE ROLE tenant_reader API_KEY 'tdb_reader'",
             "GRANT SELECT ON * TO tenant_reader",
             "CREATE POLICY tenant_spans ON spans FOR tenant_reader USING (project_id = 'acme')",
         ] {
@@ -933,7 +933,7 @@ fn stateless_lww_rival_probe_does_not_skip_an_unverified_legacy_zonemap() {
 
     const HOUR_NS: u64 = 3_600_000_000_000;
     let root = temp_dir("stateless_legacy_rival");
-    let prefix = "tra80-stateless-rival";
+    let prefix = "tdb-stateless-rival";
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let mut spans = make_spans(2);
     spans[0]

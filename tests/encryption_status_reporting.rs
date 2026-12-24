@@ -8,7 +8,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(case: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
-            "tra104-{case}-{}-{}",
+            "tdb-{case}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -168,7 +168,7 @@ fn test_01_02_03_batch_pread_validation_and_unsafe_mmap() {
 
 #[test]
 fn test_04_zip_bomb_zstd_bounded_tc01_tdb_and_symlink_reject() {
-    // 4a. Direct `zstd_decompress_bounded` rejects zip-bomb without OOM
+    // 4a. Direct `zstd_decompress_bounded` rejects oversized compressed payload without OOM
     let zeros_2mib = vec![0u8; 2 * 1024 * 1024];
     let tiny_zstd = zstd::bulk::compress(&zeros_2mib, 6).unwrap();
     assert!(tiny_zstd.len() < 4096, "expected tiny compressed bomb");
@@ -1332,7 +1332,7 @@ fn test_17_columnar_merkle_scrubber_and_gcs_hedge_cancel() {
         h.unwrap()
     };
     // Find remote `.tpak` containing the 109-byte DAG node record and tamper with `chunk_hash`
-    // while RECOMPUTING valid CRC32C (bypassing CRC check -> MUST be caught by BLAKE3 check!)
+    // while RECOMPUTING valid CRC32C (circumvention CRC check -> MUST be caught by BLAKE3 check!)
     let tpak_keys: Vec<String> = mem
         .list(prefix)
         .unwrap()

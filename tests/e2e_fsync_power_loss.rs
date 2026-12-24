@@ -28,7 +28,7 @@ impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra125_{prefix}_{}_{}",
+            "trajectdb_e2e_{prefix}_{}_{}",
             std::process::id(),
             n
         ));
@@ -596,7 +596,7 @@ fn child_wal_group_commit_concurrent_writers() {
                 || start.elapsed() >= Duration::from_secs(60)
             {
                 eprintln!(
-                    "TRA-125 group-commit child: no coalesced group commit before the crash point \
+                    "group-commit child: no coalesced group commit before the crash point \
                      (batches={batches} writers={writers} acked={acks} failed={})",
                     failed.load(Ordering::SeqCst)
                 );

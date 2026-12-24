@@ -99,7 +99,7 @@ fn make_span(
 
 #[test]
 fn like_utf8_backslash_prefix_safe_and_literal() {
-    let dir = temp_test_dir("rt01_like");
+    let dir = temp_test_dir("sec_like");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let tid = TraceId::new_random();
     let base = 1_700_000_000_000_000_000u64;
@@ -170,7 +170,7 @@ fn nested_create_view_rejected_without_stack_overflow() {
 
 #[test]
 fn iso8601_timezone_overflow_returns_null_no_panic() {
-    let dir = temp_test_dir("rt03_iso_tz");
+    let dir = temp_test_dir("sec_iso_tz");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     for bad in [
@@ -202,7 +202,7 @@ fn iso8601_timezone_overflow_returns_null_no_panic() {
 
 #[test]
 fn aliased_cte_and_view_int_id_join_returns_rows() {
-    let dir = temp_test_dir("rt04_cte_view_join");
+    let dir = temp_test_dir("sec_cte_view_join");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     db.query("CREATE TABLE base_l (id Int64, lv String) ENGINE = MergeTree ORDER BY id")
@@ -278,7 +278,7 @@ fn aliased_cte_and_view_int_id_join_returns_rows() {
 
 #[test]
 fn semi_anti_join_execution_and_any_asof_rejected() {
-    let dir = temp_test_dir("rt05_semi_anti");
+    let dir = temp_test_dir("sec_semi_anti");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     db.query("CREATE TABLE j_left (id Int64, lval String) ENGINE = MergeTree ORDER BY id")
@@ -395,7 +395,7 @@ fn semi_anti_join_execution_and_any_asof_rejected() {
 
 #[test]
 fn join_same_side_equality_conjunct_in_on() {
-    let dir = temp_test_dir("rt06_same_side_on");
+    let dir = temp_test_dir("sec_same_side_on");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     db.query("CREATE TABLE s_a (id Int64, x Int64, y Int64) ENGINE = MergeTree ORDER BY id")
@@ -442,7 +442,7 @@ fn join_same_side_equality_conjunct_in_on() {
 
 #[test]
 fn test_17_expr_vm_div_between_3vl_and_inf_null_parity() {
-    let dir = temp_test_dir("rt07_08_17_vm_parity");
+    let dir = temp_test_dir("sec_08_17_vm_parity");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     db.query("CREATE TABLE t10 (id Int64, v Int64, f Float64) ENGINE = MergeTree ORDER BY id")
@@ -577,7 +577,7 @@ fn test_17_expr_vm_div_between_3vl_and_inf_null_parity() {
 
 #[test]
 fn bracket_in_list_3vl_null_and_case_sensitive() {
-    let dir = temp_test_dir("rt09_bracket_in");
+    let dir = temp_test_dir("sec_bracket_in");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     let r = db
@@ -613,7 +613,7 @@ fn bracket_in_list_3vl_null_and_case_sensitive() {
 
 #[test]
 fn group_key_int_float_and_signed_zero_normalization() {
-    let dir = temp_test_dir("rt10_group_key");
+    let dir = temp_test_dir("sec_group_key");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     let r_in = db.query("SELECT 1 IN (SELECT 1.0)").unwrap();
@@ -643,7 +643,7 @@ fn group_key_int_float_and_signed_zero_normalization() {
 
 #[test]
 fn count_distinct_tiny_floats_and_no_spill_hll_downgrade() {
-    let dir = temp_test_dir("rt11_count_distinct");
+    let dir = temp_test_dir("sec_count_distinct");
     let mut cfg = DbConfig::new(&dir);
     // Low spill threshold so GROUP BY spill triggers even on modest cardinality!
     cfg.query_spill_threshold_bytes = Some(4 * 1024);
@@ -705,7 +705,7 @@ fn count_distinct_tiny_floats_and_no_spill_hll_downgrade() {
 
 #[test]
 fn having_without_group_by_and_with_rollup() {
-    let dir = temp_test_dir("rt12_having");
+    let dir = temp_test_dir("sec_having");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     db.query("CREATE TABLE h_tbl (dept String, amt Int64) ENGINE = MergeTree ORDER BY dept")
@@ -756,7 +756,7 @@ fn having_without_group_by_and_with_rollup() {
 
 #[test]
 fn vec_pred_todatetime_and_startswith_wildcards() {
-    let dir = temp_test_dir("rt13_vec_pred");
+    let dir = temp_test_dir("sec_vec_pred");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let tid = TraceId::new_random();
     db.ingest_spans(vec![
@@ -805,7 +805,7 @@ fn vec_pred_todatetime_and_startswith_wildcards() {
 
 #[test]
 fn mv_rewrite_integer_nanoseconds_not_rescaled() {
-    let dir = temp_test_dir("rt14_mv_ts");
+    let dir = temp_test_dir("sec_mv_ts");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     let mv = MaterializedViewDef::new(
@@ -986,7 +986,7 @@ fn cbo_preserves_left_join_boundary_and_never_drops_predicates() {
 
 #[test]
 fn i64_min_datetime_floor_no_overflow_panic() {
-    let dir = temp_test_dir("rt16_i64_min");
+    let dir = temp_test_dir("sec_i64_min");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     for sql in [
@@ -1008,7 +1008,7 @@ fn i64_min_datetime_floor_no_overflow_panic() {
 
 #[test]
 fn lexer_negative_scientific_notation() {
-    let dir = temp_test_dir("rt18_neg_sci");
+    let dir = temp_test_dir("sec_neg_sci");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     let r = db
@@ -1028,7 +1028,7 @@ fn lexer_negative_scientific_notation() {
 
 #[test]
 fn spans_self_join_different_project_ids_not_pruned() {
-    let dir = temp_test_dir("rt19_self_join");
+    let dir = temp_test_dir("sec_self_join");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let shared_tid = TraceId::new_random();
     let base = 1_700_000_000_000_000_000u64;
@@ -1080,7 +1080,7 @@ fn spans_self_join_different_project_ids_not_pruned() {
 
 #[test]
 fn window_function_correctness() {
-    let dir = temp_test_dir("rt20_window");
+    let dir = temp_test_dir("sec_window");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     db.query("CREATE TABLE w_tbl (id Int64, grp String, x Nullable(Int64)) ENGINE = MergeTree ORDER BY id")
@@ -1158,7 +1158,7 @@ fn window_function_correctness() {
 
 #[test]
 fn external_hash_aggregator_over_64mib_partition_multi_frame_spill() {
-    let dir = temp_test_dir("rt21_spill_64mb");
+    let dir = temp_test_dir("sec_spill_64mb");
     // 2 partitions, huge budget so ALL groups accumulate in memory and flush in ONE single
     // `flush_partitions()` call where each partition holds ~36-40 MiB -> push ~140 MiB across
     // 2 partitions (~70 MiB per partition > 64 MiB MAX_SPILL_FRAME_BYTES!)
@@ -1203,7 +1203,7 @@ fn external_hash_aggregator_over_64mib_partition_multi_frame_spill() {
 
 #[test]
 fn create_clickhouse_mv_rbac_rls_and_populate_filtering() {
-    let dir = temp_test_dir("rt22_mv_rbac");
+    let dir = temp_test_dir("sec_mv_rbac");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     db.query("CREATE ROLE admin_su SUPERUSER WRITE API_KEY 'k_su'")
@@ -1352,7 +1352,7 @@ fn create_clickhouse_mv_rbac_rls_and_populate_filtering() {
 
 #[test]
 fn legacy_user_table_drop_and_truncate_require_admin() {
-    let dir = temp_test_dir("rt23_legacy_ut");
+    let dir = temp_test_dir("sec_legacy_ut");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     db.query("CREATE ROLE admin_su SUPERUSER WRITE API_KEY 'k_su'")
@@ -1392,7 +1392,7 @@ fn legacy_user_table_drop_and_truncate_require_admin() {
 
 #[test]
 fn dictionary_create_and_reload_enforce_allowed_tables_and_rls() {
-    let dir = temp_test_dir("rt24_dict_rls");
+    let dir = temp_test_dir("sec_dict_rls");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     db.query("CREATE ROLE admin_su SUPERUSER WRITE API_KEY 'k_su'")
@@ -1461,7 +1461,7 @@ fn dictionary_create_and_reload_enforce_allowed_tables_and_rls() {
 
 #[test]
 fn owner_isolation_reads_joins_show_tables_show_dicts_describe() {
-    let dir = temp_test_dir("rt25_owner_iso");
+    let dir = temp_test_dir("sec_owner_iso");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     // Two non-admin roles WITHOUT any `tenant_scope` (no spans project_id policy!)
@@ -1560,7 +1560,7 @@ fn owner_isolation_reads_joins_show_tables_show_dicts_describe() {
 
 #[test]
 fn can_admin_non_superuser_denied_iam_and_rls_ddl() {
-    let dir = temp_test_dir("rt26_superuser_ddl");
+    let dir = temp_test_dir("sec_superuser_ddl");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     db.create_role(RoleDef {
@@ -1625,7 +1625,7 @@ fn can_admin_non_superuser_denied_iam_and_rls_ddl() {
 
 #[test]
 fn admin_path_traversal_copy_dir_sandbox_and_pitr_root_protection() {
-    let dir = temp_test_dir("rt27_admin_paths");
+    let dir = temp_test_dir("sec_admin_paths");
     let db_dir = dir.join("db_root");
     let allowed_dir = dir.join("allowed_exports");
     let outside_dir = dir.join("outside");
@@ -1676,7 +1676,7 @@ fn admin_path_traversal_copy_dir_sandbox_and_pitr_root_protection() {
     }
 
     // 3. Even WITHOUT `copy_allowed_dir`, RESTORE PITR targeting the active DB storage root MUST be rejected!
-    let dir2 = temp_test_dir("rt27_pitr_root");
+    let dir2 = temp_test_dir("sec_pitr_root");
     let db2_root = dir2.join("live_db");
     let fake_src = dir2.join("bkp_src");
     fs::create_dir_all(&fake_src).unwrap();

@@ -235,7 +235,7 @@ fn custom_table_only_write_triggers_exactly_one_publish_then_idles() {
     w_cfg.object_store_prefix = prefix.to_string();
     let writer = TrajectDb::open(w_cfg).expect("open writer");
     writer
-        .query("CREATE TABLE tra392_ct (id Int64, note String) ENGINE = MergeTree ORDER BY id")
+        .query("CREATE TABLE tdb_ct (id Int64, note String) ENGINE = MergeTree ORDER BY id")
         .expect("create custom table");
     writer.flush().expect("publish the new table");
     assert!(
@@ -246,7 +246,7 @@ fn custom_table_only_write_triggers_exactly_one_publish_then_idles() {
     assert!(before >= 1, "the flush must publish a custom-table manifest");
 
     writer
-        .query("INSERT INTO tra392_ct VALUES (1, 'a'), (2, 'b')")
+        .query("INSERT INTO tdb_ct VALUES (1, 'a'), (2, 'b')")
         .expect("insert into the custom table");
     assert!(
         writer.has_unflushed_writes(),
@@ -297,7 +297,7 @@ fn custom_table_only_write_triggers_exactly_one_publish_then_idles() {
     assert!(!pending_after_idle, "nothing may become pending while idle");
 }
 
-/// a custom table created before a restart, with no rows in any memtable, may never
+/// A custom table created before a restart, with no rows in any memtable, may never
 /// have been published. A reopened writer must report it as pending so the timed publisher
 /// publishes once, and a flush must then clear it.
 #[test]
@@ -316,7 +316,7 @@ fn custom_table_from_before_restart_is_pending_until_published() {
     {
         let writer = open_writer();
         writer
-            .query("CREATE TABLE tra392_reopen (id Int64) ENGINE = MergeTree ORDER BY id")
+            .query("CREATE TABLE tdb_reopen (id Int64) ENGINE = MergeTree ORDER BY id")
             .expect("create custom table");
     }
 

@@ -1,4 +1,4 @@
-//! Fixture tests for the GitHub Release asset owner lint ( B).
+//! Fixture tests for the GitHub Release asset owner lint.
 //!
 //! `scripts/check_workflow_release_assets.py` runs in the `container-and-k8s` CI job against
 //! `.github/workflows`. These tests run the same script from the Rust suite:
@@ -27,7 +27,7 @@ use std::process::{Command, Output};
 
 const LINT: &str = "scripts/check_workflow_release_assets.py";
 
-/// Verbatim copy of `.github/workflows/publish-private.yml` at 8391143878dd ( fixture).
+/// Verbatim copy of `.github/workflows/publish-private.yml` at 8391143878dd (fixture).
 const PUBLISH_PRIVATE_8391143878DD: &str =
     "tests/fixtures/ghcr_single_owner_workflows_8391143878dd/publish-private.yml";
 
@@ -81,7 +81,7 @@ fn run_lint(workflows_dir: &Path) -> Output {
 
 fn scratch_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "tdb_tra162_release_assets_{tag}_{}_{}",
+        "tdb_release_assets_{tag}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

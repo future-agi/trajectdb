@@ -134,7 +134,7 @@ impl Scratch {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "tra1-{tag}-{}-{nanos}-{}",
+            "tdb-{tag}-{}-{nanos}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

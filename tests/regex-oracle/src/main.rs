@@ -25,7 +25,7 @@ impl Drop for Node {
 
 impl Node {
     fn start() -> Self {
-        let dir = std::env::temp_dir().join(format!("tra182-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tdb-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let addr = TcpListener::bind("127.0.0.1:0")
             .unwrap()

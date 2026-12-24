@@ -1,4 +1,4 @@
-//! role and RLS changes made on an object-store writer reach a running read-only
+//! Role and RLS changes made on an object-store writer reach a running read-only
 //! replica (`trajectdb reader`) on its next manifest refresh, without a restart.
 //!
 //! Roles and policies live in the writer's eval LSM, which every flush publishes to the shared
@@ -18,7 +18,7 @@ use trajectdb::{
     TrajectDb,
 };
 
-const PREFIX: &str = "tra386-shard";
+const PREFIX: &str = "tdb-shard";
 const ROLE: &str = "analyst";
 const NAMES_SQL: &str = "SELECT name FROM spans ORDER BY name";
 
@@ -31,7 +31,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "tra386_{tag}_{}_{nanos}",
+            "tdb_{tag}_{}_{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&p).unwrap();

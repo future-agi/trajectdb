@@ -19,7 +19,7 @@ use trajectdb::edge_abi::{
 
 fn unique_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra45_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -81,13 +81,13 @@ fn oversize_ingest_messages_leaves_no_dangling_merkle_prefix_and_reopen_succeeds
                 .last_error
                 .as_deref()
                 .is_some_and(|e| e.contains("WAL frame exceeds max")),
-            "TRA-45: oversize WAL error must be recorded, got: {:?}",
+            "oversize WAL error must be recorded, got: {:?}",
             db.wal_stats().last_error
         );
         assert_eq!(
             db.stats().spans,
             1,
-            "TRA-45: rejected oversize ingest_messages must NOT mutate in-memory span count"
+            "rejected oversize ingest_messages must NOT mutate in-memory span count"
         );
 
         // Step 3: follow-up turn with the same huge user prompt + assistant also exceeds 32 MiB
@@ -106,18 +106,18 @@ fn oversize_ingest_messages_leaves_no_dangling_merkle_prefix_and_reopen_succeeds
         assert_eq!(
             db.stats().spans,
             1,
-            "TRA-45: follow-up oversize ingest_messages must also not mutate span count"
+            "follow-up oversize ingest_messages must also not mutate span count"
         );
         // Drop WITHOUT checkpoint!
     }
 
     // Step 5: Reopen MUST succeed (before the fix this fails with "WAL references unknown Merkle prefix")!
     let reopened = TrajectEdgeDb::open_persistent(&db_path)
-        .expect("TRA-45: open_persistent must succeed after rejected oversize ingest_messages");
+        .expect("open_persistent must succeed after rejected oversize ingest_messages");
     assert_eq!(
         reopened.stats().spans,
         1,
-        "TRA-45: reopened DB must contain exactly the acknowledged spans"
+        "reopened DB must contain exactly the acknowledged spans"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -164,20 +164,20 @@ fn c_abi_oversize_ingest_messages_returns_error_and_reopen_succeeds() {
         let r1 = traject_edge_exec_json(h, req1.as_ptr(), req1.as_bytes().len());
         assert!(
             r1.is_null(),
-            "TRA-45: C-ABI oversize ingest_messages must return NULL (error), not success JSON"
+            "C-ABI oversize ingest_messages must return NULL (error), not success JSON"
         );
         let err_ptr = traject_edge_last_error();
         assert!(!err_ptr.is_null());
         let err_str = CStr::from_ptr(err_ptr).to_str().unwrap();
         assert!(
             err_str.contains("WAL frame exceeds max"),
-            "TRA-45: expected 'WAL frame exceeds max', got: {err_str}"
+            "expected 'WAL frame exceeds max', got: {err_str}"
         );
 
         let r2 = traject_edge_exec_json(h, req2.as_ptr(), req2.as_bytes().len());
         assert!(
             r2.is_null(),
-            "TRA-45: follow-up C-ABI oversize ingest_messages must also return NULL"
+            "follow-up C-ABI oversize ingest_messages must also return NULL"
         );
 
         traject_edge_close(h);
@@ -193,7 +193,7 @@ fn c_abi_oversize_ingest_messages_returns_error_and_reopen_succeeds() {
         );
         assert!(
             !h2.is_null(),
-            "TRA-45: C-ABI reopen must succeed after rejected oversize ingest_messages"
+            "C-ABI reopen must succeed after rejected oversize ingest_messages"
         );
         traject_edge_close(h2);
     }
@@ -401,10 +401,10 @@ fn compressible_put_blob_over_frame_cap_is_rejected_and_reopen_succeeds() {
         let big = vec![b'A'; 33 << 20];
         let err = db
             .put_blob(&big)
-            .expect_err("TRA-45: put_blob over the replay cap must return Err");
+            .expect_err("put_blob over the replay cap must return Err");
         assert!(
             err.to_string().contains("uncompressed blob size"),
-            "TRA-45: expected raw-size cap error, got: {err}"
+            "expected raw-size cap error, got: {err}"
         );
 
         // Drop WITHOUT checkpoint!
@@ -412,7 +412,7 @@ fn compressible_put_blob_over_frame_cap_is_rejected_and_reopen_succeeds() {
     };
 
     let reopened = TrajectEdgeDb::open_persistent(&db_path)
-        .expect("TRA-45: open_persistent must succeed after rejected oversize put_blob");
+        .expect("open_persistent must succeed after rejected oversize put_blob");
     assert_eq!(reopened.get_blob(&ok).unwrap(), b"after");
 
     let _ = fs::remove_dir_all(&dir);
@@ -423,7 +423,7 @@ fn open_peer(path: &Path, key: Option<[u8; 32]>) -> TrajectEdgeDb {
         Some(k) => TrajectEdgeDb::open_persistent_encrypted(path, k),
         None => TrajectEdgeDb::open_persistent(path),
     };
-    opened.expect("TRA-45: persistent open must succeed")
+    opened.expect("persistent open must succeed")
 }
 
 fn span_meta(span_id: &str) -> EdgeSpanMeta {
@@ -513,7 +513,7 @@ fn put_blob_after_sync_logs_bytes_and_survives_reopen() {
 
     let reopened = open_peer(&path, None);
     assert_eq!(
-        reopened.get_blob(&hash).expect("TRA-45: acknowledged put_blob must survive reopen"),
+        reopened.get_blob(&hash).expect("acknowledged put_blob must survive reopen"),
         bytes
     );
     drop(reopened);
@@ -560,22 +560,22 @@ fn failed_sync_append_leaves_no_state_and_reopen_holds_only_ok_calls() {
         }
         let err = db
             .apply_sync_delta(&delta)
-            .expect_err("TRA-45: sync apply must fail when its WAL append fails");
+            .expect_err("sync apply must fail when its WAL append fails");
         assert!(
             matches!(err, trajectdb::error::DbError::InvalidArgument(ref m) if m.contains("WAL length mismatch")),
-            "TRA-45: expected the WAL length-mismatch refusal, got: {err:?}"
+            "expected the WAL length-mismatch refusal, got: {err:?}"
         );
         // The refused batch wrote nothing, so its rollback must not cut the other writer's bytes.
         assert_eq!(
             fs::read(&wal_path).expect("read WAL after the refused apply"),
             [acknowledged.as_slice(), &b"EXTERNAL_ADVANCE"[..]].concat(),
-            "TRA-45: a refused sync apply must leave the advanced WAL byte-identical"
+            "a refused sync apply must leave the advanced WAL byte-identical"
         );
         let after = db.stats();
         assert_eq!(
             (after.spans, after.merkle_nodes, after.memories, after.blobs),
             (before.spans, before.merkle_nodes, before.memories, before.blobs),
-            "TRA-45: a failed sync apply must leave no state behind"
+            "a failed sync apply must leave no state behind"
         );
 
         fs::write(&wal_path, acknowledged).expect("restore acknowledged WAL");
@@ -584,7 +584,7 @@ fn failed_sync_append_leaves_no_state_and_reopen_holds_only_ok_calls() {
             .expect("local ingest after the WAL is restored");
         assert_eq!(
             res.reused_prefix_turns, 0,
-            "TRA-45: no synced Merkle node may survive the failed apply"
+            "no synced Merkle node may survive the failed apply"
         );
         blob
         // Dropped without a checkpoint.

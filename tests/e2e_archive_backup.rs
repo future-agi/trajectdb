@@ -12,7 +12,7 @@ const NOW: u64 = START + 5_000_000_000;
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("tra204-snapshot-{}", SpanId::new_random()));
+        let root = std::env::temp_dir().join(format!("tdb-snapshot-{}", SpanId::new_random()));
         fs::create_dir(&root).unwrap();
         Self(root.canonicalize().unwrap())
     }
@@ -232,7 +232,7 @@ fn relative_data_directory_with_retention_tape_can_move() {
         );
         return;
     }
-    let relative = PathBuf::from(format!("tra204-snapshot-{}", SpanId::new_random()));
+    let relative = PathBuf::from(format!("tdb-snapshot-{}", SpanId::new_random()));
     fs::create_dir(&relative).unwrap();
     let s = Scratch(relative.canonicalize().unwrap());
     let data = relative.join("data");

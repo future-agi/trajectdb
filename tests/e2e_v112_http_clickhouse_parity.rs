@@ -15,7 +15,7 @@
 //! 4. `?user=...&password=...` auth (valid, invalid 401, read-only 403, header precedence, zero
 //!    password leak in SIEM audit ledger), `?database=` / `X-ClickHouse-Database`, and hardened
 //!    parameter substitution (`['a, b', 'it\'s', 'c''d']`, `[]`, `\'` string escapes, `{ name : Type }`).
-//! 5. Live `Content-Encoding: gzip` OTLP/HTTP `POST /v1/traces` ingest + `413` zip-bomb cap (both
+//! 5. Live `Content-Encoding: gzip` OTLP/HTTP `POST /v1/traces` ingest + `413` oversized compressed payload cap (both
 //!    over live TCP AND via direct `handle_request` invocation).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -876,7 +876,7 @@ fn test_03_clickhouse_http_headers_and_exception_codes() {
         "generated X-ClickHouse-Query-Id must be unique per request"
     );
 
-    // 4. CRLF header-injection attempt in `?query_id=` MUST be neutralized!
+    // 4. CRLF header-input validation attempt in `?query_id=` MUST be neutralized!
     let r_crlf = send_raw_http(
         &srv.addr,
         "GET",
@@ -1363,7 +1363,7 @@ fn test_05_otlp_http_gzip_ingest_zip_bomb_413_and_direct_handler() {
     );
     assert!(String::from_utf8_lossy(&r_live.body).contains("\"acceptedSpans\":1"));
 
-    // 2. Live HTTP TCP gzip zip-bomb (> 64 MiB uncompressed from ~65 KiB gzip!) -> 413 Payload Too Large!
+    // 2. Live HTTP TCP gzip oversized compressed payload (> 64 MiB uncompressed from ~65 KiB gzip!) -> 413 Payload Too Large!
     let bomb_raw = vec![0u8; MAX_DECOMPRESSED_HTTP_BODY_BYTES + 1024 * 1024];
     let mut bomb_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     bomb_enc.write_all(&bomb_raw).unwrap();
@@ -1415,7 +1415,7 @@ fn test_05_otlp_http_gzip_ingest_zip_bomb_413_and_direct_handler() {
         String::from_utf8_lossy(&r_direct.body)
     );
 
-    // 4. Direct in-process `handle_request(&db, &req)` zip-bomb -> 413 & unknown encoding -> 415!
+    // 4. Direct in-process `handle_request(&db, &req)` oversized compressed payload -> 413 & unknown encoding -> 415!
     let mut bomb_hdrs = HashMap::new();
     bomb_hdrs.insert("content-type".into(), "application/json".into());
     bomb_hdrs.insert("content-encoding".into(), "gzip".into());

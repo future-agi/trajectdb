@@ -1,4 +1,4 @@
-//! End-to-End Integration & Adversarial Verification Suite for TrajectDB v1.9.0:
+//! End-to-End Integration & Hardening Verification Suite for TrajectDB v1.9.0:
 //! - `PC01` Pure-Rust Lossless 3D LiDAR / Point-Cloud Codec & O(1) 3D Spatial Engine
 //! - `TA01` Pure-Rust FLAC-Class Lossless Audio Codec & Real-Time `VoiceStreamAnalyzer`
 //! - Native ROS 2 / Foxglove `MCAP` v0 Binary Reader/Writer & Nanosecond `ASOF` Sync
@@ -784,7 +784,7 @@ fn test_e2e_09_adversarial_dos_corruption_and_nan_inf_fuzz_resistance() {
     assert!(decode_pcm16(&flip_ta).is_err());
     assert!(encode_pcm24(&[1 << 24], 1, 48_000).is_err()); // out of 24-bit signed range
 
-    // 3. MCAP zip-bomb chunk declaring > 256 MiB uncompressed size & nested chunk & random garbage
+    // 3. MCAP oversized compressed payload chunk declaring > 256 MiB uncompressed size & nested chunk & random garbage
     let mut bomb_mcap = Vec::new();
     bomb_mcap.extend_from_slice(MCAP_MAGIC);
     // Minimal header

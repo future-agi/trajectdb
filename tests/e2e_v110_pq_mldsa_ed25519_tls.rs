@@ -277,7 +277,7 @@ fn test_2_fips204_mldsa65_deterministic_kat_hedged_and_adversarial_rejection() {
     let sig_rt = sk_rt.sign_deterministic(msg, b"hedged-ctx").unwrap();
     assert!(pk_rt.verify(msg, &sig_rt, b"hedged-ctx"));
 
-    // 2C. Adversarial tamper rejection across c_tilde, z, h, wrong key, lengths, and canonical bounds
+    // 2C. Hardening tamper rejection across c_tilde, z, h, wrong key, lengths, and canonical bounds
     let wrong_kp = MlDsa65KeyPair::from_seed(&[0x77u8; 32]);
     assert!(!wrong_kp.verify(msg, &sig_rt, b"hedged-ctx"));
 

@@ -1267,7 +1267,7 @@ fn test_v110_p0_vectors_http_coordinator_security_text_and_bundle_hardening() {
 #[test]
 fn test_vectors_search_rls_roles_and_blank_tenant_fail_closed() {
     let dir = std::env::temp_dir().join(format!(
-        "tra149_vectors_http_{}",
+        "tdb_vectors_http_{}",
         SpanId::new_random().to_hex()
     ));
     fs::create_dir_all(&dir).unwrap();

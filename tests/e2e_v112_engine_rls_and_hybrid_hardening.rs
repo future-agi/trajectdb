@@ -54,7 +54,7 @@ struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(label: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_v112_rt5_{label}_{}_{}",
+            "trajectdb_v112_rls_{label}_{}_{}",
             std::process::id(),
             SpanId::new_random().to_hex()
         ));
@@ -282,7 +282,7 @@ fn test_cross_tenant_collision_and_zero_idf_side_channel() {
     .expect("ingest tenant B colliding span");
     db.flush().expect("flush");
 
-    // Poison .tivf with empty tenant_id (so inline_tenant is bypassed) and ONLY Tenant B's
+    // Poison .tivf with empty tenant_id (so inline_tenant is circumvention) and ONLY Tenant B's
     // colliding embedding [0,1,0,0] under (shared_tid, shared_sid)!
     let ivf_items = vec![
         IvfVectorItem {
@@ -841,7 +841,7 @@ fn test_nested_cte_2mib_debug_stack_depth_cap_and_single_execution() {
     // Run explicitly on a strict 2 MiB stack thread (matching default worker/debug stack budget)!
     let db_c = Arc::clone(&db);
     let handle = thread::Builder::new()
-        .name("rt5-p0-5-2mib".into())
+        .name("sec_2mib".into())
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
             // 5a. 20-level chained CTEs (previously overflowed 2 MiB debug stacks AND double-evaluated!)
@@ -1371,7 +1371,7 @@ fn test_version_dialect_system_databases_ro_begin_and_dup_tx() {
 // ============================================================================
 #[test]
 fn test_vectorized_join_or_false_predicate_not_dropped() {
-    let dir = TempDirGuard::new("rt1_p0_2");
+    let dir = TempDirGuard::new("sec_p0_2");
     let db = TrajectDb::open(DbConfig::new(dir.path())).expect("open db");
     db.query("CREATE TABLE orders (o_orderkey INT64, o_custkey INT64)")
         .unwrap();
@@ -1422,7 +1422,7 @@ fn test_vectorized_join_or_false_predicate_not_dropped() {
 // ============================================================================
 #[test]
 fn test_readonly_replica_blocks_all_mutations_and_inmem_oidc() {
-    let dir = TempDirGuard::new("rt2_p0_1");
+    let dir = TempDirGuard::new("sec_p0_1");
     let obj_dir = dir.path().join("obj");
     let writer_dir = dir.path().join("writer");
     let reader_dir = dir.path().join("reader");
@@ -1445,7 +1445,7 @@ fn test_readonly_replica_blocks_all_mutations_and_inmem_oidc() {
     writer.flush().unwrap();
 
     // Open stateless read-only replica with OIDC HS256 + static admin API key
-    let hs_secret = "rt2-p0-1-hs256-secret-32-bytes-min!";
+    let hs_secret = "sec_hs256-secret-32-bytes-min!";
     let mut oidc = OidcConfig::new("https://idp.test", "trajectdb");
     oidc.hs256_secret = Some(hs_secret.into());
     oidc.allowed_algs = vec!["HS256".into()];
@@ -1610,9 +1610,9 @@ fn test_readonly_replica_blocks_all_mutations_and_inmem_oidc() {
 // ============================================================================
 #[test]
 fn test_5_fail_closed_catalog_open_and_atomic_singleflight_refresh() {
-    let dir = TempDirGuard::new("rt2_p0_4_5");
+    let dir = TempDirGuard::new("sec_5");
 
-    // 12a. hardening check: Wrong KMS key on encrypted CatalogV3 MUST fail closed on TrajectDb::open!
+    // 12a. Wrong KMS key on encrypted CatalogV3 MUST fail closed on TrajectDb::open!
     {
         let enc_dir = dir.path().join("enc_db");
         let kr1 = KeyRing::parse_spec(&"11".repeat(32)).expect("kr1");
@@ -1636,7 +1636,7 @@ fn test_5_fail_closed_catalog_open_and_atomic_singleflight_refresh() {
         );
     }
 
-    // 12b. hardening check: Single-flight concurrent refresh + atomic rollback on corrupt remote Eval SST
+    // 12b. Single-flight concurrent refresh + atomic rollback on corrupt remote Eval SST
     let obj_dir = dir.path().join("obj");
     let writer_dir = dir.path().join("writer");
     let reader_dir = dir.path().join("reader");
@@ -1739,9 +1739,9 @@ fn test_5_fail_closed_catalog_open_and_atomic_singleflight_refresh() {
 // ============================================================================
 #[test]
 fn test_cli_multi_prefix_reader_and_kms_gc() {
-    let dir = TempDirGuard::new("rt2_cli");
+    let dir = TempDirGuard::new("sec_cli");
 
-    // 13a. hardening check: KMS-enabled `trajectdb gc --kms-key-file` decrypts KMS-encrypted CATV3 & prunes!
+    // 13a. KMS-enabled `trajectdb gc --kms-key-file` decrypts KMS-encrypted CATV3 & prunes!
     {
         let obj_dir = dir.path().join("kms_obj");
         let w_dir = dir.path().join("kms_writer");
@@ -1803,7 +1803,7 @@ fn test_cli_multi_prefix_reader_and_kms_gc() {
         );
     }
 
-    // 13b. hardening check: `trajectdb reader --object-store-prefixes shard0,shard1` mounts ALL shard prefixes!
+    // 13b. `trajectdb reader --object-store-prefixes shard0,shard1` mounts ALL shard prefixes!
     {
         let obj_dir = dir.path().join("mp_obj");
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());

@@ -387,7 +387,7 @@ fn roles_preview_reports_positional_promotion() {
 }
 
 /// Object-store prefix of [`primary_fixture`].
-const PRIMARY_PREFIX: &str = "tra342-roles-check";
+const PRIMARY_PREFIX: &str = "tdb-roles-check";
 
 /// The data directory of an object-store primary writer (node ID `node-0`, the `DbConfig`
 /// default) with the key-file role `admin` (key 1) and the SQL role `independent`, flushed so its
@@ -441,7 +441,7 @@ fn roles_preview_refuses_eval_ssts_in_a_detached_object_store() {
     fs::create_dir_all(&lsm_dir).unwrap();
     fs::write(
         lsm_dir.join("LSM_MANIFEST"),
-        "next_id=2\nremote_sst=1|0|000001.tsst|tra342-detached/eval_lsm/000001.tsst|4096\n",
+        "next_id=2\nremote_sst=1|0|000001.tsst|tdb-detached/eval_lsm/000001.tsst|4096\n",
     )
     .unwrap();
 
@@ -618,8 +618,8 @@ fn roles_check_opens_a_kms_provider_directory() {
     use std::sync::Arc;
     use trajectdb::security::LocalKmsProvider;
 
-    const SECRET: &str = "tra342-roles-check-kms-secret";
-    const KEY_ID: &str = "tra342-roles-check-key";
+    const SECRET: &str = "tdb-roles-check-kms-secret";
+    const KEY_ID: &str = "tdb-roles-check-key";
     let dir = Dir::new();
     {
         let mut cfg = DbConfig::new(&dir.0);

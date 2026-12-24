@@ -16,7 +16,7 @@ static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(label: &str) -> PathBuf {
     let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "tdb_qa1210_{label}_{}_{}",
+        "tdb_sec_cli_{label}_{}_{}",
         std::process::id(),
         n
     ));
@@ -663,7 +663,7 @@ fn test_cli_nvme_cache_gb_flag_parity() {
 
 #[test]
 fn default_auth_off_server_refuses_admin_backup_fail_closed() {
-    let dir = temp_dir("ome1829_admin_backup_auth");
+    let dir = temp_dir("tdb_admin_backup_auth");
     let db = TrajectDb::open_path(&dir).expect("open db");
     let srv =
         spawn_server_with_config(db, HttpServerConfig::new("127.0.0.1:0")).expect("spawn server");
@@ -717,9 +717,9 @@ fn default_auth_off_server_refuses_admin_backup_fail_closed() {
 #[test]
 fn cli_backup_url_rejects_relative_path_and_verify_names_abs_path() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let client_dir = temp_dir("ome1830_client_cwd");
-    let server_dir = temp_dir("ome1830_server_data");
-    let restored_dir = temp_dir("ome1830_restored");
+    let client_dir = temp_dir("tdb_client_cwd");
+    let server_dir = temp_dir("tdb_server_data");
+    let restored_dir = temp_dir("tdb_restored");
 
     // 0. `trajectdb backup --help` documents server-side <data_dir>/backups/<NAME> semantics
     let out_help = Command::new(bin)
@@ -872,7 +872,7 @@ fn cli_backup_url_rejects_relative_path_and_verify_names_abs_path() {
 #[test]
 fn serve_bind_conflict_error_names_flag_and_address() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = temp_dir("ome1780_bind_clash");
+    let dir = temp_dir("tdb_bind_clash");
     // 1. Occupy an ephemeral loopback TCP port so `trajectdb serve --bind <addr>` hits AddrInUse
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied port");
     let clash_addr = occupied.local_addr().unwrap().to_string();
@@ -904,7 +904,7 @@ fn serve_bind_conflict_error_names_flag_and_address() {
     );
 
     // 2. Also verify `--grpc-bind` collision names `--grpc-bind`, address, and OTLP hint
-    let dir2 = temp_dir("ome1780_grpc_clash");
+    let dir2 = temp_dir("tdb_grpc_clash");
     let out_grpc = Command::new(bin)
         .args([
             "serve",

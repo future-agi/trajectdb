@@ -110,7 +110,7 @@ fn make_tenant_span(
         trace_id: tid,
         span_id: sid,
         user_id: user_id.into(),
-        agent_name: "RedTeamFix4".into(),
+        agent_name: "HardeningAgent4".into(),
         name: name.into(),
         kind: SpanKind::Llm,
         model: "gpt-5".into(),
@@ -820,7 +820,7 @@ fn test_04_attach_cold_store_preserves_post_gdpr_reingested_hot_segment() {
 
 #[test]
 fn test_05_hybrid_pq_proof_stripping_rejected() {
-    let dir = temp_dir("rt1_p0_1_pq_strip");
+    let dir = temp_dir("sec_pq_strip");
     let kr = KeyRing::new(1, [0x33u8; 32]);
     let mut cfg = base_cfg(&dir);
     cfg.key_ring = Some(kr.clone());
@@ -866,7 +866,7 @@ fn test_05_hybrid_pq_proof_stripping_rejected() {
         Some(false)
     );
 
-    // Same attack on CryptoErasureProof!
+    // Same malformed input on CryptoErasureProof!
     db.create_named_encryption_key("strip_target_k", [0x99u8; 32])
         .unwrap();
     assert!(db.shred_named_encryption_key("strip_target_k").unwrap());
@@ -930,7 +930,7 @@ fn test_05_hybrid_pq_proof_stripping_rejected() {
 
 #[test]
 fn test_06_locked_keyring_fails_closed_no_plaintext_or_ram_bypass() {
-    let dir = temp_dir("rt1_p0_2_locked_tde");
+    let dir = temp_dir("sec_locked_tde");
     let master_key = [0x77u8; 32];
     let kr = KeyRing::new(1, master_key);
     let mut cfg = base_cfg(&dir);
@@ -1047,7 +1047,7 @@ fn test_06_locked_keyring_fails_closed_no_plaintext_or_ram_bypass() {
 
 #[test]
 fn test_07_flight_policy_pq_bypass_ratchet_and_http() {
-    let dir = temp_dir("rt1_p0_3_flight_ota");
+    let dir = temp_dir("sec_flight_ota");
     let mut cfg = base_cfg(&dir);
     cfg.api_keys = vec!["super_secret_key".into()];
     let db = TrajectDb::open(cfg).unwrap();
@@ -1191,7 +1191,7 @@ fn test_07_flight_policy_pq_bypass_ratchet_and_http() {
 
 #[test]
 fn test_08_complete_atomic_kms_metadata_rotation() {
-    let dir = temp_dir("rt1_p1_1_kms_rot");
+    let dir = temp_dir("sec_kms_rot");
     let kms = Arc::new(LocalKmsProvider::from_secret("kms-master-secret-v110"));
     let mut cfg = base_cfg(&dir);
     cfg.kms_provider = Some(kms.clone());
@@ -1280,7 +1280,7 @@ fn test_08_complete_atomic_kms_metadata_rotation() {
 
 #[test]
 fn test_09_cross_tenant_rl_signal_grpo_isolation() {
-    let dir = temp_dir("rt5_1_rl_tenant_iso");
+    let dir = temp_dir("sec_1_rl_tenant_iso");
     let mut cfg = base_cfg(&dir);
     cfg.api_keys = vec!["super_key".into()];
     let db = TrajectDb::open(cfg).unwrap();
@@ -1553,7 +1553,7 @@ fn test_09_cross_tenant_rl_signal_grpo_isolation() {
 
 #[test]
 fn test_10_12_14_caps_dedup_b64_cursor_epoch_seed_and_orphan_mcrg_tde() {
-    let dir = temp_dir("rt5_6_12_14_caps");
+    let dir = temp_dir("sec_6_12_14_caps");
     let db = TrajectDb::open(base_cfg(&dir)).unwrap();
 
     // 1. Video single_track has NO duplicate `clip_b64` in `clips[0]`, and SQL `SLICE VIDEO` has
@@ -1814,7 +1814,7 @@ fn test_11_t2i_4_ast_query_cache_exclusion_as_of_and_external_iceberg() {
         "plain SELECT on external Iceberg table MUST NOT serve stale cached rows after external mutation!"
     );
 
-    // 3. Whitespace/newline `AS\nOF` bypass + CTE + Subquery MUST ALSO never hit query cache!
+    // 3. Whitespace/newline `AS\nOF` circumvention + CTE + Subquery MUST ALSO never hit query cache!
     let newline_as_of = format!(
         "SELECT id FROM ext_cache_icb\nAS\tOF SNAPSHOT {} ORDER BY id",
         rep1.snapshot_id

@@ -45,7 +45,7 @@ impl Drop for ChildGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("trajectdb_tra12_{prefix}_{pid}_{n}"));
+    let dir = std::env::temp_dir().join(format!("trajectdb_e2e_{prefix}_{pid}_{n}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -322,7 +322,7 @@ fn ch_tcp_regex_query(port: u16, sql: &str) -> Result<(String, String), (i32, St
 
     let rev = 54405u64;
     write_varint(&mut writer, 0).unwrap();
-    write_ch_string(&mut writer, "tra12-ch-client").unwrap();
+    write_ch_string(&mut writer, "tdb-ch-client").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, rev).unwrap();
@@ -365,15 +365,15 @@ fn ch_tcp_regex_query(port: u16, sql: &str) -> Result<(String, String), (i32, St
 
     // Client::Query (1)
     write_varint(&mut writer, 1).unwrap();
-    write_ch_string(&mut writer, "tra12-q").unwrap();
+    write_ch_string(&mut writer, "tdb-q").unwrap();
     writer.write_all(&[1u8]).unwrap();
     write_ch_string(&mut writer, "tester").unwrap();
-    write_ch_string(&mut writer, "tra12-q").unwrap();
+    write_ch_string(&mut writer, "tdb-q").unwrap();
     write_ch_string(&mut writer, "127.0.0.1:0").unwrap();
     writer.write_all(&[1u8]).unwrap();
     write_ch_string(&mut writer, "os_user").unwrap();
     write_ch_string(&mut writer, "localhost").unwrap();
-    write_ch_string(&mut writer, "tra12-ch-client").unwrap();
+    write_ch_string(&mut writer, "tdb-ch-client").unwrap();
     write_varint(&mut writer, 24).unwrap();
     write_varint(&mut writer, 8).unwrap();
     write_varint(&mut writer, used_rev).unwrap();
@@ -718,7 +718,7 @@ fn cold_tier_spans_delete_propagates_regex_error_before_local_deletes() {
             .unwrap();
         let seg_id = seg.zonemap.segment_id;
         let raw = std::fs::read(&seg.path).unwrap();
-        let rkey = "cold/seg_tra12.tseg".to_string();
+        let rkey = "cold/seg_tdb.tseg".to_string();
         cold_store.put(&rkey, &raw).unwrap();
         store
             .mark_segment_cold(seg_id, rkey, cold_store.clone())

@@ -57,7 +57,7 @@ fn query_base_scores(db: &TrajectDb) -> (i64, f64) {
 
 #[test]
 fn score_mv_retracts_regrades_retries_deletes_and_survives_restart() {
-    let dir = TempDirGuard::new("tdb_tra310");
+    let dir = TempDirGuard::new("tdb_tdb");
     let mv_ddl = "CREATE MATERIALIZED VIEW sc_mv ENGINE = AggregatingMergeTree() ORDER BY name \
                   AS SELECT name, countState() AS c, sumState(value_num) AS s FROM scores GROUP BY name";
 
@@ -128,7 +128,7 @@ fn score_mv_retracts_regrades_retries_deletes_and_survives_restart() {
 
 #[test]
 fn positive_control_three_distinct_scores_and_populate() {
-    let dir = TempDirGuard::new("tdb_tra310_ctrl");
+    let dir = TempDirGuard::new("tdb_ctrl");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
     db.query(
         "CREATE MATERIALIZED VIEW sc_mv ENGINE = AggregatingMergeTree() ORDER BY name \
@@ -176,7 +176,7 @@ fn positive_control_three_distinct_scores_and_populate() {
 
 #[test]
 fn scoped_regrade_retracts_legacy_unscoped_score_from_mv() {
-    let dir = TempDirGuard::new("tdb_tra310_legacy");
+    let dir = TempDirGuard::new("tdb_legacy");
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.query(
@@ -220,7 +220,7 @@ fn assert_view_matches_base(db: &TrajectDb, phase: &str) {
 
 #[test]
 fn delete_user_retracts_linked_scores_from_score_mv() {
-    let dir = TempDirGuard::new("tdb_tra310_delete_user");
+    let dir = TempDirGuard::new("tdb_delete_user");
     let victim_trace = TraceId::new_random();
     let victim_span = SpanId::new_random();
     let other_trace = TraceId::new_random();
@@ -271,7 +271,7 @@ fn delete_user_retracts_linked_scores_from_score_mv() {
 
 #[test]
 fn live_purge_trace_retracts_scores_from_score_mv() {
-    let dir = TempDirGuard::new("tdb_tra310_purge_live");
+    let dir = TempDirGuard::new("tdb_purge_live");
     let victim_trace = TraceId::new_random();
     let other_trace = TraceId::new_random();
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
@@ -325,7 +325,7 @@ fn assert_view_equals_base(db: &TrajectDb, phase: &str, count: i64, sum: f64) {
 /// remove the score from both, and the view still matches after reopen and an MV checkpoint.
 #[test]
 fn delete_score_at_version_retracts_from_score_mv() {
-    let dir = TempDirGuard::new("tdb_tra310_delete_at_version");
+    let dir = TempDirGuard::new("tdb_delete_at_version");
     let keep = score_json("keep", 0.9, 200);
     let doomed = score_json("doomed", 0.5, 200);
     let unversioned = score_json("unversioned", 0.3, 200);
@@ -364,7 +364,7 @@ fn delete_score_at_version_retracts_from_score_mv() {
 /// row; a lower-version tombstone is ignored by both. A higher version still re-grades both.
 #[test]
 fn stale_lower_version_write_and_delete_leave_score_mv_unchanged() {
-    let dir = TempDirGuard::new("tdb_tra310_stale_version");
+    let dir = TempDirGuard::new("tdb_stale_version");
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.query(SC_MV_DDL).expect("create sc_mv");
@@ -397,7 +397,7 @@ fn stale_lower_version_write_and_delete_leave_score_mv_unchanged() {
 /// open-time replay must retract the purged scores from the view.
 #[test]
 fn gdpr_purge_trace_replay_retracts_scores_from_score_mv() {
-    let dir = TempDirGuard::new("tdb_tra310_purge_replay");
+    let dir = TempDirGuard::new("tdb_purge_replay");
     let victim_trace = TraceId::new_random();
     let other_trace = TraceId::new_random();
     let victim_json = format!(
@@ -526,7 +526,7 @@ fn gdpr_purge_user_replay_retracts_linked_scores_from_score_mv() {
 /// a reopen and an MV checkpoint.
 #[test]
 fn score_members_survive_catalog_export_and_import() {
-    let dir = TempDirGuard::new("tdb_tra310_export_import");
+    let dir = TempDirGuard::new("tdb_export_import");
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.query(SC_MV_DDL).expect("create sc_mv");

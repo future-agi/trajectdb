@@ -1,4 +1,4 @@
-//! opt-in automatic span split onto one empty spare shard (`--auto-split-target`).
+//! Opt-in automatic span split onto one empty spare shard (`--auto-split-target`).
 //!
 //! Real HTTP shards run in process behind a coordinator configured through
 //! `CoordinatorConfig::configure_automatic_split`:
@@ -42,7 +42,7 @@ impl Drop for TempDir {
 
 fn temp_dir(tag: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!(
-        "tdb_tra27_{tag}_{}_{}",
+        "tdb_e2e_{tag}_{}_{}",
         std::process::id(),
         SpanId::new_random().to_hex()
     ));

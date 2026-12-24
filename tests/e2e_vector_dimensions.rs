@@ -6,7 +6,7 @@ use trajectdb::server::http::spawn_server;
 use trajectdb::{DbConfig, Span, SpanId, TraceId, TrajectDb};
 
 fn run(test: impl FnOnce(&TrajectDb)) {
-    let dir = std::env::temp_dir().join(format!("tra238_{}", SpanId::new_random().to_hex()));
+    let dir = std::env::temp_dir().join(format!("tdb_{}", SpanId::new_random().to_hex()));
     let mut cfg = DbConfig::new(&dir);
     cfg.enable_query_cache = false;
     let db = TrajectDb::open(cfg).unwrap();

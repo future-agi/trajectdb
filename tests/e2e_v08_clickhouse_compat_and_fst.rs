@@ -4,7 +4,7 @@
 //!    `if`/`multiIf`/`ifNull`/`isNull`/`isNotNull`/`mapContains`/`mapKeys`/`indexHint`, type/string/time/JSON
 //!    helpers, `cosineDistance`, tie-safe `argMax`/`argMin`/`argMaxIf`/`argMinIf`, exact `uniqExact`/`uniqExactIf`
 //!    with memory-budget guard, `countIf`/`sumIf`/`avgIf`, and P0 unknown-SQL-function rejection!).
-//! 2. ClickHouse HTTP `?param_<name>=<val>` (`{param:Type}` & `%(param)s`, SQL-injection safe!),
+//! 2. ClickHouse HTTP `?param_<name>=<val>` (`{param:Type}` & `%(param)s`, SQL-input validation safe!),
 //!    `FORMAT JSONCompact`, real ClickHouse types in `meta`, proper `TabSeparated` escaping,
 //!    HTTP Basic Auth & `X-ClickHouse-Key`/`X-ClickHouse-User`, and tenant write-scope RLS enforcement
 //!    across `/api/v1/spans`, `/api/v1/spans/batch`, OTLP `/v1/traces`, and ClickHouse `INSERT`!
@@ -630,7 +630,7 @@ fn test_v08_clickhouse_http_params_jsoncompact_auth_and_tenant_write_rls() {
     assert!((compact_row[2].as_f64().unwrap() - 0.125).abs() < 1e-9);
     assert_eq!(compact_row[3], JsonValue::Bool(true));
 
-    // 2. Test Basic Auth `key:` form + `%(env)s` substitution + SQL-injection escaping!
+    // 2. Test Basic Auth `key:` form + `%(env)s` substitution + SQL-input validation escaping!
     let basic_key_only = format!("Basic {}", base64_encode(b"admin_secret_key:"));
     let (st_sqli, body_sqli) = http_call(
         &addr,

@@ -23,7 +23,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra167_{label}_{}",
+            "trajectdb_e2e_{label}_{}",
             SpanId::new_random().to_hex()
         ));
         fs::create_dir_all(&p).unwrap();
@@ -63,7 +63,7 @@ fn test_stateless_swapped_tixe_tidx_rejected_as_corruption() {
     let kr = Arc::new(KeyRing::new(1, [0x42u8; 32]));
 
     let writer_cfg = StatelessS3Config {
-        prefix: "tra167-swap".into(),
+        prefix: "tdb-swap".into(),
         durability: StatelessDurability::Sync,
         local_cache_dir: tmp.0.join("writer_cache"),
         ..Default::default()
@@ -87,7 +87,7 @@ fn test_stateless_swapped_tixe_tidx_rejected_as_corruption() {
 
     // Fresh reader (empty cache) must reject the swapped `.tidx` with Corruption!
     let reader_cfg = StatelessS3Config {
-        prefix: "tra167-swap".into(),
+        prefix: "tdb-swap".into(),
         durability: StatelessDurability::Sync,
         local_cache_dir: tmp.0.join("reader_cache"),
         ..Default::default()
@@ -126,7 +126,7 @@ fn test_stateless_row_count_mismatch_tidx_rejected() {
     let kr = Arc::new(KeyRing::new(1, [0x42u8; 32]));
 
     let writer_cfg = StatelessS3Config {
-        prefix: "tra167-rows".into(),
+        prefix: "tdb-rows".into(),
         durability: StatelessDurability::Sync,
         local_cache_dir: tmp.0.join("writer_cache"),
         ..Default::default()
@@ -143,7 +143,7 @@ fn test_stateless_row_count_mismatch_tidx_rejected() {
     let v = s3.ingestor().current_manifest_version().unwrap();
 
     // Same seg_id, manifest row_count bumped by one: only the row_count check can fire.
-    let manifest_key = stateless_manifest_key("tra167-rows", v);
+    let manifest_key = stateless_manifest_key("tdb-rows", v);
     let mut entry =
         StatelessManifestEntry::from_json_bytes(&store.get(&manifest_key).unwrap()).unwrap();
     let segments = match &mut entry.format {
@@ -159,7 +159,7 @@ fn test_stateless_row_count_mismatch_tidx_rejected() {
 
     // Fresh reader (empty cache) must reject the row_count mismatch.
     let reader_cfg = StatelessS3Config {
-        prefix: "tra167-rows".into(),
+        prefix: "tdb-rows".into(),
         durability: StatelessDurability::Sync,
         local_cache_dir: tmp.0.join("reader_cache"),
         ..Default::default()

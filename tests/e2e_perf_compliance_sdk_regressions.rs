@@ -1,4 +1,4 @@
-//! W22 Regression & Integration Suite covering:
+//! Regression & Integration Suite covering:
 //! - `PROVE TRACE` multi-tenant & `project_id` resolution + RLS isolation
 //! - `--health-bind` non-blocking probe reactor under 300 idle TCP connections
 //! - HTTP/1.1 keep-alive multiplexing without worker thread starvation when clients > `--workers`
@@ -118,7 +118,7 @@ fn http_keepalive_exchange(
 
 #[test]
 fn test_prove_trace_honors_project_id_and_rls_tenant_isolation() {
-    let dir = temp_dir("ome1681_prove_trace");
+    let dir = temp_dir("tdb_prove_trace");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     let trace_acme = "aabbccddeeff00112233445566778899";
@@ -333,7 +333,7 @@ fn test_prove_trace_honors_project_id_and_rls_tenant_isolation() {
 
 #[test]
 fn test_health_bind_survives_300_idle_tcp_connections() {
-    let dir = temp_dir("ome1685_health_flood");
+    let dir = temp_dir("tdb_health_flood");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let mut cfg = HttpServerConfig::new("127.0.0.1:0");
     cfg.workers = 4;
@@ -405,7 +405,7 @@ fn test_health_bind_survives_300_idle_tcp_connections() {
     #[cfg(unix)]
     if Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
         let bin = env!("CARGO_BIN_EXE_trajectdb");
-        let sub_dir = temp_dir("ome1685_300_sub");
+        let sub_dir = temp_dir("tdb_300_sub");
         // Reserve two free loopback ports cleanly
         let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let main_port = l1.local_addr().unwrap().port();
@@ -474,7 +474,7 @@ try:
         except OSError:
             pass
     assert ok == 40, f"only {{ok}}/40 probes succeeded under 300 idle sockets (max_ms={{max_ms:.1f}})"
-    print(f"OME1685_300_OK {{ok}}/40 max_ms={{max_ms:.1f}}")
+    print(f"HEALTH_300_OK {{ok}}/40 max_ms={{max_ms:.1f}}")
 finally:
     srv.terminate()
     try:
@@ -498,7 +498,7 @@ finally:
             String::from_utf8_lossy(&py_out.stdout),
             String::from_utf8_lossy(&py_out.stderr)
         );
-        assert!(String::from_utf8_lossy(&py_out.stdout).contains("OME1685_300_OK 40/40"));
+        assert!(String::from_utf8_lossy(&py_out.stdout).contains("HEALTH_300_OK 40/40"));
         let _ = fs::remove_dir_all(&sub_dir);
     } else {
         // Panics under TDB_STRICT_SKIPS=1 (CI); otherwise prints a skip line.
@@ -515,7 +515,7 @@ finally:
 
 #[test]
 fn test_keepalive_clients_exceeding_workers_never_starve() {
-    let dir = temp_dir("ome1679_keepalive_fair");
+    let dir = temp_dir("tdb_keepalive_fair");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let mut cfg = HttpServerConfig::new("127.0.0.1:0");
     cfg.workers = 4; // Deliberately tiny pool: 32 keep-alive clients = 8x workers!
@@ -616,9 +616,9 @@ fn test_keepalive_clients_exceeding_workers_never_starve() {
 #[test]
 fn test_cli_verify_compliance_offline_bundle_tamper_wrong_key_and_epipe() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir_a = temp_dir("ome1677_srv_a");
-    let dir_b = temp_dir("ome1677_srv_b");
-    let out_dir = temp_dir("ome1677_artifacts");
+    let dir_a = temp_dir("tdb_srv_a");
+    let dir_b = temp_dir("tdb_srv_b");
+    let out_dir = temp_dir("tdb_artifacts");
 
     // Generate genuine signed compliance bundle + attestation key from Server A,
     // plus an independent attestation key from Server B, then DROP both DBs (100% offline!).
@@ -866,7 +866,7 @@ fn test_wasm_budget_script_accepts_shipped_and_rejects_oversized() {
     }
 
     // Synthetic oversized file (> 600 KiB raw) MUST still be rejected by budget check!
-    let tmp = temp_dir("ome1693_oversize");
+    let tmp = temp_dir("tdb_oversize");
     let big_wasm = tmp.join("oversized.wasm");
     let mut bytes = vec![0u8; 620 * 1024];
     for (i, b) in bytes.iter_mut().enumerate() {
@@ -916,7 +916,7 @@ fn test_python_embedded_lib_discovery_and_typescript_sdk_dist() {
 
     if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
         // Simulate a clean consumer project importing `@future-agi/trajectdb` from another directory!
-        let consumer = temp_dir("ome1689_ts_consumer");
+        let consumer = temp_dir("tdb_ts_consumer");
         let pkg_target = consumer.join("node_modules/@future-agi");
         fs::create_dir_all(&pkg_target).unwrap();
         #[cfg(unix)]
@@ -953,7 +953,7 @@ fn test_python_embedded_lib_discovery_and_typescript_sdk_dist() {
 
     // 6b. Python SDK native library discovery across bundled wheel, build-meta, and TRAJECTDB_LIB_PATH
     if Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
-        let py_work = temp_dir("ome1689_py_discovery");
+        let py_work = temp_dir("tdb_py_discovery");
         let fake_site = py_work.join("site_packages");
         let fake_repo = py_work.join("repo");
         let fake_cwd = py_work.join("consumer_cwd");
@@ -1143,7 +1143,7 @@ except trajectdb.TrajectEmbeddedError as exc:
         .into_iter()
         .find(|p: &PathBuf| Path::new(p).is_file());
         if let Some(cdylib) = real_cdylib {
-            let real_cwd = temp_dir("ome1689_real_embedded");
+            let real_cwd = temp_dir("tdb_real_embedded");
             let real_site = real_cwd.join("site");
             fs::create_dir_all(real_site.join("_trajectdb_native")).unwrap();
             fs::copy(

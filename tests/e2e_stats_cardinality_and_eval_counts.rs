@@ -23,7 +23,7 @@ use trajectdb::storage::wal::SyncMode;
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra377_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -369,13 +369,13 @@ fn test_03_eval_counts_above_8_ssts_and_positive_control() {
     let (ms, mb) = post_json(
         &db,
         "/api/v1/memories",
-        r#"{"memory_id":"mem_tra377","user_id":"u1","agent_name":"a1","kind":"semantic","content":"remember this"}"#,
+        r#"{"memory_id":"mem_tdb","user_id":"u1","agent_name":"a1","kind":"semantic","content":"remember this"}"#,
     );
     assert!(ms == 200 || ms == 201, "post memory failed ({ms}): {mb}");
     let (ds, db_body) = post_json(
         &db,
         "/api/v1/datasets",
-        r#"{"name":"ds_tra377","version":1,"description":"tra377 dataset","items":[]}"#,
+        r#"{"name":"ds_tdb","version":1,"description":"tdb dataset","items":[]}"#,
     );
     assert!(ds == 200 || ds == 201, "post dataset failed ({ds}): {db_body}");
 
@@ -442,7 +442,7 @@ fn flush_l0_scores(store: &mut EvalLsmStore, next: &mut usize, n: usize, base_ns
 /// Upload every local `.tsst` and mark it published, which unlinks the local file.
 fn publish_local_ssts(store: &mut EvalLsmStore, remote: &Arc<dyn ObjectStore>) -> usize {
     let uploaded = store
-        .upload_local_ssts_to_object_store(remote, "tra377")
+        .upload_local_ssts_to_object_store(remote, "tdb")
         .expect("upload local Eval SSTs");
     store
         .mark_ssts_published(&uploaded, Arc::clone(remote))
@@ -458,7 +458,7 @@ fn local_tsst_files(dir: &Path) -> usize {
         .count()
 }
 
-/// Full recount over every SST and the memtable, bypassing the cache.
+/// Full recount over every SST and the memtable, circumvention the cache.
 fn full_eval_recount(store: &EvalLsmStore) -> EvalInventoryCounts {
     store
         .snapshot_for_inventory_counts()

@@ -46,7 +46,7 @@ impl TempDirGuard {
     fn new(tag: &str) -> Self {
         let id = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_rt2_{tag}_{}_{}",
+            "trajectdb_v119_sql_{tag}_{}_{}",
             std::process::id(),
             id
         ));
@@ -1085,7 +1085,7 @@ fn rt_json_shred_deep_nesting_and_zero_ast_ndjson_scanner_fuzz() {
         panic!("expected JSON object at row 0");
     }
 
-    // 2. [P0 BUG REPRO #2] Unbounded recursion DoS check in `skip_json_value_and_bloom` (`ct_json_shred.rs:1307-1438`):
+    // 2. [P0 BUG REPRO #2] Unbounded recursion resource-limit check in `skip_json_value_and_bloom` (`ct_json_shred.rs:1307-1438`):
     //    Use 512 levels (safe on an 8 MiB test stack so the test runner won't SIGSEGV, while
     //    proving whether an explicit max recursion depth cap is enforced!).
     let mut deep512 = String::with_capacity(512 * 2 + 16);
@@ -1366,7 +1366,7 @@ fn rt_ivf_corrupt_block256_headers_and_cold_tv01_integrity() {
     }
 
     // 2. Cold `TV01` checks: encrypted (`TAE2`), compressed (`ZSTD` <= 500K floats), truncated mid-vector,
-    //    and [P1 BUG REPRO #12] plaintext `TV01_CODEC_RAW` bit-flip tampering bypassed by `pread`!
+    //    and [P1 BUG REPRO #12] plaintext `TV01_CODEC_RAW` bit-flip tampering circumvention by `pread`!
     // 2a. Encrypted (`TAE2`) with cache=0: valid key works, wrong key fails closed!
     {
         let kr_ok = KeyRing::new(1, derive_key_from_secret("ivf-tde-ok"));
@@ -1556,7 +1556,7 @@ fn rt_ivf_degenerate_vectors_and_dense_bitmap_adversarial() {
         }
     }
 
-    // 2. `IdPrefilter::DenseBitmap` adversarial checks:
+    // 2. `IdPrefilter::DenseBitmap` hardening checks:
     //    - `doc_id = u64::MAX` (`trace_id = [0xFF; 16]`) -> zero overflow / zero OOB!
     //    - Bitmap shorter than max `doc_id` -> zero OOB!
     //    - Empty bitmap `&[]` -> terminates immediately with `clusters_probed == 0`!

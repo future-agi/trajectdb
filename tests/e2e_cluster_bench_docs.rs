@@ -1,4 +1,4 @@
-//! the methodology page must name the multi-process cluster client and show only
+//! The methodology page must name the multi-process cluster client and show only
 //! flags that the client and the `trajectdb` binary accept, its figures must match the
 //! committed report, and no cluster row may present that report as proof that every
 //! result cache was off (it records coordinator cache hits only).

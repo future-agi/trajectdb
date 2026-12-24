@@ -16,7 +16,7 @@ use trajectdb::{ConsistentHashRing, DbConfig, SpanId, TrajectDb};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "trajectdb_tra111_{tag}_{}",
+        "trajectdb_e2e_{tag}_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = std::fs::remove_dir_all(&p);

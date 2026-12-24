@@ -1,4 +1,4 @@
-//! the coordinator must apply `OFFSET` exactly once when a SELECT reaches a single shard
+//! The coordinator must apply `OFFSET` exactly once when a SELECT reaches a single shard
 //! (trace_id pinning, one-shard ring, broadcast-dimension single read), on every entry point
 //! (JSON /api/v1/query, Parquet export, ClickHouse HTTP).
 
@@ -100,7 +100,7 @@ fn check_pinned_cases(coord: &str, shard: Option<&str>, expect_shards_queried: u
 
 #[test]
 fn one_shard_ring_applies_offset_once() {
-    let dir = make_temp_dir("tra202_one");
+    let dir = make_temp_dir("tdb_one");
     let (_s0, a0) = spawn_shard(&dir, "s0");
     let (_c, coord) = spawn_coordinator(std::slice::from_ref(&a0), &[]);
     wait_ready(&coord, Duration::from_secs(30));
@@ -115,7 +115,7 @@ fn one_shard_ring_applies_offset_once() {
 
 #[test]
 fn trace_pinned_on_three_shard_ring_and_unpinned_control() {
-    let dir = make_temp_dir("tra202_three");
+    let dir = make_temp_dir("tdb_three");
     let (_s0, a0) = spawn_shard(&dir, "s0");
     let (_s1, a1) = spawn_shard(&dir, "s1");
     let (_s2, a2) = spawn_shard(&dir, "s2");
@@ -140,14 +140,14 @@ fn trace_pinned_on_three_shard_ring_and_unpinned_control() {
 
 #[test]
 fn broadcast_dimension_single_read_applies_offset_once() {
-    let dir = make_temp_dir("tra202_dim");
+    let dir = make_temp_dir("tdb_dim");
     let (_s0, a0) = spawn_shard(&dir, "s0");
     let (_s1, a1) = spawn_shard(&dir, "s1");
     // The dimension table exists with identical rows on every shard (broadcast-replicated).
     for a in [&a0, &a1] {
         for sql in [
-            "CREATE TABLE tra202_dim (id Int64, label String) ENGINE = MergeTree ORDER BY id",
-            "INSERT INTO tra202_dim VALUES (1,'x'),(2,'y'),(3,'z')",
+            "CREATE TABLE tdb_dim (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO tdb_dim VALUES (1,'x'),(2,'y'),(3,'z')",
         ] {
             let body = format!(
                 r#"{{"query":{}}}"#,
@@ -159,14 +159,14 @@ fn broadcast_dimension_single_read_applies_offset_once() {
     }
     let (_c, coord) = spawn_coordinator(
         &[a0.clone(), a1.clone()],
-        &["--broadcast-dimension-tables", "tra202_dim"],
+        &["--broadcast-dimension-tables", "tdb_dim"],
     );
     let (rows, _) = json_query(
         &coord,
-        "SELECT label FROM tra202_dim ORDER BY id LIMIT 1 OFFSET 1",
+        "SELECT label FROM tdb_dim ORDER BY id LIMIT 1 OFFSET 1",
     );
     assert_eq!(rows, s(&["y"]));
-    let (rows, _) = json_query(&coord, "SELECT label FROM tra202_dim ORDER BY id LIMIT 3 OFFSET 0");
+    let (rows, _) = json_query(&coord, "SELECT label FROM tdb_dim ORDER BY id LIMIT 3 OFFSET 0");
     assert_eq!(rows, s(&["x", "y", "z"]));
     let _ = std::fs::remove_dir_all(&dir);
 }

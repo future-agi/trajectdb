@@ -73,7 +73,7 @@ fn run_lww_ivf_restart_scenario(
     use_kms: bool,
 ) {
     let tmp = TempDirGuard::new(&format!(
-        "tra78_a{}_f{}_k{}",
+        "tdb_a{}_f{}_k{}",
         async_indexing as u8, flush_before_drop as u8, use_kms as u8
     ));
     let dir = tmp.0.clone();
@@ -209,19 +209,19 @@ fn run_lww_ivf_restart_scenario(
             let jbytes = fs::read(&jpath).expect("ivf_exclusions.bin must exist under KMS");
             assert!(
                 is_aead_envelope(&jbytes),
-                "TRA-78: ivf_exclusions.bin is NOT AEAD-encrypted under active master KeyRing!"
+                "ivf_exclusions.bin is NOT AEAD-encrypted under active master KeyRing!"
             );
             assert!(
                 !jbytes.windows(6).any(|w| w == b"TIVE01"),
-                "TRA-78: plaintext TIVE01 magic leaked in KMS ivf_exclusions.bin!"
+                "plaintext TIVE01 magic leaked in KMS ivf_exclusions.bin!"
             );
             assert!(
                 !jbytes.windows(16).any(|w| w == x_tid.0 || w == y_tid.0),
-                "TRA-78: raw X/Y trace_id leaked in KMS ivf_exclusions.bin!"
+                "raw X/Y trace_id leaked in KMS ivf_exclusions.bin!"
             );
             assert!(
                 !jbytes.windows(8).any(|w| w == x_sid.0 || w == y_sid.0),
-                "TRA-78: raw X/Y span_id leaked in KMS ivf_exclusions.bin!"
+                "raw X/Y span_id leaked in KMS ivf_exclusions.bin!"
             );
         }
 
@@ -267,7 +267,7 @@ fn run_lww_ivf_restart_scenario(
 
 #[test]
 fn attach_remote_ivf_applies_persisted_exclusion_journal() {
-    let tmp = TempDirGuard::new("tra78_remote_attach");
+    let tmp = TempDirGuard::new("tdb_remote_attach");
     let data_dir = tmp.0.join("db");
     let obj_dir = tmp.0.join("obj");
     fs::create_dir_all(&data_dir).unwrap();
@@ -346,12 +346,12 @@ fn attach_remote_ivf_applies_persisted_exclusion_journal() {
     let (hx, _) = db.search_vector_ivf(&x_vec, 10, 2, None).unwrap();
     assert!(
         !hx.iter().any(|h| h.span_id == x_sid),
-        "TRA-78: attach_remote_ivf_vector_index leaked LWW-deleted X!"
+        "attach_remote_ivf_vector_index leaked LWW-deleted X!"
     );
     let (hy, _) = db.search_vector_ivf(&y_vec, 10, 2, None).unwrap();
     assert!(
         !hy.iter().any(|h| h.span_id == y_sid),
-        "TRA-78: attach_remote_ivf_vector_index leaked LWW-superseded Y!"
+        "attach_remote_ivf_vector_index leaked LWW-superseded Y!"
     );
 }
 
@@ -424,7 +424,7 @@ fn version_lsn_aware_remark_and_remote_only_journal() {
         assert_eq!(
             db2.ivf_vector_summary().unwrap().unwrap().total_vectors,
             2,
-            "TRA-78 regression: rebuilding .tivf with Y v2 before flush dropped Y on reopen!"
+            "regression: rebuilding .tivf with Y v2 before flush dropped Y on reopen!"
         );
         let (hits, _) = db2.search_vector_ivf(&new_vec, 10, 2, None).unwrap();
         assert!(
@@ -484,7 +484,7 @@ fn version_lsn_aware_remark_and_remote_only_journal() {
         let (hits, _) = db2.search_vector_ivf(&old_vec, 10, 2, None).unwrap();
         assert!(
             !hits.iter().any(|h| h.span_id == y_sid),
-            "TRA-78: Y's old v1 vector resurrected when ivf_exclusions.bin was absent on reopen!"
+            "Y's old v1 vector resurrected when ivf_exclusions.bin was absent on reopen!"
         );
     }
 
@@ -628,7 +628,7 @@ fn reopen_remark_excludes_live_older_version_without_journal_or_tdv() {
     let (hits, _) = db2.search_vector_ivf(&old_vec, 10, 2, None).unwrap();
     assert!(
         !hits.iter().any(|h| h.span_id == y_sid),
-        "TRA-78: Y v1 is live in its segment and Y v2 was replayed, but Y's old vector resurrected: {hits:?}"
+        "Y v1 is live in its segment and Y v2 was replayed, but Y's old vector resurrected: {hits:?}"
     );
     assert_eq!(
         db2.ivf_vector_summary().unwrap().unwrap().total_vectors,
@@ -766,7 +766,7 @@ fn lww_replacement_vector_is_searchable_across_dimension_mismatch() {
 /// included. The writer reports the refusal from the time it opens.
 #[test]
 fn vault_only_key_ring_span_ingest_fails_closed() {
-    let tmp = TempDirGuard::new("tra78_vault_only");
+    let tmp = TempDirGuard::new("tdb_vault_only");
     let dir = tmp.0.clone();
     let mut cfg = DbConfig::new(&dir);
     cfg.key_ring = Some(KeyRing::new_named_vault_only());

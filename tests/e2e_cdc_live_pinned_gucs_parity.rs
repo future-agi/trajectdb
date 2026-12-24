@@ -27,7 +27,7 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(label: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "tdb_tra92_{label}_{}_{}_{}",
+        "tdb_e2e_{label}_{}_{}_{}",
         std::process::id(),
         seq,
         now_unix_nanos()
@@ -106,7 +106,7 @@ impl LivePostgresGuard {
 
         let pgdata = root.join("pgdata");
         let pwfile = root.join("pgpass.txt");
-        let password = "pg_tra92_pw_42".to_string();
+        let password = "pg_tdb_pw_42".to_string();
         let user = "pgmirror_user".to_string();
         fs::write(&pwfile, format!("{password}\n")).unwrap();
 
@@ -232,7 +232,7 @@ impl Drop for LivePostgresGuard {
 fn run_guc_pinning_scenario(parallelism: usize) {
     let dir = temp_dir(&format!("p{parallelism}"));
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        eprintln!("SKIPPING tra92 (p={parallelism}): local postgres unavailable");
+        eprintln!("SKIPPING tdb (p={parallelism}): local postgres unavailable");
         let _ = fs::remove_dir_all(&dir);
         return;
     };
@@ -260,7 +260,7 @@ fn run_guc_pinning_scenario(parallelism: usize) {
             E'\\xdeadbeef'::bytea,
             repeat('p', 450)
         FROM generate_series(1, 2500) g;
-        CREATE PUBLICATION p_tra92 FOR TABLE t;
+        CREATE PUBLICATION p_tdb FOR TABLE t;
         "#,
     );
 
@@ -300,9 +300,9 @@ fn run_guc_pinning_scenario(parallelism: usize) {
         "postgres",
         &pg.user,
         &pg.password,
-        "slot_tra92",
-        "p_tra92",
-        dir.join("slot_tra92.pgcd"),
+        "slot_tdb",
+        "p_tdb",
+        dir.join("slot_tdb.pgcd"),
     );
     cfg.pg_tls_mode = PgTlsMode::Disable;
     cfg.network_policy = NetworkEndpointPolicy {

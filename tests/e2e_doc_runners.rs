@@ -84,7 +84,7 @@ fn schema_migration_guide_names_the_clickhouse_rewrites() {
     }
 }
 
-/// the SQL reference pages show API keys as placeholders such as `<writer-key>`, never
+/// The SQL reference pages show API keys as placeholders such as `<writer-key>`, never
 /// as a guessable literal key that a reader could copy into a real role.
 #[test]
 fn sql_reference_pages_have_no_guessable_api_key_literals() {

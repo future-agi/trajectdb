@@ -1,4 +1,4 @@
-//! live-PostgreSQL tests may skip on a developer host, but never silently in CI.
+//! Live-PostgreSQL tests may skip on a developer host, but never silently in CI.
 //!
 //! Tests that spawn a throwaway PostgreSQL server print a skip line and return when the
 //! server binaries are missing. The CI full-suite step installs a PostgreSQL server and sets

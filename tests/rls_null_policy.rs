@@ -1,4 +1,4 @@
-//! an RLS policy value of NULL (any case) must never match a span
+//! An RLS policy value of NULL (any case) must never match a span
 //! whose attribute is missing, JSON null, or literal `"null"`, on any read path
 //! (fast path, vectorized aggregation, entity rollup, row path, or linked tables).
 //! It also checks ordering for a restricted role: the RLS filter runs before the
@@ -18,7 +18,7 @@ struct Temp(PathBuf);
 impl Temp {
     fn new(tag: &str) -> Self {
         Self(std::env::temp_dir().join(format!(
-            "tra226-null-{tag}-{}",
+            "tdb-null-{tag}-{}",
             SpanId::new_random().to_hex()
         )))
     }

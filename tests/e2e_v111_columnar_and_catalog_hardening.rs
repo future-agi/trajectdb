@@ -5,7 +5,7 @@
 //! - `SHRD01` TDE plaintext downgrade rejection when KMS `KeyRing` is configured.
 //! - `CatalogV3` (`CATV3` root & `CATL3` leaf) TDE plaintext downgrade rejection.
 //! - `SHRD01` `Float64` zone-map never drops `NaN` rows on `Neq` predicates.
-//! - `SHRD01` multi-column decoded heap zip-bomb OOM (`~132 KiB -> 66 GiB`) rejected.
+//! - `SHRD01` multi-column decoded heap oversized compressed payload OOM (`~132 KiB -> 66 GiB`) rejected.
 //! - `CATV3` duplicate `super_block_id` & `segment_count > SUPER_BLOCK_SEGMENTS` rejected.
 //! - `FDBP` unbounded unused dictionary amplification (`dict_len > num_rows`) & trailing
 //!   bytes rejected in both `decode_string_column_dict` and `decode_string_column_at_indices`.
@@ -355,7 +355,7 @@ fn shrd01_multi_column_heap_zip_bomb_rejected() {
     let row_count = MAX_COL_ROWS; // 4,194,304 -> mask_words = 65,536 (512 KiB/bitmap)
     let mask_words = row_count.div_ceil(64);
 
-    // Exploit A: ~132 KiB -> ~66 GiB RAM String Dict zip-bomb (4,096 columns * 16.5 MiB each!)
+    // Exploit A: ~132 KiB -> ~66 GiB RAM String Dict oversized compressed payload (4,096 columns * 16.5 MiB each!)
     // Craft a tiny LZ4 Mode-1 dictionary payload: len = MAX_COL_ROWS, mode = 1, dict = [""], bw = 0.
     let mut raw_str_col = Vec::new();
     varint::encode_u64(row_count as u64, &mut raw_str_col);
@@ -401,7 +401,7 @@ fn shrd01_multi_column_heap_zip_bomb_rejected() {
         "expected Corruption on multi-column String heap zip-bomb, got: {err_str:?}"
     );
 
-    // Exploit B: Pre-allocation bitmap + Bool zip-bomb (600 Bool cols * 1 MiB = 600 MiB > 256 MiB)
+    // Exploit B: Pre-allocation bitmap + Bool oversized compressed payload (600 Bool cols * 1 MiB = 600 MiB > 256 MiB)
     let raw_zeros = vec![0u8; mask_words * 8];
     let zstd_zeros = zstd::bulk::compress(&raw_zeros, 3).unwrap();
     let mut bool_payload = Vec::with_capacity(1 + zstd_zeros.len());

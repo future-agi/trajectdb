@@ -50,7 +50,7 @@ use trajectdb::{DbError, Span, SpanId, SpanKind, SpanStatus, TraceId};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "tra153-{tag}-{}",
+        "tdb-{tag}-{}",
         SpanId::new_random().to_hex()
     ));
     let _ = fs::remove_dir_all(&dir);

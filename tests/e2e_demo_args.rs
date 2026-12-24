@@ -7,7 +7,7 @@ use trajectdb::{Span, SpanId, TraceId, TrajectDb};
 struct Sandbox(PathBuf);
 impl Sandbox {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("tra213-{}", SpanId::new_random().to_hex()));
+        let dir = std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()));
         fs::create_dir(&dir).unwrap();
         Self(dir)
     }

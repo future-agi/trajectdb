@@ -14,7 +14,7 @@ use trajectdb::server::http::spawn_server;
 
 fn make_temp_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "tdb_tra83_{tag}_{}_{}",
+        "tdb_e2e_{tag}_{}_{}",
         std::process::id(),
         trajectdb::model::ids::now_unix_nanos()
     ));
@@ -68,13 +68,13 @@ fn test_min_max_int64_exact_spans_custom_table_and_coordinator() {
     assert_eq!(
         res.rows[0][0],
         JsonValue::Int(t_min as i64),
-        "TRA-83: MIN(start_ns) must be exact Int({t_min}), got {:?}",
+        "MIN(start_ns) must be exact Int({t_min}), got {:?}",
         res.rows[0][0]
     );
     assert_eq!(
         res.rows[0][1],
         JsonValue::Int(t_max_end as i64),
-        "TRA-83: MAX(end_ns) must be exact Int({t_max_end}), got {:?}",
+        "MAX(end_ns) must be exact Int({t_max_end}), got {:?}",
         res.rows[0][1]
     );
 
@@ -187,12 +187,12 @@ fn test_min_max_int64_exact_spans_custom_table_and_coordinator() {
     assert_eq!(
         mn_val,
         JsonValue::Int(t_min as i64),
-        "TRA-83 coordinator MIN(start_ns) must be exact Int({t_min}), got {mn_val:?}"
+        "coordinator MIN(start_ns) must be exact Int({t_min}), got {mn_val:?}"
     );
     assert_eq!(
         mx_val,
         JsonValue::Int(t_s1_max as i64),
-        "TRA-83 coordinator MAX(end_ns) must be exact Int({t_s1_max}), got {mx_val:?}"
+        "coordinator MAX(end_ns) must be exact Int({t_s1_max}), got {mx_val:?}"
     );
 
     drop(coord);

@@ -1389,7 +1389,7 @@ fn test_clickhouse_ecosystem_sql_and_pgwire_tx() {
     assert_eq!(json_str(&r_ctx.rows[0][2]), "alice@example.com");
 
     // 3. `system.databases`, `system.functions`, `system.clusters`, `system.one`
-    // accessible to BOTH admin AND scoped non-admin role (`bi_analyst`), with hardening check
+    // accessible to BOTH admin AND scoped non-admin role (`bi_analyst`)
     //    tenant isolation: admin sees `analytics_db`, `bi_analyst` with `None` sees only
     //    `default`/`system`, and `bi_analyst` with active DB `Some("analytics_db")` sees it too!
     let r_dbs_admin = db
@@ -1490,7 +1490,7 @@ fn test_clickhouse_ecosystem_sql_and_pgwire_tx() {
     );
 
     // 5. PGwire tx edge-case semantics (`COMMIT` without active tx returns OK cleanly for
-    // psycopg3/SQLAlchemy; hardening check: duplicate `BEGIN` on an already-active session errors
+    // psycopg3/SQLAlchemy; duplicate `BEGIN` on an already-active session errors
     //    instead of silently attaching a second caller to the open transaction).
     let r_commit_noop = db
         .query("COMMIT")

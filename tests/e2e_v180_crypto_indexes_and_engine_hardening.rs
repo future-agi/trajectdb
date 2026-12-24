@@ -65,7 +65,7 @@ impl TempDirGuard {
             .as_nanos();
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_rt3_{prefix}_{}_{nanos}_{seq}",
+            "trajectdb_v180_idx_{prefix}_{}_{nanos}_{seq}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
@@ -125,7 +125,7 @@ fn make_span(tid: TraceId, text: &str, emb: Vec<f32>, ts: u64) -> Span {
         end_ns: ts + 5_000_000,
         model: "claude-sonnet-4".into(),
         provider: "anthropic".into(),
-        agent_name: "agent_rt3".into(),
+        agent_name: "agent_sec".into(),
         input_tokens: 32,
         output_tokens: 16,
         cost_usd: 0.001,
@@ -138,10 +138,10 @@ fn make_span(tid: TraceId, text: &str, emb: Vec<f32>, ts: u64) -> Span {
             tool_calls: Vec::new(),
         }],
         output_text: format!("answer: {text}"),
-        conversation_id: "conv_rt3".into(),
-        user_id: "user_rt3".into(),
-        session_id: "sess_rt3".into(),
-        generation_id: "gen_rt3".into(),
+        conversation_id: "conv_sec".into(),
+        user_id: "user_sec".into(),
+        session_id: "sess_sec".into(),
+        generation_id: "gen_sec".into(),
         embedding: Some(emb),
         ..Span::default()
     }
@@ -197,7 +197,7 @@ fn test_p0_5_secondary_indexes_in_ram_roundtrip_and_zero_tmp_files() {
     // B. Full encrypted TrajectDb flush -> scrub -> reopen with ZERO `/tmp/.trajectdb_*` files!
     let tmp = TempDirGuard::new("p0_5_inram");
     let data_dir = tmp.path().join("db");
-    let kr = KeyRing::new(1, derive_key_from_secret("rt3-p0-5-master-key"));
+    let kr = KeyRing::new(1, derive_key_from_secret("sec_master-key"));
     let now = now_unix_nanos();
     let tid = TraceId::new_random();
     let emb = make_unit_vec(dim, 505);
@@ -290,9 +290,9 @@ fn test_p0_6_and_p1_7_ivf_all_5_tae3_ciphers_cross_index_aad_and_downgrade_rejec
 
     // Part A: ALL 5 TAE3 cipher suites build + local reopen + remote ObjectStore reopen + search!
     for (suite_idx, (sname, suite)) in all_suites.iter().enumerate() {
-        let kr = KeyRing::new(1, derive_key_from_secret(&format!("rt3-ivf-{sname}")))
+        let kr = KeyRing::new(1, derive_key_from_secret(&format!("sec_ivf-{sname}")))
             .with_cipher_suite(*suite);
-        let wrong_kr = KeyRing::new(1, derive_key_from_secret("rt3-ivf-wrong"))
+        let wrong_kr = KeyRing::new(1, derive_key_from_secret("sec_ivf-wrong"))
             .with_cipher_suite(*suite);
 
         for (blabel, bits) in [("tiv1_b1", IvfQuantBits::Bits1), ("tiv2_b4", IvfQuantBits::Bits4)] {
@@ -344,7 +344,7 @@ fn test_p0_6_and_p1_7_ivf_all_5_tae3_ciphers_cross_index_aad_and_downgrade_rejec
     }
 
     // Part B: Cross-index block swap MUST FAIL CLOSED due to structural AAD binding!
-    let shared_kr = KeyRing::new(1, derive_key_from_secret("rt3-ivf-cross-aad"))
+    let shared_kr = KeyRing::new(1, derive_key_from_secret("sec_ivf-cross-aad"))
         .with_cipher_suite(CipherSuite::CascadeAes256GcmXChaCha20);
     let path_a = tmp.path().join("idx_a.tivf");
     let path_b = tmp.path().join("idx_b.tivf");
@@ -464,7 +464,7 @@ fn test_p0_6_and_p1_7_ivf_all_5_tae3_ciphers_cross_index_aad_and_downgrade_rejec
 fn test_p0_7_static_encryption_key_canonicalized_for_kms_shred_and_spill() {
     let tmp = TempDirGuard::new("p0_7_static_key");
     let data_dir = tmp.path().join("db");
-    let master_key = derive_key_from_secret("rt3-p0-7-static-encryption-key");
+    let master_key = derive_key_from_secret("sec_static-encryption-key");
 
     {
         let mut cfg = DbConfig::new(&data_dir);
@@ -563,7 +563,7 @@ fn test_p0_7_static_encryption_key_canonicalized_for_kms_shred_and_spill() {
 fn test_p0_8_vault_only_preexisting_keys_upgrade_via_rotate_encryption_key() {
     let tmp = TempDirGuard::new("p0_8_vault_upgrade");
     let data_dir = tmp.path().join("db");
-    let master_k1 = derive_key_from_secret("rt3-p0-8-upgrade-master");
+    let master_k1 = derive_key_from_secret("sec_upgrade-master");
     let named_k1 = [0x51u8; 32];
     let named_k2 = [0x52u8; 32];
 
@@ -633,7 +633,7 @@ fn test_p0_8_vault_only_preexisting_keys_upgrade_via_rotate_encryption_key() {
 fn test_p0_8_rotate_encryption_key_preserves_vault_only_named_keys() {
     let tmp = TempDirGuard::new("p0_8_vault_rotate");
     let data_dir = tmp.path().join("db");
-    let master_k1 = derive_key_from_secret("rt3-p0-8-new-master");
+    let master_k1 = derive_key_from_secret("sec_new-master");
     let named_k1 = [0x41u8; 32];
     let named_k2 = [0x42u8; 32];
 
@@ -653,7 +653,7 @@ fn test_p0_8_rotate_encryption_key_preserves_vault_only_named_keys() {
                 ),
                 Err(DbError::PermissionDenied(_))
             ),
-            "creating named key without master KeyRing must fail closed (TRA-16)"
+            "creating named key without master KeyRing must fail closed "
         );
 
         // Upgrade/enable master encryption via `rotate_encryption_key`!
@@ -719,7 +719,7 @@ fn test_p0_9_shred_named_key_immediately_invalidates_and_clears_query_cache() {
     let tmp = TempDirGuard::new("p0_9_shred_cache");
     let data_dir = tmp.path().join("db");
     let mut cfg = DbConfig::new(&data_dir);
-    cfg.key_ring = Some(KeyRing::new(1, derive_key_from_secret("rt3-p0-9-master")));
+    cfg.key_ring = Some(KeyRing::new(1, derive_key_from_secret("sec_master")));
     cfg.enable_query_cache = true;
     cfg.query_cache_capacity = 64;
     let db = TrajectDb::open(cfg).expect("open db");
@@ -809,7 +809,7 @@ fn test_p0_10_redact_from_secret_and_backtick_lexer_desync() {
     // Part B: End-to-end execution + `recent_queries()` (`query_log`) & audit log inspection
     let tmp = TempDirGuard::new("p0_10_query_log");
     let mut cfg = DbConfig::new(tmp.path().join("db"));
-    cfg.key_ring = Some(KeyRing::new(1, derive_key_from_secret("rt3-p0-10-master")));
+    cfg.key_ring = Some(KeyRing::new(1, derive_key_from_secret("sec_master")));
     let db = TrajectDb::open(cfg).expect("open db");
 
     // Backtick-quoted keywords (e.g. ``FROM `SECRET` ``) are lexed as `Token::QuotedIdent`,
@@ -936,7 +936,7 @@ fn test_p0_10_redact_from_secret_and_backtick_lexer_desync() {
 fn test_p1_8_concurrent_kms_ddl_serializes_without_corrupting_vault() {
     let tmp = TempDirGuard::new("p1_8_concurrent_kms");
     let data_dir = tmp.path().join("db");
-    let master_key = derive_key_from_secret("rt3-p1-8-master");
+    let master_key = derive_key_from_secret("sec_master");
 
     {
         let mut cfg = DbConfig::new(&data_dir);
@@ -1010,7 +1010,7 @@ fn test_p1_8_concurrent_kms_ddl_serializes_without_corrupting_vault() {
 #[test]
 fn test_p1_5_and_p1_6_raft_cross_shard_aad_encrypted_owned_traces_and_named_key_snap_refusal() {
     let tmp = TempDirGuard::new("p1_5_p1_6_raft");
-    let kr = KeyRing::new(1, derive_key_from_secret("rt3-p1-5-raft-key"));
+    let kr = KeyRing::new(1, derive_key_from_secret("sec_raft-key"));
     let dim = 32usize;
     let now = now_unix_nanos();
 
@@ -1345,7 +1345,7 @@ fn test_p1_9_eval_lsm_meta_cap_and_vault_only_keyring_normalization() {
         // Exercise block scan (`all_scores`)
         let all = lsm_vault.all_scores().expect("all_scores under vault-only KeyRing");
         assert_eq!(all.len(), 80);
-        // Exercise SCOL granule filtered aggregation (filter by time range to bypass rollup!)
+        // Exercise SCOL granule filtered aggregation (filter by time range to circumvention rollup!)
         let filter = EvalScoreFilter {
             min_created_ns: Some(now + 10_000),
             max_created_ns: Some(now + 49_000),

@@ -76,7 +76,7 @@ fn run_cache_probe(disable_cache: bool, serve_args: &[&str]) -> u64 {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let port = free_port();
     let data_dir = std::env::temp_dir().join(format!(
-        "tra86_serve_{}_{}_{}_{}",
+        "tdb_serve_{}_{}_{}_{}",
         disable_cache,
         serve_args.len(),
         std::process::id(),

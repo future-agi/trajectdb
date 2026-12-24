@@ -296,7 +296,7 @@ fn build_http_native_block(col_name: &str, col_type: &str, nrows: usize, data: &
 
 #[test]
 fn clickhouse_native_rejects_non_utf8_fixedstring_and_string_tcp_and_http() {
-    let g = DirGuard(temp_dir("tra07"));
+    let g = DirGuard(temp_dir("tdb"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
     db.query("CREATE TABLE h4 (k FixedString(4)) ENGINE = MergeTree ORDER BY k")
         .unwrap();
@@ -320,24 +320,24 @@ fn clickhouse_native_rejects_non_utf8_fixedstring_and_string_tcp_and_http() {
     );
     assert!(
         st_h4 >= 400 && body_h4.contains("invalid UTF-8 in FixedString(4)"),
-        "TRA-7 HTTP Native non-UTF-8 FixedString(4) MUST fail closed with invalid UTF-8 in FixedString(4), got {st_h4}: {body_h4}"
+        "HTTP Native non-UTF-8 FixedString(4) MUST fail closed with invalid UTF-8 in FixedString(4), got {st_h4}: {body_h4}"
     );
     assert_eq!(
         db.query("SELECT COUNT(*) FROM h4").unwrap().rows[0][0].as_i64(),
         Some(0),
-        "TRA-7 HTTP Native rejected FixedString(4) must store 0 rows"
+        "HTTP Native rejected FixedString(4) must store 0 rows"
     );
 
     let tcp_h4 = ch_tcp_insert_raw_single_col(&ch_tcp.addr_string(), "h4", "k", "FixedString(4)", 1, fs4_bad);
-    let tcp_h4_err = tcp_h4.expect_err("TRA-7 TCP Native non-UTF-8 FixedString(4) MUST return Exception");
+    let tcp_h4_err = tcp_h4.expect_err("TCP Native non-UTF-8 FixedString(4) MUST return Exception");
     assert!(
         tcp_h4_err.contains("invalid UTF-8 in FixedString(4)"),
-        "TRA-7 TCP Native FixedString(4) unexpected error: {tcp_h4_err}"
+        "TCP Native FixedString(4) unexpected error: {tcp_h4_err}"
     );
     assert_eq!(
         db.query("SELECT COUNT(*) FROM h4").unwrap().rows[0][0].as_i64(),
         Some(0),
-        "TRA-7 TCP Native rejected FixedString(4) must store 0 rows"
+        "TCP Native rejected FixedString(4) must store 0 rows"
     );
 
     // 2. 16-row FixedString(16) covering all 256 byte values (0x00..=0xFF) + trailing 0x00 + all 0x00
@@ -358,12 +358,12 @@ fn clickhouse_native_rejects_non_utf8_fixedstring_and_string_tcp_and_http() {
     );
     assert!(
         st_h16 >= 400 && body_h16.contains("invalid UTF-8 in FixedString(16)"),
-        "TRA-7 HTTP Native 256-byte FixedString(16) MUST fail closed with invalid UTF-8 in FixedString(16), got {st_h16}: {body_h16}"
+        "HTTP Native 256-byte FixedString(16) MUST fail closed with invalid UTF-8 in FixedString(16), got {st_h16}: {body_h16}"
     );
     assert_eq!(
         db.query("SELECT COUNT(*) FROM h16").unwrap().rows[0][0].as_i64(),
         Some(0),
-        "TRA-7 HTTP Native rejected FixedString(16) must store 0 rows"
+        "HTTP Native rejected FixedString(16) must store 0 rows"
     );
 
     let tcp_h16 = ch_tcp_insert_raw_single_col(
@@ -374,15 +374,15 @@ fn clickhouse_native_rejects_non_utf8_fixedstring_and_string_tcp_and_http() {
         18,
         &fs16_all_bytes,
     );
-    let tcp_h16_err = tcp_h16.expect_err("TRA-7 TCP Native 256-byte FixedString(16) MUST fail closed");
+    let tcp_h16_err = tcp_h16.expect_err("TCP Native 256-byte FixedString(16) MUST fail closed");
     assert!(
         tcp_h16_err.contains("invalid UTF-8 in FixedString(16)"),
-        "TRA-7 TCP Native FixedString(16) unexpected error: {tcp_h16_err}"
+        "TCP Native FixedString(16) unexpected error: {tcp_h16_err}"
     );
     assert_eq!(
         db.query("SELECT COUNT(*) FROM h16").unwrap().rows[0][0].as_i64(),
         Some(0),
-        "TRA-7 TCP Native rejected FixedString(16) must store 0 rows"
+        "TCP Native rejected FixedString(16) must store 0 rows"
     );
 
     // 3. Non-UTF-8 String (`\xff\xfe` and all 256 byte values) over HTTP and TCP
@@ -404,7 +404,7 @@ fn clickhouse_native_rejects_non_utf8_fixedstring_and_string_tcp_and_http() {
     );
     assert!(
         st_s >= 400 && body_s.contains("invalid UTF-8"),
-        "TRA-7 HTTP Native non-UTF-8 String MUST fail closed with invalid UTF-8, got {st_s}: {body_s}"
+        "HTTP Native non-UTF-8 String MUST fail closed with invalid UTF-8, got {st_s}: {body_s}"
     );
     assert_eq!(
         db.query("SELECT COUNT(*) FROM s_tbl").unwrap().rows[0][0].as_i64(),
@@ -412,10 +412,10 @@ fn clickhouse_native_rejects_non_utf8_fixedstring_and_string_tcp_and_http() {
     );
 
     let tcp_s = ch_tcp_insert_raw_single_col(&ch_tcp.addr_string(), "s_tbl", "v", "String", 2, &str_bad);
-    let tcp_s_err = tcp_s.expect_err("TRA-7 TCP Native non-UTF-8 String MUST fail closed");
+    let tcp_s_err = tcp_s.expect_err("TCP Native non-UTF-8 String MUST fail closed");
     assert!(
         tcp_s_err.contains("invalid UTF-8"),
-        "TRA-7 TCP Native String unexpected error: {tcp_s_err}"
+        "TCP Native String unexpected error: {tcp_s_err}"
     );
     assert_eq!(
         db.query("SELECT COUNT(*) FROM s_tbl").unwrap().rows[0][0].as_i64(),
@@ -457,7 +457,7 @@ fn clickhouse_native_rejects_non_utf8_fixedstring_and_string_tcp_and_http() {
 
 #[test]
 fn wal_lsn_fast_forward_after_data_dir_loss_scenarios_a_and_b_and_binary() {
-    let g = DirGuard(temp_dir("tra17"));
+    let g = DirGuard(temp_dir("tdb"));
 
     // --- Scenario A (in-process engine, 100,000 + 100 = 100,100) ---
     let data_a = g.0.join("data_a");
@@ -505,7 +505,7 @@ fn wal_lsn_fast_forward_after_data_dir_loss_scenarios_a_and_b_and_binary() {
         let db = TrajectDb::open(mk_cfg_a()).unwrap();
         assert!(
             db.wal_last_lsn() + 1 > db.flushed_lsn(),
-            "TRA-17 Scenario A open invariant: wal.last_lsn()={} flushed_lsn={}",
+            "Scenario A open invariant: wal.last_lsn()={} flushed_lsn={}",
             db.wal_last_lsn(),
             db.flushed_lsn()
         );
@@ -533,7 +533,7 @@ fn wal_lsn_fast_forward_after_data_dir_loss_scenarios_a_and_b_and_binary() {
             .unwrap();
         assert_eq!(
             cnt, 100_100,
-            "TRA-17 Scenario A MUST recover all 100,100 spans after data-dir loss + crash, got {cnt}"
+            "Scenario A MUST recover all 100,100 spans after data-dir loss + crash, got {cnt}"
         );
     }
 
@@ -599,11 +599,11 @@ fn wal_lsn_fast_forward_after_data_dir_loss_scenarios_a_and_b_and_binary() {
         let db = TrajectDb::open(mk_cfg_b()).unwrap();
         assert!(
             db.wal_last_lsn() + 1 > db.flushed_lsn(),
-            "TRA-17 Scenario B open invariant failed"
+            "Scenario B open invariant failed"
         );
         assert!(
             db.wal_last_lsn() >= latest_b.flushed_lsn,
-            "TRA-17 Scenario B WAL must fast-forward past foreign manifest flushed_lsn ({} < {})",
+            "Scenario B WAL must fast-forward past foreign manifest flushed_lsn ({} < {})",
             db.wal_last_lsn(),
             latest_b.flushed_lsn
         );
@@ -645,7 +645,7 @@ fn wal_lsn_fast_forward_after_data_dir_loss_scenarios_a_and_b_and_binary() {
             .unwrap();
         assert_eq!(
             cnt, 2_150,
-            "TRA-17 Scenario B MUST recover all 2,150 spans (all 150 post-loss spans), got {cnt}"
+            "Scenario B MUST recover all 2,150 spans (all 150 post-loss spans), got {cnt}"
         );
         let b_post = db
             .query("SELECT COUNT(*) FROM spans WHERE name LIKE 'b_post_%'")
@@ -655,7 +655,7 @@ fn wal_lsn_fast_forward_after_data_dir_loss_scenarios_a_and_b_and_binary() {
             .unwrap();
         assert_eq!(
             b_post, 150,
-            "TRA-17 Scenario B MUST recover all 150 b_post_* spans by name, got {b_post}"
+            "Scenario B MUST recover all 150 b_post_* spans by name, got {b_post}"
         );
     }
 
@@ -782,7 +782,7 @@ fn wal_lsn_fast_forward_after_data_dir_loss_scenarios_a_and_b_and_binary() {
     assert_eq!(
         cnt,
         Some(1100),
-        "TRA-17 binary repro must recover all 1100 spans after data-dir loss + SIGKILL, got {rq}"
+        "binary repro must recover all 1100 spans after data-dir loss + SIGKILL, got {rq}"
     );
 }
 
@@ -792,7 +792,7 @@ fn wal_lsn_fast_forward_after_data_dir_loss_scenarios_a_and_b_and_binary() {
 
 #[test]
 fn restore_from_tape_preserves_live_merkle_packs_and_dag_logs() {
-    let g = DirGuard(temp_dir("tra19"));
+    let g = DirGuard(temp_dir("tdb"));
     let data_dir = g.0.join("data");
     let tape_dir = g.0.join("tapes");
     fs::create_dir_all(&tape_dir).unwrap();
@@ -877,13 +877,13 @@ fn restore_from_tape_preserves_live_merkle_packs_and_dag_logs() {
             let after_bytes = fs::read(&p).unwrap();
             assert!(
                 after_bytes.len() as u64 >= *pre_len,
-                "TRA-19 chunk file '{fname}' shrank from {pre_len} to {} bytes!",
+                "chunk file '{fname}' shrank from {pre_len} to {} bytes!",
                 after_bytes.len()
             );
             let prefix_hash = blake3::hash(&after_bytes[..*pre_len as usize]);
             assert_eq!(
                 prefix_hash, *pre_hash,
-                "TRA-19 chunk file '{fname}' mutated bytes in its pre-restore prefix!"
+                "chunk file '{fname}' mutated bytes in its pre-restore prefix!"
             );
         }
 
@@ -897,7 +897,7 @@ fn restore_from_tape_preserves_live_merkle_packs_and_dag_logs() {
         let im_str = res.rows[0][1].as_str().unwrap_or("");
         assert!(
             im_str.contains(&bravo_msg_content),
-            "TRA-19 span B input_text missing before restart: {im_str}"
+            "span B input_text missing before restart: {im_str}"
         );
         let tree = db.get_trace(&span_b_trace.to_hex()).unwrap();
         assert_eq!(tree.roots.len(), 1);
@@ -927,12 +927,12 @@ fn restore_from_tape_preserves_live_merkle_packs_and_dag_logs() {
         assert_eq!(
             res.rows[0][0].as_str(),
             Some(bravo_out.as_str()),
-            "TRA-19 span B output_text lost after restart!"
+            "span B output_text lost after restart!"
         );
         let im_str = res.rows[0][1].as_str().unwrap_or("");
         assert!(
             im_str.contains(&bravo_msg_content),
-            "TRA-19 span B input_text lost after restart: {im_str}"
+            "span B input_text lost after restart: {im_str}"
         );
         let tree = db.get_trace(&span_b_trace.to_hex()).unwrap();
         assert_eq!(tree.roots.len(), 1);
@@ -1002,8 +1002,8 @@ impl ObjectStore for BlockingCasStore {
 
 #[test]
 fn stateless_s3_vacuum_never_deletes_in_flight_uploaded_segment() {
-    let g = DirGuard(temp_dir("tra20"));
-    let prefix = "tra20/prod";
+    let g = DirGuard(temp_dir("tdb"));
+    let prefix = "tdb/prod";
     let mem = Arc::new(InMemoryObjectStore::new());
     let reached = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
@@ -1054,12 +1054,12 @@ fn stateless_s3_vacuum_never_deletes_in_flight_uploaded_segment() {
     let seg_key = receipt.segment_key.expect("receipt segment_key");
     assert!(
         store.exists(&seg_key).unwrap(),
-        "TRA-20: VACUUM deleted in-flight uploaded segment '{seg_key}'!"
+        "VACUUM deleted in-flight uploaded segment '{seg_key}'!"
     );
     if let Some(tk) = receipt.tidx_key.as_deref() {
         assert!(
             store.exists(tk).unwrap(),
-            "TRA-20: VACUUM deleted in-flight uploaded tidx '{tk}'!"
+            "VACUUM deleted in-flight uploaded tidx '{tk}'!"
         );
     }
 
@@ -1081,7 +1081,7 @@ fn stateless_s3_vacuum_never_deletes_in_flight_uploaded_segment() {
     let all = fresh_reader.read_all_spans(None, None).unwrap();
     assert!(
         all.iter().any(|s| s.span_id == target_sid),
-        "TRA-20: fresh reader missing acked span!"
+        "fresh reader missing acked span!"
     );
 
     // Short concurrent soak: 2 writer threads + continuous SQL VACUUM -> zero 404s, 100% acked spans present!
@@ -1107,7 +1107,7 @@ fn stateless_s3_vacuum_never_deletes_in_flight_uploaded_segment() {
                     ..Span::default()
                 };
                 w.ingest_sync(vec![sp])
-                    .expect("TRA-20 soak ingest_sync must not fail under concurrent VACUUM");
+                    .expect("soak ingest_sync must not fail under concurrent VACUUM");
                 ak.lock().unwrap().insert(sid);
             }
         }));
@@ -1149,7 +1149,7 @@ fn stateless_s3_vacuum_never_deletes_in_flight_uploaded_segment() {
     for sid in acked.lock().unwrap().iter() {
         assert!(
             final_ids.contains(sid),
-            "TRA-20 soak lost acked span {sid:?}"
+            "soak lost acked span {sid:?}"
         );
     }
 }
@@ -1174,7 +1174,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 
 #[test]
 fn ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
-    let g = DirGuard(temp_dir("tra22"));
+    let g = DirGuard(temp_dir("tdb"));
 
     // --- Acceptance Check (a): 1,000 admin vectors (tenant "a") + 20 span vectors owned by "u1" ---
     let base_dir = g.0.join("base_a");
@@ -1285,14 +1285,14 @@ fn ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
         let sum = db
             .ivf_vector_summary()
             .unwrap()
-            .unwrap_or_else(|| panic!("TRA-22 ({op}): ivf_vector_summary() became None!"));
+            .unwrap_or_else(|| panic!("({op}): ivf_vector_summary() became None!"));
         assert!(
             copy_dir.join("indexes").join("vectors.tivf").exists(),
-            "TRA-22 ({op}): vectors.tivf was deleted!"
+            "({op}): vectors.tivf was deleted!"
         );
         assert_eq!(
             sum.total_vectors, expected_total,
-            "TRA-22 ({op}): expected {expected_total} vectors, got {}",
+            "({op}): expected {expected_total} vectors, got {}",
             sum.total_vectors
         );
 
@@ -1302,7 +1302,7 @@ fn ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
         assert_eq!(
             hits.first().map(|h| (h.trace_id, h.span_id)),
             Some((sample_admin.trace_id, sample_admin.span_id)),
-            "TRA-22 ({op}): admin vector missing from search_vector_ivf!"
+            "({op}): admin vector missing from search_vector_ivf!"
         );
 
         if deleted_u1_all {
@@ -1311,7 +1311,7 @@ fn ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
                 .unwrap();
             assert!(
                 u1_hits.iter().all(|h| !u1_span_ids.contains(&h.span_id)),
-                "TRA-22 ({op}): deleted u1 vector leaked back!"
+                "({op}): deleted u1 vector leaked back!"
             );
         } else if deleted_trace_only {
             let (u1_hits, _) = db
@@ -1319,7 +1319,7 @@ fn ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
                 .unwrap();
             assert!(
                 u1_hits.iter().all(|h| h.trace_id != u1_trace),
-                "TRA-22 ({op}): purged u1_trace vector leaked back!"
+                "({op}): purged u1_trace vector leaked back!"
             );
         }
     }
@@ -1403,7 +1403,7 @@ fn ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
         let after_del = db
             .ivf_vector_summary()
             .unwrap()
-            .expect("TRA-22 (60k live): vectors.tivf MUST NOT be deleted above 50k!");
+            .expect("(60k live): vectors.tivf MUST NOT be deleted above 50k!");
         assert_eq!(after_del.total_vectors, 59_990);
         let (hits, _) = db.search_vector_ivf(&u2_probe_vec, 10, 0, None).unwrap();
         assert!(hits.iter().all(|h| !u2_ids.contains(&h.span_id)));
@@ -1430,15 +1430,15 @@ fn ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
         let after_restore = db
             .ivf_vector_summary()
             .unwrap()
-            .expect("TRA-22 (60k restored .tivf reopen): vectors.tivf MUST NOT be deleted!");
+            .expect("(60k restored .tivf reopen): vectors.tivf MUST NOT be deleted!");
         assert_eq!(
             after_restore.total_vectors, 59_990,
-            "TRA-22 (60k restored .tivf reopen): the reopen must compact the u2 vectors out"
+            "(60k restored .tivf reopen): the reopen must compact the u2 vectors out"
         );
         let (hits, _) = db.search_vector_ivf(&u2_probe_vec, 10, 0, None).unwrap();
         assert!(
             hits.iter().all(|h| !u2_ids.contains(&h.span_id)),
-            "TRA-22 (60k restored .tivf reopen): deleted u2 vector served from the restored index"
+            "(60k restored .tivf reopen): deleted u2 vector served from the restored index"
         );
     }
 
@@ -1450,7 +1450,7 @@ fn ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
         let after_reopen = db
             .ivf_vector_summary()
             .unwrap()
-            .expect("TRA-22 (60k gdpr_replayed reopen): vectors.tivf MUST NOT be deleted!");
+            .expect("(60k gdpr_replayed reopen): vectors.tivf MUST NOT be deleted!");
         assert_eq!(after_reopen.total_vectors, 59_990);
         let (hits, _) = db.search_vector_ivf(&u2_probe_vec, 10, 0, None).unwrap();
         assert!(hits.iter().all(|h| !u2_ids.contains(&h.span_id)));
@@ -1468,10 +1468,10 @@ fn ivf_maintenance_preserves_admin_vectors_and_scales_above_50k() {
         let after_rebuild = db
             .ivf_vector_summary()
             .unwrap()
-            .expect("TRA-144 (60k direct rebuild): vectors.tivf MUST NOT be deleted above 50k!");
+            .expect("(60k direct rebuild): vectors.tivf MUST NOT be deleted above 50k!");
         assert!(
             dir_60k.join("indexes").join("vectors.tivf").exists(),
-            "TRA-144 (60k direct rebuild): vectors.tivf file was deleted!"
+            "(60k direct rebuild): vectors.tivf file was deleted!"
         );
         assert!(after_rebuild.total_vectors > 50_000);
         assert_eq!(after_rebuild.total_vectors, 59_990);

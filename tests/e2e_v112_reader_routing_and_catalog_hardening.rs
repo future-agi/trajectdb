@@ -1,4 +1,4 @@
-//! Comprehensive Hardening Track-2 Adversarial Regression Suite (v1.12.0).
+//! Comprehensive Hardening Track-2 Regression Suite (v1.12.0).
 //!
 //! Verifies permanent fixes for EVERY Track-2 Hardening finding:
 //! - Read-only guard on `DictionaryStore` (`set_read_only(true)` blocks all mutations)
@@ -24,7 +24,7 @@
 //!   integrity failure, 409 on drift with `?strict=true`)
 //! - Graceful Multi-Raft leadership transfer catch-up + deadline enforcement +
 //!   `stop()` draining `apply_committed()` before clearing groups
-//! - Reader DNS SSRF IP filter (`is_allowed_reader_dns_ip`), sustained empty DNS
+//! - Reader DNS destination-host validation IP filter (`is_allowed_reader_dns_ip`), sustained empty DNS
 //!   pool clearing, & `ReadRoutingPolicy::{ReadersOnly,WritersOnly}` header guards
 //! - `prune_manifests()` protecting `custom_tables/_latest` target manifest
 
@@ -79,7 +79,7 @@ static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "trajectdb_rt2_t2_{tag}_{}_{n}",
+        "trajectdb_sec_t2_{tag}_{}_{n}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&p);
@@ -1536,7 +1536,7 @@ fn cold_reader_routes_logical_groups_not_pod_ordinals() {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// a reader reply the coordinator discards (here one whose `X-TrajectDB-Served-Shard`
+/// A reader reply the coordinator discards (here one whose `X-TrajectDB-Served-Shard`
 /// names another shard) must give its bytes back to the shared fan-in budget before the writer
 /// fallback. The two discarded replies together fill the 1 MiB cap but for 8 bytes, so if their
 /// bytes stayed reserved the writer replies would push the query over the cap and it would fail
@@ -1623,7 +1623,7 @@ fn discarded_reader_replies_release_fanin_bytes_before_writer_fallback() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// a reader that fails in the middle of its body must give back the fan-in bytes the
+/// A reader that fails in the middle of its body must give back the fan-in bytes the
 /// coordinator reserved for that body. The mock reader declares a `Content-Length` just under
 /// half the 1 MiB cap, sends 16 bytes and closes. If the two partial reservations stayed
 /// charged, the writer replies would push the query over the cap and it would fail with 413
@@ -1930,7 +1930,7 @@ fn reader_target_shard_trace_header_and_policy_guards() {
     );
     coord_ro.stop();
 
-    // 4. WritersOnly + `X-TrajectDB-Read-Preference: readers` MUST NOT cause 503 DoS!
+    // 4. WritersOnly + `X-TrajectDB-Read-Preference: readers` MUST NOT cause 503 resource-limit!
     let cfg_wo = CoordinatorConfig::new("127.0.0.1:0")
         .with_read_routing_policy(ReadRoutingPolicy::WritersOnly);
     let coord_wo = spawn_coordinator_with_config(ring.clone(), cfg_wo).unwrap();
@@ -1961,8 +1961,8 @@ fn reader_target_shard_trace_header_and_policy_guards() {
 
 #[test]
 fn multiraft_auth_timeout_now_and_graceful_drain() {
-    let dir = unique_temp_dir("multiraft_rt2");
-    let token = "rt2_super_secret_raft_peer_token_99";
+    let dir = unique_temp_dir("multiraft_sec");
+    let token = "sec_super_secret_raft_peer_token_99";
 
     let mut nodes = Vec::new();
     for nid in 1..=3u64 {
@@ -2267,7 +2267,7 @@ fn tls_sni_preserved_for_ip_reader_endpoints() {
     //    `trajectdb-readers.prod.svc.cluster.local` (NO 127.0.0.1 IP SAN!).
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.distinguished_name.push(DnType::CommonName, "RT2 Test CA");
+    ca_params.distinguished_name.push(DnType::CommonName, "Test Raft CA");
     let ca_key = KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
 
@@ -2438,7 +2438,7 @@ fn tls_sni_preserved_for_ip_reader_endpoints() {
 
 #[test]
 fn broadcast_dim_shuffle_join_dml_and_multiraft_rbac() {
-    let dir = unique_temp_dir("bcast_dim_rt2");
+    let dir = unique_temp_dir("bcast_dim_sec");
     let db0 = TrajectDb::open(DbConfig::new(dir.join("s0"))).unwrap();
     let db1 = TrajectDb::open(DbConfig::new(dir.join("s1"))).unwrap();
     let srv0 = spawn_server_with_config(db0.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
@@ -2628,7 +2628,7 @@ fn broadcast_dim_shuffle_join_dml_and_multiraft_rbac() {
 
     // 5. Multi-Raft RBAC guard: when Multi-Raft is active and caller has a non-admin key absent
     //    from static `api_key_policies` (so `resolve_caller_policy` returns `Ok(None)`), Coordinator
-    //    MUST NOT bypass shard HTTP RBAC via `propose_custom_rows_quorum(..., role=None)`!
+    //    MUST NOT circumvention shard HTTP RBAC via `propose_custom_rows_quorum(..., role=None)`!
     let mr_dir = unique_temp_dir("mr_rbac_guard");
     let mr_node = MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(
         1,
@@ -2838,7 +2838,7 @@ fn admin_migrations_and_doctor_fail_closed() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-// ── Reader DNS SSRF Filter & Sustained Empty DNS Clearing ──────────────────────────
+// ── Reader DNS destination-host validation Filter & Sustained Empty DNS Clearing ──────────────────────────
 
 #[test]
 fn dns_ssrf_filter_and_empty_dns_clear() {

@@ -1,4 +1,4 @@
-//! runs `benchmarks/ann/test_cohere_scorecard.py` from the Rust suite that CI already
+//! Runs `benchmarks/ann/test_cohere_scorecard.py` from the Rust suite that CI already
 //! executes (`cargo nextest run --all-targets`), so no workflow change is needed.
 //!
 //! The script fails when README.md, a docs page or a `benchmarks/ann/*.md` page publishes the

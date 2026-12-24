@@ -3,7 +3,7 @@
 //!      incl. backref copy opcodes, `3=LZ4 Frame` incl. compressed match opcodes, `4=Zstd`).
 //!   2. Real live HTTP `POST /api/v1/streaming/sources` -> `TrajectDb::spawn_stream_consumers`
 //!      (same background loop spawned by `trajectdb serve`) consuming 100 real span records from a
-//!      live TCP Kafka wire broker + SSRF fail-closed checks + crash-replay idempotency (0 lost,
+//!      live TCP Kafka wire broker + destination-host validation fail-closed checks + crash-replay idempotency (0 lost,
 //!      0 duplicates).
 //!   3. Real live HTTP `POST /api/v1/streaming/sources` -> `TrajectDb::spawn_stream_consumers`
 //!      consuming 50 real span records from a live TCP NATS JetStream server + `+ACK` strictly
@@ -383,7 +383,7 @@ fn serve_background_kafka_consumer_ingests_100_spans_and_survives_crash_replay()
     let committed = Arc::new(AtomicI64::new(-1));
     let broker_stop = Arc::new(AtomicBool::new(false));
     let (broker_addr, broker_handle) = spawn_mock_kafka_broker(
-        "tra4_spans".into(),
+        "tdb_spans".into(),
         batches,
         100,
         committed.clone(),
@@ -391,15 +391,15 @@ fn serve_background_kafka_consumer_ingests_100_spans_and_survives_crash_replay()
     );
 
     let dir = temp_dir("kafka_serve");
-    let super_key = "tra4_super_secret_key_1234567890";
+    let super_key = "tdb_super_secret_key_01234567890";
     let mut cfg = DbConfig::new(&dir);
     cfg.api_keys = vec![super_key.into()];
     let db = TrajectDb::open(cfg).unwrap();
     let http = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
 
-    // 1. SSRF fail-closed check: private broker rejected with 403 when allow_private_stream_brokers=false
+    // 1. destination-host validation fail-closed check: private broker rejected with 403 when allow_private_stream_brokers=false
     let reg_body = format!(
-        r#"{{"source_id":"k_live","tenant_id":"acme","kind":{{"type":"kafka","brokers":["{broker_addr}"],"topic":"tra4_spans","partitions":[0],"consumer_group":"tdb-cg"}}}}"#
+        r#"{{"source_id":"k_live","tenant_id":"acme","kind":{{"type":"kafka","brokers":["{broker_addr}"],"topic":"tdb_spans","partitions":[0],"consumer_group":"tdb-cg"}}}}"#
     );
     let (st_blocked, _) = http_post_json(&http.addr, "/api/v1/streaming/sources", super_key, &reg_body);
     assert_eq!(st_blocked, 403, "private broker must be rejected without --allow-private-stream-brokers");
@@ -459,7 +459,7 @@ fn serve_background_kafka_consumer_ingests_100_spans_and_survives_crash_replay()
         payload_format: trajectdb::streaming::kafka_nats::PayloadFormat::Auto,
         kind: trajectdb::streaming::kafka_nats::StreamSourceKind::Kafka {
             brokers: vec![broker_addr],
-            topic: "tra4_spans".into(),
+            topic: "tdb_spans".into(),
             partitions: vec![0],
             consumer_group: "tdb-cg".into(),
             sasl_plain: None,
@@ -596,7 +596,7 @@ fn serve_background_nats_consumer_ingests_50_spans_and_acks_after_durable_wal() 
     });
 
     let dir = temp_dir("nats_serve");
-    let super_key = "tra4_nats_super_key_1234567890";
+    let super_key = "tdb_nats_super_secret_1234567890";
     let mut cfg = DbConfig::new(&dir);
     cfg.api_keys = vec![super_key.into()];
     let db = TrajectDb::open(cfg).unwrap();

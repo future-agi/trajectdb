@@ -26,7 +26,7 @@ impl TempDirGuard {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra20_old_{prefix}_{}_{}",
+            "trajectdb_old_{prefix}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -93,7 +93,7 @@ impl ObjectStore for BlockingCasStoreOldCompat {
 #[test]
 fn old_compat_vacuum_during_cas_must_not_delete_in_flight_segment() {
     let dir = TempDirGuard::new("det_race");
-    let prefix = "tra20/old_compat";
+    let prefix = "tdb/old_compat";
     let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let reached = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
@@ -142,12 +142,12 @@ fn old_compat_vacuum_during_cas_must_not_delete_in_flight_segment() {
     let seg_key = receipt.segment_key.expect("segment_key");
     assert!(
         backing.exists(&seg_key).unwrap(),
-        "TRA-20: SQL VACUUM deleted in-flight uploaded segment '{seg_key}'!"
+        "SQL VACUUM deleted in-flight uploaded segment '{seg_key}'!"
     );
     if let Some(ref tk) = receipt.tidx_key {
         assert!(
             backing.exists(tk).unwrap(),
-            "TRA-20: SQL VACUUM deleted in-flight uploaded tidx '{tk}'!"
+            "SQL VACUUM deleted in-flight uploaded tidx '{tk}'!"
         );
     }
 

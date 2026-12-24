@@ -59,7 +59,7 @@ fn spawn_coord_with_health(
 
 #[test]
 fn static_cluster_route_parity_and_end_to_end() {
-    let dir = make_temp_dir("tra334_static");
+    let dir = make_temp_dir("tdb_static");
     let (_s0, a0) = spawn_shard(&dir, "s0");
     let (_s1, a1) = spawn_shard(&dir, "s1");
     let health1 = format!("127.0.0.1:{}", free_port());
@@ -102,7 +102,7 @@ fn static_cluster_route_parity_and_end_to_end() {
     }
 
     // 3. Blobs, lossless image, media asset round-trip from both coordinators.
-    let raw_blob = b"hello-fastcdc-blob-tra334";
+    let raw_blob = b"hello-fastcdc-blob-tdb";
     let blob_req = format!(r#"{{"data_b64":"{}"}}"#, b64_encode(raw_blob));
     let (st, resp) = http_request(&coord1, "POST", "/api/v1/blobs", &blob_req);
     assert!((200..300).contains(&st), "POST /api/v1/blobs: {st} {resp}");
@@ -183,7 +183,7 @@ fn static_cluster_route_parity_and_end_to_end() {
     }
 
     // 4. Media track create + 2 chunk appends + slice.
-    let track_req = r#"{"trace_id":"0123456789abcdef0123456789abcdef","track_id":"trk_tra334","modality":"audio","codec":"pcm16","sample_rate_hz":16000}"#;
+    let track_req = r#"{"trace_id":"0123456789abcdef0123456789abcdef","track_id":"trk_tdb","modality":"audio","codec":"pcm16","sample_rate_hz":16000}"#;
     let (st, resp) = http_request(&coord1, "POST", "/api/v1/media/tracks", track_req);
     assert!((200..300).contains(&st), "POST track: {st} {resp}");
     for (idx, (s, e)) in [(0, 100), (100, 200)].iter().enumerate() {
@@ -194,7 +194,7 @@ fn static_cluster_route_parity_and_end_to_end() {
         let (st, resp) = http_request(
             &coord1,
             "POST",
-            "/api/v1/media/tracks/trk_tra334/chunks",
+            "/api/v1/media/tracks/trk_tdb/chunks",
             &chunk_req,
         );
         assert!((200..300).contains(&st), "POST chunk {idx}: {st} {resp}");
@@ -202,7 +202,7 @@ fn static_cluster_route_parity_and_end_to_end() {
     let (st, slice_resp) = http_request(
         &coord1,
         "GET",
-        "/api/v1/media/tracks/trk_tra334/slice?start_ms=0&end_ms=500&format=json",
+        "/api/v1/media/tracks/trk_tdb/slice?start_ms=0&end_ms=500&format=json",
         "",
     );
     assert_eq!(st, 200, "GET slice: {slice_resp}");
@@ -219,17 +219,17 @@ fn static_cluster_route_parity_and_end_to_end() {
         &coord1,
         "POST",
         "/api/v1/query",
-        r#"{"query":"CREATE DICTIONARY tra334_dict (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())"}"#,
+        r#"{"query":"CREATE DICTIONARY tdb_dict (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())"}"#,
     );
     assert_eq!(st, 200, "CREATE DICTIONARY: {resp}");
     let dict_req = r#"{"rows":[{"key":"k_alpha","value":"v_alpha"},{"key":"k_beta","value":"v_beta"}]}"#;
-    let (st, resp) = http_request(&coord1, "POST", "/api/v1/dictionaries/tra334_dict/rows", dict_req);
+    let (st, resp) = http_request(&coord1, "POST", "/api/v1/dictionaries/tdb_dict/rows", dict_req);
     assert!((200..300).contains(&st), "POST dict rows: {st} {resp}");
     let (st, resp) = http_request(
         &coord1,
         "POST",
         "/api/v1/query",
-        r#"{"query":"SELECT dictGet('tra334_dict', 'value', 'k_alpha') AS a, dictGet('tra334_dict', 'value', 'k_beta') AS b"}"#,
+        r#"{"query":"SELECT dictGet('tdb_dict', 'value', 'k_alpha') AS a, dictGet('tdb_dict', 'value', 'k_beta') AS b"}"#,
     );
     assert_eq!(st, 200, "dictGet query: {resp}");
     assert_eq!(
@@ -242,14 +242,14 @@ fn static_cluster_route_parity_and_end_to_end() {
         &coord1,
         "POST",
         "/api/v1/datasets",
-        r#"{"name":"ds_tra334","trace_ids":["0123456789abcdef0123456789abcdef"]}"#,
+        r#"{"name":"ds_tdb","trace_ids":["0123456789abcdef0123456789abcdef"]}"#,
     );
     assert!((200..300).contains(&st), "POST /api/v1/datasets: {st} {resp}");
-    let (st, resp) = http_request(&coord1, "GET", "/api/v1/datasets/ds_tra334", "");
-    assert_eq!(st, 200, "GET /api/v1/datasets/ds_tra334: {resp}");
-    assert!(resp.contains("ds_tra334"), "missing dataset name: {resp}");
-    let (st, resp) = http_request(&coord1, "GET", "/api/v1/datasets/ds_tra334?user=alice", "");
-    assert_eq!(st, 200, "GET /api/v1/datasets/ds_tra334?user=alice failed: {resp}");
+    let (st, resp) = http_request(&coord1, "GET", "/api/v1/datasets/ds_tdb", "");
+    assert_eq!(st, 200, "GET /api/v1/datasets/ds_tdb: {resp}");
+    assert!(resp.contains("ds_tdb"), "missing dataset name: {resp}");
+    let (st, resp) = http_request(&coord1, "GET", "/api/v1/datasets/ds_tdb?user=alice", "");
+    assert_eq!(st, 200, "GET /api/v1/datasets/ds_tdb?user=alice failed: {resp}");
 
     let (st, resp) = http_request(
         &coord1,
@@ -311,7 +311,7 @@ fn static_cluster_route_parity_and_end_to_end() {
 
 #[test]
 fn multiraft_cluster_replicates_new_routes_to_all_replicas() {
-    let dir = make_temp_dir("tra334_mr");
+    let dir = make_temp_dir("tdb_mr");
     let http0 = format!("127.0.0.1:{}", free_port());
     let http1 = format!("127.0.0.1:{}", free_port());
     let raft0 = format!("127.0.0.1:{}", free_port());
@@ -395,7 +395,7 @@ fn multiraft_cluster_replicates_new_routes_to_all_replicas() {
     // Retry briefly until Raft leader is elected for shard 0.
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut blob_hash = String::new();
-    let blob_req = format!(r#"{{"data_b64":"{}"}}"#, b64_encode(b"mr-blob-tra334"));
+    let blob_req = format!(r#"{{"data_b64":"{}"}}"#, b64_encode(b"mr-blob-tdb"));
     while std::time::Instant::now() < deadline {
         let (st, resp) = http_request(&coord_addr, "POST", "/api/v1/blobs", &blob_req);
         if (200..300).contains(&st) {
@@ -441,7 +441,7 @@ fn multiraft_cluster_replicates_new_routes_to_all_replicas() {
         &coord_addr,
         "POST",
         "/api/v1/media/tracks",
-        r#"{"trace_id":"0123456789abcdef0123456789abcdef","track_id":"trk_mr_tra334","modality":"audio","codec":"pcm16","sample_rate_hz":16000}"#,
+        r#"{"trace_id":"0123456789abcdef0123456789abcdef","track_id":"trk_mr_tdb","modality":"audio","codec":"pcm16","sample_rate_hz":16000}"#,
     );
     assert!((200..300).contains(&st), "MR POST track: {st} {resp}");
     for (idx, (s, e)) in [(0, 100), (100, 200)].iter().enumerate() {
@@ -452,7 +452,7 @@ fn multiraft_cluster_replicates_new_routes_to_all_replicas() {
         let (st, resp) = http_request(
             &coord_addr,
             "POST",
-            "/api/v1/media/tracks/trk_mr_tra334/chunks",
+            "/api/v1/media/tracks/trk_mr_tdb/chunks",
             &chunk_req,
         );
         assert!((200..300).contains(&st), "MR POST chunk {idx}: {st} {resp}");
@@ -479,13 +479,13 @@ fn multiraft_cluster_replicates_new_routes_to_all_replicas() {
         &coord_addr,
         "POST",
         "/api/v1/query",
-        r#"{"query":"CREATE DICTIONARY tra334_mr_dict (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())"}"#,
+        r#"{"query":"CREATE DICTIONARY tdb_mr_dict (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())"}"#,
     );
     assert_eq!(st, 200, "MR CREATE DICTIONARY: {resp}");
     let (st, resp) = http_request(
         &coord_addr,
         "POST",
-        "/api/v1/dictionaries/tra334_mr_dict/rows",
+        "/api/v1/dictionaries/tdb_mr_dict/rows",
         r#"{"rows":[{"key":"k_alpha","value":"v_alpha"},{"key":"k_beta","value":"v_beta"}]}"#,
     );
     assert!((200..300).contains(&st), "MR POST dict rows: {st} {resp}");
@@ -493,11 +493,11 @@ fn multiraft_cluster_replicates_new_routes_to_all_replicas() {
         &coord_addr,
         "POST",
         "/api/v1/robotics/plans",
-        r#"{"trace_id":"0123456789abcdef0123456789abcdef","plan_id":"plan_mr_tra334","steps":["pick","place"]}"#,
+        r#"{"trace_id":"0123456789abcdef0123456789abcdef","plan_id":"plan_mr_tdb","steps":["pick","place"]}"#,
     );
     assert!((200..300).contains(&st), "MR POST /api/v1/robotics/plans: {st} {resp}");
-    let dict_sql = r#"{"query":"SELECT dictGet('tra334_mr_dict', 'value', 'k_alpha') AS a, dictGet('tra334_mr_dict', 'value', 'k_beta') AS b"}"#;
-    let plan_sql = r#"{"query":"SELECT count() AS c FROM plans WHERE plan_id = 'plan_mr_tra334'"}"#;
+    let dict_sql = r#"{"query":"SELECT dictGet('tdb_mr_dict', 'value', 'k_alpha') AS a, dictGet('tdb_mr_dict', 'value', 'k_beta') AS b"}"#;
+    let plan_sql = r#"{"query":"SELECT count() AS c FROM plans WHERE plan_id = 'plan_mr_tdb'"}"#;
     let want_dict = vec![vec!["v_alpha".to_string(), "v_beta".to_string()]];
     let want_plan = vec![vec!["1".to_string()]];
 
@@ -522,7 +522,7 @@ fn multiraft_cluster_replicates_new_routes_to_all_replicas() {
             std::thread::sleep(Duration::from_millis(25));
         };
         assert_eq!(st_b, 200, "replica {rep_addr} missing blob");
-        assert_eq!(bytes_b, b"mr-blob-tra334");
+        assert_eq!(bytes_b, b"mr-blob-tdb");
         assert_eq!(st_d, 200, "replica {rep_addr} missing dataset: {body_d}");
         assert!(body_d.contains("mr_ds"), "replica {rep_addr} returned wrong dataset: {body_d}");
 
@@ -534,7 +534,7 @@ fn multiraft_cluster_replicates_new_routes_to_all_replicas() {
             let (st_s, body_s) = http_request(
                 rep_addr,
                 "GET",
-                "/api/v1/media/tracks/trk_mr_tra334/slice?start_ms=0&end_ms=500&format=json",
+                "/api/v1/media/tracks/trk_mr_tdb/slice?start_ms=0&end_ms=500&format=json",
                 "",
             );
             let slice_chunks = if st_s == 200 {
@@ -609,7 +609,7 @@ fn media_track_count(addr: &str) -> usize {
 /// shard that owns the dataset name, so GET by name sees the promoted version.
 #[test]
 fn list_reads_gather_all_shards_and_promote_follows_dataset_name() {
-    let dir = make_temp_dir("tra334_lists");
+    let dir = make_temp_dir("tdb_lists");
     let (_s0, a0) = spawn_shard(&dir, "s0");
     let (_s1, a1) = spawn_shard(&dir, "s1");
     let health = format!("127.0.0.1:{}", free_port());
@@ -647,7 +647,7 @@ fn list_reads_gather_all_shards_and_promote_follows_dataset_name() {
         .enumerate()
         .map(|(k, tid)| {
             format!(
-                r#"{{"trace_id":"{tid}","span_id":"{:016x}","name":"tra334_promote_{k}","kind":"llm"}}"#,
+                r#"{{"trace_id":"{tid}","span_id":"{:016x}","name":"tdb_promote_{k}","kind":"llm"}}"#,
                 0x3340 + k
             )
         })
@@ -972,7 +972,7 @@ fn every_documented_route_is_served_or_refused_with_a_reason() {
         );
     }
 
-    let dir = make_temp_dir("tra334_docs_walk");
+    let dir = make_temp_dir("tdb_docs_walk");
     let (_s0, a0) = spawn_shard(&dir, "s0");
     let (_s1, a1) = spawn_shard(&dir, "s1");
     let health = format!("127.0.0.1:{}", free_port());

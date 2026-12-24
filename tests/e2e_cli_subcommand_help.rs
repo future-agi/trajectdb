@@ -7,7 +7,7 @@ use trajectdb::SpanId;
 
 #[test]
 fn subcommand_help_prints_usage_without_side_effects() {
-    let dir = std::env::temp_dir().join(format!("ome2264-{}", SpanId::new_random().to_hex()));
+    let dir = std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()));
     fs::create_dir(&dir).unwrap();
     let cases: &[(&str, &str)] = &[
         ("raft", "trajectdb raft"),

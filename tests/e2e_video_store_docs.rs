@@ -1,4 +1,4 @@
-//! the robotics guide must say that the video GOP store keeps raw streams in
+//! The robotics guide must say that the video GOP store keeps raw streams in
 //! process memory, reloads every `.vgop` file in full at open, and enforces the ingest
 //! caps that the engine defines. The figures are pinned to the engine constants so a
 //! cap change cannot silently leave the guide stale. The synthetic slice benchmark must

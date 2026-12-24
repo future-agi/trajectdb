@@ -75,7 +75,7 @@ fn assert_running_total_matches_groups(cat: &MaterializedViewCatalog, mv_name: &
 
 #[test]
 fn running_total_exact_across_lww_tombstones_flush_reopen_and_import() {
-    let dir = TempDirGuard::new("tdb_tra288_total");
+    let dir = TempDirGuard::new("tdb_total");
     let mv_name = "per_session";
     let def = MaterializedViewDef::new(
         mv_name,
@@ -138,7 +138,7 @@ fn running_total_exact_across_lww_tombstones_flush_reopen_and_import() {
         exported = cat.export_state_bytes().expect("export");
     }
 
-    let dir2 = TempDirGuard::new("tdb_tra288_import");
+    let dir2 = TempDirGuard::new("tdb_import");
     let cat2 = MaterializedViewCatalog::open(&dir2.0).expect("open cat2");
     cat2.import_state_bytes(&exported).expect("import");
     assert_running_total_matches_groups(&cat2, mv_name, 1_501);
@@ -146,7 +146,7 @@ fn running_total_exact_across_lww_tombstones_flush_reopen_and_import() {
 
 #[test]
 fn mv_rewrite_positive_controls_and_o1_candidate_check() {
-    let dir = TempDirGuard::new("tdb_tra288_e2e");
+    let dir = TempDirGuard::new("tdb_e2e");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
 
     db.query(
@@ -227,7 +227,7 @@ fn mv_rewrite_positive_controls_and_o1_candidate_check() {
     assert_eq!(qr_after.rows[0][0], JsonValue::String("s-0002".into()));
 
     // No-MV control: same spans, same rows, no rewrite.
-    let dir_nomv = TempDirGuard::new("tdb_tra288_nomv");
+    let dir_nomv = TempDirGuard::new("tdb_nomv");
     let db_nomv = TrajectDb::open(DbConfig::new(&dir_nomv.0)).expect("open no-mv db");
     let spans_nomv: Vec<Span> = (1..=501u64)
         .map(|i| make_span(i, 0, false, &format!("s-{i:04}")))
@@ -251,7 +251,7 @@ fn mv_rewrite_positive_controls_and_o1_candidate_check() {
 /// MV read lock BEFORE any group is copied, so the failed probe costs O(1), not O(groups).
 #[test]
 fn retracted_non_retractable_mv_rejected_before_copying_groups() {
-    let dir = TempDirGuard::new("tdb_tra288_retracted");
+    let dir = TempDirGuard::new("tdb_retracted");
     let mv_name = "per_session_max";
     let def = MaterializedViewDef::new(
         mv_name,
@@ -363,7 +363,7 @@ fn probe_project_mv(
 /// reload, export/import and the tombstone that removes the group.
 #[test]
 fn empty_project_group_rejected_before_copy_across_reopen_import_and_tombstone() {
-    let dir = TempDirGuard::new("tdb_tra288_empty_project");
+    let dir = TempDirGuard::new("tdb_empty_project");
     let mv_name = "per_project";
     let def = MaterializedViewDef::new(
         mv_name,
@@ -438,7 +438,7 @@ fn empty_project_group_rejected_before_copy_across_reopen_import_and_tombstone()
         assert_eq!(probe_project_mv(&cat, mv_name, 20, None, true, true), (true, 4, 4));
     }
 
-    let dir2 = TempDirGuard::new("tdb_tra288_empty_project_import");
+    let dir2 = TempDirGuard::new("tdb_empty_project_import");
     let cat2 = MaterializedViewCatalog::open(&dir2.0).expect("open cat2");
     cat2.import_state_bytes(&exported).expect("import");
     assert_eq!(probe_project_mv(&cat2, mv_name, 21, None, true, true), (false, 0, 0));
@@ -449,7 +449,7 @@ fn empty_project_group_rejected_before_copy_across_reopen_import_and_tombstone()
 /// falls back without copying any MV group, while a query on another MV key still uses the MV.
 #[test]
 fn db_query_project_id_on_empty_project_mv_copies_no_groups() {
-    let dir = TempDirGuard::new("tdb_tra288_db_empty_project");
+    let dir = TempDirGuard::new("tdb_db_empty_project");
     let mut cfg = DbConfig::new(&dir.0);
     cfg.enable_query_cache = false;
     let db = TrajectDb::open(cfg).expect("open db");
@@ -524,7 +524,7 @@ fn db_query_project_id_on_empty_project_mv_copies_no_groups() {
 /// view still uses it.
 #[test]
 fn rls_role_never_reaches_mv_group_copy() {
-    let dir = TempDirGuard::new("tdb_tra288_rls_role");
+    let dir = TempDirGuard::new("tdb_rls_role");
     let mut cfg = DbConfig::new(&dir.0);
     cfg.enable_query_cache = false;
     let db = TrajectDb::open(cfg).expect("open db");
@@ -597,7 +597,7 @@ fn rls_role_never_reaches_mv_group_copy() {
 /// read-time LWW dedup stays off (with it on, the executor never tries the rewrite).
 #[test]
 fn db_query_max_on_retracted_mv_copies_no_groups() {
-    let dir = TempDirGuard::new("tdb_tra288_db_retracted");
+    let dir = TempDirGuard::new("tdb_db_retracted");
     let mut cfg = DbConfig::new(&dir.0);
     cfg.enable_query_cache = false;
     let db = TrajectDb::open(cfg).expect("open db");

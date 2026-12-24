@@ -1,4 +1,4 @@
-//! exact main-WAL point-in-time recovery and replay of logged span deletions.
+//! Exact main-WAL point-in-time recovery and replay of logged span deletions.
 //!
 //! Covers the continuous WAL prefix that full replay requires (and the `pitr_base` fallback
 //! for later targets once the archive prunes), target safety and staged publication, key

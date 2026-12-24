@@ -57,7 +57,7 @@ fn make_span(idx: u64, model: &str, team: &str, start_ns: u64) -> Span {
 
 #[test]
 fn custom_table_mv_datetime_strings_bucket_correctly() {
-    let dir = TempDirGuard::new("tdb_tra277");
+    let dir = TempDirGuard::new("tdb_tdb");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
 
     db.query("CREATE TABLE events (ts DateTime, kind String) ENGINE=MergeTree ORDER BY ts")
@@ -219,7 +219,7 @@ fn custom_table_mv_datetime_strings_bucket_correctly() {
 
 #[test]
 fn clickhouse_http_jsoneachrow_buckets_by_real_hour() {
-    let dir = TempDirGuard::new("tdb_tra277_http");
+    let dir = TempDirGuard::new("tdb_http");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
 
     db.query("CREATE TABLE events (ts DateTime, kind String) ENGINE=MergeTree ORDER BY ts")

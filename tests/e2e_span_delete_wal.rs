@@ -32,7 +32,7 @@ use trajectdb::storage::wal::{
 use trajectdb::{DbConfig, QueryResult, Result, TrajectDb};
 
 fn test_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("trajectdb_tra60_wal_{}", SpanId::new_random().to_hex()))
+    std::env::temp_dir().join(format!("trajectdb_wal_{}", SpanId::new_random().to_hex()))
 }
 
 fn span(name: &str, user: &str) -> Span {

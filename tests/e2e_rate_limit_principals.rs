@@ -27,7 +27,7 @@ impl Drop for TempDirGuard {
 
 fn make_temp_dir(tag: &str) -> TempDirGuard {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra222_{}_{}",
+        "trajectdb_e2e_{}_{}",
         tag,
         trajectdb::model::ids::SpanId::new_random().to_hex()
     ));
@@ -140,10 +140,10 @@ fn test_rate_limiter_keys_all_auth_forms_and_oidc() {
     let addr = http.addr.clone();
 
     // Configure OIDC for checks 2 & 3
-    let hs_secret = "tra222-hs256-secret-32-bytes-ok!";
+    let hs_secret = "tdb-hs256-secret-32-bytes-ok!";
     let oidc_payload = format!(
         r#"{{
-            "issuer": "https://issuer.tra222.local",
+            "issuer": "https://issuer.tdb.local",
             "audience": "trajectdb",
             "clock_skew_secs": 30,
             "allowed_algs": ["HS256"],
@@ -223,9 +223,9 @@ fn test_rate_limiter_keys_all_auth_forms_and_oidc() {
     );
 
     // 2. OIDC: two valid JWTs with different `sub`
-    let jwt_alice_1 = mint_hs256("https://issuer.tra222.local", "trajectdb", hs_secret.as_bytes(), "alice", 0);
-    let jwt_alice_2 = mint_hs256("https://issuer.tra222.local", "trajectdb", hs_secret.as_bytes(), "alice", 10);
-    let jwt_bob = mint_hs256("https://issuer.tra222.local", "trajectdb", hs_secret.as_bytes(), "bob", 0);
+    let jwt_alice_1 = mint_hs256("https://issuer.tdb.local", "trajectdb", hs_secret.as_bytes(), "alice", 0);
+    let jwt_alice_2 = mint_hs256("https://issuer.tdb.local", "trajectdb", hs_secret.as_bytes(), "alice", 10);
+    let jwt_bob = mint_hs256("https://issuer.tdb.local", "trajectdb", hs_secret.as_bytes(), "bob", 0);
     let auth_a1 = format!("Bearer {jwt_alice_1}");
     let auth_a2 = format!("Bearer {jwt_alice_2}");
     let auth_b = format!("Bearer {jwt_bob}");
@@ -280,7 +280,7 @@ fn test_rate_limiter_keys_all_auth_forms_and_oidc() {
     assert_ne!(http_status(&addr, "POST", "/", &[("X-API-Key", "key-pos-b")], b"SELECT 1"), 429);
 }
 
-/// the handler treats `GET /?%71uery=...` as ClickHouse SQL and reads `?password=` for
+/// The handler treats `GET /?%71uery=...` as ClickHouse SQL and reads `?password=` for
 /// it, so the rate limiter keys such a request on that principal, as for the plain `query=` form.
 #[test]
 fn test_rate_limiter_keys_password_for_encoded_query_name() {

@@ -29,7 +29,7 @@ use trajectdb::{DbConfig, SpanId, TrajectDb};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "trajectdb_tra100_{tag}_{}",
+        "trajectdb_e2e_{tag}_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = std::fs::remove_dir_all(&p);
@@ -93,7 +93,7 @@ fn send_post_gzip(addr: &str, path: &str, api_key: Option<&str>, body: &[u8]) ->
 fn verify_auth_before_decompression(rate_limit_rps: Option<u64>) {
     let dir = temp_dir(if rate_limit_rps.is_some() { "rl" } else { "norl" });
     let mut db_cfg = DbConfig::new(&dir);
-    db_cfg.api_keys = vec!["sk-tra100-admin".into()];
+    db_cfg.api_keys = vec!["sk-tdb-admin".into()];
     let db = TrajectDb::open(db_cfg).expect("open db");
 
     let mut http_cfg = HttpServerConfig::new("127.0.0.1:0");
@@ -126,7 +126,7 @@ fn verify_auth_before_decompression(rate_limit_rps: Option<u64>) {
     // Positive control 1: valid key + gzipped valid query returns 200 and increments counter
     let valid_gz = gzip_bytes(br#"{"query":"SELECT 42 AS answer"}"#);
     let (st_ok, body_ok) =
-        send_post_gzip(&srv.addr, "/api/v1/query", Some("sk-tra100-admin"), &valid_gz);
+        send_post_gzip(&srv.addr, "/api/v1/query", Some("sk-tdb-admin"), &valid_gz);
     assert_eq!(st_ok, 200, "valid gzipped query failed: {body_ok}");
     assert!(body_ok.contains("42"), "missing query result: {body_ok}");
     assert!(
@@ -136,7 +136,7 @@ fn verify_auth_before_decompression(rate_limit_rps: Option<u64>) {
 
     // Positive control 2: valid key + 64 MiB + 1 byte bomb returns 413
     let (st_413, body_413) =
-        send_post_gzip(&srv.addr, "/api/v1/query", Some("sk-tra100-admin"), &bomb);
+        send_post_gzip(&srv.addr, "/api/v1/query", Some("sk-tdb-admin"), &bomb);
     assert_eq!(st_413, 413, "authenticated bomb must still return 413, got {st_413}: {body_413}");
 
     srv.stop();
@@ -199,7 +199,7 @@ fn send_req(
 fn test_public_gets_drop_bodies_undecoded_and_only_get_probes_skip_limiter() {
     let dir = temp_dir("public");
     let mut db_cfg = DbConfig::new(&dir);
-    db_cfg.api_keys = vec!["sk-tra100-admin".into()];
+    db_cfg.api_keys = vec!["sk-tdb-admin".into()];
     let db = TrajectDb::open(db_cfg).expect("open db");
 
     let mut http_cfg = HttpServerConfig::new("127.0.0.1:0");
@@ -240,7 +240,7 @@ fn test_public_gets_drop_bodies_undecoded_and_only_get_probes_skip_limiter() {
         &srv.addr,
         "POST",
         "/api/v1/query",
-        Some("sk-tra100-admin"),
+        Some("sk-tdb-admin"),
         Some("gzip"),
         b"notgzip",
     );
@@ -286,12 +286,12 @@ fn test_coordinator_checks_credentials_before_decompression() {
 
     let keyed = spawn_coordinator_with_config(
         ConsistentHashRing::new(16),
-        CoordinatorConfig::new("127.0.0.1:0").with_api_keys(&["sk-tra100-coord".to_string()]),
+        CoordinatorConfig::new("127.0.0.1:0").with_api_keys(&["sk-tdb-coord".to_string()]),
     )
     .expect("spawn API-key coordinator");
     let keyed_before = keyed.body_decompression_count();
     for path in ["/api/v1/query", "/health", "/"] {
-        for key in [None, Some("sk-tra100-wrong")] {
+        for key in [None, Some("sk-tdb-wrong")] {
             for (label, body) in [("bomb", &bomb[..]), ("notgzip", notgzip)] {
                 let (st, text) = send_post_gzip(&keyed.addr, path, key, body);
                 assert_eq!(
@@ -307,7 +307,7 @@ fn test_coordinator_checks_credentials_before_decompression() {
         "the API-key coordinator must decode 0 bodies for refused requests"
     );
     let (st_413, text_413) =
-        send_post_gzip(&keyed.addr, "/api/v1/query", Some("sk-tra100-coord"), &bomb);
+        send_post_gzip(&keyed.addr, "/api/v1/query", Some("sk-tdb-coord"), &bomb);
     assert_eq!(st_413, 413, "a valid key's bomb must still be decoded and refused: {text_413}");
     assert!(
         keyed.body_decompression_count() > keyed_before,
@@ -362,10 +362,10 @@ fn test_coordinator_checks_credentials_before_decompression() {
     oidc.stop();
 }
 
-const COORD_OIDC_ISSUER: &str = "https://idp.tra100.test";
-const COORD_OIDC_AUDIENCE: &str = "trajectdb-tra100";
-const COORD_OIDC_SECRET: &str = "tra100-coordinator-hs256-test-secret-0123456789";
-const FOREIGN_OIDC_SECRET: &str = "tra100-foreign-hs256-test-secret-9876543210abcd";
+const COORD_OIDC_ISSUER: &str = "https://idp.tdb.test";
+const COORD_OIDC_AUDIENCE: &str = "trajectdb-tdb";
+const COORD_OIDC_SECRET: &str = "tdb-coordinator-hs256-test-secret-0123456789";
+const FOREIGN_OIDC_SECRET: &str = "tdb-foreign-hs256-test-secret-9876543210abcd";
 const FAR_FUTURE_EXP: i64 = 4_102_444_800;
 
 fn coord_oidc_config() -> OidcConfig {
@@ -392,7 +392,7 @@ fn mint_jwt_for_tenant(
     let mut claims = BTreeMap::from([
         ("iss".to_string(), JsonValue::String(COORD_OIDC_ISSUER.into())),
         ("aud".to_string(), JsonValue::String(audience.into())),
-        ("sub".to_string(), JsonValue::String("tra100-user".into())),
+        ("sub".to_string(), JsonValue::String("tdb-user".into())),
         ("role".to_string(), JsonValue::String(role.into())),
         ("exp".to_string(), JsonValue::Int(exp)),
     ]);
@@ -499,7 +499,7 @@ fn test_oidc_coordinator_verifies_jwt_before_decompression() {
         ("JWT-shaped garbage", "header.payload.signature".to_string()),
         // Rule change: a coordinator with no API keys cannot check a non-JWT credential, so it
         // refuses it instead of forwarding it to the shards (a shard-only API key included).
-        ("non-JWT string", "sk-tra100-shard-only-key".to_string()),
+        ("non-JWT string", "sk-tdb-shard-only-key".to_string()),
     ];
     let before = coord.body_decompression_count();
     for path in ["/api/v1/query", "/health", "/"] {
@@ -618,7 +618,7 @@ fn test_oidc_coordinator_verifies_jwt_before_decompression() {
     // Mixed mode: with API keys configured the HTTP listener accepts only those keys, so even a
     // valid JWT gets 401 there, before any decode.
     let mut mixed_cfg = CoordinatorConfig::new("127.0.0.1:0")
-        .with_api_keys(&["sk-tra100-mixed".to_string()]);
+        .with_api_keys(&["sk-tdb-mixed".to_string()]);
     mixed_cfg.workers = 4;
     mixed_cfg.oidc_enabled = true;
     mixed_cfg.oidc_verifier = Some(Arc::new(OidcVerifier::new(Some(coord_oidc_config()))));
@@ -640,7 +640,7 @@ fn test_oidc_coordinator_verifies_jwt_before_decompression() {
         "the mixed-mode coordinator must decode 0 bodies for a refused JWT"
     );
     let (st_key, text_key) =
-        send_post_gzip(&mixed.addr, "/api/v1/query", Some("sk-tra100-mixed"), &bomb);
+        send_post_gzip(&mixed.addr, "/api/v1/query", Some("sk-tdb-mixed"), &bomb);
     assert_eq!(st_key, 413, "a valid key's bomb is decoded and refused: {text_key}");
     mixed.stop();
 

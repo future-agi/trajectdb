@@ -111,7 +111,7 @@ impl ObjectStore for OtherWriter {
 
 #[test]
 fn confirmed_losses_obey_config_and_reclaim_uploads() {
-    if std::env::var_os("TRA274_CHILD").is_none() {
+    if std::env::var_os("GROUP_COMMIT_CHILD").is_none() {
         let exact = match module_path!().split_once("::") {
             Some((_, mod_path)) => {
                 format!("{mod_path}::confirmed_losses_obey_config_and_reclaim_uploads")
@@ -120,7 +120,7 @@ fn confirmed_losses_obey_config_and_reclaim_uploads() {
         };
         let result = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &exact, "--nocapture"])
-            .env("TRA274_CHILD", "yes")
+            .env("GROUP_COMMIT_CHILD", "yes")
             .env("TRAJECTDB_STATELESS_MAX_CAS_RETRIES", "4")
             .status()
             .unwrap();
@@ -167,7 +167,7 @@ fn single_caller_receives_durable_receipt() {
 
 #[test]
 fn gc_cli_and_admin_vacuum_delete_only_old_unreferenced_stateless_objects() {
-    let tmp = std::env::temp_dir().join(format!("tra274-gc-{}", SpanId::new_random().to_hex()));
+    let tmp = std::env::temp_dir().join(format!("tdb-gc-{}", SpanId::new_random().to_hex()));
     let store_dir = tmp.join("store");
     fs::create_dir_all(&store_dir).unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());

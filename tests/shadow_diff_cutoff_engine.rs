@@ -1,4 +1,4 @@
-//! with `--cutoff-ts`, `--shadow-diff` sends TrajectDB an inclusive UTC upper bound:
+//! With `--cutoff-ts`, `--shadow-diff` sends TrajectDB an inclusive UTC upper bound:
 //! `start_time <= 'YYYY-MM-DD HH:MM:SS.ffffff'` on spans and `created_at <= '...'` on scores
 //! (`tdb_cutoff_predicate_for_table` in deploy/migration/clickhouse_to_trajectdb.py, with the
 //! literal rendered by `compute_effective_cutoff_ts`). Section 6 of the cutover test in
@@ -32,7 +32,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "tdb_tra136_{tag}_{}_{ts}",
+        "tdb_e2e_{tag}_{}_{ts}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -66,7 +66,7 @@ fn span(seq: u64, label: &str, start_ns: u64, status: SpanStatus) -> Span {
 
 fn score(seq: u64, created_ns: u64) -> EvalScore {
     EvalScore {
-        score_id: format!("tra136_sc_{seq}"),
+        score_id: format!("tdb_sc_{seq}"),
         trace_id: trace_id(seq),
         span_id: None,
         name: "groundedness".into(),

@@ -31,7 +31,7 @@ impl Drop for DirGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("trajectdb_tra10_{prefix}_{pid}_{n}"));
+    let dir = std::env::temp_dir().join(format!("trajectdb_e2e_{prefix}_{pid}_{n}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -737,7 +737,7 @@ fn near_epoch_dt64_lowcard_microsecond_band_and_runtime_units() {
     flush_custom_tables_to_ctseg(&db, &g.0, &["ct_ne_dt", "ct_ne_lc"], 2);
     check_near_epoch(&db, 2, "2-seg");
 
-    // 3. Runtime-unit bogus DATE_TRUNC errors (column-driven unit, bypassing plan-time literal check):
+    // 3. Runtime-unit bogus DATE_TRUNC errors (column-driven unit, circumvention plan-time literal check):
     //    (a) fast-agg derived projection, (b) fast-agg HAVING, (c) cluster shuffle join residuals
     db.query("CREATE TABLE ct_rt (ts Int64, u String) ENGINE = MergeTree ORDER BY ts")
         .unwrap();
@@ -801,7 +801,7 @@ fn near_epoch_dt64_lowcard_microsecond_band_and_runtime_units() {
     }
 }
 
-///  (QA comment 12 Dec 09:11Z reported `{m: null}`): `DATE_TRUNC` on a `Date` column.
+/// (regression for `{m: null}`): `DATE_TRUNC` on a `Date` column.
 /// `Date` values are kept as `YYYY-MM-DD` text, so this covers the ISO-date input of
 /// `DATE_TRUNC`, which the integer-timestamp tests above never reach. 12 months of `d Date`
 /// (1st, 15th and last day of every month) must give exactly 12 first-of-month keys, never

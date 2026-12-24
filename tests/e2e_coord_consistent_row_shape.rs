@@ -48,7 +48,7 @@ fn assert_all_object_rows(doc: &JsonValue, label: &str) -> Vec<BTreeMap<String, 
 
 #[test]
 fn coordinator_returns_object_rows_for_all_plans_and_cache_hits() {
-    let dir = make_temp_dir("tra333");
+    let dir = make_temp_dir("tdb");
     let (_s0, a0) = spawn_shard(&dir, "s0");
     let (_s1, a1) = spawn_shard(&dir, "s1");
     let (_s2, a2) = spawn_shard(&dir, "s2");

@@ -87,7 +87,7 @@ fn mk_span_with_tid(tid: TraceId, user: &str, name: &str, start_ns: u64) -> Span
 
 #[test]
 fn delete_not_in_and_update_subqueries_across_all_table_engines() {
-    let tmp = TempDirGuard::new("tra181_engines");
+    let tmp = TempDirGuard::new("tdb_engines");
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
 
     // Shared keep table (MergeTree)
@@ -224,7 +224,7 @@ fn delete_not_in_and_update_subqueries_across_all_table_engines() {
 
 #[test]
 fn cold_tier_spans_delete_and_alter_delete_not_in_preserve_kept_users() {
-    let tmp = TempDirGuard::new("tra181_cold_spans");
+    let tmp = TempDirGuard::new("tdb_cold_spans");
     let data_dir = tmp.0.join("db");
     let cold_dir = tmp.0.join("cold_obj");
     fs::create_dir_all(&data_dir).unwrap();
@@ -244,7 +244,7 @@ fn cold_tier_spans_delete_and_alter_delete_not_in_preserve_kept_users() {
         let seg = store.flush_spans(&spans, 1, 4).unwrap();
         let seg_id = seg.zonemap.segment_id;
         let raw = fs::read(&seg.path).unwrap();
-        let rkey = "cold/seg_tra181.tseg".to_string();
+        let rkey = "cold/seg_tdb.tseg".to_string();
         cold_store.put(&rkey, &raw).unwrap();
         store.mark_segment_cold(seg_id, rkey, cold_store.clone()).unwrap();
     }
@@ -274,7 +274,7 @@ fn cold_tier_spans_delete_and_alter_delete_not_in_preserve_kept_users() {
 
     // Tier a fresh cold remote segment in a clean DB and run ALTER TABLE spans DELETE NOT IN
     // directly with no earlier DELETE so the remote cold-tier path is genuinely exercised!
-    let tmp2 = TempDirGuard::new("tra181_cold_alter");
+    let tmp2 = TempDirGuard::new("tdb_cold_alter");
     let data_dir2 = tmp2.0.join("db");
     let cold_dir2 = tmp2.0.join("cold_store");
     fs::create_dir_all(&cold_dir2).unwrap();
@@ -292,7 +292,7 @@ fn cold_tier_spans_delete_and_alter_delete_not_in_preserve_kept_users() {
         let seg2 = store2.flush_spans(&spans2, 1, 4).unwrap();
         let seg_id2 = seg2.zonemap.segment_id;
         let raw2 = fs::read(&seg2.path).unwrap();
-        let rkey2 = "cold/seg_tra181_alter.tseg".to_string();
+        let rkey2 = "cold/seg_tdb_alter.tseg".to_string();
         cold_store2.put(&rkey2, &raw2).unwrap();
         store2
             .mark_segment_cold(seg_id2, rkey2, cold_store2.clone())
@@ -316,7 +316,7 @@ fn cold_tier_spans_delete_and_alter_delete_not_in_preserve_kept_users() {
 
 #[test]
 fn unflushed_span_trace_id_normalization_and_merkle_dml_no_deadlock() {
-    let tmp = TempDirGuard::new("tra181_traceid_merkle");
+    let tmp = TempDirGuard::new("tdb_traceid_merkle");
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
 
     let tid_upper = TraceId::new_random();
@@ -422,7 +422,7 @@ fn unflushed_span_trace_id_normalization_and_merkle_dml_no_deadlock() {
 
 #[test]
 fn dml_subquery_3vl_null_errors_correlated_fail_closed_rbac_and_rls() {
-    let tmp = TempDirGuard::new("tra181_safety");
+    let tmp = TempDirGuard::new("tdb_safety");
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
 
     db.query("CREATE TABLE items (id Int64, val Int64) ENGINE = MergeTree ORDER BY id")
@@ -726,7 +726,7 @@ fn dml_subquery_3vl_null_errors_correlated_fail_closed_rbac_and_rls() {
 
 #[test]
 fn nested_unqualified_derived_observations_service_name_oracle_and_default() {
-    let tmp = TempDirGuard::new("tra181_hardening");
+    let tmp = TempDirGuard::new("tdb_hardening");
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
 
     // 1. Unqualified outer column two levels down MUST fail closed with InvalidArgument, 2 rows left
@@ -881,7 +881,7 @@ fn nested_unqualified_derived_observations_service_name_oracle_and_default() {
 
 #[test]
 fn json_path_and_attributes_outer_refs_fail_closed() {
-    let tmp = TempDirGuard::new("tra181_json_attr");
+    let tmp = TempDirGuard::new("tdb_json_attr");
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
 
     // 1. `ev.meta->'x'` (a JSON path on the DML target) inside a derived table is an outer
@@ -956,7 +956,7 @@ fn json_path_and_attributes_outer_refs_fail_closed() {
 /// for a custom-table target and for `spans`, not be rejected as correlated.
 #[test]
 fn traces_subquery_reading_attributes_is_not_rejected() {
-    let tmp = TempDirGuard::new("tra181_traces_attr");
+    let tmp = TempDirGuard::new("tdb_traces_attr");
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
     let mut gone = mk_span("u1", "trace_attr_gone", 1_000);
     gone.attributes
@@ -1023,7 +1023,7 @@ fn self_referencing_spans_not_in_memtable_flushed_and_reopen() {
     let kept = (0..total).filter(|i| i % 3 == 1).count();
     for sql in forms {
         for flushed in [false, true] {
-            let tmp = TempDirGuard::new("tra181_p0_self_ref");
+            let tmp = TempDirGuard::new("tdb_p0_self_ref");
             {
                 let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
                 let spans: Vec<Span> = (0..total)
@@ -1075,7 +1075,7 @@ fn self_referencing_spans_not_in_memtable_flushed_and_reopen() {
 /// without the outer reference applies.
 #[test]
 fn migration_file_correlated_dml_fails_closed() {
-    let tmp = TempDirGuard::new("tra181_migration");
+    let tmp = TempDirGuard::new("tdb_migration");
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
     let mig_dir = tmp.0.join("migrations");
     fs::create_dir_all(&mig_dir).unwrap();

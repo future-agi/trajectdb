@@ -35,7 +35,7 @@ impl<E: std::fmt::Debug> WrittenBlob for Result<String, E> {
 
 fn unique_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra43_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -65,7 +65,7 @@ fn native_set_encryption_key_on_plaintext_persistent_db_reopens_cleanly() {
         let _ = db.set_encryption_key(key);
         assert!(
             db.is_encrypted(),
-            "TRA-43: expected set_encryption_key to succeed on writable persistent DB"
+            "expected set_encryption_key to succeed on writable persistent DB"
         );
         let h_b = db.put_blob(b"canary-B-secret-after-key").written_hash();
         // Drop WITHOUT calling checkpoint()!
@@ -80,7 +80,7 @@ fn native_set_encryption_key_on_plaintext_persistent_db_reopens_cleanly() {
 
     // Encrypted persistent open MUST succeed and return both canaries.
     let reopened = TrajectEdgeDb::open_persistent_encrypted(&db_path, key).expect(
-        "TRA-43: open_persistent_encrypted must succeed after set_encryption_key + drop",
+        "open_persistent_encrypted must succeed after set_encryption_key + drop",
     );
     assert_eq!(
         reopened.get_blob(&h_a).unwrap().as_slice(),
@@ -96,19 +96,19 @@ fn native_set_encryption_key_on_plaintext_persistent_db_reopens_cleanly() {
     let wal_bytes = fs::read(&wal_path).unwrap();
     assert!(
         !contains_subslice(&snap_bytes, b"canary-A-secret-before-key"),
-        "TRA-43: snapshot must not contain plaintext canary-A"
+        "snapshot must not contain plaintext canary-A"
     );
     assert!(
         !contains_subslice(&snap_bytes, b"canary-B-secret-after-key"),
-        "TRA-43: snapshot must not contain plaintext canary-B"
+        "snapshot must not contain plaintext canary-B"
     );
     assert!(
         !contains_subslice(&wal_bytes, b"canary-A-secret-before-key"),
-        "TRA-43: WAL must not contain plaintext canary-A"
+        "WAL must not contain plaintext canary-A"
     );
     assert!(
         !contains_subslice(&wal_bytes, b"canary-B-secret-after-key"),
-        "TRA-43: WAL must not contain plaintext canary-B"
+        "WAL must not contain plaintext canary-B"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -118,8 +118,8 @@ fn native_set_encryption_key_on_plaintext_persistent_db_reopens_cleanly() {
 fn native_set_encryption_passphrase_on_plaintext_persistent_db_reopens_cleanly() {
     let dir = unique_dir("passphrase");
     let db_path = dir.join("pass.tedge");
-    let pass = "correct-horse-battery-staple-tra43";
-    let salt = b"tra43-salt-16byt";
+    let pass = "correct-horse-battery-staple-tdb";
+    let salt = b"edge-salt-16byte";
     let derived = trajectdb::crypto::xchacha20::derive_edge_key_from_passphrase(
         pass.as_bytes(),
         salt,
@@ -137,7 +137,7 @@ fn native_set_encryption_passphrase_on_plaintext_persistent_db_reopens_cleanly()
     };
 
     let reopened = TrajectEdgeDb::open_persistent_encrypted(&db_path, derived)
-        .expect("TRA-43: reopen with passphrase-derived key must succeed");
+        .expect("reopen with passphrase-derived key must succeed");
     assert_eq!(reopened.get_blob(&h_a).unwrap().as_slice(), b"pass-canary-A");
     assert_eq!(reopened.get_blob(&h_b).unwrap().as_slice(), b"pass-canary-B");
     let _ = fs::remove_dir_all(&dir);
@@ -224,7 +224,7 @@ fn c_abi_set_encryption_key_hex_on_plaintext_persistent_db_reopens_cleanly() {
         );
         assert!(
             !h_enc.is_null(),
-            "TRA-43: traject_edge_open_persistent(with key_hex) must succeed after set_encryption_key_hex + close"
+            "traject_edge_open_persistent(with key_hex) must succeed after set_encryption_key_hex + close"
         );
 
         let stats_req = CString::new(r#"{"op":"stats"}"#).unwrap();
@@ -234,7 +234,7 @@ fn c_abi_set_encryption_key_hex_on_plaintext_persistent_db_reopens_cleanly() {
         traject_edge_free_str(stats_resp);
         assert!(
             stats_str.contains("\"memories\":2"),
-            "TRA-43: expected 2 memories after encrypted C-ABI reopen, got: {stats_str}"
+            "expected 2 memories after encrypted C-ABI reopen, got: {stats_str}"
         );
 
         for (hash, text) in [(hash_a, "canary-A"), (hash_b, "canary-B")] {
@@ -283,14 +283,14 @@ fn set_encryption_key_failure_rolls_back_and_leaves_plaintext_reopenable() {
 
         assert!(
             !db.is_encrypted(),
-            "TRA-43: failed set_encryption_key must roll back is_encrypted() to false"
+            "failed set_encryption_key must roll back is_encrypted() to false"
         );
         let h_b = db.put_blob(b"rollback-canary-B").written_hash();
         (h_a, h_b)
     };
 
     let reopened = TrajectEdgeDb::open_persistent(&db_path)
-        .expect("TRA-43: plaintext reopen must still succeed after rolled-back set_encryption_key");
+        .expect("plaintext reopen must still succeed after rolled-back set_encryption_key");
     assert_eq!(
         reopened.get_blob(&h_a).unwrap().as_slice(),
         b"rollback-canary-A"
@@ -323,7 +323,7 @@ fn set_encryption_key_failure_on_empty_wal_rolls_back_key() {
 
         assert!(
             !db.is_encrypted(),
-            "TRA-43: pre-rename failure with an empty WAL must roll back the key"
+            "pre-rename failure with an empty WAL must roll back the key"
         );
         db.put_blob(b"rollback-empty-canary").written_hash()
     };

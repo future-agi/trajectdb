@@ -1,10 +1,10 @@
-//! `Standalone child-process `SIGKILL` crash-recovery tests proving:
+//! Standalone child-process `SIGKILL` crash-recovery tests proving:
 //! 1. `span_memtable_flush_rows = 256` is genuinely honored by an opened `TrajectDb` (neither
 //!    clamped nor ignored): 255 ingested spans produce 0 `.tseg` segments; the 256th span triggers
 //!    the auto-flush to 1 `.tseg` segment.
 //! 2. With `span_memtable_flush_rows = 256` and `wal_sync_mode = SyncMode::Always`:
 //!    - Thread A ingests a large batch (`>= 1,024` spans, default 2,048; override via
-//!      `TRA75_BATCH_A_OVERRIDE=200000` for `--release` stress) launching a background flush.
+//!      `tdb_BATCH_A_OVERRIDE=200000` for `--release` stress) launching a background flush.
 //!    - Immediately after Thread A returns, Thread B ingests 300 spans whose auto-flush takes the
 //!      synchronous `else`-branch (`256 <= active_len < 1_024`).
 //!    - Parent polls `<data>/segments/MANIFEST`, explicitly checks the bug race window
@@ -65,7 +65,7 @@ fn make_small_spans(n: usize, base_ts: u64, prefix: &str) -> Vec<Span> {
                 ..Default::default()
             };
             sp.attributes
-                .insert("project_id".into(), JsonValue::String("proj_tra75".into()));
+                .insert("project_id".into(), JsonValue::String("proj_tdb".into()));
             sp
         })
         .collect()
@@ -124,7 +124,7 @@ fn run_child_workload(
     let db = TrajectDb::open(cfg).expect("child open db");
     if with_mv {
         db.query(
-            "CREATE MATERIALIZED VIEW mv_tra75_counts \
+            "CREATE MATERIALIZED VIEW mv_tdb_counts \
              ENGINE = AggregatingMergeTree() \
              AS SELECT project_id, countState() AS cnt FROM spans GROUP BY project_id",
         )
@@ -191,7 +191,7 @@ fn run_one_kill_trial(
     kill_during_wait: bool,
 ) -> KillTrigger {
     let tmp = DirGuard::new(&format!(
-        "tra75_{}_trial_{trial_idx}",
+        "tdb_{}_trial_{trial_idx}",
         if kill_during_wait {
             "wait"
         } else if with_mv {
@@ -207,11 +207,11 @@ fn run_one_kill_trial(
     };
     let mut child = Command::new(exe)
         .args(["--exact", &exact, "--nocapture"])
-        .env("TRA75_CHILD_DIR", tmp.0.to_str().unwrap())
-        .env("TRA75_BATCH_A", batch_a.to_string())
-        .env("TRA75_BATCH_B", batch_b.to_string())
-        .env("TRA75_WITH_MV", if with_mv { "1" } else { "0" })
-        .env("TRA75_KILL_WAIT", if kill_during_wait { "1" } else { "0" })
+        .env("tdb_CHILD_DIR", tmp.0.to_str().unwrap())
+        .env("tdb_BATCH_A", batch_a.to_string())
+        .env("tdb_BATCH_B", batch_b.to_string())
+        .env("tdb_WITH_MV", if with_mv { "1" } else { "0" })
+        .env("tdb_KILL_WAIT", if kill_during_wait { "1" } else { "0" })
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -292,7 +292,7 @@ fn run_one_kill_trial(
     let count = qr.rows[0][0].as_i64().unwrap() as usize;
     let expected = batch_a + batch_b;
     eprintln!(
-        "[TRA-75 {}] trial={trial_idx} trigger={trigger:?} recovered={count} expected={expected}",
+        "[{}] trial={trial_idx} trigger={trigger:?} recovered={count} expected={expected}",
         if with_mv { "mv" } else { "plain" }
     );
     assert_eq!(
@@ -303,7 +303,7 @@ fn run_one_kill_trial(
     if with_mv {
         // Also verify the spans MV survived SIGKILL without losing rows!
         let mv_qr = recovered
-            .query("SELECT project_id, countMerge(cnt) FROM mv_tra75_counts GROUP BY project_id")
+            .query("SELECT project_id, countMerge(cnt) FROM mv_tdb_counts GROUP BY project_id")
             .expect("query spans MV after SIGKILL");
         assert_eq!(
             mv_qr.rows.len(),
@@ -321,19 +321,19 @@ fn run_one_kill_trial(
 }
 
 fn maybe_run_child_mode() -> bool {
-    let Ok(dir_str) = std::env::var("TRA75_CHILD_DIR") else {
+    let Ok(dir_str) = std::env::var("tdb_CHILD_DIR") else {
         return false;
     };
-    let batch_a: usize = std::env::var("TRA75_BATCH_A")
+    let batch_a: usize = std::env::var("tdb_BATCH_A")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(5_000);
-    let batch_b: usize = std::env::var("TRA75_BATCH_B")
+    let batch_b: usize = std::env::var("tdb_BATCH_B")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(300);
-    let with_mv = std::env::var("TRA75_WITH_MV").ok().as_deref() == Some("1");
-    let kill_during_wait = std::env::var("TRA75_KILL_WAIT").ok().as_deref() == Some("1");
+    let with_mv = std::env::var("tdb_WITH_MV").ok().as_deref() == Some("1");
+    let kill_during_wait = std::env::var("tdb_KILL_WAIT").ok().as_deref() == Some("1");
     run_child_workload(
         Path::new(&dir_str),
         batch_a,
@@ -348,7 +348,7 @@ fn maybe_run_child_mode() -> bool {
 fn auto_flush_threshold_256_honored_unchanged_after_open() {
     // Verdict 1c: prove the opened DB genuinely honors `span_memtable_flush_rows = 256`
     // without clamping (255 spans -> 0 segments; 256th span -> 1 segment).
-    let tmp = DirGuard::new("tra75_threshold_256");
+    let tmp = DirGuard::new("tdb_threshold_256");
     let mut cfg = DbConfig::new(&tmp.0);
     cfg.span_memtable_flush_rows = 256;
     cfg.wal_sync_mode = SyncMode::Always;
@@ -382,11 +382,11 @@ fn sync_autoflush_never_passes_inflight_bg_flush_on_sigkill() {
     if maybe_run_child_mode() {
         return;
     }
-    let iters: usize = std::env::var("TRA75_ITERS")
+    let iters: usize = std::env::var("tdb_ITERS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(5);
-    let batch_a: usize = std::env::var("TRA75_BATCH_A_OVERRIDE")
+    let batch_a: usize = std::env::var("tdb_BATCH_A_OVERRIDE")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(2_048);
@@ -405,7 +405,7 @@ fn sync_autoflush_never_passes_inflight_bg_flush_on_sigkill() {
         }
     }
     eprintln!(
-        "[TRA-75 plain summary] iters={iters} batch_a={batch_a} batch_b=300 race_window_hits={}",
+        "[plain summary] iters={iters} batch_a={batch_a} batch_b=300 race_window_hits={}",
         window_hits.load(Ordering::Relaxed)
     );
 }
@@ -415,11 +415,11 @@ fn sync_autoflush_with_spans_mv_never_loses_spans_on_sigkill() {
     if maybe_run_child_mode() {
         return;
     }
-    let iters: usize = std::env::var("TRA75_MV_ITERS")
+    let iters: usize = std::env::var("tdb_MV_ITERS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(2);
-    let batch_a: usize = std::env::var("TRA75_BATCH_A_OVERRIDE")
+    let batch_a: usize = std::env::var("tdb_BATCH_A_OVERRIDE")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(2_048);
@@ -438,7 +438,7 @@ fn sync_autoflush_with_spans_mv_never_loses_spans_on_sigkill() {
         }
     }
     eprintln!(
-        "[TRA-75 mv summary] iters={iters} batch_a={batch_a} batch_b=300 race_window_hits={}",
+        "[mv summary] iters={iters} batch_a={batch_a} batch_b=300 race_window_hits={}",
         window_hits.load(Ordering::Relaxed)
     );
 }
@@ -448,11 +448,11 @@ fn sigkill_during_inflight_bg_wait_recovers_all_acked_spans() {
     if maybe_run_child_mode() {
         return;
     }
-    let iters: usize = std::env::var("TRA75_WAIT_ITERS")
+    let iters: usize = std::env::var("tdb_WAIT_ITERS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(3);
-    let batch_a: usize = std::env::var("TRA75_WAIT_BATCH_A_OVERRIDE")
+    let batch_a: usize = std::env::var("tdb_WAIT_BATCH_A_OVERRIDE")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(10_000);
@@ -475,7 +475,7 @@ fn sigkill_during_inflight_bg_wait_recovers_all_acked_spans() {
         }
     }
     eprintln!(
-        "[TRA-75 wait summary] iters={iters} batch_a={batch_a} batch_b=300 during_wait_zero_seg_hits={during_wait_zero_seg_hits}"
+        "[wait summary] iters={iters} batch_a={batch_a} batch_b=300 during_wait_zero_seg_hits={during_wait_zero_seg_hits}"
     );
     assert!(
         during_wait_zero_seg_hits > 0,

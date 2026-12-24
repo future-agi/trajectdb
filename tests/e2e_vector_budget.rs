@@ -62,7 +62,7 @@ fn vector_and_rrf_topk_are_budgeted() {
         cfg.max_query_memory_bytes = max_query_memory_bytes;
         TrajectDb::open(cfg).unwrap()
     };
-    let root = std::env::temp_dir().join(format!("tra237_{}", SpanId::new_random().to_hex()));
+    let root = std::env::temp_dir().join(format!("tdb_{}", SpanId::new_random().to_hex()));
     let db = open(root.as_path(), budget);
     let make = |i: usize| {
         let mut emb = vec![0f32; dim];
@@ -367,7 +367,7 @@ fn vector_and_rrf_topk_are_budgeted() {
     // IndexFirst uncovered scan, in its own store so that the LWW and RRF checks above never
     // hold these extra spans: a fully covering `.tivf`, then n more spans in 5 segments flushed
     // after the build, memtable empty. They lie far from the query, so the top 10 is unchanged.
-    let root2 = std::env::temp_dir().join(format!("tra237_{}", SpanId::new_random().to_hex()));
+    let root2 = std::env::temp_dir().join(format!("tdb_{}", SpanId::new_random().to_hex()));
     let db2 = open(root2.as_path(), budget);
     for i in (hot..n + hot).step_by(n / 5) {
         db2.ingest_spans((i..i + n / 5).map(make).collect()).unwrap();

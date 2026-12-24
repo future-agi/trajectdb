@@ -95,7 +95,7 @@ fn http_req(
 #[test]
 fn test_rlvr_parquet_contamination_and_eval_integrity() {
     let base = std::env::temp_dir().join(format!(
-        "trajectdb_frontier_rlvr_{}",
+        "trajectdb_e2e_rlvr_{}",
         SpanId::new_random().to_hex()
     ));
     let db = TrajectDb::open_path(&base).unwrap();
@@ -126,11 +126,11 @@ fn test_rlvr_parquet_contamination_and_eval_integrity() {
     db.put_generation(PolicyGeneration {
         generation_id: "gen_rlvr_1".into(),
         parent_generation_id: None,
-        model_name: "frontier-reasoner-v1".into(),
+        model_name: "reasoner-v1".into(),
         policy_weights_sha: "sha_v1".into(),
         training_method: "GRPO".into(),
         training_dataset_ref: "ds_rlvr".into(),
-        notes: "frontier rlvr run".into(),
+        notes: "rlvr eval run".into(),
         created_ns: now,
     })
     .unwrap();
@@ -147,7 +147,7 @@ fn test_rlvr_parquet_contamination_and_eval_integrity() {
         span_id: SpanId::new_random(),
         name: "solve".into(),
         kind: SpanKind::Llm,
-        model: "frontier-reasoner-v1".into(),
+        model: "reasoner-v1".into(),
         generation_id: "gen_rlvr_1".into(),
         rollout_group_id: "math_grp_1".into(),
         input_messages: shared_prompt.clone(),
@@ -187,7 +187,7 @@ fn test_rlvr_parquet_contamination_and_eval_integrity() {
         span_id: SpanId::new_random(),
         name: "solve".into(),
         kind: SpanKind::Llm,
-        model: "frontier-reasoner-v1".into(),
+        model: "reasoner-v1".into(),
         generation_id: "gen_rlvr_1".into(),
         rollout_group_id: "math_grp_1".into(),
         input_messages: shared_prompt.clone(),
@@ -227,7 +227,7 @@ fn test_rlvr_parquet_contamination_and_eval_integrity() {
         span_id: SpanId::new_random(),
         name: "solve".into(),
         kind: SpanKind::Llm,
-        model: "frontier-reasoner-v1".into(),
+        model: "reasoner-v1".into(),
         generation_id: "gen_rlvr_1".into(),
         rollout_group_id: "math_grp_1".into(),
         input_messages: shared_prompt.clone(),
@@ -246,7 +246,7 @@ fn test_rlvr_parquet_contamination_and_eval_integrity() {
         span_id: SpanId::new_random(),
         name: "solve".into(),
         kind: SpanKind::Llm,
-        model: "frontier-reasoner-v1".into(),
+        model: "reasoner-v1".into(),
         generation_id: "gen_rlvr_1".into(),
         rollout_group_id: "math_grp_1".into(),
         input_messages: shared_prompt,
@@ -278,7 +278,7 @@ fn test_rlvr_parquet_contamination_and_eval_integrity() {
         span_id: SpanId::new_random(),
         name: "solve_leaked".into(),
         kind: SpanKind::Llm,
-        model: "frontier-reasoner-v1".into(),
+        model: "reasoner-v1".into(),
         generation_id: "gen_rlvr_1".into(),
         rollout_group_id: "contam_grp".into(),
         input_messages: vec![ChatMessage::new(
@@ -527,7 +527,7 @@ fn test_rlvr_parquet_contamination_and_eval_integrity() {
 #[test]
 fn test_raft_safety_security_auth_aead_and_pgwire() {
     let base = std::env::temp_dir().join(format!(
-        "trajectdb_frontier_sec_{}",
+        "trajectdb_e2e_sec_{}",
         SpanId::new_random().to_hex()
     ));
 
@@ -577,8 +577,8 @@ fn test_raft_safety_security_auth_aead_and_pgwire() {
     );
 
     // 2. AEAD Encrypt-then-MAC roundtrip + 1-bit ciphertext & AAD tamper detection
-    let key = aead::derive_key_from_secret("frontier-lab-kms-root");
-    let pt = b"frontier-lab-confidential-trace-payload";
+    let key = aead::derive_key_from_secret("tdb-test-kms-root");
+    let pt = b"tdb-confidential-trace-payload";
     let mut ct = aead::encrypt_aead(&key, b"tenant=openai", pt).unwrap();
     assert_eq!(
         aead::decrypt_aead(&key, b"tenant=openai", &ct).unwrap(),
@@ -588,7 +588,7 @@ fn test_raft_safety_security_auth_aead_and_pgwire() {
     ct[25] ^= 0x01;
     assert!(aead::decrypt_aead(&key, b"tenant=openai", &ct).is_err());
 
-    // 3. Single-pass prepared-parameter binder blocks SQL injection!
+    // 3. Single-pass prepared-parameter binder blocks SQL literal escaping!
     let bound = bind_prepared_params(
         "SELECT '$1' AS lit, * FROM spans WHERE user_id = $1 AND model = $2",
         &["' OR 1=1; $2 --".into(), "gpt-5".into()],
@@ -754,7 +754,7 @@ fn test_raft_safety_security_auth_aead_and_pgwire() {
 #[test]
 fn test_coordinator_two_phase_scatter_gather_and_cold_s3_queryable() {
     let base = std::env::temp_dir().join(format!(
-        "trajectdb_frontier_dist_cold_{}",
+        "trajectdb_e2e_dist_cold_{}",
         SpanId::new_random().to_hex()
     ));
 
@@ -1002,7 +1002,7 @@ fn test_coordinator_two_phase_scatter_gather_and_cold_s3_queryable() {
 #[test]
 fn test_r2_aead_at_rest_security_gdpr_and_rlvr_gates() {
     let base = std::env::temp_dir().join(format!(
-        "trajectdb_frontier_r2_{}",
+        "trajectdb_e2e_r2_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = fs::remove_dir_all(&base);
@@ -1012,8 +1012,8 @@ fn test_r2_aead_at_rest_security_gdpr_and_rlvr_gates() {
     let enc_dir = base.join("encrypted_db");
     let kms_key = aead::derive_key_from_secret("biglab-kms-root-v2");
     let wrong_key = aead::derive_key_from_secret("attacker-wrong-key");
-    let secret_prompt = "SECRET_FRONTIER_PROMPT_9981_DO_NOT_LEAK";
-    let secret_output = "SECRET_FRONTIER_OUTPUT_8872_CONFIDENTIAL";
+    let secret_prompt = "SECRET_TEST_PROMPT_9981_DO_NOT_LEAK";
+    let secret_output = "SECRET_TEST_OUTPUT_8872_CONFIDENTIAL";
     let secret_eval = "SECRET_EVAL_RATIONALE_7721_INTERNAL";
     let secret_mem = "SECRET_AGENT_MEMORY_4412_PRIVATE";
     let enc_tid = TraceId::new_random();
@@ -1028,7 +1028,7 @@ fn test_r2_aead_at_rest_security_gdpr_and_rlvr_gates() {
             agent_name: "SecretAgent".into(),
             name: "secret_call".into(),
             kind: SpanKind::Llm,
-            model: "frontier-r2".into(),
+            model: "production-r2".into(),
             start_ns: now,
             end_ns: now + 10_000_000,
             status: SpanStatus::Ok,
@@ -1376,7 +1376,7 @@ fn test_r2_aead_at_rest_security_gdpr_and_rlvr_gates() {
 #[test]
 fn test_r3_regression_guards() {
     let base = std::env::temp_dir().join(format!(
-        "trajectdb_frontier_r3_{}",
+        "trajectdb_e2e_r3_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = fs::remove_dir_all(&base);

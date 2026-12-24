@@ -13,7 +13,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "tra378_{tag}_{}",
+            "tdb_{tag}_{}",
             TraceId::new_random().to_hex()
         ));
         std::fs::create_dir_all(&dir).unwrap();

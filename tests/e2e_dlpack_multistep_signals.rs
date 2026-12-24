@@ -19,7 +19,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let p = std::env::temp_dir().join(format!(
-        "tdb_tra327_{tag}_{}_{}",
+        "tdb_e2e_{tag}_{}_{}",
         std::process::id(),
         nanos
     ));

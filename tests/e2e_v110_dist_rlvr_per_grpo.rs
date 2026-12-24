@@ -384,7 +384,7 @@ fn test_02_per_sumtree_eviction_validation_100k_drift_recalibration_and_per01_ch
 fn test_03_grpo_sampler_hot_cold_world8_1000_groups_8000_rollouts_isolation_and_staleness() {
     const WORLD_SIZE: u32 = 8;
     const GROUP_SIZE: usize = 8;
-    const TENANT_A: &str = "frontier_lab_a";
+    const TENANT_A: &str = "tenant_rlvr_a";
     const TENANT_B: &str = "rival_tenant_b";
     const MIN_POLICY_VER: u64 = 10;
 
@@ -699,7 +699,7 @@ fn test_04_preemption_resume_cursor_bit_exact_and_hmac_tamper_rejection() {
         .unwrap();
     assert!(eof_batches.is_empty());
 
-    // 4. Adversarial tamper & cross-tenant rejection tests on `TDBCUR01`.
+    // 4. Hardening tamper & cross-tenant rejection tests on `TDBCUR01`.
     let mut bad_payload = cursor_token.clone().into_bytes();
     bad_payload[12] = if bad_payload[12] == b'A' { b'B' } else { b'A' };
     assert!(matches!(

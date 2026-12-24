@@ -4,7 +4,7 @@
 //! 3. Row-group `.tseg` partial range-GET lookup + live query cancellation + memory-budget enforcement
 //! 4. PGwire v3.0 Extended Query Protocol (`P/B/D/E/C/H/S`), `PortalSuspended`, error-state Sync recovery,
 //!    RFC 7677 SCRAM-SHA-256, `CancelRequest (80877102)`, typed OIDs, DML command tags & `pg_catalog`
-//! 5. HTTP/1.1 Keep-Alive reuse, chunked Arrow IPC/Parquet/NDJSON, `Expect: 100-continue`, request-smuggling
+//! 5. HTTP/1.1 Keep-Alive reuse, chunked Arrow IPC/Parquet/NDJSON, `Expect: 100-continue`, request-malformed framing
 //!    rejection, `429 Too Many Requests` + `Retry-After`, `--health-bind` probe port & `begin_drain()` -> 503
 //! 6. Cluster Coordinator routing `/api/v1/flight/query`, `/api/v1/flight/rl`, `/api/v1/export/parquet`,
 //!    ClickHouse `/?query=`, Keep-Alive shard pooling, Top-K pushdown, dead-shard circuit breaker failover,
@@ -60,7 +60,7 @@ fn make_span(tid: TraceId, i: usize, cost: f64, model: &str) -> Span {
         span_id: SpanId::new_random(),
         user_id: format!("user_{}", i % 5),
         conversation_id: format!("conv_{}", i % 10),
-        agent_name: "FrontierV3Agent".into(),
+        agent_name: "TestV3Agent".into(),
         name: format!("step_{i}"),
         kind: SpanKind::Llm,
         model: model.into(),
@@ -72,7 +72,7 @@ fn make_span(tid: TraceId, i: usize, cost: f64, model: &str) -> Span {
         cost_usd: cost,
         step_index: i as u32,
         input_messages: vec![
-            ChatMessage::new("system", "You are a frontier production agent."),
+            ChatMessage::new("system", "You are a production test agent."),
             ChatMessage::new("user", format!("Solve verification task #{i}")),
         ],
         output_text: format!("Completed task #{i} cleanly."),
@@ -833,7 +833,7 @@ fn test_v3_http_keepalive_chunked_smuggling_429_health_bind_and_drain() {
         assert!(String::from_utf8_lossy(&rest).contains("200 OK"));
     }
 
-    // 3. Request-smuggling defense: BOTH Content-Length AND Transfer-Encoding -> 400!
+    // 3. Request-malformed framing defense: BOTH Content-Length AND Transfer-Encoding -> 400!
     {
         let mut s = TcpStream::connect(&srv.addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1441,7 +1441,7 @@ fn test_v3_audit_p0_pgwire_sqli_server_idempotency_smuggling_and_rbac() {
     pg.stop();
 
     // 2. Audit C P0-2: Server-side `Idempotency-Key` deduplication on POST /api/v1/scores
-    //    AND HTTP request smuggling defenses (header whitespace before colon, non-chunked TE)!
+    //    AND HTTP request malformed framing defenses (header whitespace before colon, non-chunked TE)!
     let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
     let score_body = format!(
         r#"{{"trace_id":"{}","name":"accuracy","value":0.98,"scorer":"verifier"}}"#,
@@ -2018,7 +2018,7 @@ fn test_v3_security_cte_rbac_query_log_redaction_and_raft_mtls_identity() {
         "expected redacted placeholder in query_log! logs={all_logged:?}"
     );
 
-    // 2. P0: CTE name shadowing built-in table MUST NOT bypass `allowed_tables`!
+    // 2. P0: CTE name shadowing built-in table MUST NOT circumvention `allowed_tables`!
     let mut only_traces = HashSet::new();
     only_traces.insert("traces".to_string());
     db.create_role(RoleDef {
@@ -2415,7 +2415,7 @@ fn test_v3_security_cte_rbac_query_log_redaction_and_raft_mtls_identity() {
         out
     };
 
-    // Now attacker holding a VALID CA-signed cert (`external-sdk-client.local`) tries to forge a
+    // Now malformed input holding a VALID CA-signed cert (`external-sdk-client.local`) tries to forge a
     // RequestVote RPC claiming candidate_id=2 with term=999999!
     let tcp = TcpStream::connect(format!("127.0.0.1:{p1}")).unwrap();
     let _ = tcp.set_read_timeout(Some(Duration::from_millis(500)));

@@ -12,7 +12,7 @@ use trajectdb::model::span::{Span, SpanKind};
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra28_{label}_{}",
+        "trajectdb_e2e_{label}_{}",
         SpanId::new_random().to_hex()
     ));
     fs::create_dir_all(&dir).unwrap();
@@ -168,7 +168,7 @@ fn test_spans_bm25_real_corpus_stats_k1_b_and_query_shape_consistency() {
 
 #[test]
 fn test_custom_k1_b_where_corpus_and_coalesce_expr() {
-    let dir = temp_dir("tra28_gaps");
+    let dir = temp_dir("tdb_gaps");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let mut spans = Vec::new();
     for i in 0..10u32 {
@@ -827,7 +827,7 @@ fn test_stateless_reader_bm25_uses_full_corpus() {
     fs::create_dir_all(&bucket).unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket).unwrap());
     let writer_cfg = StatelessS3Config {
-        prefix: "tra28-bm25".into(),
+        prefix: "tdb-bm25".into(),
         durability: StatelessDurability::Sync,
         local_cache_dir: dir.join("writer_cache"),
         manifest_poll_ttl_ms: 0,

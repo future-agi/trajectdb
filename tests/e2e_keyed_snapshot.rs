@@ -1,4 +1,4 @@
-//! a follower is down while the leader deletes a memory and compacts its evaluation
+//! A follower is down while the leader deletes a memory and compacts its evaluation
 //! store and Raft log. The restarted follower installs a snapshot, then receives a correction
 //! stamped earlier than its local installation clock and a stale write.
 
@@ -18,7 +18,7 @@ use trajectdb::{DbConfig, SpanId, TrajectDb};
 
 fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra15_keyed_snapshot_{}",
+        "trajectdb_keyed_snapshot_{}",
         SpanId::new_random().to_hex()
     ));
     fs::create_dir_all(&dir).expect("create temp test dir");

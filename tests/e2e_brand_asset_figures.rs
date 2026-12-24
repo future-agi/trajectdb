@@ -1,4 +1,4 @@
-//! the brand-asset generator must not hard-code the ClickHouse cold figures.
+//! The brand-asset generator must not hard-code the ClickHouse cold figures.
 //!
 //! The 114.06 GB ClickHouse cold size and its 3.03x ratio are backed by raw reports under
 //! benchmarks/raw/agy/: scale_200x_vs_clickhouse/report_200x.json (114.061 GB),

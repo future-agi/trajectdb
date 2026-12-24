@@ -1,27 +1,27 @@
-//! Adversarial Regression Suite for TrajectDB v1.11.0 Hardening (Streaming Hardening)
-//! plus hardening Streaming-Layer Helpers (Query-String Redaction & `ingest_batch_global`).
+//! Regression Suite for TrajectDB v1.11.0 Streaming & CDC Hardening
+//! and Streaming-Layer Helpers (Query-String Redaction & `ingest_batch_global`).
 //!
-//! Proves all 20 fixes:
-//! - TDE downgrade bypass blocked in `load_sealed_envelope`
-//! - Multi-batch Kafka Zstd zip-bomb OOM blocked in `decode_record_batches`
-//! - HTTP header injection via `sink_id` and `delivery_id` blocked
+//! Verifies all 20 streaming and CDC invariants:
+//! - TDE envelope version enforcement in `load_sealed_envelope`
+//! - Bounded multi-batch Kafka Zstd decompression limits in `decode_record_batches`
+//! - Strict HTTP header validation for `sink_id` and `delivery_id`
 //! - Inverted `time_range` returns `InvalidArgument` (zero `BTreeMap::range` panic)
 //! - `replay_dlq` preserves all tenants' DLQ entries on error
-//! - Cross-tenant CDC sink hijack & DLQ exfiltration blocked
+//! - Cross-tenant CDC sink and DLQ tenant-scope isolation
 //! - Ordered Kafka/NATS ingest and commit (`poll_*_with_ingest`), full-batch decode before
 //!   `+ACK`, staged checkpoint commit, and out-of-order JetStream sequence tracking
 //! - Kafka RecordBatch v2 bounded sub-reader prevents cursor rewind past `rec_end`
 //! - Strict JetStream `[A-Za-z0-9_-]` ident, strict publish subject, ASCII-only split
 //! - NATS client fails closed when server requires TLS and `use_tls == false`
 //! - RFC 9110 `tchar` header names, control-char & reserved header rejection pre-write
-//! - Complete IPv6 SSRF blocklist (RFC 8215 NAT64, SIIT, 6to4, Teredo, Benchmarking)
+//! - Complete IPv6 destination address blocklist (RFC 8215 NAT64, SIIT, 6to4, Teredo, Benchmarking)
 //! - `can_accelerate_query` skips overflow views; `Avg` satisfied only by `RollupMetricSpec::Avg`
 //! - Attribute prefix stripping preserves original attribute key case
 //! - RollupViewDef caps, 4 KiB dim cap, snapshot size/variant/duplicate/active_groups checks
 //! - Wall-clock `Instant` deadlines on NATS & webhook loops, NATS control frame caps &
 //!   unrecognized line rejection, O(N) webhook `\r\n\r\n` scan
 //! - `KafkaProduce` `acks in {-1,1}` / `partition >= 0`; `produce_with_version` `acks == 0` no-wait
-//! - Cross-tenant `register_source` hijack blocked; `remove_source` purges checkpoints
+//! - Cross-tenant `register_source` scope isolation; `remove_source` purges checkpoints
 //! - Webhook URL query-string auto-redaction and `has_secrets()` / `contains_secrets()`
 //! - `IncrementalRollupEngine::ingest_batch_global` preserves tenant/org/workspace attributes
 
@@ -69,7 +69,7 @@ struct TempDir {
 impl TempDir {
     fn new(prefix: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_rt3_{prefix}_{}_{}",
+            "trajectdb_v111_stream_{prefix}_{}_{}",
             std::process::id(),
             now_unix_nanos()
         ));
@@ -504,7 +504,7 @@ fn test_replay_dlq_preserves_all_tenants_on_error() {
     let tmp = TempDir::new("p0_5_dlq_preserve");
     let cat_path = tmp.path().join("multi_tenant.tcdc");
 
-    // 4 DLQ entries across 3 tenants: [tenant_a, tenant_b #1 (SSRF-blocked!), tenant_b #2, tenant_c]
+    // 4 DLQ entries across 3 tenants: [tenant_a, tenant_b #1 (destination-host validation-blocked!), tenant_b #2, tenant_c]
     let json = r#"{"dlq":[{"attempts":1,"batch_end_seq":1,"batch_start_seq":1,"delivery_id":"d-a-1","failed_at_ns":1,"last_error":"500","records":[{"op":"INSERT","payload":{"secret":"a"},"seq":1,"table":"spans","tenant_id":"tenant_a","timestamp_ns":1}],"sink_id":"sink_a","tenant_id":"tenant_a"},{"attempts":1,"batch_end_seq":2,"batch_start_seq":2,"delivery_id":"d-b-1","failed_at_ns":1,"last_error":"500","records":[{"op":"INSERT","payload":{"secret":"b1"},"seq":2,"table":"spans","tenant_id":"tenant_b","timestamp_ns":1}],"sink_id":"sink_b","tenant_id":"tenant_b"},{"attempts":1,"batch_end_seq":3,"batch_start_seq":3,"delivery_id":"d-b-2","failed_at_ns":1,"last_error":"500","records":[{"op":"INSERT","payload":{"secret":"b2"},"seq":3,"table":"spans","tenant_id":"tenant_b","timestamp_ns":1}],"sink_id":"sink_b","tenant_id":"tenant_b"},{"attempts":1,"batch_end_seq":4,"batch_start_seq":4,"delivery_id":"d-c-1","failed_at_ns":1,"last_error":"500","records":[{"op":"INSERT","payload":{"secret":"c"},"seq":4,"table":"spans","tenant_id":"tenant_c","timestamp_ns":1}],"sink_id":"sink_c","tenant_id":"tenant_c"}],"kind":"cdc_sink_manager_v1","max_dlq_entries":100,"sinks":[{"def":{"batch_size":10,"created_ns":1,"enabled":true,"sink_id":"sink_a","target":{"allow_private_endpoints_for_test":false,"headers":{},"initial_backoff_ms":5,"max_retries":0,"timeout_ms":1000,"type":"webhook","url":"https://hooks.example.com/a"},"tenant_id":"tenant_a"},"delivered_batches":0,"delivered_records":0,"dlq_entries":1,"failed_deliveries":1,"last_delivered_seq":0},{"def":{"batch_size":10,"created_ns":1,"enabled":true,"sink_id":"sink_b","target":{"allow_private_endpoints_for_test":false,"headers":{},"initial_backoff_ms":5,"max_retries":0,"timeout_ms":1000,"type":"webhook","url":"http://127.0.0.1:9/ssrf-blocked"},"tenant_id":"tenant_b"},"delivered_batches":0,"delivered_records":0,"dlq_entries":2,"failed_deliveries":2,"last_delivered_seq":0},{"def":{"batch_size":10,"created_ns":1,"enabled":true,"sink_id":"sink_c","target":{"allow_private_endpoints_for_test":false,"headers":{},"initial_backoff_ms":5,"max_retries":0,"timeout_ms":1000,"type":"webhook","url":"https://hooks.example.com/c"},"tenant_id":"tenant_c"},"delivered_batches":0,"delivered_records":0,"dlq_entries":1,"failed_deliveries":1,"last_delivered_seq":0}]}"#;
     fs::write(
         &cat_path,
@@ -515,7 +515,7 @@ fn test_replay_dlq_preserves_all_tenants_on_error() {
     let mut mgr = CdcSinkManager::load_from_path(&cat_path, None).unwrap();
     assert_eq!(mgr.dlq().len(), 4);
 
-    // Replaying sink_b fails with PermissionDenied (SSRF blocked loopback) mid-loop!
+    // Replaying sink_b fails with PermissionDenied (destination-host validation blocked loopback) mid-loop!
     let err = mgr
         .replay_dlq("sink_b", None)
         .expect_err("sink_b replay must error with SSRF PermissionDenied");
@@ -610,7 +610,7 @@ fn test_cdc_cross_tenant_sink_hijack_and_dlq_exfiltration_blocked() {
     assert!(mgr.deliver_batch("other-sink", &[rec_c], None).unwrap().dlq_enqueued);
     assert_eq!(mgr.dlq_for_sink("shared-sink").len(), 1);
 
-    // Attack 1: Tenant B attempts to overwrite/hijack Tenant A's sink_id -> PermissionDenied!
+    // Attack 1: Tenant B attempts to overwrite/unauthorized override Tenant A's sink_id -> PermissionDenied!
     let hijack_err = mgr
         .register_sink(make_def("shared-sink", "tenant_b"))
         .expect_err("cross-tenant register_sink hijack must fail");
@@ -1394,7 +1394,7 @@ fn test_nats_jetstream_ident_publish_subject_and_ascii_split() {
         let _ = r.read_line(&mut line);
         let _ = s.write_all(b"PONG\r\n");
         // Send a MSG whose subject contains Unicode NBSP (U+00A0); ASCII-only splitting keeps it as
-        // ONE subject token rather than smuggling a fake reply_to!
+        // ONE subject token rather than malformed framing a fake reply_to!
         let _ = s.write_all("MSG foo\u{00a0}bar\t1 2\r\nok\r\n".as_bytes());
         let _ = s.flush();
         thread::sleep(Duration::from_millis(200));
@@ -1617,7 +1617,7 @@ fn test_webhook_rfc9110_headers_reserved_and_prewrite_validation() {
 }
 
 // ============================================================================
-// 12. Complete IPv6 SSRF Blocklist
+// 12. Complete IPv6 destination-host validation Blocklist
 // ============================================================================
 
 #[test]
@@ -2383,7 +2383,7 @@ fn test_stream_source_cross_tenant_hijack_and_checkpoint_purge() {
     cat.checkpoints_mut().commit_offset("prod-kafka", 1, 20, 21, 200);
     cat.checkpoints_mut().commit_offset("other-kafka", 0, 5, 6, 50);
 
-    // Tenant B attempts to overwrite/hijack Tenant A's source_id -> PermissionDenied!
+    // Tenant B attempts to overwrite/unauthorized override Tenant A's source_id -> PermissionDenied!
     let err = cat
         .register_source(mk_src("prod-kafka", "tenant_b"))
         .expect_err("cross-tenant register_source must fail");
@@ -2410,7 +2410,7 @@ fn test_stream_source_cross_tenant_hijack_and_checkpoint_purge() {
 
 #[test]
 fn test_webhook_url_query_redaction_and_has_secrets() {
-    let tmp = TempDir::new("rt5_p1_3_query_redact");
+    let tmp = TempDir::new("sec_query_redact");
     let kr = test_keyring();
     let secret_token = "sk-live-query-secret-987654321";
 

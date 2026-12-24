@@ -688,7 +688,7 @@ fn coordinator_query_cache_never_serves_stale_plaintext_after_shard_direct_shred
         }
     }
 
-    // Shred `pii_oob` DIRECTLY on the shards (completely bypassing the coordinator; NO cache drop!).
+    // Shred `pii_oob` DIRECTLY on the shards (completely circumvention the coordinator; NO cache drop!).
     for shard in [&s0_addr, &s1_addr] {
         let (st, b) = sql_http(shard, "SHRED ENCRYPTION KEY pii_oob", &[]);
         assert_eq!(st, 200, "shard-direct SHRED failed: {b}");
@@ -1171,7 +1171,7 @@ fn coordinator_star_join_parallel_leaf_encrypted_col_never_cached() {
         assert!(b.contains("777-88-"), "expected decrypted ssn before shred: {b}");
     }
 
-    // Shred directly on shard (bypassing coordinator).
+    // Shred directly on shard (circumvention coordinator).
     let (st, b) = sql_http(&s0_addr, "SHRED ENCRYPTION KEY pii_join", &[]);
     assert_eq!(st, 200, "shard-direct SHRED failed: {b}");
 

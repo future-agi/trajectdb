@@ -11,7 +11,7 @@
 //! 2. Live multi-shard concurrent zero-downtime split against real `TrajectDb` shards (BOTH in-process AND real HTTP!)
 //!    under continuous concurrent writers and concurrent readers (`SELECT COUNT(*)` + trace lookups):
 //!    ZERO write errors, ZERO read errors, ZERO lost spans, ZERO duplicate spans, 100% BLAKE3 digest match.
-//! 3. Fault-injection abort (mid-backfill target import failure AND verify digest mismatch) -> fail-closed `Aborted`
+//! 3. Fault-input validation abort (mid-backfill target import failure AND verify digest mismatch) -> fail-closed `Aborted`
 //!    clean rollback (original ring intact, target wiped, zero data loss) -> subsequent retry succeeds.
 //! 4. Crash recovery of KMS-encrypted `TRBL01` + CRC32C journal (`0600` perms, zero plaintext, fail-closed tamper/wrong-key,
 //!    clean resume from checkpoints AND clean post-crash rollback).

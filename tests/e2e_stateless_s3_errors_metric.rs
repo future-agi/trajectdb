@@ -21,7 +21,7 @@ impl DirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let p = std::env::temp_dir().join(format!("tra346_{tag}_{}_{nanos}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("tdb_{tag}_{}_{nanos}", std::process::id()));
         fs::create_dir_all(&p).unwrap();
         Self(p)
     }
@@ -148,7 +148,7 @@ fn http_req(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, S
 fn stateless_s3_sync_put_cas_and_dedup_failures_increment_s3_errors_total() {
     let tmp = DirGuard::new("sync_err");
     let store = Arc::new(FaultyObjectStore::new());
-    let mut scfg = StatelessS3Config::new("tra346-sync", tmp.0.join("cache"));
+    let mut scfg = StatelessS3Config::new("tdb-sync", tmp.0.join("cache"));
     scfg.durability = StatelessDurability::Sync;
     scfg.flush_interval_ms = 60_000;
     let s3_eng = Arc::new(StatelessS3ServerEngine::new(store.clone(), scfg, None).unwrap());
@@ -193,7 +193,7 @@ fn stateless_s3_sync_put_cas_and_dedup_failures_increment_s3_errors_total() {
 fn stateless_s3_sync_explicit_flush_state_put_failure_increments_s3_errors_total() {
     let tmp = DirGuard::new("sync_state_put");
     let store = Arc::new(FaultyObjectStore::new());
-    let mut scfg = StatelessS3Config::new("tra346-sync-state", tmp.0.join("cache"));
+    let mut scfg = StatelessS3Config::new("tdb-sync-state", tmp.0.join("cache"));
     scfg.durability = StatelessDurability::Sync;
     scfg.flush_interval_ms = 60_000;
     let s3_eng = Arc::new(StatelessS3ServerEngine::new(store.clone(), scfg, None).unwrap());
@@ -233,7 +233,7 @@ fn stateless_s3_delete_and_compaction_write_failures_increment_s3_errors_total()
     let store = Arc::new(FaultyObjectStore::new());
     let dyn_store: Arc<dyn ObjectStore> = store.clone();
     let cfg =
-        StatelessS3Config::new("tra346-replace", tmp.0.join("db")).with_manifest_poll_ttl_ms(0);
+        StatelessS3Config::new("tdb-replace", tmp.0.join("db")).with_manifest_poll_ttl_ms(0);
     let db = TrajectDb::open_stateless_s3(dyn_store, cfg, None).unwrap();
 
     // alice and bob share one segment, so deleting alice rewrites it with bob as the survivor.
@@ -297,7 +297,7 @@ fn stateless_s3_async_flush_and_http_metrics_report_s3_errors() {
     // 4a. Async explicit flush failure
     let tmp = DirGuard::new("async_err");
     let store = Arc::new(FaultyObjectStore::new());
-    let mut scfg = StatelessS3Config::new("tra346-async", tmp.0.join("cache"));
+    let mut scfg = StatelessS3Config::new("tdb-async", tmp.0.join("cache"));
     scfg.durability = StatelessDurability::Async;
     scfg.flush_interval_ms = 60_000;
     scfg.max_retry_bytes = 1024 * 1024;
@@ -314,7 +314,7 @@ fn stateless_s3_async_flush_and_http_metrics_report_s3_errors() {
     // 4b. Background timer flush failure
     let tmp_bg = DirGuard::new("bg_err");
     let store_bg = Arc::new(FaultyObjectStore::new());
-    let mut scfg_bg = StatelessS3Config::new("tra346-bg", tmp_bg.0.join("cache"));
+    let mut scfg_bg = StatelessS3Config::new("tdb-bg", tmp_bg.0.join("cache"));
     scfg_bg.durability = StatelessDurability::Async;
     scfg_bg.flush_interval_ms = 20;
     scfg_bg.max_retry_bytes = 1024 * 1024;
@@ -337,7 +337,7 @@ fn stateless_s3_async_flush_and_http_metrics_report_s3_errors() {
     // 5. Over HTTP: POST /api/v1/spans returns 500 under fault, both main and health /metrics show increment
     let tmp_http = DirGuard::new("http_err");
     let store_http = Arc::new(FaultyObjectStore::new());
-    let mut scfg_http = StatelessS3Config::new("tra346-http", tmp_http.0.join("cache"));
+    let mut scfg_http = StatelessS3Config::new("tdb-http", tmp_http.0.join("cache"));
     scfg_http.durability = StatelessDurability::Sync;
     scfg_http.flush_interval_ms = 60_000;
     let s3_http = Arc::new(StatelessS3ServerEngine::new(store_http.clone(), scfg_http, None).unwrap());

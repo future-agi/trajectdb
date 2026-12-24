@@ -5,8 +5,9 @@
 //! governor caps, hold permits instead of setting env caps, and never wait out the 45 s
 //! governor timeout, so they run in CI (`cargo nextest run --all-targets`).
 //! Their exact counter deltas rely on the process-wide governor seeing no other traffic: CI's
-//! nextest runs each test in its own process, and under plain `cargo test` they take 's
-//! `GOV_TEST_LOCK`, which serializes them only with the other permit-holding governor tests.
+//! nextest runs each test in its own process, and under plain `cargo test` they take
+//! `e2e_http_keepalive_governor_fairness::GOV_TEST_LOCK`, which serializes them only with the other
+//! permit-holding governor tests.
 //!
 //! `cancel_timeout_and_release` serves PGwire from governors the test owns, with a short wait
 //! timeout, so it needs neither the lock nor the 45 s timeout.
@@ -52,7 +53,7 @@ const FAST: &str = "SELECT count(*) FROM spans";
 
 fn seeded_db(tag: &str) -> (PathBuf, TrajectDb) {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra221_{tag}_{}",
+        "trajectdb_e2e_{tag}_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -60,7 +61,7 @@ fn seeded_db(tag: &str) -> (PathBuf, TrajectDb) {
     db.ingest_spans(vec![Span {
         trace_id: TraceId::new_random(),
         span_id: SpanId::new_random(),
-        name: "tra221-span".into(),
+        name: "tdb-span".into(),
         start_ns: 1_700_000_000_000_000_000,
         end_ns: 1_700_000_000_001_000_000,
         output_text: "x marks the spot".into(),
@@ -748,14 +749,14 @@ impl Drop for ExactMatchesPause {
 /// after it took its governor permit, returns 57014. The exact `WHERE MATCHES` scan is held in
 /// its test pause, which checks the query's cancel flag every 50 ms, so the scan cannot finish
 /// before the cancel; without the cancel it would return rows after 15 s. It lives in this file
-/// because it observes the process-wide governor and takes 's `GOV_TEST_LOCK`.
+/// because it observes the process-wide governor and takes `GOV_TEST_LOCK`.
 #[test]
 fn test_pgwire_cancel_during_engine_scan_returns_57014() {
     let _gov_guard = super::e2e_http_keepalive_governor_fairness::GOV_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra229_cancel_{}",
+        "trajectdb_cancel_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -770,7 +771,7 @@ fn test_pgwire_cancel_during_engine_scan_returns_57014() {
             .map(|i| Span {
                 trace_id: TraceId::new_random(),
                 span_id: SpanId::new_random(),
-                name: format!("tra229-scan-{i}"),
+                name: format!("tdb-scan-{i}"),
                 start_ns: 1_700_000_000_000_000_000 + i * 1_000,
                 end_ns: 1_700_000_000_000_000_500 + i * 1_000,
                 output_text: format!("commonhit row {i}"),
@@ -1209,7 +1210,7 @@ fn cancel_timeout_and_release() {
 fn cancel_timeout_and_release_python_clients() {
     let gov = global_query_governor();
     assert_eq!((gov.max_concurrent(), gov.max_heavy_concurrent()), (2, 1));
-    let dir = std::env::temp_dir().join(format!("tra221_{}", SpanId::new_random().to_hex()));
+    let dir = std::env::temp_dir().join(format!("tdb_{}", SpanId::new_random().to_hex()));
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let bind = "127.0.0.1:0";
     let pg = spawn_pgwire_server(db.clone(), bind).unwrap();

@@ -1372,7 +1372,7 @@ fn test_02_live_writer_reader_coordinator_separation_and_zero_drop_drain() {
         "trajectdb_reader_routed_queries_total",
     );
 
-    // Verify `X-TrajectDB-Read-Preference: primary` bypasses Reader and routes directly to Writer!
+    // Verify `X-TrajectDB-Read-Preference: primary` circumvention Reader and routes directly to Writer!
     assert_eq!(
         query_single_i64(
             &c_http,

@@ -35,7 +35,7 @@ impl TempDirGuard {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra22_{prefix}_{}_{}",
+            "trajectdb_e2e_{prefix}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -257,7 +257,7 @@ fn crash_probe_restored_tivf_after_gdpr_whole_segment_and_sql_delete_vacuum() {
         for h in &hits_u2 {
             assert!(
                 !u2_sids.contains(&h.span_id),
-                "TRA-22 crash probe ({mode}): deleted u2 span {:?} RESURRECTED from restored vectors.tivf!",
+                "crash probe ({mode}): deleted u2 span {:?} RESURRECTED from restored vectors.tivf!",
                 h.span_id
             );
         }
@@ -265,12 +265,12 @@ fn crash_probe_restored_tivf_after_gdpr_whole_segment_and_sql_delete_vacuum() {
         let (hits_admin, _) = db2.search_vector_ivf(&admin_vec, 10, 0, None).unwrap();
         assert!(
             hits_admin.iter().any(|h| h.span_id == admin_sid),
-            "TRA-22 crash probe ({mode}): admin vector lost after crash recovery!"
+            "crash probe ({mode}): admin vector lost after crash recovery!"
         );
         let (hits_u1, _) = db2.search_vector_ivf(&u1_vec, 10, 0, None).unwrap();
         assert!(
             hits_u1.iter().any(|h| h.span_id == u1_sid),
-            "TRA-22 crash probe ({mode}): surviving u1 vector lost after crash recovery!"
+            "crash probe ({mode}): surviving u1 vector lost after crash recovery!"
         );
     }
 }
@@ -426,7 +426,7 @@ fn object_store_primary_writer_reopen_preserves_tivf() {
     let open_primary = |d: &Path| {
         let mut cfg = DbConfig::new(d);
         cfg.cold_store = Some(store.clone());
-        cfg.object_store_prefix = "tra22_primary".into();
+        cfg.object_store_prefix = "tdb_primary".into();
         cfg.object_store_primary = true;
         TrajectDb::open(cfg).unwrap()
     };
@@ -456,7 +456,7 @@ fn object_store_primary_writer_reopen_preserves_tivf() {
     let db2 = open_primary(&data_dir);
     assert!(
         data_dir.join("indexes").join("vectors.tivf").exists(),
-        "TRA-22: object_store_primary=true writer reopen silently deleted vectors.tivf!"
+        "object_store_primary=true writer reopen silently deleted vectors.tivf!"
     );
     assert_eq!(
         db2.ivf_vector_summary()
@@ -531,23 +531,23 @@ fn readonly_indexes_dir_fails_loudly_drops_ivf_and_recovers_on_chmod() {
         // fallback or summary=None), u1 NEVER leaks, and admin vectors remain searchable!
         assert!(
             db.ivf_vector_summary().unwrap().is_some(),
-            "TRA-22: transient chmod 0500 error must keep masked IVF attached instead of setting summary=None"
+            "transient chmod 0500 error must keep masked IVF attached instead of setting summary=None"
         );
         let (hits_ivf, _) = db.search_vector_ivf(&u1_vec, 10, 0, None).unwrap();
         assert!(
             !hits_ivf.iter().any(|h| h.span_id == u1_sid),
-            "TRA-22: stale in-memory IVF leaked deleted u1 span after compaction failure!"
+            "stale in-memory IVF leaked deleted u1 span after compaction failure!"
         );
         let (hits_admin_live, _) = db.search_vector_ivf(&admin_vec, 10, 0, None).unwrap();
         assert!(
             hits_admin_live.iter().any(|h| h.span_id == admin_sid),
-            "TRA-22: live admin vector must remain searchable on masked IVF after chmod 0500 error"
+            "live admin vector must remain searchable on masked IVF after chmod 0500 error"
         );
         // Fresh BM25/HNSW MUST also have been installed (u1 absent from BM25!)
         let bm25 = db.search_fulltext("u1_secret", 10).unwrap();
         assert!(
             !bm25.iter().any(|h| h.doc_ref.span_id == u1_sid),
-            "TRA-22: fresh BM25 was discarded on IVF compaction error!"
+            "fresh BM25 was discarded on IVF compaction error!"
         );
 
         // Restoring permissions and reopening MUST preserve surviving vectors and exclude u1!
@@ -625,7 +625,7 @@ fn zero_survivors_readonly_indexes_fails_closed_keeps_journal_and_recovers() {
     let (hits_reopen, _) = db2.search_vector_ivf(&u1_vec, 10, 0, None).unwrap();
     assert!(
         !hits_reopen.iter().any(|h| h.span_id == u1_sid),
-        "TRA-22 GDPR hole: deleted u1 vector resurrected on reopen after 0-survivor unlink failure!"
+        "GDPR hole: deleted u1 vector resurrected on reopen after 0-survivor unlink failure!"
     );
 }
 
@@ -681,7 +681,7 @@ fn ivf_write_error_invalidates_query_cache_and_writes_gdpr_audit_log() {
     assert_eq!(
         after.rows,
         vec![vec![JsonValue::Int(0)]],
-        "TRA-22: erased user's rows served from stale query cache after IVF I/O error!"
+        "erased user's rows served from stale query cache after IVF I/O error!"
     );
 
     // GDPR audit log MUST record the deletion even though IVF compaction returned Err!
@@ -691,7 +691,7 @@ fn ivf_write_error_invalidates_query_cache_and_writes_gdpr_audit_log() {
         .unwrap();
     assert!(
         logs.iter().any(|e| e.tenant == "u1" && e.resource.contains("user_id=u1")),
-        "TRA-22: gdpr.delete audit log entry missing for 'u1' after IVF I/O error: {logs:?}"
+        "gdpr.delete audit log entry missing for 'u1' after IVF I/O error: {logs:?}"
     );
 
     fs::set_permissions(&idx_dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -793,7 +793,7 @@ fn cold_segment_general_delete_writes_journal_before_rewrite_and_recovers_crash(
     let (h_del, _) = db2.search_vector_ivf(&del_vec, 10, 0, None).unwrap();
     assert!(
         !h_del.iter().any(|h| h.span_id == del_sid),
-        "TRA-22: cold-segment deleted span resurrected from restored .tivf!"
+        "cold-segment deleted span resurrected from restored .tivf!"
     );
     let (h_keep, _) = db2.search_vector_ivf(&keep_vec, 10, 0, None).unwrap();
     assert!(h_keep.iter().any(|h| h.span_id == keep_sid));
@@ -884,7 +884,7 @@ fn cold_put_fault_verifies_journal_order_and_rolls_back_on_zero_delete() {
     let mut cfg = DbConfig::new(&data_dir);
     cfg.cold_store = Some(store.clone() as Arc<dyn ObjectStore>);
     cfg.object_store_primary = true;
-    cfg.object_store_prefix = "tra22_fault".into();
+    cfg.object_store_prefix = "tdb_fault".into();
     let db = TrajectDb::open(cfg).unwrap();
     let t_del = TraceId::new_random();
     let t_keep = TraceId::new_random();
@@ -1124,7 +1124,7 @@ fn delete_between_unlocked_build_and_install_is_not_resurrected() {
             for h in &hits {
                 assert!(
                     !victim_sids.contains(&h.span_id),
-                    "TRA-22 (prebuilt={prebuilt}): span {:?} deleted during the build was installed back",
+                    "(prebuilt={prebuilt}): span {:?} deleted during the build was installed back",
                     h.span_id
                 );
             }
@@ -1150,7 +1150,7 @@ fn delete_between_unlocked_build_and_install_is_not_resurrected() {
         for h in &hits {
             assert!(
                 !victim_sids.contains(&h.span_id),
-                "TRA-22 (prebuilt={prebuilt}): deleted span {:?} came back after reopen",
+                "(prebuilt={prebuilt}): deleted span {:?} came back after reopen",
                 h.span_id
             );
         }
@@ -1177,7 +1177,7 @@ fn failed_delete_after_remote_manifest_cas_keeps_exclusion_journal() {
     let mut cfg = DbConfig::new(&data_dir);
     cfg.cold_store = Some(store);
     cfg.object_store_primary = true;
-    cfg.object_store_prefix = "tra22_cas".into();
+    cfg.object_store_prefix = "tdb_cas".into();
     let db = TrajectDb::open(cfg).unwrap();
 
     let dim = 16;
@@ -1221,7 +1221,7 @@ fn failed_delete_after_remote_manifest_cas_keeps_exclusion_journal() {
     assert!(res.is_err(), "the blocked local MANIFEST commit must fail the DELETE");
     assert!(
         journal_path.exists(),
-        "TRA-22: exclusion journal rolled back although the remote manifest CAS already removed the row"
+        "exclusion journal rolled back although the remote manifest CAS already removed the row"
     );
 }
 
@@ -1304,7 +1304,7 @@ fn retention_expiry_writes_ivf_journal_and_excludes_expired_spans() {
     let (h_exp, _) = db2.search_vector_ivf(&exp_vec, 10, 0, None).unwrap();
     assert!(
         !h_exp.iter().any(|h| h.span_id == exp_sid),
-        "TRA-22: retention-expired span resurrected from restored .tivf!"
+        "retention-expired span resurrected from restored .tivf!"
     );
     let (h_keep, _) = db2.search_vector_ivf(&keep_vec, 10, 0, None).unwrap();
     assert!(h_keep.iter().any(|h| h.span_id == keep_sid));
@@ -1349,7 +1349,7 @@ fn failed_delete_during_unlocked_build_keeps_live_vector() {
         let mut cfg = DbConfig::new(&data_dir);
         cfg.cold_store = Some(dyn_store);
         cfg.object_store_primary = true;
-        cfg.object_store_prefix = "tra22_failed_del_build".into();
+        cfg.object_store_prefix = "tdb_failed_del_build".into();
         let db = Arc::new(TrajectDb::open(cfg).unwrap());
 
         let victim_sid = SpanId::new_random();
@@ -1432,7 +1432,7 @@ fn failed_delete_during_unlocked_build_keeps_live_vector() {
         );
         assert!(
             !data_dir.join("ivf_exclusions.bin").exists(),
-            "TRA-22 (prebuilt={prebuilt}): the install journaled the live vector of a DELETE that removed nothing"
+            "(prebuilt={prebuilt}): the install journaled the live vector of a DELETE that removed nothing"
         );
         let check = |when: &str| {
             let summary = db
@@ -1446,7 +1446,7 @@ fn failed_delete_during_unlocked_build_keeps_live_vector() {
             let (hits, _) = db.search_vector_ivf(&victim_vec, 10, 0, None).unwrap();
             assert!(
                 hits.iter().any(|h| h.span_id == victim_sid),
-                "TRA-22 (prebuilt={prebuilt}, {when}): live vector of a failed DELETE was excluded"
+                "(prebuilt={prebuilt}, {when}): live vector of a failed DELETE was excluded"
             );
             let (hits, _) = db.search_vector_ivf(&keep_vec, 10, 0, None).unwrap();
             assert!(
@@ -1581,7 +1581,7 @@ fn follower_gdpr_purge_user_read_failure_purges_nothing_and_journals_nothing() {
     assert!(err.to_string().contains("injected cold GET"), "{err}");
     assert!(
         !journal_path.exists(),
-        "TRA-22: a failed apply journaled a partial exclusion set"
+        "a failed apply journaled a partial exclusion set"
     );
     assert_eq!(count(&db, "u_victim"), 2, "a failed apply must purge no row");
     assert_eq!(count(&db, "u_keep"), 1);
@@ -1598,7 +1598,7 @@ fn follower_gdpr_purge_user_read_failure_purges_nothing_and_journals_nothing() {
     let (hits, _) = db.search_vector_ivf(&victim_vec, 10, 0, None).unwrap();
     assert!(
         hits.iter().all(|h| !victim_sids.contains(&h.span_id)),
-        "TRA-22: purged span vectors still served after the retried apply"
+        "purged span vectors still served after the retried apply"
     );
     let (hits, _) = db.search_vector_ivf(&keep_vec, 10, 0, None).unwrap();
     assert!(hits.iter().any(|h| h.span_id == keep_sid));

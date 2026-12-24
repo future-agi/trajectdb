@@ -28,7 +28,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra50_{tag}_{}_{}",
+            "trajectdb_e2e_{tag}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -328,7 +328,7 @@ fn build_one_span_otlp_proto(seq: u64) -> Vec<u8> {
     let mut span = Vec::new();
     encode_ld(&mut span, 1, &trace_id);
     encode_ld(&mut span, 2, &span_id);
-    encode_ld(&mut span, 5, format!("tra50_span_{seq}").as_bytes());
+    encode_ld(&mut span, 5, format!("tdb_span_{seq}").as_bytes());
     encode_fixed64(&mut span, 7, 1_700_000_000_000_000_000 + seq * 1_000_000);
     encode_fixed64(&mut span, 8, 1_700_000_000_050_000_000 + seq * 1_000_000);
 
@@ -394,7 +394,7 @@ fn test_unauth_connections_and_health_checks_never_pin_default_grpc_workers() {
     let _guard = FLOOD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("preauth");
     let mut db_cfg = DbConfig::new(&dir.0);
-    db_cfg.api_keys = vec!["sk-tra50-admin".into()];
+    db_cfg.api_keys = vec!["sk-tdb-admin".into()];
     let db = TrajectDb::open(db_cfg).unwrap();
 
     // Exact shipped-binary default config: `GrpcServerConfig::new(...)`, NO `with_idle_timeout`,
@@ -404,23 +404,23 @@ fn test_unauth_connections_and_health_checks_never_pin_default_grpc_workers() {
     let srv = spawn_grpc_server(db.clone(), scfg).unwrap();
 
     // Configurable window (defaults fast for CI: 8s total, 1s export cadence, 1s health cadence;
-    // set TRA50_DURATION_SECS=600 TRA50_HEALTH_INTERVAL_SECS=60 TRA50_EXPORT_INTERVAL_SECS=10
+    // set tdb_DURATION_SECS=600 tdb_HEALTH_INTERVAL_SECS=60 tdb_EXPORT_INTERVAL_SECS=10
     // to run the full 10-minute cadence).
-    let duration_secs: u64 = std::env::var("TRA50_DURATION_SECS")
+    let duration_secs: u64 = std::env::var("tdb_DURATION_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
-    let health_interval_secs: u64 = std::env::var("TRA50_HEALTH_INTERVAL_SECS")
+    let health_interval_secs: u64 = std::env::var("tdb_HEALTH_INTERVAL_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    let export_interval_secs: u64 = std::env::var("TRA50_EXPORT_INTERVAL_SECS")
+    let export_interval_secs: u64 = std::env::var("tdb_EXPORT_INTERVAL_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
 
     // 1. Open 4 dedicated one-shot idle sockets (preface + SETTINGS only) to verify clean
-    //    pre-auth eviction (GOAWAY/EOF), PLUS 16 continuous idle-reopen attacker threads so 16
+    //    pre-auth eviction (GOAWAY/EOF), PLUS 16 continuous idle-reopen malformed input threads so 16
     //    idle unauthenticated sockets are held continuously throughout the entire window.
     let mut one_shot_idle: Vec<TcpStream> = Vec::with_capacity(4);
     for i in 0..4 {
@@ -567,7 +567,7 @@ fn test_unauth_connections_and_health_checks_never_pin_default_grpc_workers() {
             &srv.addr,
             "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
             &body,
-            Some("sk-tra50-admin"),
+            Some("sk-tdb-admin"),
             Duration::from_secs(5),
         )
         .unwrap_or_else(|e| {
@@ -642,7 +642,7 @@ fn test_unauth_connections_and_health_checks_never_pin_default_grpc_workers() {
         &srv.addr,
         "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
         &build_one_span_otlp_proto(999),
-        Some("sk-tra50-admin"),
+        Some("sk-tdb-admin"),
         Duration::from_secs(5),
     )
     .expect("authenticated export under 64-conn unauth burst must succeed");
@@ -658,11 +658,11 @@ fn test_variant_a_withheld_4mib_data_header() {
     let _guard = FLOOD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("variant_a_4mib");
     let mut db_cfg = DbConfig::new(&dir.0);
-    db_cfg.api_keys = vec!["sk-tra50-va".into()];
+    db_cfg.api_keys = vec!["sk-tdb-va".into()];
     let db = TrajectDb::open(db_cfg).unwrap();
     let srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
 
-    // 16 attackers continuously sending a 9-byte DATA header claiming 4 MiB with zero payload!
+    // 16 malformed input continuously sending a 9-byte DATA header claiming 4 MiB with zero payload!
     let stop = Arc::new(AtomicBool::new(false));
     let mut attackers = Vec::with_capacity(16);
     for _ in 0..16 {
@@ -709,7 +709,7 @@ fn test_variant_a_withheld_4mib_data_header() {
             &srv.addr,
             "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
             &build_one_span_otlp_proto(i),
-            Some("sk-tra50-va"),
+            Some("sk-tdb-va"),
             Duration::from_secs(5),
         )
         .unwrap_or_else(|e| {
@@ -734,11 +734,11 @@ fn test_variant_b_zero_initial_window_size_health_check() {
     let _guard = FLOOD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("variant_b_zero_win");
     let mut db_cfg = DbConfig::new(&dir.0);
-    db_cfg.api_keys = vec!["sk-tra50-vb".into()];
+    db_cfg.api_keys = vec!["sk-tdb-vb".into()];
     let db = TrajectDb::open(db_cfg).unwrap();
     let srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
 
-    // 16 attackers sending SETTINGS(INITIAL_WINDOW_SIZE=0) + unauthenticated Health/Check
+    // 16 malformed input sending SETTINGS(INITIAL_WINDOW_SIZE=0) + unauthenticated Health/Check
     // without ever sending WINDOW_UPDATE, reopening immediately whenever evicted!
     let stop = Arc::new(AtomicBool::new(false));
     let mut attackers = Vec::with_capacity(16);
@@ -797,7 +797,7 @@ fn test_variant_b_zero_initial_window_size_health_check() {
             &srv.addr,
             "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
             &build_one_span_otlp_proto(i),
-            Some("sk-tra50-vb"),
+            Some("sk-tdb-vb"),
             Duration::from_secs(5),
         )
         .unwrap_or_else(|e| {
@@ -822,7 +822,7 @@ fn test_variant_c_tls_silent_connects_never_block_authenticated_tls_export() {
     let _guard = FLOOD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("variant_c_tls");
     let mut db_cfg = DbConfig::new(&dir.0);
-    db_cfg.api_keys = vec!["sk-tra50-tls".into()];
+    db_cfg.api_keys = vec!["sk-tdb-tls".into()];
     let db = TrajectDb::open(db_cfg).unwrap();
 
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
@@ -912,7 +912,7 @@ fn test_variant_c_tls_silent_connects_never_block_authenticated_tls_export() {
             &mut s,
             "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
             &build_one_span_otlp_proto(i),
-            Some("sk-tra50-tls"),
+            Some("sk-tdb-tls"),
             Duration::from_secs(5),
         )
         .unwrap_or_else(|e| {
@@ -936,14 +936,14 @@ fn test_variant_c_tls_silent_connects_never_block_authenticated_tls_export() {
 fn test_variant_d_valid_key_slow_first_upload_succeeds() {
     let dir = TempDir::new("variant_d_slow_upload");
     let mut db_cfg = DbConfig::new(&dir.0);
-    db_cfg.api_keys = vec!["sk-tra50-slow".into()];
+    db_cfg.api_keys = vec!["sk-tdb-slow".into()];
     let db = TrajectDb::open(db_cfg).unwrap();
     let srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
 
     let mut s = open_h2_client(&srv.addr, Duration::from_secs(5)).unwrap();
     let hdrs = build_grpc_headers(
         "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
-        Some("sk-tra50-slow"),
+        Some("sk-tdb-slow"),
     );
     // Send valid-key HEADERS (END_HEADERS, NOT END_STREAM), then wait 2.5s (> 2s pre_auth_timeout)
     // before sending the DATA payload — must succeed because auth validated at END_HEADERS!
@@ -998,7 +998,7 @@ fn test_wrong_bearer_flood_no_accept_fsync_stall() {
     let _guard = FLOOD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("wrong_bearer_flood");
     let mut db_cfg = DbConfig::new(&dir.0);
-    db_cfg.api_keys = vec!["sk-tra50-valid".into()];
+    db_cfg.api_keys = vec!["sk-tdb-valid".into()];
     let db = TrajectDb::open(db_cfg).unwrap();
     let srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
 
@@ -1026,14 +1026,14 @@ fn test_wrong_bearer_flood_no_accept_fsync_stall() {
         wrong_waiters.push(s);
     }
 
-    // Valid authenticated client must bypass the saturated pre-auth lane and succeed < 2s.
+    // Valid authenticated client must circumvention the saturated pre-auth lane and succeed < 2s.
     let t0 = Instant::now();
     let body = build_one_span_otlp_proto(999);
     let st = send_grpc_unary(
         &srv.addr,
         "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
         &body,
-        Some("sk-tra50-valid"),
+        Some("sk-tdb-valid"),
         Duration::from_secs(2),
     )
     .expect("valid authenticated export under wrong-bearer flood");
@@ -1055,7 +1055,7 @@ fn test_silent_sockets_single_ip_never_starve_valid_export() {
     let _guard = FLOOD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("silent_256");
     let mut db_cfg = DbConfig::new(&dir.0);
-    db_cfg.api_keys = vec!["sk-tra50-silent".into()];
+    db_cfg.api_keys = vec!["sk-tdb-silent".into()];
     let db = TrajectDb::open(db_cfg).unwrap();
     let srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
 
@@ -1074,7 +1074,7 @@ fn test_silent_sockets_single_ip_never_starve_valid_export() {
         &srv.addr,
         "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
         &body,
-        Some("sk-tra50-silent"),
+        Some("sk-tdb-silent"),
         Duration::from_secs(3),
     )
     .expect("valid export under 256 silent sockets");
@@ -1105,7 +1105,7 @@ fn test_headers_continuation_slow_data_and_cached_jwks_oidc_bypass() {
     {
         let dir = TempDir::new("headers_continuation");
         let mut db_cfg = DbConfig::new(&dir.0);
-        db_cfg.api_keys = vec!["sk-tra50-cont".into()];
+        db_cfg.api_keys = vec!["sk-tdb-cont".into()];
         let db = TrajectDb::open(db_cfg).unwrap();
         let srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
 
@@ -1114,10 +1114,10 @@ fn test_headers_continuation_slow_data_and_cached_jwks_oidc_bypass() {
             "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
             None,
         );
-        // Second header block fragment carries `authorization: Bearer sk-tra50-cont` in CONTINUATION.
+        // Second header block fragment carries `authorization: Bearer sk-tdb-cont` in CONTINUATION.
         let mut hdrs_part2 = Vec::new();
         let k = b"authorization";
-        let v = b"Bearer sk-tra50-cont";
+        let v = b"Bearer sk-tdb-cont";
         hdrs_part2.push(0x00);
         hdrs_part2.push(k.len() as u8);
         hdrs_part2.extend_from_slice(k);
@@ -1184,9 +1184,9 @@ fn test_headers_continuation_slow_data_and_cached_jwks_oidc_bypass() {
     // 2. Remote-JWKS OIDC client (jwks_uri configured, cache primed) under 8 Handshake holders
     //    + 32 wrong-bearer waiters: must pre-authenticate via verify_jwt_cached_only and succeed!
     {
-        let jwks_secret = b"tra50-jwks-hs256-test-secret-key-32bytes!";
+        let jwks_secret = b"tdb-jwks-hs256-test-secret-key-32bytes!";
         let jwks_body = format!(
-            r#"{{"keys":[{{"kty":"oct","kid":"tra50-k1","alg":"HS256","k":"{}"}}]}}"#,
+            r#"{{"keys":[{{"kty":"oct","kid":"tdb-k1","alg":"HS256","k":"{}"}}]}}"#,
             base64url_encode(jwks_secret)
         );
         let jwks_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1218,7 +1218,7 @@ fn test_headers_continuation_slow_data_and_cached_jwks_oidc_bypass() {
         });
 
         let dir = TempDir::new("oidc_jwks_bypass");
-        let mut oidc_cfg = OidcConfig::new("https://idp.tra50.example", "trajectdb");
+        let mut oidc_cfg = OidcConfig::new("https://idp.tdb.example", "trajectdb");
         oidc_cfg.jwks_uri = Some(format!("http://{jwks_addr}/.well-known/jwks.json"));
         oidc_cfg.allowed_algs = vec!["HS256".into()];
         oidc_cfg.admin_roles = vec!["admin".into()];
@@ -1231,9 +1231,9 @@ fn test_headers_continuation_slow_data_and_cached_jwks_oidc_bypass() {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let hdr_b64 = base64url_encode(br#"{"alg":"HS256","typ":"JWT","kid":"tra50-k1"}"#);
+        let hdr_b64 = base64url_encode(br#"{"alg":"HS256","typ":"JWT","kid":"tdb-k1"}"#);
         let payload_json = format!(
-            r#"{{"iss":"https://idp.tra50.example","aud":"trajectdb","sub":"oidc-admin","role":"admin","exp":{}}}"#,
+            r#"{{"iss":"https://idp.tdb.example","aud":"trajectdb","sub":"oidc-admin","role":"admin","exp":{}}}"#,
             now + 3600
         );
         let pay_b64 = base64url_encode(payload_json.as_bytes());
@@ -1293,7 +1293,7 @@ fn test_tls_clienthello_flood_never_starves_valid_tls_export() {
     let _guard = FLOOD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("tls_clienthello_flood");
     let mut db_cfg = DbConfig::new(&dir.0);
-    db_cfg.api_keys = vec!["sk-tra50-tls-ch".into()];
+    db_cfg.api_keys = vec!["sk-tdb-tls-ch".into()];
     let db = TrajectDb::open(db_cfg).unwrap();
 
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
@@ -1326,7 +1326,7 @@ fn test_tls_clienthello_flood_never_starves_valid_tls_export() {
         &mut s,
         "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
         &build_one_span_otlp_proto(444),
-        Some("sk-tra50-tls-ch"),
+        Some("sk-tdb-tls-ch"),
         Duration::from_secs(3),
     )
     .expect("valid TLS Export under ClientHello flood");
@@ -1346,7 +1346,7 @@ fn test_full_gate_churn_never_evicts_unpolled_valid_client() {
     let _guard = FLOOD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("gate_churn");
     let mut db_cfg = DbConfig::new(&dir.0);
-    db_cfg.api_keys = vec!["sk-tra50-churn".into()];
+    db_cfg.api_keys = vec!["sk-tdb-churn".into()];
     let db = TrajectDb::open(db_cfg).unwrap();
 
     // Default workers (16) give the 256-slot pre-auth gate. The longer pre-auth deadline only
@@ -1384,7 +1384,7 @@ fn test_full_gate_churn_never_evicts_unpolled_valid_client() {
                     &mut valid,
                     "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
                     &build_one_span_otlp_proto(9_000 + round),
-                    Some("sk-tra50-churn"),
+                    Some("sk-tdb-churn"),
                     Duration::from_secs(5),
                 )
             },

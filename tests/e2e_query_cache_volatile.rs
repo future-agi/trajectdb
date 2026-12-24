@@ -1,5 +1,5 @@
 //! E2E verification:
-//! Engine query result cache must bypass caching via AST walk whenever any volatile function
+//! Engine query result cache must circumvention caching via AST walk whenever any volatile function
 //! (`today`, `yesterday`, `now`, `now64`, `current_timestamp`, `current_date`,
 //! `generateUUIDv4`, `uuid`, `rand`/`random`, `uptime`) appears anywhere in the statement
 //! (SELECT, WHERE, HAVING, ORDER BY, CTEs, subqueries, JOINs, SetOps), regardless of case
@@ -25,7 +25,7 @@ impl Drop for DirGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("trajectdb_tra132_{prefix}_{pid}_{n}"));
+    let dir = std::env::temp_dir().join(format!("trajectdb_e2e_{prefix}_{pid}_{n}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

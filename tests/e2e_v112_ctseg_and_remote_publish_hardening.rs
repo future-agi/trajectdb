@@ -2,7 +2,7 @@
 //!
 //! Verifies EVERY ONE of the 9 hardening security, memory-safety, concurrency, and
 //! correctness findings permanently:
-//! 1. Malformed `COL_ENC_DICT_STR_FDBP` (`12`) empty-dict partial-null bypass &
+//! 1. Malformed `COL_ENC_DICT_STR_FDBP` (`12`) empty-dict partial-null circumvention &
 //!    lying BP128 / Delta-BP128 header `max_val` OOB slice panic -> rejected with `Corruption`.
 //! 2. Remote `.ctseg` publish `table_uuid` + `dir_crc` disambiguation
 //!    across `DROP TABLE`+`CREATE TABLE` & TDE upgrade, random 64-bit hex manifest commit nonce,
@@ -12,7 +12,7 @@
 //! 4. Remote object-key prefix confinement (`..`, leading `/`, `\`, NUL, cross-tenant
 //!    escape), `rseg.tde_encrypted && !meta.tde_encrypted` plaintext downgrade rejection, and
 //!    error propagation on `WRITE_SEQ_COL_ID` TDE sniff read.
-//! 5. Crypto-shredded / tampered `NamedKey` column `COUNT(col)` MUST NOT bypass AEAD
+//! 5. Crypto-shredded / tampered `NamedKey` column `COUNT(col)` MUST NOT circumvention AEAD
 //!    verification via the O(1) directory metadata fast path.
 //! 6. `set_key_ring` atomic cache invalidation under
 //!    `tables.write()`, off-lock `publish_to_object_store` & `prepare_remote_refresh` (deadlock
@@ -62,7 +62,7 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "trajectdb_v112_rt1_{tag}_{}_{id}",
+            "trajectdb_v112_ctseg_{tag}_{}_{id}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);
@@ -588,7 +588,7 @@ fn test_remote_publish_collision_drop_recreate_tde_and_manifest_nonce() {
     assert_eq!(rows_e1[0]["tag"], JsonValue::String("epoch1_old_data".into()));
 
     // 2B. TDE upgrade in-place (same table_uuid, same table name) MUST upload new encrypted `.ctseg`!
-    let kr = KeyRing::new(1, derive_key_from_secret("rt1-tde-upgrade-secret"));
+    let kr = KeyRing::new(1, derive_key_from_secret("sec_tde-upgrade-secret"));
     writer.upgrade_to_tde_key_ring(|| Ok(kr.clone())).unwrap();
     let m3 = writer
         .publish_to_object_store(obj.as_ref(), "tenantA", 3)
@@ -1054,7 +1054,7 @@ fn test_ctseg_unbounded_dir_and_offset_overflow_rejected() {
 #[test]
 fn test_remote_prefix_confinement_tde_enforcement_and_sniff_error() {
     // Seed a valid plaintext segment on disk to reuse bytes.
-    let tmp = TempDir::new("rt1_p0_5");
+    let tmp = TempDir::new("sec_p0_5");
     let local = CustomTableStore::open(&tmp.0).unwrap();
     local
         .create_table(
@@ -1208,7 +1208,7 @@ fn test_remote_prefix_confinement_tde_enforcement_and_sniff_error() {
     // 4D. The sniff's own 1-byte read (no silent `let Ok(...)` swallow). A wide table's directory
     // pushes the first block past the mount prefix, so the sniff reads it on its own; the fault
     // fails only a read that starts at that offset.
-    let wide_tmp = TempDir::new("rt1_p0_5_wide");
+    let wide_tmp = TempDir::new("sec_wide");
     let wide = CustomTableStore::open(&wide_tmp.0).unwrap();
     let wide_cols: Vec<CustomColDef> = (0..1000)
         .map(|i| CustomColDef::new(format!("wide_column_{i:04}"), CustomColType::Int64))
@@ -1271,12 +1271,12 @@ fn test_remote_prefix_confinement_tde_enforcement_and_sniff_error() {
 }
 
 // =================================================================================================
-// 5. Crypto-shredded / tampered `NamedKey` `COUNT(col)` MUST NOT bypass AEAD via O(1) path
+// 5. Crypto-shredded / tampered `NamedKey` `COUNT(col)` MUST NOT circumvention AEAD via O(1) path
 // =================================================================================================
 
 #[test]
 fn test_crypto_shredded_named_key_count_col_no_o1_bypass() {
-    let tmp = TempDir::new("rt1_p0_6_named_key");
+    let tmp = TempDir::new("sec_named_key");
     let kr1 = KeyRing::new_named_vault_only();
     kr1.register_named_key("tenant_pii", derive_key_from_secret("pii-key-v1-original"))
         .unwrap();
@@ -1412,7 +1412,7 @@ impl ObjectStore for ReentrantHookObjectStore {
 
 #[test]
 fn test_cache_invalidation_offlock_and_two_phase_monotonic_refresh() {
-    let tmp = TempDir::new("rt1_two_phase");
+    let tmp = TempDir::new("sec_two_phase");
     let writer = Arc::new(CustomTableStore::open(&tmp.0).unwrap());
     writer
         .create_table(
@@ -1542,8 +1542,8 @@ fn test_cache_invalidation_offlock_and_two_phase_monotonic_refresh() {
     );
 
     // 6D. `set_key_ring` clears block cache atomically under `tables.write()` & fails closed on read!
-    let tmp_tde = TempDir::new("rt1_kr_cache");
-    let kr = KeyRing::new(1, derive_key_from_secret("rt1-kr-cache-secret"));
+    let tmp_tde = TempDir::new("sec_kr_cache");
+    let kr = KeyRing::new(1, derive_key_from_secret("sec_kr-cache-secret"));
     let tde_store = CustomTableStore::open_with_keyring(&tmp_tde.0, Some(kr)).unwrap();
     tde_store
         .create_table(
@@ -1595,7 +1595,7 @@ fn test_cache_invalidation_offlock_and_two_phase_monotonic_refresh() {
 
 #[test]
 fn test_zdf3_uncapped_tile_rows_oom_and_crc_propagation() {
-    // 7A. 42-byte ZDF3 blob declaring `tile_rows = 4_000_000` (100 MiB Vec<String> OOM bomb!)
+    // 7A. 42-byte ZDF3 blob declaring `tile_rows = 4_000_000` (100 MiB Vec<String> oversized allocation payload!)
     //     Layout: [magic 5B][ver 1B][num_rows 4B][tile_rows 4B][num_tiles 4B][dict_raw 4B][dict_comp 4B]
     //             [1 tile desc: raw_len 4B, comp_len 4B, tcrc 4B][crc32c 4B] = 42 bytes total!
     let mut bomb = Vec::with_capacity(42);
@@ -1719,7 +1719,7 @@ fn test_zdf3_uncapped_tile_rows_oom_and_crc_propagation() {
 fn test_single_segment_mergetree_optimize_final_reclaims_dropped_cols() {
     // Case 8A: Unordered single-segment MergeTree (`order_by: vec![]`)
     {
-        let tmp = TempDir::new("rt1_drop_unordered");
+        let tmp = TempDir::new("sec_drop_unordered");
         let store = CustomTableStore::open(&tmp.0).unwrap();
         store
             .create_table(
@@ -1773,7 +1773,7 @@ fn test_single_segment_mergetree_optimize_final_reclaims_dropped_cols() {
 
     // Case 8B: Already-sorted single-segment MergeTree (`order_by: vec!["id"]`) hitting line 11712
     {
-        let tmp = TempDir::new("rt1_drop_sorted");
+        let tmp = TempDir::new("sec_drop_sorted");
         let store = CustomTableStore::open(&tmp.0).unwrap();
         store
             .create_table(
@@ -1836,7 +1836,7 @@ fn test_scan_segment_tiles_for_join_prevalidates_before_streaming_seg0() {
     // Case 9A: Unsupported column type (`Array(Int64)`) in `out_col_indices` with flushed segment 0
     //          + buffered memtable -> MUST return Ok(false) with ZERO probe_fn calls!
     {
-        let tmp = TempDir::new("rt1_join_preval_type");
+        let tmp = TempDir::new("sec_join_preval_type");
         let store = CustomTableStore::open(&tmp.0).unwrap();
         store
             .create_table(
@@ -1889,7 +1889,7 @@ fn test_scan_segment_tiles_for_join_prevalidates_before_streaming_seg0() {
     //          (non-numeric string in nullable Int64 memtable row) -> MUST return Ok(false) with ZERO
     //          probe_fn invocations (preventing duplicate rows on general-path fallback)!
     {
-        let tmp = TempDir::new("rt1_join_preval_mem");
+        let tmp = TempDir::new("sec_join_preval_mem");
         let store = CustomTableStore::open(&tmp.0).unwrap();
         store
             .create_table(

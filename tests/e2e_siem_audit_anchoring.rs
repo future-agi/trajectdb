@@ -22,14 +22,14 @@ use trajectdb::DbError;
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra72_{label}_{}",
+        "trajectdb_e2e_{label}_{}",
         SpanId::new_random().to_hex()
     ));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-/// Public unkeyed v1 BLAKE3 formula (what an attacker without the server MAC key can compute).
+/// Public unkeyed v1 BLAKE3 formula (what an malformed input without the server MAC key can compute).
 fn unkeyed_v1_hash(ev: &AuditEvent) -> String {
     let mut h = Blake3Hasher::new();
     h.update(b"trajectdb-siem-audit-v1:");
@@ -133,7 +133,7 @@ fn test_case_a_offline_truncation_detected_on_reopen() {
     let rep = reopened.verify_chain().unwrap();
     assert!(
         !rep.valid,
-        "TRA-72(a): offline truncation of siem_audit.jsonl MUST fail verify_chain(), got {rep:?}"
+        "regression(a): offline truncation of siem_audit.jsonl MUST fail verify_chain(), got {rep:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -176,7 +176,7 @@ fn test_case_b_offline_unkeyed_rewrite_detected_on_reopen() {
     let rep = reopened.verify_chain().unwrap();
     assert!(
         !rep.valid,
-        "TRA-72(b): offline unkeyed rewrite of lines 2-3 MUST fail verify_chain(), got {rep:?}"
+        "regression(b): offline unkeyed rewrite of lines 2-3 MUST fail verify_chain(), got {rep:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -204,7 +204,7 @@ fn test_case_c_live_truncation_detected_without_append() {
     let rep = logger.verify_chain().unwrap();
     assert!(
         !rep.valid,
-        "TRA-72(c): live truncation before next append MUST fail verify_chain(), got {rep:?}"
+        "regression(c): live truncation before next append MUST fail verify_chain(), got {rep:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -217,7 +217,7 @@ fn test_case_d_http_restart_after_truncation_reports_invalid() {
     // 1. Start server, run authenticated requests, verify valid:true.
     {
         let mut cfg = DbConfig::new(&dir);
-        cfg.api_keys = vec!["tra72_admin_key".into()];
+        cfg.api_keys = vec!["tdb_admin_key".into()];
         let db = TrajectDb::open(cfg).unwrap();
         let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
         let addr = srv.addr.clone();
@@ -227,7 +227,7 @@ fn test_case_d_http_restart_after_truncation_reports_invalid() {
                 &addr,
                 "POST",
                 "/api/v1/query",
-                &[("X-Api-Key", "tra72_admin_key")],
+                &[("X-Api-Key", "tdb_admin_key")],
                 br#"{"query":"SELECT 1"}"#,
             );
             assert_eq!(st, 200);
@@ -237,7 +237,7 @@ fn test_case_d_http_restart_after_truncation_reports_invalid() {
             &addr,
             "GET",
             "/api/v1/audit/verify",
-            &[("X-Api-Key", "tra72_admin_key")],
+            &[("X-Api-Key", "tdb_admin_key")],
             b"",
         );
         assert_eq!(st, 200);
@@ -274,7 +274,7 @@ fn test_case_d_http_restart_after_truncation_reports_invalid() {
             let mut opened = None;
             for _ in 0..100 {
                 let mut cfg = DbConfig::new(&dir);
-                cfg.api_keys = vec!["tra72_admin_key".into()];
+                cfg.api_keys = vec!["tdb_admin_key".into()];
                 match TrajectDb::open(cfg) {
                     Ok(d) => {
                         opened = Some(d);
@@ -295,7 +295,7 @@ fn test_case_d_http_restart_after_truncation_reports_invalid() {
             &addr,
             "GET",
             "/api/v1/audit/verify",
-            &[("X-Api-Key", "tra72_admin_key")],
+            &[("X-Api-Key", "tdb_admin_key")],
             b"",
         );
         assert_eq!(st, 200);
@@ -303,7 +303,7 @@ fn test_case_d_http_restart_after_truncation_reports_invalid() {
         assert_eq!(
             parsed.get("valid"),
             Some(&JsonValue::Bool(false)),
-            "TRA-72(d): HTTP /api/v1/audit/verify after offline truncation MUST return valid:false, got {parsed:?}"
+            "regression(d): HTTP /api/v1/audit/verify after offline truncation MUST return valid:false, got {parsed:?}"
         );
         drop(srv);
     }
@@ -358,7 +358,7 @@ fn test_shutdown_checkpoint_anchors_buffered_read_outcomes() {
     let rep = reopened.verify_chain().unwrap();
     assert!(
         !rep.valid,
-        "TRA-72: cutting a buffered record anchored at graceful shutdown MUST fail verify_chain(), got {rep:?}"
+        "cutting a buffered record anchored at graceful shutdown MUST fail verify_chain(), got {rep:?}"
     );
 
     drop(reopened);
@@ -373,7 +373,7 @@ fn test_shutdown_checkpoint_anchors_buffered_read_outcomes() {
 #[test]
 fn test_case_d_control_http_clean_restart_stays_valid() {
     let dir = temp_dir("case_d_control");
-    let key = "tra72_admin_key";
+    let key = "tdb_admin_key";
     let verify = |addr: &str| {
         let (st, body) = http_req(addr, "GET", "/api/v1/audit/verify", &[("X-Api-Key", key)], b"");
         assert_eq!(st, 200);
@@ -436,7 +436,7 @@ fn test_case_d_control_http_clean_restart_stays_valid() {
     assert_eq!(
         parsed.get("valid"),
         Some(&JsonValue::Bool(true)),
-        "TRA-72(d) control: a clean restart with an untouched ledger MUST stay valid:true, got {parsed:?}"
+        "regression(d) control: a clean restart with an untouched ledger MUST stay valid:true, got {parsed:?}"
     );
     assert!(
         parsed.get("checkpoint_problem").is_none(),
@@ -501,7 +501,7 @@ fn test_anchor_mac_mismatch_with_same_key_is_reported() {
             "an edited checkpoint under the same key must be reported as a MAC mismatch"
         );
         let rep = reopened.verify_chain().unwrap();
-        assert!(!rep.valid, "TRA-72: edited checkpoint MUST fail verify_chain(), got {rep:?}");
+        assert!(!rep.valid, "edited checkpoint MUST fail verify_chain(), got {rep:?}");
         assert!(
             reopened
                 .log_event("mallory", "admin", "acme", "q4", "/query", "allow")
@@ -542,10 +542,10 @@ fn test_erasure_proof_requires_recorded_tip_in_verified_chain() {
     };
 
     let db = open();
-    db.create_named_encryption_key("tra72_erase_k", [0x22u8; 32])
+    db.create_named_encryption_key("tdb_erase_k", [0x22u8; 32])
         .unwrap();
-    assert!(db.shred_named_encryption_key("tra72_erase_k").unwrap());
-    let receipt = db.prove_erasure("tra72_erase_k").unwrap();
+    assert!(db.shred_named_encryption_key("tdb_erase_k").unwrap());
+    let receipt = db.prove_erasure("tdb_erase_k").unwrap();
     let receipt_json = receipt.to_json_value().to_canonical_string();
     let before = db.verify_proof_json(&receipt_json).unwrap();
     assert_eq!(
@@ -577,13 +577,13 @@ fn test_erasure_proof_requires_recorded_tip_in_verified_chain() {
         .collect();
     assert!(!db.audit_logger().contains_verified_tip(&tip_hex).unwrap());
 
-    match db.prove_erasure("tra72_erase_k") {
+    match db.prove_erasure("tdb_erase_k") {
         Err(DbError::Corruption(msg)) => assert!(
             msg.contains("refusing to issue erasure proof"),
             "unexpected refusal: {msg}"
         ),
         other => panic!(
-            "TRA-72: PROVE ERASURE MUST refuse when the recorded tip is absent from a valid chain, got {other:?}"
+            "PROVE ERASURE MUST refuse when the recorded tip is absent from a valid chain, got {other:?}"
         ),
     }
     let after = db.verify_proof_json(&receipt_json).unwrap();
@@ -600,12 +600,12 @@ fn test_erasure_proof_requires_recorded_tip_in_verified_chain() {
     assert_eq!(
         after.get("audit_chain_valid").and_then(|v| v.as_bool()),
         Some(false),
-        "TRA-72: VERIFY PROOF MUST fail the audit check when the recorded tip is absent: {after:?}"
+        "VERIFY PROOF MUST fail the audit check when the recorded tip is absent: {after:?}"
     );
     assert_eq!(
         after.get("valid").and_then(|v| v.as_bool()),
         Some(false),
-        "TRA-72: VERIFY PROOF MUST report valid:false when the recorded tip is absent: {after:?}"
+        "VERIFY PROOF MUST report valid:false when the recorded tip is absent: {after:?}"
     );
 
     drop(db);
@@ -659,12 +659,12 @@ fn test_compliance_bundle_requires_recorded_tip_at_recorded_count() {
         assert_eq!(
             flag(&out, "signature_valid"),
             Some(false),
-            "TRA-72: a bundle with a tampered {label} MUST fail its signature: {out:?}"
+            "a bundle with a tampered {label} MUST fail its signature: {out:?}"
         );
         assert_eq!(
             flag(&out, "audit_chain_valid"),
             Some(false),
-            "TRA-72: a bundle with a tampered {label} MUST NOT pass the ledger check: {out:?}"
+            "a bundle with a tampered {label} MUST NOT pass the ledger check: {out:?}"
         );
         assert_eq!(flag(&out, "valid"), Some(false), "{label}: {out:?}");
     }
@@ -696,12 +696,12 @@ fn test_compliance_bundle_requires_recorded_tip_at_recorded_count() {
     assert_eq!(
         flag(&after, "audit_chain_valid"),
         Some(false),
-        "TRA-72: a bundle whose recorded tip is no longer entry {count} of the ledger MUST fail the audit check: {after:?}"
+        "a bundle whose recorded tip is no longer entry {count} of the ledger MUST fail the audit check: {after:?}"
     );
     assert_eq!(
         flag(&after, "valid"),
         Some(false),
-        "TRA-72: a bundle whose recorded tip is gone MUST report valid:false: {after:?}"
+        "a bundle whose recorded tip is gone MUST report valid:false: {after:?}"
     );
 
     drop(db);
@@ -715,14 +715,14 @@ fn test_compliance_bundle_requires_recorded_tip_at_recorded_count() {
 fn test_http_compliance_bundle_ledger_check_is_superuser_only() {
     let dir = temp_dir("compliance_verify_http");
     let route = "/api/v1/security/compliance-report/verify";
-    let super_auth = ("Authorization", "Bearer tra72_super_key");
-    let admin_auth = ("Authorization", "Bearer tra72_ops_admin_key");
+    let super_auth = ("Authorization", "Bearer tdb_super_key");
+    let admin_auth = ("Authorization", "Bearer tdb_ops_admin_key");
 
     let mut cfg = DbConfig::new(&dir);
-    cfg.api_keys = vec!["tra72_super_key".into()];
+    cfg.api_keys = vec!["tdb_super_key".into()];
     let db = TrajectDb::open(cfg).unwrap();
     db.create_role(RoleDef {
-        role_name: "tra72_ops_admin".into(),
+        role_name: "tdb_ops_admin".into(),
         is_superuser: false,
         can_write: true,
         can_admin: true,
@@ -731,7 +731,7 @@ fn test_http_compliance_bundle_ledger_check_is_superuser_only() {
         created_ns: now_unix_nanos(),
     })
     .unwrap();
-    db.set_role_api_key("tra72_ops_admin", Some("tra72_ops_admin_key"))
+    db.set_role_api_key("tdb_ops_admin", Some("tdb_ops_admin_key"))
         .unwrap();
     let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
     let addr = srv.addr.clone();
@@ -749,7 +749,7 @@ fn test_http_compliance_bundle_ledger_check_is_superuser_only() {
     assert_eq!(
         st,
         403,
-        "TRA-72: a non-superuser MUST be refused: {}",
+        "a non-superuser MUST be refused: {}",
         String::from_utf8_lossy(&denied_body)
     );
     let denied = db
@@ -794,8 +794,8 @@ fn test_cli_verify_compliance_bundle_ledger_check() {
     let dir_a = temp_dir("cli_ledger_a");
     let dir_b = temp_dir("cli_ledger_b");
     let out_dir = temp_dir("cli_ledger_out");
-    let key_a = "tra72_cli_super_a";
-    let key_b = "tra72_cli_super_b";
+    let key_a = "tdb_cli_super_a";
+    let key_b = "tdb_cli_super_b";
     let signature_err = "did not accept the bundle signature";
     let missing_tip_err = "is not entry";
 
@@ -865,11 +865,11 @@ fn test_cli_verify_compliance_bundle_ledger_check() {
     let ok_err = String::from_utf8_lossy(&ok.stderr);
     assert!(
         ok.status.success(),
-        "TRA-72: --bundle --url <issuer> must pass: stdout={ok_out}\nstderr={ok_err}"
+        "--bundle --url <issuer> must pass: stdout={ok_out}\nstderr={ok_err}"
     );
     assert!(
         ok_out.contains("Ledger Check:") && ok_out.contains("PASS (http://"),
-        "TRA-72: --bundle --url must print the ledger check line: {ok_out}"
+        "--bundle --url must print the ledger check line: {ok_out}"
     );
 
     // (a) --json adds the node's answer as `ledger_check`.
@@ -882,7 +882,7 @@ fn test_cli_verify_compliance_bundle_ledger_check() {
     );
     assert!(
         ok_json.status.success(),
-        "TRA-72: --bundle --url --json must pass: {}",
+        "--bundle --url --json must pass: {}",
         String::from_utf8_lossy(&ok_json.stderr)
     );
     let saved_report = json::parse(String::from_utf8_lossy(&ok_json.stdout).trim()).unwrap();
@@ -918,12 +918,12 @@ fn test_cli_verify_compliance_bundle_ledger_check() {
         let rejected_err = String::from_utf8_lossy(&rejected.stderr);
         assert!(
             !rejected.status.success(),
-            "TRA-72: saved --json output ({label}) must be rejected as --bundle input: stdout={}",
+            "saved --json output ({label}) must be rejected as --bundle input: stdout={}",
             String::from_utf8_lossy(&rejected.stdout)
         );
         assert!(
             rejected_err.contains("unexpected unsigned top-level envelope field 'ledger_check'"),
-            "TRA-72: the rejection ({label}) must name ledger_check: {rejected_err}"
+            "the rejection ({label}) must name ledger_check: {rejected_err}"
         );
     }
 
@@ -958,12 +958,12 @@ fn test_cli_verify_compliance_bundle_ledger_check() {
     let wrong_err = String::from_utf8_lossy(&wrong_node.stderr);
     assert!(
         !wrong_node.status.success(),
-        "TRA-72: --url to a node that did not sign the bundle must fail: stdout={}",
+        "--url to a node that did not sign the bundle must fail: stdout={}",
         String::from_utf8_lossy(&wrong_node.stdout)
     );
     assert!(
         wrong_err.contains(signature_err) && !wrong_err.contains(missing_tip_err),
-        "TRA-72: a rejected signature must be reported as such: {wrong_err}"
+        "a rejected signature must be reported as such: {wrong_err}"
     );
 
     // (c) TRAJECTDB_URL alone does not turn the ledger check on (if it did, B would fail it).
@@ -974,12 +974,12 @@ fn test_cli_verify_compliance_bundle_ledger_check() {
     let env_out = String::from_utf8_lossy(&env_only.stdout);
     assert!(
         env_only.status.success(),
-        "TRA-72: TRAJECTDB_URL alone must keep --bundle offline: stdout={env_out}\nstderr={}",
+        "TRAJECTDB_URL alone must keep --bundle offline: stdout={env_out}\nstderr={}",
         String::from_utf8_lossy(&env_only.stderr)
     );
     assert!(
         env_out.contains("offline (--bundle)") && !env_out.contains("Ledger Check:"),
-        "TRA-72: TRAJECTDB_URL alone must not run the ledger check: {env_out}"
+        "TRAJECTDB_URL alone must not run the ledger check: {env_out}"
     );
 
     // (d) Stop A, delete its ledger and checkpoint together, restart and log 2 events.
@@ -1008,12 +1008,12 @@ fn test_cli_verify_compliance_bundle_ledger_check() {
     let reset_err = String::from_utf8_lossy(&reset.stderr);
     assert!(
         !reset.status.success(),
-        "TRA-72: --url after a ledger reset must fail: stdout={}",
+        "--url after a ledger reset must fail: stdout={}",
         String::from_utf8_lossy(&reset.stdout)
     );
     assert!(
         reset_err.contains(missing_tip_err) && !reset_err.contains(signature_err),
-        "TRA-72: a missing audit tip must be reported separately from the signature: {reset_err}"
+        "a missing audit tip must be reported separately from the signature: {reset_err}"
     );
 
     drop(srv_a);

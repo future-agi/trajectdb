@@ -6,7 +6,7 @@
 //!    SOC 2 CC6.1/CC6.7, GDPR Art. 17/32, EU AI Act Art. 12, NIST SP 800-208 / FIPS 203-204,
 //!    100% offline public-key verification, 21-point 1-byte tamper rejection, and zero-secret audit.
 //! 3. In-Tree Deterministic Structured Continuous Fuzzing Suite across ALL 8 Attack Surfaces:
-//!    - 2,000+ mutated adversarial inputs per surface (`16,000+` total in `< 5s` in CI!)
+//!    - 2,000+ mutated hardening inputs per surface (`16,000+` total in `< 5s` in CI!)
 //!    - Seeded SplitMix64 + XorShift64* structure-aware mutator (bit-flips, truncation, huge
 //!      varints/lengths, nested recursion bombs, invalid UTF-8, and valid-seed splice mutations)
 //!    - Surfaces: (1) SQL/ATQL parser, (2) ClickHouse Native TCP `:9000`, (3) Live PostgreSQL
@@ -212,7 +212,7 @@ impl StructureAwareMutator {
                     out[idx] ^= bit;
                 }
                 1 => {
-                    // Adversarial boundary byte overwrite
+                    // Hardening boundary byte overwrite
                     const INTERESTING: [u8; 16] = [
                         0x00, 0x01, 0x02, 0x04, 0x7E, 0x7F, 0x80, 0x81, 0xFE, 0xFF, b'\'', b'"',
                         b'$', b'(', b')', b'\\',

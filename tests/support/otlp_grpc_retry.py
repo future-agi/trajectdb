@@ -1,7 +1,7 @@
 """Exercise both Export branches with grpcio and an official local Collector.
 
 Requires grpcio, opentelemetry-proto and OTELCOL_BIN. Use the same local
-filesystem object-store outage as the TRA-55 HTTP regression.
+filesystem object-store outage as the OTLP HTTP retry regression.
 """
 import os
 from pathlib import Path

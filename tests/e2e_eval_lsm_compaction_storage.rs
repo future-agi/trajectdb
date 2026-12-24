@@ -78,7 +78,7 @@ fn l1(path: &Path) -> BTreeSet<String> {
 
 fn multi_run(encrypted: bool) {
     // Full ticket scale on demand. The short run still exceeds the L1 split limit.
-    let full = std::env::var_os("TRA243_FULL").is_some();
+    let full = std::env::var_os("tdb_FULL").is_some();
     let n = if full { 200_000 } else { 65_537 };
     let root = Temp::new();
     let mut cfg = DbConfig::new(&root.0);

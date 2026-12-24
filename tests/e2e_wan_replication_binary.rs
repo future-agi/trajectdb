@@ -13,7 +13,7 @@ use trajectdb::codec::json::{self, JsonValue};
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra85_{label}_{}_{}",
+        "trajectdb_e2e_{label}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -199,7 +199,7 @@ fn show_replication_status(addr: &str) -> Option<JsonValue> {
 /// against each frame's `source_region`.
 fn write_region_wan_certs(dir: &Path, regions: &[&str]) {
     let mut ca_params =
-        rcgen::CertificateParams::new(vec!["tra85-wan-region-ca".to_string()]).unwrap();
+        rcgen::CertificateParams::new(vec!["tdb-wan-region-ca".to_string()]).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
@@ -317,7 +317,7 @@ fn spawn_region_node(
 fn test_two_region_wan_replication_residency_and_rpo_lag() {
     let dir = make_temp_dir("wan_two_regions");
     let bin = trajectdb_bin();
-    let hmac = "tra85-shared-wan-hmac-secret-key!";
+    let hmac = "tdb-shared-wan-hmac-secret-key-32!";
 
     let (http_a, http_b, wan_a, wan_b, _data_a, data_b, node_a, mut node_b) =
         retry_on_addr_in_use(3, "two-region WAN startup", |attempt| {
@@ -379,8 +379,8 @@ fn test_two_region_wan_replication_residency_and_rpo_lag() {
     }
 
     // Write one active-active span and one strict us-east-1-only span on A
-    let otlp_global_1 = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000085001","spanId":"0000000000085001","name":"tra85_global_1","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"tenant_id","value":{"stringValue":"global-saas"}}]}]}]}]}"#;
-    let otlp_strict = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000085002","spanId":"0000000000085002","name":"tra85_strict_only","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"tenant_id","value":{"stringValue":"us-strict"}}]}]}]}]}"#;
+    let otlp_global_1 = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000085001","spanId":"0000000000085001","name":"tdb_global_1","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"tenant_id","value":{"stringValue":"global-saas"}}]}]}]}]}"#;
+    let otlp_strict = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000085002","spanId":"0000000000085002","name":"tdb_strict_only","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"tenant_id","value":{"stringValue":"us-strict"}}]}]}]}]}"#;
     let (sg1, bg1) = http_req(&http_a, "POST", "/v1/traces", Some(otlp_global_1)).unwrap();
     assert_eq!(sg1, 200, "ingest global 1 failed: {}", String::from_utf8_lossy(&bg1));
     let (ss, bs) = http_req(&http_a, "POST", "/v1/traces", Some(otlp_strict)).unwrap();
@@ -388,7 +388,7 @@ fn test_two_region_wan_replication_residency_and_rpo_lag() {
 
     // Verify global-saas replicates to B while us-strict is scanned & filtered without reaching B
     wait_until(Duration::from_secs(10), "global-saas span reaches region B", || {
-        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tra85_global_1'") == Some(1)
+        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tdb_global_1'") == Some(1)
     });
 
     // Wait for node A to scan/filter the strict record, receive region B's ACK, and drain
@@ -421,7 +421,7 @@ fn test_two_region_wan_replication_residency_and_rpo_lag() {
         },
     );
     assert_eq!(
-        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tra85_strict_only'"),
+        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tdb_strict_only'"),
         Some(0),
         "STRICT us-east-1 tenant span MUST NEVER replicate to eu-west-1"
     );
@@ -469,7 +469,7 @@ fn test_two_region_wan_replication_residency_and_rpo_lag() {
 
     // Stop region B so it becomes unreachable, write another global-saas span on A, verify lag grows!
     node_b.stop_now();
-    let otlp_global_2 = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000085003","spanId":"0000000000085003","name":"tra85_global_2","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"tenant_id","value":{"stringValue":"global-saas"}}]}]}]}]}"#;
+    let otlp_global_2 = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000085003","spanId":"0000000000085003","name":"tdb_global_2","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"tenant_id","value":{"stringValue":"global-saas"}}]}]}]}]}"#;
     let (sg2, bg2) = http_req(&http_a, "POST", "/v1/traces", Some(otlp_global_2)).unwrap();
     assert_eq!(sg2, 200, "ingest global 2 failed: {}", String::from_utf8_lossy(&bg2));
 
@@ -520,7 +520,7 @@ fn test_two_region_wan_replication_residency_and_rpo_lag() {
         Duration::from_secs(12),
         "region B recovers and receives global 2",
         &mut restarted_children,
-        || query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tra85_global_2'") == Some(1),
+        || query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tdb_global_2'") == Some(1),
     );
     wait_until_with_children(
         Duration::from_secs(10),
@@ -1013,7 +1013,7 @@ fn send_wan_frame_with_client_cert(
     json::parse(std::str::from_utf8(&payload).unwrap()).unwrap()
 }
 
-/// a non-loopback `--wan-bind` starts with dedicated WAN mTLS (`--wan-tls-client-ca`)
+/// A non-loopback `--wan-bind` starts with dedicated WAN mTLS (`--wan-tls-client-ca`)
 /// and no HMAC, and the running listener binds each frame's `source_region` to the peer SAN:
 /// `<region>` or `wan.<region>` by default, or exactly the `--wan-allowed-peers` entry.
 #[test]
@@ -1194,8 +1194,8 @@ fn test_two_region_wan_replication_over_region_san_mtls() {
         }
     }
 
-    let otlp_global = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000085011","spanId":"0000000000085011","name":"tra85_mtls_global","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"tenant_id","value":{"stringValue":"global-saas"}}]}]}]}]}"#;
-    let otlp_strict = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000085012","spanId":"0000000000085012","name":"tra85_mtls_strict","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"tenant_id","value":{"stringValue":"us-strict"}}]}]}]}]}"#;
+    let otlp_global = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000085011","spanId":"0000000000085011","name":"tdb_mtls_global","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"tenant_id","value":{"stringValue":"global-saas"}}]}]}]}]}"#;
+    let otlp_strict = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000085012","spanId":"0000000000085012","name":"tdb_mtls_strict","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{"key":"tenant_id","value":{"stringValue":"us-strict"}}]}]}]}]}"#;
     for body in [&otlp_global[..], &otlp_strict[..]] {
         let (c, b) = http_req(&http_a, "POST", "/v1/traces", Some(body)).unwrap();
         assert_eq!(c, 200, "OTLP ingest on A failed: {}", String::from_utf8_lossy(&b));
@@ -1206,7 +1206,7 @@ fn test_two_region_wan_replication_over_region_san_mtls() {
         "global-saas span reaches region B over WAN mTLS",
         &logs,
         || {
-            query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tra85_mtls_global'")
+            query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tdb_mtls_global'")
                 == Some(1)
         },
     );
@@ -1222,7 +1222,7 @@ fn test_two_region_wan_replication_over_region_san_mtls() {
         },
     );
     assert_eq!(
-        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tra85_mtls_strict'"),
+        query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tdb_mtls_strict'"),
         Some(0),
         "STRICT us-east-1 tenant span must never replicate to eu-west-1 over WAN mTLS"
     );
@@ -1270,7 +1270,7 @@ fn test_wan_peers_without_wan_bind_fails_closed() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// a span appended on the source with no trace or span ID, and with PII under
+/// A span appended on the source with no trace or span ID, and with PII under
 /// `enable_pii_redaction` (`--pii-redact`), is stored on the peer under the IDs the source
 /// assigned and with the source's redaction applied. `e2e_wan_pii_redaction` stops at the
 /// queued frame; this follows the span into the peer's storage.
@@ -1284,8 +1284,8 @@ fn test_idless_redacted_span_reaches_peer_with_source_ids() {
     };
     use trajectdb::{DbConfig, Span, TrajectDb};
 
-    const EMAIL: &str = "tra85.peer.copy@example.com";
-    const NAME: &str = "tra85_idless_redacted";
+    const EMAIL: &str = "tdb.peer.copy@example.com";
+    const NAME: &str = "tdb_idless_redacted";
     let dir = make_temp_dir("wan_idless_pii");
     let us = RegionId::new("us-east-1").unwrap();
     let eu = RegionId::new("eu-west-1").unwrap();
@@ -1402,7 +1402,7 @@ fn test_versioned_write_and_tombstone_replicate_to_peer() {
     use trajectdb::model::ids::{SpanId, TraceId};
     use trajectdb::{DbConfig, Span, TrajectDb};
 
-    const NAME: &str = "tra85_versioned_span";
+    const NAME: &str = "tdb_versioned_span";
     let dir = make_temp_dir("wan_lww_tombstone");
     let us = RegionId::new("us-east-1").unwrap();
     let eu = RegionId::new("eu-west-1").unwrap();
@@ -1692,7 +1692,7 @@ fn test_wan_stateless_node_replicates_append_and_versioned_writes() {
 fn test_unshipped_spans_survive_sender_kill() {
     let dir = make_temp_dir("wan_sender_kill");
     let bin = trajectdb_bin();
-    let hmac = "tra85-shared-wan-hmac-secret-key!";
+    let hmac = "tdb-shared-wan-hmac-secret-key-32!";
 
     let (http_a, http_b, wan_a, wan_b, data_a, data_b, peers_a, peers_b, mut node_a, mut node_b) =
         retry_on_addr_in_use(3, "wan_sender_kill two-region startup", |attempt| {
@@ -1752,11 +1752,11 @@ fn test_unshipped_spans_survive_sender_kill() {
     }
     let otlp = |n: u32| {
         format!(
-            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"000000000000000000000000000{n:05}","spanId":"00000000000{n:05}","name":"tra85_kill_{n}","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"tenant_id","value":{{"stringValue":"global-saas"}}}}]}}]}}]}}]}}"#
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"000000000000000000000000000{n:05}","spanId":"00000000000{n:05}","name":"tdb_kill_{n}","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"tenant_id","value":{{"stringValue":"global-saas"}}}}]}}]}}]}}]}}"#
         )
     };
     let count_on_b = |n: u32| {
-        query_count(&http_b, &format!("SELECT count() FROM spans WHERE name = 'tra85_kill_{n}'"))
+        query_count(&http_b, &format!("SELECT count() FROM spans WHERE name = 'tdb_kill_{n}'"))
     };
 
     let (s1, b1) = http_req(&http_a, "POST", "/v1/traces", Some(otlp(85101).as_bytes())).unwrap();

@@ -52,7 +52,7 @@ const GATE_MAX_WAIT: Duration = Duration::from_secs(180);
 fn temp_dir(label: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "tdb_tra373_{label}_{}_{}_{}",
+        "tdb_e2e_{label}_{}_{}_{}",
         std::process::id(),
         seq,
         now_unix_nanos()
@@ -195,7 +195,7 @@ impl LivePostgresGuard {
 
         let pgdata = root.join("pgdata");
         let pwfile = root.join("pgpass.txt");
-        let password = "pg_tra373_pw_42".to_string();
+        let password = "pg_tdb_pw_42".to_string();
         let user = "pgmirror_user".to_string();
         fs::write(&pwfile, format!("{password}\n")).unwrap();
 
@@ -488,13 +488,13 @@ fn assert_lag_visible_during_copy(
         }
         assert!(
             at <= deadline,
-            "TRA-373 {phase}: PostgreSQL reports {pg_backlog} bytes retained (WAL end {pg_wal_now}), but /metrics did not show wal_lag_bytes > {LAG_THRESHOLD}, lag_alert_active=1, a WAL end tracking PostgreSQL and a non-zero confirmed_flush_lsn within 2 x status interval ({deadline:?}); last scrape: {s:?}"
+            "{phase}: PostgreSQL reports {pg_backlog} bytes retained (WAL end {pg_wal_now}), but /metrics did not show wal_lag_bytes > {LAG_THRESHOLD}, lag_alert_active=1, a WAL end tracking PostgreSQL and a non-zero confirmed_flush_lsn within 2 x status interval ({deadline:?}); last scrape: {s:?}"
         );
         thread::sleep(Duration::from_millis(50));
     };
     assert!(
         at <= deadline,
-        "TRA-373 {phase}: lag became visible after {at:?}, over 2 x status interval ({deadline:?}): {observed:?}"
+        "{phase}: lag became visible after {at:?}, over 2 x status interval ({deadline:?}): {observed:?}"
     );
     assert!(
         gates.copy_blocked.load(Ordering::Acquire) && gates.hold_copy.load(Ordering::Acquire),
@@ -526,7 +526,7 @@ fn assert_lag_visible_before_first_streamed_batch(
     assert_eq!(s.snapshot_complete, 1, "{phase}: {s:?}");
     assert!(
         s.wal_lag > LAG_THRESHOLD && s.alert == 1 && s.wal_end > 0 && s.flush_lsn > 0,
-        "TRA-373 {phase}: with {pg_backlog} bytes retained and streaming not yet applied, /metrics must not report the lag as 0 or below the threshold: {s:?}"
+        "{phase}: with {pg_backlog} bytes retained and streaming not yet applied, /metrics must not report the lag as 0 or below the threshold: {s:?}"
     );
 }
 
@@ -554,7 +554,7 @@ fn assert_lag_clears_after_drain(
         }
         assert!(
             drained_at.elapsed() <= status_interval,
-            "TRA-373 {phase}: the backlog drained but the lag alert did not clear within one status interval ({status_interval:?}): {s:?}"
+            "{phase}: the backlog drained but the lag alert did not clear within one status interval ({status_interval:?}): {s:?}"
         );
         thread::sleep(Duration::from_millis(50));
     }
@@ -564,7 +564,7 @@ fn assert_lag_clears_after_drain(
 fn test_live_pg_wal_lag_and_alert_during_initial_copy_and_backfill() {
     let dir = temp_dir("copy_lag");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        eprintln!("SKIPPING test_tra373_live_pg_wal_lag: local postgres unavailable");
+        eprintln!("SKIPPING test_tdb_live_pg_wal_lag: local postgres unavailable");
         let _ = fs::remove_dir_all(&dir);
         return;
     };
@@ -752,7 +752,7 @@ fn test_live_pg_wal_lag_and_alert_during_initial_copy_and_backfill() {
 fn test_live_pg_idle_copy_keeps_lag_alert_zero() {
     let dir = temp_dir("idle_copy");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        eprintln!("SKIPPING test_tra373_live_pg_idle_copy: local postgres unavailable");
+        eprintln!("SKIPPING test_tdb_live_pg_idle_copy: local postgres unavailable");
         let _ = fs::remove_dir_all(&dir);
         return;
     };

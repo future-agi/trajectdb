@@ -1,4 +1,4 @@
-//! `Standalone E2E tests (using ONLY APIs present on the pre-fix baseline) proving:
+//! Standalone E2E tests (using ONLY APIs present on the pre-fix baseline) proving:
 //! - Without a master `KeyRing`, `CREATE ENCRYPTION KEY`, `ROTATE ENCRYPTION KEY`, and
 //!   `CREATE TABLE ... ENCRYPTED WITH KEY` fail closed with `PermissionDenied` and leave no
 //!   `kms/named_keys.tae2` file behind.
@@ -45,7 +45,7 @@ impl Drop for DirGuard {
 // open with a fresh DbConfig and assert either CREATE was rejected naming a master key OR
 // reopen + SELECT returns 'CANARY' intact.
 fn restart_without_master(flush: bool) {
-    let dir = DirGuard::new("tra16_restart");
+    let dir = DirGuard::new("tdb_restart");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
     assert!(!db.has_key_ring());
     match db.query("CREATE ENCRYPTION KEY 'pii'") {
@@ -95,7 +95,7 @@ fn no_master_flushed_restart() {
 
 #[test]
 fn no_master_sql_and_rust_rejections() {
-    let dir = DirGuard::new("tra16_apis");
+    let dir = DirGuard::new("tdb_apis");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
     assert!(!db.has_key_ring());
     let reject = |result: Result<(), DbError>| {
@@ -128,8 +128,8 @@ fn no_master_sql_and_rust_rejections() {
 #[test]
 fn test_case_a_wal_reopen_with_master() {
     // Positive control (with master key): Case A (WAL-only, no flush) survives drop + reopen!
-    let d_master = DirGuard::new("tra16_case_a_master");
-    let master = derive_key_from_secret("tra16-case-a-master-secret");
+    let d_master = DirGuard::new("tdb_case_a_master");
+    let master = derive_key_from_secret("tdb-case-a-master-secret");
     {
         let mut cfg = DbConfig::new(&d_master.0);
         cfg.key_ring = Some(KeyRing::new(1, master));
@@ -161,8 +161,8 @@ fn test_case_a_wal_reopen_with_master() {
 #[test]
 fn test_case_b_flushed_ctseg_reopen_with_master() {
     // Positive control (with master key): Case B (INSERT -> flush_table -> ROTATE -> INSERT -> flush -> drop -> reopen -> SELECT)
-    let d_master = DirGuard::new("tra16_case_b_master");
-    let master = derive_key_from_secret("tra16-case-b-master-secret");
+    let d_master = DirGuard::new("tdb_case_b_master");
+    let master = derive_key_from_secret("tdb-case-b-master-secret");
     {
         let mut cfg = DbConfig::new(&d_master.0);
         cfg.key_ring = Some(KeyRing::new(1, master));
@@ -195,7 +195,7 @@ fn test_case_b_flushed_ctseg_reopen_with_master() {
 
 #[test]
 fn test_vault_only_keyring_rejected_for_sql_ddl() {
-    let d = DirGuard::new("tra16_vault_only_sql_ddl");
+    let d = DirGuard::new("tdb_vault_only_sql_ddl");
     let vault = KeyRing::new_named_vault_only();
     vault
         .register_named_key("pii", derive_key_from_secret("ephemeral-pii-key"))
@@ -257,8 +257,8 @@ fn test_vault_only_keyring_rejected_for_sql_ddl() {
 
 #[test]
 fn test_save_failure_rolls_back_in_memory_named_key() {
-    let d = DirGuard::new("tra16_rollback");
-    let master = derive_key_from_secret("tra16-rollback-master-secret");
+    let d = DirGuard::new("tdb_rollback");
+    let master = derive_key_from_secret("tdb-rollback-master-secret");
 
     let mut cfg = DbConfig::new(&d.0);
     cfg.key_ring = Some(KeyRing::new(1, master));
@@ -346,7 +346,7 @@ fn stateless_scratch_cannot_acknowledge_named_ddl() {
         object_store::InMemoryObjectStore, stateless_ingest::StatelessS3Config,
     };
 
-    let dir = DirGuard::new("tra16_scratch");
+    let dir = DirGuard::new("tdb_scratch");
     let mut cfg = DbConfig::new(&dir.0).with_stateless_s3(
         Arc::new(InMemoryObjectStore::default()),
         StatelessS3Config::new("local", dir.0.join("cache")),
@@ -435,7 +435,7 @@ fn shipped_serve_named_vault_no_master_and_durable_restart() {
 
     // 1. No master key: named-key DDL fails closed with HTTP 403 naming "master" and clean reopen.
     {
-        let root = DirGuard::new("tra16_cli_nomaster");
+        let root = DirGuard::new("tdb_cli_nomaster");
         let port = free_port();
         let mut child = ChildGuard(Some(
             Command::new(bin)
@@ -498,7 +498,7 @@ fn shipped_serve_named_vault_no_master_and_durable_restart() {
 
     // 2. With --kms-key-file: CREATE/INSERT/ROTATE/INSERT persist sealed kms/named_keys.tae2 and survive restart.
     {
-        let root = DirGuard::new("tra16_cli_durable");
+        let root = DirGuard::new("tdb_cli_durable");
         let db_dir = root.0.join("db");
         fs::create_dir_all(&db_dir).unwrap();
         let master_file = root.0.join("synthetic-master.hex");

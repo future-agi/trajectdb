@@ -21,7 +21,7 @@ impl Drop for DataDir {
 #[test]
 fn router_reads_the_named_source_beside_a_same_name_cte() -> Result<()> {
     let dir =
-        DataDir(std::env::temp_dir().join(format!("tra209_{}", SpanId::new_random().to_hex())));
+        DataDir(std::env::temp_dir().join(format!("tdb_{}", SpanId::new_random().to_hex())));
     let db = Arc::new(TrajectDb::open_path(&dir.0)?);
     let region = RegionId::new("eu-west-1")?;
     let registry = Arc::new(GeoResidencyRegistry::new());

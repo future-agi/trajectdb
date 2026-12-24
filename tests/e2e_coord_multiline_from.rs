@@ -1,4 +1,4 @@
-//! coordinator single-shard metadata classification must use the parsed AST,
+//! Coordinator single-shard metadata classification must use the parsed AST,
 //! not raw text patterns like `" FROM "`, so multiline/tabbed `FROM` queries fan out to all shards
 //! and tableless queries with `" FROM "` in literals still run on one shard.
 
@@ -170,7 +170,7 @@ fn tableless_subqueries_and_show_variants_route_from_ast() {
 
 #[test]
 fn multiline_from_scatters_to_all_shards_and_cli_file_works() {
-    let dir = make_temp_dir("tra210");
+    let dir = make_temp_dir("tdb");
     let (_q0, a0) = spawn_quickstart(&dir, "q0");
     let (_q1, a1) = spawn_quickstart(&dir, "q1");
     let (_c, coord) = spawn_coordinator(&[a0, a1], &[]);

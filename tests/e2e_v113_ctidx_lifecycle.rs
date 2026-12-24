@@ -579,7 +579,7 @@ fn test_ctidx_whole_db_tde_ctie_and_downgrade_rejection() {
         assert!(chk.iter().all(|r| r.passed), "{chk:?}");
     }
 
-    // Plaintext downgrade attack: overwrite the `CTIE` sidecar with a valid plaintext `CTIX1`!
+    // Plaintext downgrade malformed input: overwrite the `CTIE` sidecar with a valid plaintext `CTIX1`!
     let forged_plain = build_ctidx_bytes(
         &["classified token alpha999 secret", "classified audit beta888 ok"],
         None,
@@ -896,7 +896,7 @@ fn test_ctidx_remote_tde_publish_mount_and_downgrade_rejection() {
         .expect("remote CTIE reader must expose remote_object_key")
         .to_string();
 
-    // Plaintext downgrade attack on remote `.ctidx` object must fail closed!
+    // Plaintext downgrade malformed input on remote `.ctidx` object must fail closed!
     let forged_plain = build_ctidx_bytes(
         &["sealed remote token zeta777", "sealed remote audit omega888"],
         None,

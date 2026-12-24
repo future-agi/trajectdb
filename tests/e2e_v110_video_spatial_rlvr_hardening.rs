@@ -48,7 +48,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 fn unique_tmp_path(prefix: &str, ext: &str) -> PathBuf {
     let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "tdb_rt4_{prefix}_{}_{n}.{ext}",
+        "tdb_v110_media_{prefix}_{}_{n}.{ext}",
         std::process::id()
     ))
 }
@@ -226,7 +226,7 @@ fn compute_tdbdl_crc(frame: &[u8]) -> u32 {
 }
 
 // ============================================================================
-// [V1]..[V8]: Video GOP & ISO-BMFF fMP4 Adversarial Tests
+// [V1]..[V8]: Video GOP & ISO-BMFF fMP4 Hardening Tests
 // ============================================================================
 
 #[test]
@@ -240,7 +240,7 @@ fn test_v1_mp4_largesize_overflow_and_max_boxes_dos() {
     let err = parse_and_validate_mp4_boxes(&overflow_mp4).unwrap_err();
     assert!(matches!(err, DbError::Corruption(_)), "unexpected err: {err:?}");
 
-    // 2. Box-count DoS bomb: > MAX_MP4_BOXES tiny 8-byte boxes inside moov -> rejected cleanly!
+    // 2. Box-count resource-limit bomb: > MAX_MP4_BOXES tiny 8-byte boxes inside moov -> rejected cleanly!
     let mut bomb = make_box(b"ftyp", b"isom\x00\x00\x02\x00");
     let mut inner = Vec::with_capacity((MAX_MP4_BOXES + 16) * 8);
     for _ in 0..(MAX_MP4_BOXES + 16) {
@@ -264,7 +264,7 @@ fn test_v2_trun_oom_bomb_and_missing_sample_size() {
     let trun = traf.children.iter().find(|b| &b.fourcc == b"trun").unwrap();
     let trun_p = trun.offset + trun.header_size;
 
-    // 1. Huge sample_count > MAX_VGOP_TOTAL_FRAMES (OOM bomb if allocated before bounds check!)
+    // 1. Huge sample_count > MAX_VGOP_TOTAL_FRAMES (oversized allocation payload if allocated before bounds check!)
     let mut oom_bomb = valid.clone();
     oom_bomb[trun_p + 4..trun_p + 8].copy_from_slice(&((MAX_VGOP_TOTAL_FRAMES as u32) + 5).to_be_bytes());
     let err1 = parse_and_validate_mp4_boxes(&oom_bomb).unwrap_err();
@@ -527,7 +527,7 @@ fn test_v6_av1_uvlc_32_leading_zeros_and_dos_cap() {
     assert_eq!(br.bit_position(), 33);
     assert_eq!(br.read_bits(8).unwrap(), 0xA5);
 
-    // 2. 64 leading zeros (exact DoS cap boundary) + terminating 1 + 0x5A
+    // 2. 64 leading zeros (exact resource-limit cap boundary) + terminating 1 + 0x5A
     let mut bw64 = BitWriter::new();
     for _ in 0..64 {
         bw64.write_bit(0);
@@ -540,7 +540,7 @@ fn test_v6_av1_uvlc_32_leading_zeros_and_dos_cap() {
     assert_eq!(br64.bit_position(), 65);
     assert_eq!(br64.read_bits(8).unwrap(), 0x5A);
 
-    // 3. 65 leading zeros -> rejected by DoS cap!
+    // 3. 65 leading zeros -> rejected by resource-limit cap!
     let zeros_65 = vec![0u8; 10]; // 80 zero bits
     let mut br_dos = BitReader::new(&zeros_65);
     assert!(matches!(br_dos.read_av1_uvlc(), Err(DbError::Codec(_))));
@@ -695,7 +695,7 @@ fn test_v8_vgop_decode_invariants_and_seek_inter_gop_gap() {
 }
 
 // ============================================================================
-// [S1]..[S5]: 4D Spatio-Temporal Morton Index & 3D Geometry Adversarial Tests
+// [S1]..[S5]: 4D Spatio-Temporal Morton Index & 3D Geometry Hardening Tests
 // ============================================================================
 
 #[test]
@@ -915,7 +915,7 @@ fn test_s5_ecef_hypot_quantize_huge_span_cartesian_radius_err_decode_u64() {
 }
 
 // ============================================================================
-// [D1]..[D7]: Distributed RLVR, PER SumTree & GRPO Adversarial Tests
+// [D1]..[D7]: Distributed RLVR, PER SumTree & GRPO Hardening Tests
 // ============================================================================
 
 #[test]
@@ -1025,7 +1025,7 @@ fn test_d2_d3_arrow_nulls_oom_width_mismatch_and_cursor_binding() {
         .unwrap()
     };
 
-    // 1. OOM bomb: metadata claims seq_len = 500_000_000 (4 GiB!) on a 16-byte row -> rejected BEFORE allocating!
+    // 1. oversized allocation payload: metadata claims seq_len = 500_000_000 (4 GiB!) on a 16-byte row -> rejected BEFORE allocating!
     let rlvr_oom = build_rlvr_rb("500000000", "1", "1", false, &[0u8; 16]);
     assert!(matches!(
         PackedRlvrBatch::from_arrow_record_batch(&rlvr_oom),
@@ -1077,7 +1077,7 @@ fn test_d2_d3_arrow_nulls_oom_width_mismatch_and_cursor_binding() {
         RecordBatch::try_new(schema, valid_rb.columns().to_vec()).unwrap()
     };
 
-    // [D2] OOM bomb via huge seq_len in GRPO Arrow metadata (fails BEFORE allocating!)
+    // [D2] oversized allocation payload via huge seq_len in GRPO Arrow metadata (fails BEFORE allocating!)
     let grpo_oom = clone_with_meta("seq_len", "500000000");
     assert!(matches!(
         unpack_grpo_batch_from_arrow(&grpo_oom, Some(&key)),
@@ -1358,7 +1358,7 @@ fn test_d6_d7_grpo_checked_resume_epoch_bounds_and_utf8_names() {
 }
 
 // ============================================================================
-// [P1]..[P6] + [D7] Python: Live Python Subprocess Adversarial Regression Suite
+// [P1]..[P6] + [D7] Python: Live Python Subprocess Regression Suite
 // ============================================================================
 
 #[test]
@@ -1781,7 +1781,7 @@ with open(py_utf8_out, "wb") as f:
     f.write(utf8_frame)
 
 assert td.active_dlpack_exports() == 0
-print("PYTHON_REDTEAM_FIXES_ALL_OK")
+print("PYTHON_HARDENING_ALL_OK")
 "#;
 
     let output = Command::new("python3")
@@ -1816,7 +1816,7 @@ print("PYTHON_REDTEAM_FIXES_ALL_OK")
         output.status
     );
     assert!(
-        stdout.contains("PYTHON_REDTEAM_FIXES_ALL_OK"),
+        stdout.contains("PYTHON_HARDENING_ALL_OK"),
         "missing success sentinel; stdout={stdout}"
     );
 

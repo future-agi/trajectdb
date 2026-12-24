@@ -446,7 +446,7 @@ fn rt_p0_q18_alp_u32_inv_scale_precision_having_disjoint_and_overlapping() {
         let tmp = TempDir::new(&format!("p0_q18_alp_inv_{tag}"));
         let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
 
-        // ORDER BY row_id (NOT k) so keys are non-monotonic within each segment, bypassing
+        // ORDER BY row_id (NOT k) so keys are non-monotonic within each segment, circumvention
         // sorted-run and landing directly in the disjoint/overlapping ALP u32 fast paths!
         db.query(
             "CREATE TABLE rt_alp_q18 (

@@ -67,7 +67,7 @@ fn check_costs(db: &TrajectDb, expected: &[f64]) {
 #[test]
 fn typed_lww_prices_new_winners_but_does_not_reprice_historical_rows() {
     for durability in [StatelessDurability::Sync, StatelessDurability::Async] {
-        let dir = std::env::temp_dir().join(format!("tra186-{}", SpanId::new_random().to_hex()));
+        let dir = std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()));
         let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
         let open = |path: &str, estimate| {
             let cfg = StatelessS3Config::new("pricing", dir.join(format!("{path}-cache")))
@@ -106,7 +106,7 @@ fn typed_lww_prices_new_winners_but_does_not_reprice_historical_rows() {
 
 #[test]
 fn wal_recovery_keeps_an_unpriced_zero_and_previously_supplied_cost() {
-    let dir = std::env::temp_dir().join(format!("tra186-local-{}", SpanId::new_random().to_hex()));
+    let dir = std::env::temp_dir().join(format!("tdb-local-{}", SpanId::new_random().to_hex()));
     let mut cfg = DbConfig::new(&dir);
     cfg.auto_cost_estimation = false;
     let writer = TrajectDb::open(cfg).unwrap();

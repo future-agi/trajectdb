@@ -17,7 +17,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra40_{tag}_{}_{}",
+            "trajectdb_e2e_{tag}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -580,14 +580,14 @@ fn test_unavailable_table_blocks_queries_rename_export_and_import() {
     );
     // Control: names that never existed keep the generic not-found error.
     let missing_sel = db
-        .query("SELECT count() FROM never_created_tra40")
+        .query("SELECT count() FROM never_created_tdb")
         .expect_err("SELECT on a table that never existed must error");
     assert!(
         !missing_sel.to_string().contains("unavailable"),
         "a never-created table must not be reported unavailable, got: {missing_sel}"
     );
     let missing_ins = db
-        .query("INSERT INTO never_created_tra40 VALUES (3)")
+        .query("INSERT INTO never_created_tdb VALUES (3)")
         .expect_err("INSERT into a table that never existed must error");
     assert!(
         !missing_ins.to_string().contains("unavailable"),
@@ -603,7 +603,7 @@ fn test_unavailable_table_blocks_queries_rename_export_and_import() {
     // fails the same way on every replica. The apply path writes nothing to t.wal.
     for sql in ["SELECT count() FROM t", "INSERT INTO t VALUES (3)"] {
         let apply_err = db
-            .query_in_session_replicated_apply(sql, None, "tra40_apply")
+            .query_in_session_replicated_apply(sql, None, "tdb_apply")
             .expect_err("apply-path statement on an unavailable table must error");
         assert!(
             matches!(apply_err, trajectdb::error::DbError::NotFound(_)),

@@ -1,4 +1,4 @@
-//!  Exact Full-Corpus BM25 & MATCHES Regression Suite (R3–R7 + Hydration Error Propagation).
+//! Exact Full-Corpus BM25 & MATCHES Regression Suite (R3–R7 + Hydration Error Propagation).
 //!
 //! Uses only APIs that predate the fix so the exact same test file compiles
 //! and FAILS on the pre-fix baseline (missing >2 KiB terms, 50k MATCHES cap, media/hydration gaps)
@@ -26,7 +26,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "tdb_tra11_{tag}_{}_{}",
+            "tdb_e2e_{tag}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -615,7 +615,7 @@ fn test_hydration_error_propagates_fail_closed() {
 /// after a >2 KiB span forces the exact fallback path.
 #[test]
 fn test_media_before_span_orphan_docs_and_rls_scope_consistency() {
-    let tmp = TempDir::new("tra11_p1_p2_p3");
+    let tmp = TempDir::new("tdb_p1_p2_p3");
     let base_ns = 1_700_000_000_000_000_000u64;
 
     // --- P1: put_media_blob(span S, 'mediaword') BEFORE ingest_span(S, 'hostbodyword') ---

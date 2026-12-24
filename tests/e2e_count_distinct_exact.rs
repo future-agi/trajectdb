@@ -71,7 +71,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra151_{tag}_{}_{}",
+            "trajectdb_e2e_{tag}_{}_{}",
             std::process::id(),
             trajectdb::model::ids::now_unix_nanos()
         ));
@@ -393,7 +393,7 @@ fn test_count_distinct_exact_across_two_shards() {
     let mut _srvs = Vec::new();
     for sid in 0..2u32 {
         let mut cfg = DbConfig::new(dir.0.join(format!("shard_{sid}")));
-        cfg.node_id = format!("tra151-shard-{sid}");
+        cfg.node_id = format!("tdb-shard-{sid}");
         cfg.enable_query_cache = false;
         let db = Arc::new(TrajectDb::open(cfg).unwrap());
         let tid = TraceId::new_random();
@@ -457,7 +457,7 @@ fn exact_shard_union_and_opt_in_hll() {
     let mut _srvs = Vec::new();
     for sid in 0..2u32 {
         let mut cfg = DbConfig::new(dir.0.join(format!("shard_{sid}")));
-        cfg.node_id = format!("tra151-hll-shard-{sid}");
+        cfg.node_id = format!("tdb-hll-shard-{sid}");
         cfg.enable_query_cache = false;
         let db = Arc::new(TrajectDb::open(cfg).unwrap());
         let tid = TraceId::new_random();

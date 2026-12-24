@@ -4,7 +4,7 @@
 //! - P0-2: `TEWE` v1 encrypted WAL mid-stream `ct_len` tamper fail-closed (no WAL wipe),
 //!   strict contiguous sequence (reject reorder/gap/duplicate), atomic rollback on Frame 2 tamper,
 //!   and cross-epoch binding
-//! - P0-3: `AppleKeychainKmsProvider` rejects `keychain_path` flag/quote/whitespace injection
+//! - P0-3: `AppleKeychainKmsProvider` rejects `keychain_path` flag/quote/whitespace input validation
 //!   and uses `/usr/bin/security -i` stdin pipe (no `-U`, no argv secret)
 //! - P1-1: `DataProtectionClassManager` stale pre-lock `KeyRing` stays permanently dead after unlock,
 //!   Class B sessions killed immediately on `shred_class`, and `unlock`/`lock` TOCTOU rejected
@@ -51,7 +51,7 @@ struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_v180_rt1_{prefix}_{}",
+            "trajectdb_v180_kms_{prefix}_{}",
             SpanId::new_random().to_hex()
         ));
         fs::create_dir_all(&dir).expect("create temp test dir");
@@ -371,7 +371,7 @@ fn test_p0_2_tewe_ct_len_tamper_no_wipe_sequence_atomic_and_cross_epoch() {
 }
 
 // ============================================================================
-// 3. P0-3: AppleKeychainKmsProvider path flag injection & macOS stdin hardening
+// 3. P0-3: AppleKeychainKmsProvider path flag input validation & macOS stdin hardening
 // ============================================================================
 
 #[test]
@@ -390,7 +390,7 @@ fn test_p0_3_apple_keychain_path_injection_rejected() {
             "/tmp/has\nnewline.keychain-db",
             "/tmp/has\ttab.keychain-db",
         ] {
-            let res = AppleKeychainKmsProvider::new_macos_keychain_at("com.trajectdb.rt1", bad_path);
+            let res = AppleKeychainKmsProvider::new_macos_keychain_at("com.trajectdb.sec", bad_path);
             assert!(
                 matches!(res, Err(DbError::InvalidArgument(_))),
                 "keychain_path '{bad_path:?}' MUST be rejected with InvalidArgument"
@@ -399,11 +399,11 @@ fn test_p0_3_apple_keychain_path_injection_rejected() {
 
         // End-to-end test against a real isolated temporary macOS keychain-db using `/usr/bin/security -i`!
         let dir = TempDirGuard::new("apple_kc_native");
-        let kc_path = dir.path().join("isolated_rt1.keychain-db");
+        let kc_path = dir.path().join("isolated_sec.keychain-db");
         let kc_str = kc_path.to_str().unwrap();
 
         let create_status = Command::new("/usr/bin/security")
-            .args(["create-keychain", "-p", "rt1-temp-pass", kc_str])
+            .args(["create-keychain", "-p", "sec_temp-pass", kc_str])
             .status()
             .expect("invoke /usr/bin/security create-keychain");
         assert!(create_status.success(), "create-keychain failed");
@@ -419,33 +419,33 @@ fn test_p0_3_apple_keychain_path_injection_rejected() {
         let _cleanup = KeychainCleanup(kc_str.to_string());
 
         let unlock_status = Command::new("/usr/bin/security")
-            .args(["unlock-keychain", "-p", "rt1-temp-pass", kc_str])
+            .args(["unlock-keychain", "-p", "sec_temp-pass", kc_str])
             .status()
             .expect("invoke /usr/bin/security unlock-keychain");
         assert!(unlock_status.success(), "unlock-keychain failed");
 
         let provider =
-            AppleKeychainKmsProvider::new_macos_keychain_at("com.trajectdb.rt1.test", &kc_path)
+            AppleKeychainKmsProvider::new_macos_keychain_at("com.trajectdb.sec.test", &kc_path)
                 .unwrap();
         assert_eq!(provider.backend_name(), "macos_keychain");
 
         // Generates KEK via `/usr/bin/security -i` stdin (no `-U`, no argv secret) and wraps DEK
-        let (dek1, wrapped1) = provider.generate_data_key("rt1-kek-item").unwrap();
+        let (dek1, wrapped1) = provider.generate_data_key("sec_kek-item").unwrap();
         assert_eq!(dek1.len(), 32);
-        let unwrapped1 = provider.decrypt_data_key("rt1-kek-item", &wrapped1).unwrap();
+        let unwrapped1 = provider.decrypt_data_key("sec_kek-item", &wrapped1).unwrap();
         assert_eq!(unwrapped1, dek1);
 
         // Second generate_data_key reuses the existing KEK (does NOT overwrite!)
-        let (dek2, wrapped2) = provider.generate_data_key("rt1-kek-item").unwrap();
+        let (dek2, wrapped2) = provider.generate_data_key("sec_kek-item").unwrap();
         assert_eq!(
-            provider.decrypt_data_key("rt1-kek-item", &wrapped1).unwrap(),
+            provider.decrypt_data_key("sec_kek-item", &wrapped1).unwrap(),
             dek1
         );
         assert_eq!(
-            provider.decrypt_data_key("rt1-kek-item", &wrapped2).unwrap(),
+            provider.decrypt_data_key("sec_kek-item", &wrapped2).unwrap(),
             dek2
         );
-        assert!(provider.delete_key_item("rt1-kek-item").unwrap());
+        assert!(provider.delete_key_item("sec_kek-item").unwrap());
     }
 
     // Portable identifier hardening on all platforms
@@ -482,8 +482,8 @@ impl KmsProvider for BlockingKmsProvider {
 #[test]
 fn test_p1_1_data_protection_stale_arc_dead_class_b_shred_and_unlock_toctou() {
     let root_kms: Arc<dyn KmsProvider> =
-        Arc::new(AppleKeychainKmsProvider::new_portable("com.trajectdb.rt1.dp", "dp-secret").unwrap());
-    let mgr = DataProtectionClassManager::new(root_kms, "rt1.dp").unwrap();
+        Arc::new(AppleKeychainKmsProvider::new_portable("com.trajectdb.sec.dp", "dp-secret").unwrap());
+    let mgr = DataProtectionClassManager::new(root_kms, "sec.dp").unwrap();
 
     // 4A. Pre-lock Class A KeyRing Arc stays PERMANENTLY DEAD even after a later unlock_class()!
     let sealed_a = mgr
@@ -575,7 +575,7 @@ fn test_p1_1_data_protection_stale_arc_dead_class_b_shred_and_unlock_toctou() {
         entered_decrypt: entered.clone(),
         allow_finish: allow_finish.clone(),
     });
-    let toctou_mgr = Arc::new(DataProtectionClassManager::new(blocking_kms, "rt1.toctou").unwrap());
+    let toctou_mgr = Arc::new(DataProtectionClassManager::new(blocking_kms, "sec.toctou").unwrap());
     toctou_mgr.lock_class(DataProtectionClass::Complete).unwrap();
 
     let mgr_bg = toctou_mgr.clone();
@@ -773,7 +773,7 @@ fn test_p1_3_and_p1_4_blake3_drop_boxed_key_and_nonce_csprng() {
     xchacha20::seed_edge_entropy(&[0x5au8; 32]).unwrap();
     let mut seen = std::collections::HashSet::new();
     for epoch in 0..64u64 {
-        let n = xchacha20::generate_nonce_24_with_context(Some(&key), b"rt1", epoch).unwrap();
+        let n = xchacha20::generate_nonce_24_with_context(Some(&key), b"sec", epoch).unwrap();
         assert_ne!(n, [0u8; 24]);
         assert!(seen.insert(n), "nonce collision detected!");
     }

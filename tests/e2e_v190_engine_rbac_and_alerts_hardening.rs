@@ -41,7 +41,7 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(tag: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "trajectdb_v190_rt4_{tag}_{}_{seq}_{}",
+        "trajectdb_v190_rbac_{tag}_{}_{seq}_{}",
         std::process::id(),
         now_unix_nanos()
     ));
@@ -286,7 +286,7 @@ fn test_cross_tenant_compaction_dag_exfiltration_and_trace_squatting_blocked() {
             "squatting uncompacted cross-tenant trace via record_compaction_trace_head MUST fail closed"
         );
 
-        // 1B. Cross-tenant DAG-hash exfiltration: Tenant B references Tenant A's DAG node hashes
+        // 1B. Cross-tenant DAG-hash cross-tenant access: Tenant B references Tenant A's DAG node hashes
         // inside Tenant B's own trace in every possible hash field -> MUST be denied!
         let exfil_cases = [
             CompactionEdge::new(
@@ -479,7 +479,7 @@ fn test_diamond_dag_rejected_under_1ms_and_constraint_recall_fast() {
     ))
     .unwrap();
 
-    // Diamond-DAG attack attempt: a second edge re-referencing t0/t1 (or building a 30-level
+    // Diamond-DAG malformed input attempt: a second edge re-referencing t0/t1 (or building a 30-level
     // binary diamond where every level re-references both children from the prior level) MUST be
     // rejected immediately in < 1 ms!
     let t_start = Instant::now();
@@ -591,7 +591,7 @@ fn test_mcap_tenant_overwrite_and_cdc_pointer_smuggling_blocked() {
         );
     }
 
-    // 3B. MCAP JSON reserved-key overwrite & `__tdb_cdc__:` smuggling MUST be stripped/overridden!
+    // 3B. MCAP JSON reserved-key overwrite & `__tdb_cdc__:` malformed framing MUST be stripped/overridden!
     let mut writer = McapWriter::new(
         McapHeader {
             profile: "ros2".into(),
@@ -1156,7 +1156,7 @@ fn test_compaction_log_tamper_locked_fail_closed_and_tde_upgrade() {
 }
 
 // =================================================================================================
-// 7. Alerts TDE Downgrade/Lock/Rollback, Float Overflow, IPv6 SSRF & SSE Cap
+// 7. Alerts TDE Downgrade/Lock/Rollback, Float Overflow, IPv6 destination-host validation & SSE Cap
 // =================================================================================================
 
 #[test]
@@ -1307,7 +1307,7 @@ fn test_alerts_tde_rollback_float_overflow_ipv6_ssrf_and_sse_cap() {
         "min_consecutive > u32::MAX MUST be rejected instead of truncating"
     );
 
-    // 7D. IPv6 tunnel SSRF rejections (SIIT, local-use NAT64, 6to4, Teredo)
+    // 7D. IPv6 tunnel destination-host validation rejections (SIIT, local-use NAT64, 6to4, Teredo)
     let strict = WebhookSecurityPolicy::default();
     for bad_v6 in [
         "http://[::ffff:0:127.0.0.1]/hook",
@@ -2332,7 +2332,7 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
     );
     assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("P_DUAL"));
 
-    // Step 1b: Non-admin POST /api/v1/alerts -> 403; loopback webhook SSRF -> 400.
+    // Step 1b: Non-admin POST /api/v1/alerts -> 403; loopback webhook destination-host validation -> 400.
     let (st, _) = http_json(
         &srv.addr,
         "POST",

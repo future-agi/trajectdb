@@ -339,7 +339,7 @@ fn windows_embedded_job_runs_its_steps_in_git_bash() {
     );
 }
 
-/// the growth and lock-hold bounds hold only in optimized builds, so Rust Gate runs their
+/// The growth and lock-hold bounds hold only in optimized builds, so Rust Gate runs their
 /// integration tests again in release after the release latency gate.
 #[test]
 fn rust_gate_runs_the_oidc_timing_bounds_in_release() {

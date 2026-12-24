@@ -20,7 +20,7 @@ const ADMIN_KEY: &str = "admin-master-key";
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra314_{label}_{}_{}",
+        "trajectdb_e2e_{label}_{}_{}",
         std::process::id(),
         SpanId::new_random().to_hex()
     ));

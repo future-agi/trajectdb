@@ -192,7 +192,7 @@ fn other_maintenance_paths_merge_stateless_segments() {
 
 #[test]
 fn compactor_once_merges_stateless_segments_on_a_file_store() {
-    let tmp = std::env::temp_dir().join(format!("tra270-cli-{}", SpanId::new_random().to_hex()));
+    let tmp = std::env::temp_dir().join(format!("tdb-cli-{}", SpanId::new_random().to_hex()));
     let store_dir = tmp.join("store");
     let scratch = tmp.join("scratch");
     fs::create_dir_all(&store_dir).unwrap();
@@ -262,7 +262,7 @@ fn compactor_once_merges_stateless_segments_on_a_file_store() {
 fn compactor_and_gc_honour_the_stateless_prefix_variable() {
     for command in ["compactor", "gc"] {
         let tmp = std::env::temp_dir().join(format!(
-            "tra270-env-{command}-{}",
+            "tdb-env-{command}-{}",
             SpanId::new_random().to_hex()
         ));
         let store_dir = tmp.join("store");

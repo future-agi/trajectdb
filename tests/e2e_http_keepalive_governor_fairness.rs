@@ -9,8 +9,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Serializes tests that hold permits of the process-wide governor (shared with 's tests
-/// in this harness; nextest already runs each test in its own process).
+/// Serializes tests that hold permits of the process-wide governor (shared with
+/// `e2e_query_governor` tests in this harness; nextest already runs each test in its own process).
 pub(super) static GOV_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
@@ -20,7 +20,7 @@ use trajectdb::{ConsistentHashRing, DbConfig, Span, SpanId, TraceId, TrajectDb};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "trajectdb_tra216_{tag}_{}",
+        "trajectdb_e2e_{tag}_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = std::fs::remove_dir_all(&p);

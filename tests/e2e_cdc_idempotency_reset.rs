@@ -27,7 +27,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         .unwrap_or_default()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "tdb_tra247_{tag}_{}_{nanos}",
+        "tdb_e2e_{tag}_{}_{nanos}",
         std::process::id()
     ));
     let _ = fs::create_dir_all(&dir);
@@ -79,11 +79,11 @@ struct LivePg {
 impl LivePg {
     fn spawn(root: &Path) -> Self {
         let initdb = find_pg_bin("initdb")
-            .expect("PostgreSQL initdb binary required for live TRA-247 tests");
+            .expect("PostgreSQL initdb binary required for live tests");
         let pg_ctl = find_pg_bin("pg_ctl")
-            .expect("PostgreSQL pg_ctl binary required for live TRA-247 tests");
+            .expect("PostgreSQL pg_ctl binary required for live tests");
         let psql =
-            find_pg_bin("psql").expect("PostgreSQL psql binary required for live TRA-247 tests");
+            find_pg_bin("psql").expect("PostgreSQL psql binary required for live tests");
 
         let pgdata = root.join("pgdata");
         let sock_dir = root.join("pgsock");
@@ -413,7 +413,7 @@ fn test_mid_snapshot_reconnect_and_restart_http_sink() {
             "postgres",
             &pg.user,
             &pg.password,
-            "slot_tra247_recon",
+            "slot_tdb_recon",
             "pub_snap",
             &ck_path,
         );
@@ -466,7 +466,7 @@ fn test_mid_snapshot_reconnect_and_restart_http_sink() {
                 "postgres",
                 &pg.user,
                 &pg.password,
-                "slot_tra247_restart",
+                "slot_tdb_restart",
                 "pub_snap",
                 &ck_path,
             );
@@ -558,7 +558,7 @@ fn test_streaming_truncate_tx_replay_http_sink() {
         "postgres",
         &pg.user,
         &pg.password,
-        "slot_tra247_trunc",
+        "slot_tdb_trunc",
         "pub_trunc",
         &ck_path,
     );

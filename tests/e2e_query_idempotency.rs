@@ -52,7 +52,7 @@ fn query_count(db: &TrajectDb, batch_id: i64) -> i64 {
 
 #[test]
 fn query_and_clickhouse_sql_write_idempotency() {
-    let dir = std::env::temp_dir().join(format!("tra302_{}", SpanId::new_random().to_hex()));
+    let dir = std::env::temp_dir().join(format!("tdb_{}", SpanId::new_random().to_hex()));
     let _ = fs::remove_dir_all(&dir);
     let db = TrajectDb::open_path(&dir).unwrap();
     let server = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();

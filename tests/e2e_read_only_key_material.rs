@@ -1,4 +1,4 @@
-//! read-only requests never create attestation key material.
+//! Read-only requests never create attestation key material.
 //!
 //! `SHOW ATTESTATION PUBLIC KEY`, `PROVE TRACE`, `VERIFY COMPLIANCE` and
 //! `GET /api/v1/security/attestation-key` are allowed for read-only requests
@@ -26,7 +26,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "tra74_keys_{tag}_{}_{}",
+            "tdb_keys_{tag}_{}_{}",
             std::process::id(),
             TraceId::new_random().to_hex()
         ));

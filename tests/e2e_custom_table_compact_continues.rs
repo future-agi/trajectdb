@@ -1,4 +1,4 @@
-//! plain `VACUUM` and `SYSTEM COMPACT` compact every custom table even when one of them
+//! Plain `VACUUM` and `SYSTEM COMPACT` compact every custom table even when one of them
 //! fails, then return an error that names the failing table. Custom-table TTL runs only on
 //! explicit compaction, never in a flush.
 
@@ -19,7 +19,7 @@ impl Drop for DirGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("trajectdb_tra381_{prefix}_{pid}_{n}"));
+    let dir = std::env::temp_dir().join(format!("trajectdb_e2e_{prefix}_{pid}_{n}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -52,7 +52,7 @@ fn open_with_failing_first_table(dir: &Path) -> TrajectDb {
         db.query(&format!("INSERT INTO a_broken VALUES (1, {})", now_secs() - 10 * 86_400))
             .unwrap();
     }
-    // As in tra09_plain_vacuum_and_system_compact_report_invalid_stored_ttl: a stored TTL that
+    // As in tdb_plain_vacuum_and_system_compact_report_invalid_stored_ttl: a stored TTL that
     // no longer validates makes compact_table fail for a_broken only.
     let cat_path = dir.join("custom_tables").join("catalog.json");
     let raw = std::fs::read_to_string(&cat_path).unwrap();

@@ -22,7 +22,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra232_{tag}_{}_{}",
+            "trajectdb_e2e_{tag}_{}_{}",
             std::process::id(),
             trajectdb::model::ids::now_unix_nanos()
         ));
@@ -253,7 +253,7 @@ fn test_distributed_two_shards_sum_if_vs_sum_or_null_if() {
     let base: u64 = 1_760_000_000_000_000_000;
     for (sid, cost) in [(0u32, 1.5), (1u32, 2.5)] {
         let mut cfg = DbConfig::new(dir.0.join(format!("shard_{sid}")));
-        cfg.node_id = format!("tra232-shard-{sid}");
+        cfg.node_id = format!("tdb-shard-{sid}");
         cfg.enable_query_cache = false;
         let db = Arc::new(TrajectDb::open(cfg).unwrap());
         db.ingest_spans(vec![Span {

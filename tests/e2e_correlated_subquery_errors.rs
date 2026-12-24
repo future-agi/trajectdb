@@ -36,7 +36,7 @@ impl Drop for DirGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("trajectdb_tra08_{prefix}_{pid}_{n}"));
+    let dir = std::env::temp_dir().join(format!("trajectdb_e2e_{prefix}_{pid}_{n}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -83,7 +83,7 @@ fn query_a_not_exists_rbac_and_post_grant() {
         "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM secret s WHERE s.id = t.id) ORDER BY id";
     let err_a = db
         .query_as_role(q_a, Some("analyst"))
-        .expect_err("TRA-8 Query A (NOT EXISTS) must fail with permission denied");
+        .expect_err("Query A (NOT EXISTS) must fail with permission denied");
     assert!(
         err_a
             .to_string()
@@ -111,7 +111,7 @@ fn query_b_not_in_rbac_and_post_grant() {
         "SELECT id FROM t WHERE id NOT IN (SELECT s.id FROM secret s WHERE s.id = t.id) ORDER BY id";
     let err_b = db
         .query_as_role(q_b, Some("analyst"))
-        .expect_err("TRA-8 Query B (NOT IN) must fail with permission denied");
+        .expect_err("Query B (NOT IN) must fail with permission denied");
     assert!(
         err_b
             .to_string()
@@ -139,7 +139,7 @@ fn query_c_exists_verbatim_rbac_and_post_grant() {
     let q_c = "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM secret s WHERE s.id = t.id)";
     let err_c = db
         .query_as_role(q_c, Some("analyst"))
-        .expect_err("TRA-8 Query C (EXISTS) must fail with permission denied");
+        .expect_err("Query C (EXISTS) must fail with permission denied");
     assert!(
         err_c
             .to_string()
@@ -170,7 +170,7 @@ fn correlated_in_rbac() {
             "SELECT id FROM t WHERE id IN (SELECT s.id FROM secret s WHERE s.id = t.id) ORDER BY id",
             Some("analyst"),
         )
-        .expect_err("TRA-8 correlated IN must fail with permission denied");
+        .expect_err("correlated IN must fail with permission denied");
     assert!(
         err_in
             .to_string()
@@ -191,7 +191,7 @@ fn correlated_scalar_rbac() {
             "SELECT id, (SELECT MAX(s.id) FROM secret s WHERE s.id = t.id) AS sid FROM t ORDER BY id",
             Some("analyst"),
         )
-        .expect_err("TRA-8 correlated scalar subquery must fail with permission denied");
+        .expect_err("correlated scalar subquery must fail with permission denied");
     assert!(
         err_scalar
             .to_string()
@@ -213,7 +213,7 @@ fn uncorrelated_control_rbac() {
             "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM secret)",
             Some("analyst"),
         )
-        .expect_err("TRA-8 uncorrelated control must fail with permission denied");
+        .expect_err("uncorrelated control must fail with permission denied");
     assert!(
         err_ctrl
             .to_string()
@@ -237,7 +237,7 @@ fn correlated_subquery_runtime_non_rbac_error_more_than_one_row() {
             "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM secret s WHERE s.id = t.id AND s.id = (SELECT id FROM secret)) ORDER BY id",
             Some("analyst"),
         )
-        .expect_err("TRA-8 runtime multi-row scalar subquery inside NOT EXISTS must fail closed");
+        .expect_err("runtime multi-row scalar subquery inside NOT EXISTS must fail closed");
     assert!(
         err.to_string()
             .to_ascii_lowercase()
@@ -286,7 +286,7 @@ fn hybrid_search_correlated_subquery_fails_closed_then_succeeds_after_grant() {
         let err = db
             .query_as_role(q, Some("span_reader"))
             .expect_err(&format!(
-                "TRA-8 hybrid search ({label}) must NOT swallow correlated subquery permission error"
+                "hybrid search ({label}) must NOT swallow correlated subquery permission error"
             ));
         assert!(
             err.to_string()
@@ -336,7 +336,7 @@ fn hybrid_search_runtime_regex_error_reaches_take_eval_error() {
     // BM25_SCORE, and RRF orderings (no subquery in WHERE), run as admin — every variant must
     // fail closed via `take_eval_error()` on its hybrid route (vector top-k snapshot for
     // COSINE_DISTANCE/RRF, cost-based hybrid for BM25_SCORE). This test does not read the route
-    // counters; `tra08_route_proof_admin_bm25_regex_error_fails_closed_on_cbo_hybrid_route` in
+    // counters; `tdb_route_proof_admin_bm25_regex_error_fails_closed_on_cbo_hybrid_route` in
     // `e2e_hybrid_route_proof.rs` asserts the cost-based route for the same BM25_SCORE
     // query, and the role-side tests there assert the vector top-k route for the other orders.
     let g = DirGuard(temp_dir("hybrid_regex_err"));
@@ -384,7 +384,7 @@ fn hybrid_search_runtime_regex_error_reaches_take_eval_error() {
 
     for (label, sql) in &variants {
         let err = db.query(sql).expect_err(&format!(
-            "TRA-8 hybrid {label} with invalid per-row regex must fail closed"
+            "hybrid {label} with invalid per-row regex must fail closed"
         ));
         let msg = err.to_string().to_ascii_lowercase();
         assert!(
@@ -726,7 +726,7 @@ fn analyst_variants_count_groupby_join_spans_non_hybrid() {
     for (label, sql) in queries {
         let err = db
             .query_as_role(sql, Some("analyst"))
-            .expect_err(&format!("TRA-8 variant ({label}) must fail with permission denied"));
+            .expect_err(&format!("variant ({label}) must fail with permission denied"));
         assert!(
             err.to_string()
                 .to_ascii_lowercase()
@@ -760,7 +760,7 @@ fn query_a_over_http_pgwire_and_ch_tcp() {
         .insert_json_each_row_columnar("secret", payload)
         .unwrap();
     db.custom_tables().flush_table("secret").unwrap();
-    db.query("CREATE ROLE analyst API_KEY 'k_tra08_analyst'")
+    db.query("CREATE ROLE analyst API_KEY 'k_tdb_analyst'")
         .unwrap();
     db.query("GRANT SELECT ON t TO analyst").unwrap();
 
@@ -773,7 +773,7 @@ fn query_a_over_http_pgwire_and_ch_tcp() {
     {
         let body = format!(r#"{{"query":"{q_a}"}}"#);
         let req = format!(
-            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer k_tra08_analyst\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer k_tdb_analyst\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             http_srv.addr,
             body.len()
         );
@@ -824,7 +824,7 @@ fn query_a_over_http_pgwire_and_ch_tcp() {
                 let auth_code =
                     u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 if auth_code == 3 {
-                    let pw = b"k_tra08_analyst\0";
+                    let pw = b"k_tdb_analyst\0";
                     let mut msg = vec![b'p'];
                     msg.extend_from_slice(&((4 + pw.len()) as u32).to_be_bytes());
                     msg.extend_from_slice(pw);
@@ -905,13 +905,13 @@ fn query_a_over_http_pgwire_and_ch_tcp() {
         let rev = 54405u64;
         let mut hello = Vec::new();
         write_varuint(&mut hello, 0); // ClientHello
-        write_str(&mut hello, "tra08-test");
+        write_str(&mut hello, "tdb-test");
         write_varuint(&mut hello, 24);
         write_varuint(&mut hello, 8);
         write_varuint(&mut hello, rev);
         write_str(&mut hello, "default");
         write_str(&mut hello, "analyst");
-        write_str(&mut hello, "k_tra08_analyst");
+        write_str(&mut hello, "k_tdb_analyst");
         s.write_all(&hello).unwrap();
         let pkt = read_varuint(&mut s);
         assert_eq!(pkt, 0, "CH TCP expected ServerHello, got {pkt}");
@@ -932,15 +932,15 @@ fn query_a_over_http_pgwire_and_ch_tcp() {
 
         let mut qpkt = Vec::new();
         write_varuint(&mut qpkt, 1); // ClientQuery
-        write_str(&mut qpkt, "tra08-q1");
+        write_str(&mut qpkt, "tdb-q1");
         qpkt.push(1); // initial query
         write_str(&mut qpkt, "analyst");
-        write_str(&mut qpkt, "tra08-q1");
+        write_str(&mut qpkt, "tdb-q1");
         write_str(&mut qpkt, "127.0.0.1:0");
         qpkt.push(1);
-        write_str(&mut qpkt, "tra08");
+        write_str(&mut qpkt, "tdb");
         write_str(&mut qpkt, "localhost");
-        write_str(&mut qpkt, "tra08-test");
+        write_str(&mut qpkt, "tdb-test");
         write_varuint(&mut qpkt, 24);
         write_varuint(&mut qpkt, 8);
         write_varuint(&mut qpkt, used_rev);

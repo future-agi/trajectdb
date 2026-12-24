@@ -106,7 +106,7 @@ fn snapshot_live_custom_table_dir(src: &Path, dst: &Path, table: &str) {
 
 #[test]
 fn ingest_columnar_segment_no_wal_preserves_memtable_rows_across_crash() {
-    let tmp = TempDirGuard::new("tra37_repro");
+    let tmp = TempDirGuard::new("tdb_repro");
     let dir = tmp.0.clone();
 
     let store = CustomTableStore::open(&dir).unwrap();
@@ -159,7 +159,7 @@ fn ingest_columnar_segment_no_wal_preserves_memtable_rows_across_crash() {
 
 #[test]
 fn concurrent_randomized_interleaving_and_crash_recovery() {
-    let seed: u64 = std::env::var("TRA37_SEED")
+    let seed: u64 = std::env::var("INGEST_CRASH_SEED")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| {
@@ -169,9 +169,9 @@ fn concurrent_randomized_interleaving_and_crash_recovery() {
                 .as_nanos() as u64
                 ^ ((std::process::id() as u64) << 32)
         });
-    println!("TRA37_SEED={seed}");
+    println!("INGEST_CRASH_SEED={seed}");
 
-    let tmp = TempDirGuard::new("tra37_midflight");
+    let tmp = TempDirGuard::new("tdb_midflight");
     let dir = tmp.0.join("live");
     fs::create_dir_all(&dir).unwrap();
 
@@ -319,7 +319,7 @@ fn concurrent_randomized_interleaving_and_crash_recovery() {
 
 #[test]
 fn ingest_ndjson_json_column_no_wal_preserves_memtable_rows_across_crash() {
-    let tmp = TempDirGuard::new("tra37_ndjson_sibling");
+    let tmp = TempDirGuard::new("tdb_ndjson_sibling");
     let dir = tmp.0.clone();
 
     let schema = CustomTableSchema::new(

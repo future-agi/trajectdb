@@ -1,4 +1,4 @@
-//! an API-key span write that returns 201 has its `auth.success` audit line on disk
+//! An API-key span write that returns 201 has its `auth.success` audit line on disk
 //! and covered by the anchor checkpoint at that moment. After a crash (SIGKILL) and truncation
 //! of the ledger to the anchored entries, a reopen verifies the chain and the anchor.
 use std::fs;
@@ -108,10 +108,10 @@ fn auth_success_seq(lines: &[(String, u64)]) -> Option<u64> {
 fn acknowledged_span_write_keeps_its_auth_success_line_across_a_crash() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let tmp = DirGuard(
-        std::env::temp_dir().join(format!("tra393-ingest-audit-{}", SpanId::new_random().to_hex())),
+        std::env::temp_dir().join(format!("tdb-ingest-audit-{}", SpanId::new_random().to_hex())),
     );
     fs::create_dir_all(&tmp.0).unwrap();
-    let key = "tra393_ingest_admin_key";
+    let key = "tdb_ingest_admin_key";
     let keys_path = tmp.0.join("keys.txt");
     fs::write(&keys_path, format!("admin:{key}\n")).unwrap();
     let ledger = tmp.0.join("ledger").join("events.jsonl");
@@ -166,7 +166,7 @@ fn acknowledged_span_write_keeps_its_auth_success_line_across_a_crash() {
     let (mut child, addr) = started.expect("serve did not become ready");
 
     let body = format!(
-        r#"[{{"trace_id":"{}","name":"tra393_ingest"}}]"#,
+        r#"[{{"trace_id":"{}","name":"tdb_ingest"}}]"#,
         TraceId::new_random().to_hex()
     );
     let (status, resp) = http_req(

@@ -1,4 +1,4 @@
-//! an `Array`, `Tuple` or `Map` column never silently stores a string that is not
+//! An `Array`, `Tuple` or `Map` column never silently stores a string that is not
 //! JSON text of the column's shape. Such strings fail with a type error on `INSERT` and on
 //! `ALTER TABLE ... UPDATE` / `UPDATE ... SET`, and the table is left unchanged. JSON text of
 //! the right shape still decodes, and `String` / `JSON` columns keep their behaviour. Statements
@@ -22,7 +22,7 @@ impl Drop for DirGuard {
 fn temp_dir(tag: &str) -> DirGuard {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra308_{tag}_{}_{n}",
+        "trajectdb_e2e_{tag}_{}_{n}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);

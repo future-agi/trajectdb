@@ -11,7 +11,7 @@ use trajectdb::{SpanId, pack_dir_to_tdb, unpack_tdb_to_dir};
 
 #[test]
 fn oversized_archive_preserves_previous_bundle_and_reports_framing() -> trajectdb::Result<()> {
-    let root = std::env::temp_dir().join(format!("tra303-{}", SpanId::new_random().to_hex()));
+    let root = std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()));
     let src = root.join("src");
     let file = root.join("db.tdb");
     fs::create_dir_all(&src)?;
@@ -68,7 +68,7 @@ fn ffi_open(path: &CString) -> *mut TrajectDbHandle {
 
 fn ffi_ingest(h: *mut TrajectDbHandle, n: u64) {
     let payload = CString::new(format!(
-        r#"[{{"trace_id":"{n:032x}","span_id":"{n:016x}","name":"tra303-{n}"}}]"#
+        r#"[{{"trace_id":"{n:032x}","span_id":"{n:016x}","name":"tdb-{n}"}}]"#
     ))
     .unwrap();
     // SAFETY: `h` is a live handle and `payload` a NUL-terminated C string.
@@ -98,7 +98,7 @@ fn ffi_span_count(h: *mut TrajectDbHandle) -> u64 {
 // previous bundle and the work dir, and the next open recovers every acknowledged span.
 #[test]
 fn embedded_save_and_close_over_limit_keep_bundle_and_work_dir() {
-    let root = std::env::temp_dir().join(format!("tra303-ffi-{}", SpanId::new_random().to_hex()));
+    let root = std::env::temp_dir().join(format!("tdb-ffi-{}", SpanId::new_random().to_hex()));
     fs::create_dir_all(&root).unwrap();
     let target = CString::new(root.join("agent.tdb").to_str().unwrap()).unwrap();
     let bundle = root.join("agent.tdb");

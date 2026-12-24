@@ -1,4 +1,4 @@
-//! repeated onboarding migrations through the public catalog and SQL APIs.
+//! Repeated onboarding migrations through the public catalog and SQL APIs.
 //! `CREATE ... IF NOT EXISTS` is a no-op only in the original creation scope (database,
 //! owner role and tenant). Concurrent creators install one definition, and only the
 //! creator that installed a POPULATE view reports backfilled rows.
@@ -13,7 +13,7 @@ struct Fixture(std::path::PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        Self(std::env::temp_dir().join(format!("tra195_{}", SpanId::new_random().to_hex())))
+        Self(std::env::temp_dir().join(format!("tdb_{}", SpanId::new_random().to_hex())))
     }
 
     fn open(&self) -> TrajectDb {

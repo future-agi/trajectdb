@@ -93,7 +93,7 @@ fn live_workflows_have_release_yml_as_single_ghcr_owner() {
 fn lint_fails_on_8391143878dd_publish_private_next_to_release() {
     let root = repo_root();
     let dir = std::env::temp_dir().join(format!(
-        "tdb_tra109_ghcr_lint_{}_{}",
+        "tdb_ghcr_lint_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

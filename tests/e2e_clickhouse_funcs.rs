@@ -31,7 +31,7 @@ impl Drop for DirGuard {
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("trajectdb_tra123_{prefix}_{pid}_{n}"));
+    let dir = std::env::temp_dir().join(format!("trajectdb_e2e_{prefix}_{pid}_{n}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -398,7 +398,7 @@ try:
     assert rows == [('UInt8',)], repr(rows)
 finally:
     c.disconnect()
-print('TRA123_TCP_VALUES_OK')
+print('CH_TCP_VALUES_OK')
 "#
     );
     let has_uv = std::process::Command::new("uv")
@@ -421,8 +421,8 @@ print('TRA123_TCP_VALUES_OK')
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("TRA123_TCP_VALUES_OK"),
-        "TRA-123 Native TCP values failed\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.success() && stdout.contains("CH_TCP_VALUES_OK"),
+        "Native TCP values failed\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status
     );
 }

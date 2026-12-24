@@ -21,7 +21,7 @@ fn make(id: u64, near: bool) -> Span {
 
 #[test]
 fn computed_sort_keys_survive_limit_and_ties() {
-    let path = std::env::temp_dir().join(format!("tra236_{}", SpanId::new_random().to_hex()));
+    let path = std::env::temp_dir().join(format!("tdb_{}", SpanId::new_random().to_hex()));
     let mut cfg = DbConfig::new(&path);
     cfg.enable_query_cache = false;
     let db = TrajectDb::open(cfg).unwrap();
@@ -70,7 +70,7 @@ fn computed_sort_keys_survive_limit_and_ties() {
 
 #[test]
 fn lightweight_rows_respect_computed_alias_and_shadowed_column() {
-    let path = std::env::temp_dir().join(format!("tra236_fast_{}", SpanId::new_random().to_hex()));
+    let path = std::env::temp_dir().join(format!("tdb_fast_{}", SpanId::new_random().to_hex()));
     let mut cfg = DbConfig::new(&path);
     cfg.enable_query_cache = false;
     let db = TrajectDb::open(cfg).unwrap();

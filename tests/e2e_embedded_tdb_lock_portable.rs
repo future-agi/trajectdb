@@ -1,4 +1,4 @@
-//!  portable lock coverage for embedded `.tdb` handles.
+//! Portable lock coverage for embedded `.tdb` handles.
 //!
 //! `LockedBundle::acquire` (src/storage/bundle.rs) holds `flock` on Unix and
 //! `LockFileEx` on Windows. The SIGKILL suite in
@@ -21,15 +21,15 @@ use trajectdb::ffi::{
     trajectdb_last_error, trajectdb_open, trajectdb_query_json,
 };
 
-const CHILD_MODE_ENV: &str = "TRA76P_CHILD_MODE";
-const TDB_PATH_ENV: &str = "TRA76P_TDB_PATH";
-const HELD_MARKER: &str = "TRA76P_HELD";
+const CHILD_MODE_ENV: &str = "LOCK_PORTABLE_CHILD_MODE";
+const TDB_PATH_ENV: &str = "LOCK_PORTABLE_TDB_PATH";
+const HELD_MARKER: &str = "LOCK_PORTABLE_HELD";
 /// Exit code of a helper the parent never terminated.
 const CHILD_TIMEOUT_EXIT: i32 = 3;
 
 fn unique_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra76p_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -69,7 +69,7 @@ fn query_span_count(h: *mut TrajectDbHandle) -> u64 {
 
 fn ingest_one_span(h: *mut TrajectDbHandle, idx: u64) {
     let payload = format!(
-        r#"[{{"trace_id":"{:032x}","span_id":"{:016x}","name":"tra76p-span-{idx}"}}]"#,
+        r#"[{{"trace_id":"{:032x}","span_id":"{:016x}","name":"tdb-span-{idx}"}}]"#,
         idx + 1,
         idx + 1
     );
@@ -113,7 +113,7 @@ fn open_after_kill(c_path: &CString) -> *mut TrajectDbHandle {
         }
         let err = last_err_string();
         if !err.contains("already locked") || Instant::now() >= deadline {
-            panic!("TRA-76: reopen after the holder was killed failed: {err}");
+            panic!("reopen after the holder was killed failed: {err}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -129,7 +129,7 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// Child entry point invoked via `std::env::current_exe()` when `TRA76P_CHILD_MODE` is set.
+/// Child entry point invoked via `std::env::current_exe()` when `LOCK_PORTABLE_CHILD_MODE` is set.
 #[test]
 fn portable_lock_child_helper() {
     let Ok(mode) = std::env::var(CHILD_MODE_ENV) else {
@@ -190,11 +190,11 @@ fn killed_holder_releases_lock_and_unsaved_span_is_recovered() {
     let err = last_err_string();
     assert!(
         blocked.is_null(),
-        "TRA-76: open must fail while another process holds the handle"
+        "open must fail while another process holds the handle"
     );
     assert!(
         err.contains("already locked"),
-        "TRA-76: expected 'already locked' while another process holds the handle, got: {err}"
+        "expected 'already locked' while another process holds the handle, got: {err}"
     );
 
     // Terminate the holder without letting it close or pack.
@@ -216,13 +216,13 @@ fn killed_holder_releases_lock_and_unsaved_span_is_recovered() {
     assert_eq!(
         query_span_count(h),
         1,
-        "TRA-76: the killed holder's acknowledged span must be recovered"
+        "the killed holder's acknowledged span must be recovered"
     );
     assert_eq!(unsafe { trajectdb_close(h) }, 0, "close failed: {}", last_err_string());
     let leftovers = leftover_entries(&dir, "k");
     assert!(
         leftovers.is_empty(),
-        "TRA-76: close must leave only the bundle and its sidecar, found {leftovers:?}"
+        "close must leave only the bundle and its sidecar, found {leftovers:?}"
     );
     assert!(tdb_path.is_file(), "close must publish the bundle");
 
@@ -244,7 +244,7 @@ fn stale_sidecar_never_blocks_open_and_is_never_unlinked() {
     let h = unsafe { trajectdb_open(c_path.as_ptr()) };
     assert!(
         !h.is_null(),
-        "TRA-76: a sidecar that no live handle locks must not block open: {}",
+        "a sidecar that no live handle locks must not block open: {}",
         last_err_string()
     );
     ingest_one_span(h, 7);
@@ -252,16 +252,16 @@ fn stale_sidecar_never_blocks_open_and_is_never_unlinked() {
 
     // Unlinking a sidecar that another opener may already hold would let two
     // handles lock different files.
-    assert!(sidecar.is_file(), "TRA-76: close must leave the lock sidecar in place");
+    assert!(sidecar.is_file(), "close must leave the lock sidecar in place");
     let leftovers = leftover_entries(&dir, "s");
     assert!(
         leftovers.is_empty(),
-        "TRA-76: close must leave only the bundle and its sidecar, found {leftovers:?}"
+        "close must leave only the bundle and its sidecar, found {leftovers:?}"
     );
 
     let h = unsafe { trajectdb_open(c_path.as_ptr()) };
     assert!(!h.is_null(), "reopen after close failed: {}", last_err_string());
-    assert_eq!(query_span_count(h), 1, "TRA-76: the saved span must survive close and reopen");
+    assert_eq!(query_span_count(h), 1, "the saved span must survive close and reopen");
     assert_eq!(unsafe { trajectdb_close(h) }, 0, "close failed: {}", last_err_string());
 
     let _ = fs::remove_dir_all(&dir);

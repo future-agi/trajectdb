@@ -1,4 +1,4 @@
-//!  shared-blob full-text deduplication, deferred rebuild, and binary-field recovery.
+//! Shared-blob full-text deduplication, deferred rebuild, and binary-field recovery.
 use std::{collections::HashSet, time::Instant};
 use trajectdb::codec::{base64::hex_decode, lz4};
 use trajectdb::crypto::crc32c::crc32c;
@@ -47,7 +47,7 @@ fn shared_tool_result() {
     let search_elapsed = start_search.elapsed();
     let hwm_kib = read_vm_hwm_kib().unwrap_or(0);
     eprintln!(
-        "TRA-262 100k shared-blob: snapshot={} bytes, open={:?}, first_search={:?}, VmHWM={} KiB",
+        "100k shared-blob: snapshot={} bytes, open={:?}, first_search={:?}, VmHWM={} KiB",
         bytes.len(),
         open_elapsed,
         search_elapsed,

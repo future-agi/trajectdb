@@ -1,4 +1,4 @@
-//! every winning LWW tombstone accepted by `ingest_spans_lww` is written to the WAL as a
+//! Every winning LWW tombstone accepted by `ingest_spans_lww` is written to the WAL as a
 //! compact `is_deleted` span, also on a plain store (no span MV, no rollup, no pending cold
 //! segment). WAL-shipping followers and PITR restores rebuild state only from WAL records, and
 //! open-time replay restores the per-key version floor from them, so each of them must hide a
@@ -32,7 +32,7 @@ const BUCKET_TS: u64 = 1_760_000_040_000_001_000;
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let nonce = SpanId::new_random().to_hex();
-    let dir = std::env::temp_dir().join(format!("trajectdb_tra426_{tag}_{nonce}"));
+    let dir = std::env::temp_dir().join(format!("trajectdb_e2e_{tag}_{nonce}"));
     fs::create_dir_all(&dir).unwrap();
     dir
 }

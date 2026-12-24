@@ -68,7 +68,7 @@ fn assert_refused<T>(res: trajectdb::Result<T>, what: &str) {
 
 #[test]
 fn direct_reads_refused_when_invalidated_and_restored_by_replace_populate() {
-    let dir = TempDirGuard::new("tdb_tra53_direct_read");
+    let dir = TempDirGuard::new("tdb_direct_read");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
 
     db.query(
@@ -166,7 +166,7 @@ fn direct_reads_refused_when_invalidated_and_restored_by_replace_populate() {
 
 #[test]
 fn quarantine_on_open_persists_across_two_reopens_with_unflushed_wal() {
-    let dir = TempDirGuard::new("tdb_tra53_reopen_twice");
+    let dir = TempDirGuard::new("tdb_reopen_twice");
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.query(
@@ -229,7 +229,7 @@ fn quarantine_on_open_persists_across_two_reopens_with_unflushed_wal() {
 
 #[test]
 fn corrupt_sst_during_ingest_refuses_reads_instead_of_double_counting() {
-    let dir = TempDirGuard::new("tdb_tra53_ingest_quarantine");
+    let dir = TempDirGuard::new("tdb_ingest_quarantine");
     let mv_name = "mv_iq";
     let def = MaterializedViewDef::new(
         mv_name,
@@ -287,8 +287,8 @@ fn corrupt_sst_during_ingest_refuses_reads_instead_of_double_counting() {
 
 #[test]
 fn backup_vs_delete_no_deadlock() {
-    let dir = TempDirGuard::new("tdb_tra53_backup_delete_lock");
-    let bk_root = TempDirGuard::new("tdb_tra53_backup_out");
+    let dir = TempDirGuard::new("tdb_backup_delete_lock");
+    let bk_root = TempDirGuard::new("tdb_backup_out");
     let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).expect("open db"));
 
     db.query(
@@ -343,7 +343,7 @@ fn backup_vs_delete_no_deadlock() {
 
 #[test]
 fn mv_continues_updating_after_delete_without_freezing() {
-    let dir = TempDirGuard::new("tdb_tra53_delete_then_ingest");
+    let dir = TempDirGuard::new("tdb_delete_then_ingest");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
     db.query(
         "CREATE MATERIALIZED VIEW mv_after_del \

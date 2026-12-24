@@ -1,4 +1,4 @@
-//! a reader's `/metrics` must cover every mounted database, including every replica
+//! A reader's `/metrics` must cover every mounted database, including every replica
 //! mount of a logical shard (`--object-store-prefixes 0=a,0=b,...`), not only the replica that
 //! currently serves reads. `render_reader_groups_prometheus_metrics` backs both the `:8081`
 //! listener and the main-port untargeted `GET /metrics`.
@@ -23,7 +23,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "tra376_{tag}_{}_{nanos}",
+            "tdb_{tag}_{}_{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&p).unwrap();
@@ -53,7 +53,7 @@ fn publish_prefix(dir: &Path, store: &Arc<dyn ObjectStore>, prefix: &str) {
         .ingest_span(Span {
             trace_id: TraceId::new_random(),
             span_id: SpanId::new_random(),
-            name: format!("tra376_{prefix}"),
+            name: format!("tdb_{prefix}"),
             kind: SpanKind::Llm,
             start_ns,
             end_ns: start_ns + 500_000,

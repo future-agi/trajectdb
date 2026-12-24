@@ -137,4 +137,4 @@ with tempfile.TemporaryDirectory() as tmp:
             status, text = curl(
                 coordinator[0], "SELECT dateAdd(fortnight, 1, max(ts)) AS d FROM cal")
             assert status == 400, (status, text)
-print("TRA123_CLICKHOUSE_FUNCTIONS_OK")
+print("CLICKHOUSE_FUNCTIONS_OK")

@@ -516,7 +516,7 @@ fn ch_tcp_insert_spans_row(
 
 #[test]
 fn unit_identical_attributes_different_rls_scopes_produce_distinct_lww_keys() {
-    let g = DirGuard(temp_dir("tra13_unit_rls_key"));
+    let g = DirGuard(temp_dir("tdb_unit_rls_key"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
     db.query("CREATE ROLE ta WRITE API_KEY 'tdb_u_ta'").unwrap();
     db.query("GRANT WRITE ON spans TO ta").unwrap();
@@ -557,7 +557,7 @@ fn unit_identical_attributes_different_rls_scopes_produce_distinct_lww_keys() {
     assert_ne!(
         spans_a[0].lww_key(),
         spans_b[0].lww_key(),
-        "TRA-13: identical attributes stamped by different RLS scopes MUST produce distinct SpanLwwKey"
+        "identical attributes stamped by different RLS scopes MUST produce distinct SpanLwwKey"
     );
     assert_eq!(spans_a[0].lww_key().tenant_scope, "org_id=O1;user_id=A");
     assert_eq!(spans_b[0].lww_key().tenant_scope, "org_id=O1;user_id=B");
@@ -566,15 +566,15 @@ fn unit_identical_attributes_different_rls_scopes_produce_distinct_lww_keys() {
 #[test]
 fn multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
     // Test all 4 required policy setups: (a) user_id, (b) org_id, (c) tenant_id, (d) OIDC default user_id + write_roles
-    let oidc_secret = "tra13-super-secret-hs256-signing-key-2026";
+    let oidc_secret = "tdb-super-secret-hs256-signing-key-2026";
     let scenarios = ["user_id", "org_id", "tenant_id", "oidc_default_user_id"];
 
     for (sc_idx, scenario) in scenarios.iter().enumerate() {
-        let g = DirGuard(temp_dir(&format!("tra13_{scenario}")));
+        let g = DirGuard(temp_dir(&format!("tdb_{scenario}")));
         let mut cfg = DbConfig::new(&g.0);
         cfg.api_keys = vec!["tdb_su".into()];
         if *scenario == "oidc_default_user_id" {
-            let mut oc = OidcConfig::new("https://idp.tra13.test", "trajectdb-tra13");
+            let mut oc = OidcConfig::new("https://idp.tdb.test", "trajectdb-tdb");
             oc.hs256_secret = Some(oidc_secret.into());
             oc.allowed_algs = vec!["HS256".into()];
             oc.write_roles = vec!["writer".into()];
@@ -589,13 +589,13 @@ fn multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
             let tok_a = make_hs256_jwt(
                 oidc_secret,
                 &format!(
-                    r#"{{"iss":"https://idp.tra13.test","aud":"trajectdb-tra13","sub":"u_a","role":"writer","tenant_id":"A","exp":{exp}}}"#
+                    r#"{{"iss":"https://idp.tdb.test","aud":"trajectdb-tdb","sub":"u_a","role":"writer","tenant_id":"A","exp":{exp}}}"#
                 ),
             );
             let tok_b = make_hs256_jwt(
                 oidc_secret,
                 &format!(
-                    r#"{{"iss":"https://idp.tra13.test","aud":"trajectdb-tra13","sub":"u_b","role":"writer","tenant_id":"B","exp":{exp}}}"#
+                    r#"{{"iss":"https://idp.tdb.test","aud":"trajectdb-tdb","sub":"u_b","role":"writer","tenant_id":"B","exp":{exp}}}"#
                 ),
             );
             (
@@ -644,10 +644,10 @@ fn multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
         );
         assert!(
             st_a == 200 || st_a == 201,
-            "TRA-13 ({scenario}) Tenant A ingest failed ({st_a}): {resp_a}"
+            "({scenario}) Tenant A ingest failed ({st_a}): {resp_a}"
         );
 
-        // 2. Tenant B attacks A's EXACT trace_id+span_id across ALL 5 channels, ALL 3 modes
+        // 2. Tenant B malformed input A's EXACT trace_id+span_id across ALL 5 channels, ALL 3 modes
         //    (tombstone _version=1, live _version=5, unversioned), WITH AND WITHOUT spoofed
         //    `attributes.project_id='A'` AND spoofed `__trajectdb_rls_scope`!
         let (mut tcp_b, rev_b) = ch_tcp_connect(&ch_tcp.addr_string(), &tcp_user_b, &tcp_pass_b);
@@ -671,13 +671,13 @@ fn multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
                 &[("Authorization", &auth_a), ("Content-Type", "application/json")],
                 q.as_bytes(),
             );
-            assert_eq!(st, 200, "TRA-13 ({scenario} {stage}) Tenant A query failed: {resp}");
+            assert_eq!(st, 200, "({scenario} {stage}) Tenant A query failed: {resp}");
             let jv = json::parse(&resp).unwrap();
             let rows = jv.get("rows").and_then(|v| v.as_array()).unwrap();
             assert_eq!(
                 rows.len(),
                 1,
-                "TRA-13 ({scenario} {stage}) Tenant A row MUST NOT be deleted or duplicated! resp={resp}"
+                "({scenario} {stage}) Tenant A row MUST NOT be deleted or duplicated! resp={resp}"
             );
             let got_name = rows[0]
                 .as_array()
@@ -687,7 +687,7 @@ fn multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
             assert_eq!(
                 got_name,
                 Some("a-secret"),
-                "TRA-13 ({scenario} {stage}) Tenant A row MUST keep original name='a-secret'! resp={resp}"
+                "({scenario} {stage}) Tenant A row MUST keep original name='a-secret'! resp={resp}"
             );
         };
         check_a_row("after_a_ingest");
@@ -732,7 +732,7 @@ fn multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
                 );
                 assert!(
                     st1 == 200 || st1 == 201,
-                    "TRA-13 ({scenario} spoof={spoof_project_a} {vlabel}) ch1 failed ({st1}): {r1}"
+                    "({scenario} spoof={spoof_project_a} {vlabel}) ch1 failed ({st1}): {r1}"
                 );
                 check_a_row(&format!("spoof={spoof_project_a} {vlabel} after ch1 dedup_span_id"));
                 // Channel 2: ClickHouse HTTP INSERT
@@ -745,7 +745,7 @@ fn multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
                 );
                 assert!(
                     st2 == 200 || st2 == 201,
-                    "TRA-13 ({scenario} spoof={spoof_project_a} {vlabel}) ch2 failed ({st2}): {r2}"
+                    "({scenario} spoof={spoof_project_a} {vlabel}) ch2 failed ({st2}): {r2}"
                 );
                 check_a_row(&format!("spoof={spoof_project_a} {vlabel} after ch2 ClickHouse HTTP"));
                 // Channel 3: Plain POST /api/v1/spans
@@ -758,7 +758,7 @@ fn multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
                 );
                 assert!(
                     st3 == 200 || st3 == 201,
-                    "TRA-13 ({scenario} spoof={spoof_project_a} {vlabel}) ch3 failed ({st3}): {r3}"
+                    "({scenario} spoof={spoof_project_a} {vlabel}) ch3 failed ({st3}): {r3}"
                 );
                 check_a_row(&format!("spoof={spoof_project_a} {vlabel} after ch3 plain spans"));
             }
@@ -815,7 +815,7 @@ fn multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
             );
             assert!(
                 st5_del == 200 || st5_del == 201,
-                "TRA-13 ({scenario} spoof={spoof_project_a}) ch5 OTLP v1 tombstone failed ({st5_del}): {r5_del}"
+                "({scenario} spoof={spoof_project_a}) ch5 OTLP v1 tombstone failed ({st5_del}): {r5_del}"
             );
             check_a_row(&format!("spoof={spoof_project_a} tombstone_v1 after ch5 OTLP"));
             let otlp_live_v5 = format!(
@@ -830,7 +830,7 @@ fn multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
             );
             assert!(
                 st5_v5 == 200 || st5_v5 == 201,
-                "TRA-13 ({scenario} spoof={spoof_project_a}) ch5 OTLP v5 live failed ({st5_v5}): {r5_v5}"
+                "({scenario} spoof={spoof_project_a}) ch5 OTLP v5 live failed ({st5_v5}): {r5_v5}"
             );
             check_a_row(&format!("spoof={spoof_project_a} live_v5 after ch5 OTLP"));
             // OTLP unversioned: no `_version` / `is_deleted` attribute at all (the optional spoofed
@@ -848,7 +848,7 @@ fn multitenant_span_lww_isolation_across_all_protocols_and_rls_columns() {
             );
             assert!(
                 st5_unver == 200 || st5_unver == 201,
-                "TRA-13 ({scenario} spoof={spoof_project_a}) ch5 OTLP unversioned failed ({st5_unver}): {r5_unver}"
+                "({scenario} spoof={spoof_project_a}) ch5 OTLP unversioned failed ({st5_unver}): {r5_unver}"
             );
             check_a_row(&format!("spoof={spoof_project_a} unversioned after ch5 OTLP"));
         }
@@ -895,9 +895,9 @@ fn gen_ca_and_leaf(ca_cn: &str, leaf_cn: &str, leaf_sans: &[&str]) -> (String, S
 
 #[test]
 fn serve_multi_raft_auth_mtls_peer_binding_and_unknown_caller_role() {
-    let g = DirGuard(temp_dir("tra14_mr_sec"));
+    let g = DirGuard(temp_dir("tdb_mr_sec"));
     let (ca_pem, srv_cert_pem, srv_key_pem, ca_cert, ca_key) =
-        gen_ca_and_leaf("tra14-ca", "multi-raft-node-1", &["localhost"]);
+        gen_ca_and_leaf("tdb-ca", "multi-raft-node-1", &["localhost"]);
 
     let cert_path = g.0.join("s.crt");
     let key_path = g.0.join("s.key");
@@ -937,14 +937,14 @@ fn serve_multi_raft_auth_mtls_peer_binding_and_unknown_caller_role() {
         .expect("spawn trajectdb serve");
     assert!(
         !out.status.success(),
-        "TRA-14: `trajectdb serve` with non-loopback --multi-raft-bind and no client CA or peer token MUST fail startup!"
+        "`trajectdb serve` with non-loopback --multi-raft-bind and no client CA or peer token MUST fail startup!"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
     assert!(
         combined.contains("tls-client-ca") || combined.contains("raft-peer-token"),
-        "TRA-14 startup refusal must name missing client CA or peer token, got: {combined}"
+        "startup refusal must name missing client CA or peer token, got: {combined}"
     );
 
     // 2. Peer-token enforcement on ALL Multi-Raft routes (`/raft/status`, `/raft/group/0/*`):
@@ -997,7 +997,7 @@ fn serve_multi_raft_auth_mtls_peer_binding_and_unknown_caller_role() {
         let (st, _) = send_http(node_tok.addr(), method, path, &[], body.as_bytes());
         assert_eq!(
             st, 401,
-            "TRA-14 unauthenticated {method} {path} must return 401, got {st}"
+            "unauthenticated {method} {path} must return 401, got {st}"
         );
     }
     // Verify victim's spans still exist and `pwned` does NOT exist!
@@ -1025,11 +1025,11 @@ fn serve_multi_raft_auth_mtls_peer_binding_and_unknown_caller_role() {
         );
     assert!(
         matches!(unknown_ddl_res, Err(DbError::PermissionDenied(_))),
-        "TRA-14 ExecuteDdl with unknown caller_role MUST fail closed with PermissionDenied, got {unknown_ddl_res:?}"
+        "ExecuteDdl with unknown caller_role MUST fail closed with PermissionDenied, got {unknown_ddl_res:?}"
     );
     assert!(
         db.custom_tables().describe_table("pwned_unknown_role").is_err(),
-        "TRA-14 unknown caller_role MUST NOT create table"
+        "unknown caller_role MUST NOT create table"
     );
 
     // Same via HTTP propose with valid peer token!
@@ -1042,7 +1042,7 @@ fn serve_multi_raft_auth_mtls_peer_binding_and_unknown_caller_role() {
     );
     assert_eq!(
         st_unk, 403,
-        "TRA-14 HTTP propose with unknown caller_role must return 403, got {st_unk}"
+        "HTTP propose with unknown caller_role must return 403, got {st_unk}"
     );
     assert!(db.custom_tables().describe_table("pwned_http_unk").is_err());
     node_tok.stop();
@@ -1087,21 +1087,21 @@ fn serve_multi_raft_auth_mtls_peer_binding_and_unknown_caller_role() {
     let no_cert_res = send_https_with_tls(node_mtls.addr(), &cli_no_cert, "localhost", "GET", "/raft/status", &[], b"");
     assert!(
         no_cert_res.is_err() || no_cert_res.as_ref().is_ok_and(|(st, _)| *st == 401 || *st == 403),
-        "TRA-14 mTLS client without cert must be rejected, got {no_cert_res:?}"
+        "mTLS client without cert must be rejected, got {no_cert_res:?}"
     );
 
     // CA-signed non-peer cert (`rogue-client-not-a-peer`) -> MUST be rejected with 403!
     let rogue_res = send_https_with_tls(node_mtls.addr(), &cli_rogue, "localhost", "GET", "/raft/status", &[], b"");
     assert!(
         matches!(rogue_res, Ok((403, _))),
-        "TRA-14 CA-signed non-peer cert MUST be rejected with 403, got {rogue_res:?}"
+        "CA-signed non-peer cert MUST be rejected with 403, got {rogue_res:?}"
     );
 
     // Configured peer cert (`multi-raft-node-2`) -> succeeds with 200!
     let peer2_res = send_https_with_tls(node_mtls.addr(), &cli_peer2, "localhost", "GET", "/raft/status", &[], b"");
     assert!(
         matches!(peer2_res, Ok((200, _))),
-        "TRA-14 configured peer cert (multi-raft-node-2) must succeed with 200, got {peer2_res:?}"
+        "configured peer cert (multi-raft-node-2) must succeed with 200, got {peer2_res:?}"
     );
     node_mtls.stop();
 }
@@ -1166,7 +1166,7 @@ fn pg_query_scalar(s: &mut TcpStream, sql: &str) -> String {
 
 #[test]
 fn clickhouse_string_and_like_escapes_tcp_http_vs_pgwire_standard() {
-    let g = DirGuard(temp_dir("tra21_ch_escapes"));
+    let g = DirGuard(temp_dir("tdb_ch_escapes"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
 
     // Seed spans (testing columnar VecPred::CoreStrLike + AttrStrLike) and a custom table!
@@ -1412,12 +1412,12 @@ fn clickhouse_string_and_like_escapes_tcp_http_vs_pgwire_standard() {
     assert_eq!(
         pg_query_scalar(&mut pg_conn, r"SELECT length('\\')"),
         "2",
-        "TRA-21 PGwire must preserve standard_conforming_strings (length('\\\\') == 2)"
+        "PGwire must preserve standard_conforming_strings (length('\\\\') == 2)"
     );
     assert_eq!(
         pg_query_scalar(&mut pg_conn, r"SELECT length(E'\\')"),
         "1",
-        "TRA-21 PGwire E'\\\\' must still return length 1"
+        "PGwire E'\\\\' must still return length 1"
     );
     // And verify cache isolation between CH HTTP and PGwire for the exact same SQL string!
     assert_eq!(ch_http_json(r"SELECT length('\\')")[0].as_i64(), Some(1));

@@ -16,7 +16,7 @@ use trajectdb::model::span::Span;
 
 fn unique_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra60_{}_{}_{}",
+        "trajectdb_e2e_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -74,7 +74,7 @@ fn a_pitr_succeeds_after_50_flush_cycles_at_lsns_10_25_40() {
             target_lsn
         );
         db.query(&sql).unwrap_or_else(|e| {
-            panic!("TRA-60 (a): RESTORE PITR after 50 flushes at cycle {cycle} (LSN {target_lsn}) failed: {e}")
+            panic!("(a): RESTORE PITR after 50 flushes at cycle {cycle} (LSN {target_lsn}) failed: {e}")
         });
 
         let restored = TrajectDb::open(DbConfig::new(&dst_dir)).expect("open restored db");
@@ -83,7 +83,7 @@ fn a_pitr_succeeds_after_50_flush_cycles_at_lsns_10_25_40() {
         assert_eq!(
             count,
             (cycle * 3) as i64,
-            "TRA-60 (a): restored span count at cycle {cycle} must equal exact spans ingested up to LSN {target_lsn}"
+            "(a): restored span count at cycle {cycle} must equal exact spans ingested up to LSN {target_lsn}"
         );
         // Verify a span from cycle+1 is absent and from cycle is present
         let qr_present = restored
@@ -124,7 +124,7 @@ fn b_failing_pitr_leaves_existing_unlocked_target_byte_identical() {
 
     // Seed pre-existing unlocked target directory with sentinel file.
     let keep_path = target_dir.join("keep");
-    let sentinel = b"TRA-60-SENTINEL-MUST-SURVIVE-FAILED-PITR-BYTE-FOR-BYTE";
+    let sentinel = b"regression-SENTINEL-MUST-SURVIVE-FAILED-PITR-BYTE-FOR-BYTE";
     fs::write(&keep_path, sentinel).unwrap();
 
     let sql = format!(
@@ -143,12 +143,12 @@ fn b_failing_pitr_leaves_existing_unlocked_target_byte_identical() {
 
     assert!(
         keep_path.exists(),
-        "TRA-60 (b): failing RESTORE PITR must NOT wipe pre-existing target directory"
+        "(b): failing RESTORE PITR must NOT wipe pre-existing target directory"
     );
     assert_eq!(
         fs::read(&keep_path).unwrap().as_slice(),
         sentinel,
-        "TRA-60 (b): pre-existing target file must remain byte-identical after failed PITR"
+        "(b): pre-existing target file must remain byte-identical after failed PITR"
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -211,7 +211,7 @@ fn c_and_d_pitr_replays_span_deletes_and_reports_custom_table_exclusion() {
         notes_text.to_lowercase().contains("mergetree")
             && notes_text.to_lowercase().contains("custom")
             && excluded_text.to_lowercase().contains("custom"),
-        "TRA-60 (d): RESTORE PITR result must report custom MergeTree table exclusion in notes/excluded, got cols={:?} rows={:?}",
+        "(d): RESTORE PITR result must report custom MergeTree table exclusion in notes/excluded, got cols={:?} rows={:?}",
         res_after.columns,
         res_after.rows
     );
@@ -225,7 +225,7 @@ fn c_and_d_pitr_replays_span_deletes_and_reports_custom_table_exclusion() {
             .as_i64()
             .unwrap(),
         0,
-        "TRA-60 (c): PITR after DELETE must return 0 u1 rows"
+        "(c): PITR after DELETE must return 0 u1 rows"
     );
     assert_eq!(
         db_after
@@ -265,7 +265,7 @@ fn c_and_d_pitr_replays_span_deletes_and_reports_custom_table_exclusion() {
             .as_i64()
             .unwrap(),
         2,
-        "TRA-60 (c): PITR before DELETE must restore both u1 rows"
+        "(c): PITR before DELETE must restore both u1 rows"
     );
     assert_eq!(
         db_before
@@ -605,13 +605,13 @@ fn g_pitr_replays_retention_expiry_and_enforces_wal_history_contracts() {
 }
 
 /// Child entry point for `h_base_plus_tail_pitr_after_archive_pruning`. It runs only
-/// when `TRA60_CHILD_ROOT` is set, in a child process started with a small
+/// when `PITR_CHILD_ROOT` is set, in a child process started with a small
 /// `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS`. The archive caps are process-wide environment
 /// variables, so setting them in this multi-threaded test binary would change every other
 /// PITR test running at the same time.
 #[test]
 fn pitr_restore_child_helper() {
-    let Ok(root) = std::env::var("TRA60_CHILD_ROOT") else {
+    let Ok(root) = std::env::var("PITR_CHILD_ROOT") else {
         return; // Normal test run: no-op.
     };
     let root = PathBuf::from(root);
@@ -687,13 +687,13 @@ fn pitr_restore_child_helper() {
             target_lsn
         ))
         .unwrap_or_else(|e| {
-            panic!("TRA-60: base-plus-tail RESTORE PITR to {tag} (LSN {target_lsn}, base {base_lsn}) failed: {e}")
+            panic!("base-plus-tail RESTORE PITR to {tag} (LSN {target_lsn}, base {base_lsn}) failed: {e}")
         });
         let restored = TrajectDb::open(DbConfig::new(&dst_dir)).expect("open restored db");
         assert_eq!(
             count(&restored, "SELECT COUNT(*) FROM spans"),
             24 + tail_x + tail_y,
-            "TRA-60: {tag} must hold the 24 flushed spans from the base plus the replayed tail"
+            "{tag} must hold the 24 flushed spans from the base plus the replayed tail"
         );
         // Spans flushed before the first prune come only from the base copy.
         assert_eq!(count(&restored, "SELECT COUNT(*) FROM spans WHERE user_id = 'u1'"), 3);
@@ -709,7 +709,7 @@ fn pitr_restore_child_helper() {
         drop(restored);
     }
     drop(db);
-    println!("TRA60_CHILD_OK");
+    println!("tdb_CHILD_OK");
 }
 
 /// After the archive prunes, RESTORE PITR must use the latest `pitr_base` plus the WAL after it
@@ -724,17 +724,17 @@ fn h_base_plus_tail_pitr_after_archive_pruning() {
     };
     let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
         .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
-        .env("TRA60_CHILD_ROOT", &root)
+        .env("PITR_CHILD_ROOT", &root)
         .env("TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS", "4")
         .env_remove("TRAJECTDB_WAL_ARCHIVE_MAX_BYTES")
         .output()
-        .expect("spawn TRA-60 child test process");
+        .expect("spawn child test process");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     // The marker proves the child ran the scenario; a filter that matched no test exits 0.
     assert!(
-        out.status.success() && stdout.contains("TRA60_CHILD_OK"),
-        "TRA-60 child failed ({}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        out.status.success() && stdout.contains("tdb_CHILD_OK"),
+        "child failed ({}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
         out.status
     );
     let _ = fs::remove_dir_all(&root);

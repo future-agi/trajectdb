@@ -138,7 +138,7 @@ fn tables_of(store: &CustomTableStore) -> Vec<(String, Option<u64>)> {
         .collect()
 }
 
-/// a catalog checkpoint that comes due (more than 64 pending records, from CREATE and
+/// A catalog checkpoint that comes due (more than 64 pending records, from CREATE and
 /// DROP of one name) while a join scan of `Big` is paused inside its callback, holding its pin,
 /// completes, and `catalog.json` changes, before that scan ends. The checkpoint used to take
 /// the whole-store write lock, which waits for every pin to drop and queues every lookup behind

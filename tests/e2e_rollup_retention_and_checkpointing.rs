@@ -53,7 +53,7 @@ fn make_span(idx: u64, tenant: Option<&str>, model: &str, start_ns: u64, cost: f
 
 #[test]
 fn rolling_retention_evicts_old_buckets_and_overflow_rejects_reads() {
-    let dir = TempDirGuard::new("tdb_tra279_retention");
+    let dir = TempDirGuard::new("tdb_retention");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
 
     // 1. MAX_GROUPS 100, 200 consecutive minutes -> keeps newest 100 minutes (100..199).
@@ -115,7 +115,7 @@ fn rolling_retention_evicts_old_buckets_and_overflow_rejects_reads() {
 
 #[test]
 fn checkpoint_cadence_unrelated_tenant_and_crash_wal_replay() {
-    let dir = TempDirGuard::new("tdb_tra279_ckpt");
+    let dir = TempDirGuard::new("tdb_ckpt");
     let timv_path = dir.0.join("streaming").join("incremental_mvs.timv");
     let base_ns = 1_760_000_040_000_000_000u64;
 
@@ -219,7 +219,7 @@ fn checkpoint_cadence_unrelated_tenant_and_crash_wal_replay() {
 /// into the rollup, including the ones already written to segments.
 #[test]
 fn failed_rollup_save_on_auto_flush_keeps_wal_for_replay() {
-    let dir = TempDirGuard::new("tdb_tra279_autoflush");
+    let dir = TempDirGuard::new("tdb_autoflush");
     let timv_path = dir.0.join("streaming").join("incremental_mvs.timv");
     let base_ns = 1_760_000_040_000_000_000u64;
     let config = || {
@@ -275,7 +275,7 @@ fn failed_rollup_save_on_auto_flush_keeps_wal_for_replay() {
 /// every retained span back into the rollup, including the ones already in the segment.
 #[test]
 fn failed_rollup_save_on_background_auto_flush_keeps_wal_for_replay() {
-    let dir = TempDirGuard::new("tdb_tra279_bg_autoflush");
+    let dir = TempDirGuard::new("tdb_bg_autoflush");
     let timv_path = dir.0.join("streaming").join("incremental_mvs.timv");
     let base_ns = 1_760_000_040_000_000_000u64;
     let batch = 1_024u64;
@@ -456,7 +456,7 @@ fn positive_control_exact_per_bucket_and_no_overflow() {
     const MODELS: u64 = 5;
     const MINUTES: u64 = 10;
     const PER_CELL: u64 = 10;
-    let dir = TempDirGuard::new("tdb_tra279_positive_control");
+    let dir = TempDirGuard::new("tdb_positive_control");
     let base_ns = 1_760_000_040_000_000_000u64;
     let min_ns = 60_000_000_000u64;
     type Cells = BTreeMap<(i64, String), (u64, f64)>;
@@ -551,7 +551,7 @@ fn positive_control_exact_per_bucket_and_no_overflow() {
 /// incomplete, so reads of the retained buckets keep working (documented behaviour).
 #[test]
 fn late_key_older_than_every_retained_bucket_is_dropped_uncounted() {
-    let dir = TempDirGuard::new("tdb_tra279_late_older");
+    let dir = TempDirGuard::new("tdb_late_older");
     let base_ns = 1_760_000_040_000_000_000u64;
     let min_ns = 60_000_000_000u64;
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
@@ -580,7 +580,7 @@ fn late_key_older_than_every_retained_bucket_is_dropped_uncounted() {
 
 #[test]
 fn late_key_on_oldest_bucket_does_not_poison_and_retained_window_reads() {
-    let dir = TempDirGuard::new("tdb_tra279_blocker6");
+    let dir = TempDirGuard::new("tdb_blocker6");
     let base_ns = 1_760_000_040_000_000_000u64;
     let min_ns = 60_000_000_000u64;
 
@@ -694,7 +694,7 @@ fn retained_from_is_reported_by_view_stats_and_listing() {
             .cloned()
             .expect("listing always carries retained_from")
     };
-    let dir = TempDirGuard::new("tdb_tra279_retained_from");
+    let dir = TempDirGuard::new("tdb_retained_from");
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
         db.query("CREATE ROLLUP VIEW wm_v BUCKET 60s GROUP BY model METRICS COUNT MAX_GROUPS 2")

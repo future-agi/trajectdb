@@ -15,7 +15,7 @@ impl Drop for Scratch {
 
 fn interrupted_rotation(prefix: &[u8]) -> Scratch {
     let dir =
-        Scratch(std::env::temp_dir().join(format!("tra241-{}", SpanId::new_random().to_hex())));
+        Scratch(std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex())));
     let wal = dir.0.join("wal");
     let (mut db, _, _) = WriteAheadLog::open(&wal, 65536, SyncMode::Always).unwrap();
     db.append(WalRecordType::Span, &vec![9; 65536]).unwrap();

@@ -33,7 +33,7 @@ use trajectdb::{
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("tra272-{}", SpanId::new_random().to_hex()));
+        let path = std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()));
         fs::create_dir(&path).unwrap();
         Self(path.canonicalize().unwrap())
     }

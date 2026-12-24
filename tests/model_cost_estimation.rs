@@ -134,7 +134,7 @@ fn assert_stored_costs(db: &TrajectDb, phase: &str) {
 /// after WAL replay on reopen and after a flush and a second reopen.
 #[test]
 fn nano_costs_over_otlp_and_native_http_survive_reopen() {
-    let dir = std::env::temp_dir().join(format!("tra300-http-{}", SpanId::new_random().to_hex()));
+    let dir = std::env::temp_dir().join(format!("tdb-http-{}", SpanId::new_random().to_hex()));
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let mut spans = Vec::new();
     for (i, (name, _)) in EXPECTED_COSTS.iter().enumerate() {

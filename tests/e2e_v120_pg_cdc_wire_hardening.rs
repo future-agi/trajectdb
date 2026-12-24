@@ -3,7 +3,7 @@
 //! Exercises every production-critical logical replication corner case over real TCP sockets and
 //! real embedded `TrajectDb` storage (zero external crates, zero mocked storage):
 //! 1. Spec-complete `pgoutput` v1/v2/v3/v4 binary decoding (`S`/`E`/`c`/`A` PG14-15 & PG16+,
-//!    `b`/`P`/`K`/`r`/`p` 2PC, `in_stream` `subxid` prefixing, adversarial truncation fuzzing).
+//!    `b`/`P`/`K`/`r`/`p` 2PC, `in_stream` `subxid` prefixing, hardening truncation fuzzing).
 //! 2. Interleaved concurrent streaming XIDs + savepoint `subxid` partial rollback + full abort +
 //!    2PC `BeginPrepare`/`Prepare`/`CommitPrepared`/`RollbackPrepared` & `StreamPrepare`.
 //! 3. Streaming-chunk KMS-AEAD-encrypted + CRC32C-verified spill-to-disk transaction buffer (commit
@@ -476,7 +476,7 @@ fn make_base_cfg(port: u16, slot: &str, pub_name: &str, tmp: &TempDir) -> PgMirr
 }
 
 // ============================================================================
-// TEST 1: Spec-Complete `pgoutput` v1–v4 Binary Decoder + Adversarial Fuzzing
+// TEST 1: Spec-Complete `pgoutput` v1–v4 Binary Decoder + Hardening Fuzzing
 // ============================================================================
 
 #[test]
@@ -1904,7 +1904,7 @@ fn test_07_cryptographic_256bit_deep_parity_drift_detection_and_surgical_auto_he
 
 #[test]
 fn test_08_heal_never_tombstones_live_extra_pk() {
-    let tmp = TempDir::new("tra29_stale_extra");
+    let tmp = TempDir::new("tdb_stale_extra");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
 
@@ -1931,7 +1931,7 @@ fn test_08_heal_never_tombstones_live_extra_pk() {
         Arc::clone(&stop),
     );
 
-    let cfg = make_base_cfg(port, "slot_tra29_stale", "tdb_pub", &tmp);
+    let cfg = make_base_cfg(port, "slot_tdb_stale", "tdb_pub", &tmp);
     let runner = PgMirrorRunner::new(cfg, sink).unwrap();
     let _ = runner.run_single_session(&AtomicBool::new(false));
 
@@ -1951,7 +1951,7 @@ fn test_08_heal_never_tombstones_live_extra_pk() {
     };
     let healed = runner
         .heal_table_drift(&stale)
-        .expect("TRA-29: heal_table_drift must succeed and re-verify live PK against PG");
+        .expect("heal_table_drift must succeed and re-verify live PK against PG");
     assert_eq!(healed, 1, "expected 1 re-verified upsert for live PK 7");
 
     // 2. Forward-progress heal (`ck.confirmed_flush_lsn > report.pg_read_lsn >= report.confirmed_flush_lsn`
@@ -1966,7 +1966,7 @@ fn test_08_heal_never_tombstones_live_extra_pk() {
     };
     let healed_fwd = runner
         .heal_table_drift(&forward_progress)
-        .expect("TRA-29: forward-progress caught-up report must be allowed to heal");
+        .expect("forward-progress caught-up report must be allowed to heal");
     assert_eq!(healed_fwd, 1);
 
     // 3a. One-shot lagging checkpoint (`pg_read_lsn > ck`, `!caught_up`, checkpoint has NOT moved
@@ -2015,7 +2015,7 @@ fn test_08_heal_never_tombstones_live_extra_pk() {
     };
     let rollback_err = runner
         .heal_table_drift(&rolled_back)
-        .expect_err("TRA-29: heal_table_drift must reject checkpoint rollback");
+        .expect_err("heal_table_drift must reject checkpoint rollback");
     assert!(
         matches!(rollback_err, trajectdb::error::DbError::InvalidArgument(_))
             && rollback_err.to_string().contains("rolled back"),
@@ -2029,7 +2029,7 @@ fn test_08_heal_never_tombstones_live_extra_pk() {
     assert_eq!(
         res.rows.len(),
         1,
-        "TRA-29: heal_table_drift must NOT tombstone live PG row id=7 (got {:?})",
+        "heal_table_drift must NOT tombstone live PG row id=7 (got {:?})",
         res.rows
     );
     assert_eq!(res.rows[0][1], JsonValue::String("amount_7".into()));
@@ -2038,7 +2038,7 @@ fn test_08_heal_never_tombstones_live_extra_pk() {
     let after = runner.verify_parity_deep().unwrap();
     assert!(
         after[0].matched,
-        "TRA-29: post-heal verify_parity_deep must match (got {:?})",
+        "post-heal verify_parity_deep must match (got {:?})",
         after[0]
     );
 
@@ -2696,7 +2696,7 @@ fn test_08g_commit_after_resume_outranks_every_repair_version() {
 }
 
 // ============================================================================
-// TEST 9 ( Live PG): Repro 2 (5 PKs) + 50 rounds concurrent verify+heal
+// TEST 9 (Live PG): Repro 2 (5 PKs) + 50 rounds concurrent verify+heal
 // ============================================================================
 
 fn find_live_pg_bin(name: &str) -> Option<PathBuf> {
@@ -2743,7 +2743,7 @@ impl LivePgHelper {
 
         let pgdata = root.join("pgdata");
         let pwfile = root.join("pgpass.txt");
-        let password = "pg_scram_tra29_pw".to_string();
+        let password = "pg_scram_tdb_pw".to_string();
         let user = "postgres".to_string();
         std::fs::write(&pwfile, format!("{password}\n")).expect("write temporary password file");
 
@@ -2869,18 +2869,18 @@ impl Drop for LivePgHelper {
 
 #[test]
 fn test_09_live_pg_repro2_and_concurrent_verify_heal() {
-    let tmp = TempDir::new("tra29_live_pg");
+    let tmp = TempDir::new("tdb_live_pg");
     let Some(pg) = LivePgHelper::try_spawn(&tmp.0) else {
         if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
-        eprintln!("SKIPPING test_09_tra29_live_pg: local postgres/initdb not found");
+        eprintln!("SKIPPING test_09_tdb_live_pg: local postgres/initdb not found");
         return;
     };
 
     pg.exec("CREATE TABLE public.t (id BIGINT PRIMARY KEY, val TEXT NOT NULL);");
     pg.exec("INSERT INTO public.t SELECT g, 'v0_' || g FROM generate_series(1, 50) g;");
-    pg.exec("CREATE PUBLICATION pub_tra29 FOR TABLE public.t;");
+    pg.exec("CREATE PUBLICATION pub_tdb FOR TABLE public.t;");
 
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
@@ -2891,9 +2891,9 @@ fn test_09_live_pg_repro2_and_concurrent_verify_heal() {
             "postgres",
             &pg.user,
             &pg.password,
-            "slot_tra29_live",
-            "pub_tra29",
-            tmp.0.join("tra29.pgcd"),
+            "slot_tdb_live",
+            "pub_tdb",
+            tmp.0.join("tdb.pgcd"),
         );
         cfg.network_policy = loopback_policy();
         cfg.pg_tls_mode = PgTlsMode::Disable;
@@ -2956,9 +2956,9 @@ fn test_09_live_pg_repro2_and_concurrent_verify_heal() {
     match stopped_heal {
         Ok(n) => assert!(
             n >= 5,
-            "TRA-29: stopped-worker heal must write one repair row per extra PK 41..45, wrote {n}"
+            "stopped-worker heal must write one repair row per extra PK 41..45, wrote {n}"
         ),
-        Err(e) => panic!("TRA-29: heal with the worker stopped must apply, got: {e}"),
+        Err(e) => panic!("heal with the worker stopped must apply, got: {e}"),
     }
     for (id, expected) in [
         (41, "reinserted_41"),
@@ -2973,12 +2973,12 @@ fn test_09_live_pg_repro2_and_concurrent_verify_heal() {
         assert_eq!(
             r.rows.len(),
             1,
-            "TRA-29 stopped-worker heal: id={id} is live in PG but not live in the mirror"
+            "stopped-worker heal: id={id} is live in PG but not live in the mirror"
         );
         assert_eq!(
             r.rows[0][0],
             JsonValue::String(expected.into()),
-            "TRA-29 stopped-worker heal: id={id} must carry PG's current value"
+            "stopped-worker heal: id={id} must carry PG's current value"
         );
     }
     for id in [44, 45] {
@@ -2990,14 +2990,14 @@ fn test_09_live_pg_repro2_and_concurrent_verify_heal() {
         assert_eq!(
             r.rows[0][0],
             JsonValue::Int(0),
-            "TRA-29 stopped-worker heal: id={id} was deleted in PG and must be tombstoned"
+            "stopped-worker heal: id={id} was deleted in PG and must be tombstoned"
         );
     }
     let after_stopped_heal = one_shot.verify_parity_deep().unwrap();
     assert_eq!(after_stopped_heal.len(), 1);
     assert!(
         after_stopped_heal[0].matched,
-        "TRA-29: deep parity must match right after the stopped-worker heal, got {:?}",
+        "deep parity must match right after the stopped-worker heal, got {:?}",
         after_stopped_heal[0]
     );
     drop(one_shot);
@@ -3009,7 +3009,7 @@ fn test_09_live_pg_repro2_and_concurrent_verify_heal() {
     let h2 = thread::spawn(move || r_bg2.run_until_shutdown(s_bg2));
     assert!(
         stale_reports[0].pg_read_lsn > 0,
-        "TRA-29: live PG verify_parity_deep must capture non-zero pg_read_lsn"
+        "live PG verify_parity_deep must capture non-zero pg_read_lsn"
     );
     let deadline2 = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline2 {
@@ -3031,7 +3031,7 @@ fn test_09_live_pg_repro2_and_concurrent_verify_heal() {
     // Call heal_table_drift with the stale report — MUST fail closed!
     let stale_err = runner
         .heal_table_drift(&stale_reports[0])
-        .expect_err("TRA-29 Repro 2: stale report must be rejected after confirmed_flush_lsn advances");
+        .expect_err("Repro 2: stale report must be rejected after confirmed_flush_lsn advances");
     assert!(
         stale_err.to_string().contains("stale"),
         "expected stale deep parity error, got: {stale_err}"
@@ -3051,7 +3051,7 @@ fn test_09_live_pg_repro2_and_concurrent_verify_heal() {
         assert_eq!(
             r.rows.len(),
             1,
-            "TRA-29 Repro 2: live PG row id={id} was tombstoned by stale heal_table_drift!"
+            "Repro 2: live PG row id={id} was tombstoned by stale heal_table_drift!"
         );
         assert_eq!(r.rows[0][0], JsonValue::String(expected.into()));
     }
@@ -3188,16 +3188,16 @@ fn test_09_live_pg_repro2_and_concurrent_verify_heal() {
 
     assert!(
         unexpected_heal_errors.is_empty(),
-        "TRA-29: heal may only refuse a stale report, got: {unexpected_heal_errors:?}"
+        "heal may only refuse a stale report, got: {unexpected_heal_errors:?}"
     );
     assert!(
         applied_heals >= 1,
-        "TRA-29: 50 verify+heal rounds under load must apply at least one heal \
+        "50 verify+heal rounds under load must apply at least one heal \
          (applied={applied_heals}, stale rejections={stale_rejections}, verify errors={verify_errors})"
     );
     assert!(
         final_matched,
-        "TRA-29: post-concurrent-load parity failed (last report: {:?})",
+        "post-concurrent-load parity failed (last report: {:?})",
         last_report
     );
 }
@@ -3210,7 +3210,7 @@ fn test_09_live_pg_repro2_and_concurrent_verify_heal() {
 /// One mirror session against the shared mock (table `public.quiet`), recording every
 /// `StandbyStatusUpdate` flush LSN the client sends on the replication connection.
 /// `_tmp` is declared last so the data directory outlives `db` and `runner` on drop.
-struct Tra30AckSession {
+struct CdcAckSession {
     db: Arc<TrajectDb>,
     runner: PgMirrorRunner,
     result: trajectdb::error::Result<()>,
@@ -3218,12 +3218,12 @@ struct Tra30AckSession {
     _tmp: TempDir,
 }
 
-fn run_tra30_ack_session(
+fn run_tdb_ack_session(
     tag: &str,
     slot: &str,
     frames: Vec<Vec<u8>>,
     configure: impl FnOnce(&mut PgMirrorConfig),
-) -> Tra30AckSession {
+) -> CdcAckSession {
     let tmp = TempDir::new(tag);
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
@@ -3252,7 +3252,7 @@ fn run_tra30_ack_session(
     stop.store(true, Ordering::Release);
     let _ = srv.join();
     let acks: Vec<u64> = acks_cell.lock().unwrap().clone();
-    Tra30AckSession {
+    CdcAckSession {
         db,
         runner,
         result,
@@ -3263,11 +3263,11 @@ fn run_tra30_ack_session(
 
 /// The mock ends every replication stream with `CopyDone`; any other session result means the
 /// frames were not decoded/applied as scripted (e.g. a fatal decode or 2PC bookkeeping error).
-fn assert_tra30_session_ended_at_copydone(result: &trajectdb::error::Result<()>, case: &str) {
+fn assert_tdb_session_ended_at_copydone(result: &trajectdb::error::Result<()>, case: &str) {
     match result {
         Err(trajectdb::error::DbError::Http(msg)) if msg.contains("CopyDone") => {}
         other => panic!(
-            "TRA-30 {case}: session must run every scripted frame and end only at the mock's CopyDone, got {other:?}"
+            "{case}: session must run every scripted frame and end only at the mock's CopyDone, got {other:?}"
         ),
     }
 }
@@ -3282,27 +3282,27 @@ fn test_10_idle_keepalive_advances_confirmed_flush_lsn() {
         pg_xlog_data(0x5100, 0x5200, &enc_begin(0x5200, 1000, 77)),
         pg_keepalive(0x9000, true),
     ];
-    let s = run_tra30_ack_session("tra30_idle_ka", "slot_tra30_idle", frames, |cfg| {
+    let s = run_tdb_ack_session("tdb_idle_ka", "slot_tdb_idle", frames, |cfg| {
         assert!(cfg.heartbeat_interval.is_none());
     });
-    assert_tra30_session_ended_at_copydone(&s.result, "open Begin");
+    assert_tdb_session_ended_at_copydone(&s.result, "open Begin");
 
     let ck = s.runner.checkpoint_snapshot().unwrap();
     assert_eq!(
         ck.confirmed_flush_lsn, 0x5000,
-        "TRA-30: idle keepalive must advance confirmed_flush_lsn to 0x5000 (not stuck at 0x1000 and not past in-flight TX to 0x9000); got {:#x}",
+        "idle keepalive must advance confirmed_flush_lsn to 0x5000 (not stuck at 0x1000 and not past in-flight TX to 0x9000); got {:#x}",
         ck.confirmed_flush_lsn
     );
     // The ack on the wire, not just the checkpoint: the idle keepalive is acked at 0x5000, the
     // keepalive during the open Begin is answered with the held 0x5000, and nothing passes it.
     assert!(
         s.acks.iter().filter(|&&a| a == 0x5000).count() >= 2,
-        "TRA-30: idle keepalive and the keepalive during open Begin must both be acked at 0x5000; acks={:x?}",
+        "idle keepalive and the keepalive during open Begin must both be acked at 0x5000; acks={:x?}",
         s.acks
     );
     assert!(
         s.acks.iter().all(|&a| a <= 0x5000),
-        "TRA-30: no StandbyStatusUpdate may ack past the open Begin (0x5000 hold); acks={:x?}",
+        "no StandbyStatusUpdate may ack past the open Begin (0x5000 hold); acks={:x?}",
         s.acks
     );
 }
@@ -3335,21 +3335,21 @@ fn test_10b_keepalive_never_acks_past_open_streamed_tx() {
         pg_xlog_data(0x9800, 0x9900, &enc_stream_commit(88, 0x9800, 0x9900, 2000)),
         pg_keepalive(0xA000, true),
     ];
-    let s = run_tra30_ack_session("tra30_stream_hold", "slot_tra30_stream", frames, |cfg| {
+    let s = run_tdb_ack_session("tdb_stream_hold", "slot_tdb_stream", frames, |cfg| {
         assert!(cfg.heartbeat_interval.is_none());
         cfg.pgoutput_proto_version = 2;
         cfg.pgoutput_streaming = true;
     });
-    assert_tra30_session_ended_at_copydone(&s.result, "open streamed tx");
+    assert_tdb_session_ended_at_copydone(&s.result, "open streamed tx");
 
     assert!(
         s.acks.iter().filter(|&&a| a == 0x5000).count() >= 2,
-        "TRA-30: the keepalive during the open streamed tx must be answered with the held 0x5000; acks={:x?}",
+        "the keepalive during the open streamed tx must be answered with the held 0x5000; acks={:x?}",
         s.acks
     );
     assert!(
         s.acks.iter().all(|&a| a <= 0x5000 || a >= 0x9900),
-        "TRA-30: no ack may pass the open streamed tx before its StreamCommit (end 0x9900); acks={:x?}",
+        "no ack may pass the open streamed tx before its StreamCommit (end 0x9900); acks={:x?}",
         s.acks
     );
     assert!(
@@ -3393,7 +3393,7 @@ fn test_10c_keepalive_never_acks_past_pending_2pc_prepare() {
         pg_xlog_data(
             0x5800,
             0x5800,
-            &enc_begin_prepare(0x5800, 0x5900, 3000, 99, "gid_tra30"),
+            &enc_begin_prepare(0x5800, 0x5900, 3000, 99, "gid_tdb"),
         ),
         pg_xlog_data(
             0x5800,
@@ -3409,30 +3409,30 @@ fn test_10c_keepalive_never_acks_past_pending_2pc_prepare() {
                 &[PgTupleCol::Text("2".into()), PgTupleCol::Text("prepared".into())],
             ),
         ),
-        pg_xlog_data(0x5800, 0x5900, &enc_prepare(0x5800, 0x5900, 3000, 99, "gid_tra30")),
+        pg_xlog_data(0x5800, 0x5900, &enc_prepare(0x5800, 0x5900, 3000, 99, "gid_tdb")),
         pg_keepalive(0x9000, true),
         pg_xlog_data(
             0x9800,
             0x9900,
-            &enc_commit_prepared(0x9800, 0x9900, 3100, 99, "gid_tra30"),
+            &enc_commit_prepared(0x9800, 0x9900, 3100, 99, "gid_tdb"),
         ),
         pg_keepalive(0xA000, true),
     ];
-    let s = run_tra30_ack_session("tra30_2pc_hold", "slot_tra30_2pc", frames, |cfg| {
+    let s = run_tdb_ack_session("tdb_2pc_hold", "slot_tdb_2pc", frames, |cfg| {
         assert!(cfg.heartbeat_interval.is_none());
         cfg.pgoutput_proto_version = 3;
         cfg.pgoutput_two_phase = true;
     });
-    assert_tra30_session_ended_at_copydone(&s.result, "pending 2PC PREPARE");
+    assert_tdb_session_ended_at_copydone(&s.result, "pending 2PC PREPARE");
 
     assert!(
         s.acks.iter().filter(|&&a| a == 0x5000).count() >= 2,
-        "TRA-30: the keepalive during the pending PREPARE must be answered with the held 0x5000; acks={:x?}",
+        "the keepalive during the pending PREPARE must be answered with the held 0x5000; acks={:x?}",
         s.acks
     );
     assert!(
         s.acks.iter().all(|&a| a <= 0x5000 || a >= 0x9900),
-        "TRA-30: a keepalive while a PREPARE is pending must not move the ack before COMMIT PREPARED (end 0x9900); acks={:x?}",
+        "a keepalive while a PREPARE is pending must not move the ack before COMMIT PREPARED (end 0x9900); acks={:x?}",
         s.acks
     );
     assert!(
@@ -3462,24 +3462,24 @@ fn test_10c_keepalive_never_acks_past_pending_2pc_prepare() {
 }
 
 // ============================================================================
-// TEST 11 ( Live PG): Idle publication advances slot under unpublished
+// TEST 11 (Live PG): Idle publication advances slot under unpublished
 //                           WAL load AND preserves open uncommitted TX on quiet
 // ============================================================================
 
 #[test]
 fn test_11_live_pg_idle_publication_advances_slot_and_preserves_open_tx() {
-    let tmp = TempDir::new("tra30_live_pg");
+    let tmp = TempDir::new("tdb_live_pg");
     let Some(pg) = LivePgHelper::try_spawn(&tmp.0) else {
         if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
-        eprintln!("SKIPPING test_11_tra30_live_pg: local postgres/initdb not found");
+        eprintln!("SKIPPING test_11_tdb_live_pg: local postgres/initdb not found");
         return;
     };
 
     pg.exec("CREATE TABLE public.quiet (id INT PRIMARY KEY, v TEXT);");
     pg.exec("CREATE TABLE public.busy (id SERIAL PRIMARY KEY, v TEXT);");
-    pg.exec("CREATE PUBLICATION pub_tra30 FOR TABLE public.quiet;");
+    pg.exec("CREATE PUBLICATION pub_tdb FOR TABLE public.quiet;");
 
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
@@ -3490,9 +3490,9 @@ fn test_11_live_pg_idle_publication_advances_slot_and_preserves_open_tx() {
             "postgres",
             &pg.user,
             &pg.password,
-            "slot_tra30_live",
-            "pub_tra30",
-            tmp.0.join("tra30.pgcd"),
+            "slot_tdb_live",
+            "pub_tdb",
+            tmp.0.join("tdb.pgcd"),
         );
         cfg.network_policy = loopback_policy();
         cfg.pg_tls_mode = PgTlsMode::Disable;
@@ -3519,7 +3519,7 @@ fn test_11_live_pg_idle_publication_advances_slot_and_preserves_open_tx() {
     assert!(runner.metrics().ready.load(Ordering::Acquire));
 
     let init_lsn = pg.exec(
-        "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = 'slot_tra30_live';",
+        "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = 'slot_tdb_live';",
     );
 
     // Hold an open uncommitted transaction on `quiet` while generating WAL on unpublished `busy`.
@@ -3562,7 +3562,7 @@ fn test_11_live_pg_idle_publication_advances_slot_and_preserves_open_tx() {
     let mut cur_lsn = init_lsn.clone();
     while std::time::Instant::now() < adv_deadline {
         cur_lsn = pg.exec(
-            "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = 'slot_tra30_live';",
+            "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = 'slot_tdb_live';",
         );
         if cur_lsn != init_lsn {
             let diff: i64 = pg
@@ -3580,7 +3580,7 @@ fn test_11_live_pg_idle_publication_advances_slot_and_preserves_open_tx() {
     }
     assert!(
         advanced,
-        "TRA-30: confirmed_flush_lsn remained pinned at {init_lsn} while unpublished table generated WAL (cur={cur_lsn})"
+        "confirmed_flush_lsn remained pinned at {init_lsn} while unpublished table generated WAL (cur={cur_lsn})"
     );
 
     // Now commit the open TX on `quiet`, restart mirror, and verify row id=1 is present!
@@ -3618,7 +3618,7 @@ fn test_11_live_pg_idle_publication_advances_slot_and_preserves_open_tx() {
 
     assert!(
         found,
-        "TRA-30: row from open uncommitted TX on quiet was lost after idle keepalive advance + restart!"
+        "row from open uncommitted TX on quiet was lost after idle keepalive advance + restart!"
     );
 }
 
@@ -3632,7 +3632,7 @@ fn test_11_live_pg_idle_publication_advances_slot_and_preserves_open_tx() {
 fn test_12_oversize_tx_fatal_no_reconnect_loop() {
     // Part A: Library runner with spill off and max_tx_buffer_ops=5 must exit fatally
     // on a 10-op TX with 0 reconnects (must NOT loop reconnecting forever!).
-    let tmp = TempDir::new("tra32_oversize");
+    let tmp = TempDir::new("tdb_oversize");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
 
@@ -3686,7 +3686,7 @@ fn test_12_oversize_tx_fatal_no_reconnect_loop() {
         Arc::clone(&stop),
     );
 
-    let mut cfg = make_base_cfg(port, "slot_tra32", "tdb_pub", &tmp);
+    let mut cfg = make_base_cfg(port, "slot_tdb", "tdb_pub", &tmp);
     cfg.max_tx_buffer_ops = 5;
     cfg.tx_spill_threshold_bytes = None;
     cfg.reconnect_base_delay = Duration::from_millis(20);
@@ -3707,7 +3707,7 @@ fn test_12_oversize_tx_fatal_no_reconnect_loop() {
     let _ = srv.join();
 
     let err = res.expect_err(
-        "TRA-32: oversize TX exceeding max_tx_buffer_ops must exit fatally, not reconnect-loop until shutdown",
+        "oversize TX exceeding max_tx_buffer_ops must exit fatally, not reconnect-loop until shutdown",
     );
     assert!(
         err.to_string().contains("max_tx_buffer_ops"),
@@ -3716,7 +3716,7 @@ fn test_12_oversize_tx_fatal_no_reconnect_loop() {
     assert_eq!(
         metrics.reconnects_total.load(Ordering::Acquire),
         0,
-        "TRA-32: oversize TX must NOT increment reconnects_total"
+        "oversize TX must NOT increment reconnects_total"
     );
 }
 
@@ -3768,7 +3768,7 @@ impl PgCdcSink for StorageFullSink {
 /// fails a spill write yet.
 #[test]
 fn test_12b_storage_full_write_is_fatal_no_reconnect_loop_and_spill_removed() {
-    let tmp = TempDir::new("tra32_storage_full");
+    let tmp = TempDir::new("tdb_storage_full");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(StorageFullSink {
         inner: LocalTrajectDbSink::new(Arc::clone(&db)),
@@ -3824,7 +3824,7 @@ fn test_12b_storage_full_write_is_fatal_no_reconnect_loop_and_spill_removed() {
         Arc::clone(&stop),
     );
 
-    let mut cfg = make_base_cfg(port, "slot_tra32_full", "tdb_pub", &tmp);
+    let mut cfg = make_base_cfg(port, "slot_tdb_full", "tdb_pub", &tmp);
     // Spill every operation so a spill file exists when the destination write fails.
     cfg.tx_spill_threshold_bytes = Some(1);
     cfg.reconnect_base_delay = Duration::from_millis(20);
@@ -3922,7 +3922,7 @@ impl PgCdcSink for ChunkRecordingSink {
 
 #[test]
 fn test_13_spilled_tx_streams_in_bounded_chunks_and_preserves_cross_chunk_delete_upsert() {
-    let tmp = TempDir::new("tra33_chunked_spill");
+    let tmp = TempDir::new("tdb_chunked_spill");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let call_row_counts = Arc::new(Mutex::new(Vec::new()));
     let call_keys = Arc::new(Mutex::new(Vec::new()));
@@ -4047,7 +4047,7 @@ fn test_13_spilled_tx_streams_in_bounded_chunks_and_preserves_cross_chunk_delete
         Arc::clone(&stop),
     );
 
-    let mut cfg = make_base_cfg(port, "slot_tra33", "tdb_pub", &tmp);
+    let mut cfg = make_base_cfg(port, "slot_tdb", "tdb_pub", &tmp);
     cfg.tx_spill_threshold_bytes = Some(1024);
     cfg.snapshot_batch_rows = 20;
     let runner = PgMirrorRunner::new(cfg, sink).unwrap();
@@ -4065,7 +4065,7 @@ fn test_13_spilled_tx_streams_in_bounded_chunks_and_preserves_cross_chunk_delete
     let max_call = counts.iter().copied().max().unwrap_or(0);
     assert!(
         counts.len() >= 5 && max_call <= 20,
-        "TRA-33: spilled TX MUST flush in bounded chunks (<= 20 rows/call, >= 5 calls); got calls={counts:?}"
+        "spilled TX MUST flush in bounded chunks (<= 20 rows/call, >= 5 calls); got calls={counts:?}"
     );
 
     // All idempotency keys must be unique across chunks.
@@ -4080,7 +4080,7 @@ fn test_13_spilled_tx_streams_in_bounded_chunks_and_preserves_cross_chunk_delete
     assert_eq!(
         r1.rows,
         vec![vec![JsonValue::String("resurrected_final".into())]],
-        "TRA-33: cross-chunk DELETE -> Upsert on id=1 must end live with final value"
+        "cross-chunk DELETE -> Upsert on id=1 must end live with final value"
     );
     let total = db
         .query("SELECT count() FROM wide FINAL WHERE _peerdb_is_deleted = 0")
@@ -4103,7 +4103,7 @@ fn test_14_spilled_tx_toast_hydration_cases_a_b_pk_change_and_aborted_savepoint(
         (None, false),
         (None, true),
     ] {
-        let tag = format!("tra34_s{}_st{}", spill_thresh.unwrap_or(0), streaming);
+        let tag = format!("tdb_s{}_st{}", spill_thresh.unwrap_or(0), streaming);
         let tmp = TempDir::new(&tag);
         let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
         let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
@@ -4325,18 +4325,18 @@ fn test_14_spilled_tx_toast_hydration_cases_a_b_pk_change_and_aborted_savepoint(
         if let Err(ref e) = res {
             assert!(
                 e.to_string().contains("CopyDone"),
-                "TRA-34 ({tag}): unexpected session error: {e}"
+                "({tag}): unexpected session error: {e}"
             );
         }
         if spill_thresh.is_some() {
             assert!(
                 runner.metrics().tx_spills_total.load(Ordering::Acquire) >= 1,
-                "TRA-34 ({tag}): expected tx_spills_total >= 1"
+                "({tag}): expected tx_spills_total >= 1"
             );
         }
         assert!(
             runner.checkpoint_snapshot().unwrap().confirmed_flush_lsn >= 0x8000,
-            "TRA-34 ({tag}): confirmed_flush_lsn must advance past 0x8000"
+            "({tag}): confirmed_flush_lsn must advance past 0x8000"
         );
 
         for (id, expected_body, expected_st) in [
@@ -4355,43 +4355,43 @@ fn test_14_spilled_tx_toast_hydration_cases_a_b_pk_change_and_aborted_savepoint(
                     JsonValue::String(expected_body.into()),
                     JsonValue::Int(expected_st),
                 ]],
-                "TRA-34 ({tag}): wrong hydrated row for id={id}"
+                "({tag}): wrong hydrated row for id={id}"
             );
         }
     }
 }
 
 // ============================================================================
-// TEST 15 ( Live PG): Incompressible >20 KiB TOAST in spilled TX, run with
+// TEST 15 (Live PG): Incompressible >20 KiB TOAST in spilled TX, run with
 //                           spill thresholds of 1 KiB, 64 KiB and unset
 // ============================================================================
 
 #[test]
 fn test_15_live_pg_spilled_tx_toast_hydration() {
-    run_tra34_live_pg_toast_hydration("1kib", Some(1024));
+    run_tdb_live_pg_toast_hydration("1kib", Some(1024));
 }
 
 #[test]
 fn test_15b_live_pg_spilled_tx_toast_hydration_64kib_threshold() {
-    run_tra34_live_pg_toast_hydration("64kib", Some(64 * 1024));
+    run_tdb_live_pg_toast_hydration("64kib", Some(64 * 1024));
 }
 
 #[test]
 fn test_15c_live_pg_toast_hydration_spill_unset() {
-    run_tra34_live_pg_toast_hydration("unset", None);
+    run_tdb_live_pg_toast_hydration("unset", None);
 }
 
 /// One fresh PostgreSQL instance, checkpoint and TrajectDB per threshold. Before its two
 /// unchanged-TOAST UPDATEs the transaction buffers two 25,600-byte TOAST bodies plus 391 rows of
 /// 200-byte filler, well over 64 KiB, so with a 1 KiB or 64 KiB threshold it has spilled before
 /// both hydrations; with spill unset it stays in RAM.
-fn run_tra34_live_pg_toast_hydration(tag: &str, spill_threshold: Option<usize>) {
-    let tmp = TempDir::new(&format!("tra34_live_pg_{tag}"));
+fn run_tdb_live_pg_toast_hydration(tag: &str, spill_threshold: Option<usize>) {
+    let tmp = TempDir::new(&format!("tdb_live_pg_{tag}"));
     let Some(pg) = LivePgHelper::try_spawn(&tmp.0) else {
         if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
-        eprintln!("SKIPPING test_15_tra34_live_pg ({tag}): local postgres/initdb not found");
+        eprintln!("SKIPPING test_15_tdb_live_pg ({tag}): local postgres/initdb not found");
         return;
     };
 
@@ -4400,7 +4400,7 @@ fn run_tra34_live_pg_toast_hydration(tag: &str, spill_threshold: Option<usize>) 
     pg.exec(
         "INSERT INTO public.tdocs VALUES (2, (SELECT string_agg(md5('old_' || g::text), '') FROM generate_series(1, 800) g), 0);",
     );
-    pg.exec("CREATE PUBLICATION pub_tra34 FOR TABLE public.tdocs;");
+    pg.exec("CREATE PUBLICATION pub_tdb FOR TABLE public.tdocs;");
 
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
@@ -4410,9 +4410,9 @@ fn run_tra34_live_pg_toast_hydration(tag: &str, spill_threshold: Option<usize>) 
         "postgres",
         &pg.user,
         &pg.password,
-        "slot_tra34_live",
-        "pub_tra34",
-        tmp.0.join("tra34.pgcd"),
+        "slot_tdb_live",
+        "pub_tdb",
+        tmp.0.join("tdb.pgcd"),
     );
     cfg.network_policy = loopback_policy();
     cfg.pg_tls_mode = PgTlsMode::Disable;
@@ -4462,19 +4462,19 @@ fn run_tra34_live_pg_toast_hydration(tag: &str, spill_threshold: Option<usize>) 
 
     let spills = runner.metrics().tx_spills_total.load(Ordering::Acquire);
     if spill_threshold.is_some() {
-        assert!(spills >= 1, "TRA-34 Live PG ({tag}): expected the TX to spill");
+        assert!(spills >= 1, "Live PG ({tag}): expected the TX to spill");
     } else {
-        assert_eq!(spills, 0, "TRA-34 Live PG ({tag}): spill is unset, nothing may spill");
+        assert_eq!(spills, 0, "Live PG ({tag}): spill is unset, nothing may spill");
     }
     assert!(
         runner.metrics().toast_hydrations_total.load(Ordering::Acquire) >= 2,
-        "TRA-34 Live PG ({tag}): expected unchanged-TOAST updates to increment toast_hydrations_total"
+        "Live PG ({tag}): expected unchanged-TOAST updates to increment toast_hydrations_total"
     );
     let reports = runner.verify_parity_deep().unwrap();
     assert_eq!(reports.len(), 1);
     assert!(
         reports[0].matched,
-        "TRA-34 Live PG ({tag}): deep parity mismatch on TOAST hydration: {:?}",
+        "Live PG ({tag}): deep parity mismatch on TOAST hydration: {:?}",
         reports[0]
     );
 }
@@ -4488,18 +4488,18 @@ fn run_tra34_live_pg_toast_hydration(tag: &str, spill_threshold: Option<usize>) 
 
 #[test]
 fn test_16_cli_v2_flags_and_remote_http_deep_parity() {
-    let tmp = TempDir::new("tra35_cli_v2");
+    let tmp = TempDir::new("tdb_cli_v2");
     let Some(pg) = LivePgHelper::try_spawn(&tmp.0) else {
         if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
-        eprintln!("SKIPPING test_16_tra35: local postgres/initdb not found");
+        eprintln!("SKIPPING test_16_pg_cdc: local postgres/initdb not found");
         return;
     };
 
     pg.exec("CREATE TABLE public.orders (id BIGINT PRIMARY KEY, total BIGINT NOT NULL);");
     pg.exec("INSERT INTO public.orders SELECT g, g * 10 FROM generate_series(1, 30) g;");
-    pg.exec("CREATE PUBLICATION pub_tra35 FOR TABLE public.orders;");
+    pg.exec("CREATE PUBLICATION pub_tdb FOR TABLE public.orders;");
 
     // 1. Start a real TrajectDB HTTP server and test `RemoteHttpTrajectDbSink` deep parity!
     let http_db_dir = tmp.0.join("http_db");
@@ -4527,9 +4527,9 @@ fn test_16_cli_v2_flags_and_remote_http_deep_parity() {
         "postgres",
         &pg.user,
         &pg.password,
-        "slot_tra35_http",
-        "pub_tra35",
-        tmp.0.join("tra35_http.pgcd"),
+        "slot_tdb_http",
+        "pub_tdb",
+        tmp.0.join("tdb_http.pgcd"),
     );
     cfg.network_policy = loopback_policy();
     cfg.pg_tls_mode = PgTlsMode::Disable;
@@ -4553,12 +4553,12 @@ fn test_16_cli_v2_flags_and_remote_http_deep_parity() {
     assert!(runner.metrics().ready.load(Ordering::Acquire));
 
     let remote_reports = runner.verify_parity_deep().expect(
-        "TRA-35: RemoteHttpTrajectDbSink must support verify_parity_deep()",
+        "RemoteHttpTrajectDbSink must support verify_parity_deep()",
     );
     assert_eq!(remote_reports.len(), 1);
     assert!(
         remote_reports[0].matched && remote_reports[0].pg_row_count == 30,
-        "TRA-35: remote HTTP deep parity mismatch: {:?}",
+        "remote HTTP deep parity mismatch: {:?}",
         remote_reports[0]
     );
     shutdown.store(true, Ordering::Release);
@@ -4576,13 +4576,13 @@ fn test_16_cli_v2_flags_and_remote_http_deep_parity() {
             "--pg-dsn",
             &dsn,
             "--slot",
-            "slot_tra35_http",
+            "slot_tdb_http",
             "--publication",
-            "pub_tra35",
+            "pub_tdb",
             "--target-url",
             &target_url,
             "--checkpoint",
-            tmp.0.join("tra35_http.pgcd").to_str().unwrap(),
+            tmp.0.join("tdb_http.pgcd").to_str().unwrap(),
             "--allow-private-endpoints",
             "--pgoutput-proto-version",
             "2",
@@ -4601,13 +4601,13 @@ fn test_16_cli_v2_flags_and_remote_http_deep_parity() {
         .expect("run trajectdb pg-mirror --verify-parity-deep");
     assert!(
         out.status.success(),
-        "TRA-35: pg-mirror V2 flags + --verify-parity-deep failed: stderr={}",
+        "pg-mirror V2 flags + --verify-parity-deep failed: stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("\"matched\":true") && stdout.contains("\"pg_row_count\":30"),
-        "TRA-35: expected deep parity JSON with matched=true, got: {stdout}"
+        "expected deep parity JSON with matched=true, got: {stdout}"
     );
     drop(srv_handle);
 }
@@ -4697,7 +4697,7 @@ impl PgCdcSink for TamperSpillOnLookupSink {
 fn test_17_spilled_toast_o1_5000_updates_encrypted_and_tamper_never_dlqs() {
     // Part A: 5,050 unchanged-TOAST UPDATEs + PK-change + aborted subxid + DELETE + TRUNCATE
     //         in a single KMS-encrypted spilled streaming transaction.
-    let tmp = TempDir::new("tra34_o1_5k");
+    let tmp = TempDir::new("tdb_o1_5k");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
     let kr = Arc::new(KeyRing::new(1, [0x4Du8; 32]));
@@ -4855,7 +4855,7 @@ fn test_17_spilled_toast_o1_5000_updates_encrypted_and_tamper_never_dlqs() {
         Arc::clone(&stop),
     );
 
-    let mut cfg = make_base_cfg(port, "slot_tra34_5k", "tdb_pub", &tmp);
+    let mut cfg = make_base_cfg(port, "slot_tdb_5k", "tdb_pub", &tmp);
     cfg.tx_spill_threshold_bytes = Some(1);
     cfg.pgoutput_proto_version = 2;
     cfg.pgoutput_streaming = true;
@@ -4874,7 +4874,7 @@ fn test_17_spilled_toast_o1_5000_updates_encrypted_and_tamper_never_dlqs() {
     );
     assert!(
         elapsed < Duration::from_secs(20),
-        "TRA-34: 5,050 spilled encrypted TOAST UPDATEs took too long ({elapsed:?}); O(N^2) regression?"
+        "5,050 spilled encrypted TOAST UPDATEs took too long ({elapsed:?}); O(N^2) regression?"
     );
     let rows = db
         .query("SELECT id, tag, big FROM docs FINAL WHERE _peerdb_is_deleted = 0 ORDER BY id")
@@ -4886,12 +4886,12 @@ fn test_17_spilled_toast_o1_5000_updates_encrypted_and_tamper_never_dlqs() {
             JsonValue::String("moved_pk".into()),
             JsonValue::String("EXACT_POST_TRUNC_TOAST_1".into()),
         ]],
-        "TRA-34: PK-changing unchanged-TOAST UPDATE after 5,050 spilled updates + aborted subxid + TRUNCATE must preserve exact TOAST"
+        "PK-changing unchanged-TOAST UPDATE after 5,050 spilled updates + aborted subxid + TRUNCATE must preserve exact TOAST"
     );
 
     // Part B: Tampered spill frame during `'u'` TOAST hydration under `DeadLetter` policy MUST
     //         return Err and MUST NOT route to DLQ or commit!
-    let tmp_b = TempDir::new("tra34_tamper_dlq");
+    let tmp_b = TempDir::new("tdb_tamper_dlq");
     let db_b = Arc::new(TrajectDb::open(DbConfig::new(tmp_b.0.join("db"))).unwrap());
     let tamper_sink = Arc::new(TamperSpillOnLookupSink {
         inner: LocalTrajectDbSink::new(Arc::clone(&db_b)),
@@ -4987,7 +4987,7 @@ fn test_17_spilled_toast_o1_5000_updates_encrypted_and_tamper_never_dlqs() {
         Arc::clone(&stop_b),
     );
 
-    let mut cfg_b = make_base_cfg(port_b, "slot_tra34_tamper", "tdb_pub", &tmp_b);
+    let mut cfg_b = make_base_cfg(port_b, "slot_tdb_tamper", "tdb_pub", &tmp_b);
     cfg_b.tx_spill_threshold_bytes = Some(1);
     cfg_b.error_policy = PgCdcErrorPolicy::DeadLetter {
         table_name: DEFAULT_PG_CDC_DLQ_TABLE.into(),
@@ -5001,7 +5001,7 @@ fn test_17_spilled_toast_o1_5000_updates_encrypted_and_tamper_never_dlqs() {
         tamper_sink.tampered.load(Ordering::Acquire),
         "test setup must have tampered spill frame 0"
     );
-    let err_b = res_b.expect_err("TRA-34: tampered spill frame must return Err even under DeadLetter policy");
+    let err_b = res_b.expect_err("tampered spill frame must return Err even under DeadLetter policy");
     assert!(
         err_b.to_string().contains("PG CDC spill"),
         "expected spill corruption error, got: {err_b}"
@@ -5009,12 +5009,12 @@ fn test_17_spilled_toast_o1_5000_updates_encrypted_and_tamper_never_dlqs() {
     assert_eq!(
         runner_b.metrics().dlq_rows_total.load(Ordering::Acquire),
         0,
-        "TRA-34: spill corruption MUST NEVER be routed to DLQ"
+        "spill corruption MUST NEVER be routed to DLQ"
     );
     assert_eq!(
         runner_b.checkpoint_snapshot().unwrap().confirmed_flush_lsn,
         0x1000,
-        "TRA-34: corrupted spilled TX MUST NOT advance confirmed_flush_lsn or commit"
+        "corrupted spilled TX MUST NOT advance confirmed_flush_lsn or commit"
     );
 }
 
@@ -5080,7 +5080,7 @@ impl PgCdcSink for FailOnNthInsertSink {
 
 #[test]
 fn test_18_content_bound_idempotency_keys_partial_flush_and_post_truncate_replay() {
-    let tmp = TempDir::new("tra33_http_replay");
+    let tmp = TempDir::new("tdb_http_replay");
     let http_db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("http_db"))).unwrap());
     let srv_handle = trajectdb::spawn_server(
         TrajectDb::open(DbConfig::new(tmp.0.join("http_db_srv"))).unwrap(),
@@ -5162,7 +5162,7 @@ fn test_18_content_bound_idempotency_keys_partial_flush_and_post_truncate_replay
     );
 
     let keys_a1 = Arc::new(Mutex::new(Vec::new()));
-    let mut cfg_a1 = make_base_cfg(port_a, "slot_tra33_a", "tdb_pub", &tmp);
+    let mut cfg_a1 = make_base_cfg(port_a, "slot_tdb_a", "tdb_pub", &tmp);
     cfg_a1.snapshot_batch_rows = 1;
     cfg_a1.flush_max_rows = 100;
     cfg_a1.flush_interval = Duration::from_secs(60);
@@ -5176,7 +5176,7 @@ fn test_18_content_bound_idempotency_keys_partial_flush_and_post_truncate_replay
 
     // Run 2 replays with larger batch grouping (10 rows/chunk -> [id=1, id=2] in one request!)
     let keys_a2 = Arc::new(Mutex::new(Vec::new()));
-    let mut cfg_a2 = make_base_cfg(port_a, "slot_tra33_a", "tdb_pub", &tmp);
+    let mut cfg_a2 = make_base_cfg(port_a, "slot_tdb_a", "tdb_pub", &tmp);
     cfg_a2.snapshot_batch_rows = 10;
     cfg_a2.flush_max_rows = 100;
     cfg_a2.flush_interval = Duration::from_secs(60);
@@ -5184,14 +5184,14 @@ fn test_18_content_bound_idempotency_keys_partial_flush_and_post_truncate_replay
     let res_a2 = runner_a2.run_single_session(&AtomicBool::new(false));
     stop_a.store(true, Ordering::Release);
     let _ = srv_a.join();
-    tra33_assert_stream_end(&res_a2, "test_18 Part A replay");
+    tdb_assert_stream_end(&res_a2, "test_18 Part A replay");
 
     let k1 = keys_a1.lock().unwrap().clone();
     let k2 = keys_a2.lock().unwrap().clone();
     assert!(!k1.is_empty() && !k2.is_empty());
     assert_ne!(
         k1[0], k2[0],
-        "TRA-33: different batch grouping on replay must produce distinct content-bound key"
+        "different batch grouping on replay must produce distinct content-bound key"
     );
     let remote_check = trajectdb::streaming::pg_cdc::RemoteHttpTrajectDbSink::from_url(
         &target_url,
@@ -5204,14 +5204,14 @@ fn test_18_content_bound_idempotency_keys_partial_flush_and_post_truncate_replay
     assert_eq!(
         remote_check.count_live_rows("items", "_peerdb_is_deleted").unwrap(),
         2,
-        "TRA-33: both rows must be delivered on partial-flush replay with different grouping"
+        "both rows must be delivered on partial-flush replay with different grouping"
     );
 
     // Part B: Post-TRUNCATE replay against the same live HTTP server!
     //         TX1 INSERT id=10 -> TX2 TRUNCATE -> TX3 INSERT id=20 (succeeds & cached 600s!)
     //         -> TX4 INSERT id=30 (fails before checkpoint!).
     //         Replay MUST re-insert id=20 after the replayed TRUNCATE (fresh truncate epoch)!
-    let tmp_b = TempDir::new("tra33_http_trunc");
+    let tmp_b = TempDir::new("tdb_http_trunc");
     let frames_b = vec![
         pg_xlog_data(
             0x2000,
@@ -5279,7 +5279,7 @@ fn test_18_content_bound_idempotency_keys_partial_flush_and_post_truncate_replay
     );
 
     let keys_b1 = Arc::new(Mutex::new(Vec::new()));
-    let mut cfg_b1 = make_base_cfg(port_b, "slot_tra33_b", "tdb_pub", &tmp_b);
+    let mut cfg_b1 = make_base_cfg(port_b, "slot_tdb_b", "tdb_pub", &tmp_b);
     cfg_b1.snapshot_batch_rows = 1;
     cfg_b1.flush_max_rows = 100;
     cfg_b1.flush_interval = Duration::from_secs(60);
@@ -5292,7 +5292,7 @@ fn test_18_content_bound_idempotency_keys_partial_flush_and_post_truncate_replay
     );
 
     let keys_b2 = Arc::new(Mutex::new(Vec::new()));
-    let mut cfg_b2 = make_base_cfg(port_b, "slot_tra33_b", "tdb_pub", &tmp_b);
+    let mut cfg_b2 = make_base_cfg(port_b, "slot_tdb_b", "tdb_pub", &tmp_b);
     cfg_b2.snapshot_batch_rows = 1;
     cfg_b2.flush_max_rows = 100;
     cfg_b2.flush_interval = Duration::from_secs(60);
@@ -5300,21 +5300,21 @@ fn test_18_content_bound_idempotency_keys_partial_flush_and_post_truncate_replay
     let res_b2 = runner_b2.run_single_session(&AtomicBool::new(false));
     stop_b.store(true, Ordering::Release);
     let _ = srv_b.join();
-    tra33_assert_stream_end(&res_b2, "test_18 Part B replay");
+    tdb_assert_stream_end(&res_b2, "test_18 Part B replay");
 
     let kb1 = keys_b1.lock().unwrap().clone();
     let kb2 = keys_b2.lock().unwrap().clone();
     assert!(kb1.len() >= 2 && kb2.len() >= 3);
     assert_ne!(
         kb1[1], kb2[1],
-        "TRA-33: post-TRUNCATE replay must produce a distinct content-bound key (not cached pre-replay key)"
+        "post-TRUNCATE replay must produce a distinct content-bound key (not cached pre-replay key)"
     );
     assert_eq!(
         remote_check
             .count_live_rows("trunc_items", "_peerdb_is_deleted")
             .unwrap(),
         2,
-        "TRA-33: post-TRUNCATE replay must deliver BOTH id=20 and id=30 (no 600s cache drop!)"
+        "post-TRUNCATE replay must deliver BOTH id=20 and id=30 (no 600s cache drop!)"
     );
     let row20 = remote_check
         .fetch_latest_row_by_pk("trunc_items", &[("id".into(), JsonValue::Int(20))])
@@ -5345,19 +5345,19 @@ fn test_19_cli_heal_drift_requires_verify_parity_deep_and_dlq_help() {
             "--publication",
             "pub_cli_guard",
             "--data",
-            "/tmp/nonexistent_tdb_tra35_guard",
+            "/tmp/nonexistent_tdb_guard",
             "--heal-drift",
         ])
         .output()
         .expect("run trajectdb pg-mirror --heal-drift");
     assert!(
         !out.status.success(),
-        "TRA-35: --heal-drift without --verify-parity-deep must fail with non-zero exit code"
+        "--heal-drift without --verify-parity-deep must fail with non-zero exit code"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("--heal-drift requires --verify-parity-deep"),
-        "TRA-35: expected clear --verify-parity-deep requirement error, got stderr={stderr}"
+        "expected clear --verify-parity-deep requirement error, got stderr={stderr}"
     );
 
     // 2. `pg-mirror --help` MUST advertise `_trajectdb_cdc_dlq` (not stale `pg_cdc_dlq`).
@@ -5369,11 +5369,11 @@ fn test_19_cli_heal_drift_requires_verify_parity_deep_and_dlq_help() {
     let help_out = String::from_utf8_lossy(&help.stdout);
     assert!(
         help_out.contains("default: _trajectdb_cdc_dlq"),
-        "TRA-35: --dlq-table help must advertise default: _trajectdb_cdc_dlq, got:\n{help_out}"
+        "--dlq-table help must advertise default: _trajectdb_cdc_dlq, got:\n{help_out}"
     );
     assert!(
         !help_out.contains("default: pg_cdc_dlq"),
-        "TRA-35: stale default: pg_cdc_dlq must not appear in --help"
+        "stale default: pg_cdc_dlq must not appear in --help"
     );
 }
 
@@ -5387,7 +5387,7 @@ fn test_17_pg_mirror_help_dlq_default() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains(&format!("default: {DEFAULT_PG_CDC_DLQ_TABLE}")),
-        "TRA-35: pg-mirror --help must document the real DLQ default, got: {stdout}"
+        "pg-mirror --help must document the real DLQ default, got: {stdout}"
     );
 }
 
@@ -5400,7 +5400,7 @@ fn test_18_heal_drift_requires_deep() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success() && stderr.contains("--heal-drift requires --verify-parity-deep"),
-        "TRA-35: --heal-drift without --verify-parity-deep must fail, got: {stderr}"
+        "--heal-drift without --verify-parity-deep must fail, got: {stderr}"
     );
 }
 
@@ -5536,7 +5536,7 @@ fn test_20_one_shot_verify_and_heal_with_lagging_and_reloaded_checkpoint() {
 }
 
 // ============================================================================
-// TEST 20b ( cdc-3): a one-shot runner reads the Object Store checkpoint copy
+// TEST 20b (object-store checkpoint): a one-shot runner reads the Object Store checkpoint copy
 //                          that a worker on another host saved, and never writes it
 // ============================================================================
 
@@ -5692,7 +5692,7 @@ fn test_20b_one_shot_verify_and_heal_read_object_store_checkpoint() {
 /// settings of [`make_base_cfg`]: database `testdb`, user `postgres`, TLS off, loopback endpoints
 /// allowed, publication `tdb_pub`, checkpoint at `checkpoint`. Inherited environment overrides
 /// that would change the source, the target or the lag cap are removed, so only the test decides.
-fn tra35_pg_mirror_cmd(
+fn tdb_pg_mirror_cmd(
     port: u16,
     slot: &str,
     checkpoint: &std::path::Path,
@@ -5733,7 +5733,7 @@ fn tra35_pg_mirror_cmd(
 /// Run `cmd` to completion with captured output. Fails the test if the process is still running
 /// after `timeout`: a lag breaker that never trips would otherwise reconnect against the mock
 /// forever.
-fn tra35_run_to_exit(
+fn tdb_run_to_exit(
     mut cmd: std::process::Command,
     timeout: Duration,
     what: &str,
@@ -5764,7 +5764,7 @@ fn tra35_run_to_exit(
 
 /// Mock whose consistent point is 0/1000 and whose only replication frame is a keepalive at
 /// `wal_end` (the same server as `test_06` Part B).
-fn tra35_lag_mock(wal_end: u64) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
+fn tdb_lag_mock(wal_end: u64) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let stop = Arc::new(AtomicBool::new(false));
     let (port, srv) = spawn_mock_pg_server(
         vec![MockTableSpec {
@@ -5783,62 +5783,62 @@ fn tra35_lag_mock(wal_end: u64) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>
     (port, stop, srv)
 }
 
-/// the shipped binary stops on a WAL surge past `--max-slot-lag-hard-abort-mb`, set by
+/// The shipped binary stops on a WAL surge past `--max-slot-lag-hard-abort-mb`, set by
 /// flag or by `TRAJECTDB_PG_MAX_SLOT_LAG_HARD_ABORT_MB`: it exits non-zero with the breaker error
 /// and never acknowledges the surge, so the slot keeps its WAL. Control: the same mirror without
 /// the cap processes the same keepalive and acknowledges it (the idle advance). The
 /// library-only coverage of the breaker is `test_06` Part B.
 #[test]
 fn test_25_binary_max_slot_lag_hard_abort_flag_and_env_var() {
-    let tmp = TempDir::new("tra35_bin_hard_abort");
+    let tmp = TempDir::new("tdb_bin_hard_abort");
     // ~47.7 MiB of WAL past the consistent point 0/1000, far above the 1 MiB cap.
     let surge_wal_end = 0x1000 + 50_000_000u64;
 
     // 1. `--max-slot-lag-hard-abort-mb 1`; 2. `TRAJECTDB_PG_MAX_SLOT_LAG_HARD_ABORT_MB=1`.
     for (case, via_env) in [("flag", false), ("env", true)] {
-        let (port, stop, srv) = tra35_lag_mock(surge_wal_end);
+        let (port, stop, srv) = tdb_lag_mock(surge_wal_end);
         let slot = format!("slot_hard_abort_{case}");
         let ck = tmp.0.join(format!("{slot}.ck"));
         let data_dir = tmp.0.join(format!("db_{case}"));
-        let mut cmd = tra35_pg_mirror_cmd(port, &slot, &ck);
+        let mut cmd = tdb_pg_mirror_cmd(port, &slot, &ck);
         cmd.args(["--data", data_dir.to_str().unwrap()]);
         if via_env {
             cmd.env("TRAJECTDB_PG_MAX_SLOT_LAG_HARD_ABORT_MB", "1");
         } else {
             cmd.args(["--max-slot-lag-hard-abort-mb", "1"]);
         }
-        let out = tra35_run_to_exit(cmd, Duration::from_secs(60), &slot);
+        let out = tdb_run_to_exit(cmd, Duration::from_secs(60), &slot);
         stop.store(true, Ordering::Release);
         let _ = srv.join();
 
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
-            "TRA-35 ({case}): pg-mirror must exit non-zero once slot lag passes the hard cap; stderr: {stderr}"
+            "({case}): pg-mirror must exit non-zero once slot lag passes the hard cap; stderr: {stderr}"
         );
         assert!(
             stderr.contains("exceeded hard circuit-breaker limit (1048576 bytes)")
                 && stderr.contains("slot still retains WAL"),
-            "TRA-35 ({case}): expected the hard slot-lag breaker error for a 1 MiB cap, got stderr: {stderr}"
+            "({case}): expected the hard slot-lag breaker error for a 1 MiB cap, got stderr: {stderr}"
         );
         let saved = PgMirrorCheckpoint::load(&ck, None, None)
             .unwrap()
             .expect("the snapshot must save a checkpoint before streaming starts");
         assert!(
             saved.snapshot_complete,
-            "TRA-35 ({case}): the breaker must trip while streaming, after the snapshot"
+            "({case}): the breaker must trip while streaming, after the snapshot"
         );
         assert_eq!(
             saved.confirmed_flush_lsn, 0x1000,
-            "TRA-35 ({case}): the breaker must stop before the surge is acknowledged"
+            "({case}): the breaker must stop before the surge is acknowledged"
         );
     }
 
     // 3. Control: no cap. The same keepalive is acknowledged and checkpointed instead.
-    let (port, stop, srv) = tra35_lag_mock(surge_wal_end);
+    let (port, stop, srv) = tdb_lag_mock(surge_wal_end);
     let slot = "slot_hard_abort_none";
     let ck = tmp.0.join(format!("{slot}.ck"));
-    let mut cmd = tra35_pg_mirror_cmd(port, slot, &ck);
+    let mut cmd = tdb_pg_mirror_cmd(port, slot, &ck);
     cmd.args(["--data", tmp.0.join("db_none").to_str().unwrap()]);
     let mut child = cmd
         .stdout(std::process::Stdio::null())
@@ -5885,7 +5885,7 @@ fn test_25_binary_max_slot_lag_hard_abort_flag_and_env_var() {
 }
 
 /// Mock serving `public.ledger` (30 rows: `id`, `memo`, `cents`) with no replication frames.
-fn tra35_ledger_mock() -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
+fn tdb_ledger_mock() -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let snap_rows: Vec<String> = (1..=30)
         .map(|i| format!("{i}\tmemo_{i}\t{}", i * 100))
         .collect();
@@ -5918,7 +5918,7 @@ fn tra35_ledger_mock() -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
 /// - id 5: `cents` 500 -> 501 (mismatched);
 /// - id 10: tombstoned (missing);
 /// - id 999: phantom live row (extra).
-fn tra35_seed_and_inject_drift(db: &TrajectDb, port: u16, slot: &str, tmp: &TempDir) {
+fn tdb_seed_and_inject_drift(db: &TrajectDb, port: u16, slot: &str, tmp: &TempDir) {
     let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::new(db.clone())));
     let runner = PgMirrorRunner::new(make_base_cfg(port, slot, "tdb_pub", tmp), sink).unwrap();
     let _ = runner.run_single_session(&AtomicBool::new(false));
@@ -5955,7 +5955,7 @@ fn tra35_seed_and_inject_drift(db: &TrajectDb, port: u16, slot: &str, tmp: &Temp
 }
 
 /// The single table report in the JSON array `pg-mirror --verify-parity-deep` prints on stdout.
-fn tra35_parity_report(stdout: &[u8]) -> JsonValue {
+fn tdb_parity_report(stdout: &[u8]) -> JsonValue {
     let text = String::from_utf8_lossy(stdout);
     // The report array is printed last; `[{` skips any earlier `[tag]`-style log line.
     let line = text
@@ -5973,7 +5973,7 @@ fn tra35_parity_report(stdout: &[u8]) -> JsonValue {
 }
 
 /// The primary keys a deep parity report lists under `field`.
-fn tra35_report_keys(report: &JsonValue, field: &str) -> Vec<String> {
+fn tdb_report_keys(report: &JsonValue, field: &str) -> Vec<String> {
     report
         .get(field)
         .and_then(JsonValue::as_array)
@@ -5991,32 +5991,32 @@ fn tra35_report_keys(report: &JsonValue, field: &str) -> Vec<String> {
 /// 1. `--verify-parity-deep` exits non-zero ("found drift") and names exactly ids 5, 10 and 999;
 /// 2. `--verify-parity-deep --heal-drift` heals exactly those 3 rows, re-verifies and exits 0;
 /// 3. `--verify-parity-deep` again exits 0, so the repair is durable in the sink.
-fn tra35_binary_detects_and_heals(port: u16, slot: &str, tmp: &TempDir, sink_args: &[&str]) {
+fn tdb_binary_detects_and_heals(port: u16, slot: &str, tmp: &TempDir, sink_args: &[&str]) {
     let ck = tmp.0.join(format!("{slot}.ck"));
     let run = |heal: bool| {
-        let mut cmd = tra35_pg_mirror_cmd(port, slot, &ck);
+        let mut cmd = tdb_pg_mirror_cmd(port, slot, &ck);
         cmd.args(sink_args).arg("--verify-parity-deep");
         if heal {
             cmd.arg("--heal-drift");
         }
-        tra35_run_to_exit(cmd, Duration::from_secs(60), slot)
+        tdb_run_to_exit(cmd, Duration::from_secs(60), slot)
     };
 
     let detect = run(false);
     let detect_err = String::from_utf8_lossy(&detect.stderr);
     assert!(
         !detect.status.success() && detect_err.contains("found drift"),
-        "TRA-35 ({slot}): --verify-parity-deep alone must exit non-zero on drift; stderr: {detect_err}"
+        "({slot}): --verify-parity-deep alone must exit non-zero on drift; stderr: {detect_err}"
     );
-    let drifted = tra35_parity_report(&detect.stdout);
+    let drifted = tdb_parity_report(&detect.stdout);
     assert_eq!(drifted.get("matched").and_then(JsonValue::as_bool), Some(false));
-    assert_eq!(tra35_report_keys(&drifted, "mismatched_pks"), vec!["[5]".to_string()]);
+    assert_eq!(tdb_report_keys(&drifted, "mismatched_pks"), vec!["[5]".to_string()]);
     assert_eq!(
-        tra35_report_keys(&drifted, "missing_in_trajectdb"),
+        tdb_report_keys(&drifted, "missing_in_trajectdb"),
         vec!["[10]".to_string()]
     );
     assert_eq!(
-        tra35_report_keys(&drifted, "extra_in_trajectdb"),
+        tdb_report_keys(&drifted, "extra_in_trajectdb"),
         vec!["[999]".to_string()]
     );
 
@@ -6024,27 +6024,27 @@ fn tra35_binary_detects_and_heals(port: u16, slot: &str, tmp: &TempDir, sink_arg
     let heal_err = String::from_utf8_lossy(&heal.stderr);
     assert!(
         heal.status.success(),
-        "TRA-35 ({slot}): --verify-parity-deep --heal-drift must heal and exit 0; stderr: {heal_err}"
+        "({slot}): --verify-parity-deep --heal-drift must heal and exit 0; stderr: {heal_err}"
     );
     assert!(
         heal_err.contains("healed 3 drifted row(s) on public.ledger -> ledger"),
-        "TRA-35 ({slot}): expected exactly 3 healed rows, got stderr: {heal_err}"
+        "({slot}): expected exactly 3 healed rows, got stderr: {heal_err}"
     );
-    let healed = tra35_parity_report(&heal.stdout);
+    let healed = tdb_parity_report(&heal.stdout);
     assert_eq!(
         healed.get("matched").and_then(JsonValue::as_bool),
         Some(true),
-        "TRA-35 ({slot}): the re-verify after heal must match: {healed:?}"
+        "({slot}): the re-verify after heal must match: {healed:?}"
     );
 
     let recheck = run(false);
     assert!(
         recheck.status.success(),
-        "TRA-35 ({slot}): plain deep parity after the heal must exit 0; stderr: {}",
+        "({slot}): plain deep parity after the heal must exit 0; stderr: {}",
         String::from_utf8_lossy(&recheck.stderr)
     );
     assert_eq!(
-        tra35_parity_report(&recheck.stdout)
+        tdb_parity_report(&recheck.stdout)
             .get("matched")
             .and_then(JsonValue::as_bool),
         Some(true)
@@ -6053,7 +6053,7 @@ fn tra35_binary_detects_and_heals(port: u16, slot: &str, tmp: &TempDir, sink_arg
 
 /// After the binary's heal, ids 5 and 10 carry PostgreSQL's values again, id 999 is gone and the
 /// live row count is back to PostgreSQL's 30.
-fn tra35_assert_healed_ledger(db: &TrajectDb) {
+fn tdb_assert_healed_ledger(db: &TrajectDb) {
     let rows = db
         .query(
             "SELECT id, memo, cents FROM ledger FINAL \
@@ -6074,7 +6074,7 @@ fn tra35_assert_healed_ledger(db: &TrajectDb) {
                 JsonValue::Int(1000)
             ],
         ],
-        "TRA-35: healed rows must carry PostgreSQL's values and the phantom row must be gone"
+        "healed rows must carry PostgreSQL's values and the phantom row must be gone"
     );
     let live = db
         .query("SELECT count() FROM ledger FINAL WHERE _peerdb_is_deleted = 0")
@@ -6089,34 +6089,34 @@ fn tra35_assert_healed_ledger(db: &TrajectDb) {
 /// `test_07` and `test_20`.
 #[test]
 fn test_26_binary_verify_parity_deep_heal_drift_on_target_url_and_data() {
-    let tmp = TempDir::new("tra35_bin_heal");
+    let tmp = TempDir::new("tdb_bin_heal");
 
     // 1. `--target-url`: the server's database stays in-process for seeding, drift and checks.
-    let (port, stop, srv) = tra35_ledger_mock();
+    let (port, stop, srv) = tdb_ledger_mock();
     let http_db = TrajectDb::open(DbConfig::new(tmp.0.join("http_db"))).unwrap();
     let srv_handle = trajectdb::spawn_server(http_db.clone(), "127.0.0.1:0", 2)
         .expect("spawn TrajectDB HTTP server");
     let target_url = format!("http://{}", srv_handle.addr);
-    tra35_seed_and_inject_drift(&http_db, port, "slot_heal_http", &tmp);
-    tra35_binary_detects_and_heals(
+    tdb_seed_and_inject_drift(&http_db, port, "slot_heal_http", &tmp);
+    tdb_binary_detects_and_heals(
         port,
         "slot_heal_http",
         &tmp,
         &["--target-url", target_url.as_str()],
     );
-    tra35_assert_healed_ledger(&http_db);
+    tdb_assert_healed_ledger(&http_db);
     drop(srv_handle);
     stop.store(true, Ordering::Release);
     let _ = srv.join();
 
     // 2. `--data`: every in-process handle on the directory is dropped before the binary opens it.
-    let (port, stop, srv) = tra35_ledger_mock();
+    let (port, stop, srv) = tdb_ledger_mock();
     let data_dir = tmp.0.join("local_db");
     {
         let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
-        tra35_seed_and_inject_drift(&db, port, "slot_heal_data", &tmp);
+        tdb_seed_and_inject_drift(&db, port, "slot_heal_data", &tmp);
     }
-    tra35_binary_detects_and_heals(
+    tdb_binary_detects_and_heals(
         port,
         "slot_heal_data",
         &tmp,
@@ -6124,7 +6124,7 @@ fn test_26_binary_verify_parity_deep_heal_drift_on_target_url_and_data() {
     );
     {
         let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
-        tra35_assert_healed_ledger(&db);
+        tdb_assert_healed_ledger(&db);
     }
     stop.store(true, Ordering::Release);
     let _ = srv.join();
@@ -6135,9 +6135,9 @@ fn test_26_binary_verify_parity_deep_heal_drift_on_target_url_and_data() {
 //                       remote 16 MiB `-c{N}` sub-chunk keys, spill-prefix replay
 // ============================================================================
 
-/// One `insert_rows` call seen by [`Tra33RecordingSink`].
+/// One `insert_rows` call seen by [`CdcRecordingSink`].
 #[derive(Debug, Clone)]
-struct Tra33SinkCall {
+struct CdcRecordingSinkCall {
     table: String,
     rows: usize,
     /// Size of the NDJSON body these rows form on the remote sink (one line per row).
@@ -6146,12 +6146,12 @@ struct Tra33SinkCall {
 }
 
 /// Local sink that records the table, row count, NDJSON size and key of every `insert_rows` call.
-struct Tra33RecordingSink {
+struct CdcRecordingSink {
     inner: LocalTrajectDbSink,
-    calls: Arc<Mutex<Vec<Tra33SinkCall>>>,
+    calls: Arc<Mutex<Vec<CdcRecordingSinkCall>>>,
 }
 
-impl PgCdcSink for Tra33RecordingSink {
+impl PgCdcSink for CdcRecordingSink {
     fn execute_ddl(&self, sql: &str) -> trajectdb::error::Result<()> {
         self.inner.execute_ddl(sql)
     }
@@ -6166,7 +6166,7 @@ impl PgCdcSink for Tra33RecordingSink {
             .iter()
             .map(|r| JsonValue::Object(r.clone()).to_canonical_string().len() + 1)
             .sum();
-        self.calls.lock().unwrap().push(Tra33SinkCall {
+        self.calls.lock().unwrap().push(CdcRecordingSinkCall {
             table: target_table.to_string(),
             rows: rows.len(),
             ndjson_bytes,
@@ -6200,7 +6200,7 @@ impl PgCdcSink for Tra33RecordingSink {
 
 /// A mock session that consumed every frame ends at the mock's `CopyDone`. Anything else is a real
 /// failure that `let _ = runner.run_single_session(..)` would hide.
-fn tra33_assert_stream_end(res: &trajectdb::error::Result<()>, ctx: &str) {
+fn tdb_assert_stream_end(res: &trajectdb::error::Result<()>, ctx: &str) {
     match res {
         Err(e) if e.to_string().contains("CopyDone") => {}
         other => panic!("{ctx}: session must consume every mock frame and stop at CopyDone, got {other:?}"),
@@ -6208,14 +6208,14 @@ fn tra33_assert_stream_end(res: &trajectdb::error::Result<()>, ctx: &str) {
 }
 
 /// Append one `XLogData` frame at `*lsn` (payload built from that LSN) and advance `*lsn` by 16.
-fn tra33_emit(frames: &mut Vec<Vec<u8>>, lsn: &mut u64, payload: impl FnOnce(u64) -> Vec<u8>) {
+fn tdb_emit(frames: &mut Vec<Vec<u8>>, lsn: &mut u64, payload: impl FnOnce(u64) -> Vec<u8>) {
     let at = *lsn;
     frames.push(pg_xlog_data(at, at + 16, &payload(at)));
     *lsn += 16;
 }
 
 /// Names of `.spill.` temp files left in `dir` (spill files sit beside the checkpoint).
-fn tra33_spill_files(dir: &std::path::Path) -> Vec<String> {
+fn tdb_spill_files(dir: &std::path::Path) -> Vec<String> {
     std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -6225,7 +6225,7 @@ fn tra33_spill_files(dir: &std::path::Path) -> Vec<String> {
 }
 
 /// `public.<table> (id int8 PRIMARY KEY, v text)` with no snapshot rows.
-fn tra33_text_table(table: &str) -> MockTableSpec {
+fn tdb_text_table(table: &str) -> MockTableSpec {
     MockTableSpec {
         schema: "public".into(),
         table: table.into(),
@@ -6243,17 +6243,17 @@ fn tra33_text_table(table: &str) -> MockTableSpec {
 fn test_21_snapshot_batch_bytes_bounds_spilled_and_wal_flush_chunks() {
     const BYTE_BOUND: usize = 64 * 1024;
     for (label, spill) in [("spill", Some(1024usize)), ("wal", None)] {
-        let tmp = TempDir::new(&format!("tra33_byte_bound_{label}"));
+        let tmp = TempDir::new(&format!("tdb_byte_bound_{label}"));
         let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn PgCdcSink> = Arc::new(Tra33RecordingSink {
+        let sink: Arc<dyn PgCdcSink> = Arc::new(CdcRecordingSink {
             inner: LocalTrajectDbSink::new(Arc::clone(&db)),
             calls: Arc::clone(&calls),
         });
 
         let mut frames = Vec::new();
         let mut lsn = 0x2000u64;
-        tra33_emit(&mut frames, &mut lsn, |_| {
+        tdb_emit(&mut frames, &mut lsn, |_| {
             enc_relation(
                 None,
                 210,
@@ -6262,9 +6262,9 @@ fn test_21_snapshot_batch_bytes_bounds_spilled_and_wal_flush_chunks() {
                 &[(true, "id", 20), (false, "v", 25)],
             )
         });
-        tra33_emit(&mut frames, &mut lsn, |_| enc_begin(0x9000, 1000, 611));
+        tdb_emit(&mut frames, &mut lsn, |_| enc_begin(0x9000, 1000, 611));
         for i in 1..=40i64 {
-            tra33_emit(&mut frames, &mut lsn, |_| {
+            tdb_emit(&mut frames, &mut lsn, |_| {
                 enc_insert(
                     None,
                     210,
@@ -6279,13 +6279,13 @@ fn test_21_snapshot_batch_bytes_bounds_spilled_and_wal_flush_chunks() {
 
         let stop = Arc::new(AtomicBool::new(false));
         let (port, srv) = spawn_mock_pg_server(
-            vec![tra33_text_table("bytes_tbl")],
+            vec![tdb_text_table("bytes_tbl")],
             frames,
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(Vec::new())),
             Arc::clone(&stop),
         );
-        let mut cfg = make_base_cfg(port, &format!("slot_tra33_bytes_{label}"), "tdb_pub", &tmp);
+        let mut cfg = make_base_cfg(port, &format!("slot_tdb_bytes_{label}"), "tdb_pub", &tmp);
         cfg.tx_spill_threshold_bytes = spill;
         cfg.snapshot_batch_bytes = BYTE_BOUND;
         assert_eq!(
@@ -6296,9 +6296,9 @@ fn test_21_snapshot_batch_bytes_bounds_spilled_and_wal_flush_chunks() {
         let res = runner.run_single_session(&AtomicBool::new(false));
         stop.store(true, Ordering::Release);
         let _ = srv.join();
-        tra33_assert_stream_end(&res, &format!("byte-bound {label}"));
+        tdb_assert_stream_end(&res, &format!("byte-bound {label}"));
 
-        let calls: Vec<Tra33SinkCall> = calls
+        let calls: Vec<CdcRecordingSinkCall> = calls
             .lock()
             .unwrap()
             .iter()
@@ -6348,7 +6348,7 @@ fn test_21_snapshot_batch_bytes_bounds_spilled_and_wal_flush_chunks() {
             runner.checkpoint_snapshot().unwrap().confirmed_flush_lsn >= 0x9000,
             "{label}: checkpoint must pass the commit after the last chunk"
         );
-        assert!(tra33_spill_files(&tmp.0).is_empty(), "{label}: leaked spill file");
+        assert!(tdb_spill_files(&tmp.0).is_empty(), "{label}: leaked spill file");
     }
 }
 
@@ -6358,10 +6358,10 @@ fn test_21_snapshot_batch_bytes_bounds_spilled_and_wal_flush_chunks() {
 /// no spill file.
 #[test]
 fn test_22_spilled_commit_prepared_and_rollback_prepared_stream_in_bounded_chunks() {
-    let tmp = TempDir::new("tra33_spill_2pc");
+    let tmp = TempDir::new("tdb_spill_2pc");
     let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let sink: Arc<dyn PgCdcSink> = Arc::new(Tra33RecordingSink {
+    let sink: Arc<dyn PgCdcSink> = Arc::new(CdcRecordingSink {
         inner: LocalTrajectDbSink::new(Arc::clone(&db)),
         calls: Arc::clone(&calls),
     });
@@ -6378,64 +6378,64 @@ fn test_22_spilled_commit_prepared_and_rollback_prepared_stream_in_bounded_chunk
 
     let mut frames = Vec::new();
     let mut lsn = 0x2000u64;
-    tra33_emit(&mut frames, &mut lsn, |_| {
+    tdb_emit(&mut frames, &mut lsn, |_| {
         enc_relation(None, rel, "public", "prep_items", &rel_cols)
     });
 
     // (1) Classic 2PC, spilled, then ROLLBACK PREPARED: nothing may reach the sink.
-    tra33_emit(&mut frames, &mut lsn, |at| {
+    tdb_emit(&mut frames, &mut lsn, |at| {
         enc_begin_prepare(at, at + 16, 3000, 801, "gid_spill_rb")
     });
     for i in 1001..=1020i64 {
-        tra33_emit(&mut frames, &mut lsn, |_| enc_insert(None, rel, &row(i, "rb")));
+        tdb_emit(&mut frames, &mut lsn, |_| enc_insert(None, rel, &row(i, "rb")));
     }
-    tra33_emit(&mut frames, &mut lsn, |at| {
+    tdb_emit(&mut frames, &mut lsn, |at| {
         enc_prepare(at, at + 16, 3000, 801, "gid_spill_rb")
     });
-    tra33_emit(&mut frames, &mut lsn, |at| {
+    tdb_emit(&mut frames, &mut lsn, |at| {
         enc_rollback_prepared(at, at + 16, 3000, 3050, 801, "gid_spill_rb")
     });
 
     // (2) Classic 2PC, spilled, then COMMIT PREPARED: 30 inserts and a DELETE of id 7.
-    tra33_emit(&mut frames, &mut lsn, |at| {
+    tdb_emit(&mut frames, &mut lsn, |at| {
         enc_begin_prepare(at, at + 16, 3100, 802, "gid_spill_commit")
     });
     for i in 1..=30i64 {
-        tra33_emit(&mut frames, &mut lsn, |_| enc_insert(None, rel, &row(i, "c")));
+        tdb_emit(&mut frames, &mut lsn, |_| enc_insert(None, rel, &row(i, "c")));
     }
-    tra33_emit(&mut frames, &mut lsn, |_| {
+    tdb_emit(&mut frames, &mut lsn, |_| {
         enc_delete(None, rel, &[PgTupleCol::Text("7".into()), PgTupleCol::Null])
     });
-    tra33_emit(&mut frames, &mut lsn, |at| {
+    tdb_emit(&mut frames, &mut lsn, |at| {
         enc_prepare(at, at + 16, 3100, 802, "gid_spill_commit")
     });
-    tra33_emit(&mut frames, &mut lsn, |at| {
+    tdb_emit(&mut frames, &mut lsn, |at| {
         enc_commit_prepared(at, at + 16, 3200, 802, "gid_spill_commit")
     });
 
     // (3) Streamed 2PC (STREAM PREPARE), spilled, then COMMIT PREPARED.
-    tra33_emit(&mut frames, &mut lsn, |_| enc_stream_start(803, true));
+    tdb_emit(&mut frames, &mut lsn, |_| enc_stream_start(803, true));
     for i in 101..=130i64 {
-        tra33_emit(&mut frames, &mut lsn, |_| enc_insert(Some(803), rel, &row(i, "s")));
+        tdb_emit(&mut frames, &mut lsn, |_| enc_insert(Some(803), rel, &row(i, "s")));
     }
-    tra33_emit(&mut frames, &mut lsn, |_| enc_stream_stop());
-    tra33_emit(&mut frames, &mut lsn, |at| {
+    tdb_emit(&mut frames, &mut lsn, |_| enc_stream_stop());
+    tdb_emit(&mut frames, &mut lsn, |at| {
         enc_stream_prepare(at, at + 16, 3300, 803, "gid_spill_stream")
     });
     let last_commit_end = lsn + 16;
-    tra33_emit(&mut frames, &mut lsn, |at| {
+    tdb_emit(&mut frames, &mut lsn, |at| {
         enc_commit_prepared(at, at + 16, 3400, 803, "gid_spill_stream")
     });
 
     let stop = Arc::new(AtomicBool::new(false));
     let (port, srv) = spawn_mock_pg_server(
-        vec![tra33_text_table("prep_items")],
+        vec![tdb_text_table("prep_items")],
         frames,
         Arc::new(Mutex::new(Vec::new())),
         Arc::new(Mutex::new(Vec::new())),
         Arc::clone(&stop),
     );
-    let mut cfg = make_base_cfg(port, "slot_tra33_2pc", "tdb_pub", &tmp);
+    let mut cfg = make_base_cfg(port, "slot_tdb_2pc", "tdb_pub", &tmp);
     cfg.pgoutput_proto_version = 4;
     cfg.pgoutput_streaming = true;
     cfg.pgoutput_two_phase = true;
@@ -6445,7 +6445,7 @@ fn test_22_spilled_commit_prepared_and_rollback_prepared_stream_in_bounded_chunk
     let res = runner.run_single_session(&AtomicBool::new(false));
     stop.store(true, Ordering::Release);
     let _ = srv.join();
-    tra33_assert_stream_end(&res, "spilled 2PC");
+    tdb_assert_stream_end(&res, "spilled 2PC");
 
     let m = runner.metrics();
     assert_eq!(m.two_phase_prepared_total.load(Ordering::Relaxed), 3);
@@ -6456,7 +6456,7 @@ fn test_22_spilled_commit_prepared_and_rollback_prepared_stream_in_bounded_chunk
         "all three prepared TXs must spill above a 1 KiB threshold"
     );
 
-    let calls: Vec<Tra33SinkCall> = calls
+    let calls: Vec<CdcRecordingSinkCall> = calls
         .lock()
         .unwrap()
         .iter()
@@ -6507,11 +6507,11 @@ fn test_22_spilled_commit_prepared_and_rollback_prepared_stream_in_bounded_chunk
         runner.checkpoint_snapshot().unwrap().confirmed_flush_lsn >= last_commit_end,
         "checkpoint must pass the last COMMIT PREPARED"
     );
-    assert!(tra33_spill_files(&tmp.0).is_empty(), "leaked spill file after 2PC");
+    assert!(tdb_spill_files(&tmp.0).is_empty(), "leaked spill file after 2PC");
 }
 
-/// One request captured by [`tra33_spawn_recording_http`]: its `Idempotency-Key` and gunzipped body.
-struct Tra33HttpPost {
+/// One request captured by [`tdb_spawn_recording_http`]: its `Idempotency-Key` and gunzipped body.
+struct CdcRecordedHttpPost {
     idempotency_key: Option<String>,
     body: Vec<u8>,
 }
@@ -6519,9 +6519,9 @@ struct Tra33HttpPost {
 /// Minimal HTTP/1.1 endpoint for `RemoteHttpTrajectDbSink`: records every request and answers
 /// `200 OK`, or `400` for the 1-based request numbers in `fail_requests`. It closes the socket
 /// after each reply because the sink reads every response to EOF.
-fn tra33_spawn_recording_http(
+fn tdb_spawn_recording_http(
     fail_requests: Vec<usize>,
-    recorded: Arc<Mutex<Vec<Tra33HttpPost>>>,
+    recorded: Arc<Mutex<Vec<CdcRecordedHttpPost>>>,
     stop: Arc<AtomicBool>,
 ) -> (u16, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind recording http");
@@ -6591,7 +6591,7 @@ fn tra33_spawn_recording_http(
                 raw.to_vec()
             };
             served += 1;
-            recorded.lock().unwrap().push(Tra33HttpPost {
+            recorded.lock().unwrap().push(CdcRecordedHttpPost {
                 idempotency_key,
                 body,
             });
@@ -6620,7 +6620,7 @@ fn test_23_remote_sink_16mib_sub_chunk_keys_are_bounded_and_replay_identically()
     let stop = Arc::new(AtomicBool::new(false));
     // Request #2 (sub-chunk `-c1` of the first attempt) fails, as if the worker died mid-batch.
     let (port, srv) =
-        tra33_spawn_recording_http(vec![2], Arc::clone(&recorded), Arc::clone(&stop));
+        tdb_spawn_recording_http(vec![2], Arc::clone(&recorded), Arc::clone(&stop));
     let sink = trajectdb::streaming::pg_cdc::RemoteHttpTrajectDbSink::from_url(
         &format!("http://127.0.0.1:{port}"),
         None,
@@ -6726,7 +6726,7 @@ fn test_23_remote_sink_16mib_sub_chunk_keys_are_bounded_and_replay_identically()
 ///   replayed TRUNCATE must be followed by a fresh insert of that chunk.
 #[test]
 fn test_24_spill_prefix_partial_flush_and_truncate_replay_over_http() {
-    let tmp = TempDir::new("tra33_spill_replay_srv");
+    let tmp = TempDir::new("tdb_spill_replay_srv");
     let srv_handle = trajectdb::spawn_server(
         TrajectDb::open(DbConfig::new(tmp.0.join("http_db_srv"))).unwrap(),
         "127.0.0.1:0",
@@ -6763,10 +6763,10 @@ fn test_24_spill_prefix_partial_flush_and_truncate_replay_over_http() {
     };
 
     // Part A: one spilled TX of 6 rows, committed at 0x2090.
-    let tmp_a = TempDir::new("tra33_spill_replay_a");
+    let tmp_a = TempDir::new("tdb_spill_replay_a");
     let mut frames_a = Vec::new();
     let mut lsn_a = 0x2000u64;
-    tra33_emit(&mut frames_a, &mut lsn_a, |_| {
+    tdb_emit(&mut frames_a, &mut lsn_a, |_| {
         enc_relation(
             None,
             451,
@@ -6775,9 +6775,9 @@ fn test_24_spill_prefix_partial_flush_and_truncate_replay_over_http() {
             &[(true, "id", 20), (false, "v", 25)],
         )
     });
-    tra33_emit(&mut frames_a, &mut lsn_a, |_| enc_begin(0x2090, 1000, 951));
+    tdb_emit(&mut frames_a, &mut lsn_a, |_| enc_begin(0x2090, 1000, 951));
     for i in 1..=6i64 {
-        tra33_emit(&mut frames_a, &mut lsn_a, |_| {
+        tdb_emit(&mut frames_a, &mut lsn_a, |_| {
             enc_insert(
                 None,
                 451,
@@ -6788,7 +6788,7 @@ fn test_24_spill_prefix_partial_flush_and_truncate_replay_over_http() {
     frames_a.push(pg_xlog_data(0x2090, 0x2090, &enc_commit(0x2090, 0x2090, 1000)));
     let stop_a = Arc::new(AtomicBool::new(false));
     let (port_a, srv_a) = spawn_mock_pg_server(
-        vec![tra33_text_table("spill_items")],
+        vec![tdb_text_table("spill_items")],
         frames_a,
         Arc::new(Mutex::new(Vec::new())),
         Arc::new(Mutex::new(Vec::new())),
@@ -6797,7 +6797,7 @@ fn test_24_spill_prefix_partial_flush_and_truncate_replay_over_http() {
 
     let keys_a1 = Arc::new(Mutex::new(Vec::new()));
     let runner_a1 = PgMirrorRunner::new(
-        spill_cfg(port_a, "slot_tra33_spill_a", &tmp_a, 2),
+        spill_cfg(port_a, "slot_tdb_spill_a", &tmp_a, 2),
         make_sink(2, Arc::clone(&keys_a1)),
     )
     .unwrap();
@@ -6815,21 +6815,21 @@ fn test_24_spill_prefix_partial_flush_and_truncate_replay_over_http() {
         "a partly flushed spilled TX must not advance the checkpoint"
     );
     assert!(
-        tra33_spill_files(&tmp_a.0).is_empty(),
+        tdb_spill_files(&tmp_a.0).is_empty(),
         "the spill file must be removed after the failed flush"
     );
     drop(runner_a1);
 
     let keys_a2 = Arc::new(Mutex::new(Vec::new()));
     let runner_a2 = PgMirrorRunner::new(
-        spill_cfg(port_a, "slot_tra33_spill_a", &tmp_a, 4),
+        spill_cfg(port_a, "slot_tdb_spill_a", &tmp_a, 4),
         make_sink(0, Arc::clone(&keys_a2)),
     )
     .unwrap();
     let res_a2 = runner_a2.run_single_session(&AtomicBool::new(false));
     stop_a.store(true, Ordering::Release);
     let _ = srv_a.join();
-    tra33_assert_stream_end(&res_a2, "Part A replay");
+    tdb_assert_stream_end(&res_a2, "Part A replay");
 
     let k1 = keys_a1.lock().unwrap().clone();
     let k2 = keys_a2.lock().unwrap().clone();
@@ -6851,10 +6851,10 @@ fn test_24_spill_prefix_partial_flush_and_truncate_replay_over_http() {
         "every row must arrive after the regrouped spilled replay"
     );
     assert!(runner_a2.checkpoint_snapshot().unwrap().confirmed_flush_lsn >= 0x2090);
-    assert!(tra33_spill_files(&tmp_a.0).is_empty(), "Part A leaked spill file");
+    assert!(tdb_spill_files(&tmp_a.0).is_empty(), "Part A leaked spill file");
 
     // Part B: TX1 inserts id=10 (0x2030); spilled TX2 runs TRUNCATE, then ids 20 and 21 (0x3090).
-    let tmp_b = TempDir::new("tra33_spill_replay_b");
+    let tmp_b = TempDir::new("tdb_spill_replay_b");
     let frames_b = vec![
         pg_xlog_data(
             0x2000,
@@ -6905,7 +6905,7 @@ fn test_24_spill_prefix_partial_flush_and_truncate_replay_over_http() {
     ];
     let stop_b = Arc::new(AtomicBool::new(false));
     let (port_b, srv_b) = spawn_mock_pg_server(
-        vec![tra33_text_table("spill_trunc")],
+        vec![tdb_text_table("spill_trunc")],
         frames_b,
         Arc::new(Mutex::new(Vec::new())),
         Arc::new(Mutex::new(Vec::new())),
@@ -6916,7 +6916,7 @@ fn test_24_spill_prefix_partial_flush_and_truncate_replay_over_http() {
     // cached by the server, call 3 = id=21 fails.
     let keys_b1 = Arc::new(Mutex::new(Vec::new()));
     let runner_b1 = PgMirrorRunner::new(
-        spill_cfg(port_b, "slot_tra33_spill_b", &tmp_b, 1),
+        spill_cfg(port_b, "slot_tdb_spill_b", &tmp_b, 1),
         make_sink(3, Arc::clone(&keys_b1)),
     )
     .unwrap();
@@ -6930,19 +6930,19 @@ fn test_24_spill_prefix_partial_flush_and_truncate_replay_over_http() {
         (0x2030..0x3090).contains(&ck_b1),
         "run 1 must checkpoint TX1 only, got {ck_b1:#x}"
     );
-    assert!(tra33_spill_files(&tmp_b.0).is_empty(), "Part B run 1 leaked spill file");
+    assert!(tdb_spill_files(&tmp_b.0).is_empty(), "Part B run 1 leaked spill file");
     drop(runner_b1);
 
     let keys_b2 = Arc::new(Mutex::new(Vec::new()));
     let runner_b2 = PgMirrorRunner::new(
-        spill_cfg(port_b, "slot_tra33_spill_b", &tmp_b, 1),
+        spill_cfg(port_b, "slot_tdb_spill_b", &tmp_b, 1),
         make_sink(0, Arc::clone(&keys_b2)),
     )
     .unwrap();
     let res_b2 = runner_b2.run_single_session(&AtomicBool::new(false));
     stop_b.store(true, Ordering::Release);
     let _ = srv_b.join();
-    tra33_assert_stream_end(&res_b2, "Part B replay");
+    tdb_assert_stream_end(&res_b2, "Part B replay");
 
     let kb1 = keys_b1.lock().unwrap().clone();
     let kb2 = keys_b2.lock().unwrap().clone();
@@ -6973,7 +6973,7 @@ fn test_24_spill_prefix_partial_flush_and_truncate_replay_over_http() {
         Some(&JsonValue::String("post_trunc_must_survive".into()))
     );
     assert!(runner_b2.checkpoint_snapshot().unwrap().confirmed_flush_lsn >= 0x3090);
-    assert!(tra33_spill_files(&tmp_b.0).is_empty(), "Part B leaked spill file");
+    assert!(tdb_spill_files(&tmp_b.0).is_empty(), "Part B leaked spill file");
     drop(srv_handle);
 }
 

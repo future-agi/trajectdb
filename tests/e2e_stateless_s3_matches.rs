@@ -19,7 +19,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra338_{label}_{}",
+            "trajectdb_e2e_{label}_{}",
             SpanId::new_random().to_hex()
         ));
         fs::create_dir_all(&p).unwrap();
@@ -63,7 +63,7 @@ fn test_stateless_s3_matches_tokens_negation_reader_pod_and_lww_tombstone() {
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
 
     let s3_cfg = StatelessS3Config {
-        prefix: "tra338-test".into(),
+        prefix: "tdb-test".into(),
         durability: StatelessDurability::Sync,
         local_cache_dir: tmp.0.join("writer_cache"),
         manifest_poll_ttl_ms: 0,

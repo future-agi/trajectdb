@@ -709,7 +709,7 @@ fn test_7_trace_inclusion_proof_sizes_1_to_10000_and_json_roundtrip() {
 }
 
 // ============================================================================
-// Test 8: TraceInclusionProof Adversarial Forgery & Tamper Rejection
+// Test 8: TraceInclusionProof Hardening Forgery & Tamper Rejection
 // ============================================================================
 
 #[test]

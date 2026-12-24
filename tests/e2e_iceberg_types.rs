@@ -18,7 +18,7 @@ use trajectdb::{
 };
 
 fn temp_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("tra273-{}", SpanId::new_random().to_hex()))
+    std::env::temp_dir().join(format!("tdb-{}", SpanId::new_random().to_hex()))
 }
 
 fn fixture() -> (Vec<String>, Vec<Vec<J>>) {
