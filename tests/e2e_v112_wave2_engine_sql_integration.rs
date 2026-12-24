@@ -1785,3 +1785,223 @@ fn repro_tenant_rls_bm25_parity_and_isolation() {
         );
     }
 }
+
+#[test]
+fn repro_spans_fulltext_index_survives_large_span_reopen_and_prunes_segments() {
+    let dir = TempDir::new("span_ft_reopen_prune");
+    let mut cfg = DbConfig::new(dir.path());
+    cfg.vector_dim = 8;
+
+    let needle_tid = TraceId::new_random();
+    let camel_tid = TraceId::new_random();
+    let large_tid = TraceId::new_random();
+    {
+        let db = TrajectDb::open(cfg.clone()).expect("open db");
+        // Segment 0: contains `needle_alpha_token` and a camelCase identifier `StripeCardError`
+        let mut s0 = Vec::new();
+        for i in 0..8 {
+            let tid = if i == 0 {
+                needle_tid
+            } else if i == 1 {
+                camel_tid
+            } else {
+                TraceId::new_random()
+            };
+            let out = if i == 0 {
+                "critical needle_alpha_token detected in timeout execution".to_string()
+            } else if i == 1 {
+                "payment gateway raised StripeCardError on retry".to_string()
+            } else {
+                format!("routine seg0 status message {i}")
+            };
+            s0.push(make_span(
+                tid,
+                SpanId::new_random(),
+                "acme",
+                "gpt-4o",
+                "seg0_span",
+                "prompt",
+                &out,
+                0.01,
+                1_000_000,
+                20,
+                None,
+            ));
+        }
+        db.ingest_spans(s0).unwrap();
+        db.flush().unwrap();
+
+        // Segments 1 & 2: unrelated traffic (must be pruned when searching needle_alpha_token!)
+        for seg_idx in 1..=2 {
+            let mut batch = Vec::new();
+            for i in 0..8 {
+                batch.push(make_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    "acme",
+                    "gpt-4o",
+                    "other_span",
+                    "prompt",
+                    &format!("unrelated telemetry segment {seg_idx} item {i}"),
+                    0.01,
+                    1_000_000,
+                    20,
+                    None,
+                ));
+            }
+            db.ingest_spans(batch).unwrap();
+            db.flush().unwrap();
+        }
+
+        // Segment 3: contains a large > 4 KiB field + > 1 input message
+        let mut big = make_span(
+            large_tid,
+            SpanId::new_random(),
+            "acme",
+            "gpt-4o",
+            "large_span",
+            "first user turn",
+            &format!("{} oversized_tail_beacon", "padding ".repeat(700)),
+            0.01,
+            1_000_000,
+            20,
+            None,
+        );
+        big.input_messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: "second turn assistant_history_sentinel".into(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            parts: None,
+        });
+        db.ingest_spans(vec![big]).unwrap();
+        db.flush().unwrap();
+    }
+
+    // Reopen database with no manual admin rebuild!
+    let db = TrajectDb::open(cfg).expect("reopen db");
+
+    // 1. Positive control: MATCHES finds needle, prunes unrelated segments, and decodes ONLY
+    //    candidate rows instead of full-scanning every span across all 4 segments!
+    trajectdb::query::executor::reset_exact_matches_spans_decoded();
+    let res_needle = db
+        .query("SELECT trace_id FROM spans WHERE MATCHES 'needle_alpha_token'")
+        .expect("MATCHES needle_alpha_token after reopen");
+    let decoded = trajectdb::query::executor::exact_matches_spans_decoded();
+    assert_eq!(res_needle.rows.len(), 1);
+    assert_eq!(json_str(&res_needle.rows[0][0]), needle_tid.to_hex());
+    assert!(
+        res_needle.segments_pruned >= 2,
+        "MATCHES after reopen with a >4KiB span in another segment must prune non-matching segments, got segments_pruned={}, segments_scanned={}",
+        res_needle.segments_pruned,
+        res_needle.segments_scanned
+    );
+    assert!(
+        decoded <= 4,
+        "per-segment .tidx candidate pruning must avoid full-scanning all 25 spans, got decoded={decoded}"
+    );
+
+    // 2. Positive control: camelCase sub-token inside `StripeCardError` MUST NOT be missed!
+    let res_camel = db
+        .query("SELECT trace_id FROM spans WHERE MATCHES 'stripe'")
+        .expect("MATCHES camelCase sub-token");
+    assert_eq!(res_camel.rows.len(), 1);
+    assert_eq!(json_str(&res_camel.rows[0][0]), camel_tid.to_hex());
+
+    // 3. Positive control: large >4KiB span's tail token & 2nd input message are STILL found!
+    let res_big = db
+        .query("SELECT trace_id FROM spans WHERE MATCHES 'oversized_tail_beacon'")
+        .expect("MATCHES oversized_tail_beacon");
+    assert_eq!(res_big.rows.len(), 1);
+    assert_eq!(json_str(&res_big.rows[0][0]), large_tid.to_hex());
+
+    let res_msg2 = db
+        .query("SELECT trace_id FROM spans WHERE MATCHES 'assistant_history_sentinel'")
+        .expect("MATCHES assistant_history_sentinel");
+    assert_eq!(res_msg2.rows.len(), 1);
+    assert_eq!(json_str(&res_msg2.rows[0][0]), large_tid.to_hex());
+
+    // 4. BM25_SCORE (single-pass & prefix two-pass) returns exact positive score matching full scan
+    //    with no manual rebuild!
+    let bm25_exact = db
+        .query("SELECT trace_id, BM25_SCORE('needle_alpha_token') AS s FROM spans ORDER BY s DESC LIMIT 3")
+        .expect("BM25_SCORE after reopen");
+    assert!(!bm25_exact.rows.is_empty());
+    assert_eq!(json_str(&bm25_exact.rows[0][0]), needle_tid.to_hex());
+    let bm25_score_topk = json_f64(&bm25_exact.rows[0][1]);
+    assert!(bm25_score_topk > 0.0, "expected positive BM25 score");
+
+    // Cross-check exact BM25 score parity against generic full-corpus scoring (unranked query)
+    let bm25_generic = db
+        .query(&format!(
+            "SELECT BM25_SCORE('needle_alpha_token') FROM spans WHERE trace_id = '{}'",
+            needle_tid.to_hex()
+        ))
+        .expect("generic BM25 parity");
+    let bm25_score_generic = json_f64(&bm25_generic.rows[0][0]);
+    assert!(
+        (bm25_score_topk - bm25_score_generic).abs() <= 1e-9,
+        "BM25 top-K ({bm25_score_topk}) must equal full-corpus generic BM25 ({bm25_score_generic}) bit-for-bit"
+    );
+
+    let bm25_pfx = db
+        .query("SELECT trace_id, BM25_SCORE('time*') AS s FROM spans ORDER BY s DESC LIMIT 3")
+        .expect("BM25_SCORE prefix after reopen");
+    assert!(!bm25_pfx.rows.is_empty());
+    assert_eq!(json_str(&bm25_pfx.rows[0][0]), needle_tid.to_hex());
+    assert!(json_f64(&bm25_pfx.rows[0][1]) > 0.0);
+
+    // 5. Clean store reopen (no >4KiB / multi-message spans) keeps fulltext index complete with
+    //    zero exact fallback span decodes!
+    let dir_clean = TempDir::new("span_ft_clean_reopen");
+    let mut cfg_clean = DbConfig::new(dir_clean.path());
+    cfg_clean.vector_dim = 8;
+    let clean_tid = TraceId::new_random();
+    {
+        let db_c = TrajectDb::open(cfg_clean.clone()).unwrap();
+        for seg_idx in 0..3 {
+            let tid = if seg_idx == 0 {
+                clean_tid
+            } else {
+                TraceId::new_random()
+            };
+            let out = if seg_idx == 0 {
+                "fresh_reopen_beacon_z9 in segment zero"
+            } else {
+                "background telemetry heartbeat"
+            };
+            db_c.ingest_spans(vec![make_span(
+                tid,
+                SpanId::new_random(),
+                "acme",
+                "gpt-4o",
+                "normal_node",
+                "prompt",
+                out,
+                0.01,
+                1_000_000,
+                20,
+                None,
+            )])
+            .unwrap();
+            db_c.flush().unwrap();
+        }
+    }
+    let db_c = TrajectDb::open(cfg_clean).unwrap();
+    trajectdb::query::executor::reset_exact_matches_spans_decoded();
+    let res_clean = db_c
+        .query("SELECT trace_id FROM spans WHERE MATCHES 'fresh_reopen_beacon_z9'")
+        .unwrap();
+    assert_eq!(res_clean.rows.len(), 1);
+    assert_eq!(json_str(&res_clean.rows[0][0]), clean_tid.to_hex());
+    assert_eq!(
+        trajectdb::query::executor::exact_matches_spans_decoded(),
+        0,
+        "clean reopen must preserve fulltext_complete without falling back to exact scan"
+    );
+    assert!(
+        res_clean.segments_pruned >= 2,
+        "clean reopen MATCHES must prune unrelated segments"
+    );
+}

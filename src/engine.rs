@@ -1530,6 +1530,31 @@ const SKETCH_INPUT_VERSION: u32 = 2;
 /// bound to a fingerprint of that file. Releases that predate it ignore the file.
 const SKETCH_INPUT_STAMP_FILE: &str = "sketch_input.version";
 
+/// File beside `fulltext.tidx` that records that the persisted in-memory full-text index covered
+/// every span completely (no truncation, no doc cap, no multi-message skips), bound to the exact
+/// fingerprint of `fulltext.tidx` so clean restarts keep full-text index coverage without rebuild.
+const FULLTEXT_COMPLETE_STAMP_FILE: &str = "fulltext_complete.version";
+const FULLTEXT_COMPLETE_STAMP_VERSION: u32 = 1;
+
+fn fulltext_complete_stamp(tidx: &Path) -> Result<String> {
+    let fingerprint = IvfVectorIndex::file_fingerprint(tidx)?;
+    Ok(format!(
+        "{FULLTEXT_COMPLETE_STAMP_VERSION} {}\n",
+        Hash256(fingerprint).to_hex()
+    ))
+}
+
+fn fulltext_complete_stamp_matches(tidx: &Path, stamp: &Path) -> bool {
+    let Ok(found) = fs::read_to_string(stamp) else {
+        return false;
+    };
+    fulltext_complete_stamp(tidx).is_ok_and(|want| found == want)
+}
+
+fn write_fulltext_complete_stamp(tidx: &Path, stamp: &Path) -> Result<()> {
+    write_watermark_atomic(stamp, &fulltext_complete_stamp(tidx)?)
+}
+
 /// Stamp contents for the vector index file at `thnsw`: the current sketch input version and
 /// the file's fingerprint.
 fn sketch_input_stamp(thnsw: &Path) -> Result<String> {
@@ -5928,10 +5953,15 @@ impl TrajectDb {
                         need_full_rebuild = true;
                         FullTextIndex::new()
                     } else {
-                        // Persisted `.tidx` does not record whether historical spans exceeded
-                        // `MAX_SECONDARY_FIELD_BYTES` or carried multiple `input_messages`; require
-                        // exact fallback unless empty or freshly rebuilt losslessly (`TRA-11`).
-                        if ft.doc_count() > 0 {
+                        // Persisted `.tidx` preserves completeness across clean restarts when the
+                        // sibling `fulltext_complete.version` stamp matches its exact fingerprint;
+                        // legacy or truncated indexes stay incomplete so exact fallback runs.
+                        if ft.doc_count() > 0
+                            && !fulltext_complete_stamp_matches(
+                                &tidx_path,
+                                &idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE),
+                            )
+                        {
                             fulltext_complete = false;
                         }
                         ft
@@ -17292,6 +17322,9 @@ impl TrajectDb {
                                                     let _ =
                                                         fs::remove_file(idx_dir.join("fulltext.tidx"));
                                                     let _ = fs::remove_file(
+                                                        idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE),
+                                                    );
+                                                    let _ = fs::remove_file(
                                                         idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
                                                     );
                                                     for &dim in idx.vector_partitions.keys() {
@@ -23203,6 +23236,12 @@ impl TrajectDb {
                                 &thnsw_path,
                                 &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
                             );
+                        }
+                        let ft_stamp = idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE);
+                        if idx.fulltext_complete {
+                            let _ = write_fulltext_complete_stamp(&tidx_path, &ft_stamp);
+                        } else {
+                            let _ = fs::remove_file(&ft_stamp);
                         }
                         let stamped = write_multimodal_synth_id_stamp(
                             &tidx_path,
@@ -35843,6 +35882,7 @@ impl TrajectDb {
                     || fname.ends_with(".tidx")
                     || fname.ends_with(".thnsw")
                     || fname == SKETCH_INPUT_STAMP_FILE
+                    || fname == FULLTEXT_COMPLETE_STAMP_FILE
                     || fname == MULTIMODAL_SYNTH_ID_STAMP_FILE;
                 data_files.push((key, p, is_mutable_active));
             }
@@ -41409,6 +41449,12 @@ fn flush_local_data(
                     &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
                 );
             }
+            let ft_stamp = idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE);
+            if idx.fulltext_complete {
+                let _ = write_fulltext_complete_stamp(&idx_dir.join("fulltext.tidx"), &ft_stamp);
+            } else {
+                let _ = fs::remove_file(&ft_stamp);
+            }
             if idx.multimodal_synth_ids_current {
                 let _ = write_multimodal_synth_id_stamp(
                     &idx_dir.join("fulltext.tidx"),
@@ -41428,6 +41474,7 @@ fn flush_local_data(
             if !include_secondary_indexes && idx.has_unpersisted_erasure {
                 let _ = fs::remove_file(idx_dir.join("vectors.thnsw"));
                 let _ = fs::remove_file(idx_dir.join("fulltext.tidx"));
+                let _ = fs::remove_file(idx_dir.join(FULLTEXT_COMPLETE_STAMP_FILE));
                 let _ = fs::remove_file(idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE));
                 for &dim in idx.vector_partitions.keys() {
                     let _ = fs::remove_file(idx_dir.join(vector_partition_filename(dim)));

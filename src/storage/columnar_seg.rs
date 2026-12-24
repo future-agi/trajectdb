@@ -142,6 +142,14 @@ fn decompress_section_bounded(input: &[u8], max_decompressed: usize) -> Result<V
     }
 }
 
+fn section_declared_uncompressed_len(input: &[u8]) -> Option<usize> {
+    if input.len() >= 5 && matches!(input[0], 0 | 1 | SECTION_CODEC_ZSTD) {
+        Some(u32::from_le_bytes([input[1], input[2], input[3], input[4]]) as usize)
+    } else {
+        None
+    }
+}
+
 fn decompress_section(input: &[u8]) -> Result<Vec<u8>> {
     decompress_section_bounded(input, MAX_SECTION_DECOMPRESSED_BYTES)
 }
@@ -809,6 +817,11 @@ const PAYLOAD_EFFECTIVE_TEXT_TAG: u8 = 11;
 /// predate it skip it, like any unknown tag.
 const MAY_HAVE_DUP_SPAN_IDS_TAG: u8 = 12;
 
+/// Segment-only zonemap extension: exact sum of default BM25 document lengths (`u64` LE) across
+/// all rows in this segment when every row's searchable text was inline at write time.
+/// Older readers skip unknown TLV tags automatically.
+const TOTAL_BM25_TOKENS_TAG: u8 = 13;
+
 #[derive(Clone)]
 enum LegacyUserIndex {
     Unknown(OnceLock<bool>),
@@ -1095,10 +1108,10 @@ impl SegmentZoneMap {
     }
 
     pub fn decode(data: &[u8]) -> Result<Self> {
-        Self::decode_with_legacy_users(data).map(|(zm, _)| zm)
+        Self::decode_with_legacy_users(data).map(|(zm, _, _)| zm)
     }
 
-    fn decode_with_legacy_users(data: &[u8]) -> Result<(Self, LegacyUserIndex)> {
+    fn decode_with_legacy_users(data: &[u8]) -> Result<(Self, LegacyUserIndex, Option<u64>)> {
         let mut pos = 0usize;
         if data.len() < 108 {
             return Err(DbError::Corruption("truncated zonemap header".into()));
@@ -1140,6 +1153,7 @@ impl SegmentZoneMap {
         let mut payload_trigram_bloom = None;
         let mut exact_projects = None;
         let mut legacy_users = LegacyUserIndex::Unknown(OnceLock::new());
+        let mut persisted_bm25_tokens: Option<u64> = None;
         let mut has_upper_case_expansion = true;
         let mut unicode_folded_blooms = false;
         let mut payload_bloom_effective_text = false;
@@ -1193,6 +1207,13 @@ impl SegmentZoneMap {
                     let bytes = read_bytes(data, &mut pos)?;
                     may_have_duplicate_span_ids = bytes.first().copied().unwrap_or(1) != 0;
                 }
+                TOTAL_BM25_TOKENS_TAG => {
+                    let bytes = read_bytes(data, &mut pos)?;
+                    if bytes.len() == 8 {
+                        persisted_bm25_tokens =
+                            Some(u64::from_le_bytes(bytes.as_slice().try_into().unwrap()));
+                    }
+                }
                 0 => break,
                 _ => {
                     let _ = read_bytes(data, &mut pos)?;
@@ -1241,7 +1262,7 @@ impl SegmentZoneMap {
             payload_bloom_effective_text,
             may_have_duplicate_span_ids,
         };
-        Ok((zonemap, legacy_users))
+        Ok((zonemap, legacy_users, persisted_bm25_tokens))
     }
 }
 
@@ -1772,6 +1793,12 @@ pub struct ColumnarSegment {
     /// Cached exact distinct `(trace_id, user_id, conversation_id)` summary keyed by `.tdv`
     /// deleted row count so `/metrics` and `stats()` stay O(1)-I/O at >16 segments and cold tier.
     cardinality_cache: Arc<RwLock<Option<Arc<SegmentCardinalitySummary>>>>,
+    /// Exact sum of default BM25 document lengths persisted at segment write time (valid when
+    /// `deleted_row_count() == 0`; `None` for legacy segments or segments with offloaded text).
+    persisted_bm25_tokens: Option<u64>,
+    /// Cached exact live BM25 token sum `(deleted_row_count, total_tokens)` for segments with
+    /// offloaded blobs, soft deletions, or legacy zonemaps without tag 13.
+    live_bm25_tokens_cache: Arc<RwLock<Option<(u64, u64)>>>,
 }
 
 impl std::fmt::Debug for ColumnarSegment {
@@ -3002,6 +3029,16 @@ impl ColumnarSegment {
                 _ => None,
             };
 
+        let persisted_bm25_tokens = if sorted.iter().all(|s| !span_has_offloaded_text(s)) {
+            let mut sum = 0u64;
+            for s in &sorted {
+                sum = sum.saturating_add(crate::storage::fulltext::count_span_bm25_tokens(s));
+            }
+            Some(sum)
+        } else {
+            None
+        };
+
         let mut sections: Vec<(String, Vec<u8>)> = Vec::with_capacity(32 + rg_sections.len());
         // Length-delimited like the other optional zonemap tags, so older readers skip it.
         let mut zm_bytes = zonemap.encode();
@@ -3017,6 +3054,10 @@ impl ColumnarSegment {
             write_bytes(&bloom.encode(), &mut zm_bytes);
             LegacyUserIndex::Bloom(Arc::new(bloom))
         };
+        if let Some(bm25_toks) = persisted_bm25_tokens {
+            zm_bytes.push(TOTAL_BM25_TOKENS_TAG);
+            write_bytes(&bm25_toks.to_le_bytes(), &mut zm_bytes);
+        }
         sections.push(("zonemap".into(), lz4::compress(&zm_bytes)));
         drop(zm_bytes);
         if let Some(ref dir) = sa02_dir_arc {
@@ -3307,6 +3348,10 @@ impl ColumnarSegment {
             sa02_dir: sa02_dir_arc,
             granule_marks_cache: gm_cache,
             cardinality_cache: Arc::new(RwLock::new(Some(init_cardinality))),
+            persisted_bm25_tokens,
+            live_bm25_tokens_cache: Arc::new(RwLock::new(
+                persisted_bm25_tokens.map(|toks| (0u64, toks)),
+            )),
         };
         Ok((seg, order))
     }
@@ -3435,7 +3480,8 @@ impl ColumnarSegment {
 
         let zplain = maybe_decrypt_section(&path, None, "zonemap", &zbuf, key_ring.as_ref())?;
         let zm_raw = lz4::decompress(&zplain)?;
-        let (zonemap, legacy_users) = SegmentZoneMap::decode_with_legacy_users(&zm_raw)?;
+        let (zonemap, legacy_users, persisted_bm25_tokens) =
+            SegmentZoneMap::decode_with_legacy_users(&zm_raw)?;
         let footer = SegmentFooter::metadata_only(section_offsets, section_crcs, &tail);
 
         let drop_guard = Self::new_drop_guard(&path);
@@ -3478,6 +3524,8 @@ impl ColumnarSegment {
             sa02_dir: None,
             granule_marks_cache: Arc::new(std::sync::OnceLock::new()),
             cardinality_cache: Arc::new(RwLock::new(None)),
+            persisted_bm25_tokens,
+            live_bm25_tokens_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -3633,7 +3681,8 @@ impl ColumnarSegment {
             key_ring.as_ref(),
         )?;
         let zm_raw = lz4::decompress(&zplain)?;
-        let (zonemap, legacy_users) = SegmentZoneMap::decode_with_legacy_users(&zm_raw)?;
+        let (zonemap, legacy_users, persisted_bm25_tokens) =
+            SegmentZoneMap::decode_with_legacy_users(&zm_raw)?;
         let section_crcs = if let Some(&(sc_off, sc_len)) = section_offsets.get("section_crcs") {
             let sc_start = sc_off as usize;
             let sc_end = sc_start
@@ -3698,6 +3747,8 @@ impl ColumnarSegment {
             sa02_dir: None,
             granule_marks_cache: Arc::new(std::sync::OnceLock::new()),
             cardinality_cache: Arc::new(RwLock::new(None)),
+            persisted_bm25_tokens,
+            live_bm25_tokens_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -3911,7 +3962,8 @@ impl ColumnarSegment {
             key_ring.as_ref(),
         )?;
         let zm_raw = lz4::decompress(&zplain)?;
-        let (zonemap, legacy_users) = SegmentZoneMap::decode_with_legacy_users(&zm_raw)?;
+        let (zonemap, legacy_users, persisted_bm25_tokens) =
+            SegmentZoneMap::decode_with_legacy_users(&zm_raw)?;
         if key_ring.is_some()
             && let Some(ref sc_buf) = scrc_raw_opt
         {
@@ -4012,7 +4064,37 @@ impl ColumnarSegment {
             sa02_dir,
             granule_marks_cache,
             cardinality_cache: Arc::new(RwLock::new(None)),
+            persisted_bm25_tokens,
+            live_bm25_tokens_cache: Arc::new(RwLock::new(None)),
         })
+    }
+
+    /// Return the exact sum of default BM25 document lengths for all live rows in this segment
+    /// when known (either from zonemap metadata with zero deletions or from the in-memory cache).
+    pub fn live_bm25_tokens(&self) -> Option<u64> {
+        let cur_del = self.deleted_row_count();
+        if cur_del == 0
+            && let Some(toks) = self.persisted_bm25_tokens
+        {
+            return Some(toks);
+        }
+        if self.live_row_count() == 0 {
+            return Some(0);
+        }
+        if let Ok(guard) = self.live_bm25_tokens_cache.read()
+            && let Some((cached_del, toks)) = *guard
+            && cached_del == cur_del
+        {
+            return Some(toks);
+        }
+        None
+    }
+
+    /// Cache the exact sum of default BM25 document lengths for this segment's current deletion count.
+    pub fn cache_live_bm25_tokens(&self, deleted_count: u64, total_tokens: u64) {
+        if let Ok(mut guard) = self.live_bm25_tokens_cache.write() {
+            *guard = Some((deleted_count, total_tokens));
+        }
     }
 
     /// Return the cached exact distinct `(trace_id, user_id, conversation_id)` summary for this
@@ -6667,6 +6749,25 @@ impl ColumnarSegment {
     /// by `fst_search_rows`), decompressing each touched row group AT MOST ONCE and skipping all
     /// non-matching and `.tdv`-deleted rows without `Span::decode_bin` allocations!
     pub fn read_spans_at_rows(&self, sorted_rows: &[u32]) -> Result<Vec<Span>> {
+        self.read_spans_at_rows_inner(sorted_rows, None)
+    }
+
+    /// Budgeted variant of [`Self::read_spans_at_rows`]: checks deadlines and reserves each
+    /// touched row group's declared uncompressed size against `qctx` BEFORE decompressing it,
+    /// releasing the reservation immediately after decoding the requested rows.
+    pub(crate) fn read_spans_at_rows_budgeted(
+        &self,
+        sorted_rows: &[u32],
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> Result<Vec<Span>> {
+        self.read_spans_at_rows_inner(sorted_rows, Some(qctx))
+    }
+
+    fn read_spans_at_rows_inner(
+        &self,
+        sorted_rows: &[u32],
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Vec<Span>> {
         if sorted_rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -6693,7 +6794,7 @@ impl ColumnarSegment {
         }
 
         let mut out = Vec::with_capacity(live_rows.len());
-        self.visit_live_span_rows(&live_rows, |_, sp| out.push(sp))?;
+        self.visit_live_span_rows_inner(&live_rows, qctx, |_, sp| out.push(sp))?;
         Ok(out)
     }
 
@@ -6702,6 +6803,15 @@ impl ColumnarSegment {
     pub(crate) fn visit_live_span_rows(
         &self,
         live_rows: &[usize],
+        visit: impl FnMut(usize, Span),
+    ) -> Result<()> {
+        self.visit_live_span_rows_inner(live_rows, None, visit)
+    }
+
+    fn visit_live_span_rows_inner(
+        &self,
+        live_rows: &[usize],
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
         mut visit: impl FnMut(usize, Span),
     ) -> Result<()> {
         let Some(&last) = live_rows.last() else { return Ok(()) };
@@ -6709,6 +6819,9 @@ impl ColumnarSegment {
             let dir = self.read_row_group_dir()?;
             let mut i = 0usize;
             while i < live_rows.len() {
+                if let Some(ctx) = qctx {
+                    ctx.check()?;
+                }
                 let row = live_rows[i];
                 let meta_idx = dir.partition_point(|m| {
                     (m.start_row as usize).saturating_add(m.row_count as usize) <= row
@@ -6728,69 +6841,115 @@ impl ColumnarSegment {
                 while j < live_rows.len() && live_rows[j] < rg_end {
                     j += 1;
                 }
-                let raw = decompress_section(&self.read_section_cow(&format!("rg_{rg_idx}"))?)?;
-                let mut rpos = 0usize;
-                let rg_total = varint::decode_u64(&raw, &mut rpos)? as usize;
-                if rg_total > crate::codec::columnar::MAX_COL_ROWS {
-                    return Err(DbError::Corruption("row group count exceeds cap".into()));
+                let sec = self.read_section_cow(&format!("rg_{rg_idx}"))?;
+                let raw_est = section_declared_uncompressed_len(&sec).unwrap_or(sec.len());
+                if let Some(ctx) = qctx {
+                    ctx.reserve_memory(raw_est)?;
                 }
-                let last_local = (live_rows[j - 1] - rg_base).min(rg_total.saturating_sub(1));
-                let mut target_idx = i;
-                let mut decoded_in_rg = 0usize;
-                for local_row in 0..=last_local {
-                    if local_row >= rg_total || target_idx >= j {
-                        break;
+                let raw_res = decompress_section(&sec);
+                drop(sec);
+                let raw = match raw_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if let Some(ctx) = qctx {
+                            ctx.release_memory(raw_est);
+                        }
+                        return Err(e);
                     }
-                    let slen = varint::decode_u64(&raw, &mut rpos)? as usize;
-                    let row_end = rpos
-                        .checked_add(slen)
-                        .ok_or_else(|| DbError::Corruption("span row length overflow in .tseg rg".into()))?;
-                    if row_end > raw.len() {
-                        return Err(DbError::Corruption("truncated span row in .tseg rg".into()));
+                };
+                let decode_res = (|| -> Result<()> {
+                    let mut rpos = 0usize;
+                    let rg_total = varint::decode_u64(&raw, &mut rpos)? as usize;
+                    if rg_total > crate::codec::columnar::MAX_COL_ROWS {
+                        return Err(DbError::Corruption("row group count exceeds cap".into()));
                     }
-                    if live_rows[target_idx] - rg_base == local_row {
-                        visit(live_rows[target_idx], Span::decode_bin(&raw[rpos..row_end])?);
-                        decoded_in_rg += 1;
-                        target_idx += 1;
+                    let last_local = (live_rows[j - 1] - rg_base).min(rg_total.saturating_sub(1));
+                    let mut target_idx = i;
+                    let mut decoded_in_rg = 0usize;
+                    for local_row in 0..=last_local {
+                        if local_row >= rg_total || target_idx >= j {
+                            break;
+                        }
+                        let slen = varint::decode_u64(&raw, &mut rpos)? as usize;
+                        let row_end = rpos
+                            .checked_add(slen)
+                            .ok_or_else(|| DbError::Corruption("span row length overflow in .tseg rg".into()))?;
+                        if row_end > raw.len() {
+                            return Err(DbError::Corruption("truncated span row in .tseg rg".into()));
+                        }
+                        if live_rows[target_idx] - rg_base == local_row {
+                            visit(live_rows[target_idx], Span::decode_bin(&raw[rpos..row_end])?);
+                            decoded_in_rg += 1;
+                            target_idx += 1;
+                        }
+                        rpos = row_end;
                     }
-                    rpos = row_end;
+                    record_decoded_span_rows(decoded_in_rg);
+                    Ok(())
+                })();
+                drop(raw);
+                if let Some(ctx) = qctx {
+                    ctx.release_memory(raw_est);
                 }
-                record_decoded_span_rows(decoded_in_rg);
+                decode_res?;
                 i = j;
             }
             return Ok(());
         }
 
         // Legacy single-blob `rows` fallback
-        let raw = decompress_section(&self.read_section("rows")?)?;
-        let mut rpos = 0usize;
-        let n = varint::decode_u64(&raw, &mut rpos)? as usize;
-        if n > crate::codec::columnar::MAX_COL_ROWS {
-            return Err(DbError::Corruption("legacy rows count exceeds cap".into()));
+        let sec = self.read_section("rows")?;
+        let raw_est = section_declared_uncompressed_len(&sec).unwrap_or(sec.len());
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+            ctx.reserve_memory(raw_est)?;
         }
-        let last_row = last.min(n.saturating_sub(1));
-        let mut target_idx = 0usize;
-        let mut decoded_legacy = 0usize;
-        for row_idx in 0..=last_row {
-            if row_idx >= n || target_idx >= live_rows.len() {
-                break;
+        let raw_res = decompress_section(&sec);
+        drop(sec);
+        let raw = match raw_res {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(ctx) = qctx {
+                    ctx.release_memory(raw_est);
+                }
+                return Err(e);
             }
-            let slen = varint::decode_u64(&raw, &mut rpos)? as usize;
-            let row_end = rpos
-                .checked_add(slen)
-                .ok_or_else(|| DbError::Corruption("span row length overflow in .tseg".into()))?;
-            if row_end > raw.len() {
-                return Err(DbError::Corruption("truncated span row in .tseg".into()));
+        };
+        let decode_res = (|| -> Result<()> {
+            let mut rpos = 0usize;
+            let n = varint::decode_u64(&raw, &mut rpos)? as usize;
+            if n > crate::codec::columnar::MAX_COL_ROWS {
+                return Err(DbError::Corruption("legacy rows count exceeds cap".into()));
             }
-            if live_rows[target_idx] == row_idx {
-                visit(row_idx, Span::decode_bin(&raw[rpos..row_end])?);
-                decoded_legacy += 1;
-                target_idx += 1;
+            let last_row = last.min(n.saturating_sub(1));
+            let mut target_idx = 0usize;
+            let mut decoded_legacy = 0usize;
+            for row_idx in 0..=last_row {
+                if row_idx >= n || target_idx >= live_rows.len() {
+                    break;
+                }
+                let slen = varint::decode_u64(&raw, &mut rpos)? as usize;
+                let row_end = rpos
+                    .checked_add(slen)
+                    .ok_or_else(|| DbError::Corruption("span row length overflow in .tseg".into()))?;
+                if row_end > raw.len() {
+                    return Err(DbError::Corruption("truncated span row in .tseg".into()));
+                }
+                if live_rows[target_idx] == row_idx {
+                    visit(row_idx, Span::decode_bin(&raw[rpos..row_end])?);
+                    decoded_legacy += 1;
+                    target_idx += 1;
+                }
+                rpos = row_end;
             }
-            rpos = row_end;
+            record_decoded_span_rows(decoded_legacy);
+            Ok(())
+        })();
+        drop(raw);
+        if let Some(ctx) = qctx {
+            ctx.release_memory(raw_est);
         }
-        record_decoded_span_rows(decoded_legacy);
-        Ok(())
+        decode_res
     }
 
     /// Stream row groups filtered by an arbitrary `rg_predicate(RowGroupMeta) -> bool` one group

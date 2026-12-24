@@ -41234,6 +41234,26 @@ fn execute_select_leaf_inner(
             plan.segments_scanned = matching_segs.len();
             plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
         }
+        if !stmt_uses_bm25
+            && all_hints.trajectory_patterns.is_empty()
+            && let Some(ref where_expr) = stmt.where_clause
+        {
+            let mut req_matches = Vec::new();
+            extract_required_matches_queries(where_expr, &mut req_matches);
+            for mq in &req_matches {
+                if let Some(ft_tids) = ctx.fulltext_traces.get(mq) {
+                    if ft_tids.is_empty() {
+                        matching_segs.clear();
+                    } else if ft_tids.len() <= 4096 {
+                        matching_segs.retain(|seg| {
+                            ft_tids.iter().any(|tid| seg.zonemap.may_match_trace(tid))
+                        });
+                    }
+                    plan.segments_scanned = matching_segs.len();
+                    plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+                }
+            }
+        }
         // Atomically snapshot `flushing ∪ active` together with whether any snapshotted span may
         // carry LWW attributes, then load `lww_read_dedup_needed` with Acquire ordering so any
         // concurrent `commit_span_batch` that already pushed an LWW span into the memtable is
@@ -42263,6 +42283,27 @@ fn execute_select_leaf_inner(
                     }
                     plan.segments_scanned = matching_segs.len();
                     plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+                }
+                if !stmt_uses_bm25
+                    && all_hints.trajectory_patterns.is_empty()
+                    && let Some(ref where_expr) = stmt.where_clause
+                {
+                    let mut req_matches = Vec::new();
+                    extract_required_matches_queries(where_expr, &mut req_matches);
+                    for mq in &req_matches {
+                        if let Some(ft_tids) = ctx.fulltext_traces.get(mq) {
+                            if ft_tids.is_empty() {
+                                matching_segs.clear();
+                            } else if ft_tids.len() <= 4096 {
+                                matching_segs.retain(|seg| {
+                                    ft_tids.iter().any(|tid| seg.zonemap.may_match_trace(tid))
+                                });
+                            }
+                            plan.segments_scanned = matching_segs.len();
+                            plan.segments_pruned =
+                                plan.segments_total.saturating_sub(matching_segs.len());
+                        }
+                    }
                 }
                 let lww_candidate_segs: Vec<Arc<ColumnarSegment>> = if eff_lww_active {
                     let mut segs: Vec<Arc<ColumnarSegment>> = g
@@ -129238,6 +129279,113 @@ pub(crate) fn validate_fulltext_query_operands(kind: &str, query: &str) -> Resul
         .map_err(|msg| DbError::InvalidArgument(format!("{kind} query \"{query}\": {msg}")))
 }
 
+/// Collect top-level conjunctive (`AND`-required) `MATCHES` query strings from a `WHERE` clause
+/// without descending into `OR` or `NOT`, so pruning against their trace hit sets is 100% sound.
+fn extract_required_matches_queries(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Matches(q) => out.push(q.clone()),
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => {
+            extract_required_matches_queries(left, out);
+            extract_required_matches_queries(right, out);
+        }
+        _ => {}
+    }
+}
+
+/// Sound per-segment `.tidx` FST candidate row lookup for a parsed BM25 / `MATCHES` query.
+///
+/// Uses trigram substring lookups (`fst_search_rows`, which automatically union `.tidx`
+/// `overflow_rows` and preserve camelCase and >64-byte identifier sub-tokens) over `AllText`.
+/// Returns:
+/// - `Ok(Some(rows))` sorted ascending when every positive clause in `parsed` is soundly covered
+///   by this segment's `.tidx` sidecar; an empty vec proves zero rows in this segment can match.
+/// - `Ok(None)` when the segment lacks `.tidx` or any positive clause cannot be covered by `.tidx`.
+fn fst_candidate_rows_for_parsed_bm25(
+    seg: &ColumnarSegment,
+    parsed: &crate::storage::fulltext::ParsedBm25Query,
+) -> Result<Option<Vec<u32>>> {
+    use crate::storage::fst_index::{is_unicode_fold_queryable, union_sorted_u32, FstQueryScope};
+    if !seg.has_fst_index() || parsed.has_jp_prefixed_term {
+        return Ok(None);
+    }
+    let has_any_positive = !parsed.unique_pos_terms.is_empty()
+        || !parsed.prefixes.is_empty()
+        || !parsed.compound_prefixes.is_empty()
+        || !parsed.exact_jps.is_empty();
+    if !has_any_positive {
+        return Ok(None);
+    }
+
+    let mut union_rows: Vec<u32> = Vec::new();
+    let mut covered_any = false;
+
+    for (tok, _) in &parsed.unique_pos_terms {
+        if !is_unicode_fold_queryable(tok) {
+            return Ok(None);
+        }
+        let Some(rows) = seg.fst_search_rows(tok, FstQueryScope::AllText)? else {
+            return Ok(None);
+        };
+        union_rows = if !covered_any {
+            rows
+        } else {
+            union_sorted_u32(&union_rows, &rows)
+        };
+        covered_any = true;
+    }
+
+    for pfx in &parsed.prefixes {
+        if !is_unicode_fold_queryable(pfx) {
+            return Ok(None);
+        }
+        let Some(rows) = seg.fst_search_rows(pfx, FstQueryScope::AllText)? else {
+            return Ok(None);
+        };
+        union_rows = if !covered_any {
+            rows
+        } else {
+            union_sorted_u32(&union_rows, &rows)
+        };
+        covered_any = true;
+    }
+
+    for (_, pfx) in &parsed.compound_prefixes {
+        if !is_unicode_fold_queryable(pfx) {
+            return Ok(None);
+        }
+        let Some(rows) = seg.fst_search_rows(pfx, FstQueryScope::AllText)? else {
+            return Ok(None);
+        };
+        union_rows = if !covered_any {
+            rows
+        } else {
+            union_sorted_u32(&union_rows, &rows)
+        };
+        covered_any = true;
+    }
+
+    for (_, val, _) in &parsed.exact_jps {
+        if !is_unicode_fold_queryable(val) {
+            return Ok(None);
+        }
+        let Some(rows) = seg.fst_search_rows(val, FstQueryScope::AllText)? else {
+            return Ok(None);
+        };
+        union_rows = if !covered_any {
+            rows
+        } else {
+            union_sorted_u32(&union_rows, &rows)
+        };
+        covered_any = true;
+    }
+
+    Ok(Some(union_rows))
+}
+
 /// Exact lock-free streaming scan returning live `(TraceId, SpanId)` spans matching `query`
 /// over the pruned segment + memtable snapshot, honoring `qctx.check()` and `qctx.reserve_memory`.
 /// With `match_unlinked`, it also returns the IDs of matching text that names no stored span,
@@ -129347,7 +129495,22 @@ fn exact_fulltext_matching_ids_from_snapshot(
                         if idx >= segs.len() {
                             break;
                         }
-                        let spans = segs[idx].read_all_spans()?;
+                        let seg = &segs[idx];
+                        let has_linked_for_seg = !linked_ref.is_empty()
+                            && linked_ref
+                                .keys()
+                                .any(|(tid, _)| seg.zonemap.may_match_trace(tid));
+                        let spans = if !has_linked_for_seg
+                            && let Some(cands) =
+                                fst_candidate_rows_for_parsed_bm25(seg, parsed_ref)?
+                        {
+                            if cands.is_empty() {
+                                continue;
+                            }
+                            seg.read_spans_at_rows_budgeted(&cands, qctx)?
+                        } else {
+                            seg.read_all_spans()?
+                        };
                         EXACT_MATCHES_SPANS_DECODED
                             .fetch_add(spans.len() as u64, AtomicOrdering::Relaxed);
                         for (i, mut sp) in spans.into_iter().enumerate() {
@@ -129777,7 +129940,56 @@ fn exact_bm25_full_corpus_topk_offlock(
                         if idx >= segs.len() {
                             break;
                         }
-                        for (i, mut sp) in segs[idx].read_all_spans()?.into_iter().enumerate() {
+                        let seg = &segs[idx];
+                        let has_linked_for_seg = col_ref.is_none()
+                            && !linked_ref.is_empty()
+                            && linked_ref
+                                .keys()
+                                .any(|(tid, _)| seg.zonemap.may_match_trace(tid));
+                        if col_ref.is_none()
+                            && !has_linked_for_seg
+                            && let Some(seg_tokens) = seg.live_bm25_tokens()
+                            && let Some(cands) =
+                                fst_candidate_rows_for_parsed_bm25(seg, parsed_ref)?
+                        {
+                            let seg_live_rows = seg.live_row_count();
+                            let docs_before = local_acc.doc_count;
+                            let tokens_before = local_acc.total_tokens;
+                            if !cands.is_empty() {
+                                for (i, mut sp) in seg
+                                    .read_spans_at_rows_budgeted(&cands, qctx)?
+                                    .into_iter()
+                                    .enumerate()
+                                {
+                                    if (i & 255) == 0 {
+                                        qctx.check()?;
+                                    }
+                                    crate::engine::hydrate_span_with_handle(&mut sp, mh_ref)?;
+                                    let retained = accumulate_span_bm25_stats(
+                                        parsed_ref,
+                                        &mut local_acc,
+                                        &sp,
+                                        None,
+                                        &mut jpaths,
+                                    );
+                                    if retained > 0 {
+                                        qctx.reserve_memory(retained)?;
+                                    }
+                                }
+                            }
+                            let cand_docs = local_acc.doc_count.saturating_sub(docs_before);
+                            let cand_tokens = local_acc.total_tokens.saturating_sub(tokens_before);
+                            local_acc.doc_count = local_acc
+                                .doc_count
+                                .saturating_add(seg_live_rows.saturating_sub(cand_docs));
+                            local_acc.total_tokens = local_acc
+                                .total_tokens
+                                .saturating_add(seg_tokens.saturating_sub(cand_tokens));
+                            continue;
+                        }
+                        let seg_del_before = seg.deleted_row_count();
+                        let tokens_before_full = local_acc.total_tokens;
+                        for (i, mut sp) in seg.read_all_spans()?.into_iter().enumerate() {
                             if (i & 255) == 0 {
                                 qctx.check()?;
                             }
@@ -129809,6 +130021,11 @@ fn exact_bm25_full_corpus_topk_offlock(
                             if retained > 0 {
                                 qctx.reserve_memory(retained)?;
                             }
+                        }
+                        if col_ref.is_none() && !has_linked_for_seg {
+                            let seg_tokens =
+                                local_acc.total_tokens.saturating_sub(tokens_before_full);
+                            seg.cache_live_bm25_tokens(seg_del_before, seg_tokens);
                         }
                     }
                     Ok((local_acc, local_linked))
@@ -129914,7 +130131,25 @@ fn exact_bm25_full_corpus_topk_offlock(
                         if idx >= segs.len() {
                             break;
                         }
-                        for (i, mut sp) in segs[idx].read_all_spans()?.into_iter().enumerate() {
+                        let seg = &segs[idx];
+                        let has_linked_for_seg = col_ref.is_none()
+                            && !linked_ref.is_empty()
+                            && linked_ref
+                                .keys()
+                                .any(|(tid, _)| seg.zonemap.may_match_trace(tid));
+                        let spans = if col_ref.is_none()
+                            && !has_linked_for_seg
+                            && let Some(cands) =
+                                fst_candidate_rows_for_parsed_bm25(seg, parsed_ref)?
+                        {
+                            if cands.is_empty() {
+                                continue;
+                            }
+                            seg.read_spans_at_rows_budgeted(&cands, qctx)?
+                        } else {
+                            seg.read_all_spans()?
+                        };
+                        for (i, mut sp) in spans.into_iter().enumerate() {
                             if (i & 255) == 0 {
                                 qctx.check()?;
                             }
@@ -130065,7 +130300,57 @@ fn exact_bm25_full_corpus_topk_offlock(
                         if idx >= segs.len() {
                             break;
                         }
-                        for (i, mut sp) in segs[idx].read_all_spans()?.into_iter().enumerate() {
+                        let seg = &segs[idx];
+                        let has_linked_for_seg = col_ref.is_none()
+                            && !linked_ref.is_empty()
+                            && linked_ref
+                                .keys()
+                                .any(|(tid, _)| seg.zonemap.may_match_trace(tid));
+                        if col_ref.is_none()
+                            && !has_linked_for_seg
+                            && let Some(seg_tokens) = seg.live_bm25_tokens()
+                            && let Some(cands) =
+                                fst_candidate_rows_for_parsed_bm25(seg, parsed_ref)?
+                        {
+                            let seg_live_rows = seg.live_row_count();
+                            let docs_before = local_acc.doc_count;
+                            let tokens_before = local_acc.total_tokens;
+                            if !cands.is_empty() {
+                                for (i, mut sp) in seg
+                                    .read_spans_at_rows_budgeted(&cands, qctx)?
+                                    .into_iter()
+                                    .enumerate()
+                                {
+                                    if (i & 255) == 0 {
+                                        qctx.check()?;
+                                    }
+                                    crate::engine::hydrate_span_with_handle(&mut sp, mh_ref)?;
+                                    let retained = accumulate_span_bm25(
+                                        parsed_ref,
+                                        &mut local_acc,
+                                        &sp,
+                                        None,
+                                        &mut jpaths,
+                                        true,
+                                    );
+                                    if retained > 0 {
+                                        qctx.reserve_memory(retained)?;
+                                    }
+                                }
+                            }
+                            let cand_docs = local_acc.doc_count.saturating_sub(docs_before);
+                            let cand_tokens = local_acc.total_tokens.saturating_sub(tokens_before);
+                            local_acc.doc_count = local_acc
+                                .doc_count
+                                .saturating_add(seg_live_rows.saturating_sub(cand_docs));
+                            local_acc.total_tokens = local_acc
+                                .total_tokens
+                                .saturating_add(seg_tokens.saturating_sub(cand_tokens));
+                            continue;
+                        }
+                        let seg_del_before = seg.deleted_row_count();
+                        let tokens_before_full = local_acc.total_tokens;
+                        for (i, mut sp) in seg.read_all_spans()?.into_iter().enumerate() {
                             if (i & 255) == 0 {
                                 qctx.check()?;
                             }
@@ -130108,6 +130393,11 @@ fn exact_bm25_full_corpus_topk_offlock(
                             if retained > 0 {
                                 qctx.reserve_memory(retained)?;
                             }
+                        }
+                        if col_ref.is_none() && !has_linked_for_seg {
+                            let seg_tokens =
+                                local_acc.total_tokens.saturating_sub(tokens_before_full);
+                            seg.cache_live_bm25_tokens(seg_del_before, seg_tokens);
                         }
                     }
                     Ok((local_acc, local_linked))
@@ -130365,6 +130655,119 @@ fn exact_vector_distance(emb: &[f32], qvec: &[f32], metric: VectorDistanceOp) ->
             neg.is_finite().then_some(neg)
         }
     }
+}
+
+/// Conservative check: returns `false` only when every column referenced by `stmt.projections`,
+/// `stmt.where_clause`, and `rls_policies` is an inline core span column (never Merkle-offloaded
+/// `output_text`, `input_messages`, `tool_args`, `tool_result`, or `attributes`), so top-K ID/meta
+/// projections can skip 4 MiB solid Merkle block hydration safely.
+fn stmt_needs_span_merkle_hydration(stmt: &SelectStmt, rls_policies: &[RlsPolicy]) -> bool {
+    let is_inline_core_col = |raw: &str| -> bool {
+        let col = raw.rsplit('.').next().unwrap_or(raw).to_ascii_lowercase();
+        matches!(
+            col.as_str(),
+            "trace_id"
+                | "span_id"
+                | "parent_span_id"
+                | "session_id"
+                | "conversation_id"
+                | "user_id"
+                | "agent_name"
+                | "agent_version"
+                | "generation_id"
+                | "rollout_group_id"
+                | "embodiment_id"
+                | "name"
+                | "operation_name"
+                | "kind"
+                | "provider"
+                | "model"
+                | "status"
+                | "status_message"
+                | "finish_reason"
+                | "tool_name"
+                | "mcp_method"
+                | "mcp_resource_uri"
+                | "experiment_id"
+                | "dataset_item_id"
+                | "start_ns"
+                | "end_ns"
+                | "duration_ns"
+                | "duration_ms"
+                | "input_tokens"
+                | "output_tokens"
+                | "total_tokens"
+                | "cost_usd"
+                | "step_index"
+                | "embedding"
+        )
+    };
+    if !rls_policies
+        .iter()
+        .all(|p| is_inline_core_col(&p.filter_column))
+    {
+        return true;
+    }
+    let expr_needs_hydration = |expr: &Expr| -> bool {
+        fn has_opaque(e: &Expr) -> bool {
+            match e {
+                Expr::Literal(_) => false,
+                Expr::Column(c) => c.ends_with(".*"),
+                Expr::Binary { left, right, .. } => has_opaque(left) || has_opaque(right),
+                Expr::UnaryNeg(inner)
+                | Expr::Not(inner)
+                | Expr::IsNull { expr: inner, .. }
+                | Expr::Cast { expr: inner, .. }
+                | Expr::InList { expr: inner, .. }
+                | Expr::NotInList { expr: inner, .. } => has_opaque(inner),
+                Expr::Between {
+                    expr, low, high, ..
+                } => has_opaque(expr) || has_opaque(low) || has_opaque(high),
+                Expr::Function { name, args } => {
+                    let up = name.to_ascii_uppercase();
+                    if matches!(
+                        up.as_str(),
+                        "SEARCH_TEXT" | "ANY_ATTR_CONTAINS" | "__WILDCARD_EXCEPT__"
+                    ) {
+                        return true;
+                    }
+                    args.iter().any(has_opaque)
+                }
+                Expr::Case {
+                    operand,
+                    branches,
+                    else_expr,
+                } => {
+                    operand.as_deref().is_some_and(has_opaque)
+                        || branches.iter().any(|(w, t)| has_opaque(w) || has_opaque(t))
+                        || else_expr.as_deref().is_some_and(has_opaque)
+                }
+                _ => true,
+            }
+        }
+        if has_opaque(expr) {
+            return true;
+        }
+        let mut cols = Vec::new();
+        collect_col_refs_deep_expr(expr, &mut cols);
+        cols.iter().any(|c| !is_inline_core_col(c))
+    };
+    if let Some(ref w) = stmt.where_clause
+        && expr_needs_hydration(w)
+    {
+        return true;
+    }
+    for p in &stmt.projections {
+        match p {
+            SelectItem::Wildcard => return true,
+            SelectItem::Expr { expr, .. } => {
+                if expr_needs_hydration(expr) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Out-of-line Track 3C Cost-Based Hybrid / Vector / BM25 Top-K Executor (`#[inline(never)]`).
@@ -130761,7 +131164,7 @@ fn try_execute_cbo_hybrid_search(
                 }
                 rows.sort_unstable();
                 rows.dedup();
-                let spans = seg.read_spans_at_rows(&rows)?;
+                let spans = seg.read_spans_at_rows_budgeted(&rows, qctx)?;
                 return Ok(spans
                     .into_iter()
                     .filter(|sp| cand_ids.contains(&(sp.trace_id, sp.span_id)))
@@ -130822,11 +131225,16 @@ fn try_execute_cbo_hybrid_search(
             }
             raw_live
         };
+        let hydrate_resolved = stmt_needs_span_merkle_hydration(stmt, rls_policies);
         let mut out: HashMap<(TraceId, SpanId), (Span, RowMap)> =
             HashMap::with_capacity(live_spans.len());
         for mut sp in live_spans {
             qctx.check()?;
-            let hydrated = crate::engine::hydrate_span_with_handle(&mut sp, &merkle_handle)?;
+            let hydrated = if hydrate_resolved {
+                crate::engine::hydrate_span_with_handle(&mut sp, &merkle_handle)?
+            } else {
+                0
+            };
             qctx.reserve_memory(hydrated)?;
             let row = span_to_row_with_exts(&sp, &span_exts);
             let row_bytes = estimate_rowmap_bytes(&row);
@@ -130939,10 +131347,12 @@ fn try_execute_cbo_hybrid_search(
                 }
             } else if ft_is_complete && has_ft && !lww_dedup && spec.bm25_column.is_none() {
                 if let Ok(idx_g) = indexes_arc.read() {
-                    bm25_hits =
-                        idx_g
-                            .fulltext
-                            .search_with_prefilter(bm25_q, leg_k, Some(&allowed_ids));
+                    bm25_hits = idx_g.fulltext.search_with_prefilter_budgeted(
+                        bm25_q,
+                        leg_k,
+                        Some(&allowed_ids),
+                        Some(qctx),
+                    )?;
                 }
             } else {
                 bm25_hits = read_linked_text_with_retry(db, &eval_lsm_snap, qctx, |snap| {
@@ -131309,10 +131719,12 @@ fn try_execute_cbo_hybrid_search(
         for attempt in 0..max_attempts {
             qctx.check()?;
             let bm25_raw: Vec<(TraceId, SpanId, f64)> = if let Some(ref bm25_q) = spec.bm25_query {
-                indexes_arc
+                let idx_g = indexes_arc
                     .read()
-                    .map(|g| g.fulltext.search_with_prefilter(bm25_q, m, None))
-                    .unwrap_or_default()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                idx_g
+                    .fulltext
+                    .search_with_prefilter_budgeted(bm25_q, m, None, Some(qctx))?
             } else {
                 Vec::new()
             };
