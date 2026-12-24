@@ -653,6 +653,47 @@ fn json_dotted_literal_key_vs_nested_path_flush_parity() {
         );
     }
 
+    // Level-2 vs level-3 determinism check on flushed segments:
+    // At apply level 2, prior-release behavior resolves `payload.http.status` via the nested
+    // sub-column without checking alternate dotted-literal key spellings; at level 3, the
+    // shredded fast path declines and falls back to exact dotted-literal evaluation.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        assert!(
+            db.custom_tables()
+                .resolve_json_subcol("t_dot", "payload", "http.status")
+                .is_some(),
+            "level-2 apply must keep prior-release shredded resolution for nested http.status"
+        );
+        let l2_lit = db
+            .query("SELECT count() FROM t_dot WHERE payload.http.status = 500")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&l2_lit[0][0]),
+            0,
+            "level-2 apply must preserve prior-release filter result for dotted literal key"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        assert!(
+            db.custom_tables()
+                .resolve_json_subcol("t_dot", "payload", "http.status")
+                .is_none(),
+            "level-3 apply must decline shredded subcol when dotted literal key exists"
+        );
+        let l3_lit = db
+            .query("SELECT count() FROM t_dot WHERE payload.http.status = 500")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&l3_lit[0][0]),
+            1,
+            "level-3 apply must match dotted literal key on flushed segments"
+        );
+    }
+
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -728,6 +769,56 @@ fn json_path_object_segment_not_treated_as_null_after_flush() {
         assert_eq!(
             null_grp_cnt, 1,
             "[{phase}] GROUP BY payload.args must only place row 3 in NULL group, got {gb:?}"
+        );
+    }
+
+    // Level-2 vs level-3 determinism check for write-side parent Bloom hashing and read-side
+    // promoted-child guarding: flush a 2-segment table under level 2 (no parent object hash in
+    // residual Bloom) and verify level 2 preserves prior-release count=1 while level 3 recovers
+    // count=2 via promoted-child fallback.
+    db.query("CREATE TABLE t_obj_l2 (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        db.query("INSERT INTO t_obj_l2 VALUES (1, '{\"args\":\"x\"}')")
+            .unwrap();
+        db.custom_tables().flush_table("t_obj_l2").unwrap();
+        db.query("INSERT INTO t_obj_l2 VALUES (2, '{\"args\":{\"q\":1}}'), (3, '{\"other\":9}')")
+            .unwrap();
+        db.custom_tables().flush_table("t_obj_l2").unwrap();
+
+        assert!(
+            db.custom_tables()
+                .resolve_json_subcol("t_obj_l2", "payload", "args")
+                .is_some(),
+            "level-2 apply must keep prior-release shredded resolution when flushed at level 2"
+        );
+        let l2_cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&l2_cnt[0][0]),
+            1,
+            "level-2 apply must preserve prior-release count(payload.args) on level-2 segments"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        assert!(
+            db.custom_tables()
+                .resolve_json_subcol("t_obj_l2", "payload", "args")
+                .is_none(),
+            "level-3 apply must detect promoted child args.q on pre-level-3 segments"
+        );
+        let l3_cnt = db
+            .query("SELECT count(payload.args) FROM t_obj_l2")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            row_i64(&l3_cnt[0][0]),
+            2,
+            "level-3 apply must count both scalar and object-valued args segments"
         );
     }
 

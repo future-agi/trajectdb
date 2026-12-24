@@ -7130,6 +7130,31 @@ impl FlatMultiIntStrCountMap {
     }
 
     #[inline]
+    fn estimated_bytes(est_entries: usize, est_arena_bytes: usize) -> usize {
+        let cap = (est_entries.saturating_mul(2)).max(16).next_power_of_two();
+        cap.saturating_mul(std::mem::size_of::<FlatMultiIntStrSlot>())
+            .saturating_add(est_arena_bytes)
+    }
+
+    #[inline]
+    fn try_with_capacity_mem(
+        est_entries: usize,
+        est_arena_bytes: usize,
+        n_ints: u8,
+        n_strs: u8,
+        mem: &CtAtomicMemGuard,
+    ) -> Result<Self> {
+        let est = Self::estimated_bytes(est_entries, est_arena_bytes);
+        mem.reserve(est)?;
+        let map = Self::with_capacity(est_entries, est_arena_bytes, n_ints, n_strs);
+        let actual = map.mem_bytes();
+        if actual > est {
+            mem.reserve(actual - est)?;
+        }
+        Ok(map)
+    }
+
+    #[inline]
     fn mem_bytes(&self) -> usize {
         self.slots
             .capacity()
@@ -92761,6 +92786,13 @@ fn timestamp_bytes_to_minute_ns(
             .div_euclid(NANOS_PER_MINUTE)
             .checked_mul(NANOS_PER_MINUTE);
     }
+    if !crate::cluster::apply_level::legacy_columnar_temporal_precision_active()
+        && let Some(ns) = parse_decimal_epoch_str_to_unix_ns_signed(trimmed)
+    {
+        return ns
+            .div_euclid(NANOS_PER_MINUTE)
+            .checked_mul(NANOS_PER_MINUTE);
+    }
     let ns = parse_timestamp_str_to_i64_ns(trimmed)?;
     ns.div_euclid(NANOS_PER_MINUTE)
         .checked_mul(NANOS_PER_MINUTE)
@@ -122130,22 +122162,27 @@ fn execute_multi_seg_shape_d_multi_int_str(
         );
     }
 
-    let shards: Vec<Mutex<FlatMultiIntStrCountMap>> = (0..MULTI_SEG_SHARDS)
-        .map(|_| Mutex::new(FlatMultiIntStrCountMap::with_capacity(2048, 32768, n_ints, n_strs)))
-        .collect();
     let multi_k5_mem = CtAtomicMemGuard::current();
     let multi_k5_mem_ref = &multi_k5_mem;
-    let shards_init_bytes: usize = shards
-        .iter()
-        .map(|m| m.lock().unwrap().mem_bytes())
-        .sum();
-    multi_k5_mem.reserve(shards_init_bytes)?;
+    let init_k5_maps = |mem: &CtAtomicMemGuard| -> Result<Vec<FlatMultiIntStrCountMap>> {
+        let per_map_est = FlatMultiIntStrCountMap::estimated_bytes(16, 0);
+        let batch_est = MULTI_SEG_SHARDS.saturating_mul(per_map_est);
+        mem.reserve(batch_est)?;
+        let maps: Vec<FlatMultiIntStrCountMap> = (0..MULTI_SEG_SHARDS)
+            .map(|_| FlatMultiIntStrCountMap::with_capacity(16, 0, n_ints, n_strs))
+            .collect();
+        let actual: usize = maps.iter().map(FlatMultiIntStrCountMap::mem_bytes).sum();
+        if actual > batch_est {
+            mem.reserve(actual - batch_est)?;
+        }
+        Ok(maps)
+    };
+    let mut shards: Option<Vec<Mutex<FlatMultiIntStrCountMap>>> = None;
     let pgm_skipped = AtomicU64::new(0);
     let fallback = AtomicBool::new(false);
     let next_seg = AtomicUsize::new(0);
     let (seg_workers, per_seg_workers) = multi_seg_worker_plan(active_segs);
 
-    let shards_ref = shards.as_slice();
     let pgm_ref = &pgm_skipped;
     let fb_ref = &fallback;
     let next_ref = &next_seg;
@@ -122325,6 +122362,11 @@ fn execute_multi_seg_shape_d_multi_int_str(
         }
 
         if !flat_tiles.is_empty() {
+            let shard_vec: Vec<Mutex<FlatMultiIntStrCountMap>> = init_k5_maps(multi_k5_mem_ref)?
+                .into_iter()
+                .map(Mutex::new)
+                .collect();
+            let shards_ref = shard_vec.as_slice();
             let workers = ct_worker_count()
                 .min(flat_tiles.len())
                 .min(flat_work_rows.div_ceil(4096).max(1))
@@ -122334,12 +122376,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
             let ft_ref = flat_tiles.as_slice();
             let next_ft_ref = &next_ft;
             let _ = run_ct_workers(workers, |wid| {
-                let mut local_maps: Vec<FlatMultiIntStrCountMap> = (0..MULTI_SEG_SHARDS)
-                    .map(|_| FlatMultiIntStrCountMap::with_capacity(128, 4096, n_ints, n_strs))
-                    .collect();
-                let init_bytes: usize =
-                    local_maps.iter().map(FlatMultiIntStrCountMap::mem_bytes).sum();
-                multi_k5_mem_ref.reserve(init_bytes)?;
+                let mut local_maps = init_k5_maps(multi_k5_mem_ref)?;
                 let mut mask_buf = Vec::new();
                 let mut sel_buf = Vec::new();
                 let mut scratch0 = Vec::new();
@@ -122647,6 +122684,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
                 Ok(())
             })?;
             multi_k5_mem.check()?;
+            shards = Some(shard_vec);
         }
     } else {
     if let Some(res) = try_execute_multi_seg_shape_d_dict_codes(
@@ -122666,15 +122704,13 @@ fn execute_multi_seg_shape_d_multi_int_str(
         note_ct_sota_fast_path_hit();
             return Ok(Some(res));
     }
+    let shard_vec: Vec<Mutex<FlatMultiIntStrCountMap>> = init_k5_maps(multi_k5_mem_ref)?
+        .into_iter()
+        .map(Mutex::new)
+        .collect();
+    let shards_ref = shard_vec.as_slice();
     let _ = run_ct_workers(seg_workers, |wid| {
-        let mut worker_local_maps: Vec<FlatMultiIntStrCountMap> = (0..MULTI_SEG_SHARDS)
-            .map(|_| FlatMultiIntStrCountMap::with_capacity(128, 4096, n_ints, n_strs))
-            .collect();
-        let w_init_bytes: usize = worker_local_maps
-            .iter()
-            .map(FlatMultiIntStrCountMap::mem_bytes)
-            .sum();
-        multi_k5_mem_ref.reserve(w_init_bytes)?;
+        let mut worker_local_maps = init_k5_maps(multi_k5_mem_ref)?;
         let mut local_sk = 0u64;
         loop {
             if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
@@ -123083,14 +123119,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
 
             if tile_workers >= 2 {
                 let _ = run_ct_workers(tile_workers, |tw_id| {
-                    let mut t_maps: Vec<FlatMultiIntStrCountMap> = (0..MULTI_SEG_SHARDS)
-                        .map(|_| {
-                            FlatMultiIntStrCountMap::with_capacity(256, 8192, n_ints, n_strs)
-                        })
-                        .collect();
-                    let t_init_bytes: usize =
-                        t_maps.iter().map(FlatMultiIntStrCountMap::mem_bytes).sum();
-                    multi_k5_mem_ref.reserve(t_init_bytes)?;
+                    let mut t_maps = init_k5_maps(multi_k5_mem_ref)?;
                     scan_shape_d(&mut t_maps)?;
                     if fb_ref.load(AtomicOrdering::Relaxed) || multi_k5_mem_ref.is_failed() {
                         return multi_k5_mem_ref.check();
@@ -123149,12 +123178,16 @@ fn execute_multi_seg_shape_d_multi_int_str(
         Ok(())
     })?;
     multi_k5_mem.check()?;
+    shards = Some(shard_vec);
     }
 
     if fallback.load(AtomicOrdering::Relaxed) {
         return Ok(None);
     }
 
+    let Some(shards) = shards else {
+        return Ok(Some((Vec::new(), pgm_skipped.load(AtomicOrdering::Relaxed))));
+    };
     let merged_maps: Vec<FlatMultiIntStrCountMap> =
         shards.into_iter().map(|m| m.into_inner().unwrap()).collect();
     if !multi_int_str_uses_bounded_topk(top_k, key_order) {

@@ -876,8 +876,11 @@ fn extract_ast_obj_shredded(
             }
             // Record the parent object path in the residual Bloom filter even when every child
             // field promotes cleanly, so COUNT / GROUP BY / IS NOT NULL targeting `p_str` never
-            // treats an object-valued segment as all-NULL.
-            res_bloom.insert_hash(cur_hash);
+            // treats an object-valued segment as all-NULL. Gated at apply level 3 so level-2
+            // replicated apply preserves prior-release Bloom contents bit-for-bit.
+            if !crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active() {
+                res_bloom.insert_hash(cur_hash);
+            }
             let child_res = extract_ast_obj_shredded(
                 child,
                 prefix,
@@ -1850,7 +1853,11 @@ fn shred_ndjson_obj_streaming(
                 };
                 // Record the parent object path in the residual Bloom filter even when every
                 // nested child promotes cleanly so queries on the parent path never read NULL.
-                res_bloom.insert_hash(child_hash);
+                // Gated at apply level 3 so level-2 replicated apply preserves prior-release
+                // Bloom contents bit-for-bit.
+                if !crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active() {
+                    res_bloom.insert_hash(child_hash);
+                }
                 let saved_out = res_out.len();
                 if wrote_any {
                     res_out.push(b',');
@@ -2614,7 +2621,13 @@ impl CustomTableStore {
             }
         }
 
-        let alt_spellings = alternate_dotted_jshred_spellings(escaped_path)?;
+        let legacy_jshred =
+            crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active();
+        let alt_spellings = if legacy_jshred {
+            Vec::new()
+        } else {
+            alternate_dotted_jshred_spellings(escaped_path)?
+        };
         let mut unified_type: Option<CustomColType> = None;
         let mut any_non_empty = false;
         let mut all_non_null = true;
@@ -2624,7 +2637,9 @@ impl CustomTableStore {
                 continue;
             }
             any_non_empty = true;
-            if seg_has_jshred_alt_spelling(seg, parent_def.col_id, &alt_spellings) {
+            if !legacy_jshred
+                && seg_has_jshred_alt_spelling(seg, parent_def.col_id, &alt_spellings)
+            {
                 return None;
             }
             if let Some(meta) = seg.json_subcols.get(&lookup_key) {
@@ -2650,7 +2665,9 @@ impl CustomTableStore {
                 // all-NULL if this segment was shredded with a residual Bloom proving 0 residual
                 // occurrences of `escaped_path` AND no promoted child sub-column sits under
                 // `escaped_path.` (covers pre-existing segments written before parent hashing).
-                if seg_has_jshred_promoted_child(seg, parent_def.col_id, escaped_path) {
+                if !legacy_jshred
+                    && seg_has_jshred_promoted_child(seg, parent_def.col_id, escaped_path)
+                {
                     return None;
                 }
                 let bloom = seg.json_residual_blooms.get(&parent_def.col_id)?;
@@ -2759,7 +2776,13 @@ pub(super) fn resolve_fast_agg_schema_and_cols(
                     }
                 }
             }
-            let alt_spellings = alternate_dotted_jshred_spellings(escaped_path)?;
+            let legacy_jshred =
+                crate::cluster::apply_level::legacy_json_shred_alt_spelling_and_obj_active();
+            let alt_spellings = if legacy_jshred {
+                Vec::new()
+            } else {
+                alternate_dotted_jshred_spellings(escaped_path)?
+            };
             let lookup_key = (parent_def.col_id, escaped_path.to_string());
             let mut unified_type: Option<CustomColType> = None;
             let mut unified_sub_id: Option<u32> = None;
@@ -2767,7 +2790,9 @@ pub(super) fn resolve_fast_agg_schema_and_cols(
                 if seg.row_count == 0 {
                     continue;
                 }
-                if seg_has_jshred_alt_spelling(seg, parent_def.col_id, &alt_spellings) {
+                if !legacy_jshred
+                    && seg_has_jshred_alt_spelling(seg, parent_def.col_id, &alt_spellings)
+                {
                     return None;
                 }
                 if let Some(meta) = seg.json_subcols.get(&lookup_key) {
@@ -2789,7 +2814,9 @@ pub(super) fn resolve_fast_agg_schema_and_cols(
                         unified_sub_id = Some(meta.sub_col_id);
                     }
                 } else {
-                    if seg_has_jshred_promoted_child(seg, parent_def.col_id, escaped_path) {
+                    if !legacy_jshred
+                        && seg_has_jshred_promoted_child(seg, parent_def.col_id, escaped_path)
+                    {
                         return None;
                     }
                     let bloom = seg.json_residual_blooms.get(&parent_def.col_id)?;

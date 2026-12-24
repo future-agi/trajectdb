@@ -59144,7 +59144,7 @@ mod tests {
         assert!(leader_init.status().unwrap().active_features.is_empty());
         drop(leader_init);
 
-        // 2. Reopen the leader with `preserve_downgrade = true` after adoption: adopted level
+        // 2. Reopen the leader with `preserve_downgrade = true` after level-2 adoption: level 2
         // remains durable while `non_finite_float_v1` cannot activate.
         let leader = {
             let mut cfg = ShardRaftConfig::new(
@@ -59285,7 +59285,7 @@ mod tests {
             assert_eq!(
                 chunk_json.get(APPLY_LEVEL_LOG_KEY).and_then(JsonValue::as_u64),
                 Some(u64::from(APPLY_LEVEL_MAX)),
-                "stream chunk {seq} must carry adopted apply_level"
+                "stream chunk {seq} must carry apply_level={APPLY_LEVEL_MAX}"
             );
             assert!(
                 chunk_json
@@ -59944,8 +59944,8 @@ mod tests {
         assert_eq!(leader_init.apply_level(), APPLY_LEVEL_MAX);
         drop(leader_init);
 
-        // 2. Reopen leader with preserve_downgrade=true so `non_finite_float_v1`
-        // stays inactive while adopted apply_level persists.
+        // 2. Reopen leader at level 2 with preserve_downgrade=true so `non_finite_float_v1`
+        // stays inactive while apply_level == 2.
         let leader = {
             let mut cfg = ShardRaftConfig::new(
                 0,
@@ -63358,7 +63358,10 @@ mod tests {
         //    source table does not exist must return PermissionDenied (403) to a non-owner rather
         //    than leaking the missing source table name via NotFound (404).
         assert!(group.maybe_propose_apply_level_adoption().unwrap());
-        assert_eq!(group.apply_level(), crate::cluster::apply_level::APPLY_LEVEL_MAX);
+        assert_eq!(
+            group.apply_level(),
+            crate::cluster::apply_level::APPLY_LEVEL_MAX
+        );
 
         group.db.query("CREATE ROLE owner_role").unwrap();
         group.db.query("GRANT ALL ON * TO owner_role").unwrap();

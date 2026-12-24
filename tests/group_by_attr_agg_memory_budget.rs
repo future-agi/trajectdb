@@ -665,9 +665,11 @@ fn custom_table_multi_segment_dict_str_k5_enforces_query_memory_budget() {
     db.query(
         "CREATE TABLE gb_mem_ms (\
             k1 Int64, \
+            k_low Int64, \
             ts DateTime, \
             s1 LowCardinality(String), \
-            s2 LowCardinality(String)\
+            s2 LowCardinality(String), \
+            s3 LowCardinality(String)\
         ) ENGINE = MergeTree ORDER BY k1",
     )
     .unwrap();
@@ -677,15 +679,19 @@ fn custom_table_multi_segment_dict_str_k5_enforces_query_memory_budget() {
     let pad = "y".repeat(180);
     for seg in 0..SEGS {
         let mut k1_vals = Vec::with_capacity(ROWS_PER_SEG);
+        let mut k_low_vals = Vec::with_capacity(ROWS_PER_SEG);
         let mut ts_vals = Vec::with_capacity(ROWS_PER_SEG);
         let mut s1_vals = Vec::with_capacity(ROWS_PER_SEG);
         let mut s2_vals = Vec::with_capacity(ROWS_PER_SEG);
+        let mut s3_vals = Vec::with_capacity(ROWS_PER_SEG);
         for i in 0..ROWS_PER_SEG {
             let gid = seg * ROWS_PER_SEG + i;
             k1_vals.push((gid % 1024) as i64);
+            k_low_vals.push((gid % 4) as i64);
             ts_vals.push(1_704_067_200 + (gid as i64 % 5) * 60);
             s1_vals.push(format!("s1_{gid:08}_{pad}"));
             s2_vals.push(format!("s2_{:04}", gid % 16));
+            s3_vals.push(format!("s3_{:02}", gid % 4));
         }
         db.custom_tables()
             .ingest_columnar_segment_no_wal(
@@ -696,6 +702,13 @@ fn custom_table_multi_segment_dict_str_k5_enforces_query_memory_budget() {
                         "k1".to_string(),
                         trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
                             values: k1_vals,
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "k_low".to_string(),
+                        trajectdb::storage::custom_tables::BulkColumnInput::Int64 {
+                            values: k_low_vals,
                             null_bm: None,
                         },
                     ),
@@ -720,16 +733,47 @@ fn custom_table_multi_segment_dict_str_k5_enforces_query_memory_budget() {
                             null_bm: None,
                         },
                     ),
+                    (
+                        "s3".to_string(),
+                        trajectdb::storage::custom_tables::BulkColumnInput::Str {
+                            values: s3_vals,
+                            null_bm: None,
+                        },
+                    ),
                 ],
             )
             .unwrap();
     }
 
-    // Positive control: low-cardinality multi-segment GROUP BY succeeds under 2 MiB budget.
+    // Positive control 1: low-cardinality multi-segment GROUP BY succeeds under 2 MiB budget.
     let ctrl = db
         .query("SELECT toStartOfMinute(ts), s2, count() FROM gb_mem_ms GROUP BY toStartOfMinute(ts), s2")
         .expect("low-cardinality multi-segment GROUP BY control must succeed");
     assert!(!ctrl.rows.is_empty());
+
+    // Positive control 2: low-cardinality 2-Int + 2-Str multi-segment K5 GROUP BY hits the
+    // exact `execute_multi_seg_shape_d_multi_int_str` path and must SUCCEED under the 2 MiB
+    // budget, proving high-cardinality K5 below fails inside map growth/merge rather than on
+    // eager shard initialization!
+    let ctrl_k5_2int_2str = db
+        .query(
+            "SELECT k_low, EXTRACT(MINUTE FROM ts), s2, s3, count() FROM gb_mem_ms \
+             GROUP BY k_low, EXTRACT(MINUTE FROM ts), s2, s3 ORDER BY count() DESC LIMIT 10",
+        )
+        .expect("low-cardinality 2-Int + 2-Str multi-segment K5 must succeed under 2 MiB budget");
+    assert_eq!(ctrl_k5_2int_2str.rows.len(), 10);
+    let total_low_rows: i64 = db
+        .query(
+            "SELECT sum(c) FROM (\
+                SELECT k_low, EXTRACT(MINUTE FROM ts), s2, s3, count() AS c FROM gb_mem_ms \
+                GROUP BY k_low, EXTRACT(MINUTE FROM ts), s2, s3\
+            )",
+        )
+        .expect("low-cardinality 2-Int + 2-Str multi-segment K5 full count must succeed")
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(total_low_rows, (SEGS * ROWS_PER_SEG) as i64);
 
     // Multi-segment K5 with 2 Ints (including EXTRACT(MINUTE FROM ts)) + 2 DictStrs hits
     // `execute_multi_seg_shape_d_multi_int_str` (FlatMultiIntStrCountMap + shard merges) directly!
