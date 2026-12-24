@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.png" alt="TrajectDB — Single-binary Rust database powered by ATQL (Agent Trajectory Query Language)" width="100%" />
-
-<br/>
+# TrajectDB
 
 **English** · [简体中文](i18n/README.zh-CN.md) · [日本語](i18n/README.ja.md) · [한국어](i18n/README.ko.md) · [Español](i18n/README.es.md) · [Français](i18n/README.fr.md) · [Deutsch](i18n/README.de.md) · [Português](i18n/README.pt-BR.md) · [हिन्दी](i18n/README.hi.md)
 
@@ -177,16 +175,12 @@ trajectdb verify-backup --backup "$work/backup"
 
 ## Benchmarks
 
-<div align="center">
-<img src="docs/assets/benchmark-comparison.png" alt="TrajectDB benchmark comparison across storage footprint, latency, and cloud cost" width="100%" />
-</div>
-
 ### Single-Node ARM64 Suite Summary (`c4a-standard-16`, `query_cache = OFF`)
 
 | Benchmark | Scale | TrajectDB Result | Comparator & Notes |
 | :--- | ---: | :--- | :--- |
 | **[SearchBench 1B](benchmarks/searchbench/gcp_1b_gcs_v3_c4a_standard_16.json)** ([scorecard](benchmarks/searchbench/SCORECARD_1B_GCP_V3_FINAL.md)) | `1B` logs | **`68.24 ms` cold / `40.34 ms` hot** geomean (`57` shared queries) | Cold excludes `344.3 ms` median metadata mount; published AWS Datadog BYOC `515.2 ms` / `344.4 ms`; `NO_ORACLE` |
-| **[ClickBench 100M](benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` rows | **`4.206 s` hot** · `43.43 s` cold sum | Faster on `34 / 43` hot and `36 / 43` cold vs same-VM DuckDB 2.0.1 (`parity UNVERIFIED`) |
+| **[ClickBench 100M](benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` rows | **`4.206 s` hot** · `43.43 s` cold sum | Faster on `34 / 43` hot and `36 / 43` cold vs same-VM DuckDB 2.0.1 (`parity UNVERIFIED`); includes Q28 from a build whose URL-host fast path keyed on the benchmark regex — see the `43 / 43` PASS `n2d-standard-32` row (`6,063.107 ms` hot) below |
 | **[JSONBench 100M](benchmarks/jsonbench/gcp_100m_c4a_standard_16.json)** | `100M` JSON docs | **`0.716 s` hot** · **`5.25 s` cold** sum | Faster than both same-VM DuckDB 2.0.1 setups on `5 / 5` queries hot and cold |
 | **[TPC-H SF10 (derived)](benchmarks/tpch/runs/2026-12-15-c4a/README.md)** | `86.6M` rows (`22Q`) | **`~0.80 s` hot** · **`~15.65 s` cold** · `2.01 GiB` | `21 / 22` hot and `21 / 22` cold wins vs same-VM DuckDB 2.0.1 (3 repeats, all `22` match); `16 / 22` hot and `7` to `8` of `22` cold under the fair protocol; not comparable to published TPC-H results ([deviations](docs/benchmarks/tpch.md#deviations)) |
 | **[VectorDBBench Cohere 1M](benchmarks/ann/SCORECARD_COHERE_1M_GCP.md)** | `1,000,000 × 768d` | **`9,738 QPS @ 0.958 Recall@10`** | Embedded `.tivf` index throughput (TrajectDB-only; SQL path not used) |

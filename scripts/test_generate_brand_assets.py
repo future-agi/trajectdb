@@ -46,15 +46,9 @@ import generate_brand_assets as gba  # noqa: E402
 CHART_PNGS = ("docs/assets/hero-banner.png", "docs/assets/benchmark-comparison.png")
 ARCHITECTURE_PNG = "docs/assets/why-trajectdb-architecture.png"
 # Images committed before the generator recorded, inside the PNG, which report its figures
-# come from. They stay as they are until they are regenerated (the architecture diagram needs no report: `--skip-bench-charts`)
-# or no longer embedded in README.md. Each is pinned by the sha256 of its committed bytes, so it
-# cannot change, or be replaced by another image that records no source, without this test
-# failing. Remove an entry when its file is regenerated. None means not pinned yet, which fails.
-LEGACY_PNG_SHA256 = {
-    "docs/assets/hero-banner.png": "dc23183f931dc9c071b5b4e7f93b789f47f8f9c7807da31e6f96fe4c3e75b34e",
-    "docs/assets/benchmark-comparison.png": "c3ee492ca813d95db61b4fe77535af70bbe32d8333721acbd357318aa1aec8a2",
-    ARCHITECTURE_PNG: "f4a94ac91c18f17e98052d3f270c957e9568447d5b067ddd4eda0a91bed77995",
-}
+# come from. All legacy Dec-14 PNGs have been regenerated with provenance/illustrative tEXt
+# metadata or withdrawn and removed, so this map stays empty.
+LEGACY_PNG_SHA256: dict[str, str] = {}
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
@@ -364,10 +358,24 @@ class ChartProvenanceTests(unittest.TestCase):
 
     def test_chart_pngs_name_a_committed_report_with_their_hash(self):
         # Every chart regenerated from a report names it, and the hash must match the committed
-        # bytes. A chart without that chunk must be a pinned legacy image, byte for byte.
+        # bytes. A chart without that chunk must be a pinned legacy image, byte for byte. When a
+        # chart PNG has been withdrawn and removed, it must have no legacy pin and must not be
+        # embedded in README.md or any i18n/README.*.md translation.
+        readmes = [ROOT / "README.md", *sorted((ROOT / "i18n").glob("README.*.md"))]
         for rel in CHART_PNGS:
             with self.subTest(png=rel):
-                data = (ROOT / rel).read_bytes()
+                target_path = ROOT / rel
+                if not target_path.exists():
+                    self.assertNotIn(rel, LEGACY_PNG_SHA256, f"{rel} is gone: remove its legacy pin")
+                    fname = target_path.name
+                    for readme in readmes:
+                        self.assertNotIn(
+                            fname,
+                            readme.read_text(encoding="utf-8"),
+                            f"{readme.relative_to(ROOT)} still references removed chart {rel}",
+                        )
+                    continue
+                data = target_path.read_bytes()
                 chunks = png_text_chunks(data)
                 if gba.PNG_ARTIFACT_SHA256_KEY not in chunks:
                     self.assertNotIn(gba.PNG_ARTIFACT_PATH_KEY, chunks)
