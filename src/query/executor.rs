@@ -44974,7 +44974,14 @@ fn execute_select_leaf_inner(
                     r.insert("episode_id".into(), JsonValue::String(f.episode_id));
                     r.insert("trace_id".into(), JsonValue::String(f.trace_id.to_hex()));
                     r.insert("step_index".into(), JsonValue::Int(f.step_index as i64));
-                    r.insert("control_hz".into(), JsonValue::Float(f.control_hz as f64));
+                    r.insert(
+                        "control_hz".into(),
+                        if f.control_hz.is_finite() {
+                            JsonValue::Float(f.control_hz as f64)
+                        } else {
+                            JsonValue::Null
+                        },
+                    );
                     r.insert("vla_latency_ms".into(), JsonValue::Float(f.vla_latency_ms));
                     r.insert("safety_interlock".into(), JsonValue::Bool(f.safety_interlock_triggered));
                     r.insert("battery_pct".into(), JsonValue::Float(f.battery_pct as f64));

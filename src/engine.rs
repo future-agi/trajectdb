@@ -7072,8 +7072,8 @@ impl TrajectDb {
                     eval_lsm.put_memory(&m)?;
                 }
                 WalRecordType::SensorFrame => {
-                    let (f, nan_positional) = SensorFrame::decode_bin_with_marker(&entry.payload)?;
-                    eval_lsm.put_sensor_frame_with_marker(&f, nan_positional)?;
+                    let (f, mode) = SensorFrame::decode_bin_with_marker(&entry.payload)?;
+                    eval_lsm.put_sensor_frame_with_marker(&f, mode)?;
                 }
                 WalRecordType::PlanGraph => {
                     let p = PlanGraph::decode_bin(&entry.payload)?;
@@ -30134,11 +30134,9 @@ impl TrajectDb {
                     }
                 }
                 WalRecordType::SensorFrame => {
-                    if let Ok((f, nan_positional)) =
-                        SensorFrame::decode_bin_with_marker(&entry.payload)
-                    {
+                    if let Ok((f, mode)) = SensorFrame::decode_bin_with_marker(&entry.payload) {
                         db.wal.append(WalRecordType::SensorFrame, &entry.payload)?;
-                        db.eval_lsm.put_sensor_frame_with_marker(&f, nan_positional)?;
+                        db.eval_lsm.put_sensor_frame_with_marker(&f, mode)?;
                         if db.merkle.needs_reference_tracking() {
                             for hash in f.modal_blob_refs.values() {
                                 db.merkle.reference_payload(hash);

@@ -6317,13 +6317,13 @@ impl EvalLsmStore {
     pub(crate) fn put_sensor_frame_with_marker(
         &mut self,
         frame: &SensorFrame,
-        nan_positional: bool,
+        mode: crate::robotics::SensorFrameCodecMode,
     ) -> Result<()> {
         self.put_raw(
             LsmNamespace::SensorFrame,
             &frame.lsm_key(),
             frame.timestamp_ns,
-            frame.encode_bin_with_marker(nan_positional),
+            frame.encode_bin_with_marker(mode),
         )
     }
 

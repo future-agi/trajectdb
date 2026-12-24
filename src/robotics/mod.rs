@@ -57,7 +57,36 @@ fn f64_to_json(v: f64) -> JsonValue {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SensorFrameCodecMode {
+    pub nan_positional: bool,
+    pub optional_pose_hz: bool,
+}
+
+impl SensorFrameCodecMode {
+    pub(crate) fn current() -> Self {
+        Self {
+            nan_positional: !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_SENSOR_FRAME_NULL_ALIGNMENT,
+            ),
+            optional_pose_hz: !crate::cluster::apply_level::legacy_optional_sensor_frame_pose_hz_active(),
+        }
+    }
+}
+
 impl SensorFrame {
+    /// Returns `Some(control_hz)` when a finite control rate was recorded, or `None` when absent.
+    #[inline]
+    pub fn control_hz_opt(&self) -> Option<f32> {
+        self.control_hz.is_finite().then_some(self.control_hz)
+    }
+
+    /// Returns `true` when at least one `ee_pose` component is finite (not an absent sentinel).
+    #[inline]
+    pub fn has_ee_pose(&self) -> bool {
+        self.ee_pose.iter().any(|v| v.is_finite())
+    }
+
     pub fn lsm_key(&self) -> String {
         format!(
             "{}:{}:{:08}:{}",
@@ -73,7 +102,9 @@ impl SensorFrame {
         m.insert("trace_id".into(), JsonValue::String(self.trace_id.to_hex()));
         m.insert("step_index".into(), JsonValue::Int(self.step_index as i64));
         m.insert("timestamp_ns".into(), JsonValue::Int(self.timestamp_ns as i64));
-        m.insert("control_hz".into(), JsonValue::Float(self.control_hz as f64));
+        if let Some(hz) = self.control_hz_opt() {
+            m.insert("control_hz".into(), JsonValue::Float(hz as f64));
+        }
         m.insert(
             "joint_positions".into(),
             JsonValue::Array(self.joint_positions.iter().map(|&f| f32_to_json(f)).collect()),
@@ -86,10 +117,12 @@ impl SensorFrame {
             "joint_torques".into(),
             JsonValue::Array(self.joint_torques.iter().map(|&f| f32_to_json(f)).collect()),
         );
-        m.insert(
-            "ee_pose".into(),
-            JsonValue::Array(self.ee_pose.iter().map(|&f| f64_to_json(f)).collect()),
-        );
+        if self.has_ee_pose() {
+            m.insert(
+                "ee_pose".into(),
+                JsonValue::Array(self.ee_pose.iter().map(|&f| f64_to_json(f)).collect()),
+            );
+        }
         m.insert(
             "action_chunk".into(),
             JsonValue::Array(self.action_chunk.iter().map(|&f| f32_to_json(f)).collect()),
@@ -119,13 +152,12 @@ impl SensorFrame {
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self> {
-        let strict_positional = !crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_SENSOR_FRAME_NULL_ALIGNMENT,
-        );
-        Self::from_json_with_mode(v, strict_positional)
+        Self::from_json_with_mode(v, SensorFrameCodecMode::current())
     }
 
-    fn from_json_with_mode(v: &JsonValue, strict_positional: bool) -> Result<Self> {
+    fn from_json_with_mode(v: &JsonValue, mode: SensorFrameCodecMode) -> Result<Self> {
+        let strict_positional = mode.nan_positional;
+        let optional_pose_hz = mode.optional_pose_hz;
         let now = now_unix_nanos();
         let trace_id = match v.get("trace_id").and_then(|x| x.as_str()) {
             Some(s) if !s.is_empty() => TraceId::parse_flexible(s)?,
@@ -185,7 +217,11 @@ impl SensorFrame {
                 ))),
             }
         };
-        let mut ee_pose = [0.0f64; 7];
+        let mut ee_pose = if optional_pose_hz {
+            [f64::NAN; 7]
+        } else {
+            [0.0f64; 7]
+        };
         if !strict_positional {
             if let Some(arr) = v.get("ee_pose").and_then(|x| x.as_array()) {
                 for (i, e) in arr.iter().take(7).enumerate() {
@@ -196,7 +232,14 @@ impl SensorFrame {
             match v.get("ee_pose") {
                 None | Some(JsonValue::Null) => {}
                 Some(JsonValue::Array(arr)) => {
-                    if arr.len() > 7 {
+                    if optional_pose_hz {
+                        if arr.len() != 7 {
+                            return Err(DbError::InvalidArgument(format!(
+                                "sensor frame 'ee_pose' expected 7 elements [x,y,z,qx,qy,qz,qw], got {}",
+                                arr.len()
+                            )));
+                        }
+                    } else if arr.len() > 7 {
                         return Err(DbError::InvalidArgument(format!(
                             "sensor frame 'ee_pose' expected at most 7 elements, got {}",
                             arr.len()
@@ -214,6 +257,36 @@ impl SensorFrame {
                 }
             }
         }
+        let control_hz = if optional_pose_hz {
+            match v.get("control_hz") {
+                None | Some(JsonValue::Null) => f32::NAN,
+                Some(JsonValue::Float(f)) if f.is_finite() => {
+                    let fv = *f as f32;
+                    if !fv.is_finite() {
+                        return Err(DbError::InvalidArgument(
+                            "sensor frame 'control_hz' must be a finite number or null".into(),
+                        ));
+                    }
+                    fv
+                }
+                Some(JsonValue::Int(n)) => {
+                    let fv = *n as f32;
+                    if !fv.is_finite() {
+                        return Err(DbError::InvalidArgument(
+                            "sensor frame 'control_hz' must be a finite number or null".into(),
+                        ));
+                    }
+                    fv
+                }
+                Some(_) => {
+                    return Err(DbError::InvalidArgument(
+                        "sensor frame 'control_hz' must be a finite number or null".into(),
+                    ));
+                }
+            }
+        } else {
+            v.get("control_hz").and_then(|x| x.as_f64()).unwrap_or(50.0) as f32
+        };
         let mut modal_blob_refs = BTreeMap::new();
         if let Some(obj) = v.get("modal_blob_refs").and_then(|x| x.as_object()) {
             for (k, val) in obj {
@@ -234,7 +307,7 @@ impl SensorFrame {
             trace_id,
             step_index: v.get("step_index").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
             timestamp_ns: v.get("timestamp_ns").and_then(|x| x.as_u64()).unwrap_or(now),
-            control_hz: v.get("control_hz").and_then(|x| x.as_f64()).unwrap_or(50.0) as f32,
+            control_hz,
             joint_positions: parse_f32_vec("joint_positions")?,
             joint_velocities: parse_f32_vec("joint_velocities")?,
             joint_torques: parse_f32_vec("joint_torques")?,
@@ -260,22 +333,24 @@ impl SensorFrame {
     }
 
     pub fn encode_bin(&self) -> Vec<u8> {
-        let strict_positional = !crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_SENSOR_FRAME_NULL_ALIGNMENT,
-        );
-        self.encode_bin_with_marker(strict_positional)
+        self.encode_bin_with_marker(SensorFrameCodecMode::current())
     }
 
-    /// Encode this frame for WAL/EvalLSM storage, attaching `"nan_positional": true` only when
-    /// `nan_positional` is set (direct writes and Multi-Raft level >= 2). Unmarked records
-    /// written at level 1 or by earlier releases decode with legacy drop-and-shift semantics so
-    /// WAL replay, follower WAL apply, and reads match earlier releases identically.
-    pub(crate) fn encode_bin_with_marker(&self, nan_positional: bool) -> Vec<u8> {
+    /// Encode this frame for WAL/EvalLSM storage, attaching `"nan_positional": true` at level >= 2
+    /// and `"optional_pose_hz": true` at level >= 3. Pre-upgrade and lower-level records without
+    /// those markers decode under their original semantics across WAL replay and reopen.
+    pub(crate) fn encode_bin_with_marker(&self, mode: SensorFrameCodecMode) -> Vec<u8> {
         let mut v = self.to_json();
-        if nan_positional
-            && let JsonValue::Object(ref mut m) = v
-        {
-            m.insert("nan_positional".into(), JsonValue::Bool(true));
+        if let JsonValue::Object(ref mut m) = v {
+            if mode.nan_positional {
+                m.insert("nan_positional".into(), JsonValue::Bool(true));
+                if !mode.optional_pose_hz && !self.has_ee_pose() {
+                    m.insert("ee_pose".into(), JsonValue::Array(vec![JsonValue::Null; 7]));
+                }
+            }
+            if mode.optional_pose_hz {
+                m.insert("optional_pose_hz".into(), JsonValue::Bool(true));
+            }
         }
         v.to_canonical_string().into_bytes()
     }
@@ -284,15 +359,21 @@ impl SensorFrame {
         Self::decode_bin_with_marker(data).map(|(frame, _)| frame)
     }
 
-    pub(crate) fn decode_bin_with_marker(data: &[u8]) -> Result<(Self, bool)> {
+    pub(crate) fn decode_bin_with_marker(data: &[u8]) -> Result<(Self, SensorFrameCodecMode)> {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
         let v = json::parse(s)?;
-        let nan_positional = v
-            .get("nan_positional")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let frame = Self::from_json_with_mode(&v, nan_positional)?;
-        Ok((frame, nan_positional))
+        let mode = SensorFrameCodecMode {
+            nan_positional: v
+                .get("nan_positional")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            optional_pose_hz: v
+                .get("optional_pose_hz")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+        };
+        let frame = Self::from_json_with_mode(&v, mode)?;
+        Ok((frame, mode))
     }
 }
 
@@ -419,7 +500,9 @@ pub fn export_lerobot_episode(episode_id: &str, frames: &[SensorFrame]) -> JsonV
     m.insert("length".into(), JsonValue::Int(sorted.len() as i64));
     if let Some(first) = sorted.first() {
         m.insert("embodiment_id".into(), JsonValue::String(first.embodiment_id.clone()));
-        m.insert("fps".into(), JsonValue::Float(first.control_hz as f64));
+        if let Some(hz) = sorted.iter().find_map(SensorFrame::control_hz_opt) {
+            m.insert("fps".into(), JsonValue::Float(hz as f64));
+        }
         m.insert("task".into(), JsonValue::String(first.task_instruction.clone()));
     }
     let steps: Vec<JsonValue> = sorted
@@ -436,10 +519,12 @@ pub fn export_lerobot_episode(episode_id: &str, frames: &[SensorFrame]) -> JsonV
                 "observation.state".into(),
                 JsonValue::Array(f.joint_positions.iter().map(|&x| f32_to_json(x)).collect()),
             );
-            sm.insert(
-                "observation.ee_pose".into(),
-                JsonValue::Array(f.ee_pose.iter().map(|&x| f64_to_json(x)).collect()),
-            );
+            if f.has_ee_pose() {
+                sm.insert(
+                    "observation.ee_pose".into(),
+                    JsonValue::Array(f.ee_pose.iter().map(|&x| f64_to_json(x)).collect()),
+                );
+            }
             sm.insert(
                 "action".into(),
                 JsonValue::Array(f.action_chunk.iter().map(|&x| f32_to_json(x)).collect()),
