@@ -1003,15 +1003,26 @@
   async function refreshCatalog() {
     try {
       // 1. Databases
+      let dbListLoaded = false;
       try {
         const dbs = await runQueryRaw('SELECT name FROM system.databases ORDER BY name', 'default');
         const list = (dbs.rows || []).map((r) => String(r[0])).filter(Boolean);
-        state.databases = list.length ? list : ['default'];
+        if (list.length) {
+          state.databases = list;
+          dbListLoaded = true;
+        }
       } catch {
-        state.databases = ['default'];
+        // Keep previous state.databases and state.activeDb on transient failure.
       }
-      if (!state.databases.includes(state.activeDb)) state.activeDb = state.databases[0] || 'default';
-      $('db-select').innerHTML = state.databases.map((d) =>
+      if (dbListLoaded && !state.databases.includes(state.activeDb)) {
+        const prevDb = state.activeDb;
+        state.activeDb = state.databases[0] || 'default';
+        toast(`Database "${prevDb}" is no longer available; switched to "${state.activeDb}"`, 'warn');
+      }
+      const dbOptions = state.databases.includes(state.activeDb)
+        ? state.databases
+        : [state.activeDb, ...state.databases];
+      $('db-select').innerHTML = dbOptions.map((d) =>
         `<option value="${esc(d)}" ${d === state.activeDb ? 'selected' : ''}>${esc(d)}</option>`
       ).join('');
 
