@@ -801,6 +801,11 @@ std::thread_local! {
     /// preserve level-1 parity without entering a broad `ApplyLevelScope` (which would affect
     /// unrelated level-2 gates).
     static LEGACY_EQVER_VIEW_REPLAY: Cell<bool> = const { Cell::new(false) };
+    /// Active during snapshot span import so pre-adoption tombstone rows inside snapshot span
+    /// chunks do not seed the durable LWW tombstone store (tombstones are reconciled from the
+    /// snapshot tombstone payload immediately afterward) without downgrading the active apply
+    /// level of snapshot MV/rollup replay.
+    static SUPPRESS_DURABLE_LWW_TOMBSTONES: Cell<bool> = const { Cell::new(false) };
     /// Active during level-1 Multi-Raft apply before `non_finite_float_v1` activates: span,
     /// custom-table, and catalog writes keep canonical RFC-8259 JSON (replacing non-finite floats
     /// in JSON-serialized span fields, custom-table rows, and MV catalog records with `Null`
@@ -1395,6 +1400,31 @@ pub(crate) fn equal_version_span_replace_active() -> bool {
 pub(crate) fn global_mv_retraction_active() -> bool {
     !LEGACY_EQVER_VIEW_REPLAY.with(Cell::get)
         && apply_semantics_at_least(LEVEL_GLOBAL_MV_RETRACTION)
+}
+
+/// Narrow RAII guard suppressing durable LWW tombstone seeding during snapshot span import
+/// while preserving the snapshot's recorded apply level for MV and rollup ingestion.
+#[must_use]
+pub(crate) struct SuppressDurableLwwTombstonesGuard {
+    prev: bool,
+}
+
+impl SuppressDurableLwwTombstonesGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = SUPPRESS_DURABLE_LWW_TOMBSTONES.with(|c| c.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for SuppressDurableLwwTombstonesGuard {
+    fn drop(&mut self) {
+        SUPPRESS_DURABLE_LWW_TOMBSTONES.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+pub(crate) fn durable_lww_tombstones_suppressed() -> bool {
+    SUPPRESS_DURABLE_LWW_TOMBSTONES.with(Cell::get)
 }
 
 /// Returns `true` when `range()` must apply its legacy 100,000-element truncation (either on the

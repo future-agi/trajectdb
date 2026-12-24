@@ -2003,6 +2003,7 @@ impl DbInner {
     #[inline]
     pub(crate) fn use_durable_lww_tombstones(&self) -> bool {
         self.durable_lww_tombstones.load(Ordering::Acquire)
+            && !crate::cluster::apply_level::durable_lww_tombstones_suppressed()
             && crate::cluster::apply_level::apply_semantics_at_least(
                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES,
             )
@@ -8241,11 +8242,12 @@ impl TrajectDb {
             || mv_replay_invalidated_spans
             || columnar.has_deferred_gdpr_purges()
             || mv_catalog.has_legacy_invalidated_spans()?;
-        // Open-time WAL replay must honour the database's recorded Multi-Raft apply level ONLY for
-        // equal-version live replacement and global MV retraction, without entering a broad
-        // `ApplyLevelScope` that would flip unrelated level-2 gates away from dev's replay rules.
+        // Open-time view catch-up must honour the shard's persisted Multi-Raft apply level so a
+        // level-2 shard does not replay WAL spans into MVs/rollups under level-3 rules on restart.
         let _legacy_eqver_view_replay_guard =
             crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(!allow_replay_eqver);
+        let _replay_view_apply_scope = replay_apply_level
+            .map(crate::cluster::apply_level::ApplyLevelScope::enter);
         let replay_ingest_flags = IngestPrepFlags {
             enable_pii_redaction: config.enable_pii_redaction,
             auto_cost_estimation: config.auto_cost_estimation,
@@ -8345,6 +8347,7 @@ impl TrajectDb {
                 }
             }
         }
+        drop(_replay_view_apply_scope);
         drop(_legacy_eqver_view_replay_guard);
 
         let cached_triggers = eval_lsm.all_triggers().unwrap_or_default();
@@ -9419,6 +9422,8 @@ impl TrajectDb {
             // recovery. This reader's snapshot may predate the manifest commit.
             opened.mv_catalog.set_span_rebuild_pending(true);
         } else if rebuild_views {
+            let _rebuild_apply_scope = replay_apply_level
+                .map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let (_gate, db) = opened.quiesce_bg_flush_and_lock_write()?;
             opened.mv_catalog.set_span_rebuild_pending(pending_rebuild);
             opened.begin_span_view_rebuild(&db)?;
@@ -9566,16 +9571,20 @@ impl TrajectDb {
         // Rollup views whose saved totals miss pruned write-ahead log, or whose earlier
         // rebuild failed, are rebuilt from stored spans now. A failure keeps their reads
         // refused, and the next open retries.
-        if !opened.read_only
-            && opened.rollup_engine.has_views_needing_rebuild()
-            && let Err(e) = opened.rebuild_rollup_views()
         {
-            eprintln!("[trajectdb] rollup view rebuild at open failed; its reads stay refused: {e}");
-        }
-        // Stateless S3 mode has no write-ahead log: rollups catch up from the committed
-        // segments their restored checkpoint does not hold.
-        if opened.is_stateless_s3() {
-            opened.recover_stateless_rollups_at_open();
+            let _open_rollup_apply_scope = replay_apply_level
+                .map(crate::cluster::apply_level::ApplyLevelScope::enter);
+            if !opened.read_only
+                && opened.rollup_engine.has_views_needing_rebuild()
+                && let Err(e) = opened.rebuild_rollup_views()
+            {
+                eprintln!("[trajectdb] rollup view rebuild at open failed; its reads stay refused: {e}");
+            }
+            // Stateless S3 mode has no write-ahead log: rollups catch up from the committed
+            // segments their restored checkpoint does not hold.
+            if opened.is_stateless_s3() {
+                opened.recover_stateless_rollups_at_open();
+            }
         }
         if rebuild_stale_sketches_after_open || rebuild_partitions_after_open {
             // Replace a vector index written under another sketch input rule or before
@@ -49832,14 +49841,17 @@ pub(crate) fn check_contamination_on_views_inner(
         if let Some(tid) = item.source_trace_id {
             benchmark_traces.insert(tid, item.item_id.clone());
         }
-        let has_inline = item.input.is_some() || item.expected.is_some();
+        let inline_input = item.input.as_ref().filter(|j| !matches!(j, JsonValue::Null));
+        let inline_expected = item
+            .expected
+            .as_ref()
+            .filter(|j| !matches!(j, JsonValue::Null));
+        let has_inline = inline_input.is_some() || inline_expected.is_some();
         if has_inline {
-            let mut text = item
-                .input
-                .as_ref()
+            let mut text = inline_input
                 .map(|j| j.to_canonical_string())
                 .unwrap_or_default();
-            if let Some(ref exp) = item.expected {
+            if let Some(exp) = inline_expected {
                 if !text.is_empty() {
                     text.push(' ');
                 }
@@ -52828,6 +52840,7 @@ fn is_reserved_mcap_attr_key(k: &str) -> bool {
     let low = k.trim().to_ascii_lowercase();
     low.is_empty()
         || low.starts_with("__tdb_")
+        || low.starts_with("__trajectdb_")
         || low.starts_with("_lww_")
         || low.starts_with("_peerdb_")
         || matches!(
@@ -52836,12 +52849,15 @@ fn is_reserved_mcap_attr_key(k: &str) -> bool {
                 | "project_id"
                 | "org_id"
                 | "workspace_id"
+                | "user_id"
+                | "end_user_id"
+                | "agent_name"
                 | "episode_id"
                 | "_version"
                 | "is_deleted"
         )
-        || crate::model::ids::is_internal_raw_id_attr(&low)
-        || crate::model::ids::is_internal_raw_id_attr(k)
+        || crate::model::ids::is_hidden_span_attr(&low)
+        || crate::model::ids::is_hidden_span_attr(k)
 }
 
 fn sanitize_mcap_json_value(v: JsonValue) -> Option<JsonValue> {
@@ -56352,6 +56368,25 @@ impl TrajectDb {
         max_skew_ns: u64,
         trace_id: Option<TraceId>,
     ) -> Result<JsonValue> {
+        self.ingest_mcap_bytes_with_trace_id_and_rls(
+            mcap_bytes,
+            tenant_id,
+            master_channel,
+            max_skew_ns,
+            trace_id,
+            &[],
+        )
+    }
+
+    pub(crate) fn ingest_mcap_bytes_with_trace_id_and_rls(
+        &self,
+        mcap_bytes: &[u8],
+        tenant_id: &str,
+        master_channel: Option<&str>,
+        max_skew_ns: u64,
+        trace_id: Option<TraceId>,
+        rls_preds: &[(String, String)],
+    ) -> Result<JsonValue> {
         self.ensure_writable()?;
         const MAX_INGEST_MCAP_FRAMES: usize = 100_000;
         let tenant = tenant_id.trim();
@@ -56421,11 +56456,34 @@ impl TrajectDb {
             for sample in synced_frame.sensors.values() {
                 extract_mcap_json_metrics(&sample.payload, &mut sf.attributes);
             }
-            // Stamp authoritative tenant_id / project_id strictly AFTER extracting untrusted MCAP JSON (RT3-01)!
+            // Stamp authoritative tenant/RLS attributes strictly AFTER extracting untrusted MCAP JSON.
+            sf.attributes
+                .retain(|k, _| !k.eq_ignore_ascii_case(crate::model::ids::ATTR_LINKED_RLS_STAMP));
             sf.attributes
                 .insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
             sf.attributes
                 .insert("project_id".into(), JsonValue::String(tenant.to_string()));
+            let mut rls_stamp = BTreeMap::new();
+            if rls_preds.is_empty() {
+                if !tenant.is_empty() {
+                    rls_stamp.insert("tenant_id".into(), JsonValue::String(tenant.to_string()));
+                    rls_stamp.insert("project_id".into(), JsonValue::String(tenant.to_string()));
+                }
+            } else {
+                for (col, expected) in rls_preds {
+                    sf.attributes
+                        .retain(|k, _| !k.eq_ignore_ascii_case(col) || k == col);
+                    sf.attributes
+                        .insert(col.clone(), JsonValue::String(expected.clone()));
+                    rls_stamp.insert(col.clone(), JsonValue::String(expected.clone()));
+                }
+            }
+            if !rls_stamp.is_empty() {
+                sf.attributes.insert(
+                    crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
+                    JsonValue::Object(rls_stamp),
+                );
+            }
             if sf
                 .attributes
                 .get("human_disengagement")
@@ -56459,6 +56517,14 @@ impl TrajectDb {
             sp.start_ns = synced_frame.master_timestamp_ns;
             sp.end_ns = synced_frame.master_timestamp_ns;
             sp.attributes = sf.attributes.clone();
+            sp.attributes.remove(crate::model::ids::ATTR_LINKED_RLS_STAMP);
+            for (col, expected) in rls_preds {
+                if col.eq_ignore_ascii_case("user_id") && sp.user_id.is_empty() {
+                    sp.user_id = expected.clone();
+                } else if col.eq_ignore_ascii_case("agent_name") && sp.agent_name.is_empty() {
+                    sp.agent_name = expected.clone();
+                }
+            }
             sp.attributes
                 .insert("episode_id".into(), JsonValue::String(episode_id.clone()));
             if let Some(ttc) = sp
@@ -59868,6 +59934,22 @@ impl RollupBackfillRunner {
         source: RollupFillSource,
         misses_cold: bool,
         coord: Arc<RollupBgFillCoordinator>,
+        apply_ctx: crate::cluster::apply_level::ApplyContextSnapshot,
+        worker_ctx: crate::cluster::apply_level::WorkerApplyContext,
+    ) {
+        crate::cluster::apply_level::with_worker_apply_context(worker_ctx, || {
+            crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                self.run_background_inner(fill, source, misses_cold, coord);
+            });
+        });
+    }
+
+    fn run_background_inner(
+        self,
+        fill: RollupBackfill,
+        source: RollupFillSource,
+        misses_cold: bool,
+        coord: Arc<RollupBgFillCoordinator>,
     ) {
         let key = (fill.tenant_id().to_string(), fill.name().to_string());
         struct FinishGuard {
@@ -61187,6 +61269,8 @@ impl TrajectDb {
             coord.begin(&key);
             let runner = self.rollup_backfill_runner();
             let coord_for_worker = Arc::clone(&coord);
+            let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+            let worker_ctx = crate::cluster::apply_level::capture_worker_apply_context();
             let thread_name = format!("tdb-rollup-fill-{}", fill.name());
             let slot = Arc::new(Mutex::new(Some((runner, fill, source, coord_for_worker))));
             let worker_slot = Arc::clone(&slot);
@@ -61197,7 +61281,14 @@ impl TrajectDb {
                         && let Some((runner, fill, source, coord_for_worker)) = guard.take()
                     {
                         drop(guard);
-                        runner.run_background(fill, source, misses_cold, coord_for_worker);
+                        runner.run_background(
+                            fill,
+                            source,
+                            misses_cold,
+                            coord_for_worker,
+                            apply_ctx,
+                            worker_ctx,
+                        );
                     }
                 })
             {
@@ -61215,7 +61306,14 @@ impl TrajectDb {
                         && let Some((runner, fill, source, coord_for_worker)) = guard.take()
                     {
                         drop(guard);
-                        runner.run_background(fill, source, misses_cold, coord_for_worker);
+                        runner.run_background(
+                            fill,
+                            source,
+                            misses_cold,
+                            coord_for_worker,
+                            apply_ctx,
+                            worker_ctx,
+                        );
                     } else {
                         coord.finish(&key);
                     }

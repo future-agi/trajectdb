@@ -6169,6 +6169,9 @@ fn pg_statement_state(msg: &str) -> &'static str {
     {
         // Missing value for a NOT NULL / non-Nullable / PRIMARY KEY column (`not_null_violation`).
         "23502"
+    } else if detail.starts_with("serialization conflict on '") {
+        // Optimistic transaction commit conflict (`serialization_failure`).
+        "40001"
     } else if detail == "cannot parse number in comparison (SQLSTATE 22P02)" {
         "22P02"
     } else if is_container_text_refusal(detail) {
@@ -6240,8 +6243,11 @@ fn pg_shard_sqlstate_at(msg: &str, depth: usize) -> Option<&'static str> {
         return None;
     }
     if let Some(rest) = msg.strip_prefix("shard query HTTP ") {
-        let (status, json) = rest.split_once(": ")?;
-        return pg_shard_body_sqlstate(Some(status), json, depth);
+        let (status, body) = rest.split_once(": ")?;
+        return pg_shard_body_sqlstate(Some(status), body, depth).or_else(|| {
+            let unwrapped = strip_multiraft_write_failure(body).unwrap_or(body);
+            Some(pg_relayed_error_state(Some(status), unwrapped, false))
+        });
     }
     if msg.starts_with('{') {
         return pg_shard_body_sqlstate(None, msg, depth);
@@ -6259,14 +6265,19 @@ fn pg_shard_body_sqlstate(status: Option<&str>, json: &str, depth: usize) -> Opt
         // Failed shards are listed in shard order. The first entry that carries a
         // shard response sets the code; transport errors without one are skipped.
         return failed.iter().find_map(|entry| {
-            let (status, inner) = entry
-                .get("error")?
-                .as_str()?
-                .strip_prefix("HTTP ")?
-                .split_once(": ")?;
-            pg_shard_body_sqlstate(Some(status), inner, depth + 1).or_else(|| {
-                strip_multiraft_write_failure(inner)
-                    .map(|error| pg_relayed_error_state(Some(status), error, false))
+            let raw = entry.get("error")?.as_str()?;
+            let (entry_status, inner) = match raw
+                .strip_prefix("HTTP ")
+                .and_then(|rest| rest.split_once(": "))
+            {
+                Some((st, body)) => (Some(st), body),
+                None => (None, raw),
+            };
+            pg_shard_body_sqlstate(entry_status, inner, depth + 1).or_else(|| {
+                let unwrapped = strip_multiraft_write_failure(inner).unwrap_or(inner);
+                let state = pg_relayed_error_state(entry_status, unwrapped, false);
+                (state != "42000" || strip_multiraft_write_failure(inner).is_some())
+                    .then_some(state)
             })
         });
     }
@@ -7389,7 +7400,11 @@ fn exec_pg_sql(
         if *tx_state == PgTxState::InTx || db.in_transaction_in(ctx.session_id) {
             db.commit_tx_in(ctx.session_id).map_err(|e| {
                 *tx_state = PgTxState::Idle;
-                (pg_sqlstate(&e, false).into(), e.to_string())
+                let code = match pg_sqlstate(&e, false) {
+                    "42000" => "40001",
+                    other => other,
+                };
+                (code.into(), e.to_string())
             })?;
             *tx_state = PgTxState::Idle;
             session_params.insert("transaction_read_only".into(), idle_ro.into());
@@ -7411,7 +7426,11 @@ fn exec_pg_sql(
             if let Err(e) = db.commit_tx_in_chained(ctx.session_id, true) {
                 *tx_state = PgTxState::Idle;
                 session_params.insert("transaction_read_only".into(), idle_ro.into());
-                return Err((pg_sqlstate(&e, false).into(), e.to_string()));
+                let code = match pg_sqlstate(&e, false) {
+                    "42000" => "40001",
+                    other => other,
+                };
+                return Err((code.into(), e.to_string()));
             }
             "COMMIT"
         } else {

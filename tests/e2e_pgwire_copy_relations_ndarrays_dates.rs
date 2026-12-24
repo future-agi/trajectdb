@@ -1430,9 +1430,66 @@ fn pgwire_constraint_violations_return_sqlstate_23505_and_23502() {
         nn_mt.error_msg
     );
 
-    // Relayed coordinator / shard / Multi-Raft constraint errors preserve 23505 and 23502,
-    // while unrelated identifier text stays 42000.
+    // Concurrent write conflict (delete vs update) at COMMIT and COMMIT AND CHAIN must report SQLSTATE 40001.
+    for (row_id, commit_sql) in [(10, "COMMIT"), (11, "COMMIT AND CHAIN")] {
+        assert!(
+            pg_simple(&mut s1, &format!("INSERT INTO claims VALUES ({row_id}, 'init')"))
+                .error_code
+                .is_none()
+        );
+        assert!(pg_simple(&mut s1, "BEGIN").error_code.is_none());
+        assert!(pg_simple(&mut s2, "BEGIN").error_code.is_none());
+        assert!(
+            pg_simple(&mut s1, &format!("DELETE FROM claims WHERE id = {row_id}"))
+                .error_code
+                .is_none()
+        );
+        assert!(
+            pg_simple(&mut s2, &format!("UPDATE claims SET owner = 'w2' WHERE id = {row_id}"))
+                .error_code
+                .is_none()
+        );
+        let ok1 = pg_simple(&mut s1, "COMMIT");
+        assert!(ok1.error_code.is_none(), "winner COMMIT failed: {:?}", ok1.error_msg);
+        let conflict = pg_simple(&mut s2, commit_sql);
+        assert_eq!(
+            conflict.error_code.as_deref(),
+            Some("40001"),
+            "concurrent write conflict at `{commit_sql}` must report SQLSTATE 40001, got {:?} ({:?})",
+            conflict.error_code,
+            conflict.error_msg
+        );
+        let _ = pg_simple(&mut s2, "ROLLBACK");
+    }
+
+    // Relayed coordinator / shard / Multi-Raft constraint and conflict errors preserve 23505,
+    // 23502, and 40001 across both JSON and plain-text shard error bodies, while unrelated text
+    // stays 42000.
     for (err, expected) in [
+        (
+            DbError::InvalidArgument(
+                r#"{"failed_shards":[{"shard_id":0,"error":"Invalid argument: UNIQUE / PRIMARY KEY constraint violated on 'claims.id' = 1"}]}"#.into(),
+            ),
+            "23505",
+        ),
+        (
+            DbError::InvalidArgument(
+                r#"{"failed_shards":[{"shard_id":0,"error":"HTTP 400: Invalid argument: UNIQUE / PRIMARY KEY constraint violated on 'claims.id' = 1"}]}"#.into(),
+            ),
+            "23505",
+        ),
+        (
+            DbError::InvalidArgument(
+                "shard query HTTP 400: Invalid argument: NOT NULL / PRIMARY KEY constraint violated on 'claims.owner'".into(),
+            ),
+            "23502",
+        ),
+        (
+            DbError::QueryExec(
+                "shard query HTTP 409: serialization conflict on 'claims': concurrent write".into(),
+            ),
+            "40001",
+        ),
         (
             DbError::InvalidArgument(
                 r#"shard query HTTP 400: {"error":"Invalid argument: UNIQUE / PRIMARY KEY constraint violated on 'claims.id' = 1"}"#.into(),

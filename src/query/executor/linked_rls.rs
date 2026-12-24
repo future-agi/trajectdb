@@ -701,37 +701,43 @@ fn table_supports_stamped_rls(from: &TableRef) -> bool {
     )
 }
 
-fn row_stamped_policy_value(row: &RowMap, col: &str) -> Option<String> {
-    let col_low = col.to_ascii_lowercase();
-    if matches!(col_low.as_str(), "user_id" | "agent_name")
-        && let Some(v) = row.get(&col_low).or_else(|| row.get(col))
-    {
-        match v {
-            JsonValue::Null => {}
-            JsonValue::String(s) if !s.is_empty() => return Some(s.clone()),
-            JsonValue::String(_) => {}
-            other => return Some(other.to_canonical_string()),
+/// Remove the internal server-stamped RLS map from materialized `attributes` objects before
+/// returning rows to SQL projections.
+pub(super) fn strip_internal_rls_stamp(rows: &mut [RowMap]) {
+    for row in rows {
+        if let Some(JsonValue::Object(attrs)) = row.get_mut("attributes") {
+            attrs.remove(crate::model::ids::ATTR_LINKED_RLS_STAMP);
         }
     }
-    if let Some(JsonValue::Object(attrs)) = row.get("attributes") {
-        let val = attrs
-            .get(col)
-            .or_else(|| attrs.get(&col_low))
-            .or_else(|| {
-                attrs
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(col))
-                    .map(|(_, v)| v)
-            })
-            .cloned()
-            .or_else(|| JsonValue::Object(attrs.clone()).json_path(col).cloned());
-        if let Some(v) = val {
-            match v {
-                JsonValue::Null => {}
-                JsonValue::String(s) if !s.is_empty() => return Some(s),
-                JsonValue::String(_) => {}
-                other => return Some(other.to_canonical_string()),
-            }
+}
+
+fn row_stamped_policy_value(row: &RowMap, col: &str) -> Option<String> {
+    let col_low = col.to_ascii_lowercase();
+    let JsonValue::Object(attrs) = row.get("attributes")? else {
+        return None;
+    };
+    // Trust ONLY the server-controlled internal RLS stamp (`ATTR_LINKED_RLS_STAMP`), which is
+    // stripped on every client ingest and written solely by server-side authorization handlers.
+    let JsonValue::Object(stamp) = attrs.get(crate::model::ids::ATTR_LINKED_RLS_STAMP)? else {
+        return None;
+    };
+    let val = stamp
+        .get(col)
+        .or_else(|| stamp.get(&col_low))
+        .or_else(|| {
+            stamp
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(col))
+                .map(|(_, v)| v)
+        })
+        .cloned()
+        .or_else(|| JsonValue::Object(stamp.clone()).json_path(col).cloned());
+    if let Some(v) = val {
+        match v {
+            JsonValue::Null => {}
+            JsonValue::String(s) if !s.is_empty() => return Some(s),
+            JsonValue::String(_) => {}
+            other => return Some(other.to_canonical_string()),
         }
     }
     None

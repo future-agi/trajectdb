@@ -1332,13 +1332,36 @@ fn grpo_http_stream_paginates_above_64mib_with_cursor_and_max_batches() {
     for batch_size in [4usize, 1usize] {
         let mut cursor: Option<String> = None;
         let mut pages = 0usize;
+        // Without explicit pagination opt-in (`paginate=1` / `X-TrajectDB-Paginate: 1` /
+        // `max_batches`), an over-64-MiB stream must keep returning HTTP 413 so legacy clients
+        // never silently train on only page 1.
+        let legacy_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/training/grpo/stream".into(),
+                query: format!(
+                    "tenant_id=*&rank=0&world_size=1&batch_size={batch_size}&format=tdbdl1"
+                ),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(
+            legacy_resp.status,
+            413,
+            "non-paginated stream > 64 MiB (batch_size={batch_size}) must return 413, got {}: {}",
+            legacy_resp.status,
+            String::from_utf8_lossy(&legacy_resp.body)
+        );
+
         let mut total_rollouts = 0usize;
         let mut seen_seqs = BTreeSet::new();
         loop {
             pages += 1;
             assert!(pages <= 32, "too many pages for batch_size={batch_size}");
             let mut query = format!(
-                "tenant_id=*&rank=0&world_size=1&batch_size={batch_size}&format=tdbdl1"
+                "tenant_id=*&rank=0&world_size=1&batch_size={batch_size}&paginate=1&format=tdbdl1"
             );
             if let Some(ref cur) = cursor {
                 query.push_str(&format!("&cursor={cur}"));
@@ -1584,6 +1607,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         q = dict(urllib.parse.parse_qsl(parsed.query))
+        assert q.get("paginate") == "1", f"expected paginate=1 opt-in, got {q}"
+        assert self.headers.get("X-TrajectDB-Paginate") == "1", "missing X-TrajectDB-Paginate header"
+        assert "cursor_token" not in q, f"stale cursor_token must be stripped from paginated requests: {q}"
         fmt = q.get("format", "tdbdl1")
         cur = q.get("cursor", "")
         req_counts[fmt] += 1
@@ -1631,6 +1657,22 @@ try:
     json_seqs = [rec["batch_seq"] for rec in ds_json]
     assert json_seqs == [0, 1, 2, 3, 4, 5], f"json seqs mismatch: {json_seqs}"
     assert req_counts["json"] == 3, f"expected 3 json HTTP pages, got {req_counts['json']}"
+
+    # Resuming via ?cursor_token=<token> must advance past page 1 without looping on cursor_token.
+    page1_next = open(os.path.join(page_dir, "json_0.meta"), "r").read().splitlines()[1]
+    assert page1_next, "expected non-empty page 1 cursor"
+    req_counts["json"] = 0
+    ds_resume = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?format=json&cursor_token={urllib.parse.quote(page1_next)}",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    resume_seqs = [rec["batch_seq"] for rec in ds_resume]
+    assert resume_seqs == [2, 3, 4, 5], f"cursor_token resume seqs mismatch: {resume_seqs}"
+    assert req_counts["json"] == 2, f"expected 2 resume pages, got {req_counts['json']}"
     print("PYTHON_GRPO_HTTP_MULTIPAGE_OK")
 finally:
     srv.shutdown()
@@ -1647,6 +1689,11 @@ finally:
         assert!(
             out.status.success() && stdout.contains("PYTHON_GRPO_HTTP_MULTIPAGE_OK"),
             "Python GRPO HTTP multi-page test failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        );
+    } else {
+        crate::require::require_or_skip(
+            crate::require::Capability::Python3,
+            "Python GRPO HTTP multi-page test requires python3",
         );
     }
 

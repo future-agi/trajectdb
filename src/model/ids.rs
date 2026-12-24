@@ -37,6 +37,11 @@ pub const ATTR_PARTIAL_MASK: &str = "__trajectdb_partial_mask";
 /// preserved across trusted internal replication/rebalance/shard export-import hops, and hidden
 /// from public JSON.
 pub const ATTR_WAN_TENANT_PROVENANCE: &str = "__trajectdb_wan_tenant";
+/// Server-stamped internal attribute key on trace-linked auxiliary records (`voice_sessions`,
+/// `voice_turns`, `media_tracks`, `media_assets`, `computer_actions`, `sensor_frames`) storing
+/// a JSON object of server-verified row-level security column values. Clients can never supply
+/// or override this key; it is stripped on client ingest and hidden from public SQL output.
+pub const ATTR_LINKED_RLS_STAMP: &str = "__trajectdb_rls_stamp";
 
 /// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs,
 /// server-stamped RLS tenant scope, partial span presence/clear mask, or WAN tenant provenance
@@ -73,6 +78,8 @@ pub fn is_hidden_span_attr(key: &str) -> bool {
     is_internal_raw_id_attr(key)
         || (key == ATTR_WRITE_EPOCH
             && !crate::cluster::apply_level::legacy_spans_clear_epoch_active())
+        || (key == ATTR_LINKED_RLS_STAMP
+            && !crate::cluster::apply_level::legacy_linked_rls_stamped_rows_active())
 }
 
 static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);

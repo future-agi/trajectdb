@@ -10577,7 +10577,26 @@ fn route_span_write(
         {
             return HttpResponse::error_json(400, &e.to_string());
         }
-        spans = parsed_spans.iter().map(|sp| sp.to_internal_json()).collect();
+        let allow_direct_mr = branch_target.is_none()
+            && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
+        let will_propose_directly = state.multi_raft_router.is_some() && allow_direct_mr;
+        spans = parsed_spans
+            .iter()
+            .map(|sp| {
+                let mut j = sp.to_internal_json();
+                // When forwarding via HTTP `/api/v1/spans/batch` (where the shard re-parses with
+                // `Span::from_json`), omit synthetic `end_ns` and `duration_ms` on unfinished spans
+                // so the shard preserves the unfinished (`!BIT_END_NS`) partial mask.
+                if !will_propose_directly
+                    && sp.is_unfinished()
+                    && let JsonValue::Object(ref mut m) = j
+                {
+                    m.remove("end_ns");
+                    m.remove("duration_ms");
+                }
+                j
+            })
+            .collect();
     }
     let allow_direct_multiraft = branch_target.is_none()
         && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());

@@ -1074,3 +1074,351 @@ fn unfinished_span_duration_and_end_are_null_in_sql_and_rollups() {
     assert!((mv.rows[0][1].as_f64().unwrap() - 10_000.0).abs() < 1e-6);
     assert!((mv.rows[0][2].as_f64().unwrap() - 10_000.0).abs() < 1e-6);
 }
+
+#[test]
+fn unfinished_spans_limit_order_hydrate_mv_lww_similar_types_and_apply_levels() {
+    use trajectdb::cluster::apply_level::{encode_apply_level_state, ApplyLevelScope};
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+
+    let dir = TempDirGuard::new("unfin_all_paths");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    // 1. P1-2: Materialized view with COUNT(*) and SUM(duration_ms) (no avgState).
+    // Transparent MV rewrite must NOT rewrite AVG(duration_ms) into SUM(duration_ms) / COUNT(*)
+    // because unfinished spans have NULL duration_ms.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_sum_only AS          SELECT model, count() AS cnt, sum(duration_ms) AS sum_ms FROM spans GROUP BY model",
+    )
+    .unwrap();
+
+    let ingest_json = |body: &str| {
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(
+            resp.status,
+            201,
+            "POST /api/v1/spans failed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    };
+
+    let tid_lim = TraceId::new_random().to_hex();
+    let sid_unfin = SpanId::new_random().to_hex();
+    let sid_fin = SpanId::new_random().to_hex();
+    let sid_fast = SpanId::new_random().to_hex();
+    let sid_only_u1 = SpanId::new_random().to_hex();
+    let sid_only_u2 = SpanId::new_random().to_hex();
+
+    // Mixed model 'm_u_lim': one unfinished span (with needle text) + one 10s finished span.
+    ingest_json(&format!(
+        r#"{{"trace_id":"{tid_lim}","span_id":"{sid_unfin}","name":"open_call","kind":"LLM","model":"m_u_lim","start_ns":1000000000,"output_text":"database connection timeout retry partial_needle"}}"#
+    ));
+    ingest_json(&format!(
+        r#"{{"trace_id":"{tid_lim}","span_id":"{sid_fin}","name":"closed_call","kind":"LLM","model":"m_u_lim","start_ns":2000000000,"end_ns":12000000000,"output_text":"database connection timeout retry done"}}"#
+    ));
+    // Fast finished span (5ms) for SIMILAR_TO + duration_ms < 10 positive check.
+    ingest_json(&format!(
+        r#"{{"trace_id":"{tid_lim}","span_id":"{sid_fast}","name":"fast_call","kind":"LLM","model":"m_u_fast","start_ns":3000000000,"end_ns":3005000000,"output_text":"database connection timeout retry quick"}}"#
+    ));
+    // All-unfinished group 'm_only_u' for transparent MV rewrite NULL AVG check.
+    ingest_json(&format!(
+        r#"{{"trace_id":"{tid_lim}","span_id":"{sid_only_u1}","name":"only_u1","model":"m_only_u","start_ns":4000000000}}"#
+    ));
+    ingest_json(&format!(
+        r#"{{"trace_id":"{tid_lim}","span_id":"{sid_only_u2}","name":"only_u2","model":"m_only_u","start_ns":5000000000}}"#
+    ));
+
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().unwrap();
+        }
+        let phase = if flushed { "flushed" } else { "hot" };
+
+        // P1-1a: WHERE model = ... AND end_ns IS NULL LIMIT 10
+        let lim_null = db
+            .query("SELECT span_id FROM spans WHERE model = 'm_u_lim' AND end_ns IS NULL LIMIT 10")
+            .unwrap();
+        assert_eq!(
+            lim_null.rows,
+            vec![vec![JsonValue::String(sid_unfin.clone())]],
+            "{phase}: LIMIT query with end_ns IS NULL must return the unfinished span"
+        );
+
+        // P1-1b: ORDER BY duration_ms ASC/DESC LIMIT 1 must match full sort and never treat NULL as 0.0.
+        let full_asc = db
+            .query("SELECT span_id, duration_ms FROM spans WHERE model = 'm_u_lim' ORDER BY duration_ms ASC")
+            .unwrap()
+            .rows;
+        let lim_asc = db
+            .query("SELECT span_id, duration_ms FROM spans WHERE model = 'm_u_lim' ORDER BY duration_ms ASC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(lim_asc, vec![full_asc[0].clone()], "{phase}: ORDER BY duration_ms ASC LIMIT 1 mismatch");
+
+        let full_desc = db
+            .query("SELECT span_id, duration_ms FROM spans WHERE model = 'm_u_lim' ORDER BY duration_ms DESC")
+            .unwrap()
+            .rows;
+        let lim_desc = db
+            .query("SELECT span_id, duration_ms FROM spans WHERE model = 'm_u_lim' ORDER BY duration_ms DESC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(lim_desc, vec![full_desc[0].clone()], "{phase}: ORDER BY duration_ms DESC LIMIT 1 mismatch");
+        assert!(
+            full_asc.iter().any(|r| r[0] == JsonValue::String(sid_unfin.clone()) && r[1] == JsonValue::Null),
+            "{phase}: unfinished span must have NULL duration_ms in sorted results: {full_asc:?}"
+        );
+
+        // P1-1c: Hydrated path (output_text LIKE '%partial_needle%' AND end_ns IS NULL LIMIT 10)
+        let hyd = db
+            .query("SELECT span_id FROM spans WHERE output_text LIKE '%partial_needle%' AND end_ns IS NULL LIMIT 10")
+            .unwrap();
+        assert_eq!(
+            hyd.rows,
+            vec![vec![JsonValue::String(sid_unfin.clone())]],
+            "{phase}: hydrated LIKE + end_ns IS NULL LIMIT must return the unfinished span"
+        );
+
+        // P1-2: AVG(duration_ms) with COUNT+SUM MV present must skip unfinished spans (10000, not 5000)
+        // and return NULL for an all-unfinished group (not 0.0).
+        let avg_rows = db
+            .query("SELECT model, AVG(duration_ms) FROM spans WHERE model IN ('m_u_lim', 'm_only_u') GROUP BY model ORDER BY model")
+            .unwrap()
+            .rows;
+        assert_eq!(avg_rows.len(), 2, "{phase}: expected 2 groups, got {avg_rows:?}");
+        assert_eq!(avg_rows[0][0], JsonValue::String("m_only_u".into()));
+        assert_eq!(
+            avg_rows[0][1],
+            JsonValue::Null,
+            "{phase}: all-unfinished group AVG(duration_ms) must be NULL"
+        );
+        assert_eq!(avg_rows[1][0], JsonValue::String("m_u_lim".into()));
+        let mix_avg = avg_rows[1][1].as_f64().expect("m_u_lim AVG float");
+        assert!(
+            (mix_avg - 10_000.0).abs() < 1e-6,
+            "{phase}: mixed group AVG(duration_ms) must be 10000.0, got {mix_avg}"
+        );
+
+        // P1-4: SIMILAR_TO(...) combined with end_ns IS NULL and duration_ms < 10.
+        let sim_null = db
+            .query("SELECT span_id FROM spans WHERE SIMILAR_TO 'database connection timeout retry' TOP 5 AND end_ns IS NULL")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            sim_null,
+            vec![vec![JsonValue::String(sid_unfin.clone())]],
+            "{phase}: SIMILAR_TO + end_ns IS NULL must return the unfinished span"
+        );
+        let sim_lt = db
+            .query("SELECT span_id FROM spans WHERE SIMILAR_TO 'database connection timeout retry' TOP 1 AND duration_ms < 10")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            sim_lt,
+            vec![vec![JsonValue::String(sid_fast.clone())]],
+            "{phase}: SIMILAR_TO(..., 1) + duration_ms < 10 must return the 5ms finished span, not the unfinished span"
+        );
+    }
+
+    // P2-6: Built-in column metadata (DESCRIBE + toTypeName) reports Nullable(...) for
+    // spans.{end_time,end_ns,duration_ns,duration_ms} and sensor_frames.control_hz, while
+    // retaining non-Nullable types under apply level 2.
+    let desc_spans: HashMap<String, String> = db
+        .query("DESCRIBE spans")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(desc_spans.get("end_time").map(String::as_str), Some("Nullable(DateTime64(9))"));
+    assert_eq!(desc_spans.get("end_ns").map(String::as_str), Some("Nullable(Int64)"));
+    assert_eq!(desc_spans.get("duration_ns").map(String::as_str), Some("Nullable(UInt64)"));
+    assert_eq!(desc_spans.get("duration_ms").map(String::as_str), Some("Nullable(Float64)"));
+
+    let tn = db
+        .query("SELECT toTypeName(end_time), toTypeName(end_ns), toTypeName(duration_ns), toTypeName(duration_ms) FROM spans LIMIT 1")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        tn[0],
+        vec![
+            JsonValue::String("Nullable(DateTime64(9))".into()),
+            JsonValue::String("Nullable(Int64)".into()),
+            JsonValue::String("Nullable(UInt64)".into()),
+            JsonValue::String("Nullable(Float64)".into()),
+        ]
+    );
+    let desc_sf: HashMap<String, String> = db
+        .query("DESCRIBE sensor_frames")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(desc_sf.get("control_hz").map(String::as_str), Some("Nullable(Float64)"));
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let desc_l2: HashMap<String, String> = db
+            .query("DESCRIBE spans")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(desc_l2.get("duration_ms").map(String::as_str), Some("Float64"));
+        let desc_sf_l2: HashMap<String, String> = db
+            .query("DESCRIBE sensor_frames")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(desc_sf_l2.get("control_hz").map(String::as_str), Some("Float64"));
+    }
+
+    // P1-3: LWW split-segment guard — segment 1 has a finished span matching provider='prov_keep',
+    // and segment 2 has a newer unfinished revision of the same span with provider='prov_other'
+    // (pruned out of matching_segs for WHERE provider='prov_keep', retained in lww_candidate_segs).
+    let dir_lww = TempDirGuard::new("unfin_lww_split");
+    let db_lww = TrajectDb::open(DbConfig::new(&dir_lww.0)).unwrap();
+    let tid_lww = TraceId::new_random().to_hex();
+    let sid_lww = SpanId::new_random().to_hex();
+    let resp1 = handle_request(
+        &db_lww,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: format!(
+                r#"{{"trace_id":"{tid_lww}","span_id":"{sid_lww}","name":"lww_v1","provider":"prov_keep","model":"m_lww","start_ns":1000000000,"end_ns":11000000000}}"#
+            )
+            .into_bytes(),
+        },
+    );
+    assert_eq!(resp1.status, 201);
+    db_lww.flush().unwrap();
+    let resp2 = handle_request(
+        &db_lww,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: format!(
+                r#"{{"trace_id":"{tid_lww}","span_id":"{sid_lww}","name":"lww_v2","provider":"prov_other","model":"m_lww","start_ns":1000000000}}"#
+            )
+            .into_bytes(),
+        },
+    );
+    assert_eq!(resp2.status, 201);
+    db_lww.flush().unwrap();
+    let lww_agg = db_lww
+        .query("SELECT COUNT(*), COUNT(duration_ms), AVG(duration_ms) FROM spans WHERE model = 'm_lww'")
+        .unwrap()
+        .rows;
+    assert_eq!(lww_agg[0][0], JsonValue::Int(1));
+    assert_eq!(lww_agg[0][1], JsonValue::Int(1));
+    let lww_prov = db_lww
+        .query("SELECT COUNT(*), AVG(duration_ms) FROM spans WHERE provider = 'prov_keep'")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        lww_prov[0][0],
+        JsonValue::Int(0),
+        "newer split-segment revision must shadow provider='prov_keep' row: {lww_prov:?}"
+    );
+    assert_eq!(lww_prov[0][1], JsonValue::Null);
+    drop(db_lww);
+
+    // P1-6b & P1-6c: CREATE ROLLUP VIEW background backfill preserves caller's apply level,
+    // and open-time view catch-up / rebuild preserves persisted raft_apply_level.state.
+    let dir_al = TempDirGuard::new("unfin_apply_level_bg_and_restart");
+    {
+        let db_al = TrajectDb::open(DbConfig::new(&dir_al.0)).unwrap();
+        let tid_al = TraceId::new_random().to_hex();
+        for body in [
+            format!(
+                r#"{{"trace_id":"{tid_al}","span_id":"{}","name":"al_fin","model":"m_al","start_ns":1000000000,"end_ns":11000000000}}"#,
+                SpanId::new_random().to_hex()
+            ),
+            format!(
+                r#"{{"trace_id":"{tid_al}","span_id":"{}","name":"al_unfin","model":"m_al","start_ns":2000000000}}"#,
+                SpanId::new_random().to_hex()
+            ),
+        ] {
+            let r = handle_request(
+                &db_al,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/spans".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.into_bytes(),
+                },
+            );
+            assert_eq!(r.status, 201);
+        }
+        // Flush so CREATE ROLLUP VIEW backfills spans in its background thread.
+        db_al.flush().unwrap();
+        {
+            let _lvl2 = ApplyLevelScope::enter(2);
+            db_al
+                .query("CREATE ROLLUP VIEW rv_bg_l2 BUCKET 60s GROUP BY model METRICS COUNT, AVG(duration_ms), DDSKETCH(duration_ms)")
+                .unwrap();
+        }
+        db_al.wait_for_pending_rollup_backfills();
+        let rv_l2 = db_al
+            .query("SELECT count, avg_duration_ms FROM rollup('rv_bg_l2') WHERE model = 'm_al'")
+            .unwrap()
+            .rows;
+        assert_eq!(rv_l2.len(), 1);
+        assert_eq!(rv_l2[0][0], JsonValue::Int(2));
+        let avg_l2 = rv_l2[0][1].as_f64().unwrap();
+        assert!(
+            (avg_l2 - 5_000.0).abs() < 1e-3,
+            "background rollup backfill entered at apply level 2 must use level-2 0ms duration (expected 5000, got {avg_l2})"
+        );
+
+        // Also create a second rollup view at level 3, then mark view rebuild + persist
+        // raft_apply_level.state = 2 before reopen to verify restart view rebuild uses level 2.
+        db_al
+            .query("CREATE ROLLUP VIEW rv_restart_l2 BUCKET 60s GROUP BY model METRICS COUNT, AVG(duration_ms), DDSKETCH(duration_ms)")
+            .unwrap();
+        db_al.wait_for_pending_rollup_backfills();
+        let rv_before = db_al
+            .query("SELECT avg_duration_ms FROM rollup('rv_restart_l2') WHERE model = 'm_al'")
+            .unwrap()
+            .rows;
+        assert!(
+            (rv_before[0][0].as_f64().unwrap() - 10_000.0).abs() < 1e-3,
+            "level-3 rollup before restart must average 10000ms"
+        );
+        drop(db_al);
+    }
+    fs::write(dir_al.0.join("raft_apply_level.state"), encode_apply_level_state(2)).unwrap();
+    fs::write(dir_al.0.join("span_views.pending"), b"1").unwrap();
+    {
+        let db_reopen = TrajectDb::open(DbConfig::new(&dir_al.0)).unwrap();
+        let rv_after = db_reopen
+            .query("SELECT count, avg_duration_ms FROM rollup('rv_restart_l2') WHERE model = 'm_al'")
+            .unwrap()
+            .rows;
+        assert_eq!(rv_after.len(), 1);
+        assert_eq!(rv_after[0][0], JsonValue::Int(2));
+        let avg_after = rv_after[0][1].as_f64().unwrap();
+        assert!(
+            (avg_after - 5_000.0).abs() < 1e-3,
+            "restart view rebuild under persisted raft_apply_level.state=2 must use level-2 rules (expected 5000, got {avg_after})"
+        );
+    }
+}

@@ -558,6 +558,114 @@ fn promoted_dataset_contamination_checks_source_trace_text_and_excludes_clones()
             .is_err()
     );
 
+    // Explicit JSON null for input/expected must be treated as absent:
+    // (a) with source_trace_id -> resolves source trace text and flags contamination;
+    // (b) without source_trace_id -> increments unchecked_count (never indexes literal "null").
+    use trajectdb::model::eval::{DatasetItem, DatasetSnapshot};
+
+    let null_word_tid = TraceId::new_random();
+    let null_word_span = make_turn_span(
+        null_word_tid,
+        "null_word_trace",
+        5_000,
+        0,
+        vec![ChatMessage::new("user", "null")],
+        "null",
+    );
+    db.ingest_span(null_word_span).unwrap();
+
+    db.put_dataset(DatasetSnapshot {
+        name: "null_with_source".into(),
+        version: 0,
+        parent_version: None,
+        description: "explicit null fields with source trace".into(),
+        created_ns: 6_000,
+        items: vec![DatasetItem {
+            item_id: "item_null_src".into(),
+            input: Some(JsonValue::Null),
+            expected: Some(JsonValue::Null),
+            source_trace_id: Some(t1),
+            source_span_id: None,
+            metadata: BTreeMap::new(),
+            tags: Vec::new(),
+        }],
+    })
+    .unwrap();
+    let null_src_resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/contamination/check".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"dataset":"null_with_source","threshold":0.01}"#.to_vec(),
+        },
+    );
+    assert_eq!(null_src_resp.status, 200);
+    let null_src_json = json::parse(std::str::from_utf8(&null_src_resp.body).unwrap()).unwrap();
+    assert_eq!(
+        null_src_json.get("unchecked_count").and_then(|v| v.as_i64()),
+        Some(0),
+        "explicit JSON null with source_trace_id must resolve source trace: {null_src_json:?}"
+    );
+    let null_src_matches: Vec<String> = null_src_json
+        .get("matches")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get("candidate_id").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+    assert!(
+        null_src_matches.contains(&t2.to_hex()),
+        "resolved source trace from explicit null item must flag T2: {null_src_matches:?}"
+    );
+
+    db.put_dataset(DatasetSnapshot {
+        name: "null_without_source".into(),
+        version: 0,
+        parent_version: None,
+        description: "explicit null fields without source trace".into(),
+        created_ns: 7_000,
+        items: vec![DatasetItem {
+            item_id: "item_null_nosrc".into(),
+            input: Some(JsonValue::Null),
+            expected: Some(JsonValue::Null),
+            source_trace_id: None,
+            source_span_id: None,
+            metadata: BTreeMap::new(),
+            tags: Vec::new(),
+        }],
+    })
+    .unwrap();
+    let null_nosrc_resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/contamination/check".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"dataset":"null_without_source","threshold":0.01}"#.to_vec(),
+        },
+    );
+    assert_eq!(null_nosrc_resp.status, 200);
+    let null_nosrc_json = json::parse(std::str::from_utf8(&null_nosrc_resp.body).unwrap()).unwrap();
+    assert_eq!(
+        null_nosrc_json.get("unchecked_count").and_then(|v| v.as_i64()),
+        Some(1),
+        "explicit JSON null without source_trace_id must increment unchecked_count: {null_nosrc_json:?}"
+    );
+    let null_nosrc_matches = null_nosrc_json
+        .get("matches")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    let null_word_hex = null_word_tid.to_hex();
+    assert!(
+        !null_nosrc_matches.iter().any(|m| {
+            m.get("candidate_id").and_then(|v| v.as_str()) == Some(null_word_hex.as_str())
+        }),
+        "explicit JSON null must not index literal \"null\" text: {null_nosrc_matches:?}"
+    );
+
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }

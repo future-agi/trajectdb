@@ -196,11 +196,15 @@ fn tra138_exact_time_and_omitted_time_controls() {
     assert_eq!(rows.len(), 6, "{rows:?}");
     for row in &rows {
         let start = row.get("start_ns").unwrap().as_u64().unwrap();
-        let end = row.get("end_ns").unwrap().as_u64().unwrap();
         if row.get("name").unwrap().as_str() == Some("omitted") {
             assert!((before..=after).contains(&start), "{row:?}");
-            assert_eq!(end, start);
+            assert_eq!(
+                row.get("end_ns"),
+                Some(&JsonValue::Null),
+                "span ingested without end time or duration must expose NULL end_ns: {row:?}"
+            );
         } else {
+            let end = row.get("end_ns").unwrap().as_u64().unwrap();
             assert_eq!(start, 1_705_314_600_000_000_000, "{row:?}");
             assert_eq!(end, start + 1_000_000_000, "{row:?}");
         }

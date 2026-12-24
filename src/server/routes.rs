@@ -2058,7 +2058,7 @@ fn dispatch_http_route(
         ("GET", "/api/v1/voice/sessions") => match db.list_voice_sessions() {
             Ok(sessions) => HttpResponse::json(
                 200,
-                JsonValue::Array(sessions.iter().map(|s| s.to_json()).collect())
+                JsonValue::Array(sessions.iter().map(|s| strip_internal_rls_stamp_json(s.to_json())).collect())
                     .to_canonical_string(),
             ),
             Err(e) => HttpResponse::error_json(500, &e.to_string()),
@@ -2070,7 +2070,7 @@ fn dispatch_http_route(
             match db.list_voice_turns(filter.as_deref()) {
                 Ok(turns) => HttpResponse::json(
                     200,
-                    JsonValue::Array(turns.iter().map(|t| t.to_json()).collect())
+                    JsonValue::Array(turns.iter().map(|t| strip_internal_rls_stamp_json(t.to_json())).collect())
                         .to_canonical_string(),
                 ),
                 Err(e) => HttpResponse::error_json(500, &e.to_string()),
@@ -2083,7 +2083,7 @@ fn dispatch_http_route(
             None => match db.list_media_tracks() {
                 Ok(tracks) => HttpResponse::json(
                     200,
-                    JsonValue::Array(tracks.iter().map(|t| t.to_json()).collect())
+                    JsonValue::Array(tracks.iter().map(|t| strip_internal_rls_stamp_json(t.to_json())).collect())
                         .to_canonical_string(),
                 ),
                 Err(e) => HttpResponse::error_json(500, &e.to_string()),
@@ -3614,7 +3614,7 @@ fn handle_put_media(
                 &hash_hex,
                 "allow",
             );
-            HttpResponse::json(201, saved.to_json().to_canonical_string())
+            HttpResponse::json(201, strip_internal_rls_stamp_json(saved.to_json()).to_canonical_string())
         }
         Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
         Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
@@ -4062,6 +4062,15 @@ fn validate_raw_json_rls_fields(
     Ok(())
 }
 
+fn strip_internal_rls_stamp_json(mut val: JsonValue) -> JsonValue {
+    if let JsonValue::Object(ref mut map) = val
+        && let Some(JsonValue::Object(attrs)) = map.get_mut("attributes")
+    {
+        attrs.remove(crate::model::ids::ATTR_LINKED_RLS_STAMP);
+    }
+    val
+}
+
 fn validate_and_stamp_attrs_rls(
     attrs: &mut BTreeMap<String, JsonValue>,
     user_id: Option<&mut String>,
@@ -4069,7 +4078,48 @@ fn validate_and_stamp_attrs_rls(
     preds: &[(String, String)],
     table_name: &str,
 ) -> std::result::Result<(), (u16, String)> {
+    // Always strip any client-supplied internal RLS stamp key before validation or stamping.
+    attrs.retain(|k, _| !k.eq_ignore_ascii_case(crate::model::ids::ATTR_LINKED_RLS_STAMP));
+    let stamp_linked_table = matches!(
+        table_name,
+        "voice_sessions"
+            | "voice_turns"
+            | "media_tracks"
+            | "media_assets"
+            | "computer_actions"
+            | "sensor_frames"
+    );
     if preds.is_empty() {
+        // Unscoped admin/superuser write: record explicitly supplied tenant/policy metadata into
+        // the server-controlled stamp map so admin-authored tenant rows remain visible to their
+        // intended tenant without ever trusting unverified client-supplied fields from scoped roles.
+        if stamp_linked_table {
+            let mut stamp = BTreeMap::new();
+            for (k, v) in attrs.iter() {
+                if k.starts_with("__trajectdb_") {
+                    continue;
+                }
+                if !matches!(v, JsonValue::Null) {
+                    stamp.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(uid) = user_id.as_deref()
+                && !uid.is_empty()
+            {
+                stamp.insert("user_id".into(), JsonValue::String(uid.to_string()));
+            }
+            if let Some(ag) = agent_name.as_deref()
+                && !ag.is_empty()
+            {
+                stamp.insert("agent_name".into(), JsonValue::String(ag.to_string()));
+            }
+            if !stamp.is_empty() {
+                attrs.insert(
+                    crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
+                    JsonValue::Object(stamp),
+                );
+            }
+        }
         return Ok(());
     }
     validate_json_map_against_rls(attrs, preds, table_name)?;
@@ -4103,6 +4153,7 @@ fn validate_and_stamp_attrs_rls(
     }
     let mut uid_opt = user_id;
     let mut ag_opt = agent_name;
+    let mut server_stamp = BTreeMap::new();
     for (col, expected) in preds {
         if col == "user_id"
             && let Some(uid) = uid_opt.as_deref_mut()
@@ -4118,6 +4169,13 @@ fn validate_and_stamp_attrs_rls(
         }
         attrs.retain(|k, _| !k.eq_ignore_ascii_case(col) || k == col);
         attrs.insert(col.clone(), JsonValue::String(expected.clone()));
+        server_stamp.insert(col.clone(), JsonValue::String(expected.clone()));
+    }
+    if stamp_linked_table && !server_stamp.is_empty() {
+        attrs.insert(
+            crate::model::ids::ATTR_LINKED_RLS_STAMP.into(),
+            JsonValue::Object(server_stamp),
+        );
     }
     Ok(())
 }
@@ -5050,7 +5108,7 @@ fn handle_put_computer_action(
     {
         return HttpResponse::error_json(st, &msg);
     }
-    let body = action.to_json().to_canonical_string();
+    let body = strip_internal_rls_stamp_json(action.to_json()).to_canonical_string();
     match db.put_computer_action(action) {
         Ok(()) => {
             let _ = db.record_media_owner_for_principal(&acl_key, principal);
@@ -5393,7 +5451,7 @@ fn handle_put_sensor_frame(
     if let Err((st, msg)) = check_acl_owner_for_overwrite(db, principal, &acl_key, "sensor frame") {
         return HttpResponse::error_json(st, &msg);
     }
-    let body = frame.to_json().to_canonical_string();
+    let body = strip_internal_rls_stamp_json(frame.to_json()).to_canonical_string();
     match db.put_sensor_frame(frame) {
         Ok(()) => {
             let _ = db.record_media_owner_for_principal(&acl_key, principal);
@@ -7082,7 +7140,7 @@ fn handle_put_voice_session(
         Ok(saved) => {
             let acl_key = format!("voice_session:{}", saved.session_id);
             let _ = db.record_media_owner_for_principal(&acl_key, principal);
-            HttpResponse::json(201, saved.to_json().to_canonical_string())
+            HttpResponse::json(201, strip_internal_rls_stamp_json(saved.to_json()).to_canonical_string())
         }
         Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
@@ -7167,7 +7225,7 @@ fn handle_put_voice_turn(
                 Ok(t) => {
                     let turn_acl_key = format!("voice_turn:{}", t.turn_id);
                     let _ = db.record_media_owner_for_principal(&turn_acl_key, principal);
-                    saved.push(t.to_json());
+                    saved.push(strip_internal_rls_stamp_json(t.to_json()));
                 }
                 Err(e) if db.geo_route_gate_enabled() => return db_err_to_http_resp(e),
                 Err(e) => return HttpResponse::error_json(500, &e.to_string()),
@@ -7183,7 +7241,7 @@ fn handle_put_voice_turn(
         Ok(saved) => {
             let turn_acl_key = format!("voice_turn:{}", saved.turn_id);
             let _ = db.record_media_owner_for_principal(&turn_acl_key, principal);
-            HttpResponse::json(201, saved.to_json().to_canonical_string())
+            HttpResponse::json(201, strip_internal_rls_stamp_json(saved.to_json()).to_canonical_string())
         }
         Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
@@ -7301,7 +7359,7 @@ fn handle_create_media_track(
                 saved.silence_chunks = 0;
                 saved.delta_chunks = 0;
             }
-            HttpResponse::json(201, saved.to_json().to_canonical_string())
+            HttpResponse::json(201, strip_internal_rls_stamp_json(saved.to_json()).to_canonical_string())
         }
         Err(e @ crate::error::DbError::Conflict(_)) => {
             HttpResponse::error_json(409, &e.to_string())
@@ -26926,12 +26984,17 @@ fn handle_robotics_ingest_mcap(
         }
     }
 
-    match db.ingest_mcap_bytes_with_trace_id(
+    let mcap_rls_preds = match resolve_ingest_rls_predicates(db, principal, "sensor_frames") {
+        Ok(p) => p,
+        Err((st, msg)) => return HttpResponse::error_json(st, &msg),
+    };
+    match db.ingest_mcap_bytes_with_trace_id_and_rls(
         &mcap_bytes,
         &eff_tenant,
         master_channel.as_deref(),
         max_skew_ns,
         requested_trace_id,
+        &mcap_rls_preds,
     ) {
         Ok(rep) => HttpResponse::json(201, rep.to_canonical_string()),
         Err(e @ crate::error::DbError::NotFound(_)) => {
@@ -28767,6 +28830,7 @@ fn exec_training_grpo_stream_response(
     skip_zero_variance: bool,
     cursor_token: Option<&str>,
     max_batches: Option<usize>,
+    paginate: bool,
     format: &str,
 ) -> HttpResponse {
     if world_size == 0 || rank >= world_size {
@@ -28815,6 +28879,12 @@ fn exec_training_grpo_stream_response(
         Err(e) => return db_err_to_http_resp(e),
     };
 
+    if !paginate && has_more {
+        return HttpResponse::error_json(
+            413,
+            "GRPO TDBDL1 binary stream exceeds 64 MiB safety limit; pass paginate=1 (or X-TrajectDB-Paginate: 1) or max_batches to stream in pages",
+        );
+    }
     let mut wire_bytes = Vec::new();
     let mut emitted_count = 0usize;
     let mut final_has_more = has_more;
@@ -28825,6 +28895,12 @@ fn exec_training_grpo_stream_response(
             Err(e) => return db_err_to_http_resp(e),
         };
         if wire_bytes.len().saturating_add(frame.len()) > MAX_HTTP_GRPO_STREAM_BYTES {
+            if !paginate {
+                return HttpResponse::error_json(
+                    413,
+                    "GRPO TDBDL1 binary stream exceeds 64 MiB safety limit; pass paginate=1 (or X-TrajectDB-Paginate: 1) or max_batches to stream in pages",
+                );
+            }
             if emitted_count == 0 {
                 return HttpResponse::error_json(
                     413,
@@ -28969,6 +29045,20 @@ fn handle_training_grpo_stream_post(
             Err(e) => return db_err_to_http_resp(e),
         },
     };
+    let body_paginate = match val.get("paginate") {
+        None | Some(JsonValue::Null) => false,
+        Some(JsonValue::Bool(b)) => *b,
+        Some(JsonValue::Int(i)) => *i != 0,
+        Some(JsonValue::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+        Some(_) => return HttpResponse::error_json(400, "'paginate' must be a boolean"),
+    };
+    let query_paginate = parse_query_param(&req.query, "paginate")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let hdr_paginate = req
+        .headers
+        .get("x-trajectdb-paginate")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let paginate = body_paginate || query_paginate || hdr_paginate || max_batches.is_some();
     let format = match val.get("format") {
         None | Some(JsonValue::Null) => parse_query_param(&req.query, "format")
             .unwrap_or_else(|| "json".to_string()),
@@ -28989,6 +29079,7 @@ fn handle_training_grpo_stream_post(
         skip_zero_variance,
         cursor_token.as_deref(),
         max_batches,
+        paginate,
         &format,
     )
 }
@@ -29090,6 +29181,13 @@ fn handle_training_grpo_stream_get(
             }
         },
     };
+    let query_paginate = parse_query_param(&req.query, "paginate")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let hdr_paginate = req
+        .headers
+        .get("x-trajectdb-paginate")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let paginate = query_paginate || hdr_paginate || max_batches.is_some();
     let format = parse_query_param(&req.query, "format").unwrap_or_else(|| {
         let accept = req
             .headers
@@ -29116,6 +29214,7 @@ fn handle_training_grpo_stream_get(
         skip_zero_variance,
         cursor_token.as_deref(),
         max_batches,
+        paginate,
         &format,
     )
 }

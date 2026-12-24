@@ -2639,25 +2639,28 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         assert self.endpoint is not None
         parsed = urllib.parse.urlparse(self.endpoint)
         base_q = dict(urllib.parse.parse_qsl(parsed.query))
+        initial_url_cursor = base_q.pop("cursor", None) or base_q.pop("cursor_token", None)
         base_q["rank"] = str(eff_rank)
         base_q["world_size"] = str(eff_world)
         base_q["epoch"] = str(self.epoch)
+        base_q["paginate"] = "1"
         if self.tenant_id:
             base_q["tenant_id"] = self.tenant_id
         with self._state_lock:
-            cur = self._cursor
+            cur = self._cursor or initial_url_cursor
             resume_after = self._last_batch_seq
 
         while True:
             q = dict(base_q)
+            q.pop("cursor_token", None)
             if cur:
                 q["cursor"] = cur
             else:
                 q.pop("cursor", None)
-                q.pop("cursor_token", None)
             url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(q)))
             req_headers = {
                 "Accept": "application/octet-stream, application/x-ndjson, application/json",
+                "X-TrajectDB-Paginate": "1",
                 **self.headers,
             }
             if cur:

@@ -2159,12 +2159,14 @@ impl ShreddedAttrBlock {
         }
         pos += 8;
         let bflen = varint::decode_u64(data, &mut pos)? as usize;
+        let bf_start = pos;
         pos = pos
             .checked_add(bflen)
             .ok_or_else(|| DbError::Corruption("SA02 bloom overflow".into()))?;
         if pos > data.len() {
             return Err(DbError::Corruption("truncated SA02 bloom".into()));
         }
+        let bloom_slice = &data[bf_start..pos];
         let dir_len = varint::decode_u64(data, &mut pos)? as usize;
         let dir_end = pos
             .checked_add(dir_len)
@@ -2215,6 +2217,10 @@ impl ShreddedAttrBlock {
         }
         let tail_len = varint::decode_u64(data, &mut pos)? as usize;
         if tail_len == 0 {
+            Ok(Some(false))
+        } else if let Ok(bf) = BloomFilter::decode(bloom_slice)
+            && !keys.iter().any(|k| bf.may_contain(k.as_bytes()))
+        {
             Ok(Some(false))
         } else {
             Ok(None)

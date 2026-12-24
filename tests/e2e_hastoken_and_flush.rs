@@ -627,3 +627,64 @@ fn has_hasany_hasall_and_multi_tokens_are_case_and_type_exact() {
         ]
     );
 }
+
+#[test]
+fn array_membership_handles_large_uint64_values_and_delete_predicate() {
+    let dir = TempDirGuard(std::env::temp_dir().join(format!(
+        "tdb_large_u64_has_{}",
+        SpanId::new_random().to_hex()
+    )));
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    db.query(
+        "CREATE TABLE u64_arr_t (id Int64, ids Array(UInt64)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO u64_arr_t VALUES          (1, [14695981039346656037, 7]),          (2, [42, 99])",
+    )
+    .unwrap();
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("u64_arr_t").unwrap();
+        }
+        assert_eq!(
+            db.query("SELECT id FROM u64_arr_t WHERE has(ids, 14695981039346656037)")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "flushed={flushed}: has() must match UInt64 > i64::MAX"
+        );
+        assert_eq!(
+            db.query("SELECT id FROM u64_arr_t WHERE has(ids, '14695981039346656037')")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "flushed={flushed}: has() with text-encoded parameter must match UInt64 > i64::MAX"
+        );
+        assert_eq!(
+            db.query("SELECT id FROM u64_arr_t WHERE hasAny(ids, [14695981039346656037, 1234])")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "flushed={flushed}: hasAny() must match UInt64 > i64::MAX"
+        );
+        assert_eq!(
+            db.query("SELECT id FROM u64_arr_t WHERE hasAll(ids, [14695981039346656037, 7])")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(1)]],
+            "flushed={flushed}: hasAll() must match UInt64 > i64::MAX"
+        );
+    }
+
+    // DELETE ... WHERE NOT has(ids, <large u64>) must delete only row 2 and preserve row 1.
+    db.query("DELETE FROM u64_arr_t WHERE NOT has(ids, 14695981039346656037)")
+        .unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM u64_arr_t ORDER BY id").unwrap().rows,
+        vec![vec![JsonValue::Int(1)]],
+        "DELETE WHERE NOT has(ids, large_u64) must keep the matching row"
+    );
+}

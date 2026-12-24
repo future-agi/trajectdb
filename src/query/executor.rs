@@ -1277,6 +1277,22 @@ fn known_builtin_column_type(table_hint: Option<&str>, col_name: &str) -> Option
                 "compression_ratio" => return Some("Nullable(Float64)".into()),
                 _ => {}
             },
+            "spans" if !crate::cluster::apply_level::legacy_unfinished_span_duration_active() => {
+                match low.as_str() {
+                    "end_time" => return Some("Nullable(DateTime64(9))".into()),
+                    "end_ns" => return Some("Nullable(Int64)".into()),
+                    "duration_ns" => return Some("Nullable(UInt64)".into()),
+                    "duration_ms" | "latency_ms" => return Some("Nullable(Float64)".into()),
+                    _ => {}
+                }
+            }
+            "sensor_frames"
+                if !crate::cluster::apply_level::legacy_optional_sensor_frame_pose_hz_active() =>
+            {
+                if low == "control_hz" {
+                    return Some("Nullable(Float64)".into());
+                }
+            }
             "system.settings" => match low.as_str() {
                 "name" | "value" | "description" | "type" => return Some("String".into()),
                 "changed" | "readonly" => return Some("UInt8".into()),
@@ -13227,11 +13243,39 @@ fn execute_statement_inner_body(
                         ("tool_name", "String"),
                         ("status", "LowCardinality(String)"),
                         ("start_time", "DateTime64(9)"),
-                        ("end_time", "DateTime64(9)"),
+                        (
+                            "end_time",
+                            if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                                "DateTime64(9)"
+                            } else {
+                                "Nullable(DateTime64(9))"
+                            },
+                        ),
                         ("start_ns", "Int64"),
-                        ("end_ns", "Int64"),
-                        ("duration_ns", "UInt64"),
-                        ("duration_ms", "Float64"),
+                        (
+                            "end_ns",
+                            if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                                "Int64"
+                            } else {
+                                "Nullable(Int64)"
+                            },
+                        ),
+                        (
+                            "duration_ns",
+                            if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                                "UInt64"
+                            } else {
+                                "Nullable(UInt64)"
+                            },
+                        ),
+                        (
+                            "duration_ms",
+                            if crate::cluster::apply_level::legacy_unfinished_span_duration_active() {
+                                "Float64"
+                            } else {
+                                "Nullable(Float64)"
+                            },
+                        ),
                         ("ttft_ms", "Float64"),
                         ("input_tokens", "UInt64"),
                         ("output_tokens", "UInt64"),
@@ -13591,7 +13635,15 @@ fn execute_statement_inner_body(
                     ("episode_id", "String"),
                     ("trace_id", "String"),
                     ("step_index", "UInt32"),
-                    ("control_hz", "Float64"),
+                    (
+                        "control_hz",
+                        if crate::cluster::apply_level::legacy_optional_sensor_frame_pose_hz_active()
+                        {
+                            "Float64"
+                        } else {
+                            "Nullable(Float64)"
+                        },
+                    ),
                     ("vla_latency_ms", "Float64"),
                     ("safety_interlock", "Bool"),
                     ("battery_pct", "Float64"),
@@ -41380,11 +41432,23 @@ fn execute_select_leaf_inner(
                 (HashMap::new(), FstVerifiedCache::default())
             };
 
+        let unfinished_span_fallback =
+            !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                && stmt_touches_span_end_or_duration(&stmt)
+                && spans_may_have_unfinished(
+                    if is_lww_now {
+                        &lww_candidate_segs
+                    } else {
+                        &matching_segs
+                    },
+                    &memtable_snap,
+                );
         // Only rank here when every other predicate (including injected RLS)
         // is exact on the projected columns. Otherwise use the live row snapshot.
         if !is_lww_now
             && !fast_traj_fallback
             && !needs_raw_id
+            && !unfinished_span_fallback
             && let Some(rank) = &mut ranking
             && rank.try_columnar(
                 &matching_segs,
@@ -41399,6 +41463,7 @@ fn execute_select_leaf_inner(
         let raw_id_agg_direct = ranking.is_none()
             && !is_lww_now
             && !fast_traj_fallback
+            && !unfinished_span_fallback
             && needs_raw_id
             && !stmt.distinct
             && stmt.limit_by.is_none()
@@ -41443,6 +41508,7 @@ fn execute_select_leaf_inner(
                 },
             );
         if is_raw_id_now
+            && !unfinished_span_fallback
             && !stmt.distinct
             && stmt.limit_by.is_none()
             && stmt_raw_id_vec_agg_eligible(&stmt)
@@ -41473,6 +41539,7 @@ fn execute_select_leaf_inner(
             return Ok(vec_res);
         }
         let raw_id_scan_eligible = is_raw_id_now
+            && !unfinished_span_fallback
             && !stmt_has_non_projection_raw_id(&stmt)
             && stmt.having.is_none()
             && !stmt.distinct
@@ -41503,10 +41570,6 @@ fn execute_select_leaf_inner(
             }
             return Ok(scan_res);
         }
-        let unfinished_span_fallback =
-            !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
-                && stmt_touches_span_end_or_duration(&stmt)
-                && spans_may_have_unfinished(&matching_segs, &memtable_snap);
         let needs_payload_fallback = stream_array_agg
             || unfinished_span_fallback
             || stmt
@@ -42686,6 +42749,20 @@ fn execute_select_leaf_inner(
             let mut collected: Vec<(RowMap, Span, usize)> = Vec::with_capacity(target.min(4096));
             let mut collected_spans: Vec<Span> = Vec::with_capacity(target.min(4096));
             let is_ordered = !stmt.order_by.is_empty();
+            let mut limit_excl_cols = no_prefilter_ext_cols.clone();
+            if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                && spans_may_have_unfinished(&matching_segs, &memtable_snap)
+            {
+                for c in [
+                    "end_ns",
+                    "end_time",
+                    "duration_ns",
+                    "duration_ms",
+                    "latency_ms",
+                ] {
+                    limit_excl_cols.insert(c.to_string());
+                }
+            }
             let primary_order: Option<(PrimaryOrderCol, bool)> = stmt.order_by.first().and_then(|ob| {
                 if let Some(ref e) = ob.expr
                     && !matches!(e, Expr::Column(_))
@@ -42694,9 +42771,10 @@ fn execute_select_leaf_inner(
                 }
                 let bare = ob.column.rsplit('.').next().unwrap_or(&ob.column);
                 let bare_low = bare.to_ascii_lowercase();
-                // A lossy, renamed or cleared extension column orders by its extension value, not
-                // the core field the columnar keys and segment bounds below read.
-                if no_prefilter_ext_cols.contains(&bare_low) {
+                // A lossy, renamed or cleared extension column (or nullable end/duration column
+                // when unfinished spans may exist) orders by its materialized value, not the raw
+                // columnar keys and segment bounds below.
+                if limit_excl_cols.contains(&bare_low) {
                     return None;
                 }
                 let col = match bare_low.as_str() {
@@ -42950,7 +43028,7 @@ fn execute_select_leaf_inner(
                     scan_where,
                     &mut p0_attrs,
                     Some(&ctx),
-                    &no_prefilter_ext_cols,
+                    &limit_excl_cols,
                 );
                 let mut p0_mask = crate::storage::columnar_seg::ColMask::default();
                 if let Some(ref vp) = p0_vec_pred {
@@ -43007,7 +43085,7 @@ fn execute_select_leaf_inner(
                     scan_where,
                     &mut pre_filter_attrs,
                     Some(&ctx),
-                    &no_prefilter_ext_cols,
+                    &limit_excl_cols,
                 );
                 let mut pre_filter_mask = crate::storage::columnar_seg::ColMask::default();
                 if let Some(ref vp) = pre_vec_pred {
@@ -43018,12 +43096,12 @@ fn execute_select_leaf_inner(
                         .iter()
                         .any(|seg| vec_pred_has_unindexed_attr(vp, seg))
                 });
-                // A conjunct withheld from `pre_vec_pred` because it reads a lossy, renamed or
-                // cleared extension column is NOT covered: it still needs the per-row check in
+                // A conjunct withheld from `pre_vec_pred` because it reads an excluded extension or
+                // nullable end/duration column is NOT covered: it still needs the per-row check in
                 // `process_span`, so the top-K truncations below must not cut candidates first.
                 let all_cheap_covered_by_pre_vec = !any_pre_vec_relaxed
                     && cheap_conjuncts.iter().all(|c| {
-                        if conjunct_reads_prefilter_unsafe_ext(c, &no_prefilter_ext_cols) {
+                        if conjunct_reads_prefilter_unsafe_ext(c, &limit_excl_cols) {
                             return false;
                         }
                         let mut tmp_attrs = Vec::new();
@@ -43786,12 +43864,26 @@ fn execute_select_leaf_inner(
                 Ok(())
             };
 
+            let mut hyd_excl_cols = no_prefilter_ext_cols.clone();
+            if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+                && spans_may_have_unfinished(&matching_segs, &memtable_snap)
+            {
+                for c in [
+                    "end_ns",
+                    "end_time",
+                    "duration_ns",
+                    "duration_ms",
+                    "latency_ms",
+                ] {
+                    hyd_excl_cols.insert(c.to_string());
+                }
+            }
             let mut hyd_filter_attrs: Vec<String> = Vec::new();
             let hyd_vec_pred = extract_pushable_vec_pred_excluding(
                 scan_where,
                 &mut hyd_filter_attrs,
                 Some(&ctx),
-                &no_prefilter_ext_cols,
+                &hyd_excl_cols,
             );
             let mut hyd_filter_mask = crate::storage::columnar_seg::ColMask::default();
             if let Some(ref vp) = hyd_vec_pred {
@@ -48206,15 +48298,6 @@ fn execute_select_leaf_inner(
     } else {
         (default_cols, source_rows)
     };
-    if !stmt.from_column_aliases.is_empty() && !matches!(stmt.from, TableRef::Subquery(_)) {
-        rename_rowmaps_with_column_aliases(
-            &mut default_cols,
-            &mut source_rows,
-            &stmt.from_column_aliases,
-            "table alias",
-        )?;
-    }
-
     // Rebalance ownership filter (`TRA-18`): ONLY filter `scores` (which rebalance backfill
     // migrates alongside `spans`). Never filter unmigrated auxiliary tables (`checkpoints`,
     // `rl_signals`, `plans`, `media_assets`, `voice_*`, etc.) on source shards during `PRUNING`,
@@ -48308,6 +48391,31 @@ fn execute_select_leaf_inner(
                     .all(|pol| row_satisfies_rls(row, std::slice::from_ref(*pol)))
             });
         }
+    }
+
+    // Strip internal server-stamped RLS metadata from trace-linked auxiliary rows after policy
+    // evaluation so it is never exposed in projected `attributes`.
+    if matches!(
+        stmt.from,
+        TableRef::VoiceSessions
+            | TableRef::VoiceTurns
+            | TableRef::MediaTracks
+            | TableRef::MediaAssets
+            | TableRef::ComputerActions
+            | TableRef::SensorFrames
+    ) {
+        linked_rls::strip_internal_rls_stamp(&mut source_rows);
+    }
+
+    // Apply `FROM t AS v(c1, c2, ...)` column aliases strictly AFTER rebalance and RLS filters
+    // so column renames operate only on stored columns already authorized for the caller.
+    if !stmt.from_column_aliases.is_empty() && !matches!(stmt.from, TableRef::Subquery(_)) {
+        rename_rowmaps_with_column_aliases(
+            &mut default_cols,
+            &mut source_rows,
+            &stmt.from_column_aliases,
+            "table alias",
+        )?;
     }
 
     // Apply `from_alias` qualification (e.g. `s.trace_id`) while preserving bare column names.
@@ -55621,15 +55729,21 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
                 let elem_v = eval_expr(&args[1], row, ctx);
-                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() {
-                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
-                    JsonValue::Bool(json_array_contains_value_strict(&arr_v, &elem_v, kind))
-                } else if array_temporal_normalization_enabled() {
-                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
-                    JsonValue::Bool(json_array_contains_value(&arr_v, &elem_v, kind))
-                } else {
+                if !array_temporal_normalization_enabled() {
                     let target_s = format_cell(&elem_v).to_lowercase();
                     JsonValue::Bool(json_array_contains(&arr_v, &target_s))
+                } else if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
+                    let elem_ty = resolve_array_elem_type(&args[0], ctx);
+                    JsonValue::Bool(json_array_contains_value_strict(
+                        &arr_v,
+                        &elem_v,
+                        kind,
+                        elem_ty.as_ref(),
+                    ))
+                } else {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
+                    JsonValue::Bool(json_array_contains_value(&arr_v, &elem_v, kind))
                 }
             }
             "HASCASEINSENSITIVE"
@@ -55650,11 +55764,16 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let arr_v = eval_expr(&args[0], row, ctx);
                 let strict_eq =
                     crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread();
-                if strict_eq || array_temporal_normalization_enabled() {
+                if array_temporal_normalization_enabled() {
                     let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                    let elem_ty = if strict_eq {
+                        resolve_array_elem_type(&args[0], ctx)
+                    } else {
+                        None
+                    };
                     let contains = |n: &JsonValue| {
                         if strict_eq {
-                            json_array_contains_value_strict(&arr_v, n, kind)
+                            json_array_contains_value_strict(&arr_v, n, kind, elem_ty.as_ref())
                         } else {
                             json_array_contains_value(&arr_v, n, kind)
                         }
@@ -55713,11 +55832,16 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let arr_v = eval_expr(&args[0], row, ctx);
                 let strict_eq =
                     crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread();
-                if strict_eq || array_temporal_normalization_enabled() {
+                if array_temporal_normalization_enabled() {
                     let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                    let elem_ty = if strict_eq {
+                        resolve_array_elem_type(&args[0], ctx)
+                    } else {
+                        None
+                    };
                     let contains = |n: &JsonValue| {
                         if strict_eq {
-                            json_array_contains_value_strict(&arr_v, n, kind)
+                            json_array_contains_value_strict(&arr_v, n, kind, elem_ty.as_ref())
                         } else {
                             json_array_contains_value(&arr_v, n, kind)
                         }
@@ -64446,12 +64570,138 @@ fn array_elem_equals_has(
     format_cell(item).to_lowercase() == target_low
 }
 
+fn resolve_array_elem_type(arr_expr: &Expr, ctx: &EvalContext) -> Option<CustomColType> {
+    let arr_ty = resolve_subscript_expr_type(arr_expr, ctx)?;
+    if let CustomColType::Array(elem_ty) = unwrap_custom_col_type(&arr_ty) {
+        return Some(unwrap_custom_col_type(elem_ty).clone());
+    }
+    None
+}
+
+fn json_to_exact_u128(v: &JsonValue) -> Option<u128> {
+    match v {
+        JsonValue::UInt(u) => Some(*u as u128),
+        JsonValue::Int(i) if *i >= 0 => Some(*i as u128),
+        JsonValue::String(s) => s.trim().parse::<u128>().ok(),
+        JsonValue::Float(f)
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= 0.0
+                && *f < 340_282_366_920_938_463_463_374_607_431_768_211_456.0 =>
+        {
+            Some(*f as u128)
+        }
+        _ => None,
+    }
+}
+
+fn json_to_exact_i128(v: &JsonValue) -> Option<i128> {
+    match v {
+        JsonValue::Int(i) => Some(*i as i128),
+        JsonValue::UInt(u) => Some(*u as i128),
+        JsonValue::String(s) => s.trim().parse::<i128>().ok(),
+        JsonValue::Float(f)
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= (i128::MIN as f64)
+                && *f < 170_141_183_460_469_231_731_687_303_715_884_105_728.0 =>
+        {
+            Some(*f as i128)
+        }
+        _ => None,
+    }
+}
+
+fn json_to_declared_bool(v: &JsonValue) -> Option<bool> {
+    match v {
+        JsonValue::Bool(b) => Some(*b),
+        JsonValue::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" => Some(true),
+            "false" | "f" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn array_elem_equals_by_declared_type(
+    item: &JsonValue,
+    target: &JsonValue,
+    elem_ty: &CustomColType,
+) -> Option<bool> {
+    if matches!(item, JsonValue::Null) || matches!(target, JsonValue::Null) {
+        return Some(matches!(item, JsonValue::Null) && matches!(target, JsonValue::Null));
+    }
+    match unwrap_custom_col_type(elem_ty) {
+        CustomColType::UInt8
+        | CustomColType::UInt16
+        | CustomColType::UInt32
+        | CustomColType::UInt64
+        | CustomColType::UInt128 => {
+            if let (Some(a), Some(b)) = (json_to_exact_u128(item), json_to_exact_u128(target)) {
+                return Some(a == b);
+            }
+            Some(false)
+        }
+        CustomColType::Int8
+        | CustomColType::Int16
+        | CustomColType::Int32
+        | CustomColType::Int64
+        | CustomColType::Int128 => {
+            if let (Some(a), Some(b)) = (json_to_exact_i128(item), json_to_exact_i128(target)) {
+                return Some(a == b);
+            }
+            Some(false)
+        }
+        CustomColType::Float32 | CustomColType::Float64 | CustomColType::Decimal { .. } => {
+            if matches!(item, JsonValue::String(_)) || matches!(target, JsonValue::String(_)) {
+                let to_f64 = |v: &JsonValue| match v {
+                    JsonValue::Float(f) => Some(*f),
+                    JsonValue::Int(i) => Some(*i as f64),
+                    JsonValue::UInt(u) => Some(*u as f64),
+                    JsonValue::String(s) => s.trim().parse::<f64>().ok(),
+                    _ => None,
+                };
+                if let (Some(a), Some(b)) = (to_f64(item), to_f64(target)) {
+                    return Some(a == b || (a.is_nan() && b.is_nan()));
+                }
+                return Some(false);
+            }
+            None
+        }
+        CustomColType::Bool => {
+            if let (Some(a), Some(b)) =
+                (json_to_declared_bool(item), json_to_declared_bool(target))
+            {
+                return Some(a == b);
+            }
+            Some(false)
+        }
+        CustomColType::Array(inner) => match (item, target) {
+            (JsonValue::Array(a), JsonValue::Array(b)) => Some(
+                a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|(x, y)| {
+                        array_elem_equals_exact(x, y, ArrayTemporalKind::None, Some(inner.as_ref()))
+                    }),
+            ),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn array_elem_equals_exact(
     item: &JsonValue,
     target: &JsonValue,
     kind: ArrayTemporalKind,
+    elem_ty: Option<&CustomColType>,
 ) -> bool {
     if let Some(eq) = temporal_values_equal(item, target, kind) {
+        return eq;
+    }
+    if let Some(ty) = elem_ty
+        && let Some(eq) = array_elem_equals_by_declared_type(item, target, ty)
+    {
         return eq;
     }
     match (item, target) {
@@ -64481,13 +64731,13 @@ fn array_elem_equals_exact(
             a.len() == b.len()
                 && a.iter()
                     .zip(b.iter())
-                    .all(|(x, y)| array_elem_equals_exact(x, y, ArrayTemporalKind::None))
+                    .all(|(x, y)| array_elem_equals_exact(x, y, ArrayTemporalKind::None, None))
         }
         (JsonValue::Object(a), JsonValue::Object(b)) => {
             a.len() == b.len()
                 && a.iter().all(|(k, v)| {
                     b.get(k)
-                        .is_some_and(|bv| array_elem_equals_exact(v, bv, ArrayTemporalKind::None))
+                        .is_some_and(|bv| array_elem_equals_exact(v, bv, ArrayTemporalKind::None, None))
                 })
         }
         _ => false,
@@ -64498,20 +64748,26 @@ fn json_array_contains_value_strict(
     arr_v: &JsonValue,
     target: &JsonValue,
     kind: ArrayTemporalKind,
+    elem_ty: Option<&CustomColType>,
 ) -> bool {
     match arr_v {
         JsonValue::Array(items) => items
             .iter()
-            .any(|it| array_elem_equals_exact(it, target, kind)),
+            .any(|it| array_elem_equals_exact(it, target, kind, elem_ty)),
         JsonValue::String(s) => {
             if let Ok(JsonValue::Array(items)) = crate::codec::json::parse(s) {
                 return items
                     .iter()
-                    .any(|it| array_elem_equals_exact(it, target, kind));
+                    .any(|it| array_elem_equals_exact(it, target, kind, elem_ty));
             }
             s.split(',').any(|p| {
                 let cleaned = p.trim().trim_matches('"');
-                array_elem_equals_exact(&JsonValue::String(cleaned.to_string()), target, kind)
+                array_elem_equals_exact(
+                    &JsonValue::String(cleaned.to_string()),
+                    target,
+                    kind,
+                    elem_ty,
+                )
             })
         }
         _ => false,
@@ -117878,51 +118134,149 @@ fn is_span_end_or_duration_col(raw: &str) -> bool {
     )
 }
 
+fn expr_touches_span_end_or_duration(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(c) => c == "*" || c.ends_with(".*") || is_span_end_or_duration_col(c),
+        Expr::JsonExtract { column, .. } => is_span_end_or_duration_col(column),
+        Expr::Binary { left, right, .. } => {
+            expr_touches_span_end_or_duration(left) || expr_touches_span_end_or_duration(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. } => expr_touches_span_end_or_duration(e),
+        Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => true,
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_touches_span_end_or_duration(expr)
+                || expr_touches_span_end_or_duration(low)
+                || expr_touches_span_end_or_duration(high)
+        }
+        Expr::Function { name, args } => {
+            if name == "__WILDCARD_EXCEPT__" {
+                return true;
+            }
+            // `COUNT(*)` counts rows without reading any column values.
+            if name.eq_ignore_ascii_case("COUNT")
+                && args.len() == 1
+                && matches!(&args[0], Expr::Column(c) if c == "*")
+            {
+                return false;
+            }
+            args.iter().any(expr_touches_span_end_or_duration)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(expr_touches_span_end_or_duration)
+                || branches.iter().any(|(w, t)| {
+                    expr_touches_span_end_or_duration(w) || expr_touches_span_end_or_duration(t)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_touches_span_end_or_duration)
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_touches_span_end_or_duration)
+                || partition_by.iter().any(|c| is_span_end_or_duration_col(c))
+                || partition_by_exprs
+                    .iter()
+                    .any(expr_touches_span_end_or_duration)
+                || order_by.iter().any(|ob| {
+                    ob.expr
+                        .as_ref()
+                        .is_some_and(expr_touches_span_end_or_duration)
+                        || is_span_end_or_duration_col(&ob.column)
+                })
+        }
+        Expr::Lambda { body, .. } => expr_touches_span_end_or_duration(body),
+        _ => false,
+    }
+}
+
 fn stmt_touches_span_end_or_duration(stmt: &SelectStmt) -> bool {
-    let mut cols = Vec::new();
-    let mut has_wildcard = false;
     for p in &stmt.projections {
         match p {
             SelectItem::Wildcard => return true,
             SelectItem::Expr { expr, .. } => {
-                expr_collect_col_refs(expr, &mut cols, &mut has_wildcard);
+                if expr_touches_span_end_or_duration(expr) {
+                    return true;
+                }
             }
         }
     }
-    if let Some(ref w) = stmt.where_clause {
-        expr_collect_col_refs(w, &mut cols, &mut has_wildcard);
+    if stmt
+        .where_clause
+        .as_ref()
+        .is_some_and(expr_touches_span_end_or_duration)
+    {
+        return true;
     }
     for j in &stmt.joins {
-        if let Some(ref on_e) = j.on {
-            expr_collect_col_refs(on_e, &mut cols, &mut has_wildcard);
+        if j.on.as_ref().is_some_and(expr_touches_span_end_or_duration) {
+            return true;
         }
     }
     for aj in &stmt.array_joins {
-        expr_collect_col_refs(&aj.expr, &mut cols, &mut has_wildcard);
+        if expr_touches_span_end_or_duration(&aj.expr) {
+            return true;
+        }
     }
     if !stmt.group_by_exprs.is_empty() {
-        for ge in &stmt.group_by_exprs {
-            expr_collect_col_refs(ge, &mut cols, &mut has_wildcard);
+        if stmt
+            .group_by_exprs
+            .iter()
+            .any(expr_touches_span_end_or_duration)
+        {
+            return true;
         }
-    } else {
-        cols.extend(stmt.group_by.iter().cloned());
+    } else if stmt
+        .group_by
+        .iter()
+        .any(|c| is_span_end_or_duration_col(c))
+    {
+        return true;
     }
-    if let Some(ref h) = stmt.having {
-        expr_collect_col_refs(h, &mut cols, &mut has_wildcard);
+    if stmt
+        .having
+        .as_ref()
+        .is_some_and(expr_touches_span_end_or_duration)
+    {
+        return true;
     }
     for ob in &stmt.order_by {
-        if let Some(ref e) = ob.expr {
-            expr_collect_col_refs(e, &mut cols, &mut has_wildcard);
-        } else if !ob.column.is_empty() {
-            cols.push(ob.column.clone());
+        if ob
+            .expr
+            .as_ref()
+            .is_some_and(expr_touches_span_end_or_duration)
+            || (!ob.column.is_empty() && is_span_end_or_duration_col(&ob.column))
+        {
+            return true;
         }
     }
-    if let Some((_, ref by_exprs)) = stmt.limit_by {
-        for e in by_exprs {
-            expr_collect_col_refs(e, &mut cols, &mut has_wildcard);
-        }
+    if let Some((_, ref by_exprs)) = stmt.limit_by
+        && by_exprs.iter().any(expr_touches_span_end_or_duration)
+    {
+        return true;
     }
-    has_wildcard || cols.iter().any(|c| is_span_end_or_duration_col(c))
+    false
 }
 
 fn spans_may_have_unfinished(
@@ -117930,12 +118284,7 @@ fn spans_may_have_unfinished(
     memtable: &[Arc<Span>],
 ) -> bool {
     memtable.iter().any(|sp| sp.is_unfinished())
-        || matching_segs.iter().any(|seg| {
-            !matches!(
-                seg.has_any_shredded_attr_key(&[crate::model::ids::ATTR_PARTIAL_MASK]),
-                Ok(Some(false))
-            )
-        })
+        || matching_segs.iter().any(|seg| seg.may_have_unfinished_spans())
 }
 
 fn collect_alias_referenced_cols(stmt: &SelectStmt, alias: &str) -> Option<Vec<String>> {
@@ -120945,57 +121294,105 @@ fn execute_join(
                 }
             }
             let semantic_asof = !crate::cluster::apply_level::legacy_asof_semantic_key_selection_active();
-            let mut candidates: Vec<(Expr, BinOp, Expr, Expr)> = Vec::new();
-            for conj in residuals {
-                if let Expr::Binary {
-                    left: ref l_expr,
-                    op,
-                    right: ref r_expr,
-                } = conj
-                    && matches!(op, BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt)
-                {
-                    let (ll, lr) = expr_side(l_expr);
-                    let (rl, rr) = expr_side(r_expr);
-                    if ll && !lr && rr && !rl {
-                        candidates.push((l_expr.as_ref().clone(), op, r_expr.as_ref().clone(), conj));
-                        continue;
-                    } else if lr && !ll && rl && !rr {
-                        candidates.push((
-                            r_expr.as_ref().clone(),
-                            flip_ineq(op),
-                            l_expr.as_ref().clone(),
-                            conj,
-                        ));
-                        continue;
+            if !semantic_asof {
+                for conj in residuals {
+                    if asof_pred.is_none()
+                        && let Expr::Binary {
+                            left: ref l_expr,
+                            op,
+                            right: ref r_expr,
+                        } = conj
+                        && matches!(op, BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt)
+                    {
+                        let (ll, lr) = expr_side(l_expr);
+                        let (rl, rr) = expr_side(r_expr);
+                        if ll && !lr && rr && !rl {
+                            asof_pred = Some((l_expr.as_ref().clone(), op, r_expr.as_ref().clone()));
+                            continue;
+                        } else if lr && !ll && rl && !rr {
+                            asof_pred = Some((
+                                r_expr.as_ref().clone(),
+                                flip_ineq(op),
+                                l_expr.as_ref().clone(),
+                            ));
+                            continue;
+                        }
+                    }
+                    other_residuals.push(conj);
+                }
+            } else {
+                fn expr_col_set(e: &Expr) -> std::collections::BTreeSet<String> {
+                    let mut cols = Vec::new();
+                    let mut wild = false;
+                    expr_collect_col_refs(e, &mut cols, &mut wild);
+                    cols.into_iter().map(|c| c.to_ascii_lowercase()).collect()
+                }
+                // Identify cross-table inequality candidates by their index in `residuals` so
+                // every non-chosen residual keeps its exact written evaluation order.
+                let mut candidates: Vec<(usize, Expr, BinOp, Expr)> = Vec::new();
+                for (idx, conj) in residuals.iter().enumerate() {
+                    if let Expr::Binary {
+                        left: l_expr,
+                        op,
+                        right: r_expr,
+                    } = conj
+                        && matches!(op, BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt)
+                    {
+                        let (ll, lr) = expr_side(l_expr);
+                        let (rl, rr) = expr_side(r_expr);
+                        if ll && !lr && rr && !rl {
+                            candidates.push((idx, l_expr.as_ref().clone(), *op, r_expr.as_ref().clone()));
+                        } else if lr && !ll && rl && !rr {
+                            candidates.push((
+                                idx,
+                                r_expr.as_ref().clone(),
+                                flip_ineq(*op),
+                                l_expr.as_ref().clone(),
+                            ));
+                        }
                     }
                 }
-                other_residuals.push(conj);
-            }
-            if !candidates.is_empty() {
-                let chosen_idx = if !semantic_asof || candidates.len() == 1 {
-                    0
+                let chosen_res_idx = if candidates.is_empty() {
+                    None
+                } else if candidates.len() == 1 {
+                    let (res_idx, l, op, r) = candidates.into_iter().next().unwrap();
+                    asof_pred = Some((l, op, r));
+                    Some(res_idx)
                 } else {
                     let offset_free: Vec<usize> = candidates
                         .iter()
                         .enumerate()
-                        .filter(|(_, (l, _, r, _))| {
+                        .filter(|(_, (_, l, _, r))| {
                             !expr_has_asof_offset(l) && !expr_has_asof_offset(r)
                         })
                         .map(|(i, _)| i)
                         .collect();
-                    if offset_free.len() == 1 {
-                        offset_free[0]
-                    } else {
+                    if offset_free.len() != 1 {
                         return Err(DbError::InvalidArgument(
-                            "ambiguous ASOF JOIN ON clause: multiple cross-table inequalities must contain exactly one offset-free anchor inequality (such as `r.ts <= l.ts`) with any remaining inequalities expressing offset bounds".into(),
+                            "ambiguous ASOF JOIN ON clause: multiple cross-table inequalities must contain exactly one offset-free anchor inequality (such as `r.ts <= l.ts`) with any remaining inequalities expressing offset bounds on the same columns".into(),
                         ));
                     }
+                    let anchor_i = offset_free[0];
+                    let anchor_l_cols = expr_col_set(&candidates[anchor_i].1);
+                    let anchor_r_cols = expr_col_set(&candidates[anchor_i].3);
+                    let all_bounds_match_anchor = candidates.iter().enumerate().all(|(i, (_, l, _, r))| {
+                        i == anchor_i
+                            || ((expr_has_asof_offset(l) || expr_has_asof_offset(r))
+                                && expr_col_set(l) == anchor_l_cols
+                                && expr_col_set(r) == anchor_r_cols)
+                    });
+                    if !all_bounds_match_anchor {
+                        return Err(DbError::InvalidArgument(
+                            "ambiguous ASOF JOIN ON clause: multiple cross-table inequalities must compare the same left and right match columns (one offset-free anchor inequality plus offset window bounds)".into(),
+                        ));
+                    }
+                    let (res_idx, l, op, r) = candidates.swap_remove(anchor_i);
+                    asof_pred = Some((l, op, r));
+                    Some(res_idx)
                 };
-                for (i, (l, op, r, orig)) in candidates.into_iter().enumerate() {
-                    if i == chosen_idx {
-                        asof_pred = Some((l, op, r));
-                    } else {
-                        other_residuals.push(orig);
+                for (idx, conj) in residuals.into_iter().enumerate() {
+                    if Some(idx) != chosen_res_idx {
+                        other_residuals.push(conj);
                     }
                 }
             }

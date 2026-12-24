@@ -566,6 +566,14 @@ impl Ranking {
         let [p] = self.predicates.as_slice() else {
             return Ok(false);
         };
+        if !crate::cluster::apply_level::legacy_unfinished_span_duration_active()
+            && p.filter
+                .as_ref()
+                .is_some_and(super::expr_touches_span_end_or_duration)
+            && super::spans_may_have_unfinished(segments, memtable)
+        {
+            return Ok(false);
+        }
         let mut attrs = Vec::new();
         let pred = match &p.filter {
             Some(filter) => match compile_vec_pred(filter, &mut attrs, Some(&*ctx)) {

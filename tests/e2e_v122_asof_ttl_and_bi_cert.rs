@@ -566,7 +566,24 @@ fn asof_join_window_condition_order_invariant_and_ambiguous_rejected() {
         "two unshifted ASOF inequalities must return InvalidArgument, got {amb2:?}"
     );
 
-    // Rolling-upgrade parity: apply level 2 preserves legacy first-inequality order (975).
+    // Unrelated cross-table inequality paired with an offset bound on a different column must
+    // be rejected rather than adopting the unrelated column as the ASOF match key.
+    db.query("CREATE TABLE cam_sz (ep String, ts Int64, sz Int64) ENGINE = MergeTree ORDER BY (ep, ts)")
+        .unwrap();
+    db.query("CREATE TABLE joints_sz (ep String, ts Int64, sz Int64, v Float64) ENGINE = MergeTree ORDER BY (ep, ts)")
+        .unwrap();
+    db.query("INSERT INTO cam_sz VALUES ('e1', 1000, 10)").unwrap();
+    db.query("INSERT INTO joints_sz VALUES ('e1', 980, 12, 1.0), ('e1', 995, 15, 2.0)").unwrap();
+    let unrelated = db.query(
+        "SELECT c.ts, j.ts, j.v FROM cam_sz c ASOF JOIN joints_sz j          ON c.ep = j.ep AND j.sz >= c.sz AND j.ts >= c.ts - 30",
+    );
+    assert!(
+        matches!(unrelated, Err(trajectdb::error::DbError::InvalidArgument(_))),
+        "unrelated inequality paired with offset bound must return InvalidArgument, got {unrelated:?}"
+    );
+
+    // Rolling-upgrade parity: apply level 2 preserves legacy first-inequality order (975)
+    // and written residual evaluation order.
     {
         let _lvl2 = ApplyLevelScope::enter(2);
         let l2 = db.query(q_limit_first).unwrap().rows;
@@ -577,6 +594,21 @@ fn asof_join_window_condition_order_invariant_and_ambiguous_rejected() {
                 JsonValue::Int(975),
                 JsonValue::Float(1.0),
             ]]
+        );
+        let l2_unrel = db
+            .query(
+                "SELECT c.ts, j.ts, j.v FROM cam_sz c ASOF JOIN joints_sz j                  ON c.ep = j.ep AND j.sz >= c.sz AND j.ts >= c.ts - 30",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l2_unrel,
+            vec![vec![
+                JsonValue::Int(1000),
+                JsonValue::Int(980),
+                JsonValue::Float(1.0),
+            ]],
+            "apply level 2 must preserve legacy first-inequality evaluation order"
         );
     }
 }
