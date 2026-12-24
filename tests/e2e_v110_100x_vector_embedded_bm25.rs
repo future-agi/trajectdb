@@ -2629,7 +2629,20 @@ fn coordinator_vectors_build_single_shard_items_allow_empty_clear_and_dim_mismat
     let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
     let coord_addr = coord.addr.to_string();
 
-    // 1. Explicit `{"items": [...]}` build via coordinator MUST route to a single shard (NOT
+    // 1. Non-object JSON bodies must be rejected with HTTP 400 on both shard and coordinator.
+    for bad in ["[]", "\"str\"", "123", "true", "null"] {
+        let (st_s, _) = http_request_raw(
+            &srv0.addr.to_string(),
+            "POST",
+            "/api/v1/vectors/build",
+            bad,
+        );
+        assert_eq!(st_s, 400, "shard must reject non-object body {bad} with 400");
+        let (st_c, _) = http_request_raw(&coord_addr, "POST", "/api/v1/vectors/build", bad);
+        assert_eq!(st_c, 400, "coordinator must reject non-object body {bad} with 400");
+    }
+
+    // 2. Explicit `{"items": [...]}` build via coordinator MUST route to a single shard (NOT
     //    duplicate across both shards!).
     let explicit_req = r#"{"dim":4,"metric":"cosine","nlist":1,"items":[
         {"trace_id":"00000000000000000000000000000001","span_id":"0000000000000001","tenant_id":"t1","vector":[1,0,0,0]},
@@ -2644,8 +2657,45 @@ fn coordinator_vectors_build_single_shard_items_allow_empty_clear_and_dim_mismat
         "explicit items build must NOT duplicate onto shard 1"
     );
 
-    // 2. Stored-span rebuild with `allow_empty: true` on a shard that now has zero matching spans
-    //    MUST clear/detach any previously attached stale `.tivf` on that shard!
+    // 3. `allow_empty: false` stored-span build when 0 matching spans exist across all shards
+    //    MUST return HTTP 400 WITHOUT wiping shard 0's pre-existing `.tivf`!
+    let (st_empty_err, body_empty_err) = http_request_raw(
+        &coord_addr,
+        "POST",
+        "/api/v1/vectors/build",
+        r#"{"source":"spans","metric":"cosine","nlist":1,"allow_empty":false}"#,
+    );
+    assert_eq!(
+        st_empty_err, 400,
+        "allow_empty=false with 0 stored spans must return 400: {body_empty_err}"
+    );
+    assert_eq!(
+        db0.ivf_vector_summary().unwrap().map(|s| s.total_vectors),
+        Some(2),
+        "failed allow_empty=false build must NOT wipe pre-existing .tivf on shard 0"
+    );
+
+    // 4. `allow_empty: true` with 0 matching spans clears stale `.tivf` and reports
+    //    `has_exact_tv01: false`.
+    let (st_ae, body_ae) = http_request_raw(
+        &coord_addr,
+        "POST",
+        "/api/v1/vectors/build",
+        r#"{"source":"spans","metric":"cosine","nlist":1,"allow_empty":true}"#,
+    );
+    assert_eq!(st_ae, 200, "allow_empty=true with 0 spans failed: {st_ae} {body_ae}");
+    let ae_json = json::parse(&body_ae).unwrap();
+    assert_eq!(ae_json.get("total_vectors").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(ae_json.get("has_exact_tv01").and_then(|v| v.as_bool()), Some(false));
+    assert!(db0.ivf_vector_summary().unwrap().is_none());
+
+    // Re-seed shard 0 with an explicit `.tivf` to confirm step 5 clears it once shard 1 has data.
+    let (st_reseed, _) = http_request_raw(&coord_addr, "POST", "/api/v1/vectors/build", explicit_req);
+    assert_eq!(st_reseed, 200);
+    assert_eq!(db0.ivf_vector_summary().unwrap().map(|s| s.total_vectors), Some(2));
+
+    // 5. Stored-span rebuild with `allow_empty` on a shard that now has zero matching spans
+    //    (while another shard has spans) MUST clear/detach stale `.tivf` on the empty shard!
     db1.ingest_span(Span {
         trace_id: TraceId::new_random(),
         span_id: SpanId::new_random(),
@@ -2657,7 +2707,7 @@ fn coordinator_vectors_build_single_shard_items_allow_empty_clear_and_dim_mismat
     })
     .unwrap();
     db1.flush().unwrap();
-    // Shard 0 currently has a stale `.tivf` from step 1 and 0 stored spans; shard 1 has 1 span.
+    // Shard 0 currently has a stale `.tivf` and 0 stored spans; shard 1 has 1 span (dim 4).
     let (st_rb, body_rb) = http_request_raw(
         &coord_addr,
         "POST",
@@ -2674,7 +2724,8 @@ fn coordinator_vectors_build_single_shard_items_allow_empty_clear_and_dim_mismat
     );
     assert_eq!(db1.ivf_vector_summary().unwrap().map(|s| s.total_vectors), Some(1));
 
-    // 3. Cross-shard embedding dimension mismatch when `dim` is omitted MUST be rejected (400)!
+    // 6. Cross-shard embedding dimension mismatch when `dim` is omitted MUST be rejected (400)
+    //    BEFORE mutating or wiping ANY shard's `.tivf`!
     db0.ingest_span(Span {
         trace_id: TraceId::new_random(),
         span_id: SpanId::new_random(),
@@ -2700,6 +2751,15 @@ fn coordinator_vectors_build_single_shard_items_allow_empty_clear_and_dim_mismat
         body_mis.contains("dimension mismatch"),
         "expected dimension mismatch error message, got: {body_mis}"
     );
+    assert!(
+        db0.ivf_vector_summary().unwrap().is_none(),
+        "rejected cross-shard dim mismatch must NOT build a mismatched .tivf on shard 0"
+    );
+    assert_eq!(
+        db1.ivf_vector_summary().unwrap().map(|s| (s.dim, s.total_vectors)),
+        Some((4, 1)),
+        "rejected cross-shard dim mismatch must preserve shard 1's existing .tivf untouched"
+    );
 
     drop(coord);
     srv0.stop();
@@ -2707,4 +2767,342 @@ fn coordinator_vectors_build_single_shard_items_allow_empty_clear_and_dim_mismat
     drop(db0);
     drop(db1);
     let _ = fs::remove_dir_all(&cdir);
+}
+
+#[test]
+fn build_ivf_from_spans_first_time_concurrent_lww_overwrite_reinsert_and_legacy_tombstone() {
+    use trajectdb::engine::{set_ivf_build_before_install_hook, VectorSearchIndex};
+
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            set_ivf_build_before_install_hook(None);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_ivf_first_build_races_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Seed initial flushed spans on a DB with NO prior `.tivf`:
+    // - `lww_upd_sid`: will be LWW-updated from [1,0,0,0] to [0.2,0.98,0,0] during first build.
+    // - `plain_ovw_sid`: will be plain-overwritten from [0,1,0,0] to [0.98,0.2,0,0] during build.
+    // - `del_reins_sid`: will be DELETEd and re-inserted with [0,0.3,0.95,0] during build.
+    // - `lww_del_sid`: will be LWW-deleted (tombstone) during build and must NOT reappear.
+    let lww_upd_tid = TraceId::new_random();
+    let lww_upd_sid = SpanId::new_random();
+    let plain_ovw_tid = TraceId::new_random();
+    let plain_ovw_sid = SpanId::new_random();
+    let del_reins_tid = TraceId::new_random();
+    let del_reins_sid = SpanId::new_random();
+    let lww_del_tid = TraceId::new_random();
+    let lww_del_sid = SpanId::new_random();
+
+    let mk_lww = |tid: TraceId, sid: SpanId, name: &str, ver: i64, deleted: bool, emb: Option<Vec<f32>>| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("_version".into(), JsonValue::Int(ver));
+        attrs.insert("is_deleted".into(), JsonValue::Bool(deleted));
+        Span {
+            trace_id: tid,
+            span_id: sid,
+            name: name.into(),
+            embedding: emb,
+            attributes: attrs,
+            start_ns: 1_000 + ver as u64,
+            end_ns: 1_050 + ver as u64,
+            ..Span::default()
+        }
+    };
+
+    db.ingest_spans_lww(vec![
+        mk_lww(lww_upd_tid, lww_upd_sid, "lww_v1", 1, false, Some(vec![1.0, 0.0, 0.0, 0.0])),
+        mk_lww(lww_del_tid, lww_del_sid, "lww_del_v1", 1, false, Some(vec![0.0, 0.0, 0.0, 1.0])),
+    ])
+    .unwrap();
+    db.ingest_spans(vec![
+        Span {
+            trace_id: plain_ovw_tid,
+            span_id: plain_ovw_sid,
+            name: "plain_v1".into(),
+            embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+            start_ns: 2_000,
+            end_ns: 2_050,
+            ..Span::default()
+        },
+        Span {
+            trace_id: del_reins_tid,
+            span_id: del_reins_sid,
+            name: "del_reins_v1".into(),
+            embedding: Some(vec![0.0, 0.0, 1.0, 0.0]),
+            start_ns: 2_100,
+            end_ns: 2_150,
+            ..Span::default()
+        },
+    ])
+    .unwrap();
+    for i in 0..4u64 {
+        db.ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("bg_{i}"),
+            embedding: Some(vec![0.5, 0.5, 0.5, 0.5]),
+            start_ns: 3_000 + i * 10,
+            end_ns: 3_005 + i * 10,
+            ..Span::default()
+        })
+        .unwrap();
+    }
+    db.flush().unwrap();
+
+    let _reset = HookReset;
+    let db_hook = db.clone();
+    let target_dir = dir.clone();
+    set_ivf_build_before_install_hook(Some(Arc::new(move |hook_dir: &std::path::Path| {
+        if hook_dir != target_dir {
+            return;
+        }
+        // 1. Concurrent LWW update to a built span on a first-time build (no prior `.tivf`).
+        let mut attrs_u = BTreeMap::new();
+        attrs_u.insert("_version".into(), JsonValue::Int(2));
+        attrs_u.insert("is_deleted".into(), JsonValue::Bool(false));
+        db_hook
+            .ingest_spans_lww(vec![Span {
+                trace_id: lww_upd_tid,
+                span_id: lww_upd_sid,
+                name: "lww_v2".into(),
+                embedding: Some(vec![0.2, 0.98, 0.0, 0.0]),
+                attributes: attrs_u,
+                start_ns: 4_000,
+                end_ns: 4_050,
+                ..Span::default()
+            }])
+            .unwrap();
+        // 2. Concurrent plain `ingest_spans` overwrite of a built span on a first-time build.
+        db_hook
+            .ingest_spans(vec![Span {
+                trace_id: plain_ovw_tid,
+                span_id: plain_ovw_sid,
+                name: "plain_v2".into(),
+                embedding: Some(vec![0.98, 0.2, 0.0, 0.0]),
+                start_ns: 4_100,
+                end_ns: 4_150,
+                ..Span::default()
+            }])
+            .unwrap();
+        // 3. Concurrent DELETE followed by RE-INSERT of the same span ID with a new vector.
+        db_hook
+            .query(&format!(
+                "DELETE FROM spans WHERE span_id = '{}'",
+                del_reins_sid.to_hex()
+            ))
+            .unwrap();
+        db_hook
+            .ingest_span(Span {
+                trace_id: del_reins_tid,
+                span_id: del_reins_sid,
+                name: "del_reins_v2".into(),
+                embedding: Some(vec![0.0, 0.3, 0.95, 0.0]),
+                start_ns: 4_200,
+                end_ns: 4_250,
+                ..Span::default()
+            })
+            .unwrap();
+        // 4. Concurrent LWW tombstone deleting a built span (must NOT be enrolled).
+        let mut attrs_d = BTreeMap::new();
+        attrs_d.insert("_version".into(), JsonValue::Int(2));
+        attrs_d.insert("is_deleted".into(), JsonValue::Bool(true));
+        db_hook
+            .ingest_spans_lww(vec![Span {
+                trace_id: lww_del_tid,
+                span_id: lww_del_sid,
+                name: "lww_del_v2".into(),
+                embedding: None,
+                attributes: attrs_d,
+                start_ns: 4_300,
+                end_ns: 4_350,
+                ..Span::default()
+            }])
+            .unwrap();
+    })));
+
+    let sum = db
+        .build_ivf_vector_index_from_spans(&IvfBuildConfig {
+            dim: 4,
+            nlist: 2,
+            ..IvfBuildConfig::default()
+        })
+        .unwrap();
+    assert!(sum.total_vectors >= 4);
+    drop(_reset);
+
+    let verify_state = |label: &str, d: &TrajectDb| {
+        let out_lww = d
+            .search_vector_index(&[0.2, 0.98, 0.0, 0.0], 3, 2, None, true)
+            .unwrap()
+            .expect("IVF must serve updated LWW span");
+        assert_eq!(out_lww.index, VectorSearchIndex::Ivf, "{label}");
+        assert_eq!(
+            out_lww.hits.first().map(|h| h.span_id),
+            Some(lww_upd_sid),
+            "{label}: concurrent LWW update must win at new vector: {:?}",
+            out_lww.hits
+        );
+        assert!(out_lww.hits[0].distance < 1e-3, "{label}");
+
+        let out_plain = d
+            .search_vector_index(&[0.98, 0.2, 0.0, 0.0], 3, 2, None, true)
+            .unwrap()
+            .expect("IVF must serve plain-overwritten span");
+        assert_eq!(out_plain.index, VectorSearchIndex::Ivf, "{label}");
+        assert_eq!(
+            out_plain.hits.first().map(|h| h.span_id),
+            Some(plain_ovw_sid),
+            "{label}: concurrent plain overwrite must win at new vector: {:?}",
+            out_plain.hits
+        );
+        assert!(out_plain.hits[0].distance < 1e-3, "{label}");
+        // Verify stale v1 vector [1,0,0,0] does NOT return `lww_upd_sid` with distance ~0.
+        let out_stale = d
+            .search_vector_index(&[1.0, 0.0, 0.0, 0.0], 3, 2, None, true)
+            .unwrap()
+            .unwrap();
+        assert!(
+            out_stale
+                .hits
+                .iter()
+                .all(|h| h.span_id != lww_upd_sid || h.distance > 0.5),
+            "{label}: stale v1 vector for lww_upd_sid must be masked: {:?}",
+            out_stale.hits
+        );
+
+        let out_reins = d
+            .search_vector_index(&[0.0, 0.3, 0.95, 0.0], 3, 2, None, true)
+            .unwrap()
+            .expect("IVF must serve delete-then-reinsert span");
+        assert_eq!(out_reins.index, VectorSearchIndex::Ivf, "{label}");
+        assert_eq!(
+            out_reins.hits.first().map(|h| h.span_id),
+            Some(del_reins_sid),
+            "{label}: delete-then-reinsert span must be enrolled: {:?}",
+            out_reins.hits
+        );
+        assert!(out_reins.hits[0].distance < 1e-3, "{label}");
+
+        let out_del = d
+            .search_vector_index(&[0.0, 0.0, 0.0, 1.0], 8, 2, None, true)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !out_del.hits.iter().any(|h| h.span_id == lww_del_sid),
+            "{label}: concurrent LWW-deleted span must not appear: {:?}",
+            out_del.hits
+        );
+    };
+
+    verify_state("live", &db);
+    drop(db);
+    let mut cfg_reopen = DbConfig::new(&dir);
+    cfg_reopen.auto_sketch_embeddings = false;
+    let db_reopen = TrajectDb::open(cfg_reopen).unwrap();
+    verify_state("reopen", &db_reopen);
+    drop(db_reopen);
+    let _ = fs::remove_dir_all(&dir);
+
+    // 5. Verify `legacy_lww_tombstones` (level-1 Multi-Raft shards without durable tombstones)
+    //    are honored by `build_ivf_vector_index_from_spans` and `probe_ivf_stored_spans`.
+    {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+        use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
+        let l1_dir = std::env::temp_dir().join(format!(
+            "tdb_ivf_legacy_tomb_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&l1_dir);
+        let mut l1_cfg = DbConfig::new(l1_dir.join("db"));
+        l1_cfg.auto_sketch_embeddings = false;
+        let l1_db = Arc::new(TrajectDb::open(l1_cfg).unwrap());
+        let mut rcfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::from([(2, "127.0.0.1:1".into())]),
+            l1_dir.join("raft"),
+            Arc::clone(&l1_db),
+        );
+        rcfg.apply_level_max_override = Some(1);
+        let group = ShardRaftGroup::open(rcfg).unwrap();
+        assert_eq!(group.apply_level(), 1);
+
+        let keep_tid = TraceId::new_random();
+        let keep_sid = SpanId::new_random();
+        let dead_tid = TraceId::new_random();
+        let dead_sid = SpanId::new_random();
+        let ae1 = AppendEntriesReq {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            leader_commit: 1,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::from_spans(
+                    1,
+                    &[
+                        mk_lww(keep_tid, keep_sid, "keep_l1", 1, false, Some(vec![1.0, 0.0, 0.0, 0.0])),
+                        mk_lww(dead_tid, dead_sid, "dead_l1", 1, false, Some(vec![0.0, 1.0, 0.0, 0.0])),
+                    ],
+                )
+                .to_bytes(),
+            }],
+        };
+        assert!(group.handle_append_entries(&ae1).unwrap().success);
+        l1_db.flush().unwrap();
+
+        // Apply LWW tombstone at apply level 1 so it populates `legacy_lww_tombstones`.
+        let ae2 = AppendEntriesReq {
+            term: 1,
+            leader_id: 2,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            leader_commit: 2,
+            entries: vec![RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::from_spans(
+                    1,
+                    &[mk_lww(dead_tid, dead_sid, "dead_l1_tomb", 2, true, None)],
+                )
+                .to_bytes(),
+            }],
+        };
+        assert!(group.handle_append_entries(&ae2).unwrap().success);
+
+        assert_eq!(l1_db.probe_ivf_stored_spans(0).unwrap(), (4, 1));
+        let l1_sum = l1_db
+            .build_ivf_vector_index_from_spans(&IvfBuildConfig {
+                dim: 4,
+                nlist: 1,
+                ..IvfBuildConfig::default()
+            })
+            .unwrap();
+        assert_eq!(
+            l1_sum.total_vectors, 1,
+            "legacy level-1 LWW tombstone must exclude deleted span from stored-span IVF build"
+        );
+        let out_l1 = l1_db
+            .search_vector_index(&[0.0, 1.0, 0.0, 0.0], 5, 1, None, true)
+            .unwrap()
+            .unwrap();
+        assert!(!out_l1.hits.iter().any(|h| h.span_id == dead_sid));
+        drop(group);
+        drop(l1_db);
+        let _ = fs::remove_dir_all(&l1_dir);
+    }
 }

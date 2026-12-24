@@ -17035,7 +17035,8 @@ impl TrajectDb {
                     )
                 })
                 .unwrap_or((false, false, false));
-            if has_ivf || has_remote_desc {
+            let has_active_build = has_active_ivf_build_capture(&db.config.data_dir);
+            if has_ivf || has_remote_desc || has_active_build {
                 let mut replaced_pairs: Vec<(TraceId, SpanId)> = Vec::new();
                 let mut segment_probe: HashSet<(TraceId, SpanId)> = HashSet::new();
                 if let Ok(idx) = db.indexes.read() {
@@ -22368,10 +22369,9 @@ impl TrajectDb {
                     let row_key = *span_row_id(row)?;
                     if is_full || mixed_set.is_some_and(|set| set.contains(&row_key)) {
                         expire_plan.add_row(row_key, row);
-                        if let Ok(sp) = Span::decode_bin(row) {
-                            expired_merkle_refs
-                                .extend(crate::storage::merkle_dag::span_merkle_refs(&sp));
-                        }
+                        let sp = Span::decode_bin(row)?;
+                        expired_merkle_refs
+                            .extend(crate::storage::merkle_dag::span_merkle_refs(&sp));
                     }
                     Ok(())
                 });
@@ -22381,7 +22381,7 @@ impl TrajectDb {
                         && (self.branches.is_segment_pinned(sid) || !policy.rules.is_empty()))
                 {
                     visit_res.map_err(map_replicated_retention_read_error)?;
-                } else if need_ivf_ids {
+                } else if need_ivf_ids || !seg.is_cold_remote() {
                     visit_res?;
                 } else if visit_res.is_err() {
                     continue;
@@ -22475,15 +22475,16 @@ impl TrajectDb {
         // Persist pending Merkle reclaim hashes BEFORE unlinking or soft-deleting expiring
         // segments so a crash mid-transition still allows VACUUM to reclaim orphaned payloads
         // (VACUUM re-verifies liveness against surviving segments before freeing any blob).
-        if !expired_merkle_refs.is_empty() {
-            if let Err(e) = db
+        if !expired_merkle_refs.is_empty()
+            && let Err(e) = db
                 .merkle
                 .queue_reclaim_hashes(expired_merkle_refs.iter().copied())
-            {
-                eprintln!("[trajectdb] non-fatal retention reclaim queue error: {e}");
-            } else if let Err(e) = db.merkle.flush_pins() {
-                eprintln!("[trajectdb] non-fatal retention reclaim pin flush error: {e}");
+                .and_then(|()| db.merkle.flush_pins())
+        {
+            if let Some(snap) = prev_ivf_journal_snap {
+                let _ = restore_ivf_exclusions_snapshot(&db.config.data_dir, snap, ret_kr.as_ref());
             }
+            return Err(e);
         }
 
         // Now safely transition columnar manifest & unlink local hot copies!
@@ -31841,6 +31842,113 @@ impl TrajectDb {
         )
     }
 
+    /// Read-only off-lock probe of live stored spans for stored-span IVF builds: resolves LWW
+    /// versions/tombstones identically to `build_ivf_vector_index_from_spans` and returns
+    /// `(resolved_dim, matching_live_vector_count)` without mutating any index or file.
+    pub fn probe_ivf_stored_spans(&self, requested_dim: usize) -> Result<(usize, usize)> {
+        let (db_key_ring, seg_snapshot, mem_snapshot, lww, lww_tombstones) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let (mem, mem_lww) = db.span_memtable.snapshot_all_with_lww_flag();
+            let lww = mem_lww || db.lww_read_dedup_needed.load(Ordering::Acquire);
+            let lww_tombstones = if lww && db.has_active_lww_tombstones() {
+                db.active_lww_tombstone_snapshot()
+            } else {
+                LwwTombstoneSnapshot::default()
+            };
+            (
+                db.config.resolved_key_ring(),
+                db.columnar.segments.clone(),
+                mem,
+                lww,
+                lww_tombstones,
+            )
+        };
+
+        let mut lww_winners: HashMap<SpanLwwKey, (u64, bool, u64, usize)> = HashMap::new();
+        if lww {
+            for seg in &seg_snapshot {
+                let sid = seg.zonemap.segment_id;
+                let spans = seg.read_all_spans()?;
+                for (row_idx, sp) in spans.iter().enumerate() {
+                    let key = sp.lww_key();
+                    let rank = (span_lww_version(sp), span_is_deleted(sp), sid, row_idx);
+                    lww_winners
+                        .entry(key)
+                        .and_modify(|old| {
+                            if rank > *old {
+                                *old = rank;
+                            }
+                        })
+                        .or_insert(rank);
+                }
+            }
+            for (i, sp) in mem_snapshot.iter().enumerate() {
+                let key = sp.lww_key();
+                let rank = (span_lww_version(sp), span_is_deleted(sp), u64::MAX, i);
+                lww_winners
+                    .entry(key)
+                    .and_modify(|old| {
+                        if rank > *old {
+                            *old = rank;
+                        }
+                    })
+                    .or_insert(rank);
+            }
+            if !lww_tombstones.is_empty() && !lww_winners.is_empty() {
+                let tombs = lww_tombstones.lookup_many(lww_winners.keys(), db_key_ring.as_ref())?;
+                if !tombs.is_empty() {
+                    lww_winners
+                        .retain(|k, &mut (ver, _, _, _)| tombs.get(k).is_none_or(|&tv| ver > tv));
+                }
+            }
+        }
+
+        let is_live = |sp: &Span, seg_id: u64, row_idx: usize| -> bool {
+            if !lww {
+                return !span_is_deleted(sp);
+            }
+            let rank = (span_lww_version(sp), span_is_deleted(sp), seg_id, row_idx);
+            !span_is_deleted(sp) && lww_winners.get(&sp.lww_key()) == Some(&rank)
+        };
+
+        let mut target_dim = requested_dim;
+        let mut seen_ids: HashSet<[u8; 24]> = HashSet::new();
+        let mut observe = |sp: &Span| {
+            let Some(emb) = sp.embedding.as_deref() else {
+                return;
+            };
+            if emb.is_empty() || !emb.iter().all(|v| v.is_finite()) {
+                return;
+            }
+            if target_dim == 0 {
+                target_dim = emb.len();
+            }
+            if emb.len() != target_dim {
+                return;
+            }
+            seen_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+        };
+
+        for (i, sp) in mem_snapshot.iter().enumerate() {
+            if is_live(sp, u64::MAX, i) {
+                observe(sp);
+            }
+        }
+        for seg in seg_snapshot.iter().rev() {
+            let sid = seg.zonemap.segment_id;
+            let spans = seg.read_all_spans()?;
+            for (row_idx, sp) in spans.iter().enumerate() {
+                if is_live(sp, sid, row_idx) {
+                    observe(sp);
+                }
+            }
+        }
+        Ok((target_dim, seen_ids.len()))
+    }
+
     /// Build and attach `indexes/vectors.tivf` directly from live spans already stored in this
     /// database (columnar segments plus in-memory buffer), resolving LWW versions/tombstones,
     /// extracting tenant tags from span attributes, and computing segment coverage in a single
@@ -31865,12 +31973,11 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let (mem, mem_lww) = db.span_memtable.snapshot_all_with_lww_flag();
             let lww = mem_lww || db.lww_read_dedup_needed.load(Ordering::Acquire);
-            let lww_tombstones =
-                if db.use_durable_lww_tombstones() && lww && !db.lww_tombstones.is_empty() {
-                    db.lww_tombstones.snapshot()
-                } else {
-                    LwwTombstoneSnapshot::default()
-                };
+            let lww_tombstones = if lww && db.has_active_lww_tombstones() {
+                db.active_lww_tombstone_snapshot()
+            } else {
+                LwwTombstoneSnapshot::default()
+            };
             (
                 db.config.data_dir.join("indexes"),
                 db.config.data_dir.clone(),
@@ -31932,29 +32039,11 @@ impl TrajectDb {
             !span_is_deleted(sp) && lww_winners.get(&sp.lww_key()) == Some(&rank)
         };
 
-        let extract_tenant = |sp: &Span| -> String {
-            for key in [
-                "project_id",
-                "org_id",
-                "workspace_id",
-                "customer_id",
-                "tenant_id",
-            ] {
-                if let Some(val) = sp.attributes.get(key).and_then(|v| v.as_str()) {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        return trimmed.to_string();
-                    }
-                }
-            }
-            String::new()
-        };
-
         let mut target_dim = cfg.dim;
         let mut items: Vec<IvfVectorItem> = Vec::new();
         let mut raw_ids: Vec<(Option<String>, Option<String>)> = Vec::new();
         let mut has_any_raw_id = false;
-        let mut seen_ids: HashSet<[u8; 24]> = HashSet::new();
+        let mut built_fps: HashMap<[u8; 24], [u8; 32]> = HashMap::new();
         let mut candidate_covered: HashSet<u64> = HashSet::new();
 
         let mut push_span = |sp: &Span| -> bool {
@@ -31971,9 +32060,11 @@ impl TrajectDb {
                 return true;
             }
             let packed = pack_ivf_id(sp.trace_id, sp.span_id);
-            if !seen_ids.insert(packed) {
+            if built_fps.contains_key(&packed) {
                 return true;
             }
+            let tenant = ivf_built_span_tenant(sp);
+            built_fps.insert(packed, ivf_built_item_fp(emb, &tenant));
             let raw_tid = sp.raw_trace_id().map(str::to_string);
             let raw_sid = sp.raw_span_id().map(str::to_string);
             if raw_tid.is_some() || raw_sid.is_some() {
@@ -31983,7 +32074,7 @@ impl TrajectDb {
             items.push(IvfVectorItem {
                 trace_id: sp.trace_id,
                 span_id: sp.span_id,
-                tenant_id: extract_tenant(sp),
+                tenant_id: tenant,
                 vector: emb.to_vec(),
             });
             true
@@ -32059,11 +32150,11 @@ impl TrajectDb {
             eff_cfg.key_ring,
             candidate_covered,
             capture,
-            Some((&seen_ids, &snap_seg_ids)),
+            Some((&built_fps, &snap_seg_ids, target_dim)),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn install_built_ivf_temp_file(
         &self,
         idx_dir: &Path,
@@ -32073,13 +32164,19 @@ impl TrajectDb {
         key_ring: Option<KeyRing>,
         candidate_covered: HashSet<u64>,
         capture: IvfBuildCapture,
-        enroll_from_spans: Option<(&HashSet<[u8; 24]>, &HashSet<u64>)>,
+        enroll_from_spans: Option<(&HashMap<[u8; 24], [u8; 32]>, &HashSet<u64>, usize)>,
     ) -> Result<IvfIndexSummary> {
         run_ivf_build_before_install_hook(data_dir);
 
-        // Fence final atomic swap + journal reset + in-memory install under `inner.write()` so
-        // no concurrent delete/purge/compaction can read stale offsets or lose an exclusion!
+        // Fence final atomic swap + journal reset + in-memory install under
+        // `memtable_flush_gate.write()` -> `inner.write()` (global lock order) so no in-flight
+        // Phase 3 memtable writer can commit after `snapshot_all_with_lww_flag()` while missing
+        // `ivf_delta`, and no concurrent delete/purge/compaction can race the swap.
         let install_res: Result<IvfIndexSummary> = (|| {
+            let _flush_write_guard = self
+                .memtable_flush_gate
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let db = self
                 .inner
                 .write()
@@ -32088,11 +32185,152 @@ impl TrajectDb {
             // Drain any completed concurrent ingests into secondary vector indexes before
             // reconciling `idx.ivf_delta` against the newly built `.tivf`.
             db.indexer.sync_barrier();
-            // Deletes, purges and LWW updates journaled while the file was built outside the
-            // lock. The new file came from `items` read before them, so it can still hold
-            // their vectors, and the old journal clear below would drop them.
-            let raced = capture.take();
+            // Deletes, purges, plain overwrites and LWW updates captured while the file was built
+            // outside the lock. The new file came from items read before them, so it can still
+            // hold their old vectors, and the old journal clear below would drop them.
+            let mut raced = capture.take();
             let journal_kr = db.config.resolved_key_ring();
+
+            // Resolve live winning spans across `span_memtable` and newly created segments (absent
+            // from `snap_seg_ids`) BEFORE persisting exclusions and installing `built`, so any
+            // in-flight update or deletion whose vector changed vs `built_fps` masks stale entries
+            // in `built` durably and enrolls the live winner into `idx.ivf_delta`.
+            let mut live_winners_by_packed: HashMap<[u8; 24], Span> = HashMap::new();
+            if let Some((built_fps, snap_seg_ids, target_dim)) = enroll_from_spans {
+                let (mem_now, mem_lww) = db.span_memtable.snapshot_all_with_lww_flag();
+                let lww_active = mem_lww || db.lww_read_dedup_needed.load(Ordering::Acquire);
+                let lww_tombs = if lww_active && db.has_active_lww_tombstones() {
+                    Some(db.active_lww_tombstone_snapshot())
+                } else {
+                    None
+                };
+                if lww_active {
+                    type LwwWinnerRank = (u64, bool, u64, usize);
+                    type PlainWinnerRank = (u64, u64, usize);
+                    let mut winners: HashMap<SpanLwwKey, (LwwWinnerRank, Span)> = HashMap::new();
+                    for seg in &db.columnar.segments {
+                        let sid = seg.zonemap.segment_id;
+                        if snap_seg_ids.contains(&sid) {
+                            continue;
+                        }
+                        if let Ok(spans) = seg.read_all_spans() {
+                            for (row_idx, sp) in spans.into_iter().enumerate() {
+                                let key = sp.lww_key();
+                                let rank = (span_lww_version(&sp), span_is_deleted(&sp), sid, row_idx);
+                                winners
+                                    .entry(key)
+                                    .and_modify(|(old_rank, old_sp)| {
+                                        if rank > *old_rank {
+                                            *old_rank = rank;
+                                            *old_sp = sp.clone();
+                                        }
+                                    })
+                                    .or_insert((rank, sp));
+                            }
+                        }
+                    }
+                    for (i, sp_arc) in mem_now.iter().enumerate() {
+                        let sp = (**sp_arc).clone();
+                        let key = sp.lww_key();
+                        let rank = (span_lww_version(&sp), span_is_deleted(&sp), u64::MAX, i);
+                        winners
+                            .entry(key)
+                            .and_modify(|(old_rank, old_sp)| {
+                                if rank > *old_rank {
+                                    *old_rank = rank;
+                                    *old_sp = sp.clone();
+                                }
+                            })
+                            .or_insert((rank, sp));
+                    }
+                    let tombs_map = if let Some(ref tombs) = lww_tombs
+                        && !winners.is_empty()
+                    {
+                        tombs.lookup_many(winners.keys(), journal_kr.as_ref())?
+                    } else {
+                        HashMap::new()
+                    };
+                    let mut by_packed_rank: HashMap<[u8; 24], (PlainWinnerRank, Span)> =
+                        HashMap::new();
+                    for (key, ((ver, deleted, sid, row_idx), sp)) in winners {
+                        let packed = pack_ivf_id(sp.trace_id, sp.span_id);
+                        let tombstoned = deleted
+                            || tombs_map.get(&key).is_some_and(|&tv| tv >= ver);
+                        if tombstoned {
+                            if built_fps.contains_key(&packed) {
+                                raced.ids.insert(packed);
+                            }
+                            continue;
+                        }
+                        let r = (ver, sid, row_idx);
+                        by_packed_rank
+                            .entry(packed)
+                            .and_modify(|(old_r, old_sp)| {
+                                if r > *old_r {
+                                    *old_r = r;
+                                    *old_sp = sp.clone();
+                                }
+                            })
+                            .or_insert((r, sp));
+                    }
+                    for (packed, (_, sp)) in by_packed_rank {
+                        live_winners_by_packed.insert(packed, sp);
+                    }
+                } else {
+                    for seg in &db.columnar.segments {
+                        let sid = seg.zonemap.segment_id;
+                        if snap_seg_ids.contains(&sid) {
+                            continue;
+                        }
+                        if let Ok(spans) = seg.read_all_spans() {
+                            for sp in spans {
+                                let packed = pack_ivf_id(sp.trace_id, sp.span_id);
+                                if span_is_deleted(&sp) {
+                                    live_winners_by_packed.remove(&packed);
+                                    if built_fps.contains_key(&packed) {
+                                        raced.ids.insert(packed);
+                                    }
+                                } else {
+                                    live_winners_by_packed.insert(packed, sp);
+                                }
+                            }
+                        }
+                    }
+                    for sp_arc in &mem_now {
+                        let sp = (**sp_arc).clone();
+                        let packed = pack_ivf_id(sp.trace_id, sp.span_id);
+                        if span_is_deleted(&sp) {
+                            live_winners_by_packed.remove(&packed);
+                            if built_fps.contains_key(&packed) {
+                                raced.ids.insert(packed);
+                            }
+                        } else {
+                            live_winners_by_packed.insert(packed, sp);
+                        }
+                    }
+                }
+                // Any live winning span whose identity is in `built_fps` with a changed vector,
+                // changed tenant tag, or cleared/resized embedding must mask its stale entry in
+                // `built` before rename so stale vectors cannot be returned even across a crash.
+                for (packed, sp) in &live_winners_by_packed {
+                    if let Some(&built_fp) = built_fps.get(packed) {
+                        let changed = match sp.embedding.as_deref() {
+                            Some(emb)
+                                if emb.len() == target_dim
+                                    && emb.iter().all(|v| v.is_finite()) =>
+                            {
+                                let tenant = ivf_built_span_tenant(sp);
+                                ivf_built_item_fp(emb, &tenant) != built_fp
+                            }
+                            _ => true,
+                        };
+                        if changed {
+                            raced.ids.insert(*packed);
+                        }
+                    }
+                }
+            }
+
             if !raced.is_empty() {
                 // Make them durable before the new file becomes visible: a crash between the
                 // rename and the journal rewrite below must still compact them out on reopen.
@@ -32164,45 +32402,25 @@ impl TrajectDb {
             idx.ivf_delta = kept_delta;
             idx.ivf_delta_tenants = carried_tenants;
             idx.ivf_delta_overflowed = false;
-            // Enroll any live matching-dimension spans written while the stored-span build ran
-            // outside `inner.write()` (both unflushed memtable spans and spans flushed into new
-            // segments absent from `seg_snapshot`), excluding raced deletions and tombstones.
-            if let Some((built_ids, snap_seg_ids)) = enroll_from_spans {
-                let target_dim = built.dim();
-                let lww_active = db.lww_read_dedup_needed.load(Ordering::Acquire);
-                let lww_tombs = if lww_active
-                    && db.use_durable_lww_tombstones()
-                    && !db.lww_tombstones.is_empty()
-                {
-                    Some(db.lww_tombstones.snapshot())
-                } else {
-                    None
-                };
-                let enroll_span = |sp: &Span, idx: &mut SecondaryIndexes| {
-                    if span_is_deleted(sp) {
-                        return;
-                    }
+            // Enroll live winning spans absent from `built` or masked in `built` (brand-new
+            // inserts, concurrent LWW updates, plain overwrites, and delete-then-reinserts).
+            if let Some((built_fps, _, target_dim)) = enroll_from_spans {
+                for (packed, sp) in &live_winners_by_packed {
                     let Some(emb) = sp.embedding.as_deref() else {
-                        return;
+                        continue;
                     };
                     if emb.len() != target_dim || !emb.iter().all(|v| v.is_finite()) {
-                        return;
+                        continue;
                     }
-                    let packed = pack_ivf_id(sp.trace_id, sp.span_id);
-                    if built_ids.contains(&packed)
-                        || raced_ids.contains(&packed)
-                        || raced_traces.contains(&sp.trace_id)
+                    let masked_in_built =
+                        raced_ids.contains(packed) || raced_traces.contains(&sp.trace_id);
+                    if !masked_in_built
+                        && let Some(&built_fp) = built_fps.get(packed)
                     {
-                        return;
-                    }
-                    if let Some(ref tombs) = lww_tombs
-                        && let Ok(map) =
-                            tombs.lookup_many(std::iter::once(&sp.lww_key()), journal_kr.as_ref())
-                        && map
-                            .get(&sp.lww_key())
-                            .is_some_and(|&tv| tv >= span_lww_version(sp))
-                    {
-                        return;
+                        let tenant = ivf_built_span_tenant(sp);
+                        if ivf_built_item_fp(emb, &tenant) == built_fp {
+                            continue;
+                        }
                     }
                     let has_hnsw_vec = if target_dim == idx.vector.dim() {
                         idx.vector
@@ -32215,12 +32433,13 @@ impl TrajectDb {
                         })
                     };
                     if !has_hnsw_vec {
-                        return;
+                        continue;
                     }
                     let tags = extract_ivf_tenant_tags(sp);
+                    let idx_ref = &mut *idx;
                     let overflowed = ivf_delta::note_indexed_for_dim(
-                        &mut idx.ivf_delta,
-                        &mut idx.ivf_delta_tenants,
+                        &mut idx_ref.ivf_delta,
+                        &mut idx_ref.ivf_delta_tenants,
                         target_dim,
                         sp.trace_id,
                         sp.span_id,
@@ -32235,19 +32454,6 @@ impl TrajectDb {
                             );
                         }
                         idx.ivf_delta_overflowed = true;
-                    }
-                };
-                for sp in db.snapshot_all_memtable() {
-                    enroll_span(&sp, &mut idx);
-                }
-                for seg in &db.columnar.segments {
-                    if snap_seg_ids.contains(&seg.zonemap.segment_id) {
-                        continue;
-                    }
-                    if let Ok(spans) = seg.read_all_spans() {
-                        for sp in &spans {
-                            enroll_span(sp, &mut idx);
-                        }
                     }
                 }
             }
@@ -47197,6 +47403,42 @@ impl Drop for IvfBuildCapture {
     fn drop(&mut self) {
         let _ = self.take();
     }
+}
+
+fn has_active_ivf_build_capture(data_dir: &Path) -> bool {
+    IVF_BUILD_CAPTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(_, dir, _)| dir.as_path() == data_dir)
+}
+
+fn ivf_built_span_tenant(sp: &Span) -> String {
+    for key in [
+        "project_id",
+        "org_id",
+        "workspace_id",
+        "customer_id",
+        "tenant_id",
+    ] {
+        if let Some(val) = sp.attributes.get(key).and_then(|v| v.as_str()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn ivf_built_item_fp(emb: &[f32], tenant: &str) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(8 + emb.len() * 4 + tenant.len());
+    buf.extend_from_slice(&(emb.len() as u64).to_le_bytes());
+    for &x in emb {
+        buf.extend_from_slice(&x.to_bits().to_le_bytes());
+    }
+    buf.extend_from_slice(tenant.as_bytes());
+    crate::crypto::blake3::hash(&buf)
 }
 
 fn note_ivf_build_exclusions(

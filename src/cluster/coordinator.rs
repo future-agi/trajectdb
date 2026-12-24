@@ -12511,25 +12511,32 @@ fn broadcast_vectors_build(
     req: &HttpRequest,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let parsed_req = std::str::from_utf8(&req.body)
-        .ok()
-        .and_then(|s| {
-            if s.trim().is_empty() {
-                Some(JsonValue::Object(BTreeMap::new()))
-            } else {
-                json::parse(s).ok()
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return HttpResponse::error_json(400, "invalid utf8");
+    };
+    let parsed_obj = if body_str.trim().is_empty() {
+        BTreeMap::new()
+    } else {
+        match json::parse(body_str) {
+            Ok(JsonValue::Object(map)) => map,
+            Ok(_) => {
+                return HttpResponse::error_json(400, "build_ivf request must be JSON object");
             }
-        });
-    let is_stored_spans = parsed_req.as_ref().is_some_and(|v| {
-        v.get("source")
-            .and_then(|x| x.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("spans"))
-            || v.get("from_spans").and_then(|x| x.as_bool()).unwrap_or(false)
-            || v.get("items").is_none()
-            || matches!(v.get("items"), Some(JsonValue::Null))
-    });
-    // Explicit `{"items": [...]}` payloads (and unparseable bodies) route to a single shard
-    // rather than duplicating the supplied items across every shard.
+            Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+        }
+    };
+    let is_stored_spans = parsed_obj
+        .get("source")
+        .and_then(|x| x.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("spans"))
+        || parsed_obj
+            .get("from_spans")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+        || !parsed_obj.contains_key("items")
+        || matches!(parsed_obj.get("items"), Some(JsonValue::Null));
+    // Explicit `{"items": [...]}` payloads route to a single shard rather than duplicating
+    // the supplied items across every shard.
     if !is_stored_spans {
         return forward_write_to_first_shard(state, req, fwd_hdrs);
     }
@@ -12553,22 +12560,89 @@ fn broadcast_vectors_build(
         return HttpResponse::error_json(503, "coordinator has no shards configured");
     }
 
-    let caller_allow_empty = parsed_req
-        .as_ref()
-        .and_then(|v| v.get("allow_empty"))
+    let caller_allow_empty = parsed_obj
+        .get("allow_empty")
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
-    let caller_dim = parsed_req
-        .as_ref()
-        .and_then(|v| v.get("dim"))
+    let caller_dim = parsed_obj
+        .get("dim")
         .and_then(JsonValue::as_i64)
-        .unwrap_or(0);
-    let forward_body: Vec<u8> = if let Some(JsonValue::Object(mut obj)) = parsed_req {
-        obj.insert("allow_empty".into(), JsonValue::Bool(true));
-        JsonValue::Object(obj).to_canonical_string().into_bytes()
+        .unwrap_or(0)
+        .max(0);
+
+    // Phase 1: Read-only preflight probe across all shards BEFORE mutating or clearing any
+    // shard's `.tivf`, verifying cross-shard dimension agreement and non-emptiness.
+    let probe_path = if caller_dim > 0 {
+        format!("/api/v1/vectors/build/probe?dim={caller_dim}")
     } else {
-        req.body.clone()
+        "/api/v1/vectors/build/probe".to_string()
     };
+    let mut resolved_dim = caller_dim;
+    let mut total_probed = 0i64;
+    for (sid, eps) in &shards {
+        let sh_hdrs = derive_shard_headers(fwd_hdrs, *sid);
+        match send_with_safe_failover(
+            state,
+            eps,
+            "GET",
+            &probe_path,
+            &[],
+            &sh_hdrs,
+            true,
+            state.max_fanin_bytes,
+        ) {
+            Ok((status, resp_body)) if (200..300).contains(&status) => {
+                if let Ok(s) = std::str::from_utf8(&resp_body)
+                    && let Ok(v) = json::parse(s)
+                {
+                    let count = v
+                        .get("matching_vectors")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    let shard_dim = v.get("dim").and_then(JsonValue::as_i64).unwrap_or(0);
+                    if count > 0 && shard_dim > 0 {
+                        if resolved_dim == 0 {
+                            resolved_dim = shard_dim;
+                        } else if shard_dim != resolved_dim {
+                            return HttpResponse::error_json(
+                                400,
+                                &format!(
+                                    "cross-shard embedding dimension mismatch across stored spans (expected {resolved_dim}, shard {sid} has {shard_dim}); specify an explicit 'dim'"
+                                ),
+                            );
+                        }
+                    }
+                    total_probed += count;
+                }
+            }
+            Ok((status, resp_body)) => {
+                return HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let code = if msg.contains("413") { 413 } else { 502 };
+                return HttpResponse::error_json(code, &msg);
+            }
+        }
+    }
+    if total_probed == 0 && !caller_allow_empty {
+        return HttpResponse::error_json(
+            400,
+            "no stored spans with matching embeddings found to build .tivf index",
+        );
+    }
+
+    // Phase 2: All validations passed; forward the build with resolved `dim` and
+    // `allow_empty: true` so empty shards cleanly detach stale indexes while populated shards
+    // build against the agreed dimension.
+    let mut fwd_obj = parsed_obj;
+    if resolved_dim > 0 {
+        fwd_obj.insert("dim".into(), JsonValue::Int(resolved_dim));
+    }
+    fwd_obj.insert("allow_empty".into(), JsonValue::Bool(true));
+    let forward_body = JsonValue::Object(fwd_obj)
+        .to_canonical_string()
+        .into_bytes();
 
     let path = full_target_path(req);
     let mut total_vectors = 0i64;
@@ -12577,7 +12651,7 @@ fn broadcast_vectors_build(
     let mut total_raw = 0i64;
     let mut total_rabitq = 0i64;
     let mut total_file = 0i64;
-    let mut dim = caller_dim.max(0);
+    let mut dim = resolved_dim;
     let mut rabitq_bits = 0i64;
     let mut has_exact_tv01 = false;
     let mut shards_built = 0i64;
@@ -12606,6 +12680,10 @@ fn broadcast_vectors_build(
                     total_vectors += sv;
                     if sv > 0 {
                         shards_built += 1;
+                        has_exact_tv01 |= v
+                            .get("has_exact_tv01")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
                     }
                     if rabitq_bits == 0 {
                         rabitq_bits = v.get("rabitq_bits").and_then(JsonValue::as_i64).unwrap_or(0);
@@ -12621,10 +12699,6 @@ fn broadcast_vectors_build(
                         .and_then(JsonValue::as_i64)
                         .unwrap_or(0);
                     total_file += v.get("file_bytes").and_then(JsonValue::as_i64).unwrap_or(0);
-                    has_exact_tv01 |= v
-                        .get("has_exact_tv01")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false);
                 }
             }
             Ok((status, resp_body)) => {
@@ -12653,7 +12727,10 @@ fn broadcast_vectors_build(
     m.insert("raw_f32_bytes".into(), JsonValue::Int(total_raw));
     m.insert("rabitq_bytes".into(), JsonValue::Int(total_rabitq));
     m.insert("file_bytes".into(), JsonValue::Int(total_file));
-    m.insert("has_exact_tv01".into(), JsonValue::Bool(has_exact_tv01));
+    m.insert(
+        "has_exact_tv01".into(),
+        JsonValue::Bool(total_vectors > 0 && has_exact_tv01),
+    );
     m.insert("shards_built".into(), JsonValue::Int(shards_built));
     HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
 }

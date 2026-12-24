@@ -15079,6 +15079,16 @@ impl ShardRaftGroup {
                 if pre_check_http_write_kms_ddl(&auth_req, effective_level)? {
                     pre_check_apply_level = Some(effective_level);
                 }
+                if auth_req.method.eq_ignore_ascii_case("POST")
+                    && auth_req.path == "/api/v1/vectors/build"
+                    && effective_level < crate::cluster::apply_level::LEVEL_STORED_SPAN_IVF_BUILD
+                    && crate::server::routes::vectors_build_requires_level3(&auth_req.body)
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "stored-span or allow_empty /api/v1/vectors/build requires Multi-Raft apply level {} (current level {effective_level}): upgrade all shard replicas first",
+                        crate::cluster::apply_level::LEVEL_STORED_SPAN_IVF_BUILD
+                    )));
+                }
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
                 if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/admin/migrations/record"
@@ -59140,11 +59150,11 @@ mod tests {
         assert!(leader_init.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader_init.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader_init, adopt_idx);
-        assert_eq!(leader_init.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader_init.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader_init.status().unwrap().active_features.is_empty());
         drop(leader_init);
 
-        // 2. Reopen the leader with `preserve_downgrade = true` after level-2 adoption: level 2
+        // 2. Reopen the leader with `preserve_downgrade = true` after level adoption: level
         // remains durable while `non_finite_float_v1` cannot activate.
         let leader = {
             let mut cfg = ShardRaftConfig::new(
@@ -59170,7 +59180,7 @@ mod tests {
         commit_through(&leader, noop_idx2);
         leader.record_peer_supported_ops(2, full_caps.clone());
         leader.record_peer_supported_ops(3, full_caps);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader.status().unwrap().active_features.is_empty());
 
         // 3. Write +inf, -inf, and NaN via both level-2 `ExecuteDdl` and level-2 SQL
@@ -59213,7 +59223,7 @@ mod tests {
         assert!(ins_http_idx > ins_ddl_idx && ins_ddl_idx > ddl_idx);
         commit_through(&leader, ins_http_idx);
 
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(
             leader.status().unwrap().active_features.is_empty(),
             "non_finite_float_v1 must remain inactive under preserve_downgrade"
@@ -59284,8 +59294,8 @@ mod tests {
             let chunk_json = stream_chunk_json(&bytes);
             assert_eq!(
                 chunk_json.get(APPLY_LEVEL_LOG_KEY).and_then(JsonValue::as_u64),
-                Some(u64::from(LEVEL_NON_NULLABLE_FLOAT_CHECKS)),
-                "stream chunk {seq} must carry apply_level=2"
+                Some(u64::from(APPLY_LEVEL_MAX)),
+                "stream chunk {seq} must carry active apply_level"
             );
             assert!(
                 chunk_json
@@ -59310,7 +59320,7 @@ mod tests {
                 "stream chunk {seq} install must succeed"
             );
         }
-        assert_eq!(follower_stream.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(follower_stream.apply_level(), APPLY_LEVEL_MAX);
         assert!(follower_stream.status().unwrap().active_features.is_empty());
         assert_custom_rows("follower_stream", &follower_stream_db);
 
@@ -59349,7 +59359,8 @@ mod tests {
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
         };
-        let single_bytes = single_payload.to_bytes_at_level(Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS));
+        let single_bytes = single_payload
+            .to_bytes_at_level(Some(crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS));
         let follower_single_db = span_parts_db(&dir.join("follower_single"));
         let follower_single = ShardRaftGroup::open(ShardRaftConfig::new(
             0,
@@ -59896,9 +59907,7 @@ mod tests {
 
     #[test]
     fn multiraft_level2_mv_snapshot_preserves_non_finite_while_level1_stays_canonical() {
-        use crate::cluster::apply_level::{
-            APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-        };
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
         use crate::storage::materialized_views::{MvFilter, MvStateExportPart, MvStateImport};
 
         let dir = temp_dir("mr_lvl2_mv_nf_snap");
@@ -59941,11 +59950,11 @@ mod tests {
         assert!(leader_init.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader_init.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader_init, adopt_idx);
-        assert_eq!(leader_init.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader_init.apply_level(), APPLY_LEVEL_MAX);
         drop(leader_init);
 
-        // 2. Reopen leader at level 2 with preserve_downgrade=true so `non_finite_float_v1`
-        // stays inactive while apply_level == 2.
+        // 2. Reopen leader with preserve_downgrade=true so `non_finite_float_v1`
+        // stays inactive while active apply_level >= 2.
         let leader = {
             let mut cfg = ShardRaftConfig::new(
                 0,
@@ -59970,7 +59979,7 @@ mod tests {
         commit_through(&leader, noop_idx2);
         leader.record_peer_supported_ops(2, full_caps.clone());
         leader.record_peer_supported_ops(3, full_caps);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
         assert!(leader.status().unwrap().active_features.is_empty());
 
         // 3. Create a span MV with `WHERE latency_ms > 1e400` (+inf) and a custom-table MV with
@@ -60118,7 +60127,8 @@ mod tests {
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
         };
-        let single_bytes = single_payload.to_bytes_at_level(Some(LEVEL_NON_NULLABLE_FLOAT_CHECKS));
+        let single_bytes = single_payload
+            .to_bytes_at_level(Some(crate::cluster::apply_level::LEVEL_NON_NULLABLE_FLOAT_CHECKS));
         let follower_single_db = span_parts_db(&dir.join("follower_single"));
         let follower_single = ShardRaftGroup::open(ShardRaftConfig::new(
             0,
@@ -60554,9 +60564,7 @@ mod tests {
     #[test]
     fn multiraft_level1_to_level2_non_finite_mv_upgrade_without_restart_matches_restarted_replica()
     {
-        use crate::cluster::apply_level::{
-            APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, LEVEL_NON_NULLABLE_FLOAT_CHECKS,
-        };
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
         use crate::storage::materialized_views::MvFilter;
 
         let dir = temp_dir("mr_lvl1_to_lvl2_mv_snap_parity");
@@ -60673,7 +60681,7 @@ mod tests {
         assert!(leader.maybe_propose_apply_level_adoption().unwrap());
         let adopt_idx = leader.runtime.lock().unwrap().node.last_log_index();
         commit_through(&leader, adopt_idx);
-        assert_eq!(leader.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
 
         // Also create a brand-new level-2 MV (`mv_l2_def`, including a `*If` condition) and a
         // brand-new level-2 overflow group (`'h'`) to prove post-adoption level-2 non-finite
@@ -60861,7 +60869,7 @@ mod tests {
             .unwrap();
         assert!(ae_l2.success);
         follower_a_reopened.apply_committed().unwrap();
-        assert_eq!(follower_a_reopened.apply_level(), LEVEL_NON_NULLABLE_FLOAT_CHECKS);
+        assert_eq!(follower_a_reopened.apply_level(), APPLY_LEVEL_MAX);
 
         // 4a. Finite level-2 write into level-1-overflowed group `'g'`: 0.0 + 42.5 = 42.5 on ALL 3!
         let (g_fin_idx, _, _) = leader
@@ -62117,7 +62125,7 @@ mod tests {
         use crate::cluster::apply_level::{
             encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
         };
-        assert_eq!(APPLY_LEVEL_MAX, 2);
+        const { assert!(APPLY_LEVEL_MAX >= 2) };
         let dir = temp_dir("apply_level_2_voter_gated");
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
         let mut peers = HashMap::new();
@@ -63360,7 +63368,10 @@ mod tests {
         //    source table does not exist must return PermissionDenied (403) to a non-owner rather
         //    than leaking the missing source table name via NotFound (404).
         assert!(group.maybe_propose_apply_level_adoption().unwrap());
-        assert_eq!(group.apply_level(), 2);
+        assert_eq!(
+            group.apply_level(),
+            crate::cluster::apply_level::APPLY_LEVEL_MAX
+        );
 
         group.db.query("CREATE ROLE owner_role").unwrap();
         group.db.query("GRANT ALL ON * TO owner_role").unwrap();
@@ -76999,6 +77010,268 @@ mod routed_replication_tests {
 
         drop(group);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_vectors_build_level3_gate_and_mixed_version_parity() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_STORED_SPAN_IVF_BUILD, SupportedApplyLevelScope,
+        };
+        use crate::engine::AuthenticatedPrincipal;
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::Span;
+        use crate::server::http::HttpRequest;
+        use crate::server::routes::handle_request_with_principal;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mr_vec_build_l3_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_build_cmd = |body: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/vectors/build".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: None,
+        };
+
+        // 1. Mixed-version level-2 shard (`apply_level_max_override = Some(2)`):
+        //    leader propose MUST refuse stored-span and allow_empty payloads before entering log,
+        //    while explicit `items` payloads without `allow_empty` succeed cleanly.
+        let l2_db_dir = dir.join("l2_db");
+        let mut l2_dcfg = DbConfig::new(&l2_db_dir);
+        l2_dcfg.auto_sketch_embeddings = false;
+        let l2_db = Arc::new(TrajectDb::open(l2_dcfg).unwrap());
+        l2_db
+            .ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "l2_seed".into(),
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                start_ns: 1_000,
+                end_ns: 1_100,
+                ..Span::default()
+            })
+            .unwrap();
+        l2_db.flush().unwrap();
+
+        let mut l2_rcfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("l2_raft"),
+            l2_db.clone(),
+        );
+        l2_rcfg.apply_level_max_override = Some(2);
+        let l2_group = ShardRaftGroup::open(l2_rcfg).unwrap();
+        let _ = l2_group.trigger_election().unwrap();
+        assert!(l2_group.maybe_propose_apply_level_adoption().unwrap());
+        assert_eq!(l2_group.apply_level(), 2);
+
+        let before_log = l2_group.status().unwrap().log_len;
+        for gated_body in [
+            r#"{"source":"spans","nlist":1}"#,
+            r#"{}"#,
+            r#"{"allow_empty":true,"items":[{"trace_id":"00000000000000000000000000000001","span_id":"0000000000000001","vector":[1,0,0,0]}]}"#,
+        ] {
+            let err = l2_group
+                .propose_cmd_local(make_build_cmd(gated_body), None)
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::InvalidArgument(ref m) if m.contains("apply level 3")),
+                "level-2 leader must refuse {gated_body} pre-log, got: {err:?}"
+            );
+        }
+        assert_eq!(
+            l2_group.status().unwrap().log_len,
+            before_log,
+            "refused level-3 vector build proposals must not enter the Raft log"
+        );
+
+        // Replicated apply at level 2 returns exact level-2 HTTP 400 (`expected JSON 'items' array`).
+        let admin = AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+        let req_spans = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/vectors/build".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"source":"spans","nlist":1}"#.to_vec(),
+        };
+        let resp_l2 = with_raft_apply_entry_for_test(0, 10, || {
+            let _sup = SupportedApplyLevelScope::enter(Some(2));
+            let _lvl = ApplyLevelScope::enter(2);
+            handle_request_with_principal(&l2_db, &req_spans, admin.clone())
+        });
+        assert_eq!(resp_l2.status, 400);
+        assert!(
+            String::from_utf8_lossy(&resp_l2.body).contains("expected JSON 'items' array"),
+            "level-2 apply must match level-2 400 response, got: {}",
+            String::from_utf8_lossy(&resp_l2.body)
+        );
+        assert!(l2_db.ivf_vector_summary().unwrap().is_none());
+
+        // Explicit `items` build without `allow_empty` succeeds on level-2 shard.
+        let explicit_body = r#"{"dim":4,"nlist":1,"items":[{"trace_id":"00000000000000000000000000000001","span_id":"0000000000000001","vector":[1,0,0,0]}]}"#;
+        let (exp_idx, _, _) = l2_group
+            .propose_cmd_local(make_build_cmd(explicit_body), None)
+            .unwrap()
+            .unwrap();
+        assert!(exp_idx > 0);
+        l2_group.apply_committed().unwrap();
+        assert_eq!(
+            l2_db.ivf_vector_summary().unwrap().map(|s| s.total_vectors),
+            Some(1)
+        );
+
+        // 2. Upgraded level-3 shard (`apply_level_max_override = Some(3)`):
+        //    proposing and applying stored-span build succeeds and attaches `.tivf`!
+        let l3_db_dir = dir.join("l3_db");
+        let mut l3_dcfg = DbConfig::new(&l3_db_dir);
+        l3_dcfg.auto_sketch_embeddings = false;
+        let l3_db = Arc::new(TrajectDb::open(l3_dcfg).unwrap());
+        l3_db
+            .ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "l3_seed".into(),
+                embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+                start_ns: 2_000,
+                end_ns: 2_100,
+                ..Span::default()
+            })
+            .unwrap();
+        l3_db.flush().unwrap();
+
+        let mut l3_rcfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("l3_raft"),
+            l3_db.clone(),
+        );
+        l3_rcfg.apply_level_max_override = Some(LEVEL_STORED_SPAN_IVF_BUILD);
+        let l3_group = ShardRaftGroup::open(l3_rcfg).unwrap();
+        let _ = l3_group.trigger_election().unwrap();
+        assert!(l3_group.maybe_propose_apply_level_adoption().unwrap());
+        assert_eq!(l3_group.apply_level(), LEVEL_STORED_SPAN_IVF_BUILD);
+
+        let (l3_idx, _, _) = l3_group
+            .propose_cmd_local(make_build_cmd(r#"{"source":"spans","nlist":1}"#), None)
+            .unwrap()
+            .unwrap();
+        assert!(l3_idx > 0);
+        l3_group.apply_committed().unwrap();
+        assert_eq!(
+            l3_db.ivf_vector_summary().unwrap().map(|s| s.total_vectors),
+            Some(1)
+        );
+
+        drop(l2_group);
+        drop(l3_group);
+        drop(l2_db);
+        drop(l3_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_dml_vector_topk_uses_exact_scan_not_local_ivf() {
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::Span;
+        use crate::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+        use crate::query::parser::parse_query;
+        use crate::storage::ivf_vector::IvfBuildConfig;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mr_vec_topk_det_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg_a = DbConfig::new(dir.join("replica_with_ivf"));
+        cfg_a.auto_sketch_embeddings = false;
+        let mut cfg_b = DbConfig::new(dir.join("replica_no_ivf"));
+        cfg_b.auto_sketch_embeddings = false;
+        let db_with_ivf = TrajectDb::open(cfg_a).unwrap();
+        let db_no_ivf = TrajectDb::open(cfg_b).unwrap();
+
+        let mut spans = Vec::with_capacity(64);
+        for i in 0..64u64 {
+            let a = (i as f32) * 0.05;
+            spans.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("det_{i}"),
+                embedding: Some(vec![a.cos(), a.sin(), 0.0, 0.0]),
+                start_ns: 1_000 + i * 10,
+                end_ns: 1_005 + i * 10,
+                ..Span::default()
+            });
+        }
+        db_with_ivf.ingest_spans(spans.clone()).unwrap();
+        db_with_ivf.flush().unwrap();
+        db_no_ivf.ingest_spans(spans).unwrap();
+        db_no_ivf.flush().unwrap();
+
+        // Only replica A has a local `.tivf` built (approximate nlist=8).
+        db_with_ivf
+            .build_ivf_vector_index_from_spans(&IvfBuildConfig {
+                dim: 4,
+                nlist: 8,
+                ..IvfBuildConfig::default()
+            })
+            .unwrap();
+
+        let q = parse_query(
+            "SELECT span_id, COSINE_DISTANCE(embedding, [0.8, 0.6, 0.0, 0.0]) AS d \
+             FROM spans ORDER BY d ASC LIMIT 5",
+        )
+        .unwrap();
+
+        // Direct query on replica A uses IVF.
+        let direct_ctx = QueryExecutionContext::default();
+        let _ = execute_statement_with_ctx(&db_with_ivf, q.clone(), None, "", &direct_ctx).unwrap();
+        assert!(direct_ctx.exec_stats.vector_topk_ivf_uses() >= 1);
+
+        // Replicated apply MUST skip local `.tivf` and produce identical exact rows across replicas.
+        let rep_ctx_a = QueryExecutionContext::default();
+        let res_a = {
+            let _guard = crate::engine::ReplicatedApplyGuard::enter(0);
+            execute_statement_with_ctx(&db_with_ivf, q.clone(), None, "", &rep_ctx_a).unwrap()
+        };
+        let rep_ctx_b = QueryExecutionContext::default();
+        let res_b = {
+            let _guard = crate::engine::ReplicatedApplyGuard::enter(0);
+            execute_statement_with_ctx(&db_no_ivf, q, None, "", &rep_ctx_b).unwrap()
+        };
+        assert_eq!(
+            rep_ctx_a.exec_stats.vector_topk_ivf_uses(),
+            0,
+            "replicated apply must skip local .tivf and run deterministic exact scan"
+        );
+        assert_eq!(res_a.rows, res_b.rows);
+
+        drop(db_with_ivf);
+        drop(db_no_ivf);
         let _ = fs::remove_dir_all(&dir);
     }
 }

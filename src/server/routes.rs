@@ -2093,6 +2093,7 @@ fn dispatch_http_route(
         // Hybrid BM25 + HNSW Search, Disk/S3-Paged IVF-RaBitQ Vector API (RLS-enforced),
         // General Clustering (RLS-safe), Attribute Values & Annotations
         ("POST", "/api/v1/search/hybrid") => handle_hybrid_search(db, req),
+        ("GET", "/api/v1/vectors/build/probe") => handle_vectors_build_probe(db, req, principal),
         ("POST", "/api/v1/vectors/build") => handle_vectors_build(db, req, principal),
         ("POST", "/api/v1/vectors/search") => handle_vectors_search(db, req, principal),
         ("GET", "/api/v1/vectors/summary") => handle_vectors_summary(db, req),
@@ -15893,6 +15894,67 @@ fn handle_hybrid_search(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
     }
 }
 
+/// Returns `true` when a `POST /api/v1/vectors/build` payload requests level-3 features
+/// (stored-span build via `source: "spans"`, `from_spans: true`, omitted/`null` `items`, or
+/// `allow_empty: true`). Used by Multi-Raft leader propose admission below level 3 so mixed
+/// level-2 and level-3 clusters do not enter divergent build entries into the Raft log.
+pub(crate) fn vectors_build_requires_level3(body: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(body) else {
+        return false;
+    };
+    if s.trim().is_empty() {
+        return true;
+    }
+    let Ok(val) = json::parse(s) else {
+        return false;
+    };
+    let JsonValue::Object(_) = val else {
+        return false;
+    };
+    val.get("source")
+        .and_then(|v| v.as_str())
+        .is_some_and(|src| src.eq_ignore_ascii_case("spans"))
+        || val
+            .get("from_spans")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || val
+            .get("allow_empty")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || val.get("items").is_none()
+        || matches!(val.get("items"), Some(JsonValue::Null))
+}
+
+fn handle_vectors_build_probe(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    match principal_is_unscoped_admin(db, principal) {
+        Ok(true) => {}
+        Ok(false) => {
+            return HttpResponse::error_json(
+                403,
+                "forbidden: unscoped admin role required to probe stored span vectors",
+            );
+        }
+        Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+    }
+    let requested_dim = parse_query_param(&req.query, "dim")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    match db.probe_ivf_stored_spans(requested_dim) {
+        Ok((dim, count)) => {
+            let mut m = BTreeMap::new();
+            m.insert("dim".into(), JsonValue::Int(dim as i64));
+            m.insert("matching_vectors".into(), JsonValue::Int(count as i64));
+            HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
+        }
+        Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+    }
+}
+
 fn handle_vectors_build(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -15908,31 +15970,44 @@ fn handle_vectors_build(
         }
         Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
     }
+    let below_level3 = crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_STORED_SPAN_IVF_BUILD,
+    );
     let Ok(s) = std::str::from_utf8(&req.body) else {
         return HttpResponse::error_json(400, "invalid utf8");
     };
-    let val = if s.trim().is_empty() {
-        JsonValue::Object(BTreeMap::new())
-    } else {
+    let val = if below_level3 {
         match json::parse(s) {
             Ok(v) => v,
             Err(e) => return HttpResponse::error_json(400, &e.to_string()),
         }
+    } else if s.trim().is_empty() {
+        JsonValue::Object(BTreeMap::new())
+    } else {
+        match json::parse(s) {
+            Ok(v @ JsonValue::Object(_)) => v,
+            Ok(_) => {
+                return HttpResponse::error_json(400, "build_ivf request must be JSON object");
+            }
+            Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+        }
     };
-    let source_spans = val
-        .get("source")
-        .and_then(|v| v.as_str())
-        .is_some_and(|src| src.eq_ignore_ascii_case("spans"))
-        || val
-            .get("from_spans")
+    let source_spans = !below_level3
+        && (val
+            .get("source")
+            .and_then(|v| v.as_str())
+            .is_some_and(|src| src.eq_ignore_ascii_case("spans"))
+            || val
+                .get("from_spans")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || val.get("items").is_none()
+            || matches!(val.get("items"), Some(JsonValue::Null)));
+    let allow_empty = !below_level3
+        && val
+            .get("allow_empty")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        || val.get("items").is_none()
-        || matches!(val.get("items"), Some(JsonValue::Null));
-    let allow_empty = val
-        .get("allow_empty")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+            .unwrap_or(false);
     let metric = match val
         .get("metric")
         .and_then(|v| v.as_str())
@@ -15949,26 +16024,30 @@ fn handle_vectors_build(
         .get("store_exact_f32")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let rabitq_bits = match val.get("rabitq_bits") {
-        None | Some(JsonValue::Null) => {
-            if source_spans {
-                crate::storage::ivf_vector::IvfQuantBits::Bits4
-            } else {
-                crate::storage::ivf_vector::IvfQuantBits::Bits1
+    let rabitq_bits = if below_level3 {
+        crate::storage::ivf_vector::IvfQuantBits::Bits1
+    } else {
+        match val.get("rabitq_bits") {
+            None | Some(JsonValue::Null) => {
+                if source_spans {
+                    crate::storage::ivf_vector::IvfQuantBits::Bits4
+                } else {
+                    crate::storage::ivf_vector::IvfQuantBits::Bits1
+                }
             }
-        }
-        Some(v) => match v.as_u64().and_then(|b| u8::try_from(b).ok()) {
-            Some(bits) => match crate::storage::ivf_vector::IvfQuantBits::from_u8(bits) {
-                Ok(q) => q,
-                Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+            Some(v) => match v.as_u64().and_then(|b| u8::try_from(b).ok()) {
+                Some(bits) => match crate::storage::ivf_vector::IvfQuantBits::from_u8(bits) {
+                    Ok(q) => q,
+                    Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+                },
+                None => {
+                    return HttpResponse::error_json(
+                        400,
+                        "invalid 'rabitq_bits' (expected 1, 2, or 4)",
+                    );
+                }
             },
-            None => {
-                return HttpResponse::error_json(
-                    400,
-                    "invalid 'rabitq_bits' (expected 1, 2, or 4)",
-                );
-            }
-        },
+        }
     };
     let build_res = if source_spans {
         let dim = val
@@ -16001,7 +16080,7 @@ fn handle_vectors_build(
                 m.insert("raw_f32_bytes".into(), JsonValue::Int(0));
                 m.insert("rabitq_bytes".into(), JsonValue::Int(0));
                 m.insert("file_bytes".into(), JsonValue::Int(0));
-                m.insert("has_exact_tv01".into(), JsonValue::Bool(store_exact_f32));
+                m.insert("has_exact_tv01".into(), JsonValue::Bool(false));
                 return HttpResponse::json(200, JsonValue::Object(m).to_canonical_string());
             }
             Err(e) => Err(e),

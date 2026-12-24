@@ -146,23 +146,20 @@ fn retain(
     heap: &mut BinaryHeap<Hit>,
     hit: Hit,
     k: usize,
-    qctx: &QueryExecutionContext,
-    charged: &mut usize,
+    charged: &mut MemReservation<'_>,
 ) -> Result<()> {
     if heap.len() < k {
         // Includes a slot for growth and the later ID/position lookup.
         let delta = 2 * std::mem::size_of::<Hit>() + 128 + hit.raw_bytes();
-        qctx.reserve_memory(delta)?;
-        *charged = charged.saturating_add(delta);
+        charged.reserve_more(delta)?;
         heap.push(hit);
     } else if let Some(mut worst) = heap.peek_mut()
         && hit < *worst
     {
         let add = hit.raw_bytes().saturating_sub(worst.raw_bytes());
         let sub = worst.raw_bytes().saturating_sub(hit.raw_bytes());
-        qctx.reserve_memory(add)?;
-        qctx.release_memory(sub);
-        *charged = charged.saturating_add(add).saturating_sub(sub);
+        charged.reserve_more(add)?;
+        charged.release_some(sub);
         *worst = hit;
     }
     Ok(())
@@ -658,11 +655,38 @@ struct MemReservation<'a> {
 }
 
 impl<'a> MemReservation<'a> {
+    fn empty(qctx: &'a QueryExecutionContext) -> Self {
+        Self { qctx, bytes: 0 }
+    }
+
     fn reserve(qctx: &'a QueryExecutionContext, bytes: usize) -> Result<Self> {
         if bytes > 0 {
             qctx.reserve_memory(bytes)?;
         }
         Ok(Self { qctx, bytes })
+    }
+
+    fn reserve_more(&mut self, delta: usize) -> Result<()> {
+        if delta > 0 {
+            self.qctx.reserve_memory(delta)?;
+            self.bytes = self.bytes.saturating_add(delta);
+        }
+        Ok(())
+    }
+
+    fn release_some(&mut self, delta: usize) {
+        let rel = delta.min(self.bytes);
+        if rel > 0 {
+            self.qctx.release_memory(rel);
+            self.bytes -= rel;
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.bytes > 0 {
+            self.qctx.release_memory(self.bytes);
+            self.bytes = 0;
+        }
     }
 }
 
@@ -740,7 +764,11 @@ impl Snapshot {
         } else {
             None
         };
-        let (ivf, ivf_covered_segments) = if !lww && spec.kind == HybridQueryKind::VectorOnly {
+        let (ivf, ivf_covered_segments) = if !lww
+            && !crate::engine::in_replicated_apply()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+            && spec.kind == HybridQueryKind::VectorOnly
+        {
             guard
                 .indexes
                 .read()
@@ -1287,16 +1315,14 @@ impl Snapshot {
                     return Ok(());
                 }
                 let bytes = crate::engine::hydrate_span_with_handle(&mut sp, &self.merkle)?;
-                qctx.reserve_memory(bytes)?;
+                let _hyd_guard = MemReservation::reserve(qctx, bytes)?;
                 let visible = if policies.is_empty() {
                     true
                 } else {
                     let row = filtered_row(&mut sp);
                     let row_bytes = estimate_rowmap_bytes(&row);
-                    qctx.reserve_memory(row_bytes)?;
-                    let ok = row_satisfies_rls(&row, policies);
-                    qctx.release_memory(row_bytes);
-                    ok
+                    let _row_guard = MemReservation::reserve(qctx, row_bytes)?;
+                    row_satisfies_rls(&row, policies)
                 };
                 if visible {
                     let retained = if let Some(col) = &column {
@@ -1315,7 +1341,6 @@ impl Snapshot {
                         qctx.reserve_memory(retained)?;
                     }
                 }
-                qctx.release_memory(bytes);
                 Ok(())
             })?;
         }
@@ -1352,27 +1377,23 @@ impl Snapshot {
             } else {
                 0
             };
-            qctx.reserve_memory(bytes)?;
+            let _hyd_guard = MemReservation::reserve(qctx, bytes)?;
             let pass = if need_row {
                 let row = filtered_row(&mut *sp);
                 let row_bytes = estimate_rowmap_bytes(&row);
-                qctx.reserve_memory(row_bytes)?;
-                let pass = row_satisfies_rls(&row, policies)
+                let _row_guard = MemReservation::reserve(qctx, row_bytes)?;
+                row_satisfies_rls(&row, policies)
                     && stmt
                         .where_clause
                         .as_ref()
-                        .is_none_or(|w| eval_bool(w, &row, ctx));
-                qctx.release_memory(row_bytes);
-                pass
+                        .is_none_or(|w| eval_bool(w, &row, ctx))
             } else {
                 true
             };
             if let Some(error) = ctx.take_eval_error() {
-                qctx.release_memory(bytes);
                 return Err(error);
             }
             if !pass {
-                qctx.release_memory(bytes);
                 return Ok(None);
             }
             if record_width_stats.get()
@@ -1394,7 +1415,6 @@ impl Snapshot {
                 None
             };
             if parsed.is_none() && dist.is_none() && !nulls_first {
-                qctx.release_memory(bytes);
                 return Ok(None);
             }
             let mut score = None;
@@ -1405,7 +1425,6 @@ impl Snapshot {
                 }
                 doc.prefix_dfs.clear();
             }
-            qctx.release_memory(bytes);
             Ok(Some((score, dist.map(f64::from))))
         };
         let mut prefilter_cache: Vec<Option<Option<Vec<u32>>>> =
@@ -1483,8 +1502,8 @@ impl Snapshot {
                 visible_mismatched_widths.borrow_mut().clear();
             }
         }
-        let (ranked, scanned) = if let Some(found) = windowed {
-            found
+        let (ranked, scanned, _ranked_mem) = if let Some((ranked, scanned)) = windowed {
+            (ranked, scanned, MemReservation::empty(qctx))
         } else {
             let cap = if parsed.is_some() {
                 // Keep all filtered leg hits (budgeted per Hit) so streaming RRF agrees
@@ -1495,8 +1514,8 @@ impl Snapshot {
             };
             let mut vectors = BinaryHeap::new();
             let mut lexical = BinaryHeap::new();
-            let mut vectors_charged = 0usize;
-            let mut lexical_charged = 0usize;
+            let mut vectors_mem = MemReservation::empty(qctx);
+            let mut lexical_mem = MemReservation::empty(qctx);
             let mut restrict = if !self.has_other_vector_widths
                 && !nulls_first
                 && stmt.order_by.len() == 1
@@ -1553,8 +1572,7 @@ impl Snapshot {
                                     },
                                 },
                                 cap,
-                                qctx,
-                                &mut vectors_charged,
+                                &mut vectors_mem,
                             )?;
                         }
                         if let Some(score) = score {
@@ -1568,8 +1586,7 @@ impl Snapshot {
                                     raw_span_id: None,
                                 },
                                 cap,
-                                qctx,
-                                &mut lexical_charged,
+                                &mut lexical_mem,
                             )?;
                         }
                         Ok(())
@@ -1577,8 +1594,7 @@ impl Snapshot {
                 )?;
                 match &restrict {
                     IndexedCandidates::Candidates(_, _) if vectors.len() < k => {
-                        qctx.release_memory(vectors_charged);
-                        vectors_charged = 0;
+                        vectors_mem.clear();
                         vectors.clear();
                         visible_matched_width.set(0);
                         visible_mismatched_rows.set(0);
@@ -1600,9 +1616,9 @@ impl Snapshot {
                 qctx.exec_stats.note_vector_topk_ivf_use();
             }
             let mut ranked = Vec::new();
-            if parsed.is_some() {
+            let ranked_mem = if parsed.is_some() {
                 let fuse_bytes = (vectors.len() + lexical.len()).saturating_mul(192);
-                qctx.reserve_memory(fuse_bytes)?;
+                let _fuse_guard = MemReservation::reserve(qctx, fuse_bytes)?;
                 let positions: HashMap<_, _> = vectors
                     .iter()
                     .chain(lexical.iter())
@@ -1631,10 +1647,10 @@ impl Snapshot {
                 let retained_bytes = ranked
                     .len()
                     .saturating_mul(std::mem::size_of::<(Position, Option<f64>, Option<f64>)>());
-                let total_charged = vectors_charged
-                    .saturating_add(lexical_charged)
-                    .saturating_add(fuse_bytes);
-                qctx.release_memory(total_charged.saturating_sub(retained_bytes));
+                vectors_mem.clear();
+                lexical_mem.clear();
+                drop(_fuse_guard);
+                MemReservation::reserve(qctx, retained_bytes)?
             } else {
                 ranked.extend(
                     vectors
@@ -1642,8 +1658,10 @@ impl Snapshot {
                         .into_iter()
                         .map(|h| (h.pos, None, None)),
                 );
-            }
-            (ranked, scanned)
+                lexical_mem.clear();
+                vectors_mem
+            };
+            (ranked, scanned, ranked_mem)
         };
         let matched_w = visible_matched_width.get();
         let mismatched_w = visible_mismatched_rows.get();
