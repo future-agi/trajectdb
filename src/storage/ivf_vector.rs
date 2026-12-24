@@ -9880,21 +9880,40 @@ fn prepare_flat_vectors_prehashed(
 
     let chunk_vecs = n.div_ceil(workers);
     let chunk_elems = chunk_vecs * dim;
-    std::thread::scope(|s| {
-        for (ci, out_chunk) in adapted.chunks_mut(chunk_elems).enumerate() {
-            let start_i = ci * chunk_vecs;
-            let count = out_chunk.len() / dim;
-            let idx_slice = &kept_indices[start_i..start_i + count];
-            s.spawn(move || {
-                for (local_i, &src_i) in idx_slice.iter().enumerate() {
-                    let dst = &mut out_chunk[local_i * dim..(local_i + 1) * dim];
-                    dst.copy_from_slice(&items[src_i].vector);
-                    if normalize {
-                        l2_normalize(dst);
-                    }
-                }
-            });
+    let work_chunks: Vec<(usize, &mut [f32])> = adapted
+        .chunks_mut(chunk_elems)
+        .enumerate()
+        .map(|(ci, out_chunk)| (ci * chunk_vecs, out_chunk))
+        .collect();
+    let queue = std::sync::Mutex::new(work_chunks.into_iter());
+    let drain_queue = || loop {
+        let next = match queue.lock() {
+            Ok(mut g) => g.next(),
+            Err(_) => break,
+        };
+        let Some((start_i, out_chunk)) = next else {
+            break;
+        };
+        let count = out_chunk.len() / dim;
+        let idx_slice = &kept_indices[start_i..start_i + count];
+        for (local_i, &src_i) in idx_slice.iter().enumerate() {
+            let dst = &mut out_chunk[local_i * dim..(local_i + 1) * dim];
+            dst.copy_from_slice(&items[src_i].vector);
+            if normalize {
+                l2_normalize(dst);
+            }
         }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..workers.saturating_sub(1) {
+            if std::thread::Builder::new()
+                .spawn_scoped(s, drain_queue)
+                .is_err()
+            {
+                break;
+            }
+        }
+        drain_queue();
     });
     Ok((meta, adapted))
 }

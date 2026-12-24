@@ -90,6 +90,38 @@ fn is_stateless_segment_sealed(seg: &StatelessManifestSegment) -> bool {
         || seg.row_count >= COMPACT_TARGET_SEGMENT_ROWS
 }
 
+/// Given all revisions `(ver, is_deleted, rank, Span)` collected for a `SpanLwwKey` that has at
+/// least one live row with an incomplete partial mask, resolve each incomplete live revision by
+/// backfilling omitted fields from strictly older revisions in descending `(ver, is_deleted, rank)`
+/// order (stopping at any delete tombstone barrier or once the merged mask becomes complete).
+/// Keyed by `(seg_idx, row_idx)` encoded as `rank`.
+fn resolve_partial_revisions_by_rank(mut revs: Vec<(u64, bool, u128, Span)>) -> HashMap<u128, Span> {
+    revs.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut resolved = HashMap::new();
+    for idx in 0..revs.len() {
+        let (_, del, rank, ref sp) = revs[idx];
+        if del || !sp.has_incomplete_partial_mask() {
+            continue;
+        }
+        let mut merged = sp.clone();
+        for (_, older_del, _, older_sp) in revs[..idx].iter().rev() {
+            if *older_del {
+                break;
+            }
+            merged.merge_partial_from(older_sp);
+            if !merged.has_incomplete_partial_mask() {
+                break;
+            }
+        }
+        resolved.insert(rank, merged);
+    }
+    resolved
+}
+
 /// Select the next contiguous slice `start..end` of unsealed segments to compact while preserving
 /// manifest LWW ordering and bounding decoded input bytes and rows per pass.
 fn select_stateless_compaction_run(
@@ -97,7 +129,11 @@ fn select_stateless_compaction_run(
     threshold: usize,
 ) -> Option<std::ops::Range<usize>> {
     let min_segs = threshold.max(2);
-    if segments.len() < min_segs {
+    let unsealed_count = segments
+        .iter()
+        .filter(|s| !is_stateless_segment_sealed(s))
+        .count();
+    if unsealed_count < min_segs {
         return None;
     }
     let mut i = 0usize;
@@ -2170,20 +2206,26 @@ struct IngestBuffer {
     /// Ticket of the next batch drained for a flush. Tickets increase with every drain, so a
     /// smaller ticket was drained earlier.
     next_drain_ticket: u64,
-    /// Drained batches whose flush has not finished, plus failed ones that an oversized request
-    /// is still waiting for.
+    /// Drained batches whose flush has not finished, plus failed ones that waiters are still
+    /// watching.
     drains: BTreeMap<u64, DrainWatch>,
+    /// Recent committed flush receipts for buffered drains keyed by drain ticket, so a caller
+    /// whose buffered spans were drained by another thread can return the real commit receipt.
+    completed_receipts: BTreeMap<u64, StatelessFlushReceipt>,
 }
 
-/// Flush state of a drained batch, as seen by oversized requests that wait for it.
+/// Flush state of a drained batch, as seen by callers that wait for it.
 struct DrainWatch {
     /// The flush failed and put the batch back in the buffer (or dropped it on a cap error).
     failed: bool,
-    /// Oversized requests waiting for this batch.
+    /// True for an unbuffered upload (such as an oversized batch) that only serializes active
+    /// drains; its failure never invalidates buffered batches.
+    unbuffered: bool,
+    /// Callers waiting for this batch.
     waiters: usize,
 }
 
-/// What the drained batches an oversized request waits for have done so far.
+/// What the drained batches a caller waits for have done so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchedDrains {
     Committed,
@@ -2200,6 +2242,7 @@ impl IngestBuffer {
             oldest_insert: None,
             next_drain_ticket: 0,
             drains: BTreeMap::new(),
+            completed_receipts: BTreeMap::new(),
         }
     }
 
@@ -2289,6 +2332,7 @@ impl IngestBuffer {
                 ticket,
                 DrainWatch {
                     failed: false,
+                    unbuffered: false,
                     waiters: 0,
                 },
             );
@@ -2296,18 +2340,58 @@ impl IngestBuffer {
         (spans, bytes, ticket)
     }
 
-    /// Record the end of the flush of the batch drained with `ticket`. A failed batch stays
-    /// recorded while oversized requests wait for it, so they see the failure.
-    fn finish_drain(&mut self, bytes: usize, ticket: u64, committed: bool) {
+    /// Reserve an active drain ticket for an unbuffered upload (such as an oversized batch) so
+    /// concurrent flushes serialize behind it until [`Self::finish_drain`] completes.
+    fn begin_unbuffered_drain(&mut self) -> u64 {
+        let ticket = self.next_drain_ticket;
+        self.next_drain_ticket += 1;
+        self.drains.insert(
+            ticket,
+            DrainWatch {
+                failed: false,
+                unbuffered: true,
+                waiters: 0,
+            },
+        );
+        ticket
+    }
+
+    /// Record the end of the flush of the batch drained with `ticket`. A failed buffered batch
+    /// stays recorded while callers wait for it, so they see the failure. An unbuffered drain
+    /// always removes its ticket on completion so unrelated callers resume cleanly.
+    fn finish_drain(
+        &mut self,
+        bytes: usize,
+        ticket: u64,
+        receipt: Option<StatelessFlushReceipt>,
+    ) {
         self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
+        let committed = receipt.is_some();
+        let mut is_unbuffered = false;
         if let std::collections::btree_map::Entry::Occupied(mut entry) = self.drains.entry(ticket)
         {
-            if committed || entry.get().waiters == 0 {
+            is_unbuffered = entry.get().unbuffered;
+            if is_unbuffered || committed || entry.get().waiters == 0 {
                 entry.remove();
             } else {
                 entry.get_mut().failed = true;
             }
         }
+        if !is_unbuffered
+            && let Some(receipt) = receipt
+        {
+            self.completed_receipts.insert(ticket, receipt);
+            while self.completed_receipts.len() > 256 {
+                let _ = self.completed_receipts.pop_first();
+            }
+        }
+    }
+
+    fn completed_receipt_since(&self, min_ticket: u64) -> Option<StatelessFlushReceipt> {
+        self.completed_receipts
+            .range(min_ticket..)
+            .next()
+            .map(|(_, receipt)| receipt.clone())
     }
 
     /// Register an oversized request as a waiter on every drained batch whose flush has not
@@ -2387,7 +2471,7 @@ impl Drop for InFlightBytesGuard<'_> {
         if self.armed
             && let Ok(mut g) = self.core.buffer.lock()
         {
-            g.finish_drain(self.bytes, self.ticket, false);
+            g.finish_drain(self.bytes, self.ticket, None);
             self.core.drain_done.notify_all();
         }
     }
@@ -2790,13 +2874,29 @@ impl StatelessIngestorCore {
         batch_bytes: usize,
         ticket: u64,
     ) -> Result<StatelessFlushReceipt> {
+        self.flush_batch_with_handoff(batch, batch_bytes, ticket, false)
+            .map(|(receipt, _)| receipt)
+    }
+
+    fn flush_batch_with_handoff(
+        &self,
+        batch: Vec<Span>,
+        batch_bytes: usize,
+        ticket: u64,
+        begin_unbuffered_on_ok: bool,
+    ) -> Result<(StatelessFlushReceipt, Option<u64>)> {
         let mut in_flight = InFlightBytesGuard::new(self, batch_bytes, ticket);
         let res = self.flush_batch_inner(&batch);
+        let mut handed_off = None;
         if let Ok(mut guard) = self.buffer.lock() {
             in_flight.disarm();
             // Under the same lock that puts a failed batch back, so a waiter that sees the
-            // failure also finds the spans buffered again.
-            guard.finish_drain(batch_bytes, ticket, res.is_ok());
+            // failure also finds the spans buffered again, and a handoff to an unbuffered drain
+            // leaves zero gap for a concurrent drain to interleave.
+            guard.finish_drain(batch_bytes, ticket, res.as_ref().ok().cloned());
+            if begin_unbuffered_on_ok && res.is_ok() {
+                handed_off = Some(guard.begin_unbuffered_drain());
+            }
             self.drain_done.notify_all();
             if res.is_err()
                 && let Err(cap_err) = guard.prepend_on_error(batch, self.config.max_retry_bytes)
@@ -2805,7 +2905,7 @@ impl StatelessIngestorCore {
                 return Err(cap_err);
             }
         }
-        res
+        res.map(|receipt| (receipt, handed_off))
     }
 
     fn flush_if_due(&self) {
@@ -4006,7 +4106,7 @@ impl StatelessS3Ingestor {
                 Ok(mut receipt) => {
                     let needs_followup = if let Ok(mut guard) = self.core.buffer.lock() {
                         in_flight.disarm();
-                        guard.finish_drain(batch_bytes, ticket, true);
+                        guard.finish_drain(batch_bytes, ticket, Some(receipt.clone()));
                         self.core.drain_done.notify_all();
                         !guard.spans.is_empty()
                     } else {
@@ -4029,7 +4129,7 @@ impl StatelessS3Ingestor {
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     in_flight.disarm();
                     // Recorded under the lock that also puts the earlier spans back.
-                    guard.finish_drain(batch_bytes, ticket, false);
+                    guard.finish_drain(batch_bytes, ticket, None);
                     self.core.drain_done.notify_all();
                     if guard.approx_bytes.saturating_add(batch_bytes)
                         <= self.core.config.max_retry_bytes
@@ -4125,21 +4225,28 @@ impl StatelessS3Ingestor {
         let in_apply = crate::engine::in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         let deadline = (!in_apply).then(|| Instant::now() + Duration::from_secs(wait_secs));
-        // Wait for every batch that other threads drained earlier BEFORE draining and flushing
-        // any currently buffered spans so manifest commit order always matches drain order.
-        let mut waiter = {
-            let mut guard = self
-                .core
-                .buffer
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let tickets = guard.watch_drains_in_flight();
-            DrainWaiter {
-                buffer: &self.core.buffer,
-                tickets,
-            }
-        };
-        let own_drain = {
+        // Wait for every active drain to finish before draining buffered spans or starting the
+        // unbuffered upload so at most one drain runs at a time and manifest commit order always
+        // matches drain order.
+        let (own_drain, direct_unbuf_ticket) = loop {
+            let mut waiter = {
+                let mut guard = self
+                    .core
+                    .buffer
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let tickets = guard.watch_drains_in_flight();
+                if tickets.is_empty() {
+                    if !guard.spans.is_empty() {
+                        break (Some(guard.drain_for_flush()), None);
+                    }
+                    break (None, Some(guard.begin_unbuffered_drain()));
+                }
+                DrainWaiter {
+                    buffer: &self.core.buffer,
+                    tickets,
+                }
+            };
             let mut guard = self
                 .core
                 .buffer
@@ -4178,27 +4285,62 @@ impl StatelessS3Ingestor {
                 )));
             }
             waiter.release(&mut guard);
-            if guard.spans.is_empty() {
-                None
-            } else {
-                Some(guard.drain_for_flush())
+            if guard.has_active_drain() {
+                continue;
             }
+            if !guard.spans.is_empty() {
+                break (Some(guard.drain_for_flush()), None);
+            }
+            break (None, Some(guard.begin_unbuffered_drain()));
         };
-        if let Some((batch, batch_bytes, ticket)) = own_drain {
-            // On failure `flush_batch` puts the earlier spans back in the buffer.
-            if let Err(e) = self.core.flush_batch(batch, batch_bytes, ticket) {
-                if matches!(e, DbError::Unavailable { .. }) {
-                    return Err(e);
+
+        let unbuf_ticket = if let Some((batch, batch_bytes, ticket)) = own_drain {
+            // On failure `flush_batch_with_handoff` puts the earlier spans back in the buffer.
+            // On success it atomically reserves the next unbuffered drain ticket under the same
+            // buffer lock so no other drain can interleave before our upload starts.
+            match self
+                .core
+                .flush_batch_with_handoff(batch, batch_bytes, ticket, true)
+            {
+                Ok((_, Some(next_ticket))) => next_ticket,
+                Ok((_, None)) => {
+                    let mut guard = self
+                        .core
+                        .buffer
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    guard.begin_unbuffered_drain()
                 }
-                self.core
-                    .backpressure_rejections
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(DbError::ResourceExhausted(format!(
-                    "stateless ingest batch larger than max_retry_bytes={max_retry_bytes}B was not written because the spans buffered before it could not be flushed: {e}"
-                )));
+                Err(e) => {
+                    if matches!(e, DbError::Unavailable { .. }) {
+                        return Err(e);
+                    }
+                    self.core
+                        .backpressure_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(DbError::ResourceExhausted(format!(
+                        "stateless ingest batch larger than max_retry_bytes={max_retry_bytes}B was not written because the spans buffered before it could not be flushed: {e}"
+                    )));
+                }
             }
+        } else {
+            direct_unbuf_ticket.expect("unbuffered ticket reserved when buffer is empty")
+        };
+
+        let mut unbuf_guard = InFlightBytesGuard::new(&self.core, 0, unbuf_ticket);
+        let upload_res = self.core.flush_batch_inner(&spans);
+        let needs_followup = if let Ok(mut guard) = self.core.buffer.lock() {
+            unbuf_guard.disarm();
+            guard.finish_drain(0, unbuf_ticket, None);
+            self.core.drain_done.notify_all();
+            !guard.spans.is_empty()
+        } else {
+            false
+        };
+        if needs_followup {
+            self.ensure_bg_flusher_started();
         }
-        match self.core.flush_batch_inner(&spans) {
+        match upload_res {
             Ok(mut receipt) => {
                 self.core
                     .spans_ingested_total
@@ -4262,7 +4404,7 @@ impl StatelessS3Ingestor {
         if incoming_bytes > self.core.config.max_retry_bytes {
             return self.ingest_oversized_async(spans);
         }
-        {
+        let (own_drain, min_ticket) = {
             let mut guard = self
                 .core
                 .buffer
@@ -4283,15 +4425,28 @@ impl StatelessS3Ingestor {
                     .spans_ingested_total
                     .fetch_add(accepted as u64, Ordering::Relaxed);
             }
+            let min_ticket = guard.next_drain_ticket;
+            if !guard.has_active_drain() && !guard.spans.is_empty() {
+                (Some(guard.drain_for_flush()), min_ticket)
+            } else {
+                (None, min_ticket)
+            }
+        };
+        if let Some((batch, batch_bytes, ticket)) = own_drain {
+            let mut receipt = self.core.flush_batch(batch, batch_bytes, ticket)?;
+            receipt.spans_accepted = accepted;
+            return Ok(receipt);
         }
-        if let Some(mut receipt) = self.flush_now()? {
+        if let Some(mut receipt) =
+            self.flush_now_since((accepted > 0).then_some(min_ticket))?
+        {
             receipt.spans_accepted = accepted;
             return Ok(receipt);
         }
         Ok(StatelessFlushReceipt {
-            flushed: accepted > 0,
+            flushed: false,
             spans_accepted: accepted,
-            spans_flushed: accepted,
+            spans_flushed: 0,
             manifest_version: self.core.last_manifest_version.load(Ordering::Acquire),
             segment_key: None,
             tidx_key: None,
@@ -4304,6 +4459,10 @@ impl StatelessS3Ingestor {
     /// Force an immediate flush of any currently buffered spans to S3 and commit via optimistic CAS,
     /// waiting for any already-drained in-flight batches to commit first.
     pub fn flush_now(&self) -> Result<Option<StatelessFlushReceipt>> {
+        self.flush_now_since(None)
+    }
+
+    fn flush_now_since(&self, min_ticket: Option<u64>) -> Result<Option<StatelessFlushReceipt>> {
         let wait_secs = self.core.config.commit_deadline_secs();
         let in_apply = crate::engine::in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
@@ -4319,7 +4478,7 @@ impl StatelessS3Ingestor {
                 let tickets = guard.watch_drains_in_flight();
                 if tickets.is_empty() {
                     if guard.spans.is_empty() {
-                        return Ok(None);
+                        return Ok(min_ticket.and_then(|t| guard.completed_receipt_since(t)));
                     }
                     let (batch, batch_bytes, ticket) = guard.drain_for_flush();
                     drop(guard);
@@ -4373,6 +4532,9 @@ impl StatelessS3Ingestor {
                 }
             }
             waiter.release(&mut guard);
+            if guard.has_active_drain() {
+                continue;
+            }
             if !guard.spans.is_empty() {
                 let (batch, batch_bytes, ticket) = guard.drain_for_flush();
                 drop(guard);
@@ -4380,9 +4542,7 @@ impl StatelessS3Ingestor {
                 receipt.spans_accepted = receipt.spans_flushed;
                 return Ok(Some(receipt));
             }
-            if guard.drains.values().all(|w| w.failed) {
-                return Ok(None);
-            }
+            return Ok(min_ticket.and_then(|t| guard.completed_receipt_since(t)));
         }
     }
 
@@ -6937,6 +7097,15 @@ impl StatelessS3ServerEngine {
             .unwrap_or_default())
     }
 
+    /// Count active segments currently below the compaction target size and row thresholds.
+    pub fn unsealed_active_segment_count(&self) -> Result<usize> {
+        Ok(self
+            .list_active_segments()?
+            .iter()
+            .filter(|s| !is_stateless_segment_sealed(s))
+            .count())
+    }
+
     /// Force an immediate manifest refresh from S3 regardless of `manifest_poll_ttl_ms`.
     pub fn refresh_manifest(&self) -> Result<Option<StatelessManifest>> {
         self.reader.refresh_manifest()
@@ -7169,6 +7338,45 @@ impl StatelessS3ServerEngine {
         mut visit: impl FnMut(&mut [Span]) -> Result<()>,
     ) -> Result<()> {
         let losers = self.superseded_rows(segments)?;
+        let mut partial_winner_keys: HashSet<SpanLwwKey> = HashSet::new();
+        for (seg, skip) in segments.iter().zip(&losers) {
+            for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                if !skip.contains(row as u32)
+                    && !sp.is_lww_deleted()
+                    && sp.has_incomplete_partial_mask()
+                {
+                    partial_winner_keys.insert(sp.lww_key());
+                }
+            }
+        }
+        let mut merged_winners: HashMap<SpanLwwKey, Span> = HashMap::new();
+        if !partial_winner_keys.is_empty() {
+            let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+                HashMap::with_capacity(partial_winner_keys.len());
+            for (seg_idx, seg) in segments.iter().enumerate() {
+                for (row_idx, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                    let key = sp.lww_key();
+                    if !partial_winner_keys.contains(&key) {
+                        continue;
+                    }
+                    let rank = ((seg_idx as u128) << 64) | (row_idx as u128);
+                    let ver = sp.lww_version();
+                    let del = sp.is_lww_deleted();
+                    match mergers.get_mut(&key) {
+                        Some(m) => {
+                            m.push(ver, del, rank, sp);
+                        }
+                        None => {
+                            mergers.insert(key, SpanLwwMerger::new(ver, del, rank, sp));
+                        }
+                    }
+                }
+            }
+            for (key, merger) in mergers {
+                let (_, _, _, merged) = merger.finalize();
+                merged_winners.insert(key, merged);
+            }
+        }
         for (seg, skip) in segments.iter().zip(losers) {
             let mut spans = self.read_spans(seg, None)?;
             let mut row = 0;
@@ -7177,6 +7385,15 @@ impl StatelessS3ServerEngine {
                 row += 1;
                 keep
             });
+            if !merged_winners.is_empty() {
+                for sp in &mut spans {
+                    if !sp.is_lww_deleted()
+                        && let Some(merged) = merged_winners.get(&sp.lww_key())
+                    {
+                        *sp = merged.clone();
+                    }
+                }
+            }
             visit(&mut spans)?;
         }
         Ok(())
@@ -7226,8 +7443,9 @@ impl StatelessS3ServerEngine {
 
     /// Read-only scan of all spans (including hidden/superseded rows) across buffered spans and
     /// flushed stateless segments without publishing buffered spans or mutating remote state.
-    /// Partial update rows are visited with their merged fields backfilled so user/trace
-    /// ownership checks do not misclassify partial updates as belonging to an empty user.
+    /// Each partial update revision (winning or superseded) is visited with omitted fields
+    /// backfilled from strictly older revisions before the last delete tombstone, preserving that
+    /// revision's own payload while resolving inherited ownership fields such as `user_id`.
     /// Falls back to flushing only if an async drain is already in flight.
     pub(crate) fn scan_all_spans_read_only(
         &self,
@@ -7258,8 +7476,8 @@ impl StatelessS3ServerEngine {
             .map(|m| m.segments)
             .unwrap_or_default();
 
-        // Detect whether any row carries an incomplete partial presence mask so partial updates
-        // inherit omitted fields (such as `user_id`) from earlier revisions of the same LWW key.
+        // Detect keys with at least one incomplete partial row so each partial revision inherits
+        // omitted fields (such as `user_id`) from its strictly older predecessors.
         let mut partial_keys: HashSet<SpanLwwKey> = HashSet::new();
         for sp in &buffered_spans {
             if !sp.is_lww_deleted() && sp.has_incomplete_partial_mask() {
@@ -7274,9 +7492,9 @@ impl StatelessS3ServerEngine {
             }
         }
 
-        let mut merged_partials: HashMap<SpanLwwKey, Span> = HashMap::new();
+        let mut resolved_by_rank: HashMap<u128, Span> = HashMap::new();
         if !partial_keys.is_empty() {
-            let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+            let mut per_key: HashMap<SpanLwwKey, Vec<(u64, bool, u128, Span)>> =
                 HashMap::with_capacity(partial_keys.len());
             for (seg_idx, seg) in segments.iter().enumerate() {
                 for (row_idx, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
@@ -7287,14 +7505,7 @@ impl StatelessS3ServerEngine {
                     let rank = ((seg_idx as u128) << 64) | (row_idx as u128);
                     let ver = sp.lww_version();
                     let del = sp.is_lww_deleted();
-                    match mergers.get_mut(&key) {
-                        Some(m) => {
-                            m.push(ver, del, rank, sp);
-                        }
-                        None => {
-                            mergers.insert(key, SpanLwwMerger::new(ver, del, rank, sp));
-                        }
-                    }
+                    per_key.entry(key).or_default().push((ver, del, rank, sp));
                 }
             }
             let buf_seg_idx = segments.len() as u128;
@@ -7306,38 +7517,30 @@ impl StatelessS3ServerEngine {
                 let rank = (buf_seg_idx << 64) | (row_idx as u128);
                 let ver = sp.lww_version();
                 let del = sp.is_lww_deleted();
-                match mergers.get_mut(&key) {
-                    Some(m) => {
-                        m.push(ver, del, rank, sp.clone());
-                    }
-                    None => {
-                        mergers.insert(key, SpanLwwMerger::new(ver, del, rank, sp.clone()));
-                    }
-                }
+                per_key
+                    .entry(key)
+                    .or_default()
+                    .push((ver, del, rank, sp.clone()));
             }
-            for (key, merger) in mergers {
-                let (_, _, _, merged) = merger.finalize();
-                merged_partials.insert(key, merged);
+            for (_, revs) in per_key {
+                resolved_by_rank.extend(resolve_partial_revisions_by_rank(revs));
             }
         }
 
-        for sp in &buffered_spans {
-            if !sp.is_lww_deleted()
-                && sp.has_incomplete_partial_mask()
-                && let Some(merged) = merged_partials.get(&sp.lww_key())
-            {
-                visit(merged)?;
+        let buf_seg_idx = segments.len() as u128;
+        for (row_idx, sp) in buffered_spans.iter().enumerate() {
+            let rank = (buf_seg_idx << 64) | (row_idx as u128);
+            if let Some(resolved) = resolved_by_rank.get(&rank) {
+                visit(resolved)?;
             } else {
                 visit(sp)?;
             }
         }
-        for seg in &segments {
-            for sp in self.read_spans(seg, None)? {
-                if !sp.is_lww_deleted()
-                    && sp.has_incomplete_partial_mask()
-                    && let Some(merged) = merged_partials.get(&sp.lww_key())
-                {
-                    visit(merged)?;
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            for (row_idx, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
+                let rank = ((seg_idx as u128) << 64) | (row_idx as u128);
+                if let Some(resolved) = resolved_by_rank.get(&rank) {
+                    visit(resolved)?;
                 } else {
                     visit(&sp)?;
                 }
@@ -7359,45 +7562,39 @@ impl StatelessS3ServerEngine {
         let mut segments = manifest.segments;
         let losers = self.superseded_rows(&segments)?;
 
-        // Identify any live winning row with an incomplete partial presence mask so predicates
-        // are evaluated against the merged visible span rather than unmerged raw columns.
-        let mut partial_winner_keys: HashSet<SpanLwwKey> = HashSet::new();
+        // Identify any visited live row (winner, or hidden partial loser when `include_hidden`)
+        // with an incomplete partial presence mask so predicates and erasure callbacks see
+        // inherited identity/ownership fields while preserving each revision's own payloads.
+        let mut partial_keys: HashSet<SpanLwwKey> = HashSet::new();
         for (i, seg) in segments.iter().enumerate() {
             for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
-                if !losers[i].contains(row as u32)
+                let loser = losers[i].contains(row as u32);
+                if (include_hidden || !loser)
                     && !sp.is_lww_deleted()
                     && sp.has_incomplete_partial_mask()
                 {
-                    partial_winner_keys.insert(sp.lww_key());
+                    partial_keys.insert(sp.lww_key());
                 }
             }
         }
-        let mut merged_winners: HashMap<SpanLwwKey, Span> = HashMap::new();
-        if !partial_winner_keys.is_empty() {
-            let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
-                HashMap::with_capacity(partial_winner_keys.len());
+        let mut resolved_by_rank: HashMap<u128, Span> = HashMap::new();
+        if !partial_keys.is_empty() {
+            let mut per_key: HashMap<SpanLwwKey, Vec<(u64, bool, u128, Span)>> =
+                HashMap::with_capacity(partial_keys.len());
             for (i, seg) in segments.iter().enumerate() {
                 for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
                     let key = sp.lww_key();
-                    if !partial_winner_keys.contains(&key) {
+                    if !partial_keys.contains(&key) {
                         continue;
                     }
                     let rank = ((i as u128) << 64) | (row as u128);
                     let ver = sp.lww_version();
                     let del = sp.is_lww_deleted();
-                    match mergers.get_mut(&key) {
-                        Some(m) => {
-                            m.push(ver, del, rank, sp);
-                        }
-                        None => {
-                            mergers.insert(key, SpanLwwMerger::new(ver, del, rank, sp));
-                        }
-                    }
+                    per_key.entry(key).or_default().push((ver, del, rank, sp));
                 }
             }
-            for (key, merger) in mergers {
-                let (_, _, _, merged) = merger.finalize();
-                merged_winners.insert(key, merged);
+            for (_, revs) in per_key {
+                resolved_by_rank.extend(resolve_partial_revisions_by_rank(revs));
             }
         }
 
@@ -7413,11 +7610,11 @@ impl StatelessS3ServerEngine {
                     continue;
                 }
                 let key = span.lww_key();
-                if !loser
-                    && !tombstone
-                    && let Some(merged) = merged_winners.get(&key)
+                let rank = ((i as u128) << 64) | (row as u128);
+                if !tombstone
+                    && let Some(resolved) = resolved_by_rank.get(&rank)
                 {
-                    span = merged.clone();
+                    span = resolved.clone();
                 }
                 if matches(&mut span)? {
                     matched = true;
@@ -9152,9 +9349,20 @@ mod tests {
         let watched = buffer.watch_drains_in_flight();
         assert_eq!(watched, vec![ticket0, ticket1]);
         assert_eq!(buffer.watched_drains(&watched), WatchedDrains::InFlight);
-        buffer.finish_drain(bytes0, ticket0, true);
+        let dummy_receipt = StatelessFlushReceipt {
+            flushed: true,
+            spans_accepted: 1,
+            spans_flushed: 1,
+            manifest_version: 1,
+            segment_key: Some("seg_0.tseg".into()),
+            tidx_key: None,
+            segment_id: Some(1),
+            segment_bytes: 128,
+            cas_retries: 0,
+        };
+        buffer.finish_drain(bytes0, ticket0, Some(dummy_receipt));
         assert_eq!(buffer.watched_drains(&watched), WatchedDrains::InFlight);
-        buffer.finish_drain(bytes1, ticket1, false);
+        buffer.finish_drain(bytes1, ticket1, None);
         assert_eq!(buffer.watched_drains(&watched), WatchedDrains::Failed);
         assert!(
             buffer.watch_drains_in_flight().is_empty(),
@@ -9166,7 +9374,7 @@ mod tests {
 
         buffer.push_all_bounded(vec![span], bytes, 1 << 20).unwrap();
         let (_, bytes2, ticket2) = buffer.drain_for_flush();
-        buffer.finish_drain(bytes2, ticket2, false);
+        buffer.finish_drain(bytes2, ticket2, None);
         assert!(buffer.drains.is_empty());
         assert_eq!(buffer.reserved_bytes(), 0);
     }
@@ -9841,5 +10049,243 @@ mod tests {
             drop(ingestor);
             let _ = fs::remove_dir_all(&cache_dir);
         }
+    }
+
+    #[test]
+    fn test_concurrent_flush_now_and_oversized_serialize_drains() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ConcurrencyTrackingStore {
+            inner: InMemoryObjectStore,
+            delay: Duration,
+            in_flight_puts: AtomicUsize,
+            max_concurrent_puts: AtomicUsize,
+            total_puts: AtomicUsize,
+        }
+        impl ObjectStore for ConcurrencyTrackingStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                if key.ends_with(".tseg") {
+                    let cur = self.in_flight_puts.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_concurrent_puts.fetch_max(cur, Ordering::SeqCst);
+                    self.total_puts.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(self.delay);
+                    let res = self.inner.put(key, data);
+                    self.in_flight_puts.fetch_sub(1, Ordering::SeqCst);
+                    return res;
+                }
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn head_size(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.head_size(key)
+            }
+            fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.last_modified_secs(key)
+            }
+            fn get_bounded(&self, key: &str, max_bytes: u64) -> Result<Vec<u8>> {
+                self.inner.get_bounded(key, max_bytes)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let store = Arc::new(ConcurrencyTrackingStore {
+            inner: InMemoryObjectStore::new(),
+            delay: Duration::from_millis(35),
+            in_flight_puts: AtomicUsize::new(0),
+            max_concurrent_puts: AtomicUsize::new(0),
+            total_puts: AtomicUsize::new(0),
+        });
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_flush_serialize_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_batch_spans: 1000,
+            max_batch_bytes: 1024 * 1024,
+            max_retry_bytes: 16 * 1024,
+            flush_interval_ms: 60_000,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 1024 * 1024,
+            prefix: "serialize".into(),
+            ..StatelessS3Config::default()
+        };
+        let ingestor =
+            StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+
+        // Seed initial buffered span and launch concurrent flush_now + ingest_and_flush + oversized callers.
+        ingestor
+            .ingest_spans(vec![make_span(1_000, "gpt-5")])
+            .unwrap();
+        thread::scope(|s| {
+            let ing = &ingestor;
+            let h1 = s.spawn(move || ing.flush_now().unwrap());
+            let h2 = s.spawn(move || {
+                thread::sleep(Duration::from_millis(5));
+                ing.ingest_and_flush(vec![make_span(2_000, "gpt-5")])
+                    .unwrap()
+            });
+            let h3 = s.spawn(move || {
+                thread::sleep(Duration::from_millis(10));
+                ing.ingest_and_flush(vec![make_span(3_000, "gpt-5")])
+                    .unwrap()
+            });
+            let h4 = s.spawn(move || {
+                thread::sleep(Duration::from_millis(15));
+                let mut big = make_span(4_000, "gpt-5");
+                big.output_text = "x".repeat(32 * 1024);
+                ing.ingest_spans(vec![big]).unwrap()
+            });
+            let _ = h1.join().unwrap();
+            let r2 = h2.join().unwrap();
+            let r3 = h3.join().unwrap();
+            let r4 = h4.join().unwrap();
+            for r in [&r2, &r3, &r4] {
+                assert!(r.flushed, "receipt must report flushed: {r:?}");
+                assert!(r.segment_key.is_some(), "receipt must carry real segment_key: {r:?}");
+                assert!(r.segment_id.is_some(), "receipt must carry real segment_id: {r:?}");
+                assert!(r.segment_bytes > 0, "receipt must carry real segment_bytes: {r:?}");
+            }
+        });
+
+        assert_eq!(
+            store.max_concurrent_puts.load(Ordering::SeqCst),
+            1,
+            "concurrent flush_now / ingest_and_flush / oversized callers must serialize drains (at most 1 segment PUT in flight)"
+        );
+        assert!(store.total_puts.load(Ordering::SeqCst) >= 2);
+        let reader =
+            StatelessS3Reader::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg).unwrap();
+        assert_eq!(reader.scan_all().unwrap().len(), 4);
+        drop(ingestor);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_ingest_and_flush_returns_real_receipt_when_drained_by_other_caller() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut release_guard = ReleaseOnDrop(Some(release_tx));
+        let store = Arc::new(FirstSegmentPutBlocks {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            fail_first: false,
+        });
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_real_receipt_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_batch_spans: 100,
+            max_batch_bytes: 1024 * 1024,
+            max_retry_bytes: 4 * 1024 * 1024,
+            flush_interval_ms: 20,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 1024 * 1024,
+            prefix: "real-receipt".into(),
+            ..StatelessS3Config::default()
+        };
+        let ingestor =
+            StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+
+        // Start drain #1 in the background flusher and block it in PUT.
+        ingestor
+            .ingest_spans(vec![make_span(1_000, "gpt-5")])
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first drain must enter PUT");
+
+        // While drain #1 is blocked, two concurrent `ingest_and_flush` callers push into the buffer.
+        // Only one of them (or the background flusher) drains both spans, yet BOTH callers must
+        // receive a real commit receipt with non-empty segment_key, segment_id, and segment_bytes.
+        let (r_a, r_b) = thread::scope(|s| {
+            let ing = &ingestor;
+            let ha = s.spawn(move || ing.ingest_and_flush(vec![make_span(2_000, "gpt-5")]).unwrap());
+            let hb = s.spawn(move || ing.ingest_and_flush(vec![make_span(3_000, "gpt-5")]).unwrap());
+            // Wait until both spans are sitting in the buffer before releasing drain #1.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ing.stats().spans_buffered < 2 {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            release_guard.0.take().unwrap().send(()).unwrap();
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+
+        for r in [&r_a, &r_b] {
+            assert!(r.flushed, "receipt must report flushed=true: {r:?}");
+            assert_eq!(r.spans_accepted, 1);
+            assert!(r.segment_key.is_some(), "segment_key must be populated: {r:?}");
+            assert!(r.segment_id.is_some(), "segment_id must be populated: {r:?}");
+            assert!(r.segment_bytes > 0, "segment_bytes must be > 0: {r:?}");
+            assert!(r.manifest_version >= 2, "manifest_version must include second drain: {r:?}");
+        }
+        drop(ingestor);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_select_stateless_compaction_run_gates_on_unsealed_segment_count() {
+        let mk = |id: u64, bytes: u64, rows: u64| StatelessManifestSegment {
+            segment_id: id,
+            object_key: format!("p/segments/seg_{id:016x}.tseg"),
+            tidx_object_key: None,
+            file_size_bytes: bytes,
+            row_count: rows,
+            min_ts: id,
+            max_ts: id + 1,
+            pod_id: "pod-1".into(),
+            created_ns: 1,
+            models: vec![],
+            providers: vec![],
+            agents: vec![],
+            tools: vec![],
+            experiments: vec![],
+            min_duration_ns: 0,
+            max_duration_ns: 1,
+            trace_bloom_b64: None,
+            has_tombstones: false,
+            has_lww: false,
+        };
+        let mut segs: Vec<StatelessManifestSegment> = (0..512u64)
+            .map(|i| mk(i, COMPACT_TARGET_SEGMENT_BYTES, 1_000))
+            .collect();
+        // Append 2 tiny unsealed segments: total is 514 >= 512, but unsealed count is only 2 < 512!
+        segs.push(mk(512, 4_096, 10));
+        segs.push(mk(513, 4_096, 10));
+        assert!(
+            select_stateless_compaction_run(&segs, 512).is_none(),
+            "buckets with >= 512 sealed segments must not compact 2 tiny unsealed segments at threshold 512"
+        );
+        // At threshold 2, the 2 unsealed segments ARE selected (and sealed segments are skipped).
+        assert_eq!(select_stateless_compaction_run(&segs, 2), Some(512..514));
     }
 }

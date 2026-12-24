@@ -24861,7 +24861,7 @@ impl TrajectDb {
     pub fn compact_stateless_if_needed(&self, threshold: usize) -> Result<()> {
         if let Some(engine) = self.stateless_s3()
             && !self.merges_paused()
-            && engine.list_active_segments()?.len() >= threshold.max(2)
+            && engine.unsealed_active_segment_count()? >= threshold.max(2)
         {
             self.ensure_writable()?;
             self.maintain_stateless_segments()?;
