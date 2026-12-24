@@ -32969,6 +32969,28 @@ impl TrajectDb {
         role: Option<&str>,
         exclude: Option<&crate::query::executor::RebalanceExcludeFilter>,
     ) -> Result<Vec<FailureCluster>> {
+        self.cluster_entities_with_filter_and_ctx(
+            entity,
+            k,
+            experiment_filter,
+            where_clause,
+            role,
+            exclude,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cluster_entities_with_filter_and_ctx(
+        &self,
+        entity: &str,
+        k: usize,
+        experiment_filter: Option<&str>,
+        where_clause: Option<&crate::query::ast::Expr>,
+        role: Option<&str>,
+        exclude: Option<&crate::query::executor::RebalanceExcludeFilter>,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Vec<FailureCluster>> {
         self.sync_secondary_indexes();
         let ent = entity.trim().to_ascii_lowercase();
         let only_errors = ent.is_empty() || ent == "failures" || ent == "errors";
@@ -33062,7 +33084,51 @@ impl TrajectDb {
             s.insert(ef.to_string());
             s
         });
-        let filter = SpanScanFilter {
+        let mut trajectory_patterns: Vec<String> = Vec::new();
+        let mut fulltext_queries: Vec<String> = Vec::new();
+        let mut vector_queries: Vec<(String, usize)> = Vec::new();
+        if let Some(wc) = where_clause {
+            crate::query::executor::validate_constant_regexes_in_expr_pub(wc)?;
+            crate::query::executor::collect_and_validate_cluster_where(
+                wc,
+                &mut trajectory_patterns,
+                &mut fulltext_queries,
+                &mut vector_queries,
+            )?;
+        }
+        let owned_qctx;
+        let eff_qctx = match qctx {
+            Some(c) => c,
+            None => {
+                owned_qctx = self.default_query_ctx(None);
+                &owned_qctx
+            }
+        };
+        const CLUSTER_MAX_SPANS: usize = 50_000;
+        let mut eval_ctx = crate::query::executor::span_eval_context_for_dialect(false);
+        let mut kept_scratch = crate::query::executor::QueryScratch::new(eff_qctx);
+
+        // Prefer columnar `LightTrajSpan` evaluation for `CLUSTER ... WHERE TRAJECTORY` so
+        // whole-trace pattern matching does not materialize full spans and releases its transient
+        // scan memory immediately on return.
+        let has_trajectory_where = !trajectory_patterns.is_empty();
+        let span_extensions = self.builtin_table_extensions("spans");
+        let traj_evaluated_columnar = if has_trajectory_where {
+            crate::query::executor::evaluate_trajectory_patterns_for_db_columnar(
+                self,
+                &trajectory_patterns,
+                &span_rls_policies,
+                &span_extensions,
+                exclude,
+                eff_qctx,
+                &mut eval_ctx,
+            )?
+        } else {
+            false
+        };
+        let needs_full_span_traj = has_trajectory_where && !traj_evaluated_columnar;
+
+        let span_scan_filter = SpanScanFilter {
             experiment_ids: exp_set.as_ref(),
             status: if only_errors {
                 Some(SpanStatus::Error)
@@ -33074,62 +33140,183 @@ impl TrajectDb {
             } else {
                 Some(scan_rls_policies.as_slice())
             },
-            // Only cap at 50k AFTER span RLS filtering; if an unpushed entity-only RLS policy exists,
-            // do not prematurely cap before entity-level RLS so another tenant's spans cannot starve!
-            limit: if has_deferred_entity_rls || exclude.is_some() {
-                None
-            } else {
-                Some(50_000)
-            },
+            // Never apply the 50k cap before `WHERE`, deferred entity RLS, or rebalance exclusions
+            // so matching spans appearing after >50k non-matching spans are never missed.
+            limit: None,
+            qctx: Some(eff_qctx),
             ..Default::default()
         };
-        if let Some(wc) = where_clause {
-            crate::query::executor::validate_constant_regexes_in_expr_pub(wc)?;
-        }
-        let raw_spans = self.scan_spans_bounded(&filter)?;
+
+        // Populate `MATCHES` and `SIMILAR_TO` hit sets strictly over RLS-visible spans via
+        // streaming / O(k) bounded helpers so scanned non-matching spans charge zero net memory.
+        crate::query::executor::populate_cluster_fulltext_where(
+            self,
+            &merkle_handle,
+            &span_scan_filter,
+            only_errors,
+            experiment_filter,
+            &span_rls_policies,
+            exclude,
+            &fulltext_queries,
+            eff_qctx,
+            &mut kept_scratch,
+            &mut eval_ctx,
+        )?;
+        crate::query::executor::populate_cluster_vector_where(
+            self,
+            &merkle_handle,
+            dim,
+            &span_scan_filter,
+            only_errors,
+            experiment_filter,
+            &span_rls_policies,
+            exclude,
+            &vector_queries,
+            eff_qctx,
+            &mut kept_scratch,
+            &mut eval_ctx,
+        )?;
+
+        let traj_rls_visible: Option<(Vec<(Span, usize)>, crate::query::executor::QueryScratch<'_>)> =
+            if needs_full_span_traj {
+                // Whole-trace TRAJECTORY evaluation must see every span allowed by `span_rls_policies`
+                // (never narrowed by entity-table RLS such as `users.user_id`, which may be empty on
+                // sibling spans of the same trace).
+                let traj_scan_filter = SpanScanFilter {
+                    rls_policies: if span_rls_policies.is_empty() {
+                        None
+                    } else {
+                        Some(span_rls_policies.as_slice())
+                    },
+                    limit: None,
+                    qctx: Some(eff_qctx),
+                    ..Default::default()
+                };
+                let raw_spans = self.scan_spans_bounded(&traj_scan_filter)?;
+                let mut raw_scratch = crate::query::executor::QueryScratch::new(eff_qctx);
+                let mut rls_visible: Vec<(Span, usize)> = Vec::with_capacity(raw_spans.len());
+                for (i, s) in raw_spans.into_iter().enumerate() {
+                    if i.is_multiple_of(256) {
+                        eff_qctx.check()?;
+                    }
+                    if let Some(ex) = exclude
+                        && ex.should_exclude_span(&s)
+                    {
+                        continue;
+                    }
+                    if !span_rls_policies.is_empty()
+                        && !span_matches_rls_policies(&s, &span_rls_policies)
+                    {
+                        continue;
+                    }
+                    let bytes = crate::storage::stateless_ingest::span_memory_bytes(&s);
+                    raw_scratch.reserve(bytes)?;
+                    rls_visible.push((s, bytes));
+                }
+                let visible_refs: Vec<&Span> = rls_visible.iter().map(|(s, _)| s).collect();
+                crate::query::executor::evaluate_cluster_trajectory_over_spans(
+                    &trajectory_patterns,
+                    &visible_refs,
+                    eff_qctx,
+                    &mut eval_ctx,
+                )?;
+                drop(visible_refs);
+                Some((rls_visible, raw_scratch))
+            } else {
+                None
+            };
 
         let where_needs_payload = where_clause
-            .is_some_and(crate::query::executor::span_where_needs_payload_hydration);
+            .is_some_and(crate::query::executor::cluster_where_needs_payload_hydration);
         let mut filtered: Vec<Span> = Vec::new();
-        for mut s in raw_spans {
-            if let Some(ex) = exclude
-                && ex.should_exclude_span(&s)
+        let mut seen_kept: HashSet<SpanLwwKey> = HashSet::new();
+        let mut eval_count = 0usize;
+
+        let mut process_candidate = |mut s: Span, rls_checked: bool| -> Result<bool> {
+            eval_count += 1;
+            if eval_count.is_multiple_of(64) {
+                eff_qctx.check()?;
+            }
+            if !rls_checked {
+                if let Some(ex) = exclude
+                    && ex.should_exclude_span(&s)
+                {
+                    return Ok(true);
+                }
+                if !span_rls_policies.is_empty()
+                    && !span_matches_rls_policies(&s, &span_rls_policies)
+                {
+                    return Ok(true);
+                }
+            }
+            if scan_rls_policies.len() > span_rls_policies.len()
+                && !span_matches_rls_policies(&s, &scan_rls_policies)
             {
-                continue;
+                return Ok(true);
             }
             if only_errors && s.status != SpanStatus::Error {
-                continue;
+                return Ok(true);
             }
             if let Some(ef) = experiment_filter
                 && s.experiment_id != ef
             {
-                continue;
+                return Ok(true);
             }
-            if !span_rls_policies.is_empty() && !span_matches_rls_policies(&s, &span_rls_policies) {
-                continue;
+            let key = s.lww_key();
+            if seen_kept.contains(&key) {
+                return Ok(true);
             }
             if let Some(wc) = where_clause {
                 if where_needs_payload {
-                    // Hydrate Merkle payloads lock-free before payload WHERE / text sketch.
-                    let _ = hydrate_span_with_handle(&mut s, &merkle_handle)
+                    // Transient per-span scratch ensures hydrated non-matching spans release their
+                    // memory immediately upon drop instead of consuming the retained query budget.
+                    let mut hydrate_tmp = crate::query::executor::QueryScratch::new(eff_qctx);
+                    let hbytes = hydrate_span_with_handle(&mut s, &merkle_handle)
                         .map_err(map_span_hydration_error)?;
-                }
-                if !crate::query::executor::eval_where_on_span_with_dialect_checked(wc, &s, false)?
-                {
-                    continue;
-                }
-                if !where_needs_payload {
-                    // Hydrate surviving spans for clustering text sketches.
+                    if hbytes > 0 {
+                        hydrate_tmp.reserve(hbytes)?;
+                    }
+                    if !crate::query::executor::eval_where_on_span_with_ctx_checked(
+                        wc, &s, &eval_ctx,
+                    )? {
+                        return Ok(true);
+                    }
+                    drop(hydrate_tmp);
+                } else {
+                    if !crate::query::executor::eval_where_on_span_with_ctx_checked(
+                        wc, &s, &eval_ctx,
+                    )? {
+                        return Ok(true);
+                    }
                     let _ = hydrate_span_with_handle(&mut s, &merkle_handle)
                         .map_err(map_span_hydration_error)?;
                 }
             } else {
-                // Hydrate surviving spans for clustering text sketches.
                 let _ = hydrate_span_with_handle(&mut s, &merkle_handle)
                     .map_err(map_span_hydration_error)?;
             }
+            // Charge memory ONLY for surviving spans retained for clustering!
+            kept_scratch.reserve(crate::storage::stateless_ingest::span_memory_bytes(&s))?;
+            seen_kept.insert(key);
             filtered.push(s);
+            Ok(has_deferred_entity_rls || filtered.len() < CLUSTER_MAX_SPANS)
+        };
+
+        if let Some((rls_visible, mut raw_scratch)) = traj_rls_visible {
+            for (s, raw_bytes) in rls_visible {
+                raw_scratch.release_partial(raw_bytes);
+                if !process_candidate(s, true)? {
+                    break;
+                }
+            }
+            drop(raw_scratch);
+        } else {
+            self.scan_spans_streaming_with_filter(&span_scan_filter, |s| {
+                process_candidate(s, false)
+            })?;
         }
+        drop(seen_kept);
+        filtered.sort_by_key(|s| s.start_ns);
 
         if filtered.is_empty() {
             return Ok(Vec::new());
@@ -33142,7 +33329,10 @@ impl TrajectDb {
                 for sp in filtered {
                     by_trace.entry(sp.trace_id).or_default().push(sp);
                 }
-                for (tid, sps) in by_trace {
+                for (idx, (tid, sps)) in by_trace.into_iter().enumerate() {
+                    if idx.is_multiple_of(128) {
+                        eff_qctx.check()?;
+                    }
                     let mut text = String::new();
                     let mut user_id = String::new();
                     let mut conv_id = String::new();
@@ -33251,7 +33441,10 @@ impl TrajectDb {
                     };
                     by_user.entry(uid).or_default().push(sp);
                 }
-                for (uid, sps) in by_user {
+                for (idx, (uid, sps)) in by_user.into_iter().enumerate() {
+                    if idx.is_multiple_of(128) {
+                        eff_qctx.check()?;
+                    }
                     if !entity_rls_policies.is_empty()
                         && !entity_matches_rls_policies(
                             &[("user_id", uid.as_str())],
@@ -33316,7 +33509,10 @@ impl TrajectDb {
                     };
                     by_sess.entry(cid).or_default().push(sp);
                 }
-                for (cid, sps) in by_sess {
+                for (idx, (cid, sps)) in by_sess.into_iter().enumerate() {
+                    if idx.is_multiple_of(128) {
+                        eff_qctx.check()?;
+                    }
                     let mut text = String::new();
                     let mut user_id = String::new();
                     let mut top_tool = String::new();
@@ -33379,7 +33575,10 @@ impl TrajectDb {
             }
             _ => {
                 // Span-level clustering (`failures` or `spans`)
-                for s in filtered {
+                for (idx, s) in filtered.into_iter().enumerate() {
+                    if idx.is_multiple_of(128) {
+                        eff_qctx.check()?;
+                    }
                     let text = format!(
                         "{} {} {} {} {}",
                         s.tool_name, s.name, s.status_message, s.tool_result, s.output_text
@@ -33408,8 +33607,10 @@ impl TrajectDb {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-
-        Ok(cluster_failures(&items, k))
+        eff_qctx.check()?;
+        let clusters = cluster_failures(&items, k);
+        drop(kept_scratch);
+        Ok(clusters)
     }
 
     /// Instant O(dict_len), strictly tenant-RLS-isolated distinct value autocomplete for any
@@ -49866,7 +50067,7 @@ pub(crate) fn check_contamination_on_views_inner(
 }
 
 /// Pruned, streaming row-group span scan filter (replaces the old unbounded full-DB loader!).
-fn span_matches_rls_policies(sp: &Span, policies: &[RlsPolicy]) -> bool {
+pub(crate) fn span_matches_rls_policies(sp: &Span, policies: &[RlsPolicy]) -> bool {
     policies.iter().all(|pol| {
         let col = pol.filter_column.to_ascii_lowercase();
         let actual: Option<String> = match col.as_str() {
@@ -49961,7 +50162,239 @@ pub(crate) struct SpanScanFilter<'a> {
     pub qctx: Option<&'a QueryExecutionContext>,
 }
 
+fn segment_matches_scan_filter(
+    seg: &crate::storage::columnar_seg::ColumnarSegment,
+    filter: &SpanScanFilter<'_>,
+) -> bool {
+    if let Some(st) = filter.status
+        && !seg.zonemap.statuses.contains(&(st as u8))
+    {
+        return false;
+    }
+    if let Some(eids) = filter.experiment_ids
+        && !eids.iter().any(|e| seg.zonemap.may_match_experiment(e))
+    {
+        return false;
+    }
+    if let Some(pid) = filter.project_id
+        && !pid.is_empty()
+        && !seg.zonemap.may_match_project(pid)
+    {
+        return false;
+    }
+    if let Some(pols) = filter.rls_policies {
+        for pol in pols {
+            let c = pol.filter_column.to_ascii_lowercase();
+            let ok = match c.as_str() {
+                "project_id" | "org_id" | "workspace_id" => {
+                    seg.zonemap.may_match_project(&pol.filter_value)
+                }
+                "environment" => seg
+                    .zonemap
+                    .may_match_attr_value("environment", &pol.filter_value),
+                "user_id" => seg.zonemap.may_match_user(&pol.filter_value),
+                "conversation_id" => seg.zonemap.may_match_conversation(&pol.filter_value),
+                "session_id" => {
+                    if pol.filter_value.len() >= 3 && seg.zonemap.unicode_folded_blooms {
+                        seg.zonemap.may_match_core_trigrams(&pol.filter_value)
+                    } else {
+                        true
+                    }
+                }
+                "experiment_id" => seg.zonemap.may_match_experiment(&pol.filter_value),
+                "tool_name" => seg.zonemap.may_match_tool(&pol.filter_value),
+                "model" => seg.zonemap.may_match_model(&pol.filter_value),
+                "trace_id" => TraceId::parse_flexible(&pol.filter_value)
+                    .is_ok_and(|tid| seg.zonemap.may_match_trace(&tid)),
+                "span_id" | "name" | "kind" | "status" | "provider" | "agent_name"
+                | "generation_id" => true,
+                _ => seg
+                    .zonemap
+                    .may_match_attr_value(&pol.filter_column, &pol.filter_value),
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    seg.zonemap
+        .may_match_time_range(filter.min_start_ns, filter.max_start_ns)
+}
+
+fn span_matches_scan_filter(sp: &Span, filter: &SpanScanFilter<'_>) -> bool {
+    if let Some(st) = filter.status
+        && sp.status != st
+    {
+        return false;
+    }
+    if let Some(eids) = filter.experiment_ids
+        && !eids.contains(&sp.experiment_id)
+    {
+        return false;
+    }
+    if let Some(pid) = filter.project_id
+        && !pid.is_empty()
+        && sp.attributes.get("project_id").and_then(|v| v.as_str()) != Some(pid)
+    {
+        return false;
+    }
+    if let Some(lo) = filter.min_start_ns
+        && sp.start_ns < lo
+    {
+        return false;
+    }
+    if let Some(hi) = filter.max_start_ns
+        && sp.start_ns > hi
+    {
+        return false;
+    }
+    if let Some(pols) = filter.rls_policies
+        && !span_matches_rls_policies(sp, pols)
+    {
+        return false;
+    }
+    true
+}
+
 impl TrajectDb {
+    /// Lock-free, zonemap/row-group pruned streaming span scan that invokes `on_span` per matching
+    /// span without accumulating non-matching spans in memory on the local non-LWW path.
+    /// Returning `Ok(false)` from `on_span` stops the scan immediately.
+    pub(crate) fn scan_spans_streaming_with_filter<F>(
+        &self,
+        filter: &SpanScanFilter<'_>,
+        mut on_span: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Span) -> Result<bool>,
+    {
+        if filter.limit == Some(0) {
+            return Ok(());
+        }
+        let (segments, memtable, default_limits, has_lww_local) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            verify_legacy_segment_crcs(&db.columnar.segments)?;
+            let segs: Vec<Arc<crate::storage::columnar_seg::ColumnarSegment>> = db
+                .columnar
+                .segments
+                .iter()
+                .filter(|seg| segment_matches_scan_filter(seg, filter))
+                .cloned()
+                .collect();
+            let has_tombs = db.has_active_lww_tombstones();
+            let has_lww = db.lww_read_dedup_needed.load(Ordering::Acquire)
+                || db.memtable_has_lww_attrs()
+                || has_tombs;
+            (
+                segs,
+                db.snapshot_all_memtable(),
+                (db.config.max_query_ms, db.config.max_query_memory_bytes),
+                has_lww,
+            )
+        };
+        let owned_ctx;
+        let qctx = match filter.qctx {
+            Some(ctx) => ctx,
+            None => {
+                owned_ctx = QueryExecutionContext::new(default_limits.0, default_limits.1, None);
+                &owned_ctx
+            }
+        };
+
+        if let Some(s3_eng) = self.stateless_s3() {
+            let min_i64 = filter.min_start_ns.map(|v| v.min(i64::MAX as u64) as i64);
+            let max_i64 = filter.max_start_ns.map(|v| v.min(i64::MAX as u64) as i64);
+            qctx.check()?;
+            let s3_segments = s3_eng.list_active_segments()?;
+            let mut emitted = 0usize;
+            let mut scanned = 0usize;
+            s3_eng.visit_query_spans(&s3_segments, (min_i64, max_i64), qctx, |sp| {
+                scanned += 1;
+                if scanned.is_multiple_of(256) {
+                    qctx.check()?;
+                }
+                if span_is_deleted(&sp) || !span_matches_scan_filter(&sp, filter) {
+                    return Ok(true);
+                }
+                if !on_span(sp)? {
+                    return Ok(false);
+                }
+                emitted += 1;
+                Ok(filter.limit.is_none_or(|lim| emitted < lim))
+            })?;
+            return Ok(());
+        }
+
+        if has_lww_local {
+            let resolved = self.scan_spans_bounded(filter)?;
+            for (i, sp) in resolved.into_iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    qctx.check()?;
+                }
+                if !on_span(sp)? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        let mut emitted = 0usize;
+        let mut scanned = 0usize;
+        for seg in &segments {
+            qctx.check()?;
+            if seg.live_row_count() == 0 {
+                continue;
+            }
+            let cont = seg.for_each_row_group(filter.min_start_ns, filter.max_start_ns, |batch| {
+                qctx.check()?;
+                for sp in batch {
+                    scanned += 1;
+                    if scanned.is_multiple_of(256) {
+                        qctx.check()?;
+                    }
+                    if !span_matches_scan_filter(&sp, filter) {
+                        continue;
+                    }
+                    if !on_span(sp)? {
+                        return Ok(false);
+                    }
+                    emitted += 1;
+                    if let Some(lim) = filter.limit
+                        && emitted >= lim
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?;
+            if !cont {
+                return Ok(());
+            }
+        }
+        for sp in memtable {
+            scanned += 1;
+            if scanned.is_multiple_of(256) {
+                qctx.check()?;
+            }
+            if !span_matches_scan_filter(&sp, filter) {
+                continue;
+            }
+            if !on_span((*sp).clone())? {
+                break;
+            }
+            emitted += 1;
+            if let Some(lim) = filter.limit
+                && emitted >= lim
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Lock-free, zonemap/row-group pruned, memory- & deadline-bounded streaming span scan:
     /// snapshots `Arc<ColumnarSegment>` handles + memtable, releases the global `DbInner` read lock
     /// BEFORE disk/S3 I/O, streams independent row groups one at a time, and enforces `QueryExecutionContext`!
@@ -49977,67 +50410,7 @@ impl TrajectDb {
                 .columnar
                 .segments
                 .iter()
-                .filter(|seg| {
-                    if let Some(st) = filter.status
-                        && !seg.zonemap.statuses.contains(&(st as u8))
-                    {
-                        return false;
-                    }
-                    if let Some(eids) = filter.experiment_ids
-                        && !eids.iter().any(|e| seg.zonemap.may_match_experiment(e))
-                    {
-                        return false;
-                    }
-                    if let Some(pid) = filter.project_id
-                        && !pid.is_empty()
-                        && !seg.zonemap.may_match_project(pid)
-                    {
-                        return false;
-                    }
-                    if let Some(pols) = filter.rls_policies {
-                        for pol in pols {
-                            let c = pol.filter_column.to_ascii_lowercase();
-                            let ok = match c.as_str() {
-                                "project_id" | "org_id" | "workspace_id" => {
-                                    seg.zonemap.may_match_project(&pol.filter_value)
-                                }
-                                "environment" => seg
-                                    .zonemap
-                                    .may_match_attr_value("environment", &pol.filter_value),
-                                "user_id" => seg.zonemap.may_match_user(&pol.filter_value),
-                                "conversation_id" => {
-                                    seg.zonemap.may_match_conversation(&pol.filter_value)
-                                }
-                                "session_id" => {
-                                    if pol.filter_value.len() >= 3
-                                        && seg.zonemap.unicode_folded_blooms
-                                    {
-                                        seg.zonemap.may_match_core_trigrams(&pol.filter_value)
-                                    } else {
-                                        true
-                                    }
-                                }
-                                "experiment_id" => {
-                                    seg.zonemap.may_match_experiment(&pol.filter_value)
-                                }
-                                "tool_name" => seg.zonemap.may_match_tool(&pol.filter_value),
-                                "model" => seg.zonemap.may_match_model(&pol.filter_value),
-                                "trace_id" => TraceId::parse_flexible(&pol.filter_value)
-                                    .is_ok_and(|tid| seg.zonemap.may_match_trace(&tid)),
-                                "span_id" | "name" | "kind" | "status" | "provider"
-                                | "agent_name" | "generation_id" => true,
-                                _ => seg
-                                    .zonemap
-                                    .may_match_attr_value(&pol.filter_column, &pol.filter_value),
-                            };
-                            if !ok {
-                                return false;
-                            }
-                        }
-                    }
-                    seg.zonemap
-                        .may_match_time_range(filter.min_start_ns, filter.max_start_ns)
-                })
+                .filter(|seg| segment_matches_scan_filter(seg, filter))
                 .cloned()
                 .collect();
             (
@@ -50060,44 +50433,7 @@ impl TrajectDb {
 
         let mut map: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> = HashMap::new();
         let mut scan_rank = 0u128;
-        let row_matches = |sp: &Span| -> bool {
-            if let Some(st) = filter.status
-                && sp.status != st
-            {
-                return false;
-            }
-            if let Some(eids) = filter.experiment_ids
-                && !eids.contains(&sp.experiment_id)
-            {
-                return false;
-            }
-            if let Some(pid) = filter.project_id
-                && !pid.is_empty()
-                && sp
-                    .attributes
-                    .get("project_id")
-                    .and_then(|v| v.as_str())
-                    != Some(pid)
-            {
-                return false;
-            }
-            if let Some(lo) = filter.min_start_ns
-                && sp.start_ns < lo
-            {
-                return false;
-            }
-            if let Some(hi) = filter.max_start_ns
-                && sp.start_ns > hi
-            {
-                return false;
-            }
-            if let Some(pols) = filter.rls_policies
-                && !span_matches_rls_policies(sp, pols)
-            {
-                return false;
-            }
-            true
-        };
+        let row_matches = |sp: &Span| -> bool { span_matches_scan_filter(sp, filter) };
 
         if let Some(s3_eng) = self.stateless_s3() {
             let min_i64 = filter.min_start_ns.map(|v| v.min(i64::MAX as u64) as i64);
@@ -59018,7 +59354,7 @@ fn verify_span_chunk_refs_with_handle(
 /// missing or corrupt Merkle chunks never surface as client `NotFound`/404 errors,
 /// never leak internal chunk hashes or paths to clients, and always halt Multi-Raft
 /// apply instead of advancing `applied_index`.
-fn map_span_hydration_error(err: DbError) -> DbError {
+pub(crate) fn map_span_hydration_error(err: DbError) -> DbError {
     eprintln!("[trajectdb] span payload hydration failed: {err}");
     DbError::Storage("span payload could not be read from storage".to_string())
 }

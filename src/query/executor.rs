@@ -16955,13 +16955,14 @@ fn execute_statement_inner_body(
             if let Some(ref w) = where_clause {
                 validate_constant_regexes_in_expr(w)?;
             }
-            let clusters = db.cluster_entities_with_filter(
+            let clusters = db.cluster_entities_with_filter_and_ctx(
                 &entity,
                 k,
                 experiment.as_deref(),
                 where_clause.as_ref(),
                 active_role,
                 qctx.exclude_migrated_ring.as_deref(),
+                Some(qctx),
             )?;
             let rows = clusters
                 .iter()
@@ -98010,15 +98011,6 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
     Ok(hit)
 }
 
-pub(crate) fn eval_where_on_span_with_dialect_checked(
-    expr: &Expr,
-    sp: &Span,
-    clickhouse_dialect: bool,
-) -> Result<bool> {
-    let ctx = span_eval_context_for_dialect(clickhouse_dialect);
-    eval_where_on_span_with_ctx_checked(expr, sp, &ctx)
-}
-
 /// Preserve text-only policy comparisons. For SQL JSON equality, an invalid
 /// number is a non-match on numeric leaves, not a reason to format the leaf.
 #[derive(Clone)]
@@ -99522,6 +99514,25 @@ fn evaluate_trajectory_patterns_columnar(
         }
     };
 
+    struct AtomicScratchGuard<'a> {
+        qctx: &'a QueryExecutionContext,
+        bytes: &'a AtomicUsize,
+    }
+    impl Drop for AtomicScratchGuard<'_> {
+        fn drop(&mut self) {
+            let b = self.bytes.swap(0, AtomicOrdering::Relaxed);
+            if b > 0 {
+                self.qctx.release_memory(b);
+            }
+        }
+    }
+    let transient_bytes_atom = AtomicUsize::new(0);
+    let transient_bytes = &transient_bytes_atom;
+    let _transient_guard = AtomicScratchGuard {
+        qctx,
+        bytes: transient_bytes,
+    };
+
     let scan_traj_seg = |seg: &ColumnarSegment,
                          local_by_trace: &mut HashMap<TraceId, Vec<LightTrajSpan>>,
                          local_entries: &mut usize|
@@ -99619,7 +99630,9 @@ fn evaluate_trajectory_patterns_columnar(
             *local_entries += 1;
             if (*local_entries).is_multiple_of(4096) {
                 qctx.check()?;
-                qctx.reserve_memory(4096 * std::mem::size_of::<LightTrajSpan>())?;
+                let chunk = 4096 * std::mem::size_of::<LightTrajSpan>();
+                qctx.reserve_memory(chunk)?;
+                transient_bytes.fetch_add(chunk, AtomicOrdering::Relaxed);
             }
             local_by_trace.entry(tid).or_default().push(LightTrajSpan {
                 start_ns: start_ns_col.map_or(0, |v| v[i]),
@@ -99691,11 +99704,19 @@ fn evaluate_trajectory_patterns_columnar(
         }
     }
 
+    let mut mem_entries = 0usize;
     for sp in memtable_snap {
         if let Some(cand) = candidate_tids
             && !cand.contains(&sp.trace_id)
         {
             continue;
+        }
+        mem_entries += 1;
+        if mem_entries.is_multiple_of(4096) {
+            qctx.check()?;
+            let chunk = 4096 * std::mem::size_of::<LightTrajSpan>();
+            qctx.reserve_memory(chunk)?;
+            transient_bytes.fetch_add(chunk, AtomicOrdering::Relaxed);
         }
         if let Some(ref rp) = rls_pred
             && !eval_vec_pred_span(rp, sp)
@@ -99760,6 +99781,660 @@ fn evaluate_trajectory_patterns_columnar(
     Ok(true)
 }
 
+
+/// Collect `TRAJECTORY`, `MATCHES`, and `SIMILAR_TO` predicates from a `CLUSTER ... WHERE`
+/// expression while rejecting unsupported subquery, window, and aggregate expressions.
+pub(crate) fn collect_and_validate_cluster_where(
+    expr: &Expr,
+    trajectory_patterns: &mut Vec<String>,
+    fulltext_queries: &mut Vec<String>,
+    vector_queries: &mut Vec<(String, usize)>,
+) -> Result<()> {
+    match expr {
+        Expr::Literal(_) | Expr::Ordinal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => Ok(()),
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_and_validate_cluster_where(
+                    a,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            Ok(())
+        }
+        Expr::Lambda { body, .. } | Expr::UnaryNeg(body) | Expr::Not(body) => {
+            collect_and_validate_cluster_where(
+                body,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )
+        }
+        Expr::Cast { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. } => collect_and_validate_cluster_where(
+            inner,
+            trajectory_patterns,
+            fulltext_queries,
+            vector_queries,
+        ),
+        Expr::Binary { left, right, .. } => {
+            collect_and_validate_cluster_where(
+                left,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )?;
+            collect_and_validate_cluster_where(
+                right,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            collect_and_validate_cluster_where(
+                inner,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )?;
+            collect_and_validate_cluster_where(
+                low,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )?;
+            collect_and_validate_cluster_where(
+                high,
+                trajectory_patterns,
+                fulltext_queries,
+                vector_queries,
+            )
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_and_validate_cluster_where(
+                    op,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            for (cond, res) in branches {
+                collect_and_validate_cluster_where(
+                    cond,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+                collect_and_validate_cluster_where(
+                    res,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            if let Some(el) = else_expr {
+                collect_and_validate_cluster_where(
+                    el,
+                    trajectory_patterns,
+                    fulltext_queries,
+                    vector_queries,
+                )?;
+            }
+            Ok(())
+        }
+        Expr::Trajectory(pat) => {
+            if !trajectory_patterns.contains(pat) {
+                trajectory_patterns.push(pat.clone());
+            }
+            Ok(())
+        }
+        Expr::QualifiedTrajectory(qp) => {
+            if !trajectory_patterns.contains(&qp.1) {
+                trajectory_patterns.push(qp.1.clone());
+            }
+            Ok(())
+        }
+        Expr::Matches(q) => {
+            if !fulltext_queries.contains(q) {
+                fulltext_queries.push(q.clone());
+            }
+            Ok(())
+        }
+        Expr::SimilarTo { text, top_k } => {
+            if !vector_queries.iter().any(|(t, k)| t == text && *k == *top_k) {
+                vector_queries.push((text.clone(), *top_k));
+            }
+            Ok(())
+        }
+        Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => Err(DbError::InvalidArgument(
+            "WHERE clause in CLUSTER does not support subqueries".into(),
+        )),
+        Expr::Window { .. } | Expr::CountDistinct(_) => Err(DbError::InvalidArgument(
+            "WHERE clause in CLUSTER cannot contain window or aggregate expressions".into(),
+        )),
+    }
+}
+
+/// Like [`span_where_needs_payload_hydration`], except `TRAJECTORY`, `MATCHES`, and `SIMILAR_TO`
+/// predicates are resolved via [`EvalContext`] ID sets in `CLUSTER` and do not require hydrating
+/// non-matching span payloads during the streaming filter pass.
+pub(crate) fn cluster_where_needs_payload_hydration(expr: &Expr) -> bool {
+    match expr {
+        Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+        Expr::Binary { left, right, .. } => {
+            cluster_where_needs_payload_hydration(left)
+                || cluster_where_needs_payload_hydration(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::Lambda { body: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. } => cluster_where_needs_payload_hydration(e),
+        Expr::Function { args, .. } => {
+            expr_needs_payload_hydration(expr)
+                || args.iter().any(cluster_where_needs_payload_hydration)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            cluster_where_needs_payload_hydration(expr)
+                || cluster_where_needs_payload_hydration(low)
+                || cluster_where_needs_payload_hydration(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|op| cluster_where_needs_payload_hydration(op))
+                || branches.iter().any(|(c, v)| {
+                    cluster_where_needs_payload_hydration(c)
+                        || cluster_where_needs_payload_hydration(v)
+                })
+                || else_expr
+                    .as_ref()
+                    .is_some_and(|e| cluster_where_needs_payload_hydration(e))
+        }
+        _ => span_where_needs_payload_hydration(expr),
+    }
+}
+
+/// Evaluate `TRAJECTORY` patterns directly over columnar `LightTrajSpan` projections (24 bytes/span,
+/// zero full `Span` materialization), returning `Ok(true)` when evaluated or `Ok(false)` when
+/// callers must fall back to full `Span` scanning.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_trajectory_patterns_for_db_columnar(
+    db: &TrajectDb,
+    patterns: &[String],
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
+    exclude: Option<&RebalanceExcludeFilter>,
+    qctx: &QueryExecutionContext,
+    ctx: &mut EvalContext,
+) -> Result<bool> {
+    if db.is_stateless_s3() || exclude.is_some() {
+        return Ok(false);
+    }
+    let missing: Vec<String> = patterns
+        .iter()
+        .filter(|p| !ctx.trajectory_traces.contains_key(*p))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return Ok(true);
+    }
+    let (all_segs, memtable_snap) = {
+        let g = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let lww_active = g.lww_read_dedup_needed.load(AtomicOrdering::Acquire)
+            || g.memtable_has_lww_attrs()
+            || g.has_active_lww_tombstones();
+        if lww_active {
+            return Ok(false);
+        }
+        let mut segs = Vec::with_capacity(g.columnar.segments.len());
+        for seg in &g.columnar.segments {
+            seg.verify_legacy_crc()?;
+            segs.push(seg.clone());
+        }
+        (segs, g.snapshot_all_memtable())
+    };
+    let empty_hints = PushdownHints::default();
+    evaluate_trajectory_patterns_columnar(
+        &missing,
+        &all_segs,
+        &all_segs,
+        &memtable_snap,
+        span_rls_policies,
+        span_extensions,
+        None,
+        &empty_hints,
+        false,
+        ctx,
+        qctx,
+        true,
+    )
+}
+
+pub(crate) fn evaluate_cluster_trajectory_over_spans(
+    patterns: &[String],
+    visible_spans: &[&Span],
+    qctx: &QueryExecutionContext,
+    ctx: &mut EvalContext,
+) -> Result<()> {
+    let missing: Vec<String> = patterns
+        .iter()
+        .filter(|p| !ctx.trajectory_traces.contains_key(*p))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        evaluate_trajectory_patterns_over_spans_inner(&missing, visible_spans, Some(qctx), ctx)?;
+    }
+    Ok(())
+}
+
+/// Populate `ctx.fulltext_hits` for `CLUSTER ... WHERE MATCHES` without buffering non-matching
+/// spans in memory. Uses the complete global fulltext index when valid, and otherwise streams
+/// RLS-visible spans one at a time through a transient single-document index.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn populate_cluster_fulltext_where(
+    db: &TrajectDb,
+    merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
+    scan_filter: &crate::engine::SpanScanFilter<'_>,
+    only_errors: bool,
+    experiment_filter: Option<&str>,
+    span_rls_policies: &[RlsPolicy],
+    exclude: Option<&RebalanceExcludeFilter>,
+    fulltext_queries: &[String],
+    qctx: &QueryExecutionContext,
+    kept_scratch: &mut QueryScratch<'_>,
+    ctx: &mut EvalContext,
+) -> Result<()> {
+    if fulltext_queries.is_empty() {
+        return Ok(());
+    }
+    qctx.check()?;
+    db.sync_secondary_indexes();
+    for q in fulltext_queries {
+        validate_fulltext_query_operands("MATCHES", q)?;
+    }
+
+    // Fast path: use the global in-memory fulltext index ONLY when no span RLS policy or
+    // rebalance exclusion is active (so foreign-tenant spans can never collide on `(TraceId, SpanId)`
+    // or consume the caller's memory budget). When `only_errors` or `experiment_filter` narrows
+    // the scan, also fall back to the zonemap-pruned streaming path if a query's global hit list
+    // is large (>4096) so unmatched `OK` or other-experiment spans never inflate `kept_scratch`.
+    type SpanKey = (TraceId, SpanId);
+    const MAX_UNFILTERED_GLOBAL_FT_HITS: usize = 4_096;
+    let fast_results: Option<Vec<(String, Vec<SpanKey>)>> =
+        if span_rls_policies.is_empty() && exclude.is_none() {
+            let guard = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let lww_dedup = guard.lww_read_dedup_needed.load(AtomicOrdering::Acquire)
+                || guard.memtable_has_lww_attrs()
+                || guard.has_active_lww_tombstones();
+            let corpus_rows = (guard.columnar.total_rows() as u64)
+                .saturating_add(guard.total_memtable_len() as u64);
+            let idx = guard
+                .indexes
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let ft_wan_hidden =
+                !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+                    && idx
+                        .fulltext
+                        .has_live_json_path_attr(crate::model::ids::ATTR_WAN_TENANT_PROVENANCE);
+            if db.stateless_s3().is_none()
+                && idx.fulltext_complete
+                && !lww_dedup
+                && !ft_wan_hidden
+                && (idx.fulltext.primary_doc_count() as u64) == corpus_rows
+            {
+                let mut out = Vec::with_capacity(fulltext_queries.len());
+                let mut too_broad = false;
+                for q in fulltext_queries {
+                    qctx.check()?;
+                    let hits = idx.fulltext.matching_docs_budgeted(q, Some(qctx))?;
+                    if (only_errors || experiment_filter.is_some())
+                        && hits.len() > MAX_UNFILTERED_GLOBAL_FT_HITS
+                    {
+                        too_broad = true;
+                        break;
+                    }
+                    out.push((q.clone(), hits));
+                }
+                if too_broad { None } else { Some(out) }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    if let Some(results) = fast_results {
+        for (q, hits) in results {
+            let mut sp_set = HashSet::with_capacity(hits.len());
+            for key in hits {
+                sp_set.insert(key);
+            }
+            kept_scratch.reserve(sp_set.len().saturating_mul(64))?;
+            ctx.fulltext_hits.insert(q.clone(), sp_set);
+            ctx.fulltext_traces.insert(q, HashSet::new());
+        }
+        return Ok(());
+    }
+
+    // Streaming fallback (LWW active, stateless S3, hidden WAN provenance, or incomplete index):
+    // evaluate one RLS-visible span at a time and release transient hydration/index bytes
+    // immediately so non-matching spans never accumulate memory charges.
+    let mut per_query_hits: Vec<HashSet<(TraceId, SpanId)>> =
+        vec![HashSet::new(); fulltext_queries.len()];
+    let mut scanned = 0usize;
+    db.scan_spans_streaming_with_filter(scan_filter, |mut sp| {
+        scanned += 1;
+        if scanned.is_multiple_of(64) {
+            qctx.check()?;
+        }
+        if let Some(ex) = exclude
+            && ex.should_exclude_span(&sp)
+        {
+            return Ok(true);
+        }
+        if only_errors && sp.status != crate::model::span::SpanStatus::Error {
+            return Ok(true);
+        }
+        if let Some(ef) = experiment_filter
+            && sp.experiment_id != ef
+        {
+            return Ok(true);
+        }
+        if !span_rls_policies.is_empty()
+            && !crate::engine::span_matches_rls_policies(&sp, span_rls_policies)
+        {
+            return Ok(true);
+        }
+
+        let mut span_tmp = QueryScratch::new(qctx);
+        let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)
+            .map_err(crate::engine::map_span_hydration_error)?;
+        if hbytes > 0 {
+            span_tmp.reserve(hbytes)?;
+        }
+        let mut owned_chunks: Vec<String> = Vec::new();
+        if !sp.name.is_empty() {
+            owned_chunks.push(sp.name.clone());
+        }
+        if !sp.status_message.is_empty() {
+            owned_chunks.push(sp.status_message.clone());
+        }
+        if !sp.output_text.is_empty() {
+            owned_chunks.push(sp.output_text.clone());
+        }
+        if !sp.tool_name.is_empty() {
+            owned_chunks.push(sp.tool_name.clone());
+        }
+        if !sp.tool_args.is_empty() {
+            owned_chunks.push(sp.tool_args.clone());
+        }
+        if !sp.tool_result.is_empty() {
+            owned_chunks.push(sp.tool_result.clone());
+        }
+        for msg in &sp.input_messages {
+            if !msg.content.is_empty() {
+                owned_chunks.push(msg.content.clone());
+            }
+        }
+        let mut json_paths: Vec<(String, String)> = Vec::new();
+        for (ak, av) in &sp.attributes {
+            av.flatten_paths(ak, &mut json_paths);
+        }
+        let chunk_bytes: usize = owned_chunks
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_add(
+                json_paths
+                    .iter()
+                    .map(|(k, v)| k.len().saturating_add(v.len()))
+                    .sum::<usize>(),
+            );
+        span_tmp.reserve(chunk_bytes.saturating_add(256))?;
+
+        let mut ft = crate::storage::fulltext::FullTextIndex::new();
+        let refs: Vec<&str> = owned_chunks.iter().map(String::as_str).collect();
+        ft.index_document(sp.trace_id, sp.span_id, &refs, &json_paths);
+        for (qi, q) in fulltext_queries.iter().enumerate() {
+            if !ft.matching_docs_budgeted(q, Some(qctx))?.is_empty()
+                && per_query_hits[qi].insert((sp.trace_id, sp.span_id))
+            {
+                kept_scratch.reserve(64)?;
+            }
+        }
+        Ok(true)
+    })?;
+
+    for (q, sp_set) in fulltext_queries.iter().zip(per_query_hits) {
+        ctx.fulltext_hits.insert(q.clone(), sp_set);
+        ctx.fulltext_traces.insert(q.clone(), HashSet::new());
+    }
+    Ok(())
+}
+
+/// Populate `ctx.vector_hits` for `CLUSTER ... WHERE SIMILAR_TO` by streaming RLS-visible spans
+/// directly into bounded `O(k)` per-query top-k heaps (zero full-corpus embedding materialization).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn populate_cluster_vector_where(
+    db: &TrajectDb,
+    merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
+    vector_dim: usize,
+    scan_filter: &crate::engine::SpanScanFilter<'_>,
+    only_errors: bool,
+    experiment_filter: Option<&str>,
+    span_rls_policies: &[RlsPolicy],
+    exclude: Option<&RebalanceExcludeFilter>,
+    vector_queries: &[(String, usize)],
+    qctx: &QueryExecutionContext,
+    kept_scratch: &mut QueryScratch<'_>,
+    ctx: &mut EvalContext,
+) -> Result<()> {
+    use std::borrow::Cow;
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+
+    if vector_queries.is_empty() {
+        return Ok(());
+    }
+    qctx.check()?;
+
+    #[derive(Clone)]
+    struct HeapEntry {
+        dist: f32,
+        key: (TraceId, SpanId),
+        lww_key: crate::model::span::SpanLwwKey,
+    }
+    impl PartialEq for HeapEntry {
+        fn eq(&self, other: &Self) -> bool {
+            self.dist.to_bits() == other.dist.to_bits()
+                && self.key == other.key
+                && self.lww_key == other.lww_key
+        }
+    }
+    impl Eq for HeapEntry {}
+    impl PartialOrd for HeapEntry {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for HeapEntry {
+        fn cmp(&self, other: &Self) -> Ordering {
+            // Max-heap by (dist, key, lww_key) so peek() is the worst element in top-k.
+            self.dist
+                .total_cmp(&other.dist)
+                .then_with(|| self.key.cmp(&other.key))
+                .then_with(|| self.lww_key.cmp(&other.lww_key))
+        }
+    }
+
+    let auto_sketch = {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard.config.auto_sketch_embeddings
+    };
+
+    let mut transient = QueryScratch::new(qctx);
+    let vec_bytes = vector_dim
+        .saturating_mul(std::mem::size_of::<f32>())
+        .saturating_add(64);
+    let mut qvs: Vec<(Vec<f32>, usize)> = Vec::with_capacity(vector_queries.len());
+    for (q, top_k) in vector_queries {
+        qctx.check()?;
+        transient.reserve(vec_bytes)?;
+        qvs.push((embed_text_sketch(q, vector_dim), *top_k));
+    }
+
+    struct TopKHeap {
+        heap: BinaryHeap<HeapEntry>,
+        keys: HashSet<crate::model::span::SpanLwwKey>,
+    }
+    let mut heaps: Vec<TopKHeap> = qvs
+        .iter()
+        .map(|(_, k)| {
+            let cap = (*k).min(1024);
+            TopKHeap {
+                heap: BinaryHeap::with_capacity(cap),
+                keys: HashSet::with_capacity(cap),
+            }
+        })
+        .collect();
+    let mut text_buf = String::new();
+    let mut scanned = 0usize;
+
+    db.scan_spans_streaming_with_filter(scan_filter, |sp| {
+        scanned += 1;
+        if scanned.is_multiple_of(64) {
+            qctx.check()?;
+        }
+        if let Some(ex) = exclude
+            && ex.should_exclude_span(&sp)
+        {
+            return Ok(true);
+        }
+        if only_errors && sp.status != crate::model::span::SpanStatus::Error {
+            return Ok(true);
+        }
+        if let Some(ef) = experiment_filter
+            && sp.experiment_id != ef
+        {
+            return Ok(true);
+        }
+        if !span_rls_policies.is_empty()
+            && !crate::engine::span_matches_rls_policies(&sp, span_rls_policies)
+        {
+            return Ok(true);
+        }
+
+        let emb_opt: Option<Cow<'_, [f32]>> = if let Some(ref emb) = sp.embedding
+            && emb.len() == vector_dim
+        {
+            Some(Cow::Borrowed(emb.as_slice()))
+        } else if auto_sketch
+            && crate::engine::span_sketch_text(&sp, Some(merkle_handle), &mut text_buf, qctx)?
+        {
+            Some(Cow::Owned(embed_text_sketch(&text_buf, vector_dim)))
+        } else {
+            None
+        };
+        let Some(v) = emb_opt.as_deref() else {
+            return Ok(true);
+        };
+        let norm = crate::query::simd::simd_dot_f32(v, v).sqrt();
+        let key = (sp.trace_id, sp.span_id);
+        let lww_key = sp.lww_key();
+        for (qi, (qv, top_k)) in qvs.iter().enumerate() {
+            if *top_k == 0 {
+                continue;
+            }
+            let TopKHeap { heap, keys } = &mut heaps[qi];
+            if keys.contains(&lww_key) {
+                continue;
+            }
+            let cos = if norm > 0.0 && norm.is_finite() {
+                (crate::query::simd::simd_dot_f32(qv, v) / norm).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let entry = HeapEntry {
+                dist: 1.0 - cos,
+                key,
+                lww_key: lww_key.clone(),
+            };
+            if heap.len() < *top_k {
+                transient.reserve(64)?;
+                keys.insert(lww_key.clone());
+                heap.push(entry);
+            } else if let Some(worst) = heap.peek()
+                && entry < *worst
+            {
+                let removed = heap.pop().expect("non-empty heap");
+                keys.remove(&removed.lww_key);
+                keys.insert(lww_key.clone());
+                heap.push(entry);
+            }
+        }
+        Ok(true)
+    })?;
+
+    let mut extracted: Vec<(String, HashSet<(TraceId, SpanId)>)> =
+        Vec::with_capacity(vector_queries.len());
+    for ((q, _), TopKHeap { heap, .. }) in vector_queries.iter().zip(heaps) {
+        let mut sp_set = HashSet::with_capacity(heap.len());
+        for entry in heap {
+            sp_set.insert(entry.key);
+        }
+        extracted.push((q.clone(), sp_set));
+    }
+    drop(qvs);
+    drop(transient);
+
+    for (q, sp_set) in extracted {
+        kept_scratch.reserve(sp_set.len().saturating_mul(64))?;
+        ctx.vector_hits.insert(q.clone(), sp_set);
+        ctx.vector_traces.insert(q, HashSet::new());
+    }
+    Ok(())
+}
+
 /// Zero-Span-clone trajectory pattern evaluator for fallback paths (e.g. LWW-active queries or
 /// RLS policies requiring row-level evaluation).
 fn evaluate_trajectory_patterns_over_spans(
@@ -99767,6 +100442,19 @@ fn evaluate_trajectory_patterns_over_spans(
     spans: &[&Span],
     ctx: &mut EvalContext,
 ) -> Result<()> {
+    evaluate_trajectory_patterns_over_spans_inner(patterns, spans, None, ctx)
+}
+
+fn evaluate_trajectory_patterns_over_spans_inner(
+    patterns: &[String],
+    spans: &[&Span],
+    qctx: Option<&QueryExecutionContext>,
+    ctx: &mut EvalContext,
+) -> Result<()> {
+    if let Some(qc) = qctx {
+        qc.check()?;
+    }
+    let mut scratch = qctx.map(QueryScratch::new);
     let mut parsed_pats: Vec<(String, TrajectoryPattern)> = Vec::with_capacity(patterns.len());
     let mut unique_filters: Vec<String> = Vec::new();
     let mut pat_step_bits: Vec<Vec<Option<u32>>> = Vec::with_capacity(patterns.len());
@@ -99784,16 +100472,32 @@ fn evaluate_trajectory_patterns_over_spans(
                     if pos >= 64 {
                         // Extreme >64-filter edge case: evaluate via reference slices
                         let mut by_trace_ref: HashMap<TraceId, Vec<Span>> = HashMap::new();
-                        for &sp in spans {
+                        for (i, &sp) in spans.iter().enumerate() {
+                            if i.is_multiple_of(256)
+                                && let Some(qc) = qctx
+                            {
+                                qc.check()?;
+                            }
+                            if let Some(ref mut sc) = scratch {
+                                sc.reserve(crate::storage::stateless_ingest::span_memory_bytes(sp))?;
+                            }
                             by_trace_ref
                                 .entry(sp.trace_id)
                                 .or_default()
                                 .push(sp.clone());
                         }
                         for pstr in patterns {
+                            if let Some(qc) = qctx {
+                                qc.check()?;
+                            }
                             let p = TrajectoryPattern::parse(pstr)?;
                             let mut tr_set = HashSet::new();
-                            for (tid, sps) in &by_trace_ref {
+                            for (i, (tid, sps)) in by_trace_ref.iter().enumerate() {
+                                if i.is_multiple_of(256)
+                                    && let Some(qc) = qctx
+                                {
+                                    qc.check()?;
+                                }
                                 if p.matches(sps) {
                                     tr_set.insert(*tid);
                                 }
@@ -99816,7 +100520,15 @@ fn evaluate_trajectory_patterns_over_spans(
 
     let need_names = !unique_filters.is_empty();
     let mut by_trace: HashMap<TraceId, Vec<LightTrajSpan>> = HashMap::new();
-    for &sp in spans {
+    for (i, &sp) in spans.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            if let Some(qc) = qctx {
+                qc.check()?;
+            }
+            if let Some(ref mut sc) = scratch {
+                sc.reserve(1024 * std::mem::size_of::<LightTrajSpan>())?;
+            }
+        }
         let mut name_match_mask = 0u64;
         if need_names {
             let tl = sp.tool_name.to_ascii_lowercase();
