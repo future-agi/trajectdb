@@ -28,6 +28,7 @@ pub(super) struct Built {
     pub vector: HnswIndex,
     pub vector_partitions: BTreeMap<usize, HnswIndex>,
     pub vector_partition_dims: HashMap<(TraceId, SpanId), usize>,
+    pub explicit_primary_span_ids: HashSet<(TraceId, SpanId)>,
     pub skipped_explicit_dims: HashSet<usize>,
     pub excluded: HashSet<[u8; 24]>,
 }
@@ -76,6 +77,7 @@ impl Sources {
             vector: HnswIndex::new(self.dim, DistanceMetric::Cosine),
             vector_partitions: BTreeMap::new(),
             vector_partition_dims: HashMap::new(),
+            explicit_primary_span_ids: HashSet::new(),
             skipped_explicit_dims: HashSet::new(),
             excluded: HashSet::new(),
         };
@@ -140,6 +142,7 @@ impl Sources {
             &mut out.vector,
             &mut out.vector_partitions,
             &mut out.vector_partition_dims,
+            Some(&mut out.explicit_primary_span_ids),
             None,
             self.profile,
             self.auto_sketch,
@@ -334,29 +337,29 @@ impl Sources {
             LsmNamespace::VoiceTurn,
         ] {
             linked.visit(ns, ctx, |payload| {
-                let (tid, sid, txt, attrs, embedding) = match ns {
+                let (tid, ft_sid, vec_sid, txt, attrs, embedding) = match ns {
                     LsmNamespace::MediaAsset => {
                         let a = MediaAsset::decode_bin(payload)?;
                         let sid = a
                             .span_id
                             .unwrap_or_else(|| synthetic_multimodal_span_id("media", &a.asset_id));
-                        (a.trace_id, sid, a.searchable_text(), a.attributes, None)
+                        (a.trace_id, sid, sid, a.searchable_text(), a.attributes, None)
                     }
                     LsmNamespace::ComputerAction => {
                         let a = ComputerAction::decode_bin(payload)?;
                         let sid = a.span_id.unwrap_or_else(|| {
                             synthetic_multimodal_span_id("action", &a.action_id)
                         });
-                        (a.trace_id, sid, a.searchable_text(), a.attributes, None)
+                        (a.trace_id, sid, sid, a.searchable_text(), a.attributes, None)
                     }
                     LsmNamespace::VoiceTurn => {
                         let a = VoiceTurn::decode_bin(payload)?;
-                        let sid = a
-                            .span_id
-                            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &a.turn_id));
+                        let vec_sid = crate::engine::voice_turn_vector_span_id(&a.turn_id);
+                        let ft_sid = a.span_id.unwrap_or(vec_sid);
                         (
                             a.trace_id,
-                            sid,
+                            ft_sid,
+                            vec_sid,
                             a.searchable_text(),
                             a.attributes,
                             a.embedding,
@@ -369,12 +372,12 @@ impl Sources {
                     for (k, v) in attrs.iter().take(32) {
                         v.flatten_paths(k, &mut paths);
                     }
-                    out.fulltext.append_to_document(tid, sid, &[&txt], &paths);
+                    out.fulltext.append_to_document(tid, ft_sid, &[&txt], &paths);
                 }
                 let indexed_emb = embedding.as_deref().is_some_and(|emb| {
                     crate::engine::insert_multimodal_vector_for_dim(
                         tid,
-                        sid,
+                        vec_sid,
                         emb,
                         &mut out.vector,
                         &mut out.vector_partitions,
@@ -382,9 +385,9 @@ impl Sources {
                         self.profile,
                     )
                 });
-                if !indexed_emb && self.auto_sketch && !txt.trim().is_empty() {
+                if !indexed_emb && embedding.is_none() && self.auto_sketch && !txt.trim().is_empty() {
                     out.vector
-                        .insert(tid, sid, &embed_text_sketch(&txt, self.dim));
+                        .insert(tid, vec_sid, &embed_text_sketch(&txt, self.dim));
                 }
                 Ok(())
             })?;

@@ -76,6 +76,7 @@ pub(super) struct Snapshot {
     eval_lsm_snap: Option<crate::storage::eval_lsm::EvalLsmLinkedSnapshot>,
     ivf: Option<Arc<IvfVectorIndex>>,
     has_other_vector_widths: bool,
+    precomputed_unfiltered_coverage: Option<super::PrecomputedVectorCoverage>,
 }
 
 #[derive(Clone)]
@@ -692,13 +693,18 @@ impl Snapshot {
         } else {
             None
         };
-        let has_other_vector_widths = spec.query_vector.as_deref().is_some_and(|qv| {
-            guard.config.disable_inmem_secondary_indexes
-                || guard.indexes.read().ok().is_some_and(|idx| {
-                    idx.vector_partitions.keys().any(|&d| d != qv.len())
-                        || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
-                })
-        });
+        let (has_other_vector_widths, precomputed_unfiltered_coverage) =
+            match spec.query_vector.as_deref() {
+                Some(qv) => super::assess_explicit_span_vector_widths(
+                    &segments,
+                    &mem,
+                    lww,
+                    qv.len(),
+                    guard.config.disable_inmem_secondary_indexes,
+                    &guard.indexes,
+                ),
+                None => (false, None),
+            };
         Ok(Self {
             segments,
             mem,
@@ -709,6 +715,7 @@ impl Snapshot {
             eval_lsm_snap,
             ivf,
             has_other_vector_widths,
+            precomputed_unfiltered_coverage,
         })
     }
 
@@ -1107,7 +1114,14 @@ impl Snapshot {
                 }
                 Ok(())
             })?;
-            if visible_matched_width.get() == 0 && !visible_mismatched_widths.borrow().is_empty() {
+            let legacy_width =
+                crate::cluster::apply_level::legacy_vector_width_validation_active();
+            let defer_width = super::ShardVectorWidthDeferScope::is_active();
+            if !legacy_width
+                && !defer_width
+                && visible_matched_width.get() == 0
+                && !visible_mismatched_widths.borrow().is_empty()
+            {
                 let dims_list: Vec<String> = visible_mismatched_widths
                     .borrow()
                     .iter()
@@ -1141,6 +1155,7 @@ impl Snapshot {
                 visible_mismatched_widths.borrow_mut().clear();
             }
         }
+        let mut used_ivf_restrict = false;
         let (ranked, scanned) = if let Some(found) = windowed {
             found
         } else {
@@ -1155,7 +1170,12 @@ impl Snapshot {
             let mut lexical = BinaryHeap::new();
             let mut vectors_charged = 0usize;
             let mut lexical_charged = 0usize;
-            let mut restrict = if !self.has_other_vector_widths
+            let allow_ivf_restrict = !self.has_other_vector_widths
+                || self
+                    .precomputed_unfiltered_coverage
+                    .as_ref()
+                    .is_some_and(|c| c.matched > 0);
+            let mut restrict = if allow_ivf_restrict
                 && !nulls_first
                 && stmt.where_clause.is_none()
                 && policies.is_empty()
@@ -1216,6 +1236,7 @@ impl Snapshot {
                     Ok(())
                 })?;
                 if restrict.is_none() || vectors.len() >= k {
+                    used_ivf_restrict = restrict.is_some();
                     break scanned;
                 }
                 qctx.release_memory(vectors_charged);
@@ -1272,10 +1293,30 @@ impl Snapshot {
             }
             (ranked, scanned)
         };
-        let matched_w = visible_matched_width.get();
-        let mismatched_w = visible_mismatched_rows.get();
-        let mismatched_dims = visible_mismatched_widths.into_inner();
-        if matched_w == 0 && !mismatched_dims.is_empty() {
+        if used_ivf_restrict {
+            qctx.exec_stats.note_vector_topk_ivf_restrict();
+        }
+        let (matched_w, mismatched_w, mismatched_dims) = if used_ivf_restrict
+            && let Some(cov) = &self.precomputed_unfiltered_coverage
+        {
+            (cov.matched, cov.mismatched, cov.mismatched_dims.clone())
+        } else {
+            (
+                visible_matched_width.get(),
+                visible_mismatched_rows.get(),
+                visible_mismatched_widths.into_inner(),
+            )
+        };
+        let legacy_width = crate::cluster::apply_level::legacy_vector_width_validation_active();
+        let defer_width = super::ShardVectorWidthDeferScope::is_active();
+        if defer_width && !legacy_width {
+            super::ShardVectorWidthDeferScope::record(super::ShardVectorWidthStats {
+                query_dim: qvec.len(),
+                matched_rows: matched_w,
+                mismatched_rows: mismatched_w,
+                mismatched_dims: mismatched_dims.clone(),
+            });
+        } else if !legacy_width && matched_w == 0 && !mismatched_dims.is_empty() {
             let dims_list: Vec<String> = mismatched_dims.iter().map(usize::to_string).collect();
             return Err(DbError::InvalidArgument(format!(
                 "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
@@ -2117,6 +2158,519 @@ mod rrf_window_tests {
             Some("vector leg covered 20 of 40 rows"),
             "mixed-width RRF query must populate vector_leg_coverage, got {:?}",
             mixed_rrf.extra_json
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_voice_turn_preserves_span_embedding_in_hnsw_search() {
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::multimodal::voice::{VoiceSpeaker, VoiceTurn};
+        use crate::server::http::HttpRequest;
+        use crate::server::routes::handle_request;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_voice_linked_span_emb_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        let trace_id = TraceId::new_random();
+        let span_1536 = SpanId::new_random();
+        let span_128 = SpanId::new_random();
+
+        let mut emb_1536 = vec![0.0f32; 1536];
+        emb_1536[42] = 1.0;
+        let mut emb_128 = vec![0.0f32; 128];
+        emb_128[11] = 1.0;
+        let mut voice_512_a = vec![0.0f32; 512];
+        voice_512_a[7] = 1.0;
+        let mut voice_512_b = vec![0.0f32; 512];
+        voice_512_b[19] = 1.0;
+
+        let mut sp1 = Span::default();
+        sp1.trace_id = trace_id;
+        sp1.span_id = span_1536;
+        sp1.user_id = "user_voice_keep".into();
+        sp1.name = "span_text_1536".into();
+        sp1.output_text = "text embedding span".into();
+        sp1.embedding = Some(emb_1536.clone());
+        sp1.start_ns = 1_700_000_000_000_000_000;
+        sp1.end_ns = sp1.start_ns + 1_000;
+        db.ingest_span(sp1).unwrap();
+
+        let mut sp2 = Span::default();
+        sp2.trace_id = trace_id;
+        sp2.span_id = span_128;
+        sp2.user_id = "user_voice_keep".into();
+        sp2.name = "span_primary_128".into();
+        sp2.output_text = "primary dim span".into();
+        sp2.embedding = Some(emb_128.clone());
+        sp2.start_ns = 1_700_000_000_000_002_000;
+        sp2.end_ns = sp2.start_ns + 1_000;
+        db.ingest_span(sp2).unwrap();
+
+        let vt1 = VoiceTurn {
+            turn_id: "vt_linked_1536".into(),
+            session_id: "sess_link".into(),
+            trace_id,
+            span_id: Some(span_1536),
+            user_id: "user_voice_keep".into(),
+            speaker: VoiceSpeaker::User,
+            spoken_text: "hello linked audio".into(),
+            embedding: Some(voice_512_a.clone()),
+            ..VoiceTurn::default()
+        };
+        db.put_voice_turn(vt1).unwrap();
+
+        let vt2 = VoiceTurn {
+            turn_id: "vt_linked_128".into(),
+            session_id: "sess_link".into(),
+            trace_id,
+            span_id: Some(span_128),
+            user_id: "user_voice_keep".into(),
+            speaker: VoiceSpeaker::Agent,
+            spoken_text: "reply linked audio".into(),
+            embedding: Some(voice_512_b.clone()),
+            ..VoiceTurn::default()
+        };
+        db.put_voice_turn(vt2).unwrap();
+
+        let rest_search_contains = |db: &TrajectDb, qvec: &[f32], want_sid: SpanId, label: &str| {
+            let body = format!(
+                r#"{{"vector":[{}],"k":5}}"#,
+                qvec.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(",")
+            );
+            let resp = handle_request(
+                db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/vectors/search".into(),
+                    query: String::new(),
+                    headers: std::collections::HashMap::new(),
+                    body: body.into_bytes(),
+                },
+            );
+            assert_eq!(resp.status, 200, "{label}: expected 200");
+            let parsed = crate::codec::json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+            let want_hex = want_sid.to_hex();
+            let hits = parsed.get("hits").and_then(|v| v.as_array()).unwrap();
+            assert!(
+                hits.iter().any(|h| h.get("span_id").and_then(|s| s.as_str()) == Some(want_hex.as_str())),
+                "{label}: expected span {want_hex} in REST hits, got {hits:?}"
+            );
+        };
+
+        rest_search_contains(&db, &emb_1536, span_1536, "live 1536 span");
+        rest_search_contains(&db, &voice_512_a, span_1536, "live 512 voice -> span_1536");
+        rest_search_contains(&db, &emb_128, span_128, "live 128 span");
+        rest_search_contains(&db, &voice_512_b, span_128, "live 512 voice -> span_128");
+
+        // Replicated WAL apply on a follower must also preserve both widths.
+        let follower_dir = std::env::temp_dir().join(format!(
+            "tdb_voice_linked_follower_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&follower_dir);
+        let mut fcfg = DbConfig::new(&follower_dir);
+        fcfg.async_secondary_indexing = false;
+        let follower = TrajectDb::open(fcfg).unwrap();
+        let wal_entries = db.wal_entries_since(0, 1000).unwrap();
+        follower.apply_replicated_wal_entries(wal_entries).unwrap();
+        rest_search_contains(&follower, &emb_1536, span_1536, "replicated 1536 span");
+        rest_search_contains(&follower, &voice_512_a, span_1536, "replicated 512 voice");
+        rest_search_contains(&follower, &emb_128, span_128, "replicated 128 span");
+        drop(follower);
+        let _ = std::fs::remove_dir_all(&follower_dir);
+
+        // Unflushed reopen (WAL replay) must preserve both widths.
+        drop(db);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        rest_search_contains(&db, &emb_1536, span_1536, "wal-replayed 1536 span");
+        rest_search_contains(&db, &voice_512_a, span_1536, "wal-replayed 512 voice");
+        rest_search_contains(&db, &emb_128, span_128, "wal-replayed 128 span");
+
+        // Flush, secondary rebuild, and VACUUM must all preserve both widths.
+        db.flush().unwrap();
+        db.rebuild_secondary_indexes().unwrap();
+        rest_search_contains(&db, &emb_1536, span_1536, "rebuilt 1536 span");
+        rest_search_contains(&db, &voice_512_a, span_1536, "rebuilt 512 voice");
+        rest_search_contains(&db, &emb_128, span_128, "rebuilt 128 span");
+
+        db.vacuum().unwrap();
+        rest_search_contains(&db, &emb_1536, span_1536, "vacuumed 1536 span");
+        rest_search_contains(&db, &voice_512_a, span_1536, "vacuumed 512 voice");
+        rest_search_contains(&db, &emb_128, span_128, "vacuumed 128 span");
+
+        // Updating span_1536 to a 768D embedding must evict the stale 1536D span vector
+        // while keeping the linked 512D voice vector intact.
+        let mut emb_768 = vec![0.0f32; 768];
+        emb_768[3] = 1.0;
+        let mut sp1_upd = Span::default();
+        sp1_upd.trace_id = trace_id;
+        sp1_upd.span_id = span_1536;
+        sp1_upd.user_id = "user_voice_keep".into();
+        sp1_upd.name = "span_text_768".into();
+        sp1_upd.embedding = Some(emb_768.clone());
+        sp1_upd.start_ns = 1_700_000_000_000_010_000;
+        sp1_upd.end_ns = sp1_upd.start_ns + 1_000;
+        db.ingest_span(sp1_upd).unwrap();
+
+        rest_search_contains(&db, &emb_768, span_1536, "updated 768 span");
+        rest_search_contains(&db, &voice_512_a, span_1536, "post-update 512 voice");
+        let stale_hits = db
+            .search_vector_index(&emb_1536, 5, 16, None, false)
+            .unwrap()
+            .unwrap()
+            .hits;
+        assert!(
+            stale_hits.iter().all(|h| h.span_id != span_1536),
+            "stale 1536D span vector must be evicted on dimension update, got {stale_hits:?}"
+        );
+
+        // Erasure via delete_user_data must remove all widths for both span and voice turns.
+        db.delete_user_data("user_voice_keep").unwrap();
+        for (label, qv) in [
+            ("post-erase 768", emb_768.as_slice()),
+            ("post-erase 512a", voice_512_a.as_slice()),
+            ("post-erase 128", emb_128.as_slice()),
+            ("post-erase 512b", voice_512_b.as_slice()),
+        ] {
+            let hits = db
+                .search_vector_index(qv, 5, 16, None, false)
+                .unwrap()
+                .unwrap()
+                .hits;
+            assert!(
+                hits.is_empty(),
+                "{label}: erased user vectors must be absent, got {hits:?}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_auto_sketch_keeps_ivf_index_active_for_sql_vector_search() {
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::model::span::{SpanKind, SpanStatus};
+        use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_auto_sketch_ivf_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Default config: auto_sketch_embeddings = true, vector_dim = 128.
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.async_secondary_indexing = false;
+        assert!(cfg.auto_sketch_embeddings);
+        assert_eq!(cfg.vector_dim, 128);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        let mut ivf_items = Vec::with_capacity(24);
+        for i in 0..24usize {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("emb768_{i:02}");
+            sp.output_text = format!("semantic payload item {i}");
+            sp.start_ns = 1_700_000_000_000_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            let mut emb = vec![0.0f32; 768];
+            emb[0] = 1.0;
+            emb[1] = (i as f32) * 0.05;
+            ivf_items.push(IvfVectorItem {
+                trace_id: sp.trace_id,
+                span_id: sp.span_id,
+                vector: emb.clone(),
+                tenant_id: String::new(),
+            });
+            sp.embedding = Some(emb);
+            db.ingest_span(sp).unwrap();
+        }
+
+        // Ingest embedding-less LLM/Tool/Agent/Error spans so primary 128D HNSW gets auto-sketches.
+        for (i, (kind, status)) in [
+            (SpanKind::Llm, SpanStatus::Ok),
+            (SpanKind::Tool, SpanStatus::Ok),
+            (SpanKind::Agent, SpanStatus::Ok),
+            (SpanKind::Custom, SpanStatus::Error),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.kind = kind;
+            sp.status = status;
+            sp.name = format!("sketch_only_{i}");
+            sp.output_text = format!("auto sketched span without explicit embedding {i}");
+            sp.start_ns = 1_700_000_000_100_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            sp.embedding = None;
+            db.ingest_span(sp).unwrap();
+        }
+
+        db.flush().unwrap();
+        db.build_ivf_vector_index(
+            &ivf_items,
+            &IvfBuildConfig {
+                dim: 768,
+                nlist: 4,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Confirm automatic 128-wide sketches exist in the primary graph.
+        {
+            let guard = db.inner.read().unwrap();
+            let idx = guard.indexes.read().unwrap();
+            assert!(
+                idx.vector.len() >= 4,
+                "expected automatic 128D sketches in primary HNSW, got {}",
+                idx.vector.len()
+            );
+            assert_eq!(idx.vector.dim(), 128);
+        }
+
+        let mut qv = vec![0.0f32; 768];
+        qv[0] = 1.0;
+        let qv_lit = qv.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT name FROM spans ORDER BY cosineDistance(embedding, [{qv_lit}]) LIMIT 10");
+        let stmt = match crate::query::parser::parse_query(&sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let spec = plan(&stmt).expect("query must plan on vector_topk");
+        let qctx = QueryExecutionContext::default();
+        let snap = {
+            let guard = db.inner.read().unwrap();
+            Snapshot::capture(&guard, &spec, &qctx).unwrap()
+        };
+        assert!(
+            !snap.has_other_vector_widths,
+            "automatic 128D text sketches must NOT set has_other_vector_widths for 768D IVF search"
+        );
+        let mut eval_ctx = EvalContext::default();
+        let res = snap
+            .query(&stmt, &spec, &mut eval_ctx, &[], &[], &qctx, Instant::now())
+            .unwrap();
+        assert_eq!(res.rows.len(), 10);
+        assert_eq!(res.rows[0][0], JsonValue::String("emb768_00".into()));
+        assert_eq!(
+            qctx.exec_stats.vector_topk_ivf_restricts(),
+            1,
+            "SQL vector search on default auto-sketch store must use IVF candidate restriction"
+        );
+
+        // CBO hybrid RRF path must also stay on IndexFirst when only explicit 768D embeddings
+        // exist alongside automatic 128D text sketches.
+        let rrf_sql = format!(
+            "SELECT name FROM spans ORDER BY RRF(BM25('semantic'), cosineDistance(embedding, [{qv_lit}])) DESC LIMIT 5"
+        );
+        let rrf_stmt = match crate::query::parser::parse_query(&rrf_sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let cbo_qctx = QueryExecutionContext::default();
+        let mut cbo_eval = EvalContext::default();
+        let cbo_res = crate::query::executor::try_execute_cbo_hybrid_search(
+            &db,
+            &rrf_stmt,
+            &mut cbo_eval,
+            &[],
+            true,
+            Instant::now(),
+            &cbo_qctx,
+        )
+        .unwrap()
+        .expect("RRF query must run via CBO");
+        assert_eq!(cbo_res.rows.len(), 5);
+        assert_eq!(
+            cbo_qctx.exec_stats.cbo_index_first_routes(),
+            1,
+            "CBO hybrid search on default auto-sketch store must use index-first IVF"
+        );
+
+        // Persistence across restart: reopening the flushed store must still use the IVF index.
+        drop(db);
+        let db2 = TrajectDb::open(cfg).unwrap();
+        let qctx2 = QueryExecutionContext::default();
+        let snap2 = {
+            let guard = db2.inner.read().unwrap();
+            Snapshot::capture(&guard, &spec, &qctx2).unwrap()
+        };
+        assert!(!snap2.has_other_vector_widths);
+        let mut eval_ctx2 = EvalContext::default();
+        let res2 = snap2
+            .query(&stmt, &spec, &mut eval_ctx2, &[], &[], &qctx2, Instant::now())
+            .unwrap();
+        assert_eq!(res2.rows.len(), 10);
+        assert_eq!(res2.rows[0][0], JsonValue::String("emb768_00".into()));
+        assert_eq!(
+            qctx2.exec_stats.vector_topk_ivf_restricts(),
+            1,
+            "reopened flushed store with auto-sketches must still use IVF candidate restriction"
+        );
+
+        // Contrast check: once an actual explicit 128D span embedding is ingested and flushed,
+        // has_other_vector_widths MUST become true and vector_leg_coverage MUST be reported.
+        let mut exp_128 = Span::default();
+        exp_128.trace_id = TraceId::new_random();
+        exp_128.span_id = SpanId::new_random();
+        exp_128.name = "explicit_128_span".into();
+        exp_128.embedding = Some(vec![1.0f32; 128]);
+        exp_128.start_ns = 1_700_000_000_200_000_000;
+        exp_128.end_ns = exp_128.start_ns + 500;
+        db2.ingest_span(exp_128).unwrap();
+        db2.flush().unwrap();
+
+        let qctx3 = QueryExecutionContext::default();
+        let snap3 = {
+            let guard = db2.inner.read().unwrap();
+            Snapshot::capture(&guard, &spec, &qctx3).unwrap()
+        };
+        assert!(
+            snap3.has_other_vector_widths,
+            "explicit 128D span embedding must set has_other_vector_widths for 768D query"
+        );
+        let mut eval_ctx3 = EvalContext::default();
+        let res3 = snap3
+            .query(&stmt, &spec, &mut eval_ctx3, &[], &[], &qctx3, Instant::now())
+            .unwrap();
+        assert_eq!(res3.rows.len(), 10);
+        let cov = res3
+            .extra_json
+            .as_ref()
+            .and_then(|j| j.get("vector_leg_coverage"))
+            .and_then(|v| v.as_str());
+        assert_eq!(cov, Some("vector leg covered 24 of 25 rows"));
+
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_apply_gates_vector_width_error_and_multidim_voice_index_at_level_3() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_VECTOR_WIDTH_AND_VOICE_INDEX,
+        };
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::multimodal::voice::{VoiceSpeaker, VoiceTurn};
+
+        assert_eq!(LEVEL_VECTOR_WIDTH_AND_VOICE_INDEX, 3);
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_vec_apply_level3_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let mut emb4 = vec![0.0f32; 4];
+        emb4[0] = 1.0;
+        let mut sp = Span::default();
+        sp.trace_id = tid;
+        sp.span_id = sid;
+        sp.name = "span_4d".into();
+        sp.output_text = "level3 gate span".into();
+        sp.embedding = Some(emb4.clone());
+        sp.start_ns = 1_700_000_000_000_000_000;
+        sp.end_ns = sp.start_ns + 500;
+        db.ingest_span(sp).unwrap();
+
+        let wrong_sql =
+            "SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) LIMIT 5";
+
+        // At apply level 2, replicated apply matches v1.13.2 (no width error, non-primary voice turn not partitioned).
+        let mut voice_512_l2 = vec![0.0f32; 512];
+        voice_512_l2[5] = 1.0;
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 71, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_VECTOR_WIDTH_AND_VOICE_INDEX - 1);
+            let res_l2 = db.query(wrong_sql).expect("level 2 replicated apply must preserve v1.13.2 no-error");
+            assert!(res_l2.rows.is_empty());
+
+            let vt_l2 = VoiceTurn {
+                turn_id: "vt_l2_512".into(),
+                session_id: "s_l2".into(),
+                trace_id: tid,
+                span_id: Some(sid),
+                speaker: VoiceSpeaker::User,
+                embedding: Some(voice_512_l2.clone()),
+                ..VoiceTurn::default()
+            };
+            db.put_voice_turn(vt_l2).unwrap();
+        });
+        assert!(
+            db.search_vector_index(&emb4, 5, 16, None, false)
+                .unwrap()
+                .unwrap()
+                .hits
+                .iter()
+                .any(|h| h.span_id == sid)
+        );
+        assert!(
+            db.search_vector_index(&voice_512_l2, 5, 16, None, false)
+                .unwrap()
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+
+        // At apply level 3, replicated apply enforces width validation and indexes arbitrary-width voice turns
+        // without evicting the span's own embedding.
+        let mut voice_512_l3 = vec![0.0f32; 512];
+        voice_512_l3[9] = 1.0;
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 72, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_VECTOR_WIDTH_AND_VOICE_INDEX);
+            let err_l3 = db.query(wrong_sql);
+            assert!(
+                matches!(err_l3, Err(DbError::InvalidArgument(ref m)) if m.contains("[4]")),
+                "level 3 replicated apply must reject wrong-width ranking query, got {err_l3:?}"
+            );
+
+            let vt_l3 = VoiceTurn {
+                turn_id: "vt_l3_512".into(),
+                session_id: "s_l3".into(),
+                trace_id: tid,
+                span_id: Some(sid),
+                speaker: VoiceSpeaker::User,
+                embedding: Some(voice_512_l3.clone()),
+                ..VoiceTurn::default()
+            };
+            db.put_voice_turn(vt_l3).unwrap();
+        });
+        assert!(
+            db.search_vector_index(&emb4, 5, 16, None, false)
+                .unwrap()
+                .unwrap()
+                .hits
+                .iter()
+                .any(|h| h.span_id == sid),
+            "span's own 4D embedding must remain intact after level-3 linked voice turn"
+        );
+        assert!(
+            db.search_vector_index(&voice_512_l3, 5, 16, None, false)
+                .unwrap()
+                .unwrap()
+                .hits
+                .iter()
+                .any(|h| h.span_id == sid),
+            "level-3 linked voice turn must be searchable and map back to its span"
         );
 
         drop(db);
