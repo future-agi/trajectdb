@@ -12200,7 +12200,15 @@ fn forward_to_key_shard_inner(
         // `POST /api/v1/memories/recall`, etc.) direct to owning writers under `PreferReaders`
         // and `WritersOnly` so single-key lookups always return fresh writer state. Only enforce
         // fail-closed stateless-reader routing for client reads under `ReadRoutingPolicy::ReadersOnly`.
-        if allow_readers_only && matches!(state.read_routing_policy, ReadRoutingPolicy::ReadersOnly) {
+        let requires_compaction_records = path
+            .split('?')
+            .next()
+            .unwrap_or(path)
+            .starts_with("/api/v1/compaction/");
+        if allow_readers_only
+            && !requires_compaction_records
+            && matches!(state.read_routing_policy, ReadRoutingPolicy::ReadersOnly)
+        {
             let reader_staleness_bound_ms = if state.multi_raft_router.is_some() {
                 match effective_reader_staleness_bound_ms(
                     state.reader_max_staleness_ms,
@@ -15201,8 +15209,10 @@ fn extract_pinned_trace_id_from_stmt(stmt: &crate::query::ast::Statement) -> Opt
     use crate::query::ast::Statement;
     match stmt {
         Statement::Select(sel) => extract_pinned_trace_id_from_select(sel),
-        // A trace tree is built from that trace's spans only, which live on its owning shard.
-        Statement::ShowTree { trace_id } => is_non_zero_trace_key(trace_id),
+        // A trace tree, trajectory rehydration, or compaction analysis reads only that trace's spans and compaction edges.
+        Statement::ShowTree { trace_id }
+        | Statement::RehydrateTrajectory { trace_id, .. }
+        | Statement::AnalyzeCompaction { trace_id, .. } => is_non_zero_trace_key(trace_id),
         Statement::Explain(inner)
         | Statement::ExplainAnalyze(inner)
         | Statement::ExplainEstimate(inner) => extract_pinned_trace_id_from_stmt(inner),
@@ -15654,10 +15664,31 @@ fn sharded_data_show_name(stmt: &crate::query::ast::Statement) -> Option<&'stati
     use crate::query::ast::Statement;
     match stmt {
         Statement::ShowTree { .. } => Some("SHOW TREE"),
+        Statement::RehydrateTrajectory { .. } => Some("REHYDRATE TRAJECTORY"),
+        Statement::AnalyzeCompaction { .. } => Some("ANALYZE COMPACTION"),
         Statement::ShowTimeline { .. } => Some("SHOW TIMELINE"),
         Statement::ShowLineage => Some("SHOW LINEAGE"),
         Statement::ShowTrainingStreamStats { .. } => Some("SHOW TRAINING STREAM STATS"),
         _ => None,
+    }
+}
+
+/// Returns `true` for read-only statements that read authoritative per-shard compaction records
+/// (`CompactionEdgeIndex`), which stateless S3 reader pods do not hold. Such statements must route
+/// strictly to authoritative shard writers/replicas rather than stateless readers so `FULL_LOSSLESS`
+/// rehydration and compaction forensics never omit compacted turns.
+fn stmt_requires_authoritative_compaction_records(
+    stmt: &crate::query::ast::Statement,
+) -> bool {
+    use crate::query::ast::Statement;
+    match stmt {
+        Statement::RehydrateTrajectory { .. } | Statement::AnalyzeCompaction { .. } => true,
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => {
+            stmt_requires_authoritative_compaction_records(inner)
+        }
+        _ => false,
     }
 }
 
@@ -17356,6 +17387,9 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     } else {
         None
     };
+    let requires_authoritative_compaction = parsed_stmt
+        .as_ref()
+        .is_some_and(stmt_requires_authoritative_compaction_records);
     let parsed_set_op_trailing = match parsed_stmt.as_ref() {
         Some(crate::query::ast::Statement::SetOp {
             order_by,
@@ -17401,8 +17435,11 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     if shards.is_empty() {
         return Err((503, "coordinator has no shards configured".into()));
     }
-    let (use_readers, allow_writer_fallback) =
-        resolve_read_split_mode(state, is_read_only_select, fwd_hdrs);
+    let (use_readers, allow_writer_fallback) = if requires_authoritative_compaction {
+        (false, true)
+    } else {
+        resolve_read_split_mode(state, is_read_only_select, fwd_hdrs)
+    };
     // Bounded staleness for Multi-Raft reader replies (0: unbounded).
     let reader_staleness_bound_ms = if use_readers && state.multi_raft_router.is_some() {
         effective_reader_staleness_bound_ms(
@@ -19753,6 +19790,8 @@ fn scatter_gather_flight_query(
         return HttpResponse::error_json(503, "coordinator has no shards configured");
     }
 
+    let arrow_requires_authoritative_compaction =
+        stmt_requires_authoritative_compaction_records(&parsed_stmt);
     let (parsed_sel, force_coord_merge) = match parsed_stmt {
         crate::query::ast::Statement::Select(sel) => (Some(sel), false),
         crate::query::ast::Statement::HybridSearch { .. } => (None, true),
@@ -19773,7 +19812,11 @@ fn scatter_gather_flight_query(
     };
 
     let (arrow_use_readers, arrow_allow_writer_fallback) =
-        resolve_read_split_mode(state, true, fwd_hdrs);
+        if arrow_requires_authoritative_compaction {
+            (false, true)
+        } else {
+            resolve_read_split_mode(state, true, fwd_hdrs)
+        };
     let arrow_staleness_bound_ms = if arrow_use_readers && state.multi_raft_router.is_some() {
         match effective_reader_staleness_bound_ms(
             state.reader_max_staleness_ms,
@@ -55277,6 +55320,158 @@ mod route_fence_cutover_tests {
             reparsed.group_by_exprs,
             vec![Expr::Literal(Literal::Int(1))],
             "shard re-parse of Dremel map_sql must preserve constant literal instead of ordinal"
+        );
+    }
+
+    #[test]
+    fn coordinator_analyze_compaction_readonly_and_rehydrate_authoritative_routing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tid = "0102030405060708090a0b0c0d0e0f10";
+        let stmt_analyze =
+            crate::query::parser::parse_query(&format!("ANALYZE COMPACTION '{tid}'")).unwrap();
+        let stmt_analyze_unknown =
+            crate::query::parser::parse_query("ANALYZE COMPACTION 'no-such-trace'").unwrap();
+        let stmt_rehydrate = crate::query::parser::parse_query(&format!(
+            "REHYDRATE TRAJECTORY '{tid}' FULL_LOSSLESS"
+        ))
+        .unwrap();
+        let stmt_explain_rehydrate = crate::query::parser::parse_query(&format!(
+            "EXPLAIN REHYDRATE TRAJECTORY '{tid}' FULL_LOSSLESS"
+        ))
+        .unwrap();
+        let stmt_select = crate::query::parser::parse_query("SELECT count() FROM spans").unwrap();
+
+        assert_eq!(sharded_data_show_name(&stmt_analyze), Some("ANALYZE COMPACTION"));
+        assert_eq!(
+            sharded_data_show_name(&stmt_analyze_unknown),
+            Some("ANALYZE COMPACTION")
+        );
+        assert_eq!(
+            sharded_data_show_name(&stmt_rehydrate),
+            Some("REHYDRATE TRAJECTORY")
+        );
+        assert!(is_sql_readonly_statement(&stmt_analyze));
+        assert!(is_sql_readonly_statement(&stmt_analyze_unknown));
+        assert!(is_sql_readonly_statement(&stmt_rehydrate));
+        assert_eq!(
+            extract_pinned_trace_id_from_stmt(&stmt_analyze).as_deref(),
+            Some(tid)
+        );
+        assert_eq!(
+            extract_pinned_trace_id_from_stmt(&stmt_rehydrate).as_deref(),
+            Some(tid)
+        );
+        assert!(stmt_requires_authoritative_compaction_records(&stmt_rehydrate));
+        assert!(stmt_requires_authoritative_compaction_records(&stmt_analyze));
+        assert!(stmt_requires_authoritative_compaction_records(
+            &stmt_explain_rehydrate
+        ));
+        assert!(!stmt_requires_authoritative_compaction_records(&stmt_select));
+
+        let writer_hits = Arc::new(AtomicUsize::new(0));
+        let reader_hits = Arc::new(AtomicUsize::new(0));
+        let spawn_mock_server = |counter: Arc<AtomicUsize>, label: &'static str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock shard");
+            let addr = listener.local_addr().unwrap().to_string();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().take(32) {
+                    let Ok(mut s) = stream else { break };
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                    if head.starts_with("POST /api/v1/query")
+                        || head.starts_with("GET /api/v1/compaction/")
+                    {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let body = format!(
+                        r#"{{"columns":["source"],"rows":[{{"source":"{label}"}}],"row_count":1,"elapsed_ms":0.1}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            addr
+        };
+        let writer_addr = spawn_mock_server(Arc::clone(&writer_hits), "authoritative_writer");
+        let reader_addr = spawn_mock_server(Arc::clone(&reader_hits), "stateless_reader");
+
+        let mut ring = ConsistentHashRing::new(16);
+        ring.add_shard(0, vec![format!("http://{writer_addr}")]);
+        let cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_reader_pool(vec![format!("http://{reader_addr}")])
+            .with_read_routing_policy(ReadRoutingPolicy::ReadersOnly);
+        let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
+
+        let post_sql = |sql: &str| -> (u16, String) {
+            let mut stream =
+                std::net::TcpStream::connect(&coord.addr).expect("connect coordinator");
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let body = format!(r#"{{"query":"{}"}}"#, sql.replace('"', r#"\""#));
+            let req = format!(
+                "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                coord.addr,
+                body.len(),
+                body
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            let status = resp
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            let body_part = resp
+                .split_once("\r\n\r\n")
+                .or_else(|| resp.split_once("\n\n"))
+                .map(|(_, b)| b)
+                .unwrap_or("");
+            (status, body_part.to_string())
+        };
+
+        for sql in [
+            format!("REHYDRATE TRAJECTORY '{tid}' FULL_LOSSLESS"),
+            format!("EXPLAIN REHYDRATE TRAJECTORY '{tid}' FULL_LOSSLESS"),
+            format!("ANALYZE COMPACTION '{tid}'"),
+        ] {
+            let w_before = writer_hits.load(Ordering::SeqCst);
+            let r_before = reader_hits.load(Ordering::SeqCst);
+            let (status, body) = post_sql(&sql);
+            assert_eq!(status, 200, "`{sql}` failed: {status} {body}");
+            assert_eq!(
+                writer_hits.load(Ordering::SeqCst),
+                w_before + 1,
+                "`{sql}` must route strictly to authoritative writer shard"
+            );
+            assert_eq!(
+                reader_hits.load(Ordering::SeqCst),
+                r_before,
+                "`{sql}` must NEVER route to stateless reader pod"
+            );
+            assert!(
+                body.contains("authoritative_writer"),
+                "expected authoritative_writer payload for `{sql}`, got status={status}, body={body:?}"
+            );
+        }
+
+        // Positive control: plain SELECT under ReadersOnly routes to the stateless reader.
+        let r_before = reader_hits.load(Ordering::SeqCst);
+        let (status, body) = post_sql("SELECT 1");
+        assert_eq!(status, 200, "SELECT 1 failed: {status} {body}");
+        assert_eq!(reader_hits.load(Ordering::SeqCst), r_before + 1);
+        assert!(
+            body.contains("stateless_reader"),
+            "expected stateless_reader payload for SELECT 1, got: {body}"
         );
     }
 }

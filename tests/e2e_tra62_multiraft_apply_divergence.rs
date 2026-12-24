@@ -1825,3 +1825,589 @@ fn test_multiraft_media_and_robotics_refusals_do_not_halt_followers() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn test_rehydrate_trajectory_is_read_only_and_never_halts_followers() {
+    use trajectdb::codec::base64;
+    use trajectdb::query::executor::is_read_only_sql_stmt;
+    use trajectdb::query::parser::parse_query;
+    use trajectdb::{ChatMessage, Span, SpanId, SpanKind, TraceId};
+
+    // Part (a): REHYDRATE TRAJECTORY must be classified as read-only, routed by trace_id on the
+    // coordinator, and work on a read-only node.
+    let parsed = parse_query("REHYDRATE TRAJECTORY 'abc' EXACT_LLM").unwrap();
+    assert!(
+        is_read_only_sql_stmt(&parsed),
+        "REHYDRATE TRAJECTORY must be classified as a read-only SQL statement"
+    );
+    let plan_pinned = trajectdb::cluster::coordinator::validate_coordinator_multi_shard_sql(
+        "REHYDRATE TRAJECTORY '4bf92f3577b34da6a3ce929d0e0e4736' EXACT_LLM",
+    );
+    assert!(
+        matches!(
+            plan_pinned,
+            Ok(trajectdb::cluster::coordinator::CoordinatorQueryPlanKind::SingleShardPinned { .. })
+        ),
+        "coordinator must pin REHYDRATE TRAJECTORY by trace_id, got: {plan_pinned:?}"
+    );
+    let plan_zero = trajectdb::cluster::coordinator::validate_coordinator_multi_shard_sql(
+        "REHYDRATE TRAJECTORY '00000000000000000000000000000000' EXACT_LLM",
+    );
+    assert!(
+        plan_zero.is_err(),
+        "coordinator must reject unroutable zero trace_id REHYDRATE TRAJECTORY, got: {plan_zero:?}"
+    );
+
+    let dir = make_temp_dir("rehydrate_readonly");
+    let db_path = dir.join("ro_db");
+    let tid = TraceId::new_random();
+    {
+        let db = TrajectDb::open(DbConfig::new(&db_path)).unwrap();
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            step_index: 1,
+            input_messages: vec![
+                ChatMessage::new("user", "hello"),
+                ChatMessage::new("assistant", "world"),
+            ],
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        let rw_res = db
+            .query(&format!("REHYDRATE TRAJECTORY '{}' EXACT_LLM", tid.to_hex()))
+            .unwrap();
+        assert_eq!(rw_res.rows.len(), 2);
+    }
+    {
+        let mut ro_cfg = DbConfig::new(&db_path);
+        ro_cfg.read_only = true;
+        let ro_db = TrajectDb::open(ro_cfg).unwrap();
+        let ro_res = ro_db.query(&format!("REHYDRATE TRAJECTORY '{}' EXACT_LLM", tid.to_hex()));
+        assert!(
+            ro_res.is_ok(),
+            "REHYDRATE TRAJECTORY must succeed on a read-only DB, got: {ro_res:?}"
+        );
+        assert_eq!(ro_res.unwrap().rows.len(), 2);
+    }
+
+    // Part (b): Once apply level 3 is adopted, even if a direct ApplyLocalHttpWrite carrying
+    // REHYDRATE TRAJECTORY 'no-such-trace' enters a Multi-Raft shard log, followers must not halt.
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+    let admin_key = "tdb_rehydrate_admin_key_001";
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let mut db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())));
+        db_cfg.api_keys = vec![admin_key.to_string()];
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+        node.add_shard(0, peers, Arc::clone(&db), None)
+            .expect("add shard");
+        dbs.push(db);
+    }
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+    // Wait deterministically for apply level 3 adoption on all replicas before proposing.
+    let adopt_deadline = Instant::now() + Duration::from_secs(10);
+    while nodes
+        .iter()
+        .any(|n| n.shard_status(0).unwrap().apply_level < APPLY_LEVEL_MAX)
+    {
+        assert!(Instant::now() < adopt_deadline, "apply level 3 adoption timed out");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let sql_body = r#"{"query":"REHYDRATE TRAJECTORY 'no-such-trace' EXACT_LLM"}"#;
+    let res = leader_group.propose_cmd_local(
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64::base64_encode(sql_body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: Some(admin_key.into()),
+            principal: None,
+        },
+        None,
+    );
+    let (idx, term, _) = res
+        .expect("propose REHYDRATE TRAJECTORY")
+        .expect("leader accept REHYDRATE TRAJECTORY");
+    leader_group
+        .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+        .expect("commit REHYDRATE TRAJECTORY");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while nodes
+        .iter()
+        .any(|n| n.shard_status(0).unwrap().last_applied < idx)
+    {
+        if dbs.iter().any(|db| db.is_multi_raft_apply_halted()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "followers stalled applying REHYDRATE entry");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            !db.is_multi_raft_apply_halted(),
+            "replica {i} halted on REHYDRATE TRAJECTORY 'no-such-trace'"
+        );
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        let status = node.shard_status(0).unwrap();
+        assert!(
+            status.last_applied >= idx,
+            "replica {i} did not apply REHYDRATE entry (last_applied={} < {idx})",
+            status.last_applied
+        );
+        assert!(
+            status.apply_results_mismatch_peers.is_empty(),
+            "replica {i} reported apply_results_mismatch_peers on REHYDRATE TRAJECTORY 'no-such-trace': {:?}",
+            status.apply_results_mismatch_peers
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_prepared_rehydrate_analyze_compaction_and_restricted_roles_never_halt_followers() {
+    use trajectdb::codec::base64;
+    use trajectdb::{ChatMessage, Span, SpanId, SpanKind, TraceId};
+
+    let dir = make_temp_dir("prepared_rehydrate_ac_restricted");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+    let admin_key = "tdb_compaction_admin_key_001";
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let mut db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())));
+        db_cfg.api_keys = vec![admin_key.to_string()];
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+        node.add_shard(0, peers, Arc::clone(&db), None)
+            .expect("add shard");
+        dbs.push(db);
+    }
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+    let adopt_deadline = Instant::now() + Duration::from_secs(10);
+    while nodes
+        .iter()
+        .any(|n| n.shard_status(0).unwrap().apply_level < APPLY_LEVEL_MAX)
+    {
+        assert!(Instant::now() < adopt_deadline, "apply level 3 adoption timed out");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let propose_http = |path: &str, body_bytes: &[u8], token: &str| {
+        leader_group.propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64::base64_encode(body_bytes),
+                headers: BTreeMap::new(),
+                auth_token: Some(token.into()),
+                principal: None,
+            },
+            None,
+        )
+    };
+    let propose_sql = |sql: &str, token: &str| {
+        let sql_body = JsonValue::Object(BTreeMap::from([(
+            "query".to_string(),
+            JsonValue::String(sql.to_string()),
+        )]))
+        .to_canonical_string();
+        propose_http("/api/v1/query", sql_body.as_bytes(), token)
+    };
+    let wait_all_applied = |target_idx: u64| {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while nodes
+            .iter()
+            .any(|n| n.shard_status(0).unwrap().last_applied < target_idx)
+        {
+            assert!(Instant::now() < dl, "replicas did not apply index {target_idx}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Setup: ingest a tenant_b trace, create restricted roles (`tenant_a_role` with RLS on spans
+    // and `no_spans_role` with no span privileges), and prepare unknown-trace statements.
+    let tenant_b_tid = TraceId::new_random();
+    let mut tenant_b_span = Span {
+        trace_id: tenant_b_tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        start_ns: 1_000,
+        end_ns: 2_000,
+        step_index: 1,
+        input_messages: vec![ChatMessage::new("user", "tenant b private prompt")],
+        ..Span::default()
+    };
+    tenant_b_span
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("tenant_b".into()));
+    let (ing_idx, ing_term, _) = propose_http(
+        "/api/v1/spans",
+        tenant_b_span.to_json().to_canonical_string().as_bytes(),
+        admin_key,
+    )
+    .unwrap()
+    .unwrap();
+    leader_group
+        .wait_for_commit(ing_idx, ing_term, 1, Duration::from_secs(5))
+        .unwrap();
+
+    let mut last_setup_idx = ing_idx;
+    for stmt in [
+        "PREPARE p_rehyd AS REHYDRATE TRAJECTORY '00000000000000000000000000000099' FULL_LOSSLESS",
+        "PREPARE p_ac AS ANALYZE COMPACTION '00000000000000000000000000000099'",
+    ] {
+        let (idx, term, _) = propose_sql(stmt, admin_key).unwrap().unwrap();
+        leader_group
+            .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+            .unwrap();
+        last_setup_idx = idx;
+    }
+    wait_all_applied(last_setup_idx);
+
+    // Configure three restricted roles identically across all 3 servers:
+    //  1. `tenant_a_role`: RLS-scoped to tenant_a (`can_write = true`, all tables)
+    //  2. `no_spans_role`: table-restricted (`memories` only, no `spans` access)
+    //  3. `viewer_role`: read-only (`can_write = false`, `spans` only)
+    let mut role_keys: BTreeMap<&str, String> = BTreeMap::new();
+    role_keys.insert("tenant_a_role", "key-tenant-a-role".to_string());
+    role_keys.insert("no_spans_role", "key-no-spans-role".to_string());
+    role_keys.insert("viewer_role", "key-viewer-role".to_string());
+    for db in &dbs {
+        db.create_role(trajectdb::RoleDef {
+            role_name: "tenant_a_role".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: std::collections::HashSet::from(["*".into()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.set_role_api_key("tenant_a_role", Some("key-tenant-a-role"))
+            .unwrap();
+        db.create_policy(trajectdb::RlsPolicy {
+            policy_name: "pol_tenant_a".into(),
+            table_name: "*".into(),
+            role_name: "tenant_a_role".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        db.create_role(trajectdb::RoleDef {
+            role_name: "no_spans_role".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: std::collections::HashSet::from(["memories".into()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.set_role_api_key("no_spans_role", Some("key-no-spans-role"))
+            .unwrap();
+
+        db.create_role(trajectdb::RoleDef {
+            role_name: "viewer_role".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: std::collections::HashSet::from(["spans".into()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.set_role_api_key("viewer_role", Some("key-viewer-role"))
+            .unwrap();
+        db.create_policy(trajectdb::RlsPolicy {
+            policy_name: "pol_viewer_a".into(),
+            table_name: "spans".into(),
+            role_name: "viewer_role".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+    }
+
+    // 1. Admin pre-checks: EXECUTE p_rehyd, EXECUTE p_ac, direct ANALYZE COMPACTION, and deeply
+    //    nested (5x) EXPLAIN ANALYZE wrappers must ALL be rejected on the leader BEFORE Raft log.
+    let commit_before_rejects = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    for bad_sql in [
+        "EXECUTE p_rehyd",
+        "EXECUTE p_ac",
+        "ANALYZE COMPACTION '00000000000000000000000000000099'",
+        "EXPLAIN ANALYZE EXPLAIN ANALYZE EXPLAIN ANALYZE EXPLAIN ANALYZE EXPLAIN ANALYZE REHYDRATE TRAJECTORY '00000000000000000000000000000099' FULL_LOSSLESS",
+        "EXPLAIN ANALYZE EXPLAIN ANALYZE EXPLAIN ANALYZE EXPLAIN ANALYZE EXPLAIN ANALYZE ANALYZE COMPACTION '00000000000000000000000000000099'",
+    ] {
+        let res = propose_sql(bad_sql, admin_key);
+        assert!(
+            res.is_err(),
+            "`{bad_sql}` must be rejected on leader before Raft log, got: {res:?}"
+        );
+    }
+    assert_eq!(
+        nodes[leader_idx].shard_status(0).unwrap().commit_index,
+        commit_before_rejects,
+        "rejected prepared/nested REHYDRATE and ANALYZE COMPACTION must not advance Raft log"
+    );
+
+    // 2. Restricted roles across all 3 servers: test direct REHYDRATE, EXPLAIN ANALYZE REHYDRATE,
+    //    and ANALYZE COMPACTION against both a missing trace and another tenant's trace. Every
+    //    call must either be rejected pre-log or apply identically on all 3 replicas with ZERO
+    //    follower halts and ZERO apply_results_mismatch_peers!
+    let tb_hex = tenant_b_tid.to_hex();
+    let mut highest_idx = commit_before_rejects;
+    for (role_name, token) in &role_keys {
+        for sql in [
+            "REHYDRATE TRAJECTORY '00000000000000000000000000000099' FULL_LOSSLESS".to_string(),
+            format!("REHYDRATE TRAJECTORY '{tb_hex}' FULL_LOSSLESS"),
+            format!("REHYDRATE TRAJECTORY '{tb_hex}' FULL_LOSSLESS TENANT 'tenant_b'"),
+            format!("EXPLAIN ANALYZE REHYDRATE TRAJECTORY '{tb_hex}' FULL_LOSSLESS"),
+            "ANALYZE COMPACTION '00000000000000000000000000000099'".to_string(),
+            format!("ANALYZE COMPACTION '{tb_hex}'"),
+        ] {
+            match propose_sql(&sql, token) {
+                Ok(Ok((idx, term, _))) => {
+                    leader_group
+                        .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+                        .unwrap();
+                    highest_idx = highest_idx.max(idx);
+                }
+                Ok(Err(nl)) => panic!("unexpected NotLeader for {role_name} `{sql}`: {nl:?}"),
+                Err(DbError::NotFound(_) | DbError::PermissionDenied(_)) => {}
+                Err(other) => {
+                    panic!("unexpected error for {role_name} `{sql}`: {other:?}")
+                }
+            }
+        }
+    }
+    // Also verify direct ExecuteDdl carrying REHYDRATE TRAJECTORY 'no-such-trace' advances
+    // cleanly on all 3 replicas with matching apply-result digests (and rejects no_spans_role
+    // pre-log without halting followers).
+    let ddl_no_spans = leader_group.propose_cmd_local(
+        MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "REHYDRATE TRAJECTORY '00000000000000000000000000000099' FULL_LOSSLESS"
+                .into(),
+            caller_role: Some("no_spans_role".into()),
+        },
+        None,
+    );
+    assert!(
+        matches!(ddl_no_spans, Err(DbError::PermissionDenied(_))),
+        "no_spans_role ExecuteDdl REHYDRATE must be rejected pre-log, got: {ddl_no_spans:?}"
+    );
+    let (ddl_idx, ddl_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: "REHYDRATE TRAJECTORY '00000000000000000000000000000099' FULL_LOSSLESS"
+                    .into(),
+                caller_role: Some("tenant_a_role".into()),
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    // Caller receives the deterministic NotFound error while all replicas advance cleanly.
+    let ddl_wait = leader_group.wait_for_commit(ddl_idx, ddl_term, 1, Duration::from_secs(5));
+    assert!(
+        matches!(ddl_wait, Err(DbError::NotFound(_))),
+        "ExecuteDdl REHYDRATE missing trace should return NotFound, got: {ddl_wait:?}"
+    );
+    highest_idx = highest_idx.max(ddl_idx);
+
+    wait_all_applied(highest_idx);
+    std::thread::sleep(Duration::from_millis(250));
+
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            !db.is_multi_raft_apply_halted(),
+            "replica {i} halted after restricted-role REHYDRATE / ANALYZE COMPACTION"
+        );
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        let status = node.shard_status(0).unwrap();
+        assert!(
+            status.apply_results_mismatch_peers.is_empty(),
+            "replica {i} reported apply_results_mismatch_peers: {:?}",
+            status.apply_results_mismatch_peers
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_single_shard_coordinator_analyze_compaction_and_rehydrate_never_write_raft_log() {
+    use std::io::{Read, Write};
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::server::http::spawn_server;
+
+    let dir = make_temp_dir("coord_analyze_rehydrate_no_raft");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+    let mut dbs = Vec::new();
+    let mut http_addrs = Vec::new();
+    let mut _servers = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())))).unwrap(),
+        );
+        node.add_shard(0, peers, Arc::clone(&db), None).unwrap();
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).expect("spawn http");
+        http_addrs.push(format!("http://{}", srv.addr));
+        _servers.push(srv);
+        dbs.push(db);
+    }
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+    let mut router_map = HashMap::new();
+    router_map.insert(
+        0u32,
+        nodes
+            .iter()
+            .zip(http_addrs.iter())
+            .map(|(n, addr)| ShardReplicaEndpoint {
+                node_id: n.node_id(),
+                shard_id: 0,
+                raft_addr: n.addr().to_string(),
+                http_addr: addr.clone(),
+            })
+            .collect(),
+    );
+    let router = Arc::new(ShardLeaderRouter::with_replicas(
+        router_map,
+        None,
+        "localhost",
+    ));
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, http_addrs.clone());
+    let ccfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router);
+    let coord = spawn_coordinator_with_config(ring, ccfg).expect("spawn coordinator");
+
+    let post_sql = |sql: &str| -> (u16, String) {
+        let mut stream = std::net::TcpStream::connect(&coord.addr).expect("connect coord");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let body = JsonValue::Object(BTreeMap::from([(
+            "query".to_string(),
+            JsonValue::String(sql.to_string()),
+        )]))
+        .to_canonical_string();
+        let req = format!(
+            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            coord.addr,
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let status = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_part = resp
+            .split_once("\r\n\r\n")
+            .or_else(|| resp.split_once("\n\n"))
+            .map(|(_, b)| b)
+            .unwrap_or("");
+        (status, body_part.to_string())
+    };
+
+    let adopt_deadline = Instant::now() + Duration::from_secs(10);
+    while nodes
+        .iter()
+        .any(|n| n.shard_status(0).unwrap().apply_level < APPLY_LEVEL_MAX)
+    {
+        assert!(Instant::now() < adopt_deadline);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let commit_before = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+
+    let (st_analyze, body_analyze) =
+        post_sql("ANALYZE COMPACTION '00000000000000000000000000000077'");
+    assert!(
+        (st_analyze == 400 || st_analyze == 404)
+            && body_analyze.to_ascii_lowercase().contains("not found"),
+        "ANALYZE COMPACTION of unknown trace must return a read NotFound error, got {st_analyze} {body_analyze}"
+    );
+    let (st_rehyd, body_rehyd) =
+        post_sql("REHYDRATE TRAJECTORY '00000000000000000000000000000077' FULL_LOSSLESS");
+    assert!(
+        (st_rehyd == 400 || st_rehyd == 404)
+            && body_rehyd.to_ascii_lowercase().contains("not found"),
+        "REHYDRATE TRAJECTORY of unknown trace must return a read NotFound error, got {st_rehyd} {body_rehyd}"
+    );
+
+    std::thread::sleep(Duration::from_millis(120));
+    let commit_after = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    assert_eq!(
+        commit_after, commit_before,
+        "ANALYZE COMPACTION and REHYDRATE TRAJECTORY must never enter the Raft write log on a single-shard cluster"
+    );
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            !db.is_multi_raft_apply_halted(),
+            "replica {i} must not halt after ANALYZE COMPACTION / REHYDRATE TRAJECTORY"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
