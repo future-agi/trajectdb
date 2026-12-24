@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — ATQL(Agent Trajectory Query Language) 기반 단일 바이너리 Rust 데이터베이스" width="100%" />
-
-<br/>
+# TrajectDB
 
 [English](../README.md) · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md) · **한국어** · [Español](./README.es.md) · [Français](./README.fr.md) · [Deutsch](./README.de.md) · [Português](./README.pt-BR.md) · [हिन्दी](./README.hi.md)
 
@@ -182,16 +180,12 @@ trajectdb verify-backup --backup "$work/backup"
 <a id="benchmarks"></a>
 ## 벤치마크
 
-<div align="center">
-<img src="../docs/assets/benchmark-comparison.png" alt="스토리지 사용량, 지연 시간, 클라우드 비용 전반의 TrajectDB 벤치마크 비교" width="100%" />
-</div>
-
 ### 단일 노드 ARM64 스위트 요약 (`c4a-standard-16`, `query_cache = OFF`)
 
 | 벤치마크 | 규모 | TrajectDB 결과 | 비교 대상 및 비고 |
 | :--- | ---: | :--- | :--- |
 | **[SearchBench 1B](../benchmarks/searchbench/gcp_1b_gcs_v3_c4a_standard_16.json)** ([스코어카드](../benchmarks/searchbench/SCORECARD_1B_GCP_V3_FINAL.md)) | `1B` 로그 | **`68.24 ms` 콜드 / `40.34 ms` 핫** 기하평균 (공통 `57`개 쿼리) | 콜드 수치에서 메타데이터 마운트 중앙값 `344.3 ms` 제외; 공개 AWS Datadog BYOC `515.2 ms` / `344.4 ms`; `NO_ORACLE` |
-| **[ClickBench 100M](../benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` 행 | **`4.206 s` 핫** · `43.43 s` 콜드 합계 | 동일 VM DuckDB 2.0.1 대비 핫 `34 / 43`, 콜드 `36 / 43` 쿼리 우위 (`parity UNVERIFIED`) |
+| **[ClickBench 100M](../benchmarks/clickbench/gcp_100m_c4a_standard_16.json)** | `100M` 행 | **`4.206 s` 핫** · `43.43 s` 콜드 합계 | 동일 VM DuckDB 2.0.1 대비 핫 `34 / 43`, 콜드 `36 / 43` 쿼리 우위 (`parity UNVERIFIED`); 벤치마크 정규식에 키잉된 URL 호스트 고속 경로 빌드의 Q28 포함 — 아래의 `43 / 43` PASS `n2d-standard-32` 행(`6,063.107 ms` 핫) 참고 |
 | **[JSONBench 100M](../benchmarks/jsonbench/gcp_100m_c4a_standard_16.json)** | `100M` JSON 문서 | **`0.716 s` 핫** · **`5.25 s` 콜드** 합계 | 동일 VM DuckDB 2.0.1의 두 구성 모두 대비 핫·콜드 `5 / 5` 전 쿼리 우위 |
 | **[TPC-H SF10 (파생)](../benchmarks/tpch/runs/2026-12-15-c4a/README.md)** | `86.6M` 행 (`22Q`) | **`~0.80 s` 핫** · **`~15.65 s` 콜드** · `2.01 GiB` | 동일 VM DuckDB 2.0.1 대비 핫 `21 / 22`, 콜드 `21 / 22` 우위 (3회 반복, `22`개 모두 결과 일치); 공정 프로토콜 기준 핫 `16 / 22`, 콜드 `22`개 중 `7`~`8`개 우위; 공식 TPC-H 결과와 직접 비교 불가 ([차이점](../docs/benchmarks/tpch.md#deviations)) |
 | **[VectorDBBench Cohere 1M](../benchmarks/ann/SCORECARD_COHERE_1M_GCP.md)** | `1,000,000 × 768d` | **`9,738 QPS @ 0.958 Recall@10`** | 임베디드 `.tivf` 인덱스 처리량 (TrajectDB 단독 측정; SQL 경로 미사용) |

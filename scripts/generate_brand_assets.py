@@ -132,38 +132,45 @@ class Fonts:
     def _resolve(self, family: str) -> list[tuple[str, int]]:
         if family == "display_light":
             return self._r16_candidates("Inter-Light-Display.ttf") + [
+                ("/usr/share/fonts/opentype/inter/InterDisplay-Light.otf", 0),
                 ("/System/Library/Fonts/HelveticaNeue.ttc", 4),
                 ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
             ]
         if family == "sans_light":
             return self._r16_candidates("Inter-Light-Text.ttf") + [
+                ("/usr/share/fonts/opentype/inter/Inter-Light.otf", 0),
                 ("/System/Library/Fonts/HelveticaNeue.ttc", 4),
                 ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
             ]
         if family == "sans_reg":
             return self._r16_candidates("Inter-Regular-Text.ttf") + self._r16_candidates("Inter-Regular.ttf") + [
+                ("/usr/share/fonts/opentype/inter/Inter-Regular.otf", 0),
                 ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
                 ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
             ]
         if family == "sans_med":
             return self._r16_candidates("Inter-Medium-Text.ttf") + [
+                ("/usr/share/fonts/opentype/inter/Inter-Medium.otf", 0),
                 ("/System/Library/Fonts/HelveticaNeue.ttc", 10),
                 ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
             ]
         if family == "sans_semi":
             return self._r16_candidates("Inter-SemiBold.ttf") + [
+                ("/usr/share/fonts/opentype/inter/Inter-SemiBold.otf", 0),
                 ("/System/Library/Fonts/HelveticaNeue.ttc", 1),
                 ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
             ]
         if family == "mono_med":
-            return [
+            return self._r16_candidates("JetBrainsMono-Medium.ttf") + [
+                ("/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Medium.ttf", 0),
                 ("/Library/Fonts/JetbrainsMono Nerd Font/JetBrainsMonoNerdFontMono-Medium.ttf", 0),
                 ("/Library/Fonts/JetbrainsMono Nerd Font/JetBrainsMonoNerdFontMono-Regular.ttf", 0),
                 ("/System/Library/Fonts/Menlo.ttc", 1),
                 ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", 0),
             ]
         # Default: mono_reg (JetBrains Mono 400)
-        return [
+        return self._r16_candidates("JetBrainsMono-Regular.ttf") + [
+            ("/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf", 0),
             ("/Library/Fonts/JetbrainsMono Nerd Font/JetBrainsMonoNerdFontMono-Regular.ttf", 0),
             ("/System/Library/Fonts/SFNSMono.ttf", 0),
             ("/System/Library/Fonts/Menlo.ttc", 0),
