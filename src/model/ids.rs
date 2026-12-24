@@ -37,29 +37,12 @@ pub const ATTR_PARTIAL_MASK: &str = "__trajectdb_partial_mask";
 /// preserved across trusted internal replication/rebalance/shard export-import hops, and hidden
 /// from public JSON.
 pub const ATTR_WAN_TENANT_PROVENANCE: &str = "__trajectdb_wan_tenant";
-/// Server-stamped internal attribute key on trace-linked auxiliary records (`voice_sessions`,
-/// `voice_turns`, `media_tracks`, `media_assets`, `computer_actions`, `sensor_frames`) storing
-/// a JSON object of server-verified row-level security column values. Clients can never supply
-/// or override this key; it is stripped on client ingest and hidden from public SQL output.
-pub const ATTR_LINKED_RLS_STAMP: &str = "__trajectdb_rls_stamp";
+pub use crate::codec::json::{ATTR_LINKED_RLS_STAMP, strip_internal_rls_stamp_from_json};
 
 /// Internal SQL row-map key carrying a record's dedicated server-stamped RLS policy map
 /// (`rls_stamp`) during query evaluation. Populated strictly from the record's top-level
 /// `rls_stamp` field (never from `attributes`) and stripped before SQL projection.
 pub const ROW_INTERNAL_RLS_STAMP: &str = "__tdb_rls_stamp";
-
-/// Remove the internal server-stamped RLS metadata key from a serialized record's `attributes`
-/// object before returning JSON to HTTP, timeline, CDC, or export callers.
-pub fn strip_internal_rls_stamp_from_json(
-    mut val: crate::codec::json::JsonValue,
-) -> crate::codec::json::JsonValue {
-    if let crate::codec::json::JsonValue::Object(ref mut map) = val
-        && let Some(crate::codec::json::JsonValue::Object(attrs)) = map.get_mut("attributes")
-    {
-        attrs.remove(ATTR_LINKED_RLS_STAMP);
-    }
-    val
-}
 
 /// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs,
 /// server-stamped RLS tenant scope, partial span presence/clear mask, or WAN tenant provenance

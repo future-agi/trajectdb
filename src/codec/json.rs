@@ -32,6 +32,23 @@ pub fn format_f64_shortest(f: f64) -> String {
     f.to_string()
 }
 
+/// Server-stamped internal attribute key on trace-linked auxiliary records (`voice_sessions`,
+/// `voice_turns`, `media_tracks`, `media_assets`, `computer_actions`, `sensor_frames`) storing
+/// a JSON object of server-verified row-level security column values. Clients can never supply
+/// or override this key; it is stripped on client ingest and hidden from public SQL/JSON output.
+pub const ATTR_LINKED_RLS_STAMP: &str = "__trajectdb_rls_stamp";
+
+/// Remove the internal server-stamped RLS metadata key from a serialized record's `attributes`
+/// object before returning JSON to HTTP, timeline, CDC, edge, or export callers.
+pub fn strip_internal_rls_stamp_from_json(mut val: JsonValue) -> JsonValue {
+    if let JsonValue::Object(ref mut map) = val
+        && let Some(JsonValue::Object(attrs)) = map.get_mut("attributes")
+    {
+        attrs.remove(ATTR_LINKED_RLS_STAMP);
+    }
+    val
+}
+
 /// Internal sentinel object key used by [`JsonValue::to_internal_string`] and [`parse_internal`]
 /// to round-trip IEEE-754 non-finite `f64` bit patterns (`+inf`, `-inf`, quiet/signaling `NaN`
 /// with exact payloads) losslessly inside valid RFC-8259 JSON frames (WAL, `.ctseg`, `.tseg`).

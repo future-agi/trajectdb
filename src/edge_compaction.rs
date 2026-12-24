@@ -1357,7 +1357,7 @@ impl EdgeRehydratedTrajectory {
         crate::edge::j_str(&mut m, "mode", &mode_str);
         let mut turns_arr = Vec::with_capacity(self.turns.len());
         for t in &self.turns {
-            turns_arr.push(crate::model::ids::strip_internal_rls_stamp_from_json(t.to_json()));
+            turns_arr.push(crate::codec::json::strip_internal_rls_stamp_from_json(t.to_json()));
         }
         crate::edge::j_set(&mut m, "turns", JsonValue::Array(turns_arr));
         let mut b_arr = Vec::with_capacity(self.compaction_boundaries.len());
