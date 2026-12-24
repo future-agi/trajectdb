@@ -2418,6 +2418,17 @@ fn infer_expr_ch_type_depth(
             | "HASALLTOKENS" | "HASANYTOKENS" | "MATCHPHRASE" | "MATCHPROXIMITY" => {
                 Some("Bool".into())
             }
+            "HASCASEINSENSITIVE"
+            | "HASANYCASEINSENSITIVE"
+            | "HASALLCASEINSENSITIVE"
+            | "HASALLTOKENSCASEINSENSITIVE"
+            | "HASANYTOKENSCASEINSENSITIVE" => {
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() {
+                    Some("Bool".into())
+                } else {
+                    None
+                }
+            }
             "HASTOKEN" => {
                 if crate::cluster::apply_level::hastoken_legacy_for_current_thread() {
                     Some("Bool".into())
@@ -23246,6 +23257,27 @@ fn extract_ct_literal_str_list(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
+fn extract_ct_literal_str_list_exact(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Function { name, args } if name == "ARRAY" => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                let JsonValue::String(s) = extract_ct_literal_json(a)? else {
+                    return None;
+                };
+                out.push(s);
+            }
+            Some(out)
+        }
+        _ => {
+            let JsonValue::String(s) = extract_ct_literal_json(expr)? else {
+                return None;
+            };
+            Some(crate::storage::custom_tables::byte_tokenize_exact(&s))
+        }
+    }
+}
+
 fn unwrap_lower_col_expr(expr: &Expr) -> Option<&Expr> {
     if let Expr::Function { name, args } = expr
         && matches!(name.as_str(), "LOWER" | "LOWERUTF8")
@@ -23367,11 +23399,18 @@ fn extract_ct_text_pred(
         "HASALLTOKENS" if args.len() == 2 => {
             let (col, is_declared) =
                 resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
-            let toks = extract_ct_literal_str_list(&args[1])?;
+            let pred = if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread()
+            {
+                let toks = extract_ct_literal_str_list_exact(&args[1])?;
+                CtTextPred::AllTermsExact(toks)
+            } else {
+                let toks = extract_ct_literal_str_list(&args[1])?;
+                CtTextPred::AllTerms(toks)
+            };
             Some((
                 CtColPred::Text {
                     col,
-                    pred: CtTextPred::AllTerms(toks),
+                    pred,
                     negated,
                 },
                 is_declared,
@@ -23380,11 +23419,50 @@ fn extract_ct_text_pred(
         "HASANYTOKENS" if args.len() == 2 => {
             let (col, is_declared) =
                 resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
-            let toks = extract_ct_literal_str_list(&args[1])?;
+            let pred = if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread()
+            {
+                let toks = extract_ct_literal_str_list_exact(&args[1])?;
+                CtTextPred::AnyTermsExact(toks)
+            } else {
+                let toks = extract_ct_literal_str_list(&args[1])?;
+                CtTextPred::AnyTerms(toks)
+            };
             Some((
                 CtColPred::Text {
                     col,
-                    pred: CtTextPred::AnyTerms(toks),
+                    pred,
+                    negated,
+                },
+                is_declared,
+            ))
+        }
+        "HASALLTOKENSCASEINSENSITIVE"
+            if args.len() == 2
+                && crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+        {
+            let (col, is_declared) =
+                resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
+            let toks = extract_ct_literal_str_list_exact(&args[1])?;
+            Some((
+                CtColPred::Text {
+                    col,
+                    pred: CtTextPred::AllTermsAsciiCi(toks),
+                    negated,
+                },
+                is_declared,
+            ))
+        }
+        "HASANYTOKENSCASEINSENSITIVE"
+            if args.len() == 2
+                && crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+        {
+            let (col, is_declared) =
+                resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
+            let toks = extract_ct_literal_str_list_exact(&args[1])?;
+            Some((
+                CtColPred::Text {
+                    col,
+                    pred: CtTextPred::AnyTermsAsciiCi(toks),
                     negated,
                 },
                 is_declared,
@@ -26130,7 +26208,9 @@ fn inspect_expr_for_fast_path(
                     | "HASTOKEN"
                     | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
+                    | "HASALLTOKENSCASEINSENSITIVE"
                     | "HASANYTOKENS"
+                    | "HASANYTOKENSCASEINSENSITIVE"
                     | "MATCHPHRASE"
                     | "MATCHPROXIMITY"
                     | "TOKENS"
@@ -55282,13 +55362,21 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 }
                 let text = format_cell(&av);
-                let toks = extract_eval_token_list(&bv);
-                JsonValue::Bool(
-                    crate::storage::custom_tables::ascii_alnum_has_all_tokens_bytes(
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() {
+                    let toks = extract_eval_token_list_exact(&bv);
+                    JsonValue::Bool(crate::storage::custom_tables::has_all_tokens_exact_bytes(
                         text.as_bytes(),
                         &toks,
-                    ),
-                )
+                    ))
+                } else {
+                    let toks = extract_eval_token_list(&bv);
+                    JsonValue::Bool(
+                        crate::storage::custom_tables::ascii_alnum_has_all_tokens_bytes(
+                            text.as_bytes(),
+                            &toks,
+                        ),
+                    )
+                }
             }
             "HASANYTOKENS" => {
                 if args.len() < 2 {
@@ -55300,9 +55388,57 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 }
                 let text = format_cell(&av);
-                let toks = extract_eval_token_list(&bv);
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() {
+                    let toks = extract_eval_token_list_exact(&bv);
+                    JsonValue::Bool(crate::storage::custom_tables::has_any_tokens_exact_bytes(
+                        text.as_bytes(),
+                        &toks,
+                    ))
+                } else {
+                    let toks = extract_eval_token_list(&bv);
+                    JsonValue::Bool(
+                        crate::storage::custom_tables::ascii_alnum_has_any_tokens_bytes(
+                            text.as_bytes(),
+                            &toks,
+                        ),
+                    )
+                }
+            }
+            "HASALLTOKENSCASEINSENSITIVE"
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let av = eval_expr(&args[0], row, ctx);
+                let bv = eval_expr(&args[1], row, ctx);
+                if matches!(av, JsonValue::Null) || matches!(bv, JsonValue::Null) {
+                    return JsonValue::Null;
+                }
+                let text = format_cell(&av);
+                let toks = extract_eval_token_list_exact(&bv);
                 JsonValue::Bool(
-                    crate::storage::custom_tables::ascii_alnum_has_any_tokens_bytes(
+                    crate::storage::custom_tables::has_all_tokens_case_insensitive_bytes(
+                        text.as_bytes(),
+                        &toks,
+                    ),
+                )
+            }
+            "HASANYTOKENSCASEINSENSITIVE"
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let av = eval_expr(&args[0], row, ctx);
+                let bv = eval_expr(&args[1], row, ctx);
+                if matches!(av, JsonValue::Null) || matches!(bv, JsonValue::Null) {
+                    return JsonValue::Null;
+                }
+                let text = format_cell(&av);
+                let toks = extract_eval_token_list_exact(&bv);
+                JsonValue::Bool(
+                    crate::storage::custom_tables::has_any_tokens_case_insensitive_bytes(
                         text.as_bytes(),
                         &toks,
                     ),
@@ -55485,7 +55621,10 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
                 let elem_v = eval_expr(&args[1], row, ctx);
-                if array_temporal_normalization_enabled() {
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() {
+                    let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
+                    JsonValue::Bool(json_array_contains_value_strict(&arr_v, &elem_v, kind))
+                } else if array_temporal_normalization_enabled() {
                     let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
                     JsonValue::Bool(json_array_contains_value(&arr_v, &elem_v, kind))
                 } else {
@@ -55493,26 +55632,44 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     JsonValue::Bool(json_array_contains(&arr_v, &target_s))
                 }
             }
+            "HASCASEINSENSITIVE"
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let arr_v = eval_expr(&args[0], row, ctx);
+                let elem_v = eval_expr(&args[1], row, ctx);
+                let kind = array_elem_temporal_kind(&args[0], &args[1..2], ctx);
+                JsonValue::Bool(json_array_contains_value(&arr_v, &elem_v, kind))
+            }
             "HAS_ANY" | "HASANY" => {
                 if args.len() < 2 {
                     return JsonValue::Bool(false);
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
-                if array_temporal_normalization_enabled() {
+                let strict_eq =
+                    crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread();
+                if strict_eq || array_temporal_normalization_enabled() {
                     let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                    let contains = |n: &JsonValue| {
+                        if strict_eq {
+                            json_array_contains_value_strict(&arr_v, n, kind)
+                        } else {
+                            json_array_contains_value(&arr_v, n, kind)
+                        }
+                    };
                     let hit = if args.len() == 2 {
                         let second = eval_expr(&args[1], row, ctx);
                         if let JsonValue::Array(needles) = second {
-                            needles
-                                .iter()
-                                .any(|n| json_array_contains_value(&arr_v, n, kind))
+                            needles.iter().any(contains)
                         } else {
-                            json_array_contains_value(&arr_v, &second, kind)
+                            contains(&second)
                         }
                     } else {
                         args[1..].iter().any(|a| {
                             let tv = eval_expr(a, row, ctx);
-                            json_array_contains_value(&arr_v, &tv, kind)
+                            contains(&tv)
                         })
                     };
                     JsonValue::Bool(hit)
@@ -55524,26 +55681,58 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     JsonValue::Bool(hit)
                 }
             }
+            "HASANYCASEINSENSITIVE"
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let arr_v = eval_expr(&args[0], row, ctx);
+                let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                let hit = if args.len() == 2 {
+                    let second = eval_expr(&args[1], row, ctx);
+                    if let JsonValue::Array(needles) = second {
+                        needles
+                            .iter()
+                            .any(|n| json_array_contains_value(&arr_v, n, kind))
+                    } else {
+                        json_array_contains_value(&arr_v, &second, kind)
+                    }
+                } else {
+                    args[1..].iter().any(|a| {
+                        let tv = eval_expr(a, row, ctx);
+                        json_array_contains_value(&arr_v, &tv, kind)
+                    })
+                };
+                JsonValue::Bool(hit)
+            }
             "HAS_ALL" | "HASALL" => {
                 if args.len() < 2 {
                     return JsonValue::Bool(false);
                 }
                 let arr_v = eval_expr(&args[0], row, ctx);
-                if array_temporal_normalization_enabled() {
+                let strict_eq =
+                    crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread();
+                if strict_eq || array_temporal_normalization_enabled() {
                     let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                    let contains = |n: &JsonValue| {
+                        if strict_eq {
+                            json_array_contains_value_strict(&arr_v, n, kind)
+                        } else {
+                            json_array_contains_value(&arr_v, n, kind)
+                        }
+                    };
                     let hit = if args.len() == 2 {
                         let second = eval_expr(&args[1], row, ctx);
                         if let JsonValue::Array(needles) = second {
-                            needles
-                                .iter()
-                                .all(|n| json_array_contains_value(&arr_v, n, kind))
+                            needles.iter().all(contains)
                         } else {
-                            json_array_contains_value(&arr_v, &second, kind)
+                            contains(&second)
                         }
                     } else {
                         args[1..].iter().all(|a| {
                             let tv = eval_expr(a, row, ctx);
-                            json_array_contains_value(&arr_v, &tv, kind)
+                            contains(&tv)
                         })
                     };
                     JsonValue::Bool(hit)
@@ -55554,6 +55743,31 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     });
                     JsonValue::Bool(hit)
                 }
+            }
+            "HASALLCASEINSENSITIVE"
+                if crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread() =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let arr_v = eval_expr(&args[0], row, ctx);
+                let kind = array_elem_temporal_kind(&args[0], &args[1..], ctx);
+                let hit = if args.len() == 2 {
+                    let second = eval_expr(&args[1], row, ctx);
+                    if let JsonValue::Array(needles) = second {
+                        needles
+                            .iter()
+                            .all(|n| json_array_contains_value(&arr_v, n, kind))
+                    } else {
+                        json_array_contains_value(&arr_v, &second, kind)
+                    }
+                } else {
+                    args[1..].iter().all(|a| {
+                        let tv = eval_expr(a, row, ctx);
+                        json_array_contains_value(&arr_v, &tv, kind)
+                    })
+                };
+                JsonValue::Bool(hit)
             }
             "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" => {
                 let Some(arg) = args.first() else {
@@ -59994,6 +60208,17 @@ fn is_level2_pg_or_ch_scalar_function(name: &str) -> bool {
     )
 }
 
+fn is_level3_array_or_multi_token_ci_function(name: &str) -> bool {
+    matches!(
+        name,
+        "HASCASEINSENSITIVE"
+            | "HASANYCASEINSENSITIVE"
+            | "HASALLCASEINSENSITIVE"
+            | "HASALLTOKENSCASEINSENSITIVE"
+            | "HASANYTOKENSCASEINSENSITIVE"
+    )
+}
+
 fn is_known_scalar_function(name: &str) -> bool {
     if crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
         && is_level2_pg_or_ch_scalar_function(name)
@@ -60002,6 +60227,11 @@ fn is_known_scalar_function(name: &str) -> bool {
     }
     if name == "HASTOKENCASEINSENSITIVE"
         && crate::cluster::apply_level::hastoken_legacy_for_current_thread()
+    {
+        return false;
+    }
+    if is_level3_array_or_multi_token_ci_function(name)
+        && !crate::cluster::apply_level::strict_array_and_multi_token_for_current_thread()
     {
         return false;
     }
@@ -60273,11 +60503,14 @@ fn is_known_scalar_function(name: &str) -> bool {
             | "REGEXP_LIKE"
             | "MATCH"
             | "HAS"
+            | "HASCASEINSENSITIVE"
             | "ARRAY_CONTAINS"
             | "HAS_ANY"
             | "HASANY"
+            | "HASANYCASEINSENSITIVE"
             | "HAS_ALL"
             | "HASALL"
+            | "HASALLCASEINSENSITIVE"
             | "ANY_ATTR_CONTAINS"
             | "SEARCH_ALL_ATTRS"
             | "SEARCH_TEXT"
@@ -60287,7 +60520,9 @@ fn is_known_scalar_function(name: &str) -> bool {
             | "HASTOKEN"
             | "HASTOKENCASEINSENSITIVE"
             | "HASALLTOKENS"
+            | "HASALLTOKENSCASEINSENSITIVE"
             | "HASANYTOKENS"
+            | "HASANYTOKENSCASEINSENSITIVE"
             | "MATCHPHRASE"
             | "MATCHPROXIMITY"
             | "TOKENS"
@@ -64211,6 +64446,78 @@ fn array_elem_equals_has(
     format_cell(item).to_lowercase() == target_low
 }
 
+fn array_elem_equals_exact(
+    item: &JsonValue,
+    target: &JsonValue,
+    kind: ArrayTemporalKind,
+) -> bool {
+    if let Some(eq) = temporal_values_equal(item, target, kind) {
+        return eq;
+    }
+    match (item, target) {
+        (JsonValue::Null, JsonValue::Null) => true,
+        (JsonValue::Bool(a), JsonValue::Bool(b)) => a == b,
+        (JsonValue::String(a), JsonValue::String(b)) => a == b,
+        (JsonValue::Int(a), JsonValue::Int(b)) => a == b,
+        (JsonValue::UInt(a), JsonValue::UInt(b)) => a == b,
+        (JsonValue::Int(a), JsonValue::UInt(b)) => *a >= 0 && (*a as u64) == *b,
+        (JsonValue::UInt(a), JsonValue::Int(b)) => *b >= 0 && *a == (*b as u64),
+        (JsonValue::Float(a), JsonValue::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+        (JsonValue::Int(a), JsonValue::Float(b)) | (JsonValue::Float(b), JsonValue::Int(a)) => {
+            b.is_finite()
+                && b.fract() == 0.0
+                && *b >= (i64::MIN as f64)
+                && *b < 9_223_372_036_854_775_808.0
+                && (*b as i64) == *a
+        }
+        (JsonValue::UInt(a), JsonValue::Float(b)) | (JsonValue::Float(b), JsonValue::UInt(a)) => {
+            b.is_finite()
+                && b.fract() == 0.0
+                && *b >= 0.0
+                && *b < 18_446_744_073_709_551_616.0
+                && (*b as u64) == *a
+        }
+        (JsonValue::Array(a), JsonValue::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| array_elem_equals_exact(x, y, ArrayTemporalKind::None))
+        }
+        (JsonValue::Object(a), JsonValue::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(k, v)| {
+                    b.get(k)
+                        .is_some_and(|bv| array_elem_equals_exact(v, bv, ArrayTemporalKind::None))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn json_array_contains_value_strict(
+    arr_v: &JsonValue,
+    target: &JsonValue,
+    kind: ArrayTemporalKind,
+) -> bool {
+    match arr_v {
+        JsonValue::Array(items) => items
+            .iter()
+            .any(|it| array_elem_equals_exact(it, target, kind)),
+        JsonValue::String(s) => {
+            if let Ok(JsonValue::Array(items)) = crate::codec::json::parse(s) {
+                return items
+                    .iter()
+                    .any(|it| array_elem_equals_exact(it, target, kind));
+            }
+            s.split(',').any(|p| {
+                let cleaned = p.trim().trim_matches('"');
+                array_elem_equals_exact(&JsonValue::String(cleaned.to_string()), target, kind)
+            })
+        }
+        _ => false,
+    }
+}
+
 fn json_array_contains_value(
     arr_v: &JsonValue,
     target: &JsonValue,
@@ -66663,7 +66970,9 @@ fn infer_sort_expr_type_with_aliases(
                 | "SIMPLEJSONEXTRACTSTRING" | "JSONTYPE" | "TOTYPENAME" | "TODATE"
                 | "TODATE32" | "TODAY" | "YESTERDAY" | "ARRAY" | "TOKENS" | "MAP" | "TUPLE"
                 | "ISNULL" | "ISNOTNULL" | "NOTEMPTY" | "ISNOTEMPTY" | "MAPCONTAINS" | "HAS"
-                | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY" | "HAS_ALL" | "HASALL" | "CONTAINS"
+                | "HASCASEINSENSITIVE" | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY"
+                | "HASANYCASEINSENSITIVE" | "HAS_ALL" | "HASALL" | "HASALLCASEINSENSITIVE"
+                | "HASALLTOKENSCASEINSENSITIVE" | "HASANYTOKENSCASEINSENSITIVE" | "CONTAINS"
                 | "STARTS_WITH" | "STARTSWITH" | "ENDS_WITH" | "ENDSWITH" | "MATCH"
                 | "REGEXP_LIKE" | "LIKE" | "ILIKE" | "NOTLIKE" | "NOTILIKE" | "EQUALS"
                 | "NOTEQUALS" | "JSONHAS" | "SIMPLEJSONHAS" | "JSONEXTRACTBOOL"
@@ -77641,6 +77950,20 @@ fn extract_eval_token_list(v: &JsonValue) -> Vec<Vec<u8>> {
             .map(|it| format_cell(it).to_lowercase().into_bytes())
             .collect(),
         JsonValue::String(s) => crate::storage::custom_tables::ascii_alnum_tokenize_lower(s)
+            .into_iter()
+            .map(String::into_bytes)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_eval_token_list_exact(v: &JsonValue) -> Vec<Vec<u8>> {
+    match v {
+        JsonValue::Array(items) => items
+            .iter()
+            .map(|it| format_cell(it).into_bytes())
+            .collect(),
+        JsonValue::String(s) => crate::storage::custom_tables::byte_tokenize_exact(s)
             .into_iter()
             .map(String::into_bytes)
             .collect(),
@@ -114754,7 +115077,9 @@ fn collect_entity_expr_info(
                     | "HASTOKEN"
                     | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
+                    | "HASALLTOKENSCASEINSENSITIVE"
                     | "HASANYTOKENS"
+                    | "HASANYTOKENSCASEINSENSITIVE"
                     | "MATCHPHRASE"
                     | "MATCHPROXIMITY"
                     | "TOKENS"
@@ -116996,7 +117321,9 @@ fn expr_needs_payload_hydration_inner(expr: &Expr, legacy: bool) -> bool {
                     | "HASTOKEN"
                     | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
+                    | "HASALLTOKENSCASEINSENSITIVE"
                     | "HASANYTOKENS"
+                    | "HASANYTOKENSCASEINSENSITIVE"
                     | "MATCHPHRASE"
                     | "MATCHPROXIMITY"
                     | "TOKENS"

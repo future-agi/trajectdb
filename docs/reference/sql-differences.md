@@ -23,7 +23,7 @@ The row contains the text `dummy`, the number zero and `NULL`. A misspelled colu
 | Integer overflow | Signed 64-bit addition, subtraction, multiplication and negation wrap. | Check bounds before arithmetic. |
 | `stddev`, `var`, `variance` | Population denominator. PostgreSQL's `stddev` and `variance` use the sample denominator. | Choose `stddevSamp` or `varSamp` explicitly. |
 | Ordered percentiles | `PERCENTILE_DISC` selects an observation. `PERCENTILE_CONT` interpolates. | Check the [rank and state rules](../sql/functions-aggregate.md) before substituting `quantileExact`. |
-| `has`, `hasAny`, `hasAll` | Compare lowercased text. The last two take separate search arguments. | Pass scalar arguments and test mixed types. |
+| `has`, `hasAny`, `hasAll` | Compare elements with exact case and type (matching `indexOf` and `countEqual`). `hasAny` and `hasAll` accept either an array or separate scalar search arguments. | Use `hasCaseInsensitive`, `hasAnyCaseInsensitive`, or `hasAllCaseInsensitive` when case-insensitive matching is intended. |
 | `cityHash64` | Computes a truncated, framed BLAKE3 digest. | Preserve existing ClickHouse hash columns if bucket assignment matters. |
 | `JSONExtract` | Missing paths can return `NULL`, including a requested `String`. Typed helper defaults differ. | Use `JSONHas` to separate absence from explicit defaults and `coalesce` to choose a fallback. |
 | Regex `.` | In `match`, `extract`, `extractAll`, `countMatches` and the other regex functions, `.` matches any character except `\n`. ClickHouse lets `.` match `\n` in these functions. | Add `\n` as an explicit alternative to `.` where a match must cross a line break. |

@@ -451,3 +451,179 @@ fn test_ttl_delete_where_hastoken_is_case_sensitive() {
         "OPTIMIZE TABLE FINAL with TTL DELETE WHERE NOT hasToken(Body, 'ERROR') must keep only exact-case 'ERROR x'"
     );
 }
+
+#[test]
+fn has_hasany_hasall_and_multi_tokens_are_case_and_type_exact() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let tmp = make_temp_dir("has_exact_and_tokens");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).expect("open db");
+
+    db.query("CREATE TABLE docs (id UInt64, groups Array(String)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO docs VALUES (1, ['AB1']), (2, ['ab1'])")
+        .unwrap();
+
+    // Positive controls: exact match and indexOf/countEqual agree.
+    let ctrl = db
+        .query("SELECT id, indexOf(groups, 'ab1'), countEqual(groups, 'ab1') FROM docs ORDER BY id")
+        .unwrap();
+    assert_eq!(
+        ctrl.rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Int(0), JsonValue::Int(0)],
+            vec![JsonValue::Int(2), JsonValue::Int(1), JsonValue::Int(1)],
+        ]
+    );
+    assert_eq!(
+        db.query("SELECT has(['AB1'], 'AB1')").unwrap().rows[0][0],
+        JsonValue::Bool(true)
+    );
+
+    // has / hasAny / hasAll must be case-sensitive and match only row 2 ('ab1').
+    for sql in [
+        "SELECT id FROM docs WHERE has(groups, 'ab1') ORDER BY id",
+        "SELECT id FROM docs WHERE hasAny(groups, ['ab1']) ORDER BY id",
+        "SELECT id FROM docs WHERE hasAny(groups, 'ab1') ORDER BY id",
+        "SELECT id FROM docs WHERE hasAll(groups, ['ab1']) ORDER BY id",
+        "SELECT id FROM docs WHERE hasAll(groups, 'ab1') ORDER BY id",
+    ] {
+        let rows = db.query(sql).unwrap().rows;
+        assert_eq!(
+            rows,
+            vec![vec![JsonValue::Int(2)]],
+            "case-exact array membership failed for: {sql}"
+        );
+    }
+
+    // Explicit *CaseInsensitive variants match both rows.
+    for sql in [
+        "SELECT id FROM docs WHERE hasCaseInsensitive(groups, 'ab1') ORDER BY id",
+        "SELECT id FROM docs WHERE hasAnyCaseInsensitive(groups, ['ab1']) ORDER BY id",
+        "SELECT id FROM docs WHERE hasAllCaseInsensitive(groups, 'ab1') ORDER BY id",
+    ] {
+        let rows = db.query(sql).unwrap().rows;
+        assert_eq!(
+            rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+            "case-insensitive array membership failed for: {sql}"
+        );
+    }
+
+    // Type-exact checks: string '1' != int 1, string 'null' != NULL, while [NULL] contains NULL.
+    let type_check = db
+        .query("SELECT has(['1'], 1), has(['null'], NULL), has([NULL], NULL)")
+        .unwrap();
+    assert_eq!(
+        type_check.rows[0],
+        vec![
+            JsonValue::Bool(false),
+            JsonValue::Bool(false),
+            JsonValue::Bool(true),
+        ],
+        "has() must not conflate strings with numbers or NULL"
+    );
+
+    // Rolling-upgrade parity: apply level 2 preserves legacy case-folded has() and multi-tokens.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let l2_rows = db
+            .query("SELECT id FROM docs WHERE has(groups, 'ab1') ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l2_rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+        );
+        let l2_tok = db
+            .query("SELECT hasAnyTokens('Error x', ['error']), hasAllTokens('Error x', ['error'])")
+            .unwrap();
+        assert_eq!(
+            l2_tok.rows[0],
+            vec![JsonValue::Bool(true), JsonValue::Bool(true)]
+        );
+    }
+
+    // DELETE WHERE has(groups, 'ab1') must remove only row 2 and keep row 1 ('AB1').
+    db.query("DELETE FROM docs WHERE has(groups, 'ab1')").unwrap();
+    let remaining = db.query("SELECT id FROM docs ORDER BY id").unwrap().rows;
+    assert_eq!(
+        remaining,
+        vec![vec![JsonValue::Int(1)]],
+        "DELETE WHERE has(groups, 'ab1') must preserve row 1 ('AB1')"
+    );
+
+    // hasAnyTokens / hasAllTokens match hasToken case-sensitivity; *CaseInsensitive matches ASCII-CI.
+    let tok_check = db
+        .query(
+            "SELECT hasToken('Error x', 'error'), \
+                    hasAnyTokens('Error x', ['error']), \
+                    hasAllTokens('Error x', ['error']), \
+                    hasAnyTokens('Error x', ['Error']), \
+                    hasAllTokens('Error x', ['Error', 'x']), \
+                    hasAnyTokensCaseInsensitive('Error x', ['error']), \
+                    hasAllTokensCaseInsensitive('Error x', ['error', 'X'])",
+        )
+        .unwrap();
+    assert_eq!(
+        tok_check.rows[0],
+        vec![
+            JsonValue::Bool(false),
+            JsonValue::Bool(false),
+            JsonValue::Bool(false),
+            JsonValue::Bool(true),
+            JsonValue::Bool(true),
+            JsonValue::Bool(true),
+            JsonValue::Bool(true),
+        ],
+        "hasAnyTokens/hasAllTokens and *CaseInsensitive variants must match hasToken semantics"
+    );
+
+    // Flushed custom table with .ctidx candidate pre-filter + exact residual recheck.
+    db.query(
+        "CREATE TABLE tok_logs (id Int64, Body String, INDEX idx_body Body TYPE inverted GRANULARITY 1) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO tok_logs VALUES \
+         (1, 'Error timeout in gateway'), \
+         (2, 'error timeout in gateway'), \
+         (3, 'ERROR retry ok')",
+    )
+    .unwrap();
+    db.custom_tables().flush_table("tok_logs").unwrap();
+
+    assert_eq!(
+        db.query("SELECT id FROM tok_logs WHERE hasAllTokens(Body, ['Error', 'timeout']) ORDER BY id")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(1)]]
+    );
+    assert_eq!(
+        db.query("SELECT id FROM tok_logs WHERE hasAnyTokens(Body, ['ERROR', 'Error']) ORDER BY id")
+            .unwrap()
+            .rows,
+        vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(3)]]
+    );
+    assert_eq!(
+        db.query(
+            "SELECT id FROM tok_logs WHERE hasAllTokensCaseInsensitive(Body, ['error', 'TIMEOUT']) ORDER BY id"
+        )
+        .unwrap()
+        .rows,
+        vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+    );
+    assert_eq!(
+        db.query(
+            "SELECT id FROM tok_logs WHERE hasAnyTokensCaseInsensitive(Body, ['error']) ORDER BY id"
+        )
+        .unwrap()
+        .rows,
+        vec![
+            vec![JsonValue::Int(1)],
+            vec![JsonValue::Int(2)],
+            vec![JsonValue::Int(3)],
+        ]
+    );
+}

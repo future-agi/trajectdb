@@ -264,7 +264,21 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
         2
     );
 
-    // 1. Verify Q01 Tier-0 single-term COUNT(*) via hasAllTokens hits 0 posting Range-GETs!
+    // 1. Verify Q01 Tier-0 single-term COUNT(*) via single-term matchPhrase hits 0 posting Range-GETs!
+    db.custom_tables()
+        .reset_table_ctidx_io_stats("logs_idx")
+        .unwrap();
+    assert_sql_exact_parity(
+        &db,
+        "SELECT count() FROM {T} WHERE matchPhrase(Body, 'error')",
+    );
+    let io_q01 = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
+    assert_eq!(
+        io_q01.range_gets, 0,
+        "Tier-0 pure-alpha Q01 single-term matchPhrase count_matches must execute with 0 posting Range-GETs: {io_q01:?}"
+    );
+
+    // 1a. Case-sensitive `hasAllTokens` exact-case parity with bounded candidate posting Range-GETs.
     db.custom_tables()
         .reset_table_ctidx_io_stats("logs_idx")
         .unwrap();
@@ -272,10 +286,20 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
         &db,
         "SELECT count() FROM {T} WHERE hasAllTokens(Body, ['error'])",
     );
-    let io_q01 = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
+    let io_q01_hat = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
     assert_eq!(
-        io_q01.range_gets, 0,
-        "Tier-0 pure-alpha Q01 hasAllTokens count_matches must execute with 0 posting Range-GETs: {io_q01:?}"
+        io_q01_hat.range_gets, 2,
+        "Q01 hasAllTokens must issue exactly 2 candidate posting Range-GETs (1 per indexed segment): {io_q01_hat:?}"
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM logs_idx WHERE hasAllTokens(Body, ['error'])")
+            .unwrap()
+            .rows[0][0],
+        JsonValue::Int(3)
+    );
+    assert_sql_exact_parity(
+        &db,
+        "SELECT count() FROM {T} WHERE hasAllTokens(Body, ['Error'])",
     );
 
     // 1b. Restored Q01 case-sensitive `hasToken`: exact-case parity (seg2 + mem = 3 for 'error',
@@ -389,12 +413,26 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
         .unwrap();
     assert_sql_exact_parity(
         &db,
-        "SELECT count() FROM {T} WHERE hasAllTokens(Body, ['error']) AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 08:00:00'",
+        "SELECT count() FROM {T} WHERE matchPhrase(Body, 'error') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 08:00:00'",
     );
     let io_q30_compacted = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
     assert_eq!(
         io_q30_compacted.range_gets, 0,
-        "compacted interior-window Q30 hasAllTokens must hit Tier-0 df with 0 posting Range-GETs: {io_q30_compacted:?}"
+        "compacted interior-window Q30 single-term matchPhrase must hit Tier-0 df with 0 posting Range-GETs: {io_q30_compacted:?}"
+    );
+
+    // 3a. Compacted Q30 case-sensitive `hasAllTokens`: exact-case parity with 1 candidate posting GET.
+    db.custom_tables()
+        .reset_table_ctidx_io_stats("logs_idx")
+        .unwrap();
+    assert_sql_exact_parity(
+        &db,
+        "SELECT count() FROM {T} WHERE hasAllTokens(Body, ['error']) AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 08:00:00'",
+    );
+    let io_q30_hat = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
+    assert_eq!(
+        io_q30_hat.range_gets, 1,
+        "compacted Q30 hasAllTokens must issue exactly 1 candidate posting Range-GET on 1 compacted segment: {io_q30_hat:?}"
     );
 
     // 3b. Restored compacted Q30 case-sensitive `hasToken`: exact-case parity with bounded
