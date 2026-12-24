@@ -8359,32 +8359,46 @@ impl CustomColType {
     /// so LWW dedup keys, comparisons, and `MODIFY COLUMN` schema-on-read behave
     /// deterministically (e.g. `1` vs `"1"` on `Int64`/`UInt64`/`String` columns).
     pub fn coerce_value(&self, val: &JsonValue) -> JsonValue {
-        self.coerce_value_inner(val, true)
+        self.coerce_value_inner(val, true, true)
     }
 
     /// Coerce a value read from a historical `.ctseg` column whose segment type differs from the
-    /// current schema type (`ALTER TABLE MODIFY COLUMN`). Keeps `Decimal` read-time evolution on
-    /// the legacy `f64` path so replicas with uncompacted evolved segments never diverge after
-    /// level-2 adoption from replicas whose evolved segments were baked by earlier builds or
-    /// level-1 snapshots/compactions, while write-time `INSERT`/`UPDATE`/`COPY` into `Decimal`
-    /// columns uses [`Self::coerce_value`] and preserves exact precision.
+    /// current schema type (`ALTER TABLE MODIFY COLUMN`) or promoted from `__extra`. Keeps
+    /// `Decimal` read-time evolution on the legacy `f64` path and `Variant` read-time evolution on
+    /// the legacy declared-order dispatch path so replicas with uncompacted evolved segments never
+    /// diverge after apply-level adoption from replicas whose evolved segments were baked by
+    /// earlier builds or level-1/level-2 snapshots/compactions, while write-time
+    /// `INSERT`/`UPDATE`/`COPY` into `Decimal` and `Variant` columns uses [`Self::coerce_value`]
+    /// and [`Self::coerce_write_value`].
     fn coerce_value_for_segment_evolution(&self, val: &JsonValue) -> JsonValue {
-        self.coerce_value_inner(val, false)
+        self.coerce_value_inner(val, false, false)
     }
 
-    fn coerce_value_inner(&self, val: &JsonValue, exact_decimal: bool) -> JsonValue {
+    fn coerce_value_inner(
+        &self,
+        val: &JsonValue,
+        exact_decimal: bool,
+        exact_variant: bool,
+    ) -> JsonValue {
         if matches!(val, JsonValue::Null) {
             return JsonValue::Null;
         }
         match self {
             CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
-                inner.coerce_value_inner(val, exact_decimal)
+                inner.coerce_value_inner(val, exact_decimal, exact_variant)
             }
             CustomColType::Dynamic => val.clone(),
-            CustomColType::Variant(types) => match variant_matching_member(types, val) {
-                Some(ty) => ty.coerce_value_inner(val, exact_decimal),
-                None => val.clone(),
-            },
+            CustomColType::Variant(types) => {
+                let matched = if exact_variant {
+                    variant_matching_member(types, val)
+                } else {
+                    variant_matching_member_legacy(types, val)
+                };
+                match matched {
+                    Some(ty) => ty.coerce_value_inner(val, exact_decimal, exact_variant),
+                    None => val.clone(),
+                }
+            }
             CustomColType::Json => match val {
                 JsonValue::String(s) => {
                     let trimmed = s.trim();
@@ -8596,7 +8610,7 @@ impl CustomColType {
                 JsonValue::Array(items) => JsonValue::Array(
                     items
                         .iter()
-                        .map(|i| inner.coerce_value_inner(i, exact_decimal))
+                        .map(|i| inner.coerce_value_inner(i, exact_decimal, exact_variant))
                         .collect(),
                 ),
                 JsonValue::String(s) => {
@@ -8608,7 +8622,7 @@ impl CustomColType {
                         return JsonValue::Array(
                             items
                                 .iter()
-                                .map(|i| inner.coerce_value_inner(i, exact_decimal))
+                                .map(|i| inner.coerce_value_inner(i, exact_decimal, exact_variant))
                                 .collect(),
                         );
                     }
@@ -8622,7 +8636,7 @@ impl CustomColType {
                         .iter()
                         .enumerate()
                         .map(|(idx, item)| match elem_types.get(idx) {
-                            Some(ty) => ty.coerce_value_inner(item, exact_decimal),
+                            Some(ty) => ty.coerce_value_inner(item, exact_decimal, exact_variant),
                             None => item.clone(),
                         })
                         .collect(),
@@ -8638,7 +8652,9 @@ impl CustomColType {
                                 .iter()
                                 .enumerate()
                                 .map(|(idx, item)| match elem_types.get(idx) {
-                                    Some(ty) => ty.coerce_value_inner(item, exact_decimal),
+                                    Some(ty) => {
+                                        ty.coerce_value_inner(item, exact_decimal, exact_variant)
+                                    }
                                     None => item.clone(),
                                 })
                                 .collect(),
@@ -8651,7 +8667,9 @@ impl CustomColType {
             CustomColType::Map(_, vty) => match val {
                 JsonValue::Object(map) => JsonValue::Object(
                     map.iter()
-                        .map(|(k, v)| (k.clone(), vty.coerce_value_inner(v, exact_decimal)))
+                        .map(|(k, v)| {
+                            (k.clone(), vty.coerce_value_inner(v, exact_decimal, exact_variant))
+                        })
                         .collect(),
                 ),
                 JsonValue::String(s) => {
@@ -8662,7 +8680,12 @@ impl CustomColType {
                     {
                         return JsonValue::Object(
                             map.iter()
-                                .map(|(k, v)| (k.clone(), vty.coerce_value_inner(v, exact_decimal)))
+                                .map(|(k, v)| {
+                                    (
+                                        k.clone(),
+                                        vty.coerce_value_inner(v, exact_decimal, exact_variant),
+                                    )
+                                })
                                 .collect(),
                         );
                     }
@@ -9047,40 +9070,280 @@ fn coerce_f64(val: &JsonValue) -> JsonValue {
     }
 }
 
-/// Select the first `Variant` member that matches `val`'s native JSON kind.
-/// Shared by write-side `coerce_value_inner` and read-side level-2 float-string coercion
-/// so `Variant` container dispatch cannot diverge between memtables, predicates, and segments.
+#[inline]
+fn variant_member_matches_kind(ty: &CustomColType, val: &JsonValue) -> bool {
+    let inner = match ty {
+        CustomColType::Nullable(i) | CustomColType::LowCardinality(i) => i.as_ref(),
+        other => other,
+    };
+    matches!(
+        (inner, val),
+        (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
+            | (CustomColType::Bool, JsonValue::Bool(_))
+            | (
+                CustomColType::Int8
+                    | CustomColType::Int16
+                    | CustomColType::Int32
+                    | CustomColType::Int64
+                    | CustomColType::Int128
+                    | CustomColType::UInt8
+                    | CustomColType::UInt16
+                    | CustomColType::UInt32
+                    | CustomColType::UInt64
+                    | CustomColType::UInt128,
+                JsonValue::Int(_) | JsonValue::UInt(_),
+            )
+            | (
+                CustomColType::Float32
+                    | CustomColType::Float64
+                    | CustomColType::Decimal { .. },
+                JsonValue::Float(_),
+            )
+            | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
+            | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_))
+    )
+}
+
+fn variant_member_fits(
+    ty: &CustomColType,
+    val: &JsonValue,
+    allow_widen: bool,
+    allow_null_in_non_nullable: bool,
+) -> bool {
+    if matches!(val, JsonValue::Null) {
+        return allow_null_in_non_nullable
+            || ty.is_nullable()
+            || matches!(ty, CustomColType::Dynamic);
+    }
+    match ty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            variant_member_fits(inner, val, allow_widen, allow_null_in_non_nullable)
+        }
+        CustomColType::Dynamic => true,
+        CustomColType::Variant(inner_types) => inner_types
+            .iter()
+            .any(|it| variant_member_fits(it, val, allow_widen, allow_null_in_non_nullable)),
+        CustomColType::Bool => matches!(val, JsonValue::Bool(_)),
+        CustomColType::String => matches!(val, JsonValue::String(_)),
+        CustomColType::FixedString(max_bytes) => {
+            matches!(val, JsonValue::String(s) if s.len() <= *max_bytes)
+        }
+        CustomColType::Int8 => match val {
+            JsonValue::Int(i) => i8::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => i8::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int16 => match val {
+            JsonValue::Int(i) => i16::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => i16::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int32 => match val {
+            JsonValue::Int(i) => i32::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => i32::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int64 => match val {
+            JsonValue::Int(_) => true,
+            JsonValue::UInt(u) => i64::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::Int128 => matches!(val, JsonValue::Int(_) | JsonValue::UInt(_)),
+        CustomColType::UInt8 => match val {
+            JsonValue::Int(i) => u8::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => u8::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::UInt16 => match val {
+            JsonValue::Int(i) => u16::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => u16::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::UInt32 => match val {
+            JsonValue::Int(i) => u32::try_from(*i).is_ok(),
+            JsonValue::UInt(u) => u32::try_from(*u).is_ok(),
+            _ => false,
+        },
+        CustomColType::UInt64 | CustomColType::UInt128 => match val {
+            JsonValue::Int(i) => *i >= 0,
+            JsonValue::UInt(_) => true,
+            _ => false,
+        },
+        CustomColType::Float32 => match val {
+            JsonValue::Float(f) => f.is_nan() || ((*f as f32) as f64) == *f,
+            JsonValue::Int(i) if allow_widen => ((*i as f32) as i128) == (*i as i128),
+            JsonValue::UInt(u) if allow_widen => ((*u as f32) as u128) == (*u as u128),
+            _ => false,
+        },
+        CustomColType::Float64 => match val {
+            JsonValue::Float(_) => true,
+            JsonValue::Int(i) if allow_widen => ((*i as f64) as i128) == (*i as i128),
+            JsonValue::UInt(u) if allow_widen => ((*u as f64) as u128) == (*u as u128),
+            _ => false,
+        },
+        CustomColType::Decimal { precision, scale } => match val {
+            JsonValue::Float(f) if f.is_finite() => {
+                let factor = 10f64.powi(i32::from(*scale));
+                let scaled = *f * factor;
+                scaled.is_finite()
+                    && (scaled.round() / factor) == *f
+                    && scaled.round().abs() < 10f64.powi(i32::from(*precision))
+            }
+            JsonValue::Int(i) if allow_widen && *precision >= *scale => {
+                let int_digits = *precision - *scale;
+                let fits_digits = int_digits >= 19
+                    || (*i as i128).unsigned_abs() < 10u128.pow(u32::from(int_digits));
+                fits_digits && ((*i as f64) as i128) == (*i as i128)
+            }
+            JsonValue::UInt(u) if allow_widen && *precision >= *scale => {
+                let int_digits = *precision - *scale;
+                let fits_digits =
+                    int_digits >= 20 || (*u as u128) < 10u128.pow(u32::from(int_digits));
+                fits_digits && ((*u as f64) as u128) == (*u as u128)
+            }
+            _ => false,
+        },
+        CustomColType::Array(elem_ty) => match val {
+            JsonValue::Array(items) => items.iter().all(|item| {
+                variant_member_fits(elem_ty, item, allow_widen, allow_null_in_non_nullable)
+            }),
+            _ => false,
+        },
+        CustomColType::Tuple(elem_tys) => match val {
+            JsonValue::Array(items) => {
+                items.len() == elem_tys.len()
+                    && items.iter().zip(elem_tys.iter()).all(|(item, et)| {
+                        variant_member_fits(et, item, allow_widen, allow_null_in_non_nullable)
+                    })
+            }
+            _ => false,
+        },
+        CustomColType::Json => matches!(val, JsonValue::Object(_)),
+        CustomColType::Map(kty, vty) => match val {
+            JsonValue::Object(map) => map.iter().all(|(k, v)| {
+                variant_map_key_fits_exact(kty, k)
+                    && variant_member_fits(vty, v, allow_widen, allow_null_in_non_nullable)
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn variant_member_fits_exact(ty: &CustomColType, val: &JsonValue) -> bool {
+    variant_member_fits(ty, val, false, false)
+}
+
+fn variant_map_key_fits_exact(kty: &CustomColType, k: &str) -> bool {
+    match kty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            variant_map_key_fits_exact(inner, k)
+        }
+        CustomColType::Dynamic | CustomColType::String => true,
+        CustomColType::FixedString(max_bytes) => k.len() <= *max_bytes,
+        CustomColType::Bool => matches!(
+            k.trim().to_ascii_lowercase().as_str(),
+            "true" | "false" | "1" | "0"
+        ),
+        CustomColType::Int8 => k.trim().parse::<i8>().is_ok(),
+        CustomColType::Int16 => k.trim().parse::<i16>().is_ok(),
+        CustomColType::Int32 => k.trim().parse::<i32>().is_ok(),
+        CustomColType::Int64 => k.trim().parse::<i64>().is_ok(),
+        CustomColType::Int128 => k.trim().parse::<i128>().is_ok(),
+        CustomColType::UInt8 => k.trim().parse::<u8>().is_ok(),
+        CustomColType::UInt16 => k.trim().parse::<u16>().is_ok(),
+        CustomColType::UInt32 => k.trim().parse::<u32>().is_ok(),
+        CustomColType::UInt64 => k.trim().parse::<u64>().is_ok(),
+        CustomColType::UInt128 => k.trim().parse::<u128>().is_ok(),
+        CustomColType::Float32 => k
+            .trim()
+            .parse::<f64>()
+            .is_ok_and(|f| f.is_nan() || ((f as f32) as f64) == f),
+        CustomColType::Float64 => k.trim().parse::<f64>().is_ok(),
+        CustomColType::Decimal { precision, scale } => k.trim().parse::<f64>().is_ok_and(|f| {
+            variant_member_fits_exact(
+                &CustomColType::Decimal {
+                    precision: *precision,
+                    scale: *scale,
+                },
+                &JsonValue::Float(f),
+            )
+        }),
+        _ => false,
+    }
+}
+
+#[inline]
+fn variant_member_matches_kind_legacy(ty: &CustomColType, val: &JsonValue) -> bool {
+    matches!(
+        (ty, val),
+        (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
+            | (CustomColType::Bool, JsonValue::Bool(_))
+            | (
+                CustomColType::Int8
+                    | CustomColType::Int16
+                    | CustomColType::Int32
+                    | CustomColType::Int64
+                    | CustomColType::UInt8
+                    | CustomColType::UInt16
+                    | CustomColType::UInt32
+                    | CustomColType::UInt64,
+                JsonValue::Int(_),
+            )
+            | (
+                CustomColType::Float32
+                    | CustomColType::Float64
+                    | CustomColType::Decimal { .. },
+                JsonValue::Float(_),
+            )
+            | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
+            | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_))
+    )
+}
+
+/// Legacy declared-order `Variant` member selector used for pre-level-3 Multi-Raft entries,
+/// fallback when no member fits losslessly, and read-time segment evolution of historical
+/// pre-`Variant` columns so compacted and uncompacted replicas always read identically.
+#[inline]
+fn variant_matching_member_legacy<'a>(
+    types: &'a [CustomColType],
+    val: &JsonValue,
+) -> Option<&'a CustomColType> {
+    types
+        .iter()
+        .find(|ty| variant_member_matches_kind_legacy(ty, val))
+}
+
+/// Select the best `Variant` member for `val`: under apply level 3+, prefer the first
+/// kind-matching member that represents `val` losslessly (range, precision/scale, length,
+/// parseable map keys, and nested element types) before falling back to declared order. Shared by
+/// write-side `coerce_value_inner` and read-side float-string coercion so `Variant` container
+/// dispatch cannot diverge between memtables, predicates, and segments.
 #[inline]
 fn variant_matching_member<'a>(
     types: &'a [CustomColType],
     val: &JsonValue,
 ) -> Option<&'a CustomColType> {
-    types.iter().find(|ty| {
-        matches!(
-            (ty, val),
-            (CustomColType::String | CustomColType::FixedString(_), JsonValue::String(_))
-                | (CustomColType::Bool, JsonValue::Bool(_))
-                | (
-                    CustomColType::Int8
-                        | CustomColType::Int16
-                        | CustomColType::Int32
-                        | CustomColType::Int64
-                        | CustomColType::UInt8
-                        | CustomColType::UInt16
-                        | CustomColType::UInt32
-                        | CustomColType::UInt64,
-                    JsonValue::Int(_),
-                )
-                | (
-                    CustomColType::Float32
-                        | CustomColType::Float64
-                        | CustomColType::Decimal { .. },
-                    JsonValue::Float(_),
-                )
-                | (CustomColType::Array(_) | CustomColType::Tuple(_), JsonValue::Array(_))
-                | (CustomColType::Map(_, _) | CustomColType::Json, JsonValue::Object(_))
-        )
-    })
+    if crate::cluster::apply_level::legacy_variant_exact_fit_dispatch_active() {
+        return variant_matching_member_legacy(types, val);
+    }
+    for (allow_widen, allow_null) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, true),
+    ] {
+        if let Some(exact) = types.iter().find(|ty| {
+            variant_member_matches_kind(ty, val)
+                && variant_member_fits(ty, val, allow_widen, allow_null)
+        }) {
+            return Some(exact);
+        }
+    }
+    // When no member fits losslessly, fall back to the narrower legacy matcher rather than
+    // clamping out-of-range integer values (such as negative ints on `UInt128` or `u64::MAX` on
+    // `Int64`) that prior releases preserved unchanged.
+    variant_matching_member_legacy(types, val)
 }
 
 #[inline]
@@ -17630,9 +17893,15 @@ impl CustomTableStore {
                 continue;
             };
             let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(&snap);
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(&snap);
             let rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
-                || read_all_rows_evolved_locked(&snap, true, old_kr.as_ref()),
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || read_all_rows_evolved_locked(&snap, true, old_kr.as_ref()),
+                    )
+                },
             )?;
             snapshots.push((
                 tname.clone(),
@@ -17717,10 +17986,16 @@ impl CustomTableStore {
             let (rows, was_clean, was_clean_l2) = if TdeTableVersion::of(&cur) != snap_info.version
             {
                 let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(&cur);
+                let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(&cur);
                 let fresh_rows =
                     crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                         legacy_coercion,
-                        || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                            )
+                        },
                     )?;
                 (fresh_rows, cur.clean_deduped, cur.clean_deduped_level2)
             } else {
@@ -17868,10 +18143,17 @@ impl CustomTableStore {
                         };
                         let legacy_coercion =
                             self.node_local_legacy_relational_coercion_for_table(&cur);
+                        let legacy_variant =
+                            self.node_local_legacy_variant_exact_fit_for_table(&cur);
                         let fresh_rows =
                             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                                 legacy_coercion,
-                                || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                                || {
+                                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                        legacy_variant,
+                                        || read_all_rows_evolved_locked(&cur, true, old_kr.as_ref()),
+                                    )
+                                },
                             )?;
                         let was_clean = cur.clean_deduped;
                         let was_clean_l2 = cur.clean_deduped_level2;
@@ -35547,14 +35829,19 @@ impl CustomTableStore {
                         let meta = match crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                             self.node_local_legacy_relational_coercion_for_table(state),
                             || {
-                                write_ctseg_file_with_profile(
-                                    &new_path,
-                                    new_id,
-                                    &state.schema,
-                                    &out_rows,
-                                    next_seq,
-                                    kr.as_ref(),
-                                    self.compression_profile(),
+                                crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                    self.node_local_legacy_variant_exact_fit_for_table(state),
+                                    || {
+                                        write_ctseg_file_with_profile(
+                                            &new_path,
+                                            new_id,
+                                            &state.schema,
+                                            &out_rows,
+                                            next_seq,
+                                            kr.as_ref(),
+                                            self.compression_profile(),
+                                        )
+                                    },
                                 )
                             },
                         ) {
@@ -35983,7 +36270,17 @@ impl CustomTableStore {
             st.clean_deduped_level2 = state.clean_deduped_level2;
             st.applied_raft_indices = state.applied_raft_indices.clone();
             st.applied_raft_steps = state.applied_raft_steps.clone();
-            let rows = read_all_rows_evolved_locked(state, true, kr.as_ref())?;
+            let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
+            let rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                legacy_coercion,
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || read_all_rows_evolved_locked(state, true, kr.as_ref()),
+                    )
+                },
+            )?;
             let committed = self
                 .replace_all_data_in_dir_locked(
                     new_name,
@@ -36338,11 +36635,11 @@ impl CustomTableStore {
         }
     }
 
-    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+    fn shard_apply_level_below(&self, shard_id: u32, min_level: u32) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && let Some(&lvl) = levels.get(&shard_id)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
         }
         let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
         let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
@@ -36354,9 +36651,55 @@ impl CustomTableStore {
                 .join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE)
         }) && let Ok(Some(lvl)) = crate::cluster::apply_level::load_apply_level_state(&state_path)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
         }
         true
+    }
+
+    fn store_wide_apply_level_below(&self, min_level: u32) -> bool {
+        if let Ok(levels) = self.shard_apply_levels.read()
+            && !levels.is_empty()
+        {
+            return levels.values().any(|&lvl| lvl < min_level);
+        }
+        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+            return false;
+        }
+        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
+            return true;
+        };
+        let Ok(entries) = fs::read_dir(&mr_dir) else {
+            return true;
+        };
+        let mut saw_shard = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("shard_") {
+                continue;
+            }
+            saw_shard = true;
+            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                Ok(Some(lvl)) if lvl >= min_level => {}
+                _ => return true,
+            }
+        }
+        !saw_shard
+    }
+
+    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+        self.shard_apply_level_below(
+            shard_id,
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
     }
 
     /// Returns `true` when a node-local maintenance rewrite (`flush_state_locked`,
@@ -36393,45 +36736,49 @@ impl CustomTableStore {
     }
 
     fn node_local_legacy_relational_coercion_store_wide(&self) -> bool {
-        if let Ok(levels) = self.shard_apply_levels.read()
-            && !levels.is_empty()
-        {
-            return levels
-                .values()
-                .any(|&lvl| lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION);
+        self.store_wide_apply_level_below(
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
+    }
+
+    /// Returns `true` when a node-local maintenance read/rewrite on `state` must preserve
+    /// pre-level-3 declared-order `Variant` member dispatch.
+    fn node_local_legacy_variant_exact_fit_for_table(&self, state: &TableState) -> bool {
+        if crate::cluster::apply_level::legacy_variant_exact_fit_dispatch_active() {
+            return true;
         }
-        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
-        let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
-        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
             return false;
         }
-        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
-            return true;
-        };
-        let Ok(entries) = fs::read_dir(&mr_dir) else {
-            return true;
-        };
-        let mut saw_shard = false;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("shard_") {
-                continue;
-            }
-            saw_shard = true;
-            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
-            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
-                Ok(Some(lvl))
-                    if lvl >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION => {}
-                _ => return true,
-            }
+        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
+            return state
+                .applied_raft_indices
+                .keys()
+                .chain(state.applied_raft_steps.keys())
+                .any(|&sid| {
+                    self.shard_apply_level_below(
+                        sid,
+                        crate::cluster::apply_level::LEVEL_VARIANT_EXACT_FIT_DISPATCH,
+                    )
+                });
         }
-        !saw_shard
+        self.node_local_legacy_variant_exact_fit_store_wide()
+    }
+
+    fn node_local_legacy_variant_exact_fit_store_wide(&self) -> bool {
+        if crate::cluster::apply_level::legacy_variant_exact_fit_dispatch_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        self.store_wide_apply_level_below(
+            crate::cluster::apply_level::LEVEL_VARIANT_EXACT_FIT_DISPATCH,
+        )
     }
 
     /// Compact `table` with explicit TTL and delete-row options.
@@ -36731,16 +37078,22 @@ impl CustomTableStore {
         verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
         check_shutdown()?;
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
         let all_rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
             legacy_coercion,
             || {
-                read_all_rows_evolved_projected_locked_cancellable(
-                    state,
-                    required_compact_cols.as_ref(),
-                    true,
-                    true,
-                    kr.as_ref(),
-                    shutdown_cancel,
+                crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                    legacy_variant,
+                    || {
+                        read_all_rows_evolved_projected_locked_cancellable(
+                            state,
+                            required_compact_cols.as_ref(),
+                            true,
+                            true,
+                            kr.as_ref(),
+                            shutdown_cancel,
+                        )
+                    },
                 )
             },
         )?;
@@ -36757,12 +37110,17 @@ impl CustomTableStore {
                 crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                     legacy_coercion,
                     || {
-                        resolve_engine_final_for_compaction_cancellable(
-                            &all_rows,
-                            &state.schema,
-                            &state.col_types,
-                            opts.keep_delete_rows,
-                            shutdown_cancel,
+                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                            legacy_variant,
+                            || {
+                                resolve_engine_final_for_compaction_cancellable(
+                                    &all_rows,
+                                    &state.schema,
+                                    &state.col_types,
+                                    opts.keep_delete_rows,
+                                    shutdown_cancel,
+                                )
+                            },
                         )
                     },
                 )?
@@ -38164,38 +38522,45 @@ impl CustomTableStore {
         };
 
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
         let merged_cols: Option<Vec<MergedColOut>> =
             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
-                || -> Result<Option<Vec<MergedColOut>>> {
-                    if cols_slice.len() >= 2 {
-                        let cap_workers = if total_rows >= 2_000_000 {
-                            4
-                        } else {
-                            cols_slice.len()
-                        };
-                        let workers = ct_worker_count().min(cols_slice.len()).min(cap_workers);
-                        let results = run_scoped_map(workers, cols_slice.len(), |idx| {
-                            merge_one_col(&cols_slice[idx])
-                        });
-                        let mut out = Vec::with_capacity(cols_slice.len());
-                        for item in results {
-                            let Some(triple) = item? else {
-                                return Ok(None);
-                            };
-                            out.push(triple);
-                        }
-                        Ok(Some(out))
-                    } else {
-                        let mut out = Vec::with_capacity(cols_slice.len());
-                        for col in cols_slice {
-                            let Some(triple) = merge_one_col(col)? else {
-                                return Ok(None);
-                            };
-                            out.push(triple);
-                        }
-                        Ok(Some(out))
-                    }
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || -> Result<Option<Vec<MergedColOut>>> {
+                            if cols_slice.len() >= 2 {
+                                let cap_workers = if total_rows >= 2_000_000 {
+                                    4
+                                } else {
+                                    cols_slice.len()
+                                };
+                                let workers =
+                                    ct_worker_count().min(cols_slice.len()).min(cap_workers);
+                                let results = run_scoped_map(workers, cols_slice.len(), |idx| {
+                                    merge_one_col(&cols_slice[idx])
+                                });
+                                let mut out = Vec::with_capacity(cols_slice.len());
+                                for item in results {
+                                    let Some(triple) = item? else {
+                                        return Ok(None);
+                                    };
+                                    out.push(triple);
+                                }
+                                Ok(Some(out))
+                            } else {
+                                let mut out = Vec::with_capacity(cols_slice.len());
+                                for col in cols_slice {
+                                    let Some(triple) = merge_one_col(col)? else {
+                                        return Ok(None);
+                                    };
+                                    out.push(triple);
+                                }
+                                Ok(Some(out))
+                            }
+                        },
+                    )
                 },
             )?;
         let Some(merged_cols) = merged_cols else {
@@ -39058,10 +39423,16 @@ impl CustomTableStore {
         for name in names {
             let st = &guard[name];
             // Keep the unversioned state-object encoding identical to earlier builds (legacy
-            // segment-evolution coercion and no `non_finite_floats` side list).
+            // segment-evolution coercion, legacy Variant dispatch, and no `non_finite_floats`
+            // side list).
             let all_rows = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 true,
-                || read_all_rows_evolved_locked(st, true, kr.as_ref()),
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        true,
+                        || read_all_rows_evolved_locked(st, true, kr.as_ref()),
+                    )
+                },
             )?;
             let mut obj = BTreeMap::new();
             obj.insert("schema".into(), st.schema.to_json());
@@ -39233,14 +39604,21 @@ impl CustomTableStore {
                 let mut next_seg_id = 1u64;
                 if !rows.is_empty() {
                     let seg_path = ctseg_path_in(&stage_table_dir, next_seg_id);
-                    let meta = write_ctseg_file(
-                        &seg_path,
-                        next_seg_id,
-                        schema,
-                        rows,
-                        *next_seq,
-                        kr.as_ref(),
-                    )?;
+                    let legacy_variant = self.node_local_legacy_variant_exact_fit_store_wide();
+                    let meta =
+                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                            legacy_variant,
+                            || {
+                                write_ctseg_file(
+                                    &seg_path,
+                                    next_seg_id,
+                                    schema,
+                                    rows,
+                                    *next_seq,
+                                    kr.as_ref(),
+                                )
+                            },
+                        )?;
                     segments.push(meta);
                     next_seg_id += 1;
                 }
@@ -39454,6 +39832,8 @@ impl CustomTableStore {
         let encode_non_finite =
             snapshot_apply_level >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
         let legacy_coercion = !encode_non_finite;
+        let legacy_variant =
+            snapshot_apply_level < crate::cluster::apply_level::LEVEL_VARIANT_EXACT_FIT_DISPATCH;
         if let Ok(unavail) = self.corrupt_unavailable_tables.read()
             && !unavail.is_empty()
         {
@@ -39620,7 +40000,20 @@ impl CustomTableStore {
                 let seg_rows =
                     crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                         legacy_coercion,
-                        || read_segment_rows_evolved(seg, &st.schema, None, true, kr.as_ref()),
+                        || {
+                            crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                                legacy_variant,
+                                || {
+                                    read_segment_rows_evolved(
+                                        seg,
+                                        &st.schema,
+                                        None,
+                                        true,
+                                        kr.as_ref(),
+                                    )
+                                },
+                            )
+                        },
                     )?;
                 self.check_snapshot_export_pin(&st, name, cancel_generation)?;
                 for r in &seg_rows {
@@ -39631,7 +40024,12 @@ impl CustomTableStore {
             for mr in &st.memtable {
                 let r = crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                     legacy_coercion,
-                    || materialize_memtable_row(mr, &st.schema, None),
+                    || {
+                        crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                            legacy_variant,
+                            || materialize_memtable_row(mr, &st.schema, None),
+                        )
+                    },
                 );
                 push_row(&r)?;
             }
@@ -39948,14 +40346,21 @@ impl CustomTableStore {
             let next_seg_id = seg_id.saturating_add(1);
             let next_seq = state.next_seq.max(max_seq.saturating_add(1));
             let seg_path = ctseg_path_in(&table_dir, seg_id);
-            let meta = write_ctseg_file(
-                &seg_path,
-                seg_id,
-                &state.schema,
-                &rows,
-                next_seq,
-                kr.as_ref(),
-            )?;
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
+            let meta =
+                crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                    legacy_variant,
+                    || {
+                        write_ctseg_file(
+                            &seg_path,
+                            seg_id,
+                            &state.schema,
+                            &rows,
+                            next_seq,
+                            kr.as_ref(),
+                        )
+                    },
+                )?;
             let clean_snap =
                 !state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty();
             let mut active_seg_ids: Vec<u64> = state.segments.iter().map(|s| s.seg_id).collect();
@@ -40069,10 +40474,14 @@ impl CustomTableStore {
         let mut written_paths: Vec<PathBuf> = Vec::new();
         let mut next_seg_id = state.next_seg_id;
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
         let part_spec = parse_time_partition_spec(&state.schema);
         crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
             legacy_coercion,
-            || -> Result<()> {
+            || {
+                crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                    legacy_variant,
+                    || -> Result<()> {
                 if let Some(ref spec) = part_spec {
                     let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
                     let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
@@ -40181,7 +40590,9 @@ impl CustomTableStore {
                         offset = end;
                     }
                 }
-                Ok(())
+                        Ok(())
+                    },
+                )
             },
         )?;
 
@@ -40485,6 +40896,7 @@ impl CustomTableStore {
             } else {
                 self.node_local_legacy_relational_coercion_for_table(state)
             };
+            let legacy_variant = self.node_local_legacy_variant_exact_fit_for_table(state);
             let chunk_raw_budget = if mark_clean_deduped {
                 COMPACT_CTSEG_MAX_RAW_BYTES
             } else {
@@ -40492,7 +40904,10 @@ impl CustomTableStore {
             };
             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
-                || -> Result<()> {
+                || {
+                    crate::cluster::apply_level::with_worker_legacy_variant_exact_fit_dispatch(
+                        legacy_variant,
+                        || -> Result<()> {
                     if let Some(spec) = parse_time_partition_spec(&state.schema) {
                         let pcol_name = state.schema.columns[spec.col_idx()].name.as_str();
                         let mut buckets: BTreeMap<i64, Vec<StoredRow>> = BTreeMap::new();
@@ -40589,7 +41004,9 @@ impl CustomTableStore {
                             offset = end;
                         }
                     }
-                    Ok(())
+                            Ok(())
+                        },
+                    )
                 },
             )?;
         }
@@ -130271,15 +130688,12 @@ where
                             .get_mut(local_i)
                             .map(|slot| std::mem::replace(slot, JsonValue::Null))
                             .unwrap_or(JsonValue::Null);
-                        let final_val = if *needs_coerce {
-                            col.col_type.coerce_value(&raw_val)
-                        } else {
-                            raw_val
-                        };
+                        let final_val =
+                            coerce_segment_read_value(&col.col_type, raw_val, *needs_coerce);
                         row.insert(col.name.clone(), final_val);
                         extra_map.remove(&col.name);
                     } else if let Some(promoted) = extra_map.remove(&col.name) {
-                        let coerced = col.col_type.coerce_value(&promoted);
+                        let coerced = col.col_type.coerce_value_for_segment_evolution(&promoted);
                         row.insert(col.name.clone(), coerced);
                     } else {
                         row.insert(col.name.clone(), col.materialize_default());

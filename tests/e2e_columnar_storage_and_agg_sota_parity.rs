@@ -1368,3 +1368,705 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
     let _ = fs::remove_dir_all(&s3_writer_dir);
     let _ = fs::remove_dir_all(&s3_reader_dir);
 }
+
+
+#[test]
+fn variant_column_selects_exact_fit_member_before_first_kind() {
+    let dir = temp_dir("variant_exact_fit");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query(
+        "CREATE TABLE v_fit (\
+            id Int64, \
+            x Variant(UInt8, Int64), \
+            y Variant(UInt64, Int64), \
+            z Variant(Array(UInt8), Array(Int64)), \
+            f Variant(Float32, Float64), \
+            s Variant(FixedString(4), String), \
+            m Variant(Map(Int64, UInt8), Map(Int64, Int64)), \
+            mb Variant(Map(Bool, UInt8), Map(Bool, Int64))\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO v_fit VALUES \
+         (1, 300, -5, [300], 1.1, 'hello world', map('1', 300), map('true', 300)), \
+         (2, 42, 7, [10], 1.5, 'ok', map('1', 10), map('false', 7))",
+    )
+    .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("v_fit").unwrap();
+        }
+        let rows = db
+            .query("SELECT id, x, y, z, f, s, m, mb FROM v_fit ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 2, "{phase}: row count");
+
+        // Row 1 requires the wider second member of each Variant to store without loss.
+        assert_eq!(rows[0][1], JsonValue::Int(300), "{phase}: x Variant(UInt8, Int64)");
+        assert_eq!(rows[0][2], JsonValue::Int(-5), "{phase}: y Variant(UInt64, Int64)");
+        assert_eq!(
+            rows[0][3],
+            JsonValue::Array(vec![JsonValue::Int(300)]),
+            "{phase}: z Variant(Array(UInt8), Array(Int64))"
+        );
+        assert_eq!(rows[0][4], JsonValue::Float(1.1), "{phase}: f Variant(Float32, Float64)");
+        assert_eq!(
+            rows[0][5],
+            JsonValue::String("hello world".into()),
+            "{phase}: s Variant(FixedString(4), String)"
+        );
+        let mut exp_m1 = std::collections::BTreeMap::new();
+        exp_m1.insert("1".to_string(), JsonValue::Int(300));
+        assert_eq!(
+            rows[0][6],
+            JsonValue::Object(exp_m1),
+            "{phase}: m Variant(Map(Int64, UInt8), Map(Int64, Int64))"
+        );
+        let mut exp_mb1 = std::collections::BTreeMap::new();
+        exp_mb1.insert("true".to_string(), JsonValue::Int(300));
+        assert_eq!(
+            rows[0][7],
+            JsonValue::Object(exp_mb1),
+            "{phase}: mb Variant(Map(Bool, UInt8), Map(Bool, Int64))"
+        );
+
+        // Positive control: Row 2 fits the first member of every Variant cleanly.
+        assert_eq!(rows[1][1], JsonValue::Int(42), "{phase}: control x");
+        assert_eq!(rows[1][2], JsonValue::Int(7), "{phase}: control y");
+        assert_eq!(
+            rows[1][3],
+            JsonValue::Array(vec![JsonValue::Int(10)]),
+            "{phase}: control z"
+        );
+        assert_eq!(rows[1][4], JsonValue::Float(1.5), "{phase}: control f");
+        assert_eq!(rows[1][5], JsonValue::String("ok".into()), "{phase}: control s");
+    }
+
+    // Level-2 vs level-3 determinism check: level 2 keeps prior-release declared-order clamping,
+    // while level 3 selects exact-fit members losslessly.
+    db.query(
+        "CREATE TABLE v_fit_lvl (id Int64, x Variant(UInt8, Int64), y Variant(UInt64, Int64)) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    {
+        let _l2 = ApplyLevelScope::enter(2);
+        db.query("INSERT INTO v_fit_lvl VALUES (1, 300, -5)").unwrap();
+    }
+    {
+        let _l3 = ApplyLevelScope::enter(3);
+        db.query("INSERT INTO v_fit_lvl VALUES (2, 300, -5)").unwrap();
+    }
+    let lvl_rows = db
+        .query("SELECT id, x, y FROM v_fit_lvl ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        lvl_rows[0],
+        vec![JsonValue::Int(1), JsonValue::Int(255), JsonValue::Int(0)],
+        "level-2 apply must preserve prior-release declared-order clamping"
+    );
+    assert_eq!(
+        lvl_rows[1],
+        vec![JsonValue::Int(2), JsonValue::Int(300), JsonValue::Int(-5)],
+        "level-3 apply must preserve exact-fit Variant dispatch"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn variant_out_of_range_mixed_list_and_single_node_migration_parity() {
+    let dir = temp_dir("variant_oob_mig_list");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 1. Out-of-range fallback must NOT clamp values that prior releases preserved unchanged:
+    //    - Variant(UInt128, String) with -5 keeps -5 (not 0).
+    //    - Variant(Int64, String) with u64::MAX keeps 18446744073709551615 (not i64::MAX).
+    db.query(
+        "CREATE TABLE v_oob (id Int64, u128_v Variant(UInt128, String), i64_v Variant(Int64, String)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO v_oob VALUES (1, -5, 18446744073709551615)")
+        .unwrap();
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("v_oob").unwrap();
+        }
+        let rows = db
+            .query("SELECT id, u128_v, i64_v FROM v_oob ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            vec![vec![
+                JsonValue::Int(1),
+                JsonValue::Int(-5),
+                JsonValue::UInt(u64::MAX),
+            ]],
+            "[{phase}] Variant fallback must not clamp -5 on UInt128 or u64::MAX on Int64"
+        );
+    }
+
+    // 2. Mixed int/float lists and lists containing NULL must select a lossless Variant member.
+    db.query(
+        "CREATE TABLE v_lists (\
+            id Int64, \
+            mix Variant(Array(Int64), Array(Float64)), \
+            prefer_int Variant(Array(Float64), Array(Int64)), \
+            with_null Variant(Array(Int8), Array(Int64)), \
+            mix_null Variant(Array(Int8), Array(Float64))\
+        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO v_lists VALUES (1, [1, 2.5], [1, 2], [1000, NULL], [1, 2.5, NULL])")
+        .unwrap();
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("v_lists").unwrap();
+        }
+        let rows = db
+            .query("SELECT mix, prefer_int, with_null, mix_null FROM v_lists WHERE id = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows[0][0],
+            JsonValue::Array(vec![JsonValue::Float(1.0), JsonValue::Float(2.5)]),
+            "[{phase}] Variant(Array(Int64), Array(Float64)) must preserve [1, 2.5] without truncating 2.5"
+        );
+        assert_eq!(
+            rows[0][1],
+            JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Int(2)]),
+            "[{phase}] Variant(Array(Float64), Array(Int64)) must keep all-int [1, 2] as integers"
+        );
+        assert_eq!(
+            rows[0][2],
+            JsonValue::Array(vec![JsonValue::Int(1000), JsonValue::Null]),
+            "[{phase}] Variant(Array(Int8), Array(Int64)) must preserve [1000, NULL] without clamping 1000 to 127"
+        );
+        assert_eq!(
+            rows[0][3],
+            JsonValue::Array(vec![
+                JsonValue::Float(1.0),
+                JsonValue::Float(2.5),
+                JsonValue::Null
+            ]),
+            "[{phase}] Variant(Array(Int8), Array(Float64)) must preserve [1, 2.5, NULL]"
+        );
+    }
+
+    // 3. Single-server migrations (query_in_session_replicated_apply outside Multi-Raft) must use
+    //    level-3 exact-fit Variant dispatch, never clamping values that normal INSERT stored.
+    db.query(
+        "CREATE TABLE v_mig (id Int64, v Variant(Int8, Int64), tag String) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO v_mig VALUES (1, 1000, 'init')")
+        .unwrap();
+    db.custom_tables().flush_table("v_mig").unwrap();
+
+    // Migration UPDATE touching an unrelated column must NOT clamp `v = 1000` to 127.
+    db.query_in_session_replicated_apply(
+        "UPDATE v_mig SET tag = 'migrated' WHERE id = 1",
+        None,
+        "mig_s1",
+    )
+    .unwrap();
+    // Migration UPDATE modifying `v` and migration INSERT must also keep exact-fit values.
+    db.query_in_session_replicated_apply(
+        "INSERT INTO v_mig VALUES (2, 2000, 'mig_ins')",
+        None,
+        "mig_s2",
+    )
+    .unwrap();
+    db.query_in_session_replicated_apply(
+        "UPDATE v_mig SET v = 3000 WHERE id = 2",
+        None,
+        "mig_s3",
+    )
+    .unwrap();
+    let mig_rows = db
+        .query("SELECT id, v, tag FROM v_mig ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        mig_rows,
+        vec![
+            vec![
+                JsonValue::Int(1),
+                JsonValue::Int(1000),
+                JsonValue::String("migrated".into()),
+            ],
+            vec![
+                JsonValue::Int(2),
+                JsonValue::Int(3000),
+                JsonValue::String("mig_ins".into()),
+            ],
+        ],
+        "single-server migrations must preserve exact-fit Variant values on INSERT and UPDATE"
+    );
+
+    // Multi-Raft apply at level 2 must STILL keep legacy declared-order clamping (1000 -> 127),
+    // while level 3 keeps exact-fit (1000).
+    {
+        let _l2 = ApplyLevelScope::enter(2);
+        db.query("INSERT INTO v_mig VALUES (3, 1000, 'l2')")
+            .unwrap();
+    }
+    {
+        let _l3 = ApplyLevelScope::enter(3);
+        db.query("INSERT INTO v_mig VALUES (4, 1000, 'l3')")
+            .unwrap();
+    }
+    let raft_rows = db
+        .query("SELECT id, v FROM v_mig WHERE id >= 3 ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        raft_rows,
+        vec![
+            vec![JsonValue::Int(3), JsonValue::Int(127)],
+            vec![JsonValue::Int(4), JsonValue::Int(1000)],
+        ],
+        "Multi-Raft level 2 must preserve legacy clamping while level 3 uses exact-fit"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn variant_evolved_old_column_reads_and_updates_match_before_and_after_compaction_at_level_3() {
+    let dir_a = temp_dir("variant_evo_rep_a");
+    let dir_b = temp_dir("variant_evo_rep_b");
+    let dir_c = temp_dir("variant_evo_rep_c");
+    let open_db = |d: &PathBuf| {
+        let mut cfg = DbConfig::new(d);
+        cfg.enable_query_cache = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+    let rep_compacted_l2 = open_db(&dir_a);
+    let rep_uncompacted = open_db(&dir_b);
+    let rep_compacted_l3 = open_db(&dir_c);
+
+    // All three replicas start with the identical pre-Variant Int64 segment and ALTER to
+    // Variant(UInt8, Int64), plus an Array(Int64) -> Array(Variant(UInt8, Int64)) column.
+    for rep in [&rep_compacted_l2, &rep_uncompacted, &rep_compacted_l3] {
+        rep.custom_tables().set_shard_apply_level(0, 2);
+        rep.query(
+            "CREATE TABLE v_old (id Int64, x Int64, arr Array(Int64), tag String) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        rep.query("INSERT INTO v_old VALUES (1, 300, [300], 'init'), (2, 42, [42], 'init')")
+            .unwrap();
+        rep.custom_tables().flush_table("v_old").unwrap();
+        rep.query("ALTER TABLE v_old MODIFY COLUMN x Variant(UInt8, Int64)")
+            .unwrap();
+        rep.query("ALTER TABLE v_old MODIFY COLUMN arr Array(Variant(UInt8, Int64))")
+            .unwrap();
+    }
+
+    // Replica A compacts while still at level 2 (baking the legacy Variant coercion into disk).
+    rep_compacted_l2
+        .query("INSERT INTO v_old VALUES (0, 10, [10], 'pad')")
+        .unwrap();
+    rep_compacted_l2.custom_tables().flush_table("v_old").unwrap();
+    rep_compacted_l2
+        .custom_tables()
+        .compact_table("v_old")
+        .unwrap();
+    rep_compacted_l2
+        .query("DELETE FROM v_old WHERE id = 0")
+        .unwrap();
+    rep_compacted_l2.custom_tables().flush_table("v_old").unwrap();
+
+    // Advance all three replicas to apply level 3.
+    for rep in [&rep_compacted_l2, &rep_uncompacted, &rep_compacted_l3] {
+        rep.custom_tables().set_shard_apply_level(0, 3);
+    }
+
+    // Replica C compacts AFTER adopting level 3; Replica B stays uncompacted on its old Int64 file.
+    rep_compacted_l3
+        .query("INSERT INTO v_old VALUES (0, 10, [10], 'pad')")
+        .unwrap();
+    rep_compacted_l3.custom_tables().flush_table("v_old").unwrap();
+    rep_compacted_l3
+        .custom_tables()
+        .compact_table("v_old")
+        .unwrap();
+    rep_compacted_l3
+        .query("DELETE FROM v_old WHERE id = 0")
+        .unwrap();
+    rep_compacted_l3.custom_tables().flush_table("v_old").unwrap();
+
+    // Verify identical reads, WHERE filters, batched incremental scans, and UPDATE mutations at
+    // apply level 3 across all three replicas (compacted at L2, uncompacted, and compacted at L3).
+    {
+        let _l3 = ApplyLevelScope::enter(3);
+        let expected_before = vec![
+            vec![
+                JsonValue::Int(1),
+                JsonValue::Int(255),
+                JsonValue::Array(vec![JsonValue::Int(255)]),
+                JsonValue::String("init".into()),
+            ],
+            vec![
+                JsonValue::Int(2),
+                JsonValue::Int(42),
+                JsonValue::Array(vec![JsonValue::Int(42)]),
+                JsonValue::String("init".into()),
+            ],
+        ];
+        for (name, rep) in [
+            ("compacted_l2", &rep_compacted_l2),
+            ("uncompacted", &rep_uncompacted),
+            ("compacted_l3", &rep_compacted_l3),
+        ] {
+            let rows = rep
+                .query("SELECT id, x, arr, tag FROM v_old ORDER BY id")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows, expected_before,
+                "{name}: old evolved column must always read by the legacy Variant rule at level 3"
+            );
+
+            // Incremental batched scan (`stream_segment_rows_after_write_seq_evolved`) must agree.
+            let mut scanned_x1 = None;
+            rep.custom_tables()
+                .scan_rows_after_write_seq_batched("v_old", 0, None, 16, |batch| {
+                    for (_, row) in batch {
+                        if row.get("id") == Some(&JsonValue::Int(1)) {
+                            scanned_x1 = row.get("x").cloned();
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                scanned_x1,
+                Some(JsonValue::Int(255)),
+                "{name}: incremental segment scan must read legacy Variant value 255"
+            );
+
+            // WHERE x = 300 must match 0 rows on every replica; WHERE x = 255 must match row 1.
+            assert!(
+                rep.query("SELECT id FROM v_old WHERE x = 300")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{name}: WHERE x = 300 must not match old evolved row"
+            );
+            assert_eq!(
+                rep.query("SELECT id FROM v_old WHERE x = 255").unwrap().rows,
+                vec![vec![JsonValue::Int(1)]],
+                "{name}: WHERE x = 255 must match old evolved row"
+            );
+
+            // UPDATE ... WHERE x = 300 must change 0 rows on every replica!
+            rep.query("UPDATE v_old SET tag = 'hit_300' WHERE x = 300")
+                .unwrap();
+            assert_eq!(
+                rep.query("SELECT id, x, tag FROM v_old ORDER BY id")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![
+                        JsonValue::Int(1),
+                        JsonValue::Int(255),
+                        JsonValue::String("init".into()),
+                    ],
+                    vec![
+                        JsonValue::Int(2),
+                        JsonValue::Int(42),
+                        JsonValue::String("init".into()),
+                    ],
+                ],
+                "{name}: UPDATE WHERE x = 300 must not mutate old evolved row"
+            );
+
+            // UPDATE ... WHERE x = 255 must mutate row 1 identically on every replica.
+            rep.query("UPDATE v_old SET tag = 'hit_255' WHERE x = 255")
+                .unwrap();
+
+            // New level-3 writes into the Variant column preserve 300 losslessly and match
+            // UPDATE ... WHERE x = 300 identically on every replica.
+            rep.query("INSERT INTO v_old VALUES (3, 300, [300], 'new_l3')")
+                .unwrap();
+            rep.query("UPDATE v_old SET tag = 'hit_new_300' WHERE x = 300")
+                .unwrap();
+        }
+
+        let expected_after = vec![
+            vec![
+                JsonValue::Int(1),
+                JsonValue::Int(255),
+                JsonValue::Array(vec![JsonValue::Int(255)]),
+                JsonValue::String("hit_255".into()),
+            ],
+            vec![
+                JsonValue::Int(2),
+                JsonValue::Int(42),
+                JsonValue::Array(vec![JsonValue::Int(42)]),
+                JsonValue::String("init".into()),
+            ],
+            vec![
+                JsonValue::Int(3),
+                JsonValue::Int(300),
+                JsonValue::Array(vec![JsonValue::Int(300)]),
+                JsonValue::String("hit_new_300".into()),
+            ],
+        ];
+        for (name, rep) in [
+            ("compacted_l2", &rep_compacted_l2),
+            ("uncompacted", &rep_uncompacted),
+            ("compacted_l3", &rep_compacted_l3),
+        ] {
+            let final_rows = rep
+                .query("SELECT id, x, arr, tag FROM v_old ORDER BY id")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                final_rows, expected_after,
+                "{name}: post-UPDATE and post-INSERT state must be identical across all replicas"
+            );
+        }
+    }
+
+    drop(rep_compacted_l2);
+    drop(rep_uncompacted);
+    drop(rep_compacted_l3);
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+    let _ = fs::remove_dir_all(&dir_c);
+}
+
+#[test]
+fn variant_snapshot_export_and_node_local_rewrites_preserve_legacy_evolved_columns() {
+    let dir = temp_dir("variant_snap_and_rewrites");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 1. Snapshot export (`stream_snapshot_chunks_at_level` + `export_state_bytes_with_internal_floats`)
+    //    on a table containing:
+    //    - row 1: an evolved historical segment (`Int64` -> `Variant(UInt8, Int64)`, raw 300),
+    //    - row 2: a level-2 Variant write (300 clamped to 255 in memtable),
+    //    - row 3: a level-3 Variant write (300 preserved losslessly in memtable, added after the
+    //      level-2 snapshot check).
+    //    Old evolved row 1 ALWAYS exports as 255 at BOTH level 2 and level 3 so replicas with
+    //    uncompacted evolved segments match replicas that already compacted before level 3.
+    db.query("CREATE TABLE v_ev_exp (id Int64, x Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO v_ev_exp VALUES (1, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_exp").unwrap();
+    db.query("ALTER TABLE v_ev_exp MODIFY COLUMN x Variant(UInt8, Int64)")
+        .unwrap();
+    {
+        let _l2 = ApplyLevelScope::enter(2);
+        db.query("INSERT INTO v_ev_exp VALUES (2, 300)").unwrap();
+    }
+
+    let extract_exported_rows = |chunks: &[String]| -> std::collections::BTreeMap<i64, i64> {
+        let mut out = std::collections::BTreeMap::new();
+        for c in chunks {
+            let v = trajectdb::codec::json::parse(c).unwrap();
+            if v.get("table").and_then(|t| t.as_str()) == Some("v_ev_exp")
+                && let Some(rows) = v.get("rows").and_then(|r| r.as_array())
+            {
+                for r in rows {
+                    let id = r
+                        .get("data")
+                        .and_then(|d| d.get("id"))
+                        .and_then(|i| i.as_i64())
+                        .expect("exported id must be Int");
+                    let x = r
+                        .get("data")
+                        .and_then(|d| d.get("x"))
+                        .and_then(|x| x.as_i64())
+                        .expect("exported x must be Int");
+                    out.insert(id, x);
+                }
+            }
+        }
+        out
+    };
+
+    let mut l2_chunks = Vec::new();
+    db.custom_tables()
+        .stream_snapshot_chunks_at_level(64 * 1024, 2, |c| {
+            l2_chunks.push(c);
+            Ok(())
+        })
+        .unwrap();
+    let l2_map = extract_exported_rows(&l2_chunks);
+    assert_eq!(
+        l2_map.get(&1),
+        Some(&255),
+        "level-2 snapshot export must preserve legacy Variant coercion on evolved segment"
+    );
+    assert_eq!(
+        l2_map.get(&2),
+        Some(&255),
+        "level-2 snapshot export must preserve legacy Variant dispatch on level-2 memtable row"
+    );
+
+    {
+        let _l3 = ApplyLevelScope::enter(3);
+        db.query("INSERT INTO v_ev_exp VALUES (3, 300)").unwrap();
+    }
+
+    let mut l3_chunks = Vec::new();
+    db.custom_tables()
+        .stream_snapshot_chunks_at_level(64 * 1024, 3, |c| {
+            l3_chunks.push(c);
+            Ok(())
+        })
+        .unwrap();
+    let l3_map = extract_exported_rows(&l3_chunks);
+    assert_eq!(
+        l3_map.get(&1),
+        Some(&255),
+        "level-3 snapshot export must still read old evolved segment by legacy Variant rule"
+    );
+    assert_eq!(
+        l3_map.get(&2),
+        Some(&255),
+        "level-3 snapshot export must keep pre-existing level-2 row at 255"
+    );
+    assert_eq!(
+        l3_map.get(&3),
+        Some(&300),
+        "level-3 snapshot export must preserve exact-fit Variant value on level-3 row"
+    );
+
+    let state_bytes = db
+        .custom_tables()
+        .export_state_bytes_with_internal_floats(false)
+        .unwrap();
+    let state_json =
+        trajectdb::codec::json::parse(std::str::from_utf8(&state_bytes).unwrap()).unwrap();
+    let exported_state_x1 = state_json
+        .get("tables")
+        .and_then(|t| t.as_array())
+        .and_then(|arr| {
+            arr.iter().find(|e| {
+                e.get("schema")
+                    .and_then(|s| s.get("name"))
+                    .and_then(|n| n.as_str())
+                    == Some("v_ev_exp")
+            })
+        })
+        .and_then(|e| e.get("rows"))
+        .and_then(|r| r.as_array())
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r.get("data").and_then(|d| d.get("id")).and_then(|i| i.as_i64()) == Some(1))
+        })
+        .and_then(|r| r.get("data"))
+        .and_then(|d| d.get("x"))
+        .and_then(|x| x.as_i64())
+        .expect("exported state x must be Int");
+    assert_eq!(
+        exported_state_x1, 255,
+        "legacy export_state_bytes_with_internal_floats must preserve legacy Variant coercion"
+    );
+
+    // 2. Node-local `compact_table`, `upgrade_to_tde_key_ring`, and encrypted `RENAME TABLE`
+    //    must keep old evolved segments at 255 at BOTH level 2 and level 3, while level-3
+    //    newly written Variant rows preserve 300 across every rewrite!
+    for (lvl, suffix) in [(2u32, "l2"), (3u32, "l3")] {
+        db.custom_tables().set_shard_apply_level(0, lvl);
+
+        let tbl_cmp = format!("v_ev_cmp_{suffix}");
+        db.query(&format!(
+            "CREATE TABLE {tbl_cmp} (id Int64, x Int64) ENGINE = MergeTree ORDER BY id"
+        ))
+        .unwrap();
+        db.query(&format!("INSERT INTO {tbl_cmp} VALUES (1, 300)"))
+            .unwrap();
+        db.custom_tables().flush_table(&tbl_cmp).unwrap();
+        db.query(&format!(
+            "ALTER TABLE {tbl_cmp} MODIFY COLUMN x Variant(UInt8, Int64)"
+        ))
+        .unwrap();
+        {
+            let _scope = ApplyLevelScope::enter(lvl);
+            db.query(&format!("INSERT INTO {tbl_cmp} VALUES (2, 300)"))
+                .unwrap();
+        }
+        db.custom_tables().flush_table(&tbl_cmp).unwrap();
+        db.custom_tables().compact_table(&tbl_cmp).unwrap();
+        let expected_row2 = if lvl >= 3 { 300 } else { 255 };
+        assert_eq!(
+            db.query(&format!("SELECT id, x FROM {tbl_cmp} ORDER BY id"))
+                .unwrap()
+                .rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(255)],
+                vec![JsonValue::Int(2), JsonValue::Int(expected_row2)],
+            ],
+            "compact_table on level-{lvl} shard must keep evolved row at 255 and new row at {expected_row2}"
+        );
+    }
+
+    db.custom_tables().set_shard_apply_level(0, 3);
+    db.query("CREATE TABLE v_ev_tde (id Int64, x Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO v_ev_tde VALUES (1, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_tde").unwrap();
+    db.query("ALTER TABLE v_ev_tde MODIFY COLUMN x Variant(UInt8, Int64)")
+        .unwrap();
+    db.query("INSERT INTO v_ev_tde VALUES (2, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_tde").unwrap();
+    db.custom_tables()
+        .upgrade_to_tde_key_ring(|| {
+            Ok(trajectdb::crypto::aead::KeyRing::new(
+                1,
+                trajectdb::crypto::aead::derive_key_from_secret("variant-tde-test"),
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        db.query("SELECT id, x FROM v_ev_tde ORDER BY id")
+            .unwrap()
+            .rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Int(255)],
+            vec![JsonValue::Int(2), JsonValue::Int(300)],
+        ],
+        "upgrade_to_tde_key_ring on level-3 shard must keep evolved row at 255 and new row at 300"
+    );
+
+    db.query("CREATE TABLE v_ev_ren (id Int64, x Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO v_ev_ren VALUES (1, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_ren").unwrap();
+    db.query("ALTER TABLE v_ev_ren MODIFY COLUMN x Variant(UInt8, Int64)")
+        .unwrap();
+    db.query("INSERT INTO v_ev_ren VALUES (2, 300)").unwrap();
+    db.custom_tables().flush_table("v_ev_ren").unwrap();
+    db.query("RENAME TABLE v_ev_ren TO v_ev_ren2").unwrap();
+    assert_eq!(
+        db.query("SELECT id, x FROM v_ev_ren2 ORDER BY id")
+            .unwrap()
+            .rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Int(255)],
+            vec![JsonValue::Int(2), JsonValue::Int(300)],
+        ],
+        "encrypted RENAME TABLE on level-3 shard must keep evolved row at 255 and new row at 300"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
