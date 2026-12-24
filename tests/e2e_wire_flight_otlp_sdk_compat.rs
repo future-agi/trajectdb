@@ -1080,7 +1080,7 @@ fn verify_grafana_native_hello_block(bytes: &[u8]) {
 
 #[test]
 fn clickhouse_http_json_each_row_preserves_uint64_max() {
-    assert_eq!(APPLY_LEVEL_MAX, 2, "APPLY_LEVEL_MAX must remain 2");
+    const { assert!(APPLY_LEVEL_MAX >= 2) };
     let dir = TempDir::new("ch_u64_max");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
     db.query("CREATE TABLE u64_items (id Int64, big UInt64) ENGINE = MergeTree() ORDER BY id")
@@ -2416,11 +2416,30 @@ fn pgwire_copy_tx_refusal_and_table_resolution_precedence() {
     let dir = TempDir::new("pg_copy_tx_prec");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
 
-    // Create a legacy relational table `shared_t` AND a custom table `shared_t` in `default`,
+    // Create a legacy relational table `shared_t` AND a pre-existing custom table `shared_t` in
+    // `default` (registered via the storage API to simulate a pre-level-3 dual-table store),
     // plus a separate legacy-only table `legacy_only`.
     db.query("CREATE TABLE legacy_only (id INT, note TEXT)").unwrap();
     db.query("CREATE TABLE shared_t (id INT, note TEXT)").unwrap();
-    db.query("CREATE TABLE shared_t (id Int64, note String) ENGINE = MergeTree() ORDER BY id")
+    db.custom_tables()
+        .create_table(
+            trajectdb::storage::custom_tables::CustomTableSchema::new(
+                "shared_t",
+                vec![
+                    trajectdb::storage::custom_tables::CustomColDef::new(
+                        "id",
+                        trajectdb::storage::custom_tables::CustomColType::Int64,
+                    ),
+                    trajectdb::storage::custom_tables::CustomColDef::new(
+                        "note",
+                        trajectdb::storage::custom_tables::CustomColType::String,
+                    ),
+                ],
+                trajectdb::storage::custom_tables::CustomTableEngine::MergeTree,
+                vec!["id".to_string()],
+            ),
+            false,
+        )
         .unwrap();
 
     let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();

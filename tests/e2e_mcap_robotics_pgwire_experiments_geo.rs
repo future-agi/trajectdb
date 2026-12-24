@@ -2667,7 +2667,7 @@ fn multiraft_level2_geo_trace_tenant_stamping_is_replica_deterministic() {
         for (i, n) in nodes.iter().enumerate() {
             if let Ok(st) = n.shard_status(0)
                 && st.role == RaftRole::Leader
-                && st.apply_level == 2
+                && st.apply_level >= 2
             {
                 found = Some(i);
                 break;
@@ -3969,7 +3969,7 @@ fn multiraft_level2_branch_remerge_skips_already_merged_re_pinned_org_spans() {
         assert!(Instant::now() < deadline, "timed out waiting for level-2 leader");
         if let Some(i) = nodes.iter().position(|n| {
             n.shard_status(0)
-                .is_ok_and(|st| st.role == RaftRole::Leader && st.apply_level == 2)
+                .is_ok_and(|st| st.role == RaftRole::Leader && st.apply_level >= 2)
         }) {
             break i;
         }

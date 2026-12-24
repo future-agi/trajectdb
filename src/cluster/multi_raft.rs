@@ -13320,10 +13320,12 @@ impl ShardRaftGroup {
                             ));
                         }
                     }
-                    crate::query::executor::pre_check_ddl_authorization(
+                    let ddl_level = self.effective_apply_level_snapshot();
+                    crate::query::executor::pre_check_ddl_authorization_at_level(
                         &self.db,
                         &stmt,
                         principal.resolved_role.as_deref(),
+                        ddl_level,
                     )?;
                     let principal_tenant = principal
                         .tenant_scopes
@@ -14614,10 +14616,14 @@ impl ShardRaftGroup {
                         "unknown caller_role '{role}' rejected for Multi-Raft ExecuteDdl"
                     )));
                 }
-                crate::query::executor::pre_check_ddl_authorization(
+                if matches!(stmt, crate::query::ast::Statement::CreateCustomTable { .. }) {
+                    pre_check_apply_level = Some(kms_level);
+                }
+                crate::query::executor::pre_check_ddl_authorization_at_level(
                     &self.db,
                     &stmt,
                     caller_role.as_deref(),
+                    kms_level,
                 )?;
                 crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
                 // Every replica runs this SQL itself at apply, so a volatile call that the rewrite
@@ -62117,7 +62123,7 @@ mod tests {
         use crate::cluster::apply_level::{
             encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
         };
-        assert_eq!(APPLY_LEVEL_MAX, 2);
+        assert_eq!(APPLY_LEVEL_MAX, 3);
         let dir = temp_dir("apply_level_2_voter_gated");
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
         let mut peers = HashMap::new();

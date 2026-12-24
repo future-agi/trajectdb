@@ -842,9 +842,16 @@ fn clickhouse_native_tcp_backtick_keyword_identifiers_round_trip() {
 // 2-Shard Distributed Coordinator e2e: backtick keyword columns parity
 // ═══════════════════════════════════════════════════════════════════════════
 
-fn pick_free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+fn pick_distinct_free_ports<const N: usize>() -> [u16; N] {
+    let listeners: Vec<TcpListener> = (0..N)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let mut ports = [0u16; N];
+    for (i, l) in listeners.iter().enumerate() {
+        ports[i] = l.local_addr().unwrap().port();
+    }
+    drop(listeners);
+    ports
 }
 
 struct ChildGuard(Option<Child>);
@@ -1002,9 +1009,7 @@ fn coordinator_2shard_backtick_keyword_identifiers_match_single_node() {
     std::fs::create_dir_all(&s1_dir).unwrap();
     std::fs::create_dir_all(&single_dir).unwrap();
 
-    let s0_port = pick_free_port();
-    let s1_port = pick_free_port();
-    let coord_port = pick_free_port();
+    let [s0_port, s1_port, coord_port] = pick_distinct_free_ports::<3>();
     let s0_addr = format!("127.0.0.1:{s0_port}");
     let s1_addr = format!("127.0.0.1:{s1_port}");
     let coord_addr = format!("127.0.0.1:{coord_port}");

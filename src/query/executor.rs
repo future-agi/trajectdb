@@ -5027,10 +5027,11 @@ fn enforce_statement_privileges(
 
 /// Pre-validate RBAC privileges and CREATE ownership conflicts before a Multi-Raft
 /// leader proposes `ExecuteDdl` or a SQL `ApplyLocalHttpWrite` to the Raft log.
-pub(crate) fn pre_check_ddl_authorization(
+pub(crate) fn pre_check_ddl_authorization_at_level(
     db: &TrajectDb,
     stmt: &Statement,
     active_role: Option<&str>,
+    apply_level: u32,
 ) -> Result<()> {
     enforce_statement_privileges(db, stmt, active_role)?;
     let caller = resolve_caller_identity(db, active_role)?;
@@ -5051,7 +5052,13 @@ pub(crate) fn pre_check_ddl_authorization(
             if_not_exists,
             ..
         } => {
+            let db_name = database.as_deref().unwrap_or("default");
+            let table_lower = name.to_ascii_lowercase();
+            let enforce_default_collision = db_name.eq_ignore_ascii_case("default")
+                && apply_level >= crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
             let mut allow_shared_retry = false;
+            let mut role_allows_target = caller.is_admin;
+            let mut non_admin_role_name: Option<String> = None;
             if let Some(role_name) = active_role {
                 let guard = db
                     .inner
@@ -5061,14 +5068,54 @@ pub(crate) fn pre_check_ddl_authorization(
                     && !role.is_superuser
                     && !role.can_admin
                 {
-                    let table_lower = name.to_ascii_lowercase();
                     if guard.eval_lsm.get_materialized_view(&table_lower)?.is_some() {
                         return Err(DbError::PermissionDenied(format!(
                             "permission denied: role '{}' cannot shadow materialized view '{}'",
                             role.role_name, name
                         )));
                     }
-                    allow_shared_retry = *if_not_exists && role.allows_table(&table_lower);
+                    role_allows_target = role.allows_table(&table_lower);
+                    allow_shared_retry = *if_not_exists && role_allows_target;
+                    non_admin_role_name = Some(role.role_name.clone());
+                }
+            }
+            if enforce_default_collision {
+                let (has_rel_table, has_stored_view) = {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    (
+                        guard.eval_lsm.user_table_exists(&table_lower)?,
+                        guard.eval_lsm.get_materialized_view(&table_lower)?.is_some(),
+                    )
+                };
+                if has_rel_table {
+                    if !role_allows_target {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: table '{name}' already exists"
+                        )));
+                    }
+                    if *if_not_exists {
+                        return Ok(());
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "table '{name}' already exists"
+                    )));
+                }
+                let has_incremental_mv = db.mv_catalog().get_mv(name)?.is_some();
+                if has_stored_view || has_incremental_mv {
+                    if let Some(ref rname) = non_admin_role_name {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: role '{rname}' cannot shadow materialized view '{name}'"
+                        )));
+                    }
+                    if *if_not_exists {
+                        return Ok(());
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "cannot create table '{name}': name conflicts with an existing materialized view"
+                    )));
                 }
             }
             db.custom_tables().check_create_owner_precheck(
@@ -9419,6 +9466,7 @@ fn execute_statement_inner_body(
             let caller = resolve_caller_identity(db, active_role)?;
             let mut allow_shared_retry = false;
             let mut role_allows_target = caller.is_admin;
+            let mut non_admin_role_name: Option<String> = None;
             if let Some(role_name) = active_role {
                 let guard = db
                     .inner
@@ -9438,15 +9486,26 @@ fn execute_statement_inner_body(
                     // WRITE alone permits creation, but not reuse of a shared table.
                     role_allows_target = role.allows_table(&table_lower);
                     allow_shared_retry = if_not_exists && role_allows_target;
+                    non_admin_role_name = Some(role.role_name.clone());
                 }
             }
-            if db_name.eq_ignore_ascii_case("default") {
-                let guard = db
-                    .inner
-                    .read()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if db_name.eq_ignore_ascii_case("default")
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                )
+            {
                 let table_lower = name.to_ascii_lowercase();
-                if effective_table_exists_in(&guard, session_id, &table_lower)? {
+                let (has_rel_table, has_stored_view) = {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    (
+                        effective_table_exists_in(&guard, session_id, &table_lower)?,
+                        guard.eval_lsm.get_materialized_view(&table_lower)?.is_some(),
+                    )
+                };
+                if has_rel_table {
                     if !role_allows_target {
                         return Err(DbError::PermissionDenied(format!(
                             "permission denied: table '{name}' already exists"
@@ -9459,7 +9518,13 @@ fn execute_statement_inner_body(
                         "table '{name}' already exists"
                     )));
                 }
-                if guard.eval_lsm.get_materialized_view(&table_lower)?.is_some() {
+                let has_incremental_mv = db.mv_catalog().get_mv(&name)?.is_some();
+                if has_stored_view || has_incremental_mv {
+                    if let Some(ref rname) = non_admin_role_name {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: role '{rname}' cannot shadow materialized view '{name}'"
+                        )));
+                    }
                     if if_not_exists {
                         return Ok(ok_status_res(&format!("CREATE TABLE {name}"), 0, start));
                     }
@@ -147095,6 +147160,92 @@ mod tests {
             view_conflict.is_err(),
             "CREATE TABLE without IF NOT EXISTS on existing view must fail"
         );
+
+        // ClickHouse incremental MV collision: IF NOT EXISTS is a no-op and plain CREATE errors.
+        db.query(
+            "CREATE MATERIALIZED VIEW spans_inc_mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+        db.query("CREATE TABLE IF NOT EXISTS spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+            .unwrap();
+        assert!(
+            db.custom_tables().resolve_table_name("spans_inc_mv").is_none(),
+            "CREATE TABLE IF NOT EXISTS must not shadow incremental MV 'spans_inc_mv'"
+        );
+        assert!(
+            db.query("CREATE TABLE spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+                .is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing incremental MV must fail"
+        );
+
+        // Leader pre-proposal check matches apply level 3 and preserves level 2 compatibility.
+        let plain_custom_stmt = crate::query::parser::parse_query(
+            "CREATE TABLE orders (id Int64, v String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        assert!(
+            pre_check_ddl_authorization_at_level(
+                &db,
+                &plain_custom_stmt,
+                None,
+                crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+            )
+            .is_err(),
+            "leader pre-check at level 3 must reject custom table collision with relational table"
+        );
+        assert!(
+            pre_check_ddl_authorization_at_level(
+                &db,
+                &plain_custom_stmt,
+                None,
+                crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD - 1,
+            )
+            .is_ok(),
+            "leader pre-check below level 3 must keep level-2 rolling-upgrade compatibility"
+        );
+        let inc_mv_stmt = crate::query::parser::parse_query(
+            "CREATE TABLE spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
+        )
+        .unwrap();
+        assert!(
+            pre_check_ddl_authorization_at_level(
+                &db,
+                &inc_mv_stmt,
+                None,
+                crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+            )
+            .is_err(),
+            "leader pre-check at level 3 must reject custom table collision with incremental MV"
+        );
+
+        // Level-2 replicated apply preserves pre-level-3 rolling-upgrade semantics while level-3
+        // replicated apply enforces the collision guard.
+        db.query("CREATE TABLE orders_l2 (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders_l2 VALUES (7, 'keep')")
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 501, || {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+            );
+            db.query("CREATE TABLE IF NOT EXISTS orders_l2 (id INT PRIMARY KEY, v TEXT)")
+                .unwrap();
+            assert!(
+                db.custom_tables().resolve_table_name("orders_l2").is_none(),
+                "level-3 replicated apply must not create shadowing custom table"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 502, || {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD - 1,
+            );
+            db.query("CREATE TABLE IF NOT EXISTS orders_l2 (id INT PRIMARY KEY, v TEXT)")
+                .unwrap();
+            assert!(
+                db.custom_tables().resolve_table_name("orders_l2").is_some(),
+                "level-2 replicated apply must preserve pre-level-3 behavior during rolling upgrades"
+            );
+        });
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

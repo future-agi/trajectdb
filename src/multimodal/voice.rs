@@ -58,7 +58,9 @@ fn known_finite_f64(v: f64) -> Option<f64> {
 /// upgrade. Direct calls and level-2+ replicated apply use `VoiceSpeaker::Unknown` and `NULL`.
 #[inline]
 pub(crate) fn legacy_voice_telemetry_defaults_active() -> bool {
-    crate::cluster::apply_level::replicated_apply_below(crate::cluster::apply_level::APPLY_LEVEL_MAX)
+    crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_VOICE_TELEMETRY_NULLS,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
