@@ -9073,7 +9073,7 @@ impl ShardRaftGroup {
         if self.preserve_downgrade || self.shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let target = self.apply_level_max();
+        let max_supported = self.apply_level_max();
         let is_single_node = {
             let mut rt = self
                 .runtime
@@ -9083,12 +9083,15 @@ impl ShardRaftGroup {
                 return Ok(false);
             }
             let current = rt.effective_apply_level();
-            if target <= current {
+            if max_supported <= current {
                 return Ok(false);
             }
-            if Self::check_voters_support_apply_level_locked(&rt, target).is_err() {
+            let Some(target) = ((current + 1)..=max_supported)
+                .rev()
+                .find(|&lvl| Self::check_voters_support_apply_level_locked(&rt, lvl).is_ok())
+            else {
                 return Ok(false);
-            }
+            };
             let cur_term = rt.node.current_term;
             if self
                 .validate_fencing_term(cur_term, Some(self.node_id))

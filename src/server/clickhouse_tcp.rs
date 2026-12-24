@@ -6702,6 +6702,7 @@ fn write_column_data<W: Write>(w: &mut W, ty: &ChType, vals: &[&JsonValue]) -> i
             for v in vals {
                 let u: u128 = match v {
                     JsonValue::Int(i) if *i >= 0 => *i as u128,
+                    JsonValue::UInt(u) => u128::from(*u),
                     JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => *f as u128,
                     JsonValue::String(s) => s.trim().parse::<u128>().unwrap_or(0),
                     _ => 0,
@@ -6738,6 +6739,7 @@ fn write_column_data<W: Write>(w: &mut W, ty: &ChType, vals: &[&JsonValue]) -> i
             for v in vals {
                 let i: i128 = match v {
                     JsonValue::Int(x) => *x as i128,
+                    JsonValue::UInt(u) => i128::from(*u),
                     JsonValue::Float(f) if f.is_finite() => *f as i128,
                     JsonValue::String(s) => s.trim().parse::<i128>().unwrap_or(0),
                     _ => 0,

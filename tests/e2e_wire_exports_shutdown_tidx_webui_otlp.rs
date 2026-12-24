@@ -2159,7 +2159,10 @@ fn sql_uint64_max_numeric_literal_roundtrips_and_orders_numerically() {
         let _lvl1 = ApplyLevelScope::enter(1);
         db2.query("SELECT c FROM u64_l1_sum FINAL").unwrap()
     };
-    let l2_final_before = db2.query("SELECT c FROM u64_l1_sum FINAL").unwrap();
+    let l2_final_before = {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        db2.query("SELECT c FROM u64_l1_sum FINAL").unwrap()
+    };
     assert_eq!(
         l1_final_before.rows,
         vec![vec![JsonValue::Int(i64::MAX)]],
