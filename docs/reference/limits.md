@@ -8,10 +8,10 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
 | --- | ---: | --- | --- |
 | Span row group | 512 rows | Start a new group when the row or raw-byte threshold is reached. | [storage/columnar_seg.rs:44](https://github.com/future-agi/trajectdb/blob/main/src/storage/columnar_seg.rs#L44) |
 | Row group raw data | 1 MiB | An oversized row can occupy its own group. | [storage/columnar_seg.rs:48](https://github.com/future-agi/trajectdb/blob/main/src/storage/columnar_seg.rs#L48) |
-| Sparse mark stride | 8,192 rows | Each mark summarizes a granule. | [storage/columnar_seg.rs:50](https://github.com/future-agi/trajectdb/blob/main/src/storage/columnar_seg.rs#L50) |
+| Sparse mark stride | 8,192 rows | Each mark summarizes a granule. | [storage/columnar_seg.rs:54](https://github.com/future-agi/trajectdb/blob/main/src/storage/columnar_seg.rs#L54) |
 | Attribute overflow | 64 buckets | Additional paths share hashed buckets. | [storage/attr_store.rs:30](https://github.com/future-agi/trajectdb/blob/main/src/storage/attr_store.rs#L30) |
 | Stateless retry budget | 32 MiB | Backpressure can reject writes when the buffer fills. | [storage/stateless_ingest.rs:56](https://github.com/future-agi/trajectdb/blob/main/src/storage/stateless_ingest.rs#L56) |
-| Stateless async flush interval | 5,000 ms | Trigger a flush of buffered spans. Outages can delay publication. | [storage/stateless_ingest.rs:141](https://github.com/future-agi/trajectdb/blob/main/src/storage/stateless_ingest.rs#L141) |
+| Stateless async flush interval | 5,000 ms | Trigger a flush of buffered spans. Outages can delay publication. | [storage/stateless_ingest.rs:148](https://github.com/future-agi/trajectdb/blob/main/src/storage/stateless_ingest.rs#L148) |
 | In-memory index text per field | 2 KiB | Index a bounded text prefix. | [engine.rs:1323](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1323) |
 | In-memory index text per span | 4 KiB | Limit text passed to the hot indexes. | [engine.rs:1325](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1325) |
 | Flattened keys per span | 4,096 keys | Further keys are omitted from the shredded index. | [storage/attr_store.rs:29](https://github.com/future-agi/trajectdb/blob/main/src/storage/attr_store.rs#L29) |
