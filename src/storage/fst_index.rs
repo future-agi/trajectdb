@@ -41,7 +41,6 @@ use crate::storage::kernel_io::MmapRegion;
 use crate::storage::merkle_dag::MerkleDagStore;
 use crate::storage::object_store::{ByteRange, ObjectStore};
 
-/// Legacy plaintext `.tidx` magic bytes (`v1`, pre-Unicode-3-gram-folding).
 #[inline]
 fn read_u16_le(slice: &[u8]) -> Result<u16> {
     let arr: [u8; 2] = slice
@@ -66,6 +65,7 @@ fn read_u64_le(slice: &[u8]) -> Result<u64> {
     Ok(u64::from_le_bytes(arr))
 }
 
+/// Legacy plaintext `.tidx` magic bytes (`v1`, pre-Unicode-3-gram-folding).
 pub const TIX1_MAGIC: &[u8; 4] = b"TIX1";
 /// Current plaintext `.tidx` magic bytes (`v2`, Rust `char::to_lowercase()` Unicode case-folding).
 pub const TIX2_MAGIC: &[u8; 4] = b"TIX2";

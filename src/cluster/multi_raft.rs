@@ -25081,10 +25081,10 @@ fn materialize_ch_jsoneachrow_body(
     Ok(Some(out.into_bytes()))
 }
 
-/// Parse a replicated ClickHouse HTTP `INSERT INTO <custom table> FORMAT JSONEachRow` write into
-/// `(header line, table name, rows)`; `None` for anything else.
 type ParsedChJsonInsert = (Option<String>, String, Vec<BTreeMap<String, JsonValue>>);
 
+/// Parse a replicated ClickHouse HTTP `INSERT INTO <custom table> FORMAT JSONEachRow` write into
+/// `(header line, table name, rows)`; `None` for anything else.
 fn parse_ch_jsoneachrow_insert(
     db: &TrajectDb,
     query: &str,

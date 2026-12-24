@@ -4099,10 +4099,16 @@ impl MerkleReadHandle {
                 let extra = store.get_range(&tpak_key, tail_start, tail_end)?;
                 buf.extend_from_slice(&extra);
             }
+            let meta_slice = buf.get(44..meta_end_in_rec).ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "{label}: truncated remote ZDF2 metadata (have {} bytes, need {meta_end_in_rec})",
+                    buf.len()
+                ))
+            })?;
             let mut meta_owned = parse_seekable_dict_meta(
                 &label,
                 block_raw_len,
-                &buf[44..meta_end_in_rec],
+                meta_slice,
                 self.key_ring.as_ref(),
             )?;
             if buf.len() as u64 == rec_len && rec_len <= REMOTE_COMPRESSED_CACHE_MAX_BYTES {

@@ -801,8 +801,8 @@ fn dot_u4_i8_scalar(codes_packed: &[u8], q_i8: &[i8]) -> i32 {
 #[inline]
 pub fn lut64_u8_16(table: &[u8; 64], idx: [u8; 16]) -> [u8; 16] {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::lut64_u8_16(table, idx) }
     }
 
@@ -827,8 +827,8 @@ pub fn lut64_u8_16(table: &[u8; 64], idx: [u8; 16]) -> [u8; 16] {
 #[inline]
 pub fn lut64_u8_slice(table: &[u8; 64], idx: &[u8], out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::lut64_u8_slice(table, idx, out) }
     }
 
@@ -857,8 +857,8 @@ pub fn lut64_u8_slice(table: &[u8; 64], idx: &[u8], out: &mut [u8]) {
 #[inline]
 pub fn filter_u8_range_128(vals: &[u8; 128], lo: u8, hi: u8) -> [u64; 2] {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::filter_u8_range_128(vals, lo, hi) }
     }
 
@@ -882,8 +882,8 @@ pub fn filter_u8_range_128(vals: &[u8; 128], lo: u8, hi: u8) -> [u64; 2] {
 #[inline]
 pub fn filter_u8_eq_128(vals: &[u8; 128], target: u8) -> [u64; 2] {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::filter_u8_eq_128(vals, target) }
     }
 
@@ -910,8 +910,8 @@ pub fn filter_u8_eq_128(vals: &[u8; 128], target: u8) -> [u64; 2] {
 #[inline]
 pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::find_byte(haystack, needle) }
     }
 
@@ -938,8 +938,8 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
 #[inline]
 pub fn sum_i64_128(vals: &[i64; 128]) -> i64 {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on all AArch64 targets.
     {
+        // SAFETY: NEON is mandatory on all AArch64 targets.
         unsafe { neon::sum_i64_128(vals) }
     }
 

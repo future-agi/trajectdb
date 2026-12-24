@@ -830,22 +830,10 @@ impl std::fmt::Debug for AlignedTensorBuffer {
 }
 
 /// Backing memory owner held alive inside `DLManagedTensor.manager_ctx`.
+#[allow(dead_code)] // Inner Arcs are held for RAII Drop ownership (memory / ring slot lifetime).
 enum TensorBacking {
     Aligned(Arc<AlignedTensorBuffer>),
     ShmSlot(Arc<ShmSlotLease>),
-}
-
-impl Drop for TensorBacking {
-    fn drop(&mut self) {
-        match self {
-            Self::Aligned(buf) => {
-                let _ = buf.as_ptr();
-            }
-            Self::ShmSlot(lease) => {
-                let _ = Arc::strong_count(lease);
-            }
-        }
-    }
 }
 
 /// Heap-allocated context pointed to by `DLManagedTensor.manager_ctx`.
@@ -2248,7 +2236,7 @@ pub struct TensorPushMeta {
     pub timeout: Duration,
 }
 
-/// Expected stream identity fields validated by [`GrpoTrajectoryFeeder::resume_rank_batches_from_token_checked`].
+/// Expected stream identity fields validated by [`GrpoStreamSampler::resume_rank_batches_from_token_checked`].
 #[derive(Debug, Clone, Copy)]
 pub struct ExpectedCursorIdentity<'a> {
     pub tenant: &'a str,
@@ -2258,7 +2246,7 @@ pub struct ExpectedCursorIdentity<'a> {
     pub seed: u64,
 }
 
-/// Rank/epoch shard coordinates for [`GrpoTrajectoryFeeder::stream_rank_to_ring`].
+/// Rank/epoch shard coordinates for [`GrpoStreamSampler::stream_rank_to_ring`].
 #[derive(Debug, Clone, Copy)]
 pub struct RankStreamSpec {
     pub rank: u32,

@@ -2350,11 +2350,11 @@ fn spawn_simple_health_listener(
     Ok(j)
 }
 
+type TopologyProposeFn = Arc<dyn Fn(&[u8]) -> (u16, String) + Send + Sync>;
+
 /// Dedicated concurrent mTLS/HTTPS `/topology` server for Raft control-plane nodes so shard ring
 /// updates are NEVER served over plaintext HTTP when TLS is active, and slow/idle sockets never
 /// stall healthy Coordinators (bounded 16-worker pool + 128-slot queue + 1s handshake deadline).
-type TopologyProposeFn = Arc<dyn Fn(&[u8]) -> (u16, String) + Send + Sync>;
-
 fn spawn_tls_topology_server(
     bind: &str,
     tls_srv: TlsServerConfig,

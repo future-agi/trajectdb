@@ -3121,7 +3121,7 @@ pub mod jni {
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out_val = dispatch_json_op(&mut db, &req_val)?;
             let out_str = out_val.to_canonical_string();
-            // SAFETY: `env` was validated above for this JNI call.
+            // SAFETY: Caller guarantees `env` is a valid live `JNIEnv*` for this JNI call (`new_jstring` checks null pointers).
             unsafe { new_jstring(env, &out_str) }
         })
     }
@@ -3147,7 +3147,7 @@ pub mod jni {
             let delta = EdgeSyncDelta::from_json(&val)?;
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out_str = db.apply_sync_delta(&delta)?.to_json().to_canonical_string();
-            // SAFETY: `env` was validated above for this JNI call.
+            // SAFETY: Caller guarantees `env` is a valid live `JNIEnv*` for this JNI call (`new_jstring` checks null pointers).
             unsafe { new_jstring(env, &out_str) }
         })
     }
@@ -3177,7 +3177,7 @@ pub mod jni {
             j_bool(&mut m, "ok", true);
             j_int(&mut m, "spans", db.stats().spans as i64);
             let out_str = JsonValue::Object(m).to_canonical_string();
-            // SAFETY: `env` was validated above for this JNI call.
+            // SAFETY: Caller guarantees `env` is a valid live `JNIEnv*` for this JNI call (`new_jstring` checks null pointers).
             unsafe { new_jstring(env, &out_str) }
         })
     }
@@ -3277,7 +3277,7 @@ pub mod jni {
             let req = unsafe { read_jstring_req(env, request_json, MAX_EDGE_SNAPSHOT_BYTES)? };
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out = db.record_compaction_json(&req)?;
-            // SAFETY: `env` was validated above for this JNI call.
+            // SAFETY: Caller guarantees `env` is a valid live `JNIEnv*` for this JNI call (`new_jstring` checks null pointers).
             unsafe { new_jstring(env, &out) }
         })
     }
@@ -3302,7 +3302,7 @@ pub mod jni {
             let mode_str = unsafe { read_jstring_req(env, mode, 256)? };
             let db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out = db.rehydrate_compaction_json(&tid, &mode_str)?;
-            // SAFETY: `env` was validated above for this JNI call.
+            // SAFETY: Caller guarantees `env` is a valid live `JNIEnv*` for this JNI call (`new_jstring` checks null pointers).
             unsafe { new_jstring(env, &out) }
         })
     }
@@ -3324,7 +3324,7 @@ pub mod jni {
             let tid = unsafe { read_jstring_req(env, trace_id, 65_536)? };
             let db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out = db.analyze_compaction_json(&tid)?;
-            // SAFETY: `env` was validated above for this JNI call.
+            // SAFETY: Caller guarantees `env` is a valid live `JNIEnv*` for this JNI call (`new_jstring` checks null pointers).
             unsafe { new_jstring(env, &out) }
         })
     }
@@ -3376,7 +3376,7 @@ pub mod jni {
             let frame = unsafe { read_jstring_req(env, frame_json, MAX_EDGE_SNAPSHOT_BYTES)? };
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
             let out = db.flight_ingest_frame_json(&frame)?;
-            // SAFETY: `env` was validated above for this JNI call.
+            // SAFETY: Caller guarantees `env` is a valid live `JNIEnv*` for this JNI call (`new_jstring` checks null pointers).
             unsafe { new_jstring(env, &out) }
         })
     }

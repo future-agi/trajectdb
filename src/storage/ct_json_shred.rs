@@ -931,10 +931,10 @@ fn extract_ast_obj_shredded(
     Ok(residual)
 }
 
-/// Encode a declared `CustomColType::Json` column as a residual parent block + up to 64 promoted
-/// first-class typed `.ctseg` sub-column blocks + 0-byte residual Bloom metadata entry.
 pub(super) type ShreddedEncodedColumns = Vec<(CtsegColEntry, Vec<u8>)>;
 
+/// Encode a declared `CustomColType::Json` column as a residual parent block + up to 64 promoted
+/// first-class typed `.ctseg` sub-column blocks + 0-byte residual Bloom metadata entry.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_shredded_json_col_from_values(
     schema: &CustomTableSchema,

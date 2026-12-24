@@ -1388,6 +1388,7 @@ pub fn simd_bitmask_and_hw(dst: &mut [u64], src: &[u64]) {
     }
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn bitmask_popcnt_scalar(mask: &[u64]) -> u64 {
     let mut total = 0u64;
