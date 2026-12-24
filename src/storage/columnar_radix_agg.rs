@@ -3689,6 +3689,7 @@ pub(super) fn execute_multi_seg_1str_count_distinct_str(
                     if p >= num_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = mask_parts_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -3853,6 +3854,7 @@ pub(super) fn execute_multi_seg_1str_count_distinct_str(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = slot_parts_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -5365,6 +5367,7 @@ pub(super) fn try_execute_multi_seg_1str_minmax_int_radix(
             if p >= num_parts {
                 break;
             }
+            ct_query_check()?;
             let chunks = radix_parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -11929,6 +11932,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                     Vec::with_capacity(k_lim.min(1024).saturating_mul(2));
                 let mut p = tid;
                 while p < seed_parts {
+                    ct_query_check()?;
                     let chunks = dst.take_part(p);
                     if !chunks.is_empty() {
                         let part_items: usize = chunks.iter().map(Vec::len).sum();
@@ -11983,6 +11987,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                         if p >= lane0_parts {
                             break;
                         }
+                        ct_query_check()?;
                         let chunks = dst.take_part(p);
                         if chunks.is_empty() {
                             continue;
@@ -12069,6 +12074,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                         if p >= lane0_parts {
                             break;
                         }
+                        ct_query_check()?;
                         let chunks = dst.take_part(p);
                         if chunks.is_empty() {
                             continue;
@@ -12161,6 +12167,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                         if p >= lane0_parts {
                             break;
                         }
+                        ct_query_check()?;
                         let chunks = dst.take_part(p);
                         if chunks.is_empty() {
                             continue;
@@ -12335,6 +12342,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                 if p >= lane1_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = l1_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -12562,6 +12570,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                         if p >= lane0_parts {
                             break;
                         }
+                        ct_query_check()?;
                         let chunks = dst.take_part(p);
                         if chunks.is_empty() {
                             continue;
@@ -12606,6 +12615,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                         if p >= lane0_parts {
                             break;
                         }
+                        ct_query_check()?;
                         let chunks = dst.take_part(p);
                         if chunks.is_empty() {
                             continue;
@@ -12650,6 +12660,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                         if p >= lane0_parts {
                             break;
                         }
+                        ct_query_check()?;
                         let chunks = dst.take_part(p);
                         if chunks.is_empty() {
                             continue;
@@ -12710,6 +12721,7 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                 if p >= lane1_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = l1_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
