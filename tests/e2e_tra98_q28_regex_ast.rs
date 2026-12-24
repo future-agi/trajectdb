@@ -1,7 +1,7 @@
 //! E2E test for TRA-98: equivalent URL-domain regex spellings must all use the
-//! AST-selected fast path (`try_execute_multi_seg_q28_radix`) and return identical rows.
+//! AST-selected fast path (`try_execute_multi_seg_derived_str_radix`) and return identical rows.
 
-use trajectdb::storage::custom_tables::q28_radix_execution_count;
+use trajectdb::storage::custom_tables::derived_str_radix_execution_count;
 use trajectdb::{DbConfig, TrajectDb};
 
 #[test]
@@ -51,15 +51,15 @@ fn tra98_q28_equivalent_regex_spellings_hit_radix_path_and_match_rows() {
 
     let mut baseline: Option<Vec<Vec<String>>> = None;
     for (pat, repl) in variants {
-        let before = q28_radix_execution_count();
+        let before = derived_str_radix_execution_count();
         let sql = format!(
             "SELECT REGEXP_REPLACE(Referer, '{pat}', '{repl}') AS d, \
              AVG(length(Referer)) AS l, COUNT(*) AS cnt, MIN(Referer) AS m \
              FROM hits WHERE Referer <> '' GROUP BY d ORDER BY cnt DESC, d ASC"
         );
         let res = db.query(&sql).unwrap();
-        let after = q28_radix_execution_count();
-        // The counter advances only when `try_execute_multi_seg_q28_radix` returns `Ok(Some(..))`,
+        let after = derived_str_radix_execution_count();
+        // The counter advances only when `try_execute_multi_seg_derived_str_radix` returns `Ok(Some(..))`,
         // so an entry that falls back to the generic path (`Ok(None)`) does not satisfy this.
         assert!(
             after > before,

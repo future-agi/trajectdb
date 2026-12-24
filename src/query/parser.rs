@@ -7596,7 +7596,7 @@ impl Parser<'_> {
                         _ => unreachable!(),
                     };
                     let unit = self.expect_str_or_ident()?.to_ascii_uppercase();
-                    // ANSI SQL optional leading-field precision, e.g. `INTERVAL '90' DAY (3)` (TPC-H Q01).
+                    // ANSI SQL optional leading-field precision, e.g. `INTERVAL '90' DAY (3)`.
                     if matches!(self.peek(), Token::LParen)
                         && matches!(self.peek_at(1), Token::IntLit(p) if *p >= 0)
                         && matches!(self.peek_at(2), Token::RParen)
@@ -7987,7 +7987,7 @@ impl Parser<'_> {
                     // PostgreSQL ordered-set aggregate syntax:
                     // - `PERCENTILE_CONT(p) WITHIN GROUP (ORDER BY col [ASC|DESC])` -> interpolating `QUANTILE`
                     // - `PERCENTILE_DISC(p) WITHIN GROUP (ORDER BY col [ASC|DESC])` -> exact discrete
-                    //   `PERCENTILE_DISC_ASC` / `PERCENTILE_DISC_DESC` (never inverted via `1 - p`, never interpolated, `TRA-57`)
+                    //   `PERCENTILE_DISC_ASC` / `PERCENTILE_DISC_DESC` (never inverted via `1 - p`, never interpolated)
                     if matches!(func_upper.as_str(), "PERCENTILE_CONT" | "PERCENTILE_DISC")
                         && args.len() == 1
                         && self.eat_kw("WITHIN")

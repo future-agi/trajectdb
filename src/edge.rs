@@ -258,7 +258,7 @@ const WAL_OP_COMPACTION_TURN: u8 = 10;
 const WAL_OP_COMPACTION_EDGE: u8 = 11;
 const WAL_OP_COMPACTION_HEAD: u8 = 12;
 const WAL_OP_COMPACTION_DELTA: u8 = 13;
-/// One Merkle node inserted by a peer sync delta (TRA-45). A later prefix-only
+/// One Merkle node inserted by a peer sync delta. A later prefix-only
 /// `ingest_messages`/`ingest_span` frame may name it, so it must replay by itself.
 /// A reader without this tag refuses the WAL; checkpoint before downgrading.
 const WAL_OP_SYNC_MERKLE_NODE: u8 = 14;
@@ -2369,7 +2369,7 @@ pub struct TrajectEdgeDb {
     wal_truncated_tail_bytes: u64,
     wal_last_error: Option<String>,
     wal_replaying: bool,
-    // Blob recipes a peer sync added with no WAL record of their own (TRA-45). put_blob logs
+    // Blob recipes a peer sync added with no WAL record of their own. put_blob logs
     // the full bytes for these instead of a reference, until a checkpoint snapshots them.
     sync_unlogged_blobs: Hash32Set,
     #[cfg(not(target_arch = "wasm32"))]
@@ -2866,7 +2866,7 @@ impl TrajectEdgeDb {
         if should_wal {
             let hash = blake3::hash(bytes);
             // A reference replays only if the blob is durable. One a peer sync added has no
-            // record of its own, so log its bytes (TRA-45).
+            // record of its own, so log its bytes.
             let existed = self.chunks.blobs.contains_key(&hash)
                 && !self.sync_unlogged_blobs.contains(&hash);
             let mut p = Vec::with_capacity(if existed { 33 } else { bytes.len().min(4096) + 16 });
@@ -3904,7 +3904,7 @@ impl TrajectEdgeDb {
 
     /// Add a directed semantic knowledge-graph edge between two memories/entities.
     /// Returns `Ok(false)` when the edge already exists. A refused store budget or a failed
-    /// WAL append returns `Err` and leaves no edge behind (TRA-45).
+    /// WAL append returns `Err` and leaves no edge behind.
     pub fn add_memory_edge(&mut self, from_id: &str, relation: &str, to_id: &str) -> Result<bool> {
         self.add_memory_edge_checked(from_id, relation, to_id)
     }
@@ -5279,7 +5279,7 @@ impl TrajectEdgeDb {
             write_bytes(&mut raw, &sf.encoded);
         }
 
-        // 11. Checkpoint WAL watermark (v2)
+        // 11. Checkpoint WAL watermark
         v_enc(self.checkpoint_wal_seq.max(self.wal_seq), &mut raw);
         // 12. Encrypted WAL epoch watermark (optional trailing v2 field; emitted only when
         // encrypted or when compaction/recorder/pairing follows so legacy v2 snapshots stay identical).
@@ -6703,7 +6703,7 @@ impl TrajectEdgeDb {
 
     /// Append a CRC32C-framed micro-WAL record `[TDWF][seq:u64][op_tag:u8][len:u32][crc32c:u32][payload]`.
     /// Once the frame is written it belongs to recovery, so a failed automatic checkpoint
-    /// afterwards is reported through `wal_stats().last_error` and never returns Err (TRA-45).
+    /// afterwards is reported through `wal_stats().last_error` and never returns Err.
     pub fn append_wal_frame(&mut self, op_tag: u8, payload: &[u8]) -> Result<u64> {
         let seq = self.append_wal_frame_no_checkpoint(op_tag, payload)?;
         self.maybe_auto_checkpoint();
@@ -6759,7 +6759,7 @@ impl TrajectEdgeDb {
             // The batch does not fit behind the frames already logged. Memory is still
             // unchanged, so a snapshot now holds exactly the state before this batch, which
             // then starts an empty WAL. Per-frame appends got the same room by checkpointing
-            // between frames; refusing here would refuse the same page on every retry (TRA-255).
+            // between frames; refusing here would refuse the same page on every retry.
             // A zero interval disables automatic checkpoints, so that handle still refuses.
             self.checkpoint()?;
         }
@@ -8132,7 +8132,7 @@ impl TrajectEdgeDb {
         }
 
         // Blobs a sync added go into this snapshot. Once it is durable, put_blob may log
-        // them by reference again (TRA-45); until then keep logging them by value.
+        // them by reference again; until then keep logging them by value.
         let snapshotted_blobs = std::mem::take(&mut self.sync_unlogged_blobs);
         #[cfg(not(target_arch = "wasm32"))]
         let snapshot = match &self.native_wal {
@@ -8644,7 +8644,7 @@ impl TrajectEdgeDb {
         // ── Phase 1b: decide every change and encode its WAL frames (still ZERO mutation) ──
         // A delta logs one frame per memory write, edge and span. Build the whole batch here
         // and admit it before anything changes, so a refusal (store budget or WAL limit)
-        // leaves memory and the WAL exactly as they were (TRA-255).
+        // leaves memory and the WAL exactly as they were.
         let log = self.wal_enabled && !self.wal_replaying;
         let blob_text = |h: &[u8; 32]| -> Option<String> {
             read_blob_phase1(h)
@@ -8760,7 +8760,7 @@ impl TrajectEdgeDb {
             edge_plan.push(i);
         }
 
-        // Every Merkle node this apply inserts gets its own frame (TRA-45). A page can end after
+        // Every Merkle node this apply inserts gets its own frame. A page can end after
         // its nodes, before the spans. A later prefix-only ingest_messages/ingest_span frame may
         // name any of these nodes, so without this frame a reopen fails with "unknown Merkle
         // prefix". Node frames come before span frames, which name only their prompt head.
@@ -8788,7 +8788,7 @@ impl TrajectEdgeDb {
         // delta), and name their prompt head only. Phase 1 checked that the head is stored or
         // in this delta; a new node has its own frame above and every stored one is already
         // durable, so replay finds the chain. Re-logging the whole conversation in each span
-        // frame made a page's WAL grow with the square of its conversation length (TRA-255).
+        // frame made a page's WAL grow with the square of its conversation length.
         if log {
             for &(src_i, hashes) in &validated_spans {
                 let s = &delta.spans[src_i];
@@ -8896,7 +8896,7 @@ impl TrajectEdgeDb {
                 continue;
             }
             if log {
-                // No frame of this batch logs a recipe by itself (TRA-45); see put_blob.
+                // No frame of this batch logs a recipe by itself; see put_blob.
                 self.sync_unlogged_blobs.insert(bh);
             }
             self.chunks.recipe_refs += chs.len() as u64;
@@ -15845,7 +15845,7 @@ mod tests {
         }
     }
 
-    // TRA-45: the public add_memory_edge reports a failed append instead of discarding it,
+    // the public add_memory_edge reports a failed append instead of discarding it,
     // and the failed call stores no edge.
     #[test]
     fn test_tra45_add_memory_edge_returns_wal_error_and_stores_nothing() {
@@ -15873,7 +15873,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // TRA-45: rollback of a multi-frame sync batch, in plaintext and encrypted WALs.
+    // rollback of a multi-frame sync batch, in plaintext and encrypted WALs.
     // 1. A short write on the second frame, with wal_sync on: the rollback cuts every byte the
     //    batch wrote, so the WAL is byte-identical to before the call and the handle stays usable.
     // 2. Another writer appends right behind the first frame: the second frame trips the length
@@ -15980,7 +15980,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // TRA-45: a frame whose write fails and whose cut-back also fails poisons the handle. Later
+    // a frame whose write fails and whose cut-back also fails poisons the handle. Later
     // appends are refused, so no acknowledged frame can follow the failed bytes, until a
     // checkpoint installs a snapshot and resets the WAL.
     #[test]
@@ -16133,7 +16133,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // TRA-255: a WAL fault on a later frame of a sync batch, after earlier frames of the same
+    // a WAL fault on a later frame of a sync batch, after earlier frames of the same
     // batch reached the file, must cut the file back to its length before the batch and restore
     // the WAL counters, with memory unchanged, so nothing of the batch replays on reopen. Covers
     // an empty WAL (the cut removes the file header too) and a WAL that already holds a frame.
@@ -17494,7 +17494,7 @@ fn set_next_wal_fault(fault: Option<WalFault>) {
 }
 
 /// Arm `fault` for WAL write number `writes + 1`; the `writes` before it succeed. This lets a
-/// test fail a later frame of a multi-frame batch after earlier frames reached the file (TRA-255).
+/// test fail a later frame of a multi-frame batch after earlier frames reached the file.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn set_wal_fault_after_writes(writes: usize, fault: Option<WalFault>) {
     WAL_FAULT_SKIP_WRITES.with(|c| c.set(writes));

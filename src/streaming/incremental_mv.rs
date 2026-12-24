@@ -2228,7 +2228,7 @@ impl CompiledRollupView {
         }
 
         // New `(time_bucket, group_key)` — enforce bounded rolling retention by evicting
-        // oldest time buckets before counting an overflow drop (`TRA-279`).
+        // oldest time buckets before counting an overflow drop.
         while st.active_groups >= self.def.max_groups_per_view && st.buckets.len() > 1 {
             let Some((&oldest_ts, _)) = st.buckets.first_key_value() else {
                 break;
@@ -4614,7 +4614,7 @@ impl IncrementalRollupEngine {
             registry.by_tenant.entry(tenant).or_default().push(compiled);
         }
 
-        // Decode optional trailing `RLWW01` / `RLWW02` LWW seen-span & retention state (`TRA-282`).
+        // Decode optional trailing `RLWW01` / `RLWW02` LWW seen-span & retention state.
         if pos + 6 <= raw.len()
             && (&raw[pos..pos + 6] == b"RLWW01" || &raw[pos..pos + 6] == b"RLWW02")
         {

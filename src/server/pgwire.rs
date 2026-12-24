@@ -1972,8 +1972,8 @@ where
         (v.salt.clone(), v.iterations)
     } else {
         // Derive a deterministic per-process salt for names without a stored verifier so
-        // repeated handshakes do not leak whether a role exists via salt stability (`TRA-169`),
-        // while always verifying CSPRNG availability fail-closed (`TRA-157`).
+        // repeated handshakes do not leak whether a role exists via salt stability,
+        // while always verifying CSPRNG availability fail-closed.
         static FALLBACK_SALT_SECRET: std::sync::Mutex<Option<[u8; 32]>> =
             std::sync::Mutex::new(None);
         let mut rng_seed = [0u8; 32];
@@ -7394,7 +7394,7 @@ fn exec_pg_sql(
         || upper.starts_with("ROLLBACK WORK TO ")
         || upper.starts_with("ROLLBACK TRANSACTION TO ");
     // Every COMMIT/END/ROLLBACK/ABORT spelling, including `AND [NO] CHAIN`, stays in PGwire
-    // so `tx_state` matches the engine transaction (`TRA-129`). A statement that ends or opens
+    // so `tx_state` matches the engine transaction. A statement that ends or opens
     // the transaction inside the engine (`EXPLAIN ANALYZE COMMIT`, `EXPLAIN ANALYZE BEGIN`) is
     // caught by the resync after the engine call and in the message loop.
     let tx_end = if is_rollback_to {
@@ -7834,7 +7834,7 @@ fn exec_pg_sql(
         default_read_only && (*tx_state == PgTxState::Idle || !engine_in_tx);
     // A Multi-Raft replica's own listener takes reads only. Besides the early keyword list, use
     // the same parser allow-list as the HTTP and ClickHouse TCP listeners, so a write the list
-    // does not name (`SHRED`, `RESTORE`, `ARCHIVE`, `BACKUP`, `REPLAY`, ...) is refused (`TRA-15`).
+    // does not name (`SHRED`, `RESTORE`, `ARCHIVE`, `BACKUP`, `REPLAY`,...) is refused.
     if multi_raft_guard
         && (is_pg_write_statement(&upper)
             || !crate::query::executor::is_read_only_sql_allow_parse_err(trimmed))
@@ -8810,7 +8810,7 @@ impl PgCatalogAccess {
     }
 }
 
-/// One compiled catalog `LIKE` pattern element (`TRA-118`).
+/// One compiled catalog `LIKE` pattern element.
 #[derive(Clone, Copy)]
 enum PgLikeTok {
     AnySeq,
@@ -8820,7 +8820,7 @@ enum PgLikeTok {
 
 /// Bounded 1D rolling DP SQL `LIKE`/`ILIKE` matcher (O(|pat|) memory, <= 2 KiB; zero OOM DoS).
 ///
-/// `escape` is the `ESCAPE '<c>'` character (`TRA-118`). `None` means no escape character, so
+/// `escape` is the `ESCAPE '<c>'` character. `None` means no escape character, so
 /// `\` stays an ordinary character as on every Standard-SQL path. The escape is resolved before
 /// ASCII case folding, so `ILIKE ... ESCAPE 'X'` still works; an escape character at the very end
 /// of the pattern is a literal, as in the shared `codec::like` matcher.
@@ -8868,7 +8868,7 @@ fn pg_like_match(val: &str, pat: &str, case_insensitive: bool, escape: Option<ch
     prev[m]
 }
 
-/// Byte range of a top-level `ESCAPE` keyword in a catalog `LIKE` right-hand side (`TRA-118`):
+/// Byte range of a top-level `ESCAPE` keyword in a catalog `LIKE` right-hand side:
 /// outside quotes and parentheses, with whitespace, a quote or `)` before it and whitespace, a
 /// quote or the end of the text after it (`'p' ESCAPE '#'`, `'p'ESCAPE'#'`, tabs, newlines).
 fn find_catalog_like_escape_kw(rhs: &str) -> Option<(usize, usize)> {
@@ -8916,7 +8916,7 @@ fn find_catalog_like_escape_kw(rhs: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// Split a catalog `LIKE` right-hand side into `(pattern, escape)` (`TRA-118`): `'pat'`,
+/// Split a catalog `LIKE` right-hand side into `(pattern, escape)`: `'pat'`,
 /// `'pat' ESCAPE '<c>'`, `'pat' ESCAPE ''` (no escape) or `'pat' ESCAPE E'\\'`. The `ESCAPE`
 /// clause is cut off before `::type` stripping and quote trimming, so it never leaks into the
 /// pattern. Returns `None` for a malformed clause (escape that is not a string literal, or a
@@ -9795,7 +9795,7 @@ fn eval_catalog_where_tri(
     }
 
     // 6. `col NOT ILIKE '...'` / `col NOT LIKE '...'` (MUST be checked BEFORE `ILIKE` / `LIKE`!)
-    //    Each accepts an optional `ESCAPE '<c>'` clause (`TRA-118`). A malformed `ESCAPE` clause
+    //    Each accepts an optional `ESCAPE '<c>'` clause. A malformed `ESCAPE` clause
     //    makes the predicate false for LIKE and NOT LIKE alike (like the oversize guards), so
     //    it can never fall through to `None`, which `catalog_row_matches_predicate` keeps.
     if let Some(pos) = find_top_level_pattern_ci(clause, " NOT ILIKE ") {
@@ -9998,7 +9998,7 @@ fn catalog_row_matches_predicate(
 
 #[test]
 fn tra118_catalog_like_escape_clause() {
-    // TRA-118: the pgwire catalog filter must honour `ESCAPE '<c>'` instead of keeping
+    // the pgwire catalog filter must honour `ESCAPE '<c>'` instead of keeping
     // " ESCAPE '#'" inside the pattern, and keep `\` literal when no ESCAPE is given.
     let columns = vec!["relname".to_string()];
     let fixtures = ["100%", r"100\x", "a_b", "axb"];
@@ -18427,7 +18427,7 @@ fn pgwire_bound_negative_numeric_parses_in_numeric_clauses() {
     }
 }
 
-/// TRA-399: the literal readers outside the three wrapped helpers (EXECUTE params, SETTINGS
+/// the literal readers outside the three wrapped helpers (EXECUTE params, SETTINGS
 /// values, ROLLOUT_FOREST gamma/lambda) read a bound negative, which Bind now sends as `(-n)`.
 /// Before Bind wrapped negatives, `-5` after `(`, `=` or `,` lexed as one literal and parsed.
 #[test]

@@ -1573,7 +1573,7 @@ mod tests {
             "materialized_path must stay bounded on 50k chain"
         );
 
-        // TRA-384: the `/tree` response body is written iteratively, without building (and later
+        // the `/tree` response body is written iteratively, without building (and later
         // dropping) a 100,000-level nested `JsonValue`.
         let body = tree.to_canonical_json(None);
         assert!(body.starts_with('{') && body.ends_with('}'));
@@ -1622,7 +1622,7 @@ mod tests {
 
     #[test]
     fn test_trace_tree_canonical_json_matches_to_json_bytes() {
-        // TRA-384: the iterative writer used by `GET /api/v1/traces/<id>/tree` must produce the
+        // the iterative writer used by `GET /api/v1/traces/<id>/tree` must produce the
         // same bytes as `to_json().to_canonical_string()`.
         let tid = TraceId::new_random();
         let mk = |id: u64, parent: Option<u64>, start: u64, dur: u64, name: &str| Span {

@@ -4733,7 +4733,7 @@ pub fn decode_stream_payload_to_spans(
 /// Decode a Kafka/NATS message payload returning `(span, had_explicit_trace_id,
 /// had_explicit_span_id)` per span so stream consumers derive deterministic BLAKE3 IDs ONLY where
 /// the decoder found none (preserving binary OTLP protobuf IDs, JSON `"id"`, and handling mixed
-/// multi-span messages accurately — `TRA-4`).
+/// multi-span messages accurately).
 pub fn decode_stream_payload_to_spans_with_id_flags(
     payload: &[u8],
     format: PayloadFormat,
@@ -4777,7 +4777,7 @@ pub fn decode_stream_payload_to_spans_with_id_flags(
             sp.attributes
                 .insert("project_id".into(), JsonValue::String(tenant_id.to_string()));
             // Stamp canonical server-side RLS tenant scope into reserved `__trajectdb_rls_scope`
-            // for LWW key isolation while keeping bare `tenant_scope()` unchanged (`TRA-13`).
+            // for LWW key isolation while keeping bare `tenant_scope` unchanged.
             sp.stamp_rls_tenant_scope(&format!("tenant_id={tenant_id}"));
         }
         if let Some(org) = org_id
@@ -5766,7 +5766,7 @@ impl StreamSourceDef {
 
     /// Validate source syntax and SSRF policy honoring an ephemeral runtime
     /// `allow_private_runtime` opt-in (`--allow-private-stream-brokers`) WITHOUT persisting
-    /// `allow_private_endpoints_for_test = true` onto the catalog entry (`TRA-4`).
+    /// `allow_private_endpoints_for_test = true` onto the catalog entry.
     pub fn validate_with_runtime_policy(&self, allow_private_runtime: bool) -> Result<()> {
         if self.source_id.trim().is_empty() || self.source_id.len() > 128 {
             return Err(DbError::InvalidArgument(

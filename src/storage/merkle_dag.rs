@@ -2980,7 +2980,7 @@ fn parse_compaction_edges_log_bytes(
 /// Returns `true` when `live_bytes` (e.g. rewritten by KMS key rotation) decodes cleanly under
 /// `key_ring` and semantically contains every compaction edge and trace-head owner present in
 /// `tape_bytes`, so tape restore can safely keep the newer live `compaction_edges.log` instead of
-/// failing on ciphertext divergence (`TRA-19`).
+/// failing on ciphertext divergence.
 pub(crate) fn compaction_edges_log_is_semantic_subset(
     tape_bytes: &[u8],
     live_bytes: &[u8],
@@ -6066,7 +6066,7 @@ struct PendingRemoteSolidBlock {
 
 /// Off-lock batched remote Merkle upload payload (holds solid blocks + standalone chunks + DAG
 /// records to be packed into 64 MiB `.tpak` + `.tidx` packfiles and uploaded to `ObjectStore`
-/// 8-way in parallel with ZERO DB lock held and ZERO solid-block recompression!).
+/// 8-way in parallel with zero DB lock held and ZERO solid-block recompression!).
 pub struct PendingRemoteMerkleBatch {
     store: Arc<dyn ObjectStore>,
     prefix: String,

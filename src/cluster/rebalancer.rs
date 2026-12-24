@@ -69,7 +69,7 @@ pub enum RebalancePhase {
     Preparing,
     Backfilling,
     Verifying,
-    /// Post-cutover roll-forward state (`TRA-18`): `target_ring` is live, source shards still
+    /// Post-cutover roll-forward state: `target_ring` is live, source shards still
     /// hold unpruned migrated traces, scatter-gather applies `X-TrajectDB-Exclude-Migrated-To`
     /// on all `pending_prune_sources`, and roll-forward retries until every source confirms prune.
     Pruning,
@@ -117,13 +117,13 @@ pub struct ActiveMigration {
     pub source_traces_pruned: u64,
     pub started_ns: u64,
     pub completed_ns: Option<u64>,
-    /// All pre-cutover source shards involved in this migration (`TRA-18`).
+    /// All pre-cutover source shards involved in this migration.
     pub source_shards: Vec<(u32, Vec<String>)>,
-    /// Source shards whose post-cutover final delta + prune have NOT yet completed (`TRA-18`).
+    /// Source shards whose post-cutover final delta + prune have NOT yet completed.
     pub pending_prune_sources: Vec<(u32, Vec<String>)>,
     /// Whether source pruning was requested on this rebalance (`true` by default).
     pub prune_source: bool,
-    /// Coordinator `route_epoch` stamped atomically at cutover (`TRA-18`).
+    /// Coordinator `route_epoch` stamped atomically at cutover.
     pub cutover_epoch: u64,
     /// Last transient post-cutover roll-forward error while remaining in `RebalancePhase::Pruning`.
     pub last_error: Option<String>,
@@ -1413,7 +1413,7 @@ impl JournalSnapshot {
 }
 
 /// Epochs are `u64`. Values above `i64::MAX` are written as exact decimal strings so a reload
-/// keeps them instead of a wrapped negative integer (`TRA-65`). Smaller values keep the JSON
+/// keeps them instead of a wrapped negative integer. Smaller values keep the JSON
 /// integer form, and the `as_u64` readers accept both.
 fn epoch_json(epoch: u64) -> JsonValue {
     match i64::try_from(epoch) {
@@ -2998,7 +2998,7 @@ pub struct ShardSplitController<T: ShardSplitTransport> {
 }
 
 /// A migration takes one route epoch on entry and one more at cutover or rollback, and one ring
-/// epoch at cutover. Reserve them before publishing dual-write state (`TRA-65`).
+/// epoch at cutover. Reserve them before publishing dual-write state.
 fn check_migration_epochs(route: u64, ring: u64) -> Result<()> {
     if route.checked_add(2).is_none() || ring.checked_add(1).is_none() {
         return Err(DbError::Storage("migration route or ring epoch exhausted".into()));
@@ -4861,7 +4861,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: journal and record epochs keep their exact value across a save and reload,
+    /// journal and record epochs keep their exact value across a save and reload,
     /// including values above `i64::MAX` that a JSON integer cannot hold.
     #[test]
     fn tra65_journal_epochs_survive_reload() {
@@ -4905,7 +4905,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-65: a migration reserves its route and ring epochs before it starts.
+    /// a migration reserves its route and ring epochs before it starts.
     #[test]
     fn tra65_migration_reserves_route_and_ring_epochs() {
         assert!(check_migration_epochs(0, 0).is_ok());

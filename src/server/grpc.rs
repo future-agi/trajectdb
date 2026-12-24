@@ -153,7 +153,7 @@ pub struct GrpcServerConfig {
     pub idle_timeout: Duration,
     /// Pre-auth wall-clock deadline (default 2s) applied in the non-blocking pre-auth gate AND
     /// capping unauthenticated frame header/payload reads and send-window stalls on workers when
-    /// auth is required (`TRA-50`). Never reset by control frames or unauthenticated
+    /// auth is required. Never reset by control frames or unauthenticated
     /// `/grpc.health.v1.Health/Check` probes; cleared immediately upon credential validation at
     /// `END_HEADERS`.
     pub pre_auth_timeout: Duration,
@@ -1151,7 +1151,7 @@ fn reject_grpc_overflow_stream(
     }
 }
 
-/// Choose the pre-auth gate entry to evict when the gate is full (`TRA-50`). `candidates` yields
+/// Choose the pre-auth gate entry to evict when the gate is full. `candidates` yields
 /// `(peer_ip, created_at, pre_authenticated)` for each gate entry in order; the result is the
 /// index to evict, or `None` when every entry is pre-authenticated (the caller then refuses the
 /// newcomer instead).
@@ -1180,7 +1180,7 @@ fn pick_pre_auth_eviction(
         .map(|(idx, _)| idx)
 }
 
-/// Non-blocking unified `h2c` + TLS 1.3 `h2` pre-auth gate (`TRA-50`): holds newly accepted
+/// Non-blocking unified `h2c` + TLS 1.3 `h2` pre-auth gate: holds newly accepted
 /// connections off the blocking gRPC worker pool while completing the TLS handshake, HTTP/2
 /// preface, zero-progress control frames (`SETTINGS`, `PING`, `WINDOW_UPDATE`, `PRIORITY`,
 /// `RST_STREAM`), and complete first `HEADERS` (+ optional `CONTINUATION`) block — rejecting
@@ -1294,7 +1294,7 @@ impl PreAuthH2Conn {
 
     /// Peek at an assembled first header block (`HEADERS` + any `CONTINUATION` fragments) without
     /// mutating `self.rx_buf` to classify whether the connection already presents valid credentials
-    /// that can bypass the pre-auth worker cap (`TRA-50`). Never performs audit fsync, WAL writes,
+    /// that can bypass the pre-auth worker cap. Never performs audit fsync, WAL writes,
     /// or remote network I/O.
     fn peek_hpack_pre_authenticated(&self, hpack_block: &[u8], db: &TrajectDb) -> bool {
         if !self.requires_auth {
@@ -1636,7 +1636,7 @@ impl PreAuthH2Conn {
                 FRAME_GOAWAY => return PreAuthPoll::Drop,
                 FRAME_DATA => {
                     // Reject DATA frames before any HEADERS frame directly inside the non-blocking
-                    // pre-auth gate so withheld 4 MiB DATA headers NEVER wake a worker (`TRA-50`).
+                    // pre-auth gate so withheld 4 MiB DATA headers NEVER wake a worker.
                     self.start_close_with_goaway(
                         now,
                         H2_ERR_PROTOCOL_ERROR,
@@ -2669,7 +2669,7 @@ impl<'a> H2ConnState<'a> {
         let dl = Instant::now() + base.saturating_add(scaled).min(H2_SEND_WINDOW_MAX_STALL);
         if !self.authenticated {
             // While unauthenticated (e.g. Health/Check with peer INITIAL_WINDOW_SIZE=0), strictly
-            // cap send-window waits at `pre_auth_deadline` and at most 500ms (`TRA-50`).
+            // cap send-window waits at `pre_auth_deadline` and at most 500ms.
             dl.min(self.pre_auth_deadline)
                 .min(Instant::now() + Duration::from_millis(500))
         } else {
@@ -2748,7 +2748,7 @@ fn authorize_h2_stream_on_end_headers(
         Ok(p) => {
             // Immediately promote the connection to authenticated once credentials validate at
             // `END_HEADERS` so legitimate slow first uploads (e.g. DATA arriving >2s later or
-            // multi-MiB DoPut streams) are never killed by `pre_auth_deadline` (`TRA-50`).
+            // multi-MiB DoPut streams) are never killed by `pre_auth_deadline`.
             conn.mark_authenticated();
             entry.principal = Some(p);
             entry.auth_token = api_key;
@@ -2882,7 +2882,7 @@ fn handle_h2_connection(
         c.conn_send_window = meta.conn_send_window;
         c.active_stream_send_window = meta.peer_initial_window_size;
         // Start the worker-phase budget fresh on pickup so channel queue wait never burns the
-        // connection's pre-auth budget (`TRA-50`).
+        // connection's pre-auth budget.
         c.last_activity = now;
         c.pre_auth_deadline = now + pre_auth_timeout.min(idle_timeout);
         if meta.pre_authenticated {
@@ -3199,7 +3199,7 @@ fn handle_h2_connection(
                     if conn.authenticated {
                         conn.note_rpc_completed();
                     } else if was_health_check && requires_auth {
-                        // Unauthenticated health probes never extend pre-auth lifetime or pin workers (`TRA-50`).
+                        // Unauthenticated health probes never extend pre-auth lifetime or pin workers.
                         conn.send_goaway(H2_ERR_NO_ERROR, b"health_check_complete");
                         break;
                     }
@@ -3271,7 +3271,7 @@ fn handle_h2_connection(
                     if conn.authenticated {
                         conn.note_rpc_completed();
                     } else if was_health_check && requires_auth {
-                        // Unauthenticated health probes never extend pre-auth lifetime or pin workers (`TRA-50`).
+                        // Unauthenticated health probes never extend pre-auth lifetime or pin workers.
                         conn.send_goaway(H2_ERR_NO_ERROR, b"health_check_complete");
                         break;
                     }

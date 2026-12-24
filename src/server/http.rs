@@ -1784,7 +1784,7 @@ struct AllowedHostEntry {
 }
 
 /// Server-side `Origin` (CSRF / cross-origin) and `Host` (DNS-rebinding) enforcement policy.
-/// Applied to every request in every auth mode before `OPTIONS` and before route dispatch (`TRA-52`).
+/// Applied to every request in every auth mode before `OPTIONS` and before route dispatch.
 #[derive(Clone, Debug)]
 pub(crate) struct HttpOriginPolicy {
     scheme: &'static str,
@@ -1964,7 +1964,7 @@ impl HttpOriginPolicy {
         };
 
         let Some(raw_origin) = req.headers.get("origin") else {
-            // Defense-in-depth (`TRA-52`): browsers omit `Origin` on no-cors `GET` requests
+            // Defense-in-depth: browsers omit `Origin` on no-cors `GET` requests
             // (such as `<img src=".../?query=...">`) and some cross-site/same-site navigations,
             // while sending `Sec-Fetch-Site`. Reject Origin-less cross-site/same-site mutating
             // requests and SQL GET query requests with HTTP 403!
@@ -3591,7 +3591,7 @@ fn run_health_probe_listener(
     }
 }
 
-/// Non-blocking concurrent health/readiness/metrics probe reactor (`TRA-111`) for auxiliary
+/// Non-blocking concurrent health/readiness/metrics probe reactor for auxiliary
 /// listeners (Coordinator, Stateless Reader). Handles up to `HEALTH_MAX_TOTAL_CONNS` concurrent
 /// connections with strict non-resetting first-byte (750ms) and total-header (1500ms) deadlines,
 /// offloading `/metrics` scrapes to dedicated workers so slow scrapes or slowloris clients never
@@ -4767,7 +4767,7 @@ fn handle_request_auth_then_decompress(
     }
     if crate::server::routes::is_public_probe_or_ui_request(req) {
         // Public probe/UI GETs run as the anonymous principal and never read the body, so an
-        // unauthenticated caller must not make the server inflate one (`TRA-100`). Drop it.
+        // unauthenticated caller must not make the server inflate one. Drop it.
         discard_unread_req_body(req);
     } else if let Some(err_resp) = decompress_req_body_in_place(req, policy) {
         return err_resp;
@@ -5168,7 +5168,7 @@ fn serve_single_http_request(
         && conn.requests_served < MAX_KEEPALIVE_REQUESTS;
 
     // Enforce Origin (CSRF / cross-origin) and loopback Host (DNS-rebinding) validation in
-    // EVERY auth mode BEFORE `OPTIONS` and BEFORE route dispatch (`TRA-52`).
+    // EVERY auth mode BEFORE `OPTIONS` and BEFORE route dispatch.
     let (mut resp, origin_validated, cors_allow_origin) = match origin_policy.validate_request(&req) {
         Err(err_resp) => (err_resp, false, None),
         Ok(allowed_origin) => {
@@ -5243,7 +5243,7 @@ fn serve_single_http_request(
                 } else {
                     // Authenticate BEFORE any `Content-Encoding` decompression on every protected
                     // path (including `POST /health` and regardless of rate-limiter settings), then
-                    // decompress `req.body` by value to avoid a 96 MiB peak clone (`TRA-100`).
+                    // decompress `req.body` by value to avoid a 96 MiB peak clone.
                     dispatch_reader_request_auth_then_decompress(
                         db,
                         shard_dbs,
@@ -7074,7 +7074,7 @@ mod p1_security_hardening_tests {
     }
 }
 
-/// TRA-364: the HTTP layer matches the ClickHouse `query` parameter by its decoded name, as the
+/// the HTTP layer matches the ClickHouse `query` parameter by its decoded name, as the
 /// handler does, so `GET /?%71uery=...` is ClickHouse SQL everywhere.
 #[cfg(test)]
 mod tra364_decoded_query_name_tests {
@@ -7238,7 +7238,7 @@ mod http_admission_limit_tests {
         );
     }
 
-    /// TRA-394 A-4: a 1 GiB cgroup limit on a 64 GiB host sizes the defaults from a quarter of
+    /// A-4: a 1 GiB cgroup limit on a 64 GiB host sizes the defaults from a quarter of
     /// the limit, not from host memory.
     #[test]
     fn admission_limits_follow_a_lower_cgroup_memory_limit() {
@@ -7304,7 +7304,7 @@ mod http_admission_limit_tests {
         assert!(queue <= (before.saturating_mul(3) / 4).max(16));
     }
 
-    /// TRA-394 A-8: `/metrics` carries the HTTP admission families once, and the counters move.
+    /// A-8: `/metrics` carries the HTTP admission families once, and the counters move.
     #[test]
     fn admission_metrics_render_and_count() {
         let value = |body: &str, name: &str| -> u64 {
@@ -7335,7 +7335,7 @@ mod http_admission_limit_tests {
         );
     }
 
-    /// TRA-394 A-3: closing the queue for shutdown closes waiting new connections at once and
+    /// A-3: closing the queue for shutdown closes waiting new connections at once and
     /// keeps the keep-alive requests that are already readable.
     #[cfg(unix)]
     #[test]

@@ -249,7 +249,7 @@ pub trait ClickHouseTcpHandler: Send + Sync + 'static {
     ) -> crate::error::Result<QueryResult>;
 
     /// Session-isolated variant of [`Self::execute_query`] used by ClickHouse Native TCP connections
-    /// so each TCP connection owns its own transaction session (`TRA-23`).
+    /// so each TCP connection owns its own transaction session.
     fn execute_query_in_session(
         &self,
         sql: &str,
@@ -330,7 +330,7 @@ pub trait ClickHouseTcpHandler: Send + Sync + 'static {
     ) -> crate::error::Result<usize>;
 
     /// Session-aware variant of [`Self::execute_insert`] refusing non-transactional native inserts
-    /// while a session transaction is active (`TRA-23`).
+    /// while a session transaction is active.
     fn execute_insert_in_session(
         &self,
         table: &str,
@@ -3702,7 +3702,7 @@ fn is_semistructured_ch_type_hint(spec: &str) -> bool {
         || up.starts_with("OBJECT(")
 }
 
-/// Resolve the authoritative ClickHouse Native wire type for a result column (`TRA-36`).
+/// Resolve the authoritative ClickHouse Native wire type for a result column.
 ///
 /// Whenever a schema-declared type hint is available and parses cleanly, it is authoritative for
 /// BOTH 0-row and non-empty results so header and data blocks always carry the exact declared
@@ -7839,7 +7839,7 @@ fn unwrap_ch_param_raw(raw: &str) -> String {
 fn sql_quote_string_literal(s: &str) -> String {
     // Escape backslashes FIRST so substituted ClickHouse parameters are 100% SQL-injection-proof
     // under `SqlDialect::ClickHouse` (where `\'`, `\\`, `\0` are decoded), while keeping `''` for
-    // single quotes (`TRA-21`).
+    // single quotes.
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -8342,7 +8342,7 @@ pub fn substitute_clickhouse_params(
             continue;
         }
         // ClickHouse single/double-quoted literals & backtick identifiers using the EXACT same
-        // scanner as `lexer::tokenize_query_with_dialect(..., SqlDialect::ClickHouse)` (`TRA-21`).
+        // scanner as `lexer::tokenize_query_with_dialect(..., SqlDialect::ClickHouse)`.
         if matches!(b, b'\'' | b'"' | b'`') {
             let start = i;
             let (next_i, _closed) = crate::query::lexer::scan_clickhouse_quoted_literal(sql, start, b);
@@ -8853,7 +8853,7 @@ mod tests {
 
     #[test]
     fn test_profile_events_block_carries_the_clickhouse_client_sample_header() {
-        // TRA-172: clickhouse-client compares every ProfileEvents block with
+        // clickhouse-client compares every ProfileEvents block with
         // ProfileEvents::getSampleBlock, even with 0 rows. A block with no columns made the
         // documented `clickhouse-client ... INSERT ... FORMAT JSONEachRow < file` exit 102
         // after the rows were stored.
@@ -9377,7 +9377,7 @@ mod tests {
             "INSERT INTO t\nFORMAT JSONEachRow\n",
             "INSERT INTO t SETTINGS async_insert = 1 FORMAT CSV",
             "INSERT INTO t FORMAT CSV SETTINGS async_insert = 1, wait_for_async_insert = 0",
-            // Positive controls: these two already streamed before TRA-172.
+            // Positive controls: these two already streamed.
             "INSERT INTO t VALUES",
             "INSERT INTO t FORMAT Native",
             // These used to stream with a bogus table name ("t format", "t settings ...").

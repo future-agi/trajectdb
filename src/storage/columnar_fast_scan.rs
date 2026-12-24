@@ -1,4 +1,4 @@
-//! ClickBench SOTA Iteration 2 — 4 General-Purpose Columnar Micro-Optimizations:
+//! General-purpose columnar scan and deduplication accelerators:
 //!
 //! 1. **Zero-Copy Parallel 256-Way Radix Dictionary Dedup** (`COUNT(DISTINCT str_col)` on
 //!    `COL_ENC_DICT_STR_FDBP` / `COL_ENC_DICT_STR`): reads ONLY dictionary headers (zero row-code
@@ -24,13 +24,13 @@ use std::sync::OnceLock;
 use super::*;
 
 #[cfg(test)]
-pub(super) static Q05_DICT_RADIX_FAST_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+pub(super) static DICT_DISTINCT_RADIX_FAST_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-pub(super) static Q17_CTB_BLOOM_PRUNED_SEGS: AtomicU64 = AtomicU64::new(0);
+pub(super) static UNORDERED_LIMIT_BLOOM_PRUNED_SEGS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-pub(super) static Q27_FDBP_DIRECT_TILES: AtomicU64 = AtomicU64::new(0);
+pub(super) static DICT_LEN_FDBP_DIRECT_TILES: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-pub(super) static Q27_HAVING_PRUNED_SEGS: AtomicU64 = AtomicU64::new(0);
+pub(super) static DICT_LEN_HAVING_PRUNED_SEGS: AtomicU64 = AtomicU64::new(0);
 
 // =============================================================================
 // 1. Zero-Copy Parallel 256-Way Radix Dictionary Dedup (COUNT(DISTINCT str_col))
@@ -50,7 +50,7 @@ fn ct_hash_bytes_strong(bytes: &[u8]) -> u64 {
 /// - `LenPrefixed`: zero-copy slice of `[len: u32][bytes]` from a cached canonical block or legacy
 ///   v1 `flags & 0x08` header-only pread.
 /// - `FlatHeader`: `DictStrFdbpHeader` loaded via partial `pread` on Compact V2 blocks
-///   with ZERO BP128 row-code I/O and ZERO re-packing!
+///   with zero BP128 row-code I/O and no re-packing.
 enum DictSegBacking {
     LenPrefixed {
         buf: Arc<Vec<u8>>,
@@ -76,7 +76,7 @@ impl DictSegBacking {
     }
 }
 
-/// Compact 16-byte handle scattered across 256 radix partitions with ZERO string byte copies.
+/// Compact 16-byte handle scattered across 256 radix partitions without string byte copies.
 /// `entry_off == u32::MAX` is reserved as the empty-slot sentinel in [`FlatDictRefSet`].
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -335,7 +335,7 @@ fn load_seg_dict_backing_header_only(
                 let flags = probe[2];
                 if (flags & DICT_FDBP_FLAG_COMPACT_V2) != 0 {
                     // Compact V2 front-coded Zstd dictionary: delegate to the real
-                    // partial-pread header reader (ZERO BP128 row-code I/O, ZERO block_cache
+                    // partial-pread header reader (no BP128 row-code I/O or block_cache
                     // pollution!).
                     if let Some(hdr) = read_dict_str_fdbp_header_only(
                         seg,
@@ -738,7 +738,7 @@ fn try_execute_multi_seg_ungrouped_count_distinct_dict_fast_inner(
     p2_mem.check()?;
 
     #[cfg(test)]
-    Q05_DICT_RADIX_FAST_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+    DICT_DISTINCT_RADIX_FAST_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
 
     let total: u64 = worker_totals.into_iter().sum::<u64>()
         + u64::from(seen_empty.load(AtomicOrdering::Relaxed));
@@ -754,7 +754,7 @@ fn try_execute_multi_seg_ungrouped_count_distinct_dict_fast_inner(
 
 /// Conservative `.ctb` Split-Block Bloom test for a small set of candidate `i64` keys.
 /// Returns `false` ONLY when the segment's CRC-verified `.ctb` filter mathematically proves
-/// NONE of `candidates` exist in the segment (ZERO false negatives).
+/// none of `candidates` exist in the segment (zero false negatives).
 #[inline]
 pub(super) fn seg_int_bloom_may_contain_any(
     seg: &CtsegMeta,
@@ -936,13 +936,13 @@ pub(super) fn build_2phase_p2_work_with_ctb_bloom(
     }
     #[cfg(test)]
     if pruned_by_bloom > 0 {
-        Q17_CTB_BLOOM_PRUNED_SEGS.fetch_add(pruned_by_bloom, AtomicOrdering::Relaxed);
+        UNORDERED_LIMIT_BLOOM_PRUNED_SEGS.fetch_add(pruned_by_bloom, AtomicOrdering::Relaxed);
     }
     Ok(out)
 }
 
 /// Output of smart `.ctb` selectivity-ranked candidate selection for unordered
-/// `GROUP BY ... LIMIT K` (`Q17`): the `<= k_lim` chosen indices into `discovered_keys`
+/// `GROUP BY... LIMIT K`: the `<= k_lim` chosen indices into `discovered_keys`
 /// (minimizing the union of remaining segments that may contain ANY chosen key) and the exact
 /// Phase-2 `(seg_idx, start_row)` work list.
 pub(super) struct Selected2PhasePlan {
@@ -956,7 +956,7 @@ pub(super) struct Selected2PhasePlan {
 ///   segment(s)), probes each remaining segment's zone map + lazy `.ctb` Split-Block Bloom
 ///   filter in parallel for every candidate's integer group key(s).
 /// - Greedily selects the `k_lim` candidates minimizing the total union of remaining segments
-///   (naturally avoiding ubiquitous values present in every segment, with ZERO special-casing!).
+///   (naturally avoiding ubiquitous values present in every segment, without special-casing).
 /// - Returns the exact remaining segment union (`p2_work`) with zero false negatives.
 pub(super) fn select_2phase_candidates_and_p2_work_with_ctb_bloom(
     active_segs: &[&CtsegMeta],
@@ -1235,7 +1235,7 @@ pub(super) fn select_2phase_candidates_and_p2_work_with_ctb_bloom(
     }
     #[cfg(test)]
     if pruned_by_bloom > 0 {
-        Q17_CTB_BLOOM_PRUNED_SEGS.fetch_add(pruned_by_bloom, AtomicOrdering::Relaxed);
+        UNORDERED_LIMIT_BLOOM_PRUNED_SEGS.fetch_add(pruned_by_bloom, AtomicOrdering::Relaxed);
     }
 
     Ok(Selected2PhasePlan {
@@ -1245,7 +1245,7 @@ pub(super) fn select_2phase_candidates_and_p2_work_with_ctb_bloom(
 }
 
 // =============================================================================
-// 3. Q27: Native DICT_STR_FDBP / DICT_STR Direct Length Pass + HAVING Heavy-Hitter Filter
+// 3. Native DICT_STR_FDBP / DICT_STR Direct Length Pass + HAVING Heavy-Hitter Filter
 // =============================================================================
 
 /// Exact precomputed per-segment dictionary length lookup table for fused `AVG(length(col))` /
@@ -1674,7 +1674,7 @@ pub(super) fn precompute_having_heavy_int_keys(
     {
         let pruned = active_segs.len().saturating_sub(surviving_segs.len()) as u64;
         if pruned > 0 {
-            Q27_HAVING_PRUNED_SEGS.fetch_add(pruned, AtomicOrdering::Relaxed);
+            DICT_LEN_HAVING_PRUNED_SEGS.fetch_add(pruned, AtomicOrdering::Relaxed);
         }
     }
 
@@ -1693,24 +1693,24 @@ pub(super) fn precompute_having_heavy_int_keys(
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Q27DictLenShape {
+pub(super) enum DictLenAggShape {
     LenAndCount { len_idx: usize, cnt_idx: usize },
     SingleLen,
 }
 
-/// High-speed direct 128-row BP128 block scanner for `Q27` on `DictStrFdbp` (when both `gv` and
+/// High-speed direct 128-row BP128 block scanner for on `DictStrFdbp` (when both `gv` and
 /// `sv` are null-free, `gv` is `Int64Bp128`, and aggs are `LenAndCount` or `SingleLen`):
-/// - Constant `gv` BP128 block (`CounterID` sorted!): checks `heavy_keys` & `run_k` ONCE per 128 rows!
-/// - Constant `d.ids` BP128 block: O(1) `slen * take` with ZERO loop!
+/// - Constant `gv` BP128 block (`tenant_id` sorted!): checks `heavy_keys` & `run_k` ONCE per 128 rows!
+/// - Constant `d.ids` BP128 block: O(1) `slen * take` without an inner loop.
 /// - Branchless empty-string skipping (`dict_lens[ec] == 0` -> `blk_sum += dict_lens[c]; blk_cnt += u64::from(c != ec)`)!
 /// - Direct `unpack_block()` into L1 `[u64; 128]` with zero `unpack_range_i64` scratch copy!
 #[allow(clippy::too_many_arguments)]
-pub(super) fn scan_q27_fdbp_bp128_nullfree_tile<F>(
+pub(super) fn scan_dict_len_fdbp_bp128_nullfree_tile<F>(
     g_bp: &ParsedInt64Bp128<'_>,
     d: &FdbpIdsView<'_>,
     meta: &FusedDictLenMeta,
     skip_empty: bool,
-    shape: Q27DictLenShape,
+    shape: DictLenAggShape,
     heavy_keys: Option<&FlatI64Set>,
     t: usize,
     start: usize,
@@ -1731,7 +1731,7 @@ pub(super) fn scan_q27_fdbp_bp128_nullfree_tile<F>(
     }
 
     #[cfg(test)]
-    Q27_FDBP_DIRECT_TILES.fetch_add(1, AtomicOrdering::Relaxed);
+    DICT_LEN_FDBP_DIRECT_TILES.fetch_add(1, AtomicOrdering::Relaxed);
 
     let tile_no_empty = !skip_empty
         || empty_code.is_none()
@@ -1761,12 +1761,12 @@ pub(super) fn scan_q27_fdbp_bp128_nullfree_tile<F>(
         if *run_cnt > 0 {
             let accs = lmap.accs_slice_mut(run_off);
             match shape {
-                Q27DictLenShape::LenAndCount { len_idx, cnt_idx } => {
+                DictLenAggShape::LenAndCount { len_idx, cnt_idx } => {
                     accs[len_idx].int_sum += *run_sum as i128;
                     accs[len_idx].add_count(*run_cnt);
                     accs[cnt_idx].add_count(*run_cnt);
                 }
-                Q27DictLenShape::SingleLen => {
+                DictLenAggShape::SingleLen => {
                     accs[0].int_sum += *run_sum as i128;
                     accs[0].add_count(*run_cnt);
                 }
@@ -1940,17 +1940,17 @@ pub(super) fn scan_q27_fdbp_bp128_nullfree_tile<F>(
 }
 
 // =============================================================================
-// 4. Q04: Register-Level Consecutive-Row Duplicate Skip + Direct BP128 Unpack
+// 4. Register-Level Consecutive-Row Duplicate Skip + Direct BP128 Unpack
 // =============================================================================
 
-/// Dense unfiltered tile scanner for ungrouped `COUNT(DISTINCT int_col)` (`Q04`):
+/// Dense unfiltered tile scanner for ungrouped `COUNT(DISTINCT int_col)`:
 /// - Unpacks `Int64Bp128` blocks directly into an L1 `[u64; 128]` buffer (zero `unpack_range_i64`
 ///   scratch copy!).
 /// - Emits constant 128-row BP128 blocks in O(1) (1 value instead of 128).
 /// - Keeps `prev_val` in a CPU register (`if v == prev_val { continue; }`) BEFORE touching
 ///   `L1I64PreDedup::check_insert_no_rle`, skipping 60–80% of rows on clustered columns in 1 cycle!
 #[inline]
-pub(super) fn scan_q04_dense_unfiltered_tile(
+pub(super) fn scan_dense_int_distinct_unfiltered_tile(
     view: &CtBlockView<'_>,
     dv_nbm: Option<&[u8]>,
     r_lo: usize,
@@ -2158,21 +2158,21 @@ pub(super) fn scan_q04_dense_unfiltered_tile(
 }
 
 // =============================================================================
-// 5. Q08/Q09: Direct BP128 Unpack + Register-Level Consecutive `(g, u)` Skip +
+// 5. Direct BP128 Unpack + Register-Level Consecutive `(g, u)` Skip +
 //    Inline Agg Run-Collapse for `GROUP BY int_col` + `COUNT(DISTINCT int_col)`
 // =============================================================================
 
 /// Dense, unfiltered, non-null tile scanner for `GROUP BY int_col` + `COUNT(DISTINCT int_col)`
 /// (+ optional `<= 4` inline numeric aggregates `COUNT(*)/COUNT(col)/SUM(int)/AVG(int)`,
-/// ClickBench `Q08` and `Q09`!):
+/// columnar):
 /// - Unpacks `Int64Bp128` blocks directly into L1 `[u64; 128]` buffers (respecting `p.scale`!),
 ///   eliminating `unpack_i64_range` double-copies and intermediate allocations.
 /// - Handles constant 128-row BP128 blocks in O(1) (including skipping unpack of constant-0
-///   inline columns such as `AdvEngineID`!).
+///   inline columns such as `category_id`!).
 /// - Keeps `(has_prev, prev_g, prev_u)` in CPU registers to skip consecutive duplicate `(g, u)`
 ///   pairs in 1 cycle before calling `L1PairPreDedup::check_insert_no_rle`.
 /// - Collapses consecutive identical `g` runs into CPU registers `(run_k, run_cnt, run_sums)`
-///   before touching `FlatIntInlineMap`, slashing `Q09` hash-table probes by 3-5x!
+///   before touching `FlatIntInlineMap`, slashing hash-table probes by 3-5x!
 pub(super) type DenseInlineAccs<'a> = (i64, &'a mut [[InlineNumAcc; 4]], &'a mut [u64]);
 
 #[allow(clippy::too_many_arguments)]
@@ -2277,7 +2277,7 @@ pub(super) fn scan_1int_count_distinct_dense_tile(
             let u_const = u_meta.bit_width == 0 && (!u_is_delta || u_meta.delta_base == 0);
 
             if other_n == 0 {
-                // Q08 fast lane: zero inline agg overhead!
+                // fast lane: zero inline agg overhead!
                 if g_const && u_const {
                     let k = (g_meta.base_val as i64).wrapping_mul(g_scale);
                     let u = (u_meta.base_val as i64).wrapping_mul(u_scale);
@@ -2363,7 +2363,7 @@ pub(super) fn scan_1int_count_distinct_dense_tile(
                 continue;
             }
 
-            // Q09 fast lane (`other_n in 1..=4`): inspect/unpack inline agg columns for block `b`.
+            // fast lane (`other_n in 1..=4`): inspect/unpack inline agg columns for block `b`.
             let mut o_const_val: [Option<i64>; 4] = [None; 4];
             let take = local_end - local_start;
             for oi in 0..other_n {
@@ -2561,16 +2561,16 @@ pub(super) fn scan_1int_count_distinct_dense_tile(
 }
 
 // =============================================================================
-// Unit Tests for All 4 ClickBench SOTA Iteration-2 Micro-Optimizations
+// Unit Tests for All 4 columnar Micro-Optimizations
 // =============================================================================
 
 #[cfg(test)]
-mod ct_micro_sota_tests {
+mod columnar_fast_scan_tests {
     use super::*;
 
     fn micro_tmp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "tdb_micro_sota_{tag}_{}_{}",
+            "tdb_fast_scan_{tag}_{}_{}",
             std::process::id(),
             now_unix_nanos()
         ));
@@ -2585,11 +2585,11 @@ mod ct_micro_sota_tests {
     }
 
     #[test]
-    fn q05_parallel_radix_dict_dedup_exact_across_segments_nulls_and_empty() {
-        let dir = micro_tmp_dir("q05_dict_dedup");
+    fn parallel_radix_dict_dedup_exact_across_segments_nulls_and_empty() {
+        let dir = micro_tmp_dir("dict_dedup");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
-            "t_q05",
+            "t_dict_dedup",
             vec![
                 CustomColDef::new("k", CustomColType::Int64),
                 CustomColDef::new("s", CustomColType::String),
@@ -2624,16 +2624,16 @@ mod ct_micro_sota_tests {
                 }
                 batch.push(row);
             }
-            store.insert_rows("t_q05", batch).unwrap();
-            store.flush_table("t_q05").unwrap();
+            store.insert_rows("t_dict_dedup", batch).unwrap();
+            store.flush_table("t_dict_dedup").unwrap();
         }
 
         // Verify cold run (cache clear) AND hot run (cache warm) both hit the zero-copy dict path!
         store.clear_block_cache();
-        let before = Q05_DICT_RADIX_FAST_EXECUTIONS.load(AtomicOrdering::Relaxed);
+        let before = DICT_DISTINCT_RADIX_FAST_EXECUTIONS.load(AtomicOrdering::Relaxed);
         let cold = store
             .aggregate_columnar_fast_multi_topk_with_having(
-                "t_q05",
+                "t_dict_dedup",
                 false,
                 &[],
                 &[],
@@ -2642,19 +2642,19 @@ mod ct_micro_sota_tests {
                 None,
             )
             .unwrap()
-            .expect("fast agg must run on cold Q05");
-        let after_cold = Q05_DICT_RADIX_FAST_EXECUTIONS.load(AtomicOrdering::Relaxed);
+            .expect("fast agg must run on cold dict-dedup");
+        let after_cold = DICT_DISTINCT_RADIX_FAST_EXECUTIONS.load(AtomicOrdering::Relaxed);
         assert!(
             after_cold > before,
-            "cold Q05 must execute zero-copy parallel dict dedup"
+            "cold dict-dedup must execute zero-copy parallel dict dedup"
         );
         assert_eq!(cold[0].1[0], JsonValue::Int(expected.len() as i64));
 
         // Populate cache via normal scan and re-run hot.
-        let _ = store.read_rows_filtered("t_q05", &[], None, None).unwrap();
+        let _ = store.read_rows_filtered("t_dict_dedup", &[], None, None).unwrap();
         let hot = store
             .aggregate_columnar_fast_multi_topk_with_having(
-                "t_q05",
+                "t_dict_dedup",
                 false,
                 &[],
                 &[],
@@ -2663,11 +2663,11 @@ mod ct_micro_sota_tests {
                 None,
             )
             .unwrap()
-            .expect("fast agg must run on hot Q05");
-        let after_hot = Q05_DICT_RADIX_FAST_EXECUTIONS.load(AtomicOrdering::Relaxed);
+            .expect("fast agg must run on hot dict-dedup");
+        let after_hot = DICT_DISTINCT_RADIX_FAST_EXECUTIONS.load(AtomicOrdering::Relaxed);
         assert!(
             after_hot > after_cold,
-            "hot Q05 must execute zero-copy parallel dict dedup"
+            "hot dict-dedup must execute zero-copy parallel dict dedup"
         );
         assert_eq!(hot[0].1[0], JsonValue::Int(expected.len() as i64));
 
@@ -2675,11 +2675,11 @@ mod ct_micro_sota_tests {
     }
 
     #[test]
-    fn q17_2phase_unordered_limit_prunes_segments_with_ctb_bloom_and_survives_corruption() {
-        let dir = micro_tmp_dir("q17_ctb_bloom");
+    fn two_phase_unordered_limit_prunes_segments_with_ctb_bloom_and_survives_corruption() {
+        let dir = micro_tmp_dir("ctb_bloom");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
-            "t_q17",
+            "t_ctb_bloom",
             vec![
                 CustomColDef::new("cid", CustomColType::Int64),
                 CustomColDef::new("uid", CustomColType::Int64),
@@ -2727,15 +2727,15 @@ mod ct_micro_sota_tests {
                 row.insert("phrase".into(), JsonValue::String(phrase));
                 batch.push(row);
             }
-            store.insert_rows("t_q17", batch).unwrap();
-            store.flush_table("t_q17").unwrap();
+            store.insert_rows("t_ctb_bloom", batch).unwrap();
+            store.flush_table("t_ctb_bloom").unwrap();
         }
 
-        // Reopen cold so `int_bloom_cache` starts `Unloaded` (testing lazy `.ctb` load on cold Q17!).
+        // Reopen cold so `int_bloom_cache` starts `Unloaded` (testing lazy `.ctb` load on cold).
         drop(store);
         let store = CustomTableStore::open(&dir).unwrap();
         {
-            let g = store.tables.get("t_q17").unwrap();
+            let g = store.tables.get("t_ctb_bloom").unwrap();
             assert_eq!(g.segments.len(), 8);
             for seg in &g.segments {
                 assert!(
@@ -2750,10 +2750,10 @@ mod ct_micro_sota_tests {
             order_by: Vec::new(),
             limit: 5,
         };
-        let pruned_before = Q17_CTB_BLOOM_PRUNED_SEGS.load(AtomicOrdering::Relaxed);
+        let pruned_before = UNORDERED_LIMIT_BLOOM_PRUNED_SEGS.load(AtomicOrdering::Relaxed);
         let rows = store
             .aggregate_columnar_fast_multi_topk_with_having(
-                "t_q17",
+                "t_ctb_bloom",
                 false,
                 &[],
                 &["uid".into(), "phrase".into()],
@@ -2763,7 +2763,7 @@ mod ct_micro_sota_tests {
             )
             .unwrap()
             .expect("2-phase unordered LIMIT probe must run");
-        let pruned_after = Q17_CTB_BLOOM_PRUNED_SEGS.load(AtomicOrdering::Relaxed);
+        let pruned_after = UNORDERED_LIMIT_BLOOM_PRUNED_SEGS.load(AtomicOrdering::Relaxed);
 
         assert_eq!(rows.len(), 5);
         assert!(
@@ -2787,17 +2787,17 @@ mod ct_micro_sota_tests {
         }
 
         // Corrupt `.ctb` sidecar on seg 5 (which holds cross-segment matches) -> MUST fall back
-        // conservatively with ZERO false negatives!
+        // conservatively with zero false negatives.
         let seg5_path = {
-            let g = store.tables.get("t_q17").unwrap();
+            let g = store.tables.get("t_ctb_bloom").unwrap();
             g.segments[5].path.clone()
         };
-        fs::write(ctseg_ctb_path(&seg5_path), b"CORRUPT_CTB_Q17").unwrap();
+        fs::write(ctseg_ctb_path(&seg5_path), b"CORRUPT_CTB_BLOOM").unwrap();
         drop(store);
         let store = CustomTableStore::open(&dir).unwrap();
         let rows2 = store
             .aggregate_columnar_fast_multi_topk_with_having(
-                "t_q17",
+                "t_ctb_bloom",
                 false,
                 &[],
                 &["uid".into(), "phrase".into()],
@@ -2825,11 +2825,11 @@ mod ct_micro_sota_tests {
     }
 
     #[test]
-    fn q27_fdbp_direct_len_pass_char_len_and_having_heavy_hitter_prune() {
-        let dir = micro_tmp_dir("q27_fdbp_having");
+    fn fdbp_direct_len_pass_char_len_and_having_heavy_hitter_prune() {
+        let dir = micro_tmp_dir("fdbp_having");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
-            "t_q27",
+            "t_dict_len",
             vec![
                 CustomColDef::new("cid", CustomColType::Int64),
                 CustomColDef::new("url", CustomColType::String),
@@ -2870,8 +2870,8 @@ mod ct_micro_sota_tests {
                 row.insert("url".into(), JsonValue::String(u.to_string()));
                 batch.push(row);
             }
-            store.insert_rows("t_q27", batch).unwrap();
-            store.flush_table("t_q27").unwrap();
+            store.insert_rows("t_dict_len", batch).unwrap();
+            store.flush_table("t_dict_len").unwrap();
         };
 
         let mut s0 = Vec::new();
@@ -2915,11 +2915,11 @@ mod ct_micro_sota_tests {
             rhs: 150.0,
         };
 
-        let tiles_before = Q27_FDBP_DIRECT_TILES.load(AtomicOrdering::Relaxed);
-        let pruned_before = Q27_HAVING_PRUNED_SEGS.load(AtomicOrdering::Relaxed);
+        let tiles_before = DICT_LEN_FDBP_DIRECT_TILES.load(AtomicOrdering::Relaxed);
+        let pruned_before = DICT_LEN_HAVING_PRUNED_SEGS.load(AtomicOrdering::Relaxed);
         let rows_byte = store
             .aggregate_columnar_fast_multi_topk_with_having(
-                "t_q27",
+                "t_dict_len",
                 false,
                 std::slice::from_ref(&pred),
                 &["cid".into()],
@@ -2931,10 +2931,10 @@ mod ct_micro_sota_tests {
                 Some(&having),
             )
             .unwrap()
-            .expect("Q27 byte-len fast path must run");
-        let tiles_after = Q27_FDBP_DIRECT_TILES.load(AtomicOrdering::Relaxed);
-        let pruned_after = Q27_HAVING_PRUNED_SEGS.load(AtomicOrdering::Relaxed);
-        assert!(tiles_after > tiles_before, "Q27 FDBP direct tile pass must fire");
+            .expect("dict byte-len fast path must run");
+        let tiles_after = DICT_LEN_FDBP_DIRECT_TILES.load(AtomicOrdering::Relaxed);
+        let pruned_after = DICT_LEN_HAVING_PRUNED_SEGS.load(AtomicOrdering::Relaxed);
+        assert!(tiles_after > tiles_before, "FDBP direct tile pass must fire");
         assert!(
             pruned_after >= pruned_before + 2,
             "HAVING heavy-hitter pre-filter must prune 2 light-only segments"
@@ -2964,7 +2964,7 @@ mod ct_micro_sota_tests {
         // Also test `AvgCharLen` (`AVG(char_length(url))`) multi-byte UTF-8 parity!
         let rows_char = store
             .aggregate_columnar_fast_multi_topk_with_having(
-                "t_q27",
+                "t_dict_len",
                 false,
                 &[pred],
                 &["cid".into()],
@@ -2976,7 +2976,7 @@ mod ct_micro_sota_tests {
                 Some(&having),
             )
             .unwrap()
-            .expect("Q27 char-len fast path must run");
+            .expect("dict char-len fast path must run");
         assert_eq!(rows_char.len(), 2);
         for (gk, aggs) in rows_char {
             let JsonValue::Int(cid) = gk[0] else {
@@ -2997,11 +2997,11 @@ mod ct_micro_sota_tests {
     }
 
     #[test]
-    fn q04_register_rle_and_direct_bp128_count_distinct_int_exact() {
-        let dir = micro_tmp_dir("q04_rle_bp128");
+    fn register_rle_and_direct_bp128_count_distinct_int_exact() {
+        let dir = micro_tmp_dir("rle_bp128");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
-            "t_q04",
+            "t_int_distinct",
             vec![
                 CustomColDef::new("cid", CustomColType::Int64),
                 CustomColDef::new("uid", CustomColType::Int64),
@@ -3040,13 +3040,13 @@ mod ct_micro_sota_tests {
                 }
                 batch.push(row);
             }
-            store.insert_rows("t_q04", batch).unwrap();
-            store.flush_table("t_q04").unwrap();
+            store.insert_rows("t_int_distinct", batch).unwrap();
+            store.flush_table("t_int_distinct").unwrap();
         }
 
         let res1 = store
             .aggregate_columnar_fast_multi_topk_with_having(
-                "t_q04",
+                "t_int_distinct",
                 false,
                 &[],
                 &[],
@@ -3055,12 +3055,12 @@ mod ct_micro_sota_tests {
                 None,
             )
             .unwrap()
-            .expect("Q04 non-null fast path must run");
+            .expect("int-distinct non-null fast path must run");
         assert_eq!(res1[0].1[0], JsonValue::Int(expected_uid.len() as i64));
 
         let res2 = store
             .aggregate_columnar_fast_multi_topk_with_having(
-                "t_q04",
+                "t_int_distinct",
                 false,
                 &[],
                 &[],
@@ -3069,22 +3069,22 @@ mod ct_micro_sota_tests {
                 None,
             )
             .unwrap()
-            .expect("Q04 nullable fast path must run");
+            .expect("int-distinct nullable fast path must run");
         assert_eq!(res2[0].1[0], JsonValue::Int(expected_nullable.len() as i64));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_micro_sota_scaled_q04_mixed_scales_and_q05_compact_v2_cold_zero_bp128() {
+    fn test_fast_scan_scaled_int_distinct_mixed_scales_and_dict_dedup_compact_v2_cold() {
         // Explicit correctness tests for Compact V2 & micro-kernels:
-        // 1. Q04 `scan_q04_dense_unfiltered_tile` across 3 segments with DIFFERENT GCD scales
+        // 1. `scan_dense_int_distinct_unfiltered_tile` across 3 segments with DIFFERENT GCD scales
         //    (`1_000_000_000`, `1_000`, and `1`) sharing overlapping values -> proves cross-segment
         //    dedup NEVER double-counts due to missing `p.scale`!
-        // 2. Q05 `try_execute_multi_seg_ungrouped_count_distinct_dict_fast` on Compact V2 `.ctseg`
-        //    segments executes COLD with `block_cache.raw_entries == 0` (ZERO BP128 reads!) AND
+        // 2. `try_execute_multi_seg_ungrouped_count_distinct_dict_fast` on Compact V2 `.ctseg`
+        //    segments executes COLD with `block_cache.raw_entries == 0` (zero BP128 reads!) AND
         //    matches HOT cache-warmed execution identically!
-        // 3. Q27 `scan_q27_fdbp_bp128_nullfree_tile` on a `scale = 1_000_000` group key!
+        // 3. `scan_dict_len_fdbp_bp128_nullfree_tile` on a `scale = 1_000_000` group key!
         let dir = micro_tmp_dir("scaled_ungrouped_and_len_aggs");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
@@ -3102,7 +3102,7 @@ mod ct_micro_sota_tests {
 
         let mut exp_ts: HashSet<i64> = HashSet::new();
         let mut exp_phrase: HashSet<String> = HashSet::new();
-        let mut exp_q27: HashMap<i64, (usize, usize)> = HashMap::new();
+        let mut exp_len_agg: HashMap<i64, (usize, usize)> = HashMap::new();
 
         for seg_i in 0..3usize {
             let mut batch = Vec::with_capacity(600);
@@ -3137,7 +3137,7 @@ mod ct_micro_sota_tests {
                 exp_ts.insert(ts_v);
                 exp_phrase.insert(phrase.clone());
                 if !phrase.is_empty() {
-                    let ent = exp_q27.entry(grp_v).or_insert((0, 0));
+                    let ent = exp_len_agg.entry(grp_v).or_insert((0, 0));
                     ent.0 += phrase.len();
                     ent.1 += 1;
                 }
@@ -3152,8 +3152,8 @@ mod ct_micro_sota_tests {
             store.flush_table("scaled_micro").unwrap();
         }
 
-        // 1. Cold Q05: Compact V2 front-coded dict partial pread -> `raw_entries == 0`!
-        let q05_cold = store
+        // 1. Cold Compact V2 front-coded dict partial pread -> `raw_entries == 0`!
+        let dict_dedup_cold = store
             .aggregate_columnar_fast_multi(
                 "scaled_micro",
                 false,
@@ -3163,15 +3163,15 @@ mod ct_micro_sota_tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(q05_cold[0].1[0], JsonValue::Int(exp_phrase.len() as i64));
+        assert_eq!(dict_dedup_cold[0].1[0], JsonValue::Int(exp_phrase.len() as i64));
         assert_eq!(
             store.block_cache_stats_detailed().raw_entries,
             0,
-            "cold Q05 on Compact V2 segments must NOT read/cache full BP128 blocks!"
+            "cold dict-dedup on Compact V2 segments must NOT read/cache full BP128 blocks!"
         );
 
-        // 2. Q04 across mixed scales (1e9, 1e3, 1): exact cross-segment dedup!
-        let q04 = store
+        // 2. across mixed scales (1e9, 1e3, 1): exact cross-segment dedup!
+        let int_dist = store
             .aggregate_columnar_fast_multi(
                 "scaled_micro",
                 false,
@@ -3182,13 +3182,13 @@ mod ct_micro_sota_tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            q04[0].1[0],
+            int_dist[0].1[0],
             JsonValue::Int(exp_ts.len() as i64),
-            "Q04 mixed-scale COUNT(DISTINCT) must not double-count scaled values"
+            "mixed-scale COUNT(DISTINCT) must not double-count scaled values"
         );
 
-        // 3. Q27 on `scale = 1_000_000` group key + Compact V2 `phrase` (also warms `phrase` cache!)
-        let q27 = store
+        // 3. on `scale = 1_000_000` group key + Compact V2 `phrase` (also warms `phrase` cache!)
+        let len_agg = store
             .aggregate_columnar_fast_multi(
                 "scaled_micro",
                 false,
@@ -3201,22 +3201,22 @@ mod ct_micro_sota_tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(q27.len(), exp_q27.len());
-        for (gk, av) in q27 {
+        assert_eq!(len_agg.len(), exp_len_agg.len());
+        for (gk, av) in len_agg {
             let k = gk[0].as_i64().unwrap();
-            let (exp_sum, exp_cnt) = exp_q27[&k];
+            let (exp_sum, exp_cnt) = exp_len_agg[&k];
             assert_eq!(av[1], JsonValue::Int(exp_cnt as i64));
             let got_avg = av[0].as_f64().unwrap();
             let exp_avg = (exp_sum as f64) / (exp_cnt as f64);
             assert!(
                 (got_avg - exp_avg).abs() < 1e-6,
-                "Q27 avg mismatch for scaled key {k}: {got_avg} vs {exp_avg}"
+                "dict-len avg mismatch for scaled key {k}: {got_avg} vs {exp_avg}"
             );
         }
 
-        // 4. Hot Q05 (now that `phrase` canonical blocks with `0x6B` flags are in `block_cache`!)
+        // 4. Hot (now that `phrase` canonical blocks with `0x6B` flags are in `block_cache`!)
         assert!(store.block_cache_stats_detailed().raw_entries > 0);
-        let q05_hot = store
+        let dict_dedup_hot = store
             .aggregate_columnar_fast_multi(
                 "scaled_micro",
                 false,
@@ -3226,25 +3226,25 @@ mod ct_micro_sota_tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(q05_hot[0].1[0], JsonValue::Int(exp_phrase.len() as i64));
+        assert_eq!(dict_dedup_hot[0].1[0], JsonValue::Int(exp_phrase.len() as i64));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Parity test for (`Q17` smart `.ctb` selectivity-ranked candidate
-    /// picking): puts a ubiquitous key (`UserID = 0`) at row 0 of EVERY ONE of 12 segments
+    /// Parity test for ( smart `.ctb` selectivity-ranked candidate
+    /// picking): puts a ubiquitous key (`account_id = 0`) at row 0 of every one of 12 segments
     /// and verifies `.ctb`-independent deterministic candidate selection + exact global
     /// `COUNT(*)` across all 12 segments.
     #[test]
     fn unordered_2phase_probe_deterministic_exact_across_12_segments() {
-        let dir = micro_tmp_dir("q17_smart_ctb_select");
+        let dir = micro_tmp_dir("smart_ctb_select");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
-            "hits_q17_smart",
+            "events_smart_ctb",
             vec![
                 CustomColDef::new("id", CustomColType::Int64),
-                CustomColDef::new("UserID", CustomColType::Int64),
-                CustomColDef::new("SearchPhrase", CustomColType::String),
+                CustomColDef::new("account_id", CustomColType::Int64),
+                CustomColDef::new("query_text", CustomColType::String),
             ],
             CustomTableEngine::MergeTree,
             vec!["id".into()],
@@ -3266,8 +3266,8 @@ mod ct_micro_sota_tests {
                 *exact_counts.entry((0, phrase.clone())).or_insert(0) += 1;
                 let mut row = CustomRow::new();
                 row.insert("id".into(), JsonValue::Int(next_id));
-                row.insert("UserID".into(), JsonValue::Int(0));
-                row.insert("SearchPhrase".into(), JsonValue::String(phrase));
+                row.insert("account_id".into(), JsonValue::Int(0));
+                row.insert("query_text".into(), JsonValue::String(phrase));
                 batch.push(row);
                 next_id += 1;
             }
@@ -3288,14 +3288,14 @@ mod ct_micro_sota_tests {
                     *exact_counts.entry((uid, phrase.clone())).or_insert(0) += 1;
                     let mut row = CustomRow::new();
                     row.insert("id".into(), JsonValue::Int(next_id));
-                    row.insert("UserID".into(), JsonValue::Int(uid));
-                    row.insert("SearchPhrase".into(), JsonValue::String(phrase.clone()));
+                    row.insert("account_id".into(), JsonValue::Int(uid));
+                    row.insert("query_text".into(), JsonValue::String(phrase.clone()));
                     batch.push(row);
                     next_id += 1;
                 }
             }
-            store.insert_rows("hits_q17_smart", batch).unwrap();
-            store.flush_table("hits_q17_smart").unwrap();
+            store.insert_rows("events_smart_ctb", batch).unwrap();
+            store.flush_table("events_smart_ctb").unwrap();
         }
 
         let tk_unordered = CtAggTopK {
@@ -3304,10 +3304,10 @@ mod ct_micro_sota_tests {
         };
         let got = store
             .aggregate_columnar_fast_multi_topk(
-                "hits_q17_smart",
+                "events_smart_ctb",
                 false,
                 &[],
-                &["UserID".into(), "SearchPhrase".into()],
+                &["account_id".into(), "query_text".into()],
                 &[CustomFastAgg::CountStar],
                 Some(&tk_unordered),
             )
@@ -3331,19 +3331,19 @@ mod ct_micro_sota_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Parity test for (`Q08`/`Q09` direct BP128 + consecutive `(g, u)`
+    /// Parity test for ( direct BP128 + consecutive `(g, u)`
     /// register skip + inline agg run-collapse + constant-0 inline block skip + mixed GCD scales).
     #[test]
-    fn q08_q09_register_skip_direct_bp128_and_mixed_scales_exact_parity() {
-        let dir = micro_tmp_dir("q08_q09_direct_bp128");
+    fn grouped_distinct_register_skip_direct_bp128_and_mixed_scales_exact_parity() {
+        let dir = micro_tmp_dir("grouped_distinct_bp128");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
-            "hits_q08_q09",
+            "events_grouped_distinct",
             vec![
-                CustomColDef::new("RegionID", CustomColType::Int64),
-                CustomColDef::new("UserID", CustomColType::Int64),
-                CustomColDef::new("AdvEngineID", CustomColType::Int32),
-                CustomColDef::new("ResolutionWidth", CustomColType::Int32),
+                CustomColDef::new("zone_id", CustomColType::Int64),
+                CustomColDef::new("account_id", CustomColType::Int64),
+                CustomColDef::new("category_id", CustomColType::Int32),
+                CustomColDef::new("width", CustomColType::Int32),
             ],
             CustomTableEngine::MergeTree,
             vec![],
@@ -3377,17 +3377,17 @@ mod ct_micro_sota_tests {
                 e.2 += resw as i128;
 
                 let mut row = CustomRow::new();
-                row.insert("RegionID".into(), JsonValue::Int(reg));
-                row.insert("UserID".into(), JsonValue::Int(uid));
-                row.insert("AdvEngineID".into(), JsonValue::Int(adv));
-                row.insert("ResolutionWidth".into(), JsonValue::Int(resw));
+                row.insert("zone_id".into(), JsonValue::Int(reg));
+                row.insert("account_id".into(), JsonValue::Int(uid));
+                row.insert("category_id".into(), JsonValue::Int(adv));
+                row.insert("width".into(), JsonValue::Int(resw));
                 batch.push(row);
             }
-            store.insert_rows("hits_q08_q09", batch).unwrap();
-            store.flush_table("hits_q08_q09").unwrap();
+            store.insert_rows("events_grouped_distinct", batch).unwrap();
+            store.flush_table("events_grouped_distinct").unwrap();
         }
 
-        let tk_q08 = CtAggTopK {
+        let tk_dist = CtAggTopK {
             limit: 10,
             order_by: vec![
                 CtAggOrderKey {
@@ -3402,32 +3402,32 @@ mod ct_micro_sota_tests {
                 },
             ],
         };
-        let got_q08 = store
+        let got_dist = store
             .aggregate_columnar_fast_multi_topk(
-                "hits_q08_q09",
+                "events_grouped_distinct",
                 false,
                 &[],
-                &["RegionID".into()],
-                &[CustomFastAgg::CountDistinctCol("UserID".into())],
-                Some(&tk_q08),
+                &["zone_id".into()],
+                &[CustomFastAgg::CountDistinctCol("account_id".into())],
+                Some(&tk_dist),
             )
             .unwrap()
             .unwrap();
-        let mut exp_q08: Vec<(i64, i64)> = bf_distinct
+        let mut exp_dist: Vec<(i64, i64)> = bf_distinct
             .iter()
             .map(|(&k, s)| (k, s.len() as i64))
             .collect();
-        exp_q08.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        exp_q08.truncate(10);
+        exp_dist.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        exp_dist.truncate(10);
         assert_eq!(
-            got_q08,
-            exp_q08
+            got_dist,
+            exp_dist
                 .into_iter()
                 .map(|(k, u)| (vec![JsonValue::Int(k)], vec![JsonValue::Int(u)]))
                 .collect::<Vec<_>>()
         );
 
-        let tk_q09 = CtAggTopK {
+        let tk_multi = CtAggTopK {
             limit: 10,
             order_by: vec![
                 CtAggOrderKey {
@@ -3442,23 +3442,23 @@ mod ct_micro_sota_tests {
                 },
             ],
         };
-        let got_q09 = store
+        let got_multi = store
             .aggregate_columnar_fast_multi_topk(
-                "hits_q08_q09",
+                "events_grouped_distinct",
                 false,
                 &[],
-                &["RegionID".into()],
+                &["zone_id".into()],
                 &[
-                    CustomFastAgg::SumCol("AdvEngineID".into()),
+                    CustomFastAgg::SumCol("category_id".into()),
                     CustomFastAgg::CountStar,
-                    CustomFastAgg::AvgCol("ResolutionWidth".into()),
-                    CustomFastAgg::CountDistinctCol("UserID".into()),
+                    CustomFastAgg::AvgCol("width".into()),
+                    CustomFastAgg::CountDistinctCol("account_id".into()),
                 ],
-                Some(&tk_q09),
+                Some(&tk_multi),
             )
             .unwrap()
             .unwrap();
-        let mut exp_q09: Vec<(i64, i128, i64, f64, i64)> = bf_inline
+        let mut exp_multi: Vec<(i64, i128, i64, f64, i64)> = bf_inline
             .iter()
             .map(|(&k, &(s_adv, cnt, s_rw))| {
                 (
@@ -3470,10 +3470,10 @@ mod ct_micro_sota_tests {
                 )
             })
             .collect();
-        exp_q09.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        exp_q09.truncate(10);
-        assert_eq!(got_q09.len(), exp_q09.len());
-        for ((gk, av), (ek, es_adv, ecnt, eavg, edist)) in got_q09.iter().zip(exp_q09.iter()) {
+        exp_multi.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        exp_multi.truncate(10);
+        assert_eq!(got_multi.len(), exp_multi.len());
+        for ((gk, av), (ek, es_adv, ecnt, eavg, edist)) in got_multi.iter().zip(exp_multi.iter()) {
             assert_eq!(gk[0].as_i64().unwrap(), *ek);
             assert_eq!(av[0].as_i64().unwrap() as i128, *es_adv);
             assert_eq!(av[1].as_i64().unwrap(), *ecnt);

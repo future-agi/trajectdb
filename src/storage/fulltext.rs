@@ -464,7 +464,7 @@ impl FullTextIndex {
             }
         }
         // Negated prefixes (`-time*`, `-gpt-4*`): exclude live docs holding every exact lead
-        // token and at least one text token starting with the prefix (`TRA-368`). JSON posting
+        // token and at least one text token starting with the prefix. JSON posting
         // keys (`jp:...`) are skipped, matching the exact-fallback path.
         for (leads, pfx) in &parsed.neg_prefixes {
             let mut docs: HashSet<u32> = HashSet::new();
@@ -931,7 +931,7 @@ impl FullTextIndex {
     }
 
     /// Return ALL live matching `(TraceId, SpanId)` documents for `query` without any top-K cap
-    /// (used by SQL `WHERE MATCHES '...'` when the in-memory index has complete corpus coverage — `TRA-11`).
+    /// (used by SQL `WHERE MATCHES '...'` when the in-memory index has complete corpus coverage).
     /// Returns `true` if any live (non-deleted) document in this index contains a JSON-path
     /// posting under `attr_key` (`jp:<attr_key>=...`, `jp:<attr_key>:...`, `jp:<attr_key>....`,
     /// or `jp:<attr_key>[...`).
@@ -1583,7 +1583,7 @@ pub fn tokenize(text: &str) -> Vec<String> {
 }
 
 /// Split a prefix operand (the text before the trailing `*`) the way the indexer splits text,
-/// returning `(exact_lead_tokens, prefix)` (`TRA-368`).
+/// returning `(exact_lead_tokens, prefix)`.
 ///
 /// - Every separator-delimited run before the last one must be present as exact tokens
 ///   (`gpt-4*` -> lead `gpt`, prefix `4`, which matches `gpt-4o`).
@@ -1747,7 +1747,7 @@ pub struct ParsedBm25Query {
     pub neg_groups: Vec<Vec<String>>,
     pub neg_jps: Vec<(String, String)>,
     /// Negated prefix clauses (`-time*`, `-gpt-4*`) as `(exact_lead_tokens, prefix)`, split by
-    /// [`split_prefix_operand`] (`TRA-368`).
+    /// [`split_prefix_operand`].
     pub neg_prefixes: Vec<(Vec<String>, String)>,
     pub exact_jps: Vec<(String, String, u32)>,
     pub prefixes: Vec<String>,
@@ -1787,7 +1787,7 @@ impl ParsedBm25Query {
         Self::parse_collecting_errors(query).0
     }
 
-    /// Strict parse: returns an error naming the first operand that cannot be applied (`TRA-368`).
+    /// Strict parse: returns an error naming the first operand that cannot be applied.
     pub fn try_parse(query: &str) -> std::result::Result<Self, String> {
         match Self::parse_collecting_errors(query) {
             (parsed, None) => Ok(parsed),
@@ -1795,7 +1795,7 @@ impl ParsedBm25Query {
         }
     }
 
-    /// Check that every operand of a `MATCHES` / BM25 query can be applied (`TRA-368`).
+    /// Check that every operand of a `MATCHES` / BM25 query can be applied.
     pub fn validate_operands(query: &str) -> std::result::Result<(), String> {
         Self::try_parse(query).map(|_| ())
     }

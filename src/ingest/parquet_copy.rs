@@ -2898,14 +2898,14 @@ mod tests {
         let copy_dir = root.join("imports");
         std::fs::create_dir_all(&copy_dir).unwrap();
 
-        // 2013-07-01 20:01:09 UTC = 1_372_708_869 s (ClickBench hits.parquet EventTime)
+        // 2013-07-01 20:01:09 UTC = 1_372_708_869 s (columnar events.parquet EventTime)
         // 2013-07-01 21:02:09 UTC = 1_372_712_529 s
         let t1_s: i64 = 1_372_708_869;
         let t2_s: i64 = 1_372_712_529;
         let t1_min_ns: i64 = 1_372_708_860 * 1_000_000_000;
         let t2_min_ns: i64 = 1_372_712_520 * 1_000_000_000;
 
-        // 1. Verify BOTH `Int64` (Unix seconds, ClickBench `hits.parquet` wire type) AND
+        // 1. Verify BOTH `Int64` (Unix seconds, columnar `events.parquet` wire type) AND
         //    `Timestamp(Second)` loaded into `DateTime`, `DateTime64(3)`, `TIMESTAMP`
         //    (`DateTime64(6)`), `DateTime64(7)`, `DateTime64(8)`, and `DateTime64(9)`.
         let write_two_row_pq = |name: &str, col_field: Field, col_arr: Arc<dyn arrow_array::Array>| {
