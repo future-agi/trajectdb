@@ -1277,6 +1277,9 @@ fn known_builtin_column_type(table_hint: Option<&str>, col_name: &str) -> Option
                 "compression_ratio" => return Some("Nullable(Float64)".into()),
                 _ => {}
             },
+            "sensor_frames" if low.as_str() == "control_hz" => {
+                return Some("Nullable(Float64)".into());
+            }
             "system.settings" => match low.as_str() {
                 "name" | "value" | "description" | "type" => return Some("String".into()),
                 "changed" | "readonly" => return Some("UInt8".into()),
@@ -1343,12 +1346,13 @@ fn known_builtin_column_type(table_hint: Option<&str>, col_name: &str) -> Option
         | "critical_path_ms" | "ttft_ms" | "value_num" | "score" | "output_float" | "avg_score"
         | "pass_rate" | "confidence" | "salience" | "min_num" | "max_num" | "reuse_pct"
         | "elapsed_ms" | "prm_reward" | "outcome_reward" | "kl_divergence" | "vla_latency_ms"
-        | "control_hz" | "battery_pct" | "thermal_c" | "reward" | "mean_prediction_error"
+        | "battery_pct" | "thermal_c" | "reward" | "mean_prediction_error"
         | "talk_to_listen_ratio" | "packet_loss_pct" | "jitter_ms" | "rtt_ms" | "mos_score"
         | "snr_db" | "vad_eou_ms" | "stt_latency_ms" | "llm_ttft_ms" | "tts_ttfb_ms"
         | "v2v_latency_ms" | "asr_confidence" | "wer_estimate" | "sentiment_score"
         | "speaking_rate_wpm" | "rms_dbfs" | "peak_dbfs" | "compression_ratio"
         | "silence_ratio" | "fps" => Some("Float64".into()),
+        "control_hz" => Some("Nullable(Float64)".into()),
         "value_bool" | "pass" | "active" | "cache_hit" | "fast_path" | "guardrail_triggered"
         | "fallback_used" | "succeeded" | "interrupted" | "false_interruption"
         | "safety_interlock" => Some("Bool".into()),
@@ -13594,7 +13598,7 @@ fn execute_statement_inner_body(
                     ("episode_id", "String"),
                     ("trace_id", "String"),
                     ("step_index", "UInt32"),
-                    ("control_hz", "Float64"),
+                    ("control_hz", "Nullable(Float64)"),
                     ("vla_latency_ms", "Float64"),
                     ("safety_interlock", "Bool"),
                     ("battery_pct", "Float64"),
@@ -44889,6 +44893,11 @@ fn execute_select_leaf_inner(
                         stmt.joins.is_empty(),
                         !stmt.joins.is_empty(),
                     );
+                let score_deadline = if in_replicated_apply_context() {
+                    None
+                } else {
+                    qctx.deadline
+                };
                 // Zero-RowMap fast aggregation path over `EvalLsmStore::aggregate_scores_filtered`!
                 if !score_stat_empty
                     && non_main_branch.is_none()
@@ -44910,6 +44919,7 @@ fn execute_select_leaf_inner(
                         &ctx,
                         &plan,
                         start,
+                        score_deadline,
                     )?
                 {
                     if let Some(err) = ctx.take_eval_error() {
@@ -44949,7 +44959,9 @@ fn execute_select_leaf_inner(
                 let mut scores = if score_stat_empty {
                     Vec::new()
                 } else {
-                    guard.eval_lsm.query_scores_filtered(&eff_filter)?
+                    guard
+                        .eval_lsm
+                        .query_scores_filtered_until(&eff_filter, score_deadline)?
                 };
                 if let Some(ref br_name) = non_main_branch {
                     let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
@@ -45168,7 +45180,14 @@ fn execute_select_leaf_inner(
                     r.insert("episode_id".into(), JsonValue::String(f.episode_id));
                     r.insert("trace_id".into(), JsonValue::String(f.trace_id.to_hex()));
                     r.insert("step_index".into(), JsonValue::Int(f.step_index as i64));
-                    r.insert("control_hz".into(), JsonValue::Float(f.control_hz as f64));
+                    r.insert(
+                        "control_hz".into(),
+                        if f.control_hz.is_finite() {
+                            JsonValue::Float(f.control_hz as f64)
+                        } else {
+                            JsonValue::Null
+                        },
+                    );
                     r.insert("vla_latency_ms".into(), JsonValue::Float(f.vla_latency_ms));
                     r.insert("safety_interlock".into(), JsonValue::Bool(f.safety_interlock_triggered));
                     r.insert("battery_pct".into(), JsonValue::Float(f.battery_pct as f64));
@@ -74787,6 +74806,7 @@ fn try_eval_scores_fast_agg(
     ctx: &EvalContext,
     plan: &crate::query::planner::QueryPlan,
     start: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Option<QueryResult>> {
     use crate::storage::eval_lsm::{EvalScoreGroupAgg, EvalScoreGroupBy};
 
@@ -75292,7 +75312,8 @@ fn try_eval_scores_fast_agg(
         order_rewrites.push((ScoreOrdKey::Synth(rw), ob.desc, ob.nulls_first));
     }
 
-    let groups: Vec<EvalScoreGroupAgg> = eval_lsm.aggregate_scores_filtered(filter, group_by)?;
+    let groups: Vec<EvalScoreGroupAgg> =
+        eval_lsm.aggregate_scores_filtered_until(filter, group_by, deadline)?;
 
     let eval_leaf = |lf: ScoreLeaf, g: &EvalScoreGroupAgg| -> JsonValue {
         match lf {

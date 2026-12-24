@@ -6150,6 +6150,7 @@ fn pg_permission_state(msg: &str) -> &'static str {
 }
 
 fn pg_statement_state(msg: &str) -> &'static str {
+    let detail = msg.strip_prefix("Invalid argument: ").unwrap_or(msg);
     if msg.starts_with("SQLSTATE 0A000: ") {
         "0A000"
     } else if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX) {
@@ -6160,18 +6161,27 @@ fn pg_statement_state(msg: &str) -> &'static str {
     } else if msg.starts_with("permission denied: ") {
         // Some statement checks still return InvalidArgument for a denied query.
         "42501"
-    } else if msg.strip_prefix("Invalid argument: ").unwrap_or(msg)
-        == "cannot parse number in comparison (SQLSTATE 22P02)"
+    } else if detail.starts_with("UNIQUE / PRIMARY KEY constraint violated on '") {
+        // Duplicate primary or unique key (`unique_violation`).
+        "23505"
+    } else if detail.starts_with("NOT NULL / PRIMARY KEY constraint violated on '")
+        || detail.starts_with("cannot insert NULL into non-Nullable column '")
     {
+        // Missing value for a NOT NULL / non-Nullable / PRIMARY KEY column (`not_null_violation`).
+        "23502"
+    } else if detail.starts_with("serialization conflict on '") {
+        // Concurrent transaction write conflict (`serialization_failure`).
+        "40001"
+    } else if detail == "cannot parse number in comparison (SQLSTATE 22P02)" {
         "22P02"
-    } else if is_container_text_refusal(msg.strip_prefix("Invalid argument: ").unwrap_or(msg)) {
+    } else if is_container_text_refusal(detail) {
         // A value of the wrong type for an `Array`, `Tuple` or `Map` column: PostgreSQL reports
         // an expression of the wrong type for a column as datatype_mismatch.
         "42804"
-    } else if is_temporal_range_refusal(msg.strip_prefix("Invalid argument: ").unwrap_or(msg)) {
+    } else if is_temporal_range_refusal(detail) {
         // Out-of-range date, timestamp, or timezone field (`datetime_field_overflow`).
         "22008"
-    } else if is_temporal_syntax_refusal(msg.strip_prefix("Invalid argument: ").unwrap_or(msg)) {
+    } else if is_temporal_syntax_refusal(detail) {
         // Malformed date, timestamp, or interval string literal/parameter (`invalid_datetime_format`).
         "22007"
     } else if msg.starts_with("unknown table ")
@@ -6217,12 +6227,32 @@ pub(crate) fn pg_shard_sqlstate(msg: &str) -> Option<&'static str> {
     pg_shard_sqlstate_at(msg, 0)
 }
 
+/// SQLSTATE for a failure returned by `commit_tx_in` / `commit_tx_in_chained`: preserve
+/// specific integrity, permission, I/O, and serialization codes (`23505`, `23502`, `40001`,
+/// `25006`, etc.) while keeping `40001` (`serialization_failure`) for any otherwise unmapped
+/// commit conflict so drivers continue retrying real transaction write conflicts.
+fn pg_commit_sqlstate(error: &DbError) -> &'static str {
+    match pg_sqlstate(error, false) {
+        "42000" => "40001",
+        state => state,
+    }
+}
+
 /// The tagged message inside a coordinator's Multi-Raft write failure, if `msg` is one.
 fn strip_multiraft_write_failure(msg: &str) -> Option<&str> {
     let (sid, inner) = msg
         .strip_prefix("Multi-Raft quorum write failed for shard ")?
         .split_once(": ")?;
     (!sid.is_empty() && sid.bytes().all(|b| b.is_ascii_digit())).then_some(inner)
+}
+
+/// The underlying error text inside a ClickHouse HTTP plain-text exception
+/// (`Code: <n>. DB::Exception: <message>`), if `msg` carries that prefix.
+fn strip_clickhouse_exception_prefix(msg: &str) -> Option<&str> {
+    let rest = msg.trim_start().strip_prefix("Code: ")?;
+    let (code, tail) = rest.split_once(". DB::Exception: ")?;
+    let digits = code.strip_prefix('-').unwrap_or(code);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(tail.trim())
 }
 
 // A shard can itself be a coordinator, so bodies may nest. Bound the nesting.
@@ -6243,6 +6273,10 @@ fn pg_shard_sqlstate_at(msg: &str, depth: usize) -> Option<&'static str> {
     if let Some(inner) = strip_multiraft_write_failure(msg) {
         return Some(pg_relayed_error_state(None, inner, false));
     }
+    // Plain-text ClickHouse HTTP exception returned directly from a shard write route.
+    if let Some(inner) = strip_clickhouse_exception_prefix(msg) {
+        return Some(pg_relayed_error_state(None, inner, false));
+    }
     None
 }
 
@@ -6257,10 +6291,19 @@ fn pg_shard_body_sqlstate(status: Option<&str>, json: &str, depth: usize) -> Opt
                 .as_str()?
                 .strip_prefix("HTTP ")?
                 .split_once(": ")?;
-            pg_shard_body_sqlstate(Some(status), inner, depth + 1).or_else(|| {
-                strip_multiraft_write_failure(inner)
-                    .map(|error| pg_relayed_error_state(Some(status), error, false))
-            })
+            pg_shard_body_sqlstate(Some(status), inner, depth + 1)
+                .or_else(|| {
+                    strip_multiraft_write_failure(inner)
+                        .map(|error| pg_relayed_error_state(Some(status), error, false))
+                })
+                .or_else(|| {
+                    strip_clickhouse_exception_prefix(inner)
+                        .map(|error| pg_relayed_error_state(Some(status), error, false))
+                })
+                .or_else(|| {
+                    let state = pg_relayed_error_state(Some(status), inner, false);
+                    (state != "42000").then_some(state)
+                })
         });
     }
     let error = body.get("error")?.as_str()?;
@@ -6279,12 +6322,15 @@ fn pg_shard_body_sqlstate(status: Option<&str>, json: &str, depth: usize) -> Opt
 /// The code for the message of a relayed shard error, from its leading `DbError` tag and the
 /// shard's HTTP status. `retry_hint` is set when the reply carried `retry_after_ms`.
 fn pg_relayed_error_state(status: Option<&str>, error: &str, retry_hint: bool) -> &'static str {
+    let error = strip_clickhouse_exception_prefix(error).unwrap_or(error);
     if error.starts_with("Query parse error: ") {
         "42601"
     } else if let Some(detail) = error.strip_prefix("Not found: ") {
         pg_missing_object_state(detail)
     } else if let Some(detail) = error.strip_prefix("Permission denied: ") {
         pg_permission_state(detail)
+    } else if error.starts_with("Conflict: ") {
+        "40001"
     } else if status == Some("504") || error.starts_with("Timeout exceeded: ") {
         "57014"
     } else if status == Some("429") || error.starts_with("Resource exhausted: ") {
@@ -7382,7 +7428,7 @@ fn exec_pg_sql(
         if *tx_state == PgTxState::InTx || db.in_transaction_in(ctx.session_id) {
             db.commit_tx_in(ctx.session_id).map_err(|e| {
                 *tx_state = PgTxState::Idle;
-                ("40001".into(), e.to_string())
+                (pg_commit_sqlstate(&e).into(), e.to_string())
             })?;
             *tx_state = PgTxState::Idle;
             session_params.insert("transaction_read_only".into(), idle_ro.into());
@@ -7404,7 +7450,7 @@ fn exec_pg_sql(
             if let Err(e) = db.commit_tx_in_chained(ctx.session_id, true) {
                 *tx_state = PgTxState::Idle;
                 session_params.insert("transaction_read_only".into(), idle_ro.into());
-                return Err(("40001".into(), e.to_string()));
+                return Err((pg_commit_sqlstate(&e).into(), e.to_string()));
             }
             "COMMIT"
         } else {
