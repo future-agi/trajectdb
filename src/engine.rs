@@ -888,6 +888,19 @@ pub(crate) struct SecondaryIndexes {
     /// Tenant tags inherited by synthetic multimodal vector entries (media chunks and voice turns)
     /// so tenant-scoped vector searches filter them in O(1) without requiring a matching span row.
     pub multimodal_vector_tenants: HashMap<(TraceId, SpanId), Vec<String>>,
+    /// Maps synthetic voice-turn vector keys `(trace_id, voice_vec_sid)` back to the linked span's
+    /// real `SpanId` so voice-turn embeddings never collide with or evict the span's own embedding.
+    pub linked_voice_vector_spans: HashMap<(TraceId, SpanId), SpanId>,
+    /// Tracks `(trace_id, synth_sid) -> dim` for multimodal (voice turn and media chunk) vectors
+    /// stored in non-primary `vector_partitions` so span-only width checks ignore multimodal entries.
+    pub multimodal_partition_dims: HashMap<(TraceId, SpanId), usize>,
+    /// Tracks live spans that have an explicit `sp.embedding` stored in the primary `vector` graph
+    /// (excluding automatic text sketches and multimodal vectors).
+    pub explicit_primary_span_ids: HashSet<(TraceId, SpanId)>,
+    /// `true` when `explicit_primary_span_ids` is exact for all live nodes in `vector` (always true
+    /// on fresh/rebuilt/empty primary graphs; `false` only when a non-empty legacy `vectors.thnsw`
+    /// was loaded from disk without a rebuild).
+    pub explicit_primary_span_ids_known: bool,
     /// Explicit embedding dimensions whose spans were skipped because the width exceeded
     /// [`MAX_EXPLICIT_VECTOR_DIM`] or the store reached [`MAX_EXPLICIT_PARTITION_DIMS`].
     /// Persisted in `indexes/skipped_explicit_dims.json` so REST searches for any skipped
@@ -969,6 +982,8 @@ impl SecondaryIndexes {
         span_id: SpanId,
     ) -> bool {
         let mut removed = self.vector.remove(trace_id, span_id);
+        self.explicit_primary_span_ids.remove(&(trace_id, span_id));
+        self.multimodal_partition_dims.remove(&(trace_id, span_id));
         if let Some(old_dim) = self.vector_partition_dims.remove(&(trace_id, span_id))
             && let Some(part) = self.vector_partitions.get_mut(&old_dim)
         {
@@ -996,9 +1011,13 @@ impl SecondaryIndexes {
     ) -> bool {
         if self.linked_vector_ids.contains(&(trace_id, span_id)) {
             let mut removed = false;
+            self.explicit_primary_span_ids.remove(&(trace_id, span_id));
             if let Some(prev_dim) = self.vector_partition_dims.remove(&(trace_id, span_id)) {
                 if let Some(part) = self.vector_partitions.get_mut(&prev_dim) {
                     let _ = part.remove(trace_id, span_id);
+                    if part.is_empty() {
+                        self.vector_partitions.remove(&prev_dim);
+                    }
                 }
                 removed = true;
             }
@@ -1045,6 +1064,7 @@ impl SecondaryIndexes {
         let primary_dim = self.vector.dim();
         if emb.len() == primary_dim {
             self.vector.insert(trace_id, span_id, emb);
+            self.explicit_primary_span_ids.insert((trace_id, span_id));
             self.dirty = true;
         } else if self.vector_partitions.contains_key(&emb.len())
             || self.vector_partitions.len() < MAX_EXPLICIT_PARTITION_DIMS
@@ -1103,15 +1123,70 @@ impl SecondaryIndexes {
         }
     }
 
-    pub(crate) fn search_hnsw_for_dim(&self, query_vec: &[f32], k: usize) -> Vec<VectorHit> {
+    #[inline]
+    pub(crate) fn resolve_vector_span_id(&self, trace_id: TraceId, span_id: SpanId) -> SpanId {
+        self.linked_voice_vector_spans
+            .get(&(trace_id, span_id))
+            .copied()
+            .unwrap_or(span_id)
+    }
+
+    pub(crate) fn map_and_dedup_vector_hits(&self, mut hits: Vec<VectorHit>, k: usize) -> Vec<VectorHit> {
+        if self.linked_voice_vector_spans.is_empty() {
+            hits.truncate(k);
+            return hits;
+        }
+        let mut seen: HashSet<(TraceId, SpanId)> = HashSet::with_capacity(hits.len().min(k));
+        let mut out = Vec::with_capacity(hits.len().min(k));
+        for mut h in hits {
+            h.span_id = self.resolve_vector_span_id(h.trace_id, h.span_id);
+            if seen.insert((h.trace_id, h.span_id)) {
+                out.push(h);
+                if out.len() >= k {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn search_hnsw_raw_for_dim_with_orig_ids(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+    ) -> Vec<(VectorHit, SpanId)> {
         let dim = query_vec.len();
-        if dim == self.vector.dim() {
+        let raw = if dim == self.vector.dim() {
             self.vector.search(query_vec, k)
         } else if let Some(part) = self.vector_partitions.get(&dim) {
             part.search(query_vec, k)
         } else {
             Vec::new()
-        }
+        };
+        raw.into_iter()
+            .map(|mut h| {
+                let orig = h.span_id;
+                h.span_id = self.resolve_vector_span_id(h.trace_id, orig);
+                (h, orig)
+            })
+            .collect()
+    }
+
+    pub(crate) fn search_hnsw_for_dim(&self, query_vec: &[f32], k: usize) -> Vec<VectorHit> {
+        let fetch_k = if self.linked_voice_vector_spans.is_empty() {
+            k
+        } else {
+            k.saturating_mul(2).clamp(k, 10_000)
+        };
+        let dim = query_vec.len();
+        let raw = if dim == self.vector.dim() {
+            self.vector.search(query_vec, fetch_k)
+        } else if let Some(part) = self.vector_partitions.get(&dim) {
+            part.search(query_vec, fetch_k)
+        } else {
+            Vec::new()
+        };
+        self.map_and_dedup_vector_hits(raw, k)
     }
 
     pub(crate) fn has_nonempty_hnsw_for_dim(&self, dim: usize) -> bool {
@@ -1122,6 +1197,29 @@ impl SecondaryIndexes {
                 .get(&dim)
                 .is_some_and(|p| !p.is_empty())
         }
+    }
+
+    /// Returns `true` when in-memory secondary indexes indicate any live explicit span embedding
+    /// whose width differs from `query_dim`, ignoring automatic text sketches and multimodal
+    /// voice/chunk vectors.
+    pub(crate) fn has_other_explicit_span_vector_widths(&self, query_dim: usize) -> bool {
+        let other_primary = self.vector.dim() != query_dim
+            && !self.vector.is_empty()
+            && (!self.explicit_primary_span_ids_known || !self.explicit_primary_span_ids.is_empty());
+        if other_primary {
+            return true;
+        }
+        self.vector_partitions.iter().any(|(&d, part)| {
+            if d == query_dim || part.is_empty() {
+                return false;
+            }
+            let mm_in_dim = self
+                .multimodal_partition_dims
+                .values()
+                .filter(|&&md| md == d)
+                .count();
+            part.len() > mm_in_dim
+        })
     }
 }
 
@@ -1355,6 +1453,11 @@ pub(crate) fn synthetic_multimodal_span_id(kind: &str, id: &str) -> SpanId {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
     SpanId(bytes)
+}
+
+#[inline]
+pub(crate) fn voice_turn_vector_span_id(turn_id: &str) -> SpanId {
+    synthetic_multimodal_span_id("voice", turn_id)
 }
 
 pub(crate) fn extract_multimodal_tenant_tags(
@@ -1834,6 +1937,9 @@ fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)])
             removed = true;
         }
         if idx.multimodal_vector_tenants.remove(&(tid, sid)).is_some() {
+            removed = true;
+        }
+        if idx.linked_voice_vector_spans.remove(&(tid, sid)).is_some() {
             removed = true;
         }
     }
@@ -6166,6 +6272,8 @@ impl TrajectDb {
         let mut vector_partitions: BTreeMap<usize, HnswIndex> = BTreeMap::new();
         let mut vector_partition_dims: HashMap<(TraceId, SpanId), usize> = HashMap::new();
         let mut skipped_explicit_dims: HashSet<usize> = HashSet::new();
+        let mut explicit_primary_span_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+        let mut explicit_primary_span_ids_known = need_full_rebuild || vector.is_empty();
         if !need_full_rebuild && !config.disable_inmem_secondary_indexes && idx_dir.exists() {
             match load_secondary_vector_partitions(
                 &idx_dir,
@@ -6220,13 +6328,6 @@ impl TrajectDb {
             && !idx_dir.join(VECTOR_PARTITIONS_MARKER_FILE).exists();
 
         let mut linked_vector_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
-        if let Ok(turns) = eval_lsm.all_voice_turns() {
-            for turn in turns {
-                if let Some(sid) = turn.span_id {
-                    linked_vector_ids.insert((turn.trace_id, sid));
-                }
-            }
-        }
         if let Ok(assets) = eval_lsm.all_media_assets() {
             for asset in assets {
                 if let Some(sid) = asset.span_id {
@@ -6258,6 +6359,8 @@ impl TrajectDb {
                 vector_partitions.clear();
                 vector_partition_dims.clear();
                 skipped_explicit_dims.clear();
+                explicit_primary_span_ids.clear();
+                explicit_primary_span_ids_known = true;
                 idx_watermark_lsn = 0;
             }
             if need_full_rebuild
@@ -6295,6 +6398,7 @@ impl TrajectDb {
                                 &mut vector_partitions,
                                 &mut vector_partition_dims,
                             );
+                            explicit_primary_span_ids.remove(&(sp.trace_id, sp.span_id));
                             fulltext.remove_document(sp.trace_id, sp.span_id);
                             continue;
                         }
@@ -6316,6 +6420,7 @@ impl TrajectDb {
                             &mut vector,
                             &mut vector_partitions,
                             &mut vector_partition_dims,
+                            Some(&mut explicit_primary_span_ids),
                             Some(&linked_vector_ids),
                             config.compression_profile,
                             config.auto_sketch_embeddings,
@@ -7636,41 +7741,67 @@ impl TrajectDb {
                     let vt = VoiceTurn::decode_bin(&entry.payload)?;
                     eval_lsm.put_voice_turn(&vt)?;
                     if !config.disable_inmem_secondary_indexes {
-                        let sid = vt
+                        let ft_sid = vt
                             .span_id
-                            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+                            .unwrap_or_else(|| voice_turn_vector_span_id(&vt.turn_id));
                         let txt = vt.searchable_text();
-                        if !txt.trim().is_empty() && !fulltext.has_scoped_document("", vt.trace_id, sid) {
+                        if !txt.trim().is_empty() && !fulltext.has_scoped_document("", vt.trace_id, ft_sid) {
                             let mut jpaths = Vec::new();
                             for (k, v) in vt.attributes.iter().take(32) {
                                 v.flatten_paths(k, &mut jpaths);
                             }
-                            fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
+                            fulltext.append_to_document(vt.trace_id, ft_sid, &[txt.as_str()], &jpaths);
                             indexes_dirty = true;
                         }
-                        let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
-                            insert_multimodal_vector_for_dim(
-                                vt.trace_id,
-                                sid,
-                                emb,
-                                &mut vector,
-                                &mut vector_partitions,
-                                &mut vector_partition_dims,
-                                config.compression_profile,
-                            )
+                        let legacy_voice_replay = replay_apply_level.is_some_and(|l| {
+                            l < crate::cluster::apply_level::LEVEL_VECTOR_WIDTH_AND_VOICE_INDEX
                         });
-                        if indexed_emb {
-                            if vt.span_id.is_some() {
-                                linked_vector_ids.insert((vt.trace_id, sid));
+                        if legacy_voice_replay {
+                            if let Some(ref emb) = vt.embedding {
+                                if emb.len() == vector.dim() {
+                                    vector.insert(vt.trace_id, ft_sid, emb);
+                                    if vt.span_id.is_some() {
+                                        linked_vector_ids.insert((vt.trace_id, ft_sid));
+                                    }
+                                    indexes_dirty = true;
+                                }
+                            } else if config.auto_sketch_embeddings && !txt.trim().is_empty() {
+                                let emb = embed_text_sketch(&txt, vector.dim());
+                                vector.insert(vt.trace_id, ft_sid, &emb);
+                                if vt.span_id.is_some() {
+                                    linked_vector_ids.insert((vt.trace_id, ft_sid));
+                                }
+                                indexes_dirty = true;
                             }
-                            indexes_dirty = true;
-                        } else if config.auto_sketch_embeddings && !txt.trim().is_empty() {
-                            let emb = embed_text_sketch(&txt, vector.dim());
-                            vector.insert(vt.trace_id, sid, &emb);
-                            if vt.span_id.is_some() {
-                                linked_vector_ids.insert((vt.trace_id, sid));
+                        } else {
+                            let vec_sid = voice_turn_vector_span_id(&vt.turn_id);
+                            let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
+                                insert_multimodal_vector_for_dim(
+                                    vt.trace_id,
+                                    vec_sid,
+                                    emb,
+                                    &mut vector,
+                                    &mut vector_partitions,
+                                    &mut vector_partition_dims,
+                                    config.compression_profile,
+                                )
+                            });
+                            if indexed_emb {
+                                indexes_dirty = true;
+                            } else if vt.embedding.is_none() {
+                                remove_span_from_hnsw_parts(
+                                    vt.trace_id,
+                                    vec_sid,
+                                    &mut vector,
+                                    &mut vector_partitions,
+                                    &mut vector_partition_dims,
+                                );
+                                if config.auto_sketch_embeddings && !txt.trim().is_empty() {
+                                    let emb = embed_text_sketch(&txt, vector.dim());
+                                    vector.insert(vt.trace_id, vec_sid, &emb);
+                                }
+                                indexes_dirty = true;
                             }
-                            indexes_dirty = true;
                         }
                     }
                 }
@@ -7794,6 +7925,7 @@ impl TrajectDb {
                     &mut vector_partitions,
                     &mut vector_partition_dims,
                 );
+                explicit_primary_span_ids.remove(&(sp.trace_id, sp.span_id));
                 if !sp.span_id.is_zero() {
                     let ver = span_lww_version(&sp);
                     if use_durable_lww_at_open {
@@ -7892,6 +8024,8 @@ impl TrajectDb {
             vector_partitions.clear();
             vector_partition_dims.clear();
             skipped_explicit_dims.clear();
+            explicit_primary_span_ids.clear();
+            explicit_primary_span_ids_known = true;
             let merkle_handle = merkle.read_handle();
             let mut seen_gdpr_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
             for seg in columnar.segments.iter().rev() {
@@ -7927,6 +8061,7 @@ impl TrajectDb {
                             &mut vector,
                             &mut vector_partitions,
                             &mut vector_partition_dims,
+                            Some(&mut explicit_primary_span_ids),
                             None,
                             config.compression_profile,
                             config.auto_sketch_embeddings,
@@ -7962,6 +8097,7 @@ impl TrajectDb {
                         &mut vector,
                         &mut vector_partitions,
                         &mut vector_partition_dims,
+                        Some(&mut explicit_primary_span_ids),
                         Some(&linked_vector_ids),
                         config.compression_profile,
                         config.auto_sketch_embeddings,
@@ -8015,6 +8151,7 @@ impl TrajectDb {
                         &mut vector_partitions,
                         &mut vector_partition_dims,
                     );
+                    explicit_primary_span_ids.remove(&(tid, sid));
                     fulltext.remove_document(tid, sid);
                     removed_pairs.insert((tid, sid));
                 }
@@ -8026,6 +8163,8 @@ impl TrajectDb {
                     vector_partitions.retain(|_, p| !p.is_empty());
                     vector_partition_dims
                         .retain(|(tid, _), _| !replayed_ivf_excluded_traces.contains(tid));
+                    explicit_primary_span_ids
+                        .retain(|(tid, _)| !replayed_ivf_excluded_traces.contains(tid));
                     fulltext.remove_traces(&replayed_ivf_excluded_traces);
                 }
                 // Re-index any surviving live local (non-cold) segment span whose `(trace_id,
@@ -8091,6 +8230,7 @@ impl TrajectDb {
                                             &mut vector,
                                             &mut vector_partitions,
                                             &mut vector_partition_dims,
+                                            Some(&mut explicit_primary_span_ids),
                                             Some(&linked_vector_ids),
                                             config.compression_profile,
                                             config.auto_sketch_embeddings,
@@ -8139,6 +8279,7 @@ impl TrajectDb {
                         &mut vector_partitions,
                         &mut vector_partition_dims,
                     );
+                    explicit_primary_span_ids.remove(&(tid, sid));
                     let r_ft = fulltext.remove_document(tid, sid);
                     if r_vec || r_ft {
                         indexes_dirty = true;
@@ -8160,6 +8301,7 @@ impl TrajectDb {
                             &mut vector_partitions,
                             &mut vector_partition_dims,
                         );
+                        explicit_primary_span_ids.remove(&(k.trace_id, k.span_id));
                         let r_ft = fulltext.remove_document(k.trace_id, k.span_id);
                         if r_vec || r_ft {
                             indexes_dirty = true;
@@ -8190,6 +8332,7 @@ impl TrajectDb {
                             &mut vector_partitions,
                             &mut vector_partition_dims,
                         );
+                        explicit_primary_span_ids.remove(&(sp.trace_id, sp.span_id));
                         let r_ft = fulltext.remove_document(sp.trace_id, sp.span_id);
                         if r_vec || r_ft {
                             indexes_dirty = true;
@@ -8216,6 +8359,7 @@ impl TrajectDb {
                         &mut vector,
                         &mut vector_partitions,
                         &mut vector_partition_dims,
+                        Some(&mut explicit_primary_span_ids),
                         Some(&linked_vector_ids),
                         config.compression_profile,
                         config.auto_sketch_embeddings,
@@ -8703,8 +8847,17 @@ impl TrajectDb {
             ivf_delta_dirty = true;
         }
         let mut multimodal_vector_tenants: HashMap<(TraceId, SpanId), Vec<String>> = HashMap::new();
+        let mut linked_voice_vector_spans: HashMap<(TraceId, SpanId), SpanId> = HashMap::new();
+        let mut multimodal_partition_dims: HashMap<(TraceId, SpanId), usize> = HashMap::new();
         if !config.disable_inmem_secondary_indexes {
-            collect_multimodal_vector_tenants(&eval_lsm, &mut multimodal_vector_tenants)?;
+            collect_multimodal_vector_metadata(
+                &eval_lsm,
+                config.vector_dim,
+                &vector_partition_dims,
+                &mut multimodal_vector_tenants,
+                &mut linked_voice_vector_spans,
+                &mut multimodal_partition_dims,
+            )?;
         }
         let indexes = Arc::new(RwLock::new(SecondaryIndexes {
             fulltext,
@@ -8713,6 +8866,10 @@ impl TrajectDb {
             vector_partitions,
             vector_partition_dims,
             multimodal_vector_tenants,
+            linked_voice_vector_spans,
+            multimodal_partition_dims,
+            explicit_primary_span_ids,
+            explicit_primary_span_ids_known,
             skipped_explicit_dims,
             linked_vector_ids,
             compression_profile: config.compression_profile,
@@ -20279,9 +20436,9 @@ impl TrajectDb {
         db.wal.append(WalRecordType::VoiceTurn, &turn.encode_bin())?;
         db.eval_lsm.put_voice_turn(&turn)?;
 
-        let sid = turn
+        let ft_sid = turn
             .span_id
-            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &turn.turn_id));
+            .unwrap_or_else(|| voice_turn_vector_span_id(&turn.turn_id));
         let search_txt = turn.searchable_text();
         db.indexer.sync_barrier();
         if let Ok(mut idx) = db.indexes.write() {
@@ -20291,46 +20448,105 @@ impl TrajectDb {
                     v.flatten_paths(k, &mut jpaths);
                 }
                 idx.fulltext
-                    .append_to_document(turn.trace_id, sid, &[search_txt.as_str()], &jpaths);
+                    .append_to_document(turn.trace_id, ft_sid, &[search_txt.as_str()], &jpaths);
                 idx.dirty = true;
             }
-            let profile = idx.compression_profile;
-            let idx_ref = &mut *idx;
-            let indexed_emb = turn.embedding.as_deref().is_some_and(|emb| {
-                insert_multimodal_vector_for_dim(
-                    turn.trace_id,
-                    sid,
-                    emb,
-                    &mut idx_ref.vector,
-                    &mut idx_ref.vector_partitions,
-                    &mut idx_ref.vector_partition_dims,
-                    profile,
-                )
-            });
-            if indexed_emb {
-                if turn.span_id.is_some() {
-                    idx_ref.linked_vector_ids.insert((turn.trace_id, sid));
+            let legacy_voice_index = crate::cluster::apply_level::legacy_vector_width_validation_active();
+            if legacy_voice_index {
+                if let Some(ref emb) = turn.embedding {
+                    if emb.len() == idx.vector.dim() {
+                        idx.vector.insert(turn.trace_id, ft_sid, emb);
+                        if turn.span_id.is_some() {
+                            idx.linked_vector_ids.insert((turn.trace_id, ft_sid));
+                        }
+                        idx.dirty = true;
+                    }
+                } else if db.config.auto_sketch_embeddings && !search_txt.trim().is_empty() {
+                    let emb = embed_text_sketch(&search_txt, idx.vector.dim());
+                    idx.vector.insert(turn.trace_id, ft_sid, &emb);
+                    if turn.span_id.is_some() {
+                        idx.linked_vector_ids.insert((turn.trace_id, ft_sid));
+                    }
+                    idx.dirty = true;
                 }
-                let tags = extract_multimodal_tenant_tags(&turn.attributes);
-                if !tags.is_empty() {
+            } else {
+                let vec_sid = voice_turn_vector_span_id(&turn.turn_id);
+                let profile = idx.compression_profile;
+                let primary_dim = idx.vector.dim();
+                let idx_ref = &mut *idx;
+                let indexed_emb = turn.embedding.as_deref().is_some_and(|emb| {
+                    insert_multimodal_vector_for_dim(
+                        turn.trace_id,
+                        vec_sid,
+                        emb,
+                        &mut idx_ref.vector,
+                        &mut idx_ref.vector_partitions,
+                        &mut idx_ref.vector_partition_dims,
+                        profile,
+                    )
+                });
+                if indexed_emb {
+                    if let Some(emb) = turn.embedding.as_deref() {
+                        if emb.len() == primary_dim {
+                            idx_ref.multimodal_partition_dims.remove(&(turn.trace_id, vec_sid));
+                        } else {
+                            idx_ref
+                                .multimodal_partition_dims
+                                .insert((turn.trace_id, vec_sid), emb.len());
+                        }
+                    }
+                    if let Some(real_sid) = turn.span_id {
+                        idx_ref
+                            .linked_voice_vector_spans
+                            .insert((turn.trace_id, vec_sid), real_sid);
+                    } else {
+                        idx_ref
+                            .linked_voice_vector_spans
+                            .remove(&(turn.trace_id, vec_sid));
+                    }
+                    let tags = extract_multimodal_tenant_tags(&turn.attributes);
+                    if !tags.is_empty() {
+                        idx_ref
+                            .multimodal_vector_tenants
+                            .insert((turn.trace_id, vec_sid), tags);
+                    } else {
+                        idx_ref
+                            .multimodal_vector_tenants
+                            .remove(&(turn.trace_id, vec_sid));
+                    }
+                    idx_ref.dirty = true;
+                } else if turn.embedding.is_none() {
+                    remove_span_from_hnsw_parts(
+                        turn.trace_id,
+                        vec_sid,
+                        &mut idx_ref.vector,
+                        &mut idx_ref.vector_partitions,
+                        &mut idx_ref.vector_partition_dims,
+                    );
                     idx_ref
-                        .multimodal_vector_tenants
-                        .insert((turn.trace_id, sid), tags);
+                        .multimodal_partition_dims
+                        .remove(&(turn.trace_id, vec_sid));
+                    if db.config.auto_sketch_embeddings && !search_txt.trim().is_empty() {
+                        let emb = embed_text_sketch(&search_txt, primary_dim);
+                        idx_ref.vector.insert(turn.trace_id, vec_sid, &emb);
+                        if let Some(real_sid) = turn.span_id {
+                            idx_ref
+                                .linked_voice_vector_spans
+                                .insert((turn.trace_id, vec_sid), real_sid);
+                        }
+                        let tags = extract_multimodal_tenant_tags(&turn.attributes);
+                        if !tags.is_empty() {
+                            idx_ref
+                                .multimodal_vector_tenants
+                                .insert((turn.trace_id, vec_sid), tags);
+                        }
+                    } else {
+                        idx_ref
+                            .linked_voice_vector_spans
+                            .remove(&(turn.trace_id, vec_sid));
+                    }
+                    idx_ref.dirty = true;
                 }
-                idx_ref.dirty = true;
-            } else if db.config.auto_sketch_embeddings && !search_txt.trim().is_empty() {
-                let emb = embed_text_sketch(&search_txt, idx_ref.vector.dim());
-                idx_ref.vector.insert(turn.trace_id, sid, &emb);
-                if turn.span_id.is_some() {
-                    idx_ref.linked_vector_ids.insert((turn.trace_id, sid));
-                }
-                let tags = extract_multimodal_tenant_tags(&turn.attributes);
-                if !tags.is_empty() {
-                    idx_ref
-                        .multimodal_vector_tenants
-                        .insert((turn.trace_id, sid), tags);
-                }
-                idx_ref.dirty = true;
             }
         }
 
@@ -20833,23 +21049,50 @@ impl TrajectDb {
                     );
                     idx_ref.dirty = true;
                 }
-                let indexed_emb = embedding.is_some_and(|emb| {
-                    insert_multimodal_vector_for_dim(
-                        track.trace_id,
-                        sid,
-                        emb,
-                        &mut idx_ref.vector,
-                        &mut idx_ref.vector_partitions,
-                        &mut idx_ref.vector_partition_dims,
-                        profile,
-                    )
-                });
-                if indexed_emb {
-                    idx_ref.dirty = true;
-                } else if db.config.auto_sketch_embeddings && !clean_transcript.is_empty() {
-                    let emb = embed_text_sketch(&clean_transcript, idx_ref.vector.dim());
-                    idx_ref.vector.insert(track.trace_id, sid, &emb);
-                    idx_ref.dirty = true;
+                let primary_dim = idx_ref.vector.dim();
+                let legacy_mm = crate::cluster::apply_level::legacy_vector_width_validation_active();
+                if legacy_mm {
+                    if let Some(emb) = embedding {
+                        if emb.len() == primary_dim {
+                            idx_ref.vector.insert(track.trace_id, sid, emb);
+                            idx_ref.dirty = true;
+                        }
+                    } else if db.config.auto_sketch_embeddings && !clean_transcript.is_empty() {
+                        let emb = embed_text_sketch(&clean_transcript, primary_dim);
+                        idx_ref.vector.insert(track.trace_id, sid, &emb);
+                        idx_ref.dirty = true;
+                    }
+                } else {
+                    let indexed_emb = embedding.is_some_and(|emb| {
+                        insert_multimodal_vector_for_dim(
+                            track.trace_id,
+                            sid,
+                            emb,
+                            &mut idx_ref.vector,
+                            &mut idx_ref.vector_partitions,
+                            &mut idx_ref.vector_partition_dims,
+                            profile,
+                        )
+                    });
+                    if indexed_emb {
+                        if let Some(emb) = embedding {
+                            if emb.len() == primary_dim {
+                                idx_ref.multimodal_partition_dims.remove(&(track.trace_id, sid));
+                            } else {
+                                idx_ref
+                                    .multimodal_partition_dims
+                                    .insert((track.trace_id, sid), emb.len());
+                            }
+                        }
+                        idx_ref.dirty = true;
+                    } else if embedding.is_none()
+                        && db.config.auto_sketch_embeddings
+                        && !clean_transcript.is_empty()
+                    {
+                        let emb = embed_text_sketch(&clean_transcript, primary_dim);
+                        idx_ref.vector.insert(track.trace_id, sid, &emb);
+                        idx_ref.dirty = true;
+                    }
                 }
                 let tags = extract_multimodal_tenant_tags(&track.attributes);
                 if !tags.is_empty() {
@@ -29658,11 +29901,12 @@ impl TrajectDb {
                         if !db.config.disable_inmem_secondary_indexes
                             && let Ok(mut idx) = db.indexes.write()
                         {
-                            let sid = vt.span_id.unwrap_or_else(|| {
-                                synthetic_multimodal_span_id("voice", &vt.turn_id)
-                            });
+                            let ft_sid = vt
+                                .span_id
+                                .unwrap_or_else(|| voice_turn_vector_span_id(&vt.turn_id));
                             let txt = vt.searchable_text();
                             let profile = idx.compression_profile;
+                            let primary_dim = idx.vector.dim();
                             let idx_ref = &mut *idx;
                             if !txt.trim().is_empty() {
                                 let mut jpaths = Vec::new();
@@ -29671,47 +29915,109 @@ impl TrajectDb {
                                 }
                                 idx_ref.fulltext.append_to_document(
                                     vt.trace_id,
-                                    sid,
+                                    ft_sid,
                                     &[txt.as_str()],
                                     &jpaths,
                                 );
                                 idx_ref.dirty = true;
                             }
-                            let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
-                                insert_multimodal_vector_for_dim(
-                                    vt.trace_id,
-                                    sid,
-                                    emb,
-                                    &mut idx_ref.vector,
-                                    &mut idx_ref.vector_partitions,
-                                    &mut idx_ref.vector_partition_dims,
-                                    profile,
-                                )
-                            });
-                            if indexed_emb {
-                                if vt.span_id.is_some() {
-                                    idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
+                            let legacy_voice_index =
+                                crate::cluster::apply_level::legacy_vector_width_validation_active();
+                            if legacy_voice_index {
+                                if let Some(ref emb) = vt.embedding {
+                                    if emb.len() == primary_dim {
+                                        idx_ref.vector.insert(vt.trace_id, ft_sid, emb);
+                                        if vt.span_id.is_some() {
+                                            idx_ref.linked_vector_ids.insert((vt.trace_id, ft_sid));
+                                        }
+                                        idx_ref.dirty = true;
+                                    }
+                                } else if db.config.auto_sketch_embeddings && !txt.trim().is_empty()
+                                {
+                                    let emb = embed_text_sketch(&txt, primary_dim);
+                                    idx_ref.vector.insert(vt.trace_id, ft_sid, &emb);
+                                    if vt.span_id.is_some() {
+                                        idx_ref.linked_vector_ids.insert((vt.trace_id, ft_sid));
+                                    }
+                                    idx_ref.dirty = true;
                                 }
-                                let tags = extract_multimodal_tenant_tags(&vt.attributes);
-                                if !tags.is_empty() {
+                            } else {
+                                let vec_sid = voice_turn_vector_span_id(&vt.turn_id);
+                                let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
+                                    insert_multimodal_vector_for_dim(
+                                        vt.trace_id,
+                                        vec_sid,
+                                        emb,
+                                        &mut idx_ref.vector,
+                                        &mut idx_ref.vector_partitions,
+                                        &mut idx_ref.vector_partition_dims,
+                                        profile,
+                                    )
+                                });
+                                if indexed_emb {
+                                    if let Some(emb) = vt.embedding.as_deref() {
+                                        if emb.len() == primary_dim {
+                                            idx_ref
+                                                .multimodal_partition_dims
+                                                .remove(&(vt.trace_id, vec_sid));
+                                        } else {
+                                            idx_ref
+                                                .multimodal_partition_dims
+                                                .insert((vt.trace_id, vec_sid), emb.len());
+                                        }
+                                    }
+                                    if let Some(real_sid) = vt.span_id {
+                                        idx_ref
+                                            .linked_voice_vector_spans
+                                            .insert((vt.trace_id, vec_sid), real_sid);
+                                    } else {
+                                        idx_ref
+                                            .linked_voice_vector_spans
+                                            .remove(&(vt.trace_id, vec_sid));
+                                    }
+                                    let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                                    if !tags.is_empty() {
+                                        idx_ref
+                                            .multimodal_vector_tenants
+                                            .insert((vt.trace_id, vec_sid), tags);
+                                    } else {
+                                        idx_ref
+                                            .multimodal_vector_tenants
+                                            .remove(&(vt.trace_id, vec_sid));
+                                    }
+                                    idx_ref.dirty = true;
+                                } else if vt.embedding.is_none() {
+                                    remove_span_from_hnsw_parts(
+                                        vt.trace_id,
+                                        vec_sid,
+                                        &mut idx_ref.vector,
+                                        &mut idx_ref.vector_partitions,
+                                        &mut idx_ref.vector_partition_dims,
+                                    );
                                     idx_ref
-                                        .multimodal_vector_tenants
-                                        .insert((vt.trace_id, sid), tags);
+                                        .multimodal_partition_dims
+                                        .remove(&(vt.trace_id, vec_sid));
+                                    if db.config.auto_sketch_embeddings && !txt.trim().is_empty() {
+                                        let emb = embed_text_sketch(&txt, primary_dim);
+                                        idx_ref.vector.insert(vt.trace_id, vec_sid, &emb);
+                                        if let Some(real_sid) = vt.span_id {
+                                            idx_ref
+                                                .linked_voice_vector_spans
+                                                .insert((vt.trace_id, vec_sid), real_sid);
+                                        }
+                                        let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                                        if !tags.is_empty() {
+                                            idx_ref
+                                                .multimodal_vector_tenants
+                                                .insert((vt.trace_id, vec_sid), tags);
+                                        }
+                                    } else {
+                                        idx_ref
+                                            .linked_voice_vector_spans
+                                            .remove(&(vt.trace_id, vec_sid));
+                                    }
+                                    idx_ref.dirty = true;
                                 }
-                                idx_ref.dirty = true;
-                            } else if db.config.auto_sketch_embeddings && !txt.trim().is_empty() {
-                                let emb = embed_text_sketch(&txt, idx_ref.vector.dim());
-                                idx_ref.vector.insert(vt.trace_id, sid, &emb);
-                                if vt.span_id.is_some() {
-                                    idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
-                                }
-                                let tags = extract_multimodal_tenant_tags(&vt.attributes);
-                                if !tags.is_empty() {
-                                    idx_ref
-                                        .multimodal_vector_tenants
-                                        .insert((vt.trace_id, sid), tags);
-                                }
-                                idx_ref.dirty = true;
                             }
                         }
                         applied += 1;
@@ -29748,8 +30054,38 @@ impl TrajectDb {
                         {
                             let auto_sketch = db.config.auto_sketch_embeddings;
                             let profile = idx.compression_profile;
+                            let primary_dim = idx.vector.dim();
                             let idx_ref = &mut *idx;
-                            if index_media_chunk_into_secondary(
+                            let sid = synthetic_multimodal_span_id(
+                                "chunk",
+                                &format!("{tid}:{}", chunk.chunk_index),
+                            );
+                            let legacy_mm =
+                                crate::cluster::apply_level::legacy_vector_width_validation_active();
+                            if legacy_mm {
+                                let has_txt = !chunk.transcript.trim().is_empty();
+                                if has_txt
+                                    && !idx_ref.fulltext.has_scoped_document("", track.trace_id, sid)
+                                {
+                                    idx_ref.fulltext.append_to_document(
+                                        track.trace_id,
+                                        sid,
+                                        &[chunk.transcript.as_str()],
+                                        &[],
+                                    );
+                                    idx_ref.dirty = true;
+                                }
+                                if let Some(ref emb) = chunk.embedding {
+                                    if emb.len() == primary_dim {
+                                        idx_ref.vector.insert(track.trace_id, sid, emb);
+                                        idx_ref.dirty = true;
+                                    }
+                                } else if auto_sketch && has_txt {
+                                    let emb = embed_text_sketch(&chunk.transcript, primary_dim);
+                                    idx_ref.vector.insert(track.trace_id, sid, &emb);
+                                    idx_ref.dirty = true;
+                                }
+                            } else if index_media_chunk_into_secondary(
                                 track.trace_id,
                                 &tid,
                                 &chunk,
@@ -29760,10 +30096,20 @@ impl TrajectDb {
                                 profile,
                                 auto_sketch,
                             ) {
-                                let sid = synthetic_multimodal_span_id(
-                                    "chunk",
-                                    &format!("{tid}:{}", chunk.chunk_index),
-                                );
+                                if let Some(emb) = chunk.embedding.as_deref()
+                                    && !emb.is_empty()
+                                    && emb.len() <= MAX_EXPLICIT_VECTOR_DIM
+                                {
+                                    if emb.len() == primary_dim {
+                                        idx_ref
+                                            .multimodal_partition_dims
+                                            .remove(&(track.trace_id, sid));
+                                    } else {
+                                        idx_ref
+                                            .multimodal_partition_dims
+                                            .insert((track.trace_id, sid), emb.len());
+                                    }
+                                }
                                 let tags = extract_multimodal_tenant_tags(&track.attributes);
                                 if !tags.is_empty() {
                                     idx_ref
@@ -31519,7 +31865,13 @@ impl TrajectDb {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let emb = embed_text_sketch(query_text, idx.vector.dim());
-        Ok(idx.vector.search(&emb, k.min(10_000)))
+        let k = k.min(10_000);
+        let fetch_k = if idx.linked_voice_vector_spans.is_empty() {
+            k
+        } else {
+            k.saturating_mul(2).clamp(k, 10_000)
+        };
+        Ok(idx.map_and_dedup_vector_hits(idx.vector.search(&emb, fetch_k), k))
     }
 
     pub fn search_vector_raw(&self, query_vec: &[f32], k: usize) -> Result<Vec<VectorHit>> {
@@ -32546,10 +32898,37 @@ impl TrajectDb {
                 return Ok((Vec::new(), IvfSearchStats::default()));
             }
             let over_k = (k.saturating_mul(8)).clamp(64, 10_000);
-            let raw_hits = self.search_vector_raw(query_vec, over_k)?;
-            let mut filtered = Vec::with_capacity(k.min(raw_hits.len()));
+            let raw_hits_with_orig: Vec<(VectorHit, SpanId)> = {
+                self.sync_secondary_indexes();
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let idx = db
+                    .indexes
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if let Some(ref ivf) = idx.ivf_vector
+                    && ivf.dim() == query_vec.len()
+                    && !idx.ivf_delta_overflowed
+                    && (!idx.has_nonempty_hnsw_for_dim(query_vec.len())
+                        || ivf.len() as usize > idx.vector.len())
+                {
+                    ivf.search(query_vec, over_k.min(10_000), 0, None)?
+                        .into_iter()
+                        .map(|h| {
+                            let s = h.span_id;
+                            (h, s)
+                        })
+                        .collect()
+                } else {
+                    idx.search_hnsw_raw_for_dim_with_orig_ids(query_vec, over_k.min(10_000))
+                }
+            };
+            let mut filtered = Vec::with_capacity(k.min(raw_hits_with_orig.len()));
+            let mut seen_mapped: HashSet<(TraceId, SpanId)> = HashSet::with_capacity(k);
             let mut filtered_out = 0usize;
-            for h in raw_hits {
+            for (h, orig_sid) in raw_hits_with_orig {
                 let mut matches_tenant = self
                     .get_trace_spans(&h.trace_id)
                     .ok()
@@ -32573,16 +32952,19 @@ impl TrajectDb {
                         .and_then(|db| {
                             db.indexes.read().ok().map(|idx| {
                                 idx.multimodal_vector_tenants
-                                    .get(&(h.trace_id, h.span_id))
+                                    .get(&(h.trace_id, orig_sid))
+                                    .or_else(|| idx.multimodal_vector_tenants.get(&(h.trace_id, h.span_id)))
                                     .is_some_and(|tags| tags.iter().any(|t| t == want_t))
                             })
                         })
                         .unwrap_or(false);
                 }
                 if matches_tenant {
-                    filtered.push(h);
-                    if filtered.len() >= k {
-                        break;
+                    if seen_mapped.insert((h.trace_id, h.span_id)) {
+                        filtered.push(h);
+                        if filtered.len() >= k {
+                            break;
+                        }
                     }
                 } else {
                     filtered_out += 1;
@@ -32793,7 +33175,12 @@ impl TrajectDb {
                 None
             };
             let qvec = embed_text_sketch(query, idx.vector.dim());
-            let v = idx.vector.search(&qvec, fetch);
+            let v_fetch = if idx.linked_voice_vector_spans.is_empty() {
+                fetch
+            } else {
+                fetch.saturating_mul(2).clamp(fetch, 10_000)
+            };
+            let v = idx.map_and_dedup_vector_hits(idx.vector.search(&qvec, v_fetch), fetch);
             (b, v)
         };
         let mut bm25_hits = match bm25_fast {
@@ -47166,34 +47553,39 @@ fn insert_matching_multimodal_records(
         }
     }
     for vt in surviving_voices {
-        let sid = vt
+        let ft_sid = vt
             .span_id
-            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
-        if excluded_traces.contains(&vt.trace_id)
-            || removed_pairs.contains(&(vt.trace_id, sid))
-        {
+            .unwrap_or_else(|| voice_turn_vector_span_id(&vt.turn_id));
+        let vec_sid = voice_turn_vector_span_id(&vt.turn_id);
+        let need_ft = excluded_traces.contains(&vt.trace_id)
+            || removed_pairs.contains(&(vt.trace_id, ft_sid));
+        let need_vec = excluded_traces.contains(&vt.trace_id)
+            || removed_pairs.contains(&(vt.trace_id, vec_sid));
+        if need_ft || need_vec {
             let txt = vt.searchable_text();
-            if !txt.trim().is_empty() {
+            if need_ft && !txt.trim().is_empty() {
                 let mut jpaths = Vec::new();
                 for (k, v) in vt.attributes.iter().take(32) {
                     v.flatten_paths(k, &mut jpaths);
                 }
-                fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
+                fulltext.append_to_document(vt.trace_id, ft_sid, &[txt.as_str()], &jpaths);
             }
-            let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
-                insert_multimodal_vector_for_dim(
-                    vt.trace_id,
-                    sid,
-                    emb,
-                    vector,
-                    vector_partitions,
-                    vector_partition_dims,
-                    compression_profile,
-                )
-            });
-            if !indexed_emb && auto_sketch && !txt.trim().is_empty() {
-                let emb = embed_text_sketch(&txt, dim);
-                vector.insert(vt.trace_id, sid, &emb);
+            if need_vec {
+                let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
+                    insert_multimodal_vector_for_dim(
+                        vt.trace_id,
+                        vec_sid,
+                        emb,
+                        vector,
+                        vector_partitions,
+                        vector_partition_dims,
+                        compression_profile,
+                    )
+                });
+                if !indexed_emb && vt.embedding.is_none() && auto_sketch && !txt.trim().is_empty() {
+                    let emb = embed_text_sketch(&txt, dim);
+                    vector.insert(vt.trace_id, vec_sid, &emb);
+                }
             }
         }
     }
@@ -47321,6 +47713,12 @@ fn prune_secondary_indexes_for_erasure(
                 .retain(|(tid, _), _| !excluded_traces.contains(tid));
             idx.multimodal_vector_tenants
                 .retain(|(tid, _), _| !excluded_traces.contains(tid));
+            idx.linked_voice_vector_spans
+                .retain(|(tid, _), _| !excluded_traces.contains(tid));
+            idx.multimodal_partition_dims
+                .retain(|(tid, _), _| !excluded_traces.contains(tid));
+            idx.explicit_primary_span_ids
+                .retain(|(tid, _)| !excluded_traces.contains(tid));
             idx.ivf_delta.retain(|packed| {
                 let mut tid = [0u8; 16];
                 tid.copy_from_slice(&packed[0..16]);
@@ -47400,17 +47798,28 @@ fn prune_secondary_indexes_for_erasure(
                     profile,
                     auto_sketch,
                 );
+                let primary_dim = idx.vector.dim();
                 for vt in &surviving_voices {
-                    let sid = vt
-                        .span_id
-                        .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+                    let vec_sid = voice_turn_vector_span_id(&vt.turn_id);
                     if excluded_traces.contains(&vt.trace_id)
-                        || removed_pairs.contains(&(vt.trace_id, sid))
+                        || removed_pairs.contains(&(vt.trace_id, vec_sid))
                     {
+                        if let Some(real_sid) = vt.span_id {
+                            idx.linked_voice_vector_spans
+                                .insert((vt.trace_id, vec_sid), real_sid);
+                        }
+                        if let Some(emb) = vt.embedding.as_deref()
+                            && !emb.is_empty()
+                            && emb.len() != primary_dim
+                            && emb.len() <= MAX_EXPLICIT_VECTOR_DIM
+                        {
+                            idx.multimodal_partition_dims
+                                .insert((vt.trace_id, vec_sid), emb.len());
+                        }
                         let tags = extract_multimodal_tenant_tags(&vt.attributes);
                         if !tags.is_empty() {
                             idx.multimodal_vector_tenants
-                                .insert((vt.trace_id, sid), tags);
+                                .insert((vt.trace_id, vec_sid), tags);
                         }
                     }
                 }
@@ -47419,14 +47828,23 @@ fn prune_secondary_indexes_for_erasure(
                         "chunk",
                         &format!("{track_id}:{}", chunk.chunk_index),
                     );
-                    if (excluded_traces.contains(trace_id)
-                        || removed_pairs.contains(&(*trace_id, sid)))
-                        && let Ok(Some(track)) = db.eval_lsm.get_media_track_meta(track_id)
+                    if excluded_traces.contains(trace_id)
+                        || removed_pairs.contains(&(*trace_id, sid))
                     {
-                        let tags = extract_multimodal_tenant_tags(&track.attributes);
-                        if !tags.is_empty() {
-                            idx.multimodal_vector_tenants
-                                .insert((*trace_id, sid), tags);
+                        if let Some(emb) = chunk.embedding.as_deref()
+                            && !emb.is_empty()
+                            && emb.len() != primary_dim
+                            && emb.len() <= MAX_EXPLICIT_VECTOR_DIM
+                        {
+                            idx.multimodal_partition_dims
+                                .insert((*trace_id, sid), emb.len());
+                        }
+                        if let Ok(Some(track)) = db.eval_lsm.get_media_track_meta(track_id) {
+                            let tags = extract_multimodal_tenant_tags(&track.attributes);
+                            if !tags.is_empty() {
+                                idx.multimodal_vector_tenants
+                                    .insert((*trace_id, sid), tags);
+                            }
                         }
                     }
                 }
@@ -47550,28 +47968,47 @@ fn prune_secondary_indexes_for_erasure(
         || ivf_arc.deleted_count() > 0)
 }
 
-fn collect_multimodal_vector_tenants(
+pub(super) fn collect_multimodal_vector_metadata(
     eval_lsm: &EvalLsmStore,
-    out: &mut HashMap<(TraceId, SpanId), Vec<String>>,
+    primary_dim: usize,
+    vector_partition_dims: &HashMap<(TraceId, SpanId), usize>,
+    out_tenants: &mut HashMap<(TraceId, SpanId), Vec<String>>,
+    out_linked_voice_spans: &mut HashMap<(TraceId, SpanId), SpanId>,
+    out_mm_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
 ) -> Result<()> {
     for vt in eval_lsm.all_voice_turns()? {
+        let vec_sid = voice_turn_vector_span_id(&vt.turn_id);
+        if let Some(real_sid) = vt.span_id {
+            out_linked_voice_spans.insert((vt.trace_id, vec_sid), real_sid);
+        }
+        if let Some(emb) = vt.embedding.as_deref()
+            && !emb.is_empty()
+            && emb.len() != primary_dim
+            && vector_partition_dims.get(&(vt.trace_id, vec_sid)) == Some(&emb.len())
+        {
+            out_mm_partition_dims.insert((vt.trace_id, vec_sid), emb.len());
+        }
         let tags = extract_multimodal_tenant_tags(&vt.attributes);
         if !tags.is_empty() {
-            let sid = vt
-                .span_id
-                .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
-            out.insert((vt.trace_id, sid), tags);
+            out_tenants.insert((vt.trace_id, vec_sid), tags);
         }
     }
     for track in eval_lsm.all_media_tracks()? {
         let tags = extract_multimodal_tenant_tags(&track.attributes);
-        if !tags.is_empty() {
-            for chunk in &track.chunks {
-                let sid = synthetic_multimodal_span_id(
-                    "chunk",
-                    &format!("{}:{}", track.track_id, chunk.chunk_index),
-                );
-                out.insert((track.trace_id, sid), tags.clone());
+        for chunk in &track.chunks {
+            let sid = synthetic_multimodal_span_id(
+                "chunk",
+                &format!("{}:{}", track.track_id, chunk.chunk_index),
+            );
+            if let Some(emb) = chunk.embedding.as_deref()
+                && !emb.is_empty()
+                && emb.len() != primary_dim
+                && vector_partition_dims.get(&(track.trace_id, sid)) == Some(&emb.len())
+            {
+                out_mm_partition_dims.insert((track.trace_id, sid), emb.len());
+            }
+            if !tags.is_empty() {
+                out_tenants.insert((track.trace_id, sid), tags.clone());
             }
         }
     }
@@ -47627,20 +48064,21 @@ fn index_multimodal_docs_into_secondary(
     }
     for vt in eval_lsm.all_voice_turns()? {
         let txt = vt.searchable_text();
-        let sid = vt
+        let ft_sid = vt
             .span_id
-            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+            .unwrap_or_else(|| voice_turn_vector_span_id(&vt.turn_id));
+        let vec_sid = voice_turn_vector_span_id(&vt.turn_id);
         if !txt.trim().is_empty() {
             let mut jpaths = Vec::new();
             for (k, v) in vt.attributes.iter().take(32) {
                 v.flatten_paths(k, &mut jpaths);
             }
-            fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
+            fulltext.append_to_document(vt.trace_id, ft_sid, &[txt.as_str()], &jpaths);
         }
         let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
             insert_multimodal_vector_for_dim(
                 vt.trace_id,
-                sid,
+                vec_sid,
                 emb,
                 vector,
                 vector_partitions,
@@ -47648,9 +48086,9 @@ fn index_multimodal_docs_into_secondary(
                 compression_profile,
             )
         });
-        if !indexed_emb && auto_sketch && !txt.trim().is_empty() {
+        if !indexed_emb && vt.embedding.is_none() && auto_sketch && !txt.trim().is_empty() {
             let emb = embed_text_sketch(&txt, dim);
-            vector.insert(vt.trace_id, sid, &emb);
+            vector.insert(vt.trace_id, vec_sid, &emb);
         }
     }
     for track in eval_lsm.all_media_tracks()? {
@@ -47688,6 +48126,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         vector: mut new_vec,
         vector_partitions: mut new_parts,
         vector_partition_dims: mut new_part_dims,
+        explicit_primary_span_ids: new_explicit_primary_ids,
         skipped_explicit_dims: new_skipped_dims,
         excluded: mut ivf_excluded_ids,
     } = secondary_rebuild::Sources::capture(db).build()?;
@@ -47712,7 +48151,16 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         dim,
     )?;
     let mut new_mm_tenants: HashMap<(TraceId, SpanId), Vec<String>> = HashMap::new();
-    collect_multimodal_vector_tenants(&db.eval_lsm, &mut new_mm_tenants)?;
+    let mut new_linked_voice_spans: HashMap<(TraceId, SpanId), SpanId> = HashMap::new();
+    let mut new_mm_part_dims: HashMap<(TraceId, SpanId), usize> = HashMap::new();
+    collect_multimodal_vector_metadata(
+        &db.eval_lsm,
+        dim,
+        &new_part_dims,
+        &mut new_mm_tenants,
+        &mut new_linked_voice_spans,
+        &mut new_mm_part_dims,
+    )?;
 
     // Reconcile `.tivf` IVF-RaBitQ vector index in place by excluding ONLY deleted/purged span
     // IDs and traces (preserving admin-built vectors without the old 50k cutoff, `TRA-22`).
@@ -47759,6 +48207,10 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         idx.vector_partitions = new_parts;
         idx.vector_partition_dims = new_part_dims;
         idx.multimodal_vector_tenants = new_mm_tenants;
+        idx.linked_voice_vector_spans = new_linked_voice_spans;
+        idx.multimodal_partition_dims = new_mm_part_dims;
+        idx.explicit_primary_span_ids = new_explicit_primary_ids;
+        idx.explicit_primary_span_ids_known = true;
         idx.skipped_explicit_dims = new_skipped_dims;
         idx.sketches_current = true;
         idx.multimodal_synth_ids_current = true;
@@ -58892,6 +59344,7 @@ fn index_span_with_handle_partitioned(
     vector: &mut HnswIndex,
     vector_partitions: &mut BTreeMap<usize, HnswIndex>,
     vector_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
+    mut explicit_primary_span_ids: Option<&mut HashSet<(TraceId, SpanId)>>,
     linked_vector_ids: Option<&HashSet<(TraceId, SpanId)>>,
     compression_profile: crate::codec::compress::CompressionProfile,
     auto_sketch: bool,
@@ -58905,6 +59358,9 @@ fn index_span_with_handle_partitioned(
         && (vector.get_exact_vector_for_span(sp.trace_id, sp.span_id).is_some()
             || vector_partition_dims.contains_key(&(sp.trace_id, sp.span_id)));
     if !first_wins {
+        if let Some(ref mut exp_ids) = explicit_primary_span_ids {
+            exp_ids.remove(&(sp.trace_id, sp.span_id));
+        }
         if preserve_linked {
             if let Some(old_dim) = vector_partition_dims.remove(&(sp.trace_id, sp.span_id))
                 && let Some(part) = vector_partitions.get_mut(&old_dim)
@@ -58931,6 +59387,9 @@ fn index_span_with_handle_partitioned(
     {
         if emb.len() == vector.dim() {
             vector.insert(sp.trace_id, sp.span_id, emb);
+            if let Some(ref mut exp_ids) = explicit_primary_span_ids {
+                exp_ids.insert((sp.trace_id, sp.span_id));
+            }
         } else if vector_partitions.contains_key(&emb.len())
             || vector_partitions.len() < MAX_EXPLICIT_PARTITION_DIMS
         {

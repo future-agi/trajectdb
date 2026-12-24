@@ -4268,8 +4268,13 @@ impl EvalLsmStore {
             } else if let Some(raw) = ck.strip_prefix(&voice_prefix) {
                 if let Some(bytes) = self.get_exact(LsmNamespace::VoiceTurn, raw)? {
                     let vt = VoiceTurn::decode_bin(&bytes)?;
-                    let sid = vt.span_id.unwrap_or_else(|| synth("voice", &vt.turn_id));
-                    out.push((vt.trace_id, sid));
+                    let synth_sid = synth("voice", &vt.turn_id);
+                    out.push((vt.trace_id, synth_sid));
+                    if let Some(real_sid) = vt.span_id
+                        && real_sid != synth_sid
+                    {
+                        out.push((vt.trace_id, real_sid));
+                    }
                 }
             } else if let Some(raw) = ck.strip_prefix(CHUNK_NS_PREFIX)
                 && let Some((track_id, chunk_idx)) = raw.rsplit_once(':')

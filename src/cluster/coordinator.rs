@@ -4871,6 +4871,7 @@ fn serve_single_coord_request(
     // external clients can never spoof or forward them.
     req.headers.remove("x-trajectdb-internal-dremel");
     req.headers.remove("x-trajectdb-cluster-token");
+    req.headers.remove("x-trajectdb-defer-vector-width");
     conn.note_request(&req);
     let cors_origin = match state.origin_policy.validate_request(&req) {
         Err(mut reject_resp) => {
@@ -14113,9 +14114,11 @@ pub(crate) fn accepts_tdbr(headers: &HashMap<String, String>) -> bool {
 }
 
 fn build_internal_tdbr_headers(fwd_hdrs: &[(String, String)]) -> Vec<(String, String)> {
-    let mut out = Vec::with_capacity(fwd_hdrs.len() + 1);
+    let mut out = Vec::with_capacity(fwd_hdrs.len() + 2);
     for (k, v) in fwd_hdrs {
-        if !k.eq_ignore_ascii_case("accept") {
+        if !k.eq_ignore_ascii_case("accept")
+            && !k.eq_ignore_ascii_case("x-trajectdb-defer-vector-width")
+        {
             out.push((k.clone(), v.clone()));
         }
     }
@@ -14253,6 +14256,7 @@ struct ShardQueryPayload {
     segments_pruned: i64,
     text_output: Option<String>,
     no_cache: bool,
+    vector_width_stats: Option<crate::query::executor::ShardVectorWidthStats>,
 }
 
 /// Encode tabular query results directly into TrajectDB's compact internal binary frame (`TDBR`).
@@ -14633,6 +14637,7 @@ fn decode_tdbr_with_opts(
         segments_pruned: segments_pruned.min(i64::MAX as u64) as i64,
         text_output: None,
         no_cache: false,
+        vector_width_stats: None,
     })
 }
 
@@ -14735,6 +14740,7 @@ fn decode_shard_query_response_raw(
                 segments_pruned,
                 text_output: None,
                 no_cache: false,
+                vector_width_stats: None,
             });
         }
     }
@@ -14892,6 +14898,7 @@ fn decode_shard_query_response_opts(
         segments_pruned,
         text_output,
         no_cache: false,
+        vector_width_stats: None,
     })
 }
 
@@ -14968,6 +14975,8 @@ struct MergedQueryResult {
     segments_pruned: i64,
     elapsed_ms: f64,
     no_cache: bool,
+    extra_json: Option<JsonValue>,
+    vector_width_stats: Option<crate::query::executor::ShardVectorWidthStats>,
 }
 
 impl MergedQueryResult {
@@ -17558,6 +17567,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                                 && !k.eq_ignore_ascii_case("accept")
                                 && !k.eq_ignore_ascii_case("x-trajectdb-exclude-migrated-to")
                                 && !k.eq_ignore_ascii_case("x-trajectdb-target-shard")
+                                && !k.eq_ignore_ascii_case("x-trajectdb-defer-vector-width")
                         })
                         .cloned()
                         .collect();
@@ -17651,6 +17661,8 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                     segments_pruned: qr.segments_pruned as i64,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                     no_cache: can_shuffle_join,
+                    extra_json: None,
+                    vector_width_stats: None,
                 });
             }
             if select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state) {
@@ -18021,6 +18033,12 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     let fanin_bytes = AtomicU64::new(0);
     let max_fanin = state.max_fanin_bytes as u64;
     let mut shard_hdrs = build_internal_tdbr_headers(fwd_hdrs);
+    if is_read_only_select {
+        shard_hdrs.push((
+            crate::server::routes::DEFER_VECTOR_WIDTH_HEADER.into(),
+            "1".into(),
+        ));
+    }
     if use_internal_dremel_route {
         shard_hdrs.push(("X-TrajectDB-Internal-Dremel".into(), "1".into()));
         if let Some(ref tok) = state.internal_peer_token {
@@ -18139,7 +18157,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         if let Some(ex_hdr) = exclude_by_shard.get(&shard_id) {
             eff_hdrs.push(("X-TrajectDB-Exclude-Migrated-To".into(), ex_hdr.clone()));
         }
-        let (code, no_cache, rbody) = if !is_read_only_select
+        let (code, no_cache, vec_width_stats, rbody) = if !is_read_only_select
             && !is_prove_erasure
             && !sql_text.is_empty()
             && state.multi_raft_router.is_some()
@@ -18159,7 +18177,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 let st = if msg.contains("413") { 413 } else { 503 };
                 (st, msg)
             })?;
-            (c, false, rb)
+            (c, false, None, rb)
         } else if use_readers {
             let ordered_eps = if is_read_only_select && state.multi_raft_router.is_some() {
                 Some(leader_first_read_endpoints(state, shard_id, writer_eps))
@@ -18187,7 +18205,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             let shard_no_cache = resp_hdrs
                 .get("x-trajectdb-no-coord-cache")
                 .is_some_and(|v| v.trim() == "1");
-            (c, shard_no_cache, rb)
+            let shard_vec_stats = resp_hdrs
+                .get("x-trajectdb-vector-width-stats")
+                .and_then(|v| crate::query::executor::ShardVectorWidthStats::parse_header_value(v));
+            (c, shard_no_cache, shard_vec_stats, rb)
         } else {
             // Preserve `allow_in_flight_retry = is_read_only_select || is_prove_erasure` so
             // non-read-only SQL on coordinators without a Multi-Raft router never fails over
@@ -18217,7 +18238,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             let shard_no_cache = resp_hdrs
                 .get("x-trajectdb-no-coord-cache")
                 .is_some_and(|v| v.trim() == "1");
-            (c, shard_no_cache, rb)
+            let shard_vec_stats = resp_hdrs
+                .get("x-trajectdb-vector-width-stats")
+                .and_then(|v| crate::query::executor::ShardVectorWidthStats::parse_header_value(v));
+            (c, shard_no_cache, shard_vec_stats, rb)
         };
         if !(200..300).contains(&code) {
             return Err((
@@ -18236,6 +18260,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             raw_tdbr_expected_cols,
         )?;
         payload.no_cache = no_cache;
+        payload.vector_width_stats = vec_width_stats;
         Ok(payload)
     };
 
@@ -18412,6 +18437,8 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 segments_pruned: total_pruned,
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 no_cache: true,
+                extra_json: None,
+                vector_width_stats: None,
             });
         }
 
@@ -18462,6 +18489,8 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             segments_pruned: total_pruned,
             elapsed_ms,
             no_cache: true,
+            extra_json: None,
+            vector_width_stats: None,
         });
     }
 
@@ -18472,6 +18501,12 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     let mut any_no_cache = false;
     let mut payloads: Vec<ShardQueryPayload> = Vec::with_capacity(results.len());
 
+    let mut agg_vec_qdim: Option<usize> = None;
+    let mut agg_vec_matched: usize = 0;
+    let mut agg_vec_mismatched: usize = 0;
+    let mut agg_vec_mismatched_dims: BTreeSet<usize> = BTreeSet::new();
+    let mut any_reported_vec_stats = false;
+    let mut any_unreported_rows = false;
     for (_, _, r) in results {
         let p = r?;
         if columns.is_empty() && !p.columns.is_empty() {
@@ -18481,8 +18516,66 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         total_pruned += p.segments_pruned;
         total_rows_est += p.rows.len();
         any_no_cache |= p.no_cache;
+        if let Some(ref st) = p.vector_width_stats {
+            any_reported_vec_stats = true;
+            agg_vec_qdim = Some(st.query_dim);
+            agg_vec_matched = agg_vec_matched.saturating_add(st.matched_rows);
+            agg_vec_mismatched = agg_vec_mismatched.saturating_add(st.mismatched_rows);
+            agg_vec_mismatched_dims.extend(st.mismatched_dims.iter().copied());
+        } else if p.rows.len() > 0 {
+            any_unreported_rows = true;
+        }
         payloads.push(p);
     }
+    if any_reported_vec_stats
+        && !any_unreported_rows
+        && agg_vec_matched == 0
+        && !agg_vec_mismatched_dims.is_empty()
+        && let Some(qdim) = agg_vec_qdim
+    {
+        let dims_list: Vec<String> = agg_vec_mismatched_dims
+            .iter()
+            .map(usize::to_string)
+            .collect();
+        return Err((
+            400,
+            format!(
+                "vector query dimension {qdim} does not match any visible stored embedding (available dimensions: [{}])",
+                dims_list.join(", ")
+            ),
+        ));
+    }
+    let merged_vec_width_stats = agg_vec_qdim.map(|qdim| crate::query::executor::ShardVectorWidthStats {
+        query_dim: qdim,
+        matched_rows: agg_vec_matched,
+        mismatched_rows: agg_vec_mismatched,
+        mismatched_dims: agg_vec_mismatched_dims,
+    });
+    let merged_extra_json = if agg_vec_matched > 0 && agg_vec_mismatched > 0 {
+        let total_with_vec = agg_vec_matched.saturating_add(agg_vec_mismatched);
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            "vector_leg_matched_rows".into(),
+            JsonValue::Int(agg_vec_matched as i64),
+        );
+        meta.insert(
+            "vector_leg_total_rows".into(),
+            JsonValue::Int(total_with_vec as i64),
+        );
+        meta.insert(
+            "vector_leg_mismatched_rows".into(),
+            JsonValue::Int(agg_vec_mismatched as i64),
+        );
+        meta.insert(
+            "vector_leg_coverage".into(),
+            JsonValue::String(format!(
+                "vector leg covered {agg_vec_matched} of {total_with_vec} rows"
+            )),
+        );
+        Some(JsonValue::Object(meta))
+    } else {
+        None
+    };
 
     // Two-phase / N-tier Dremel distributed re-aggregation:
     // Fast Path A: Zero-Copy Direct-from-TDBR Streaming Reducer (C4, C7, C8 — ZERO per-row heap allocs!).
@@ -18724,6 +18817,8 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 segments_pruned: total_pruned,
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 no_cache: any_no_cache,
+                extra_json: merged_extra_json,
+                vector_width_stats: merged_vec_width_stats,
             });
         }
         rows_acc
@@ -18929,6 +19024,8 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         segments_pruned: total_pruned,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         no_cache: any_no_cache,
+        extra_json: merged_extra_json,
+        vector_width_stats: merged_vec_width_stats,
     })
 }
 
@@ -19629,7 +19726,15 @@ fn scatter_gather_query(
             merged.segments_scanned.max(0) as u64,
             merged.segments_pruned.max(0) as u64,
         ) {
-            return HttpResponse::bytes(200, TDBR_MEDIA_TYPE, frame);
+            let resp = HttpResponse::bytes(200, TDBR_MEDIA_TYPE, frame);
+            return if let Some(ref st) = merged.vector_width_stats {
+                resp.with_header(
+                    crate::server::routes::VECTOR_WIDTH_STATS_HEADER,
+                    st.to_header_value(),
+                )
+            } else {
+                resp
+            };
         }
         let row_count = rows_pos.len() as i64;
         let obj_rows = MergedQueryResult::take_object_rows(
@@ -19656,6 +19761,9 @@ fn scatter_gather_query(
             JsonValue::Int(merged.segments_pruned),
         );
         out.insert("elapsed_ms".into(), JsonValue::Float(merged.elapsed_ms));
+        if let Some(ex) = merged.extra_json {
+            out.insert("detail".into(), ex);
+        }
         return HttpResponse::json(200, JsonValue::Object(out).to_canonical_string());
     }
     let row_count = merged.rows.len() as i64;
@@ -19693,6 +19801,9 @@ fn scatter_gather_query(
         JsonValue::Int(merged.segments_pruned),
     );
     out.insert("elapsed_ms".into(), JsonValue::Float(merged.elapsed_ms));
+    if let Some(ex) = merged.extra_json {
+        out.insert("detail".into(), ex);
+    }
     HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
 }
 
@@ -37327,6 +37438,8 @@ fn execute_distributed_set_op(
         segments_pruned: total_pruned,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         no_cache: any_no_cache,
+        extra_json: None,
+        vector_width_stats: None,
     })
 }
 
@@ -39662,6 +39775,8 @@ fn execute_derived_subquery_select(
         segments_pruned: inner_res.segments_pruned,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         no_cache: inner_res.no_cache,
+        extra_json: None,
+        vector_width_stats: None,
     })
 }
 

@@ -8237,6 +8237,10 @@ fn handle_query_impl(
         None
     };
     let want_tdbr = crate::cluster::coordinator::accepts_tdbr(&req.headers);
+    let defer_vector_width = req
+        .headers
+        .get("x-trajectdb-defer-vector-width")
+        .is_some_and(|v| v.trim() == "1");
     let exclude_migrated = req
         .headers
         .get("x-trajectdb-exclude-migrated-to")
@@ -8257,18 +8261,21 @@ fn handle_query_impl(
         idemp_key.as_deref(),
         || {
             with_similar_to_partial_results(req, || {
-                execute_audited_http_query_with_filter(
-                    db,
-                    &sql,
-                    scoped_db,
-                    principal,
-                    want_tdbr,
-                    allow_internal_dremel,
-                    exclude_migrated,
-                    clickhouse_dialect,
-                    read_only,
-                    branch_opt.as_deref(),
-                )
+                with_shard_vector_width_defer(defer_vector_width, || {
+                    execute_audited_http_query_with_filter(
+                        db,
+                        &sql,
+                        scoped_db,
+                        principal,
+                        want_tdbr,
+                        defer_vector_width,
+                        allow_internal_dremel,
+                        exclude_migrated,
+                        clickhouse_dialect,
+                        read_only,
+                        branch_opt.as_deref(),
+                    )
+                })
             })
         },
     ))
@@ -8279,6 +8286,32 @@ const SIMILAR_TO_ALLOW_PARTIAL_PARAM: &str = "similar_to_allow_partial";
 
 /// Response header that reports how many `SIMILAR_TO` candidates a partial result skipped.
 const PARTIAL_RESULT_HEADER: &str = "X-TrajectDB-Partial-Result";
+
+/// Internal request header enabling coordinator-deferred ranking vector width validation on shards.
+pub(crate) const DEFER_VECTOR_WIDTH_HEADER: &str = "X-TrajectDB-Defer-Vector-Width";
+
+/// Internal response header returning per-shard vector width accounting to the coordinator.
+pub(crate) const VECTOR_WIDTH_STATS_HEADER: &str = "X-TrajectDB-Vector-Width-Stats";
+
+fn with_shard_vector_width_defer(
+    defer: bool,
+    run: impl FnOnce() -> HttpResponse,
+) -> HttpResponse {
+    if !defer {
+        return run();
+    }
+    let scope = crate::query::executor::ShardVectorWidthDeferScope::enter();
+    let resp = run();
+    let stats = scope.take_stats();
+    drop(scope);
+    if (200..300).contains(&resp.status)
+        && let Some(st) = stats
+    {
+        resp.with_header(VECTOR_WIDTH_STATS_HEADER, st.to_header_value())
+    } else {
+        resp
+    }
+}
 
 /// Run a query handler. When the request sets `similar_to_allow_partial=1`, a `SIMILAR_TO`
 /// candidate whose sketch input cannot be read is skipped instead of failing the query, and the
@@ -8349,6 +8382,10 @@ fn handle_query_get(
         None
     };
     let want_tdbr = crate::cluster::coordinator::accepts_tdbr(&req.headers);
+    let defer_vector_width = req
+        .headers
+        .get("x-trajectdb-defer-vector-width")
+        .is_some_and(|v| v.trim() == "1");
     let exclude_migrated = req
         .headers
         .get("x-trajectdb-exclude-migrated-to")
@@ -8359,18 +8396,21 @@ fn handle_query_get(
     let read_only = true;
     let branch_opt = resolve_request_branch_opt(req, None);
     with_similar_to_partial_results(req, || {
-        execute_audited_http_query_with_filter(
-            db,
-            &sql,
-            scoped_db,
-            principal,
-            want_tdbr,
-            false,
-            exclude_migrated,
-            clickhouse_dialect,
-            read_only,
-            branch_opt.as_deref(),
-        )
+        with_shard_vector_width_defer(defer_vector_width, || {
+            execute_audited_http_query_with_filter(
+                db,
+                &sql,
+                scoped_db,
+                principal,
+                want_tdbr,
+                defer_vector_width,
+                false,
+                exclude_migrated,
+                clickhouse_dialect,
+                read_only,
+                branch_opt.as_deref(),
+            )
+        })
     })
 }
 
@@ -8666,6 +8706,7 @@ fn execute_audited_http_query_with_filter(
     active_db: Option<&str>,
     principal: &AuthenticatedPrincipal,
     want_tdbr: bool,
+    defer_vector_width: bool,
     allow_internal_dremel: bool,
     exclude_migrated: Option<std::sync::Arc<crate::query::executor::RebalanceExcludeFilter>>,
     clickhouse_dialect: bool,
@@ -8720,7 +8761,7 @@ fn execute_audited_http_query_with_filter(
                         db.query_stateless_as_role_with_cache(
                             sql,
                             principal.resolved_role.as_deref(),
-                            !want_tdbr,
+                            !want_tdbr && !defer_vector_width,
                         )
                     }
                 },

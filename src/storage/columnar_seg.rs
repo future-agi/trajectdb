@@ -714,6 +714,10 @@ pub struct SegmentZoneMap {
     /// distinct `(trace_id, span_id)` pairs). Defaults to `true` on legacy segments without
     /// TLV tag 12.
     pub may_have_duplicate_span_ids: bool,
+    /// Exact per-width counts of spans carrying a non-empty explicit `embedding` (`dim -> rows`).
+    /// `Some(counts)` on every segment written with TLV tag 13 (an empty map indicates zero
+    /// explicit span embeddings in this segment); `None` on legacy segments predating TLV tag 13.
+    pub explicit_embedding_dim_counts: Option<BTreeMap<u32, u64>>,
 }
 
 /// Returns `true` if `s` contains any non-ASCII character whose Unicode uppercase mapping expands
@@ -808,6 +812,11 @@ const PAYLOAD_EFFECTIVE_TEXT_TAG: u8 = 11;
 /// Zonemap TLV tag of [`SegmentZoneMap::may_have_duplicate_span_ids`] (one byte). Readers that
 /// predate it skip it, like any unknown tag.
 const MAY_HAVE_DUP_SPAN_IDS_TAG: u8 = 12;
+
+/// Zonemap TLV tag of [`SegmentZoneMap::explicit_embedding_dim_counts`] (`u32` entry count
+/// followed by `(u32 dim, u64 rows)` little-endian pairs). Readers that predate it skip it, like
+/// any unknown tag.
+const EXPLICIT_EMBEDDING_DIM_COUNTS_TAG: u8 = 13;
 
 #[derive(Clone)]
 enum LegacyUserIndex {
@@ -1078,6 +1087,16 @@ impl SegmentZoneMap {
             write_string_set(exact_p, &mut ps);
             write_bytes(&ps, &mut out);
         }
+        if let Some(ref dim_counts) = self.explicit_embedding_dim_counts {
+            out.push(EXPLICIT_EMBEDDING_DIM_COUNTS_TAG);
+            let mut buf = Vec::with_capacity(4 + dim_counts.len() * 12);
+            buf.extend_from_slice(&(dim_counts.len() as u32).to_le_bytes());
+            for (&dim, &cnt) in dim_counts {
+                buf.extend_from_slice(&dim.to_le_bytes());
+                buf.extend_from_slice(&cnt.to_le_bytes());
+            }
+            write_bytes(&buf, &mut out);
+        }
         out.push(9);
         write_bytes(
             &[u8::from(self.has_upper_case_expansion), UPPER_FLAG_COVERS_OFFLOADED],
@@ -1144,6 +1163,7 @@ impl SegmentZoneMap {
         let mut unicode_folded_blooms = false;
         let mut payload_bloom_effective_text = false;
         let mut may_have_duplicate_span_ids = true;
+        let mut explicit_embedding_dim_counts: Option<BTreeMap<u32, u64>> = None;
         while pos < data.len() {
             let tag = data[pos];
             pos += 1;
@@ -1193,6 +1213,26 @@ impl SegmentZoneMap {
                     let bytes = read_bytes(data, &mut pos)?;
                     may_have_duplicate_span_ids = bytes.first().copied().unwrap_or(1) != 0;
                 }
+                EXPLICIT_EMBEDDING_DIM_COUNTS_TAG => {
+                    let bytes = read_bytes(data, &mut pos)?;
+                    if bytes.len() >= 4 {
+                        let mut dpos = 0usize;
+                        let count = read_u32_le(&bytes, &mut dpos)? as usize;
+                        if let Some(byte_len) = count.checked_mul(12)
+                            && dpos.saturating_add(byte_len) <= bytes.len()
+                        {
+                            let mut map = BTreeMap::new();
+                            for _ in 0..count {
+                                let dim = read_u32_le(&bytes, &mut dpos)?;
+                                let cnt = read_u64_le(&bytes, &mut dpos)?;
+                                if dim > 0 && cnt > 0 {
+                                    map.insert(dim, cnt);
+                                }
+                            }
+                            explicit_embedding_dim_counts = Some(map);
+                        }
+                    }
+                }
                 0 => break,
                 _ => {
                     let _ = read_bytes(data, &mut pos)?;
@@ -1240,6 +1280,7 @@ impl SegmentZoneMap {
             unicode_folded_blooms,
             payload_bloom_effective_text,
             may_have_duplicate_span_ids,
+            explicit_embedding_dim_counts,
         };
         Ok((zonemap, legacy_users))
     }
@@ -2868,6 +2909,14 @@ impl ColumnarSegment {
                 // A later `rebuild-fst` would index the offloaded text this writer cannot see.
                 None => spans_in.iter().any(span_has_offloaded_text),
             };
+        let mut explicit_embedding_dim_counts: BTreeMap<u32, u64> = BTreeMap::new();
+        for sp in spans_in {
+            if let Some(emb) = sp.embedding.as_deref().filter(|e| !e.is_empty())
+                && let Ok(dim) = u32::try_from(emb.len())
+            {
+                *explicit_embedding_dim_counts.entry(dim).or_insert(0) += 1;
+            }
+        }
         let zonemap = SegmentZoneMap {
             segment_id,
             row_count: n as u32,
@@ -2909,6 +2958,7 @@ impl ColumnarSegment {
             unicode_folded_blooms: true,
             payload_bloom_effective_text: true,
             may_have_duplicate_span_ids,
+            explicit_embedding_dim_counts: Some(explicit_embedding_dim_counts),
         };
 
         // Encode trace index section + pre-computed O(1) `trace_id_hll` sketch (~6 KiB LZ4) so
@@ -13943,6 +13993,7 @@ mod tests {
         legacy_no_tlvs.attr_trigram_bloom = None;
         legacy_no_tlvs.unindexed_attr_val_keys.clear();
         legacy_no_tlvs.payload_trigram_bloom = None;
+        legacy_no_tlvs.explicit_embedding_dim_counts = None;
         let full_enc = legacy_no_tlvs.encode();
         // Keep only the fixed header up to the trailing tag 9 / tag 12 / tag 11 / tag 10 bytes.
         // Tag 9 is `[9, 2, flag, 1]` (4B), tag 12 (`MAY_HAVE_DUP_SPAN_IDS_TAG`) is 3B,
@@ -13964,6 +14015,7 @@ mod tests {
         assert!(decoded_legacy.has_upper_case_expansion);
         assert!(!decoded_legacy.unicode_folded_blooms);
         assert!(!decoded_legacy.payload_bloom_effective_text);
+        assert!(decoded_legacy.explicit_embedding_dim_counts.is_none());
 
         assert!(decoded_legacy.may_match_project("proj_other"));
         assert!(decoded_legacy.may_match_attr_value("env", "staging_eu"));

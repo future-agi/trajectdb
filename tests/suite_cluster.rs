@@ -133,3 +133,5 @@ mod e2e_v181_lww_dedup_marker_and_replication;
 mod e2e_partial_span_merge_and_raft_sql_insert;
 #[path = "enterprise_protocols_cdc_rls.rs"]
 mod enterprise_protocols_cdc_rls;
+#[path = "e2e_coordinator_vector_width_migration.rs"]
+mod e2e_coordinator_vector_width_migration;

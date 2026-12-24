@@ -487,7 +487,16 @@ impl TrajectDb {
                 carried_overflowed && (next_ivf.is_some() || remote_dim.is_some());
             let linked_vector_ids = std::mem::take(&mut indexes.linked_vector_ids);
             let mut multimodal_vector_tenants = HashMap::new();
-            let _ = collect_multimodal_vector_tenants(&db.eval_lsm, &mut multimodal_vector_tenants);
+            let mut linked_voice_vector_spans = HashMap::new();
+            let mut multimodal_partition_dims = HashMap::new();
+            let _ = collect_multimodal_vector_metadata(
+                &db.eval_lsm,
+                db.config.vector_dim,
+                &rebuilt.vector_partition_dims,
+                &mut multimodal_vector_tenants,
+                &mut linked_voice_vector_spans,
+                &mut multimodal_partition_dims,
+            );
             let remote_excluded_ids = std::mem::take(&mut indexes.remote_excluded_ids);
             let remote_excluded_traces = std::mem::take(&mut indexes.remote_excluded_traces);
             let old = std::mem::replace(
@@ -499,6 +508,10 @@ impl TrajectDb {
                     vector_partitions: rebuilt.vector_partitions,
                     vector_partition_dims: rebuilt.vector_partition_dims,
                     multimodal_vector_tenants,
+                    linked_voice_vector_spans,
+                    multimodal_partition_dims,
+                    explicit_primary_span_ids: rebuilt.explicit_primary_span_ids,
+                    explicit_primary_span_ids_known: true,
                     skipped_explicit_dims: rebuilt.skipped_explicit_dims,
                     linked_vector_ids,
                     compression_profile: db.config.compression_profile,

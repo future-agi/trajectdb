@@ -63,6 +63,223 @@ mod vector_topk;
 mod similarity;
 pub(crate) use similarity::partial_scope_active as similar_to_partial_scope_active;
 pub use similarity::SimilarToPartialScope;
+
+/// Per-shard vector width accounting returned to a cluster coordinator when evaluating a
+/// ranking vector query across multiple shards that may hold different embedding widths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardVectorWidthStats {
+    pub query_dim: usize,
+    pub matched_rows: usize,
+    pub mismatched_rows: usize,
+    pub mismatched_dims: BTreeSet<usize>,
+}
+
+impl ShardVectorWidthStats {
+    pub fn to_header_value(&self) -> String {
+        let dims = self
+            .mismatched_dims
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "qdim={};matched={};mismatched={};dims={dims}",
+            self.query_dim, self.matched_rows, self.mismatched_rows
+        )
+    }
+
+    pub fn parse_header_value(raw: &str) -> Option<Self> {
+        let mut query_dim: Option<usize> = None;
+        let mut matched_rows: Option<usize> = None;
+        let mut mismatched_rows: Option<usize> = None;
+        let mut mismatched_dims = BTreeSet::new();
+        for part in raw.split(';') {
+            let (k, v) = part.trim().split_once('=')?;
+            match k.trim() {
+                "qdim" => query_dim = v.trim().parse::<usize>().ok(),
+                "matched" => matched_rows = v.trim().parse::<usize>().ok(),
+                "mismatched" => mismatched_rows = v.trim().parse::<usize>().ok(),
+                "dims" => {
+                    for d in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let dim = d.parse::<usize>().ok()?;
+                        if dim > 0 {
+                            mismatched_dims.insert(dim);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(Self {
+            query_dim: query_dim?,
+            matched_rows: matched_rows?,
+            mismatched_rows: mismatched_rows?,
+            mismatched_dims,
+        })
+    }
+}
+
+std::thread_local! {
+    static SHARD_VEC_WIDTH_DEFER_SCOPE: std::cell::RefCell<Option<Arc<std::sync::Mutex<Option<ShardVectorWidthStats>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Thread-scoped guard entered by internal coordinator-to-shard SQL requests so a shard returns
+/// zero matching rows plus vector-width accounting metadata instead of failing early with 400
+/// when another shard may hold embeddings matching the query width.
+pub struct ShardVectorWidthDeferScope {
+    stats: Arc<std::sync::Mutex<Option<ShardVectorWidthStats>>>,
+    previous: Option<Arc<std::sync::Mutex<Option<ShardVectorWidthStats>>>>,
+    _thread_bound: std::marker::PhantomData<*const ()>,
+}
+
+impl ShardVectorWidthDeferScope {
+    pub fn enter() -> Self {
+        let stats = Arc::new(std::sync::Mutex::new(None));
+        let previous = SHARD_VEC_WIDTH_DEFER_SCOPE.with(|s| s.replace(Some(Arc::clone(&stats))));
+        Self {
+            stats,
+            previous,
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_active() -> bool {
+        SHARD_VEC_WIDTH_DEFER_SCOPE.with(|s| s.borrow().is_some())
+    }
+
+    pub(crate) fn record(stats: ShardVectorWidthStats) {
+        SHARD_VEC_WIDTH_DEFER_SCOPE.with(|s| {
+            if let Some(slot) = s.borrow().as_ref()
+                && let Ok(mut guard) = slot.lock()
+            {
+                match guard.as_mut() {
+                    Some(cur) if cur.query_dim == stats.query_dim => {
+                        cur.matched_rows = cur.matched_rows.saturating_add(stats.matched_rows);
+                        cur.mismatched_rows =
+                            cur.mismatched_rows.saturating_add(stats.mismatched_rows);
+                        cur.mismatched_dims.extend(stats.mismatched_dims);
+                    }
+                    _ => {
+                        *guard = Some(stats);
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn take_stats(&self) -> Option<ShardVectorWidthStats> {
+        self.stats.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+impl Drop for ShardVectorWidthDeferScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        SHARD_VEC_WIDTH_DEFER_SCOPE.with(|s| *s.borrow_mut() = previous);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PrecomputedVectorCoverage {
+    pub(crate) matched: usize,
+    pub(crate) mismatched: usize,
+    pub(crate) mismatched_dims: BTreeSet<usize>,
+}
+
+/// Inspect explicit span embedding widths across flushed segments (preferring exact ZoneMap
+/// TLV-13 per-width counts, falling back to explicit-span secondary index metadata only for
+/// legacy segments predating TLV-13) and the memtable. Automatic text sketches and multimodal
+/// voice/chunk vectors are never counted as span embedding widths.
+pub(crate) fn assess_explicit_span_vector_widths(
+    segments: &[Arc<ColumnarSegment>],
+    mem: &[Arc<Span>],
+    lww: bool,
+    qdim: usize,
+    disable_inmem: bool,
+    indexes: &std::sync::RwLock<crate::engine::SecondaryIndexes>,
+) -> (bool, Option<PrecomputedVectorCoverage>) {
+    if segments
+        .iter()
+        .all(|s| s.zonemap.explicit_embedding_dim_counts.is_some())
+    {
+        let mut matched = 0usize;
+        let mut mismatched = 0usize;
+        let mut mismatched_dims = BTreeSet::new();
+        let mut any_deleted = false;
+        for seg in segments {
+            if seg.live_row_count() < u64::from(seg.zonemap.row_count) {
+                any_deleted = true;
+            }
+            if let Some(ref counts) = seg.zonemap.explicit_embedding_dim_counts {
+                for (&dim_u32, &cnt_u64) in counts {
+                    let dim = dim_u32 as usize;
+                    let cnt = usize::try_from(cnt_u64).unwrap_or(usize::MAX);
+                    if cnt == 0 {
+                        continue;
+                    }
+                    if dim == qdim {
+                        matched = matched.saturating_add(cnt);
+                    } else {
+                        mismatched = mismatched.saturating_add(cnt);
+                        mismatched_dims.insert(dim);
+                    }
+                }
+            }
+        }
+        for sp in mem {
+            if let Some(emb) = sp.embedding.as_deref().filter(|e| !e.is_empty()) {
+                if emb.len() == qdim {
+                    matched = matched.saturating_add(1);
+                } else {
+                    mismatched = mismatched.saturating_add(1);
+                    mismatched_dims.insert(emb.len());
+                }
+            }
+        }
+        let has_other = mismatched > 0;
+        let precomputed = (!any_deleted && !lww).then_some(PrecomputedVectorCoverage {
+            matched,
+            mismatched,
+            mismatched_dims,
+        });
+        return (has_other, precomputed);
+    }
+
+    let mut has_other = mem.iter().any(|sp| {
+        sp.embedding
+            .as_deref()
+            .is_some_and(|e| !e.is_empty() && e.len() != qdim)
+    });
+    let mut has_legacy_seg = false;
+    if !has_other {
+        for seg in segments {
+            match seg.zonemap.explicit_embedding_dim_counts {
+                Some(ref counts) => {
+                    if counts
+                        .iter()
+                        .any(|(&dim_u32, &cnt)| cnt > 0 && dim_u32 as usize != qdim)
+                    {
+                        has_other = true;
+                        break;
+                    }
+                }
+                None => {
+                    has_legacy_seg = true;
+                }
+            }
+        }
+    }
+    if !has_other && has_legacy_seg {
+        has_other = disable_inmem
+            || indexes
+                .read()
+                .ok()
+                .is_none_or(|idx| idx.has_other_explicit_span_vector_widths(qdim));
+    }
+    (has_other, None)
+}
 #[cfg(test)]
 pub(crate) use similarity::note_partial_skip_for_test as note_similar_to_partial_skip_for_test;
 mod rank_fusion;
@@ -357,8 +574,10 @@ pub struct QueryExecutionContext {
 pub struct QueryExecStats {
     agg_spill_flushes: Arc<std::sync::atomic::AtomicU64>,
     vector_topk_routes: std::sync::atomic::AtomicU64,
+    vector_topk_ivf_restricts: std::sync::atomic::AtomicU64,
     rrf_window_answers: std::sync::atomic::AtomicU64,
     cbo_hybrid_routes: std::sync::atomic::AtomicU64,
+    cbo_index_first_routes: std::sync::atomic::AtomicU64,
     vectorized_span_aggs: std::sync::atomic::AtomicU64,
     join_strategies: std::sync::Mutex<Vec<&'static str>>,
     join_checks: std::sync::atomic::AtomicU64,
@@ -420,6 +639,12 @@ impl QueryExecStats {
         self.vector_topk_routes.load(AtomicOrdering::Relaxed)
     }
 
+    /// `spans` vector top-k reads answered using IVF candidate restriction (`restrict = Some(...)`)
+    /// rather than scanning every segment row.
+    pub fn vector_topk_ivf_restricts(&self) -> u64 {
+        self.vector_topk_ivf_restricts.load(AtomicOrdering::Relaxed)
+    }
+
     /// `RRF(...)` top-k reads on the SQL vector top-k route answered from the per-leg windows
     /// (`vector_topk::RrfWindows`) instead of by fusing every filtered row.
     pub fn rrf_window_answers(&self) -> u64 {
@@ -430,6 +655,12 @@ impl QueryExecStats {
     /// (`try_execute_cbo_hybrid_search`), counted once it commits to answering (success or error).
     pub fn cbo_hybrid_routes(&self) -> u64 {
         self.cbo_hybrid_routes.load(AtomicOrdering::Relaxed)
+    }
+
+    /// `spans` hybrid-ordered reads answered by the CBO index-first path without falling back to
+    /// a full prefilter scan.
+    pub fn cbo_index_first_routes(&self) -> u64 {
+        self.cbo_index_first_routes.load(AtomicOrdering::Relaxed)
     }
 
     /// `spans` aggregations answered by the vectorized columnar aggregation path
@@ -446,12 +677,22 @@ impl QueryExecStats {
         self.vector_topk_routes.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
+    pub(crate) fn note_vector_topk_ivf_restrict(&self) {
+        self.vector_topk_ivf_restricts
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
     fn note_rrf_window_answer(&self) {
         self.rrf_window_answers.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     fn note_cbo_hybrid_route(&self) {
         self.cbo_hybrid_routes.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn note_cbo_index_first_route(&self) {
+        self.cbo_index_first_routes
+            .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     fn note_vectorized_span_agg(&self) {
@@ -130514,12 +130755,14 @@ fn try_execute_cbo_hybrid_search(
         ivf_covered_segs,
         has_ft,
         ft_is_complete,
+        disable_inmem_idx,
         plan,
     ) = {
         let guard = db
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let disable_inmem_idx = guard.config.disable_inmem_secondary_indexes;
 
         // Ensure in-flight async secondary indexing has completed before checking BM25 coverage (`TRA-11`).
         guard.indexer.sync_barrier();
@@ -130576,6 +130819,7 @@ fn try_execute_cbo_hybrid_search(
             ivf_covered_segs,
             has_ft,
             ft_is_complete,
+            disable_inmem_idx,
             plan,
         )
     };
@@ -130954,6 +131198,17 @@ fn try_execute_cbo_hybrid_search(
                               bm25_out: &mut HashMap<(String, String), f64>|
      -> Result<(Vec<RowMap>, Option<JsonValue>)> {
         if allowed_map.is_empty() {
+            if let Some(qvec) = spec.query_vector.as_deref()
+                && !crate::cluster::apply_level::legacy_vector_width_validation_active()
+                && ShardVectorWidthDeferScope::is_active()
+            {
+                ShardVectorWidthDeferScope::record(ShardVectorWidthStats {
+                    query_dim: qvec.len(),
+                    matched_rows: 0,
+                    mismatched_rows: 0,
+                    mismatched_dims: BTreeSet::new(),
+                });
+            }
             return Ok((Vec::new(), None));
         }
         let allowed_ids_bytes = allowed_map.len().saturating_mul(64);
@@ -131158,7 +131413,17 @@ fn try_execute_cbo_hybrid_search(
                     }
                 }
             }
-            if visible_matched_w == 0 && !visible_mismatched_dims.is_empty() {
+            let legacy_width =
+                crate::cluster::apply_level::legacy_vector_width_validation_active();
+            let defer_width = ShardVectorWidthDeferScope::is_active();
+            if defer_width && !legacy_width {
+                ShardVectorWidthDeferScope::record(ShardVectorWidthStats {
+                    query_dim: qvec.len(),
+                    matched_rows: visible_matched_w,
+                    mismatched_rows: visible_mismatched_rows,
+                    mismatched_dims: visible_mismatched_dims.clone(),
+                });
+            } else if !legacy_width && visible_matched_w == 0 && !visible_mismatched_dims.is_empty() {
                 let dims_list: Vec<String> = visible_mismatched_dims
                     .iter()
                     .map(usize::to_string)
@@ -131294,12 +131559,20 @@ fn try_execute_cbo_hybrid_search(
         Ok((rows_out, prefilter_extra_json))
     };
 
-    let has_other_vector_widths = spec.query_vector.as_deref().is_some_and(|qv| {
-        indexes_arc.read().ok().is_some_and(|idx| {
-            idx.vector_partitions.keys().any(|&d| d != qv.len())
-                || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
-        })
-    });
+    let (has_other_vector_widths, precomputed_vec_cov) = match spec.query_vector.as_deref() {
+        Some(qv) => assess_explicit_span_vector_widths(
+            &segments_snap,
+            &mem_snap_all,
+            lww_dedup,
+            qv.len(),
+            disable_inmem_idx,
+            &indexes_arc,
+        ),
+        None => (false, None),
+    };
+    let can_use_precomputed_cov = stmt.where_clause.is_none()
+        && !rls_active
+        && precomputed_vec_cov.as_ref().is_some_and(|c| c.matched > 0);
 
     // Disable IndexFirst (fall back to prefilter scan) when:
     // - `needed_k > DEFAULT_HYBRID_MAX_OVERFETCH` (fixes `OFFSET >= 8192`)
@@ -131308,9 +131581,9 @@ fn try_execute_cbo_hybrid_search(
     // - RLS / non-admin caller has a BM25 leg (prevents cross-tenant IDF side-channel & starvation!)
     // - In-memory FullTextIndex is incomplete (`!ft_is_complete`: capped > 250k, field truncated > 2 KiB,
     //   multi-message span, or doc_count != corpus_rows — `TRA-11`)!
-    // - Mixed vector widths are present so exact `vector_leg_coverage` metadata is computed!
+    // - Mixed explicit span vector widths are present and exact coverage cannot be taken from ZoneMaps!
     let use_index_first = !hp.push_prefilter
-        && !has_other_vector_widths
+        && (!has_other_vector_widths || can_use_precomputed_cov)
         && !matches!(hp.strategy, HybridSearchStrategy::FullScanFallback)
         && needed_k <= DEFAULT_HYBRID_MAX_OVERFETCH
         && !lww_dedup
@@ -131336,6 +131609,7 @@ fn try_execute_cbo_hybrid_search(
         };
 
     let mut need_prefilter_fallback = !use_index_first;
+    let mut index_first_vec_matched: usize = 0;
     if use_index_first {
         // Exact-scan ONLY segments not listed in `ivf_covered_segs` (`TRA-79`, e.g., post-build
         // flushes, newly compacted/repacked segments, or pre-coverage `.tivf` builds) with a bounded
@@ -131554,6 +131828,7 @@ fn try_execute_cbo_hybrid_search(
                 }
             }
 
+            index_first_vec_matched = vec_ver.len();
             let leg_starved = (spec.bm25_query.is_some() && bm25_ver.is_empty())
                 || (spec.query_vector.is_some() && vec_ver.is_empty());
 
@@ -131660,6 +131935,58 @@ fn try_execute_cbo_hybrid_search(
                 m = m.saturating_mul(4).min(65_536);
             } else {
                 need_prefilter_fallback = true;
+            }
+        }
+    }
+
+    if use_index_first && !need_prefilter_fallback {
+        qctx.exec_stats.note_cbo_index_first_route();
+        if let Some(qv) = spec.query_vector.as_deref() {
+            let legacy_width =
+                crate::cluster::apply_level::legacy_vector_width_validation_active();
+            let defer_width = ShardVectorWidthDeferScope::is_active();
+            if can_use_precomputed_cov
+                && let Some(cov) = &precomputed_vec_cov
+            {
+                if cov.matched > 0 && cov.mismatched > 0 {
+                    let total_with_vec = cov.matched.saturating_add(cov.mismatched);
+                    let mut meta = BTreeMap::new();
+                    meta.insert(
+                        "vector_leg_matched_rows".into(),
+                        JsonValue::Int(cov.matched as i64),
+                    );
+                    meta.insert(
+                        "vector_leg_total_rows".into(),
+                        JsonValue::Int(total_with_vec as i64),
+                    );
+                    meta.insert(
+                        "vector_leg_mismatched_rows".into(),
+                        JsonValue::Int(cov.mismatched as i64),
+                    );
+                    meta.insert(
+                        "vector_leg_coverage".into(),
+                        JsonValue::String(format!(
+                            "vector leg covered {} of {} rows",
+                            cov.matched, total_with_vec
+                        )),
+                    );
+                    cbo_extra_json = Some(JsonValue::Object(meta));
+                }
+                if defer_width && !legacy_width {
+                    ShardVectorWidthDeferScope::record(ShardVectorWidthStats {
+                        query_dim: qv.len(),
+                        matched_rows: cov.matched,
+                        mismatched_rows: cov.mismatched,
+                        mismatched_dims: cov.mismatched_dims.clone(),
+                    });
+                }
+            } else if defer_width && !legacy_width {
+                ShardVectorWidthDeferScope::record(ShardVectorWidthStats {
+                    query_dim: qv.len(),
+                    matched_rows: index_first_vec_matched,
+                    mismatched_rows: 0,
+                    mismatched_dims: BTreeSet::new(),
+                });
             }
         }
     }
