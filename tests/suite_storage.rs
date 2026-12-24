@@ -20,6 +20,8 @@ mod custom_table_recovery_fail_closed;
 mod fulltext_tombstone_compaction;
 #[path = "sql_tx_staging_and_savepoints.rs"]
 mod sql_tx_staging_and_savepoints;
+#[path = "iceberg_timestamp_monotonicity.rs"]
+mod iceberg_timestamp_monotonicity;
 #[path = "e2e_seg_stats_and_bloom.rs"]
 mod e2e_seg_stats_and_bloom;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
