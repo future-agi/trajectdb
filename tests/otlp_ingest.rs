@@ -2676,3 +2676,374 @@ fn stateless_proof_binds_inline_prompt_with_identical_versions_and_span_ids() {
     drop(db);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn openai_tool_calls_survive_ingest() {
+    let dir = std::env::temp_dir().join(format!(
+        "openai_tool_calls_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open_path(&dir).expect("open db");
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn server");
+
+    let build_assistant_msg = |city: &str| {
+        format!(
+            r#"[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"{city}\"}}"}}}}]}}]"#
+        )
+    };
+    let check_trace = |tid_hex: &str, city: &str, label: &str| -> String {
+        let trace = get_trace_json(&srv.addr, tid_hex);
+        let spans = trace
+            .get("spans")
+            .and_then(JsonValue::as_array)
+            .unwrap_or_else(|| panic!("{label}: missing spans in {trace:?}"));
+        assert_eq!(spans.len(), 1, "{label}: expected 1 span");
+        let sp = &spans[0];
+        let msgs = sp
+            .get("input_messages")
+            .and_then(JsonValue::as_array)
+            .unwrap_or_else(|| panic!("{label}: missing input_messages in {sp:?}"));
+        assert_eq!(msgs.len(), 1, "{label}: expected 1 input_message");
+        let tcs = msgs[0]
+            .get("tool_calls")
+            .and_then(JsonValue::as_array)
+            .unwrap_or_else(|| panic!("{label}: missing tool_calls in {:?}", msgs[0]));
+        assert_eq!(tcs.len(), 1, "{label}: expected 1 tool call");
+        assert_eq!(tcs[0].get("id").and_then(JsonValue::as_str), Some("call_1"), "{label}");
+        assert_eq!(
+            tcs[0].get("name").and_then(JsonValue::as_str),
+            Some("get_weather"),
+            "{label}"
+        );
+        assert_eq!(
+            tcs[0].get("arguments").and_then(JsonValue::as_str),
+            Some(format!(r#"{{"city":"{city}"}}"#).as_str()),
+            "{label}"
+        );
+        sp.get("context_dag_head")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_else(|| panic!("{label}: missing context_dag_head in {sp:?}"))
+            .to_string()
+    };
+
+    // 1. REST POST /api/v1/spans with input_messages (Paris vs Rome)
+    let mut rest_heads = Vec::new();
+    for city in ["Paris", "Rome"] {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","kind":"LLM","input_messages":{}}}"#,
+            build_assistant_msg(city)
+        );
+        let resp = http_post(&srv.addr, "/api/v1/spans", "application/json", body.as_bytes());
+        assert!(
+            resp.starts_with("HTTP/1.1 200 ") || resp.starts_with("HTTP/1.1 201 "),
+            "REST ingest failed: {resp}"
+        );
+        rest_heads.push(check_trace(&tid, city, &format!("REST-{city}")));
+    }
+    assert_ne!(
+        rest_heads[0], rest_heads[1],
+        "REST prompts differing only in nested tool_calls arguments must get distinct context_dag_head"
+    );
+
+    // 2. REST POST /api/v1/spans with >= 2 KiB `input` array carrying nested OpenAI tool_calls
+    let large_pad = "p".repeat(2100);
+    let large_tid = TraceId::new_random().to_hex();
+    let large_sid = SpanId::new_random().to_hex();
+    let large_body = format!(
+        r#"{{"trace_id":"{large_tid}","span_id":"{large_sid}","name":"chat_large","kind":"LLM","input":[{{"role":"user","content":"{large_pad}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}}]}}"#
+    );
+    let resp = http_post(
+        &srv.addr,
+        "/api/v1/spans",
+        "application/json",
+        large_body.as_bytes(),
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 200 ") || resp.starts_with("HTTP/1.1 201 "),
+        "REST large input failed: {resp}"
+    );
+    let large_trace = get_trace_json(&srv.addr, &large_tid);
+    let large_sp = &large_trace.get("spans").unwrap().as_array().unwrap()[0];
+    let large_msgs = large_sp.get("input_messages").unwrap().as_array().unwrap();
+    assert_eq!(large_msgs.len(), 2);
+    let large_tcs = large_msgs[1]
+        .get("tool_calls")
+        .and_then(JsonValue::as_array)
+        .expect("large input must preserve nested OpenAI tool_calls");
+    assert_eq!(large_tcs[0].get("name").and_then(JsonValue::as_str), Some("get_weather"));
+    assert!(
+        large_sp
+            .get("attributes")
+            .and_then(|a| a.get("input"))
+            .is_none(),
+        "complete >= 2 KiB OpenAI function tool_calls array should not duplicate attributes.input"
+    );
+
+    // 3. REST POST /api/v1/spans with nested `custom` tool call shape
+    let custom_tid = TraceId::new_random().to_hex();
+    let custom_sid = SpanId::new_random().to_hex();
+    let custom_body = format!(
+        r#"{{"trace_id":"{custom_tid}","span_id":"{custom_sid}","name":"chat_custom","kind":"LLM","input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_c1","type":"custom","custom":{{"name":"sql_exec","input":"SELECT 1"}}}}]}}]}}"#
+    );
+    let resp = http_post(
+        &srv.addr,
+        "/api/v1/spans",
+        "application/json",
+        custom_body.as_bytes(),
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 200 ") || resp.starts_with("HTTP/1.1 201 "),
+        "REST custom call failed: {resp}"
+    );
+    let custom_trace = get_trace_json(&srv.addr, &custom_tid);
+    let custom_tcs = custom_trace
+        .get("spans")
+        .and_then(JsonValue::as_array)
+        .unwrap()[0]
+        .get("input_messages")
+        .and_then(JsonValue::as_array)
+        .unwrap()[0]
+        .get("tool_calls")
+        .and_then(JsonValue::as_array)
+        .expect("custom tool_calls");
+    assert_eq!(custom_tcs[0].get("id").and_then(JsonValue::as_str), Some("call_c1"));
+    assert_eq!(custom_tcs[0].get("name").and_then(JsonValue::as_str), Some("sql_exec"));
+    assert_eq!(custom_tcs[0].get("arguments").and_then(JsonValue::as_str), Some("SELECT 1"));
+
+    // 4. OTLP JSON POST /v1/traces (Paris vs Rome)
+    let mut otlp_json_heads = Vec::new();
+    for city in ["Paris", "Rome"] {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let msgs_lit = JsonValue::String(build_assistant_msg(city)).to_canonical_string();
+        let body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid}","spanId":"{sid}","name":"otlp_chat","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"stringValue":{msgs_lit}}}}}]}}]}}]}}]}}"#
+        );
+        let resp = http_post(&srv.addr, "/v1/traces", "application/json", body.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 200 "), "OTLP JSON ingest failed: {resp}");
+        otlp_json_heads.push(check_trace(&tid, city, &format!("OTLP-JSON-{city}")));
+    }
+    assert_ne!(
+        otlp_json_heads[0], otlp_json_heads[1],
+        "OTLP JSON prompts differing only in nested tool_calls must get distinct context_dag_head"
+    );
+
+    // 5. OTLP Protobuf POST /v1/traces (Paris vs Rome)
+    let mut otlp_pb_heads = Vec::new();
+    for city in ["Paris", "Rome"] {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let mut sp_w = ProtoWriter::new();
+        sp_w.write_bytes(1, &tid.0);
+        sp_w.write_bytes(2, &sid.0);
+        sp_w.write_string(5, "otlp_pb_chat");
+        sp_w.write_fixed64(7, 1_760_000_000_000_000_000);
+        sp_w.write_fixed64(8, 1_760_000_000_001_000_000);
+        sp_w.write_message(9, &encode_kv_str("gen_ai.input.messages", &build_assistant_msg(city)));
+        let mut ss_w = ProtoWriter::new();
+        ss_w.write_message(2, &sp_w.buf);
+        let mut rs_w = ProtoWriter::new();
+        rs_w.write_message(2, &ss_w.buf);
+        let mut req_w = ProtoWriter::new();
+        req_w.write_message(1, &rs_w.buf);
+
+        let resp = http_post(
+            &srv.addr,
+            "/v1/traces",
+            "application/x-protobuf",
+            &req_w.buf,
+        );
+        assert_otlp_protobuf_success(&resp);
+        otlp_pb_heads.push(check_trace(&tid.to_hex(), city, &format!("OTLP-PB-{city}")));
+    }
+    assert_ne!(
+        otlp_pb_heads[0], otlp_pb_heads[1],
+        "OTLP protobuf prompts differing only in nested tool_calls must get distinct context_dag_head"
+    );
+
+    srv.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_mixed_input_keeps_raw_text() {
+    let dir = std::env::temp_dir().join(format!(
+        "large_mixed_input_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open_path(&dir).expect("open db");
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn server");
+
+    let pad_2100 = "a".repeat(2100);
+    let mixed_arr = format!(
+        r#"[{{"role":"user","content":"{pad_2100}"}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+    );
+    assert!(mixed_arr.len() >= 2048);
+
+    let post_span = |body: &str, label: &str| {
+        let resp = http_post(&srv.addr, "/api/v1/spans", "application/json", body.as_bytes());
+        assert!(
+            resp.starts_with("HTTP/1.1 200 ") || resp.starts_with("HTTP/1.1 201 "),
+            "{label}: {resp}"
+        );
+    };
+    let fetch_span = |tid: &str| -> JsonValue {
+        let trace = get_trace_json(&srv.addr, tid);
+        trace.get("spans").and_then(JsonValue::as_array).unwrap()[0].clone()
+    };
+
+    // 1. Large mixed array sent as native JSON array
+    let tid_arr = TraceId::new_random().to_hex();
+    let sid_arr = SpanId::new_random().to_hex();
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_arr}","span_id":"{sid_arr}","name":"mixed_arr","input":{mixed_arr}}}"#),
+        "mixed_arr",
+    );
+    let sp_arr = fetch_span(&tid_arr);
+    let raw_arr = sp_arr
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("mixed >= 2 KiB array must retain attributes.input");
+    assert!(raw_arr.contains("get_weather") && raw_arr.contains("18C"), "{raw_arr}");
+    let qr_arr = db
+        .query(&format!("SELECT input_text FROM spans WHERE trace_id = '{tid_arr}'"))
+        .expect("query input_text");
+    let sql_arr = qr_arr.rows[0][0].as_str().unwrap();
+    assert!(sql_arr.contains("get_weather") && sql_arr.contains("18C"));
+
+    // 2. Same large mixed array sent as a JSON string
+    let tid_str = TraceId::new_random().to_hex();
+    let sid_str = SpanId::new_random().to_hex();
+    let mixed_str_lit = JsonValue::String(mixed_arr.clone()).to_canonical_string();
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"mixed_str","input":{mixed_str_lit}}}"#),
+        "mixed_str",
+    );
+    let sp_str = fetch_span(&tid_str);
+    let raw_str = sp_str
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("mixed >= 2 KiB JSON string must retain attributes.input");
+    assert!(raw_str.contains("get_weather") && raw_str.contains("18C"), "{raw_str}");
+
+    // 3. Large array with a plain-string item
+    let tid_plain = TraceId::new_random().to_hex();
+    let sid_plain = SpanId::new_random().to_hex();
+    let plain_arr = format!(r#"[{{"role":"user","content":"{pad_2100}"}},"extra_plain_note_99"]"#);
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_plain}","span_id":"{sid_plain}","name":"plain_item","input":{plain_arr}}}"#),
+        "plain_item",
+    );
+    let sp_plain = fetch_span(&tid_plain);
+    let raw_plain = sp_plain
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("large array with plain-string item must retain attributes.input");
+    assert!(raw_plain.contains("extra_plain_note_99"), "{raw_plain}");
+
+    // 4. Complete `input_messages` sent beside large incomplete `input` array
+    let tid_beside = TraceId::new_random().to_hex();
+    let sid_beside = SpanId::new_random().to_hex();
+    post_span(
+        &format!(
+            r#"{{"trace_id":"{tid_beside}","span_id":"{sid_beside}","name":"beside_msgs","input_messages":[{{"role":"user","content":"{pad_2100}"}}],"input":{mixed_arr}}}"#
+        ),
+        "beside_msgs",
+    );
+    let sp_beside = fetch_span(&tid_beside);
+    let raw_beside = sp_beside
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("complete input_messages beside incomplete large input must retain attributes.input");
+    assert!(raw_beside.contains("get_weather") && raw_beside.contains("18C"), "{raw_beside}");
+
+    // 5. Large message with extra non-empty key (`cache_control`) keeps raw text
+    let tid_extra = TraceId::new_random().to_hex();
+    let sid_extra = SpanId::new_random().to_hex();
+    let extra_arr = format!(
+        r#"[{{"role":"user","content":"{pad_2100}","cache_control":{{"type":"ephemeral"}}}}]"#
+    );
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_extra}","span_id":"{sid_extra}","name":"extra_key","input":{extra_arr}}}"#),
+        "extra_key",
+    );
+    let sp_extra = fetch_span(&tid_extra);
+    let raw_extra = sp_extra
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("large message with extra non-empty key must retain attributes.input");
+    assert!(raw_extra.contains("cache_control"), "{raw_extra}");
+
+    // 6. Control A: 100-character mixed array keeps raw text
+    let tid_small = TraceId::new_random().to_hex();
+    let sid_small = SpanId::new_random().to_hex();
+    let pad_100 = "b".repeat(100);
+    let small_arr = format!(
+        r#"[{{"role":"user","content":"{pad_100}"}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}}]"#
+    );
+    assert!(small_arr.len() < 2048);
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_small}","span_id":"{sid_small}","name":"small_ctrl","input":{small_arr}}}"#),
+        "small_ctrl",
+    );
+    let sp_small = fetch_span(&tid_small);
+    let raw_small = sp_small
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("small < 2 KiB mixed array must retain attributes.input");
+    assert!(raw_small.contains("get_weather"), "{raw_small}");
+
+    // 7. Control B: complete 3,072-character array (including `type:"message"` & null/empty keys)
+    //    does NOT duplicate attributes.input
+    let tid_complete = TraceId::new_random().to_hex();
+    let sid_complete = SpanId::new_random().to_hex();
+    let pad_3072 = "x".repeat(3072);
+    let complete_arr = format!(
+        r#"[{{"type":"message","role":"user","content":"{pad_3072}","extra_null":null,"extra_empty":""}}]"#
+    );
+    post_span(
+        &format!(r#"{{"trace_id":"{tid_complete}","span_id":"{sid_complete}","name":"complete_ctrl","input":{complete_arr}}}"#),
+        "complete_ctrl",
+    );
+    let sp_complete = fetch_span(&tid_complete);
+    assert!(
+        sp_complete
+            .get("attributes")
+            .and_then(|a| a.get("input"))
+            .is_none(),
+        "complete 3072-char message array must NOT duplicate attributes.input"
+    );
+
+    // 8. Control C: raw text already sent as the only message's `content` is NOT copied
+    let tid_dup = TraceId::new_random().to_hex();
+    let sid_dup = SpanId::new_random().to_hex();
+    post_span(
+        &format!(
+            r#"{{"trace_id":"{tid_dup}","span_id":"{sid_dup}","name":"dup_ctrl","input_messages":[{{"role":"user","content":{mixed_str_lit}}}],"input_text":{mixed_str_lit}}}"#
+        ),
+        "dup_ctrl",
+    );
+    let sp_dup = fetch_span(&tid_dup);
+    assert!(
+        sp_dup
+            .get("attributes")
+            .and_then(|a| a.get("input"))
+            .is_none(),
+        "raw text already stored verbatim as a sent message content must NOT duplicate attributes.input"
+    );
+
+    srv.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

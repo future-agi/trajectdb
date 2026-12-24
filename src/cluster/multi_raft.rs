@@ -14834,14 +14834,15 @@ impl ShardRaftGroup {
                         }
                     }
                 }
-                let mut spans = MultiRaftCmd::parse_spans_json(spans_json)?;
+                let propose_level = self.effective_apply_level_snapshot();
+                let legacy_chat =
+                    propose_level < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                let mut spans =
+                    crate::cluster::apply_level::with_legacy_chat_input(legacy_chat, || {
+                        MultiRaftCmd::parse_spans_json(spans_json)
+                    })?;
                 writes_spans = !spans.is_empty();
                 if self.db.is_pii_redaction_enabled() {
-                    let propose_level = self
-                        .runtime
-                        .lock()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                        .effective_apply_level();
                     geo_pre_checked_level = Some(propose_level);
                     {
                         let _level =
@@ -14855,6 +14856,7 @@ impl ShardRaftGroup {
                         }
                     }
                     if redacted_any {
+                        pre_check_apply_level = Some(propose_level);
                         let arr = JsonValue::Array(
                             spans.iter().map(|s| s.to_internal_json()).collect(),
                         );
@@ -14881,14 +14883,20 @@ impl ShardRaftGroup {
                     }
                 }
                 if check_eqver_below_level && !spans.is_empty() {
-                    if let Some(ref legacy_json) = span_parts_legacy {
-                        legacy_lww_spans = Some(parse_spans_for_lww_gate(
-                            legacy_json,
-                            &effective_omitted_hints,
-                        )?);
-                    }
-                    let gate_spans =
-                        parse_spans_for_lww_gate(spans_json, &effective_omitted_hints)?;
+                    let (legacy_spans, gate_spans) =
+                        crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                            let legacy = match span_parts_legacy.as_deref() {
+                                Some(legacy_json) => Some(parse_spans_for_lww_gate(
+                                    legacy_json,
+                                    &effective_omitted_hints,
+                                )?),
+                                None => None,
+                            };
+                            let gate =
+                                parse_spans_for_lww_gate(spans_json, &effective_omitted_hints)?;
+                            Ok::<_, DbError>((legacy, gate))
+                        })?;
+                    legacy_lww_spans = legacy_spans;
                     pending_lww_spans = Some(crate::server::routes::ExtractedHttpLwwSpans {
                         spans: gate_spans,
                         write_policies: Vec::new(),
@@ -15333,13 +15341,20 @@ impl ShardRaftGroup {
                                 {
                                     qctx.branch = Some(br);
                                 }
+                                let legacy_chat = effective_level
+                                    < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
                                 if let Some(mat) =
-                                    crate::query::executor::materialize_builtin_insert_for_replication(
-                                        &self.db,
-                                        &stmt,
-                                        &active_db,
-                                        verified.resolved_role.as_deref(),
-                                        &qctx,
+                                    crate::cluster::apply_level::with_legacy_chat_input(
+                                        legacy_chat,
+                                        || {
+                                            crate::query::executor::materialize_builtin_insert_for_replication(
+                                                &self.db,
+                                                &stmt,
+                                                &active_db,
+                                                verified.resolved_role.as_deref(),
+                                                &qctx,
+                                            )
+                                        },
                                     )?
                                 {
                                     let mut env = BTreeMap::new();
@@ -15355,16 +15370,12 @@ impl ShardRaftGroup {
                                         } => {
                                             // Enforce deterministic geo-residency AND leader-once PII
                                             // redaction on materialized spans (matching `IngestSpanBatch`).
-                                            let propose_level = self
-                                                .runtime
-                                                .lock()
-                                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                                                .effective_apply_level();
-                                            geo_pre_checked_level = Some(propose_level);
+                                            pre_check_apply_level = Some(effective_level);
+                                            geo_pre_checked_level = Some(effective_level);
                                             {
                                                 let _level =
                                                     crate::cluster::apply_level::ApplyLevelScope::enter(
-                                                        propose_level,
+                                                        effective_level,
                                                     );
                                                 self.db.enforce_geo_residency_for_spans(&spans)?;
                                             }
@@ -15628,11 +15639,13 @@ impl ShardRaftGroup {
                 }
                 if check_eqver_below_level
                     && let Some(mut extracted) =
-                        crate::server::routes::extract_http_lww_spans_for_raft_propose(
-                            &self.db,
-                            &auth_req,
-                            &verified,
-                        )?
+                        crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                            crate::server::routes::extract_http_lww_spans_for_raft_propose(
+                                &self.db,
+                                &auth_req,
+                                &verified,
+                            )
+                        })?
                 {
                     if !rpc_omitted_start_hints.is_empty() {
                         apply_omitted_start_hints_for_lww_gate(
@@ -16604,7 +16617,9 @@ impl ShardRaftGroup {
             };
             let prior_spans = match cmd {
                 MultiRaftCmd::IngestSpanBatch { spans_json, .. } => {
-                    let Ok(spans) = parse_spans_for_lww_gate(&spans_json, &[]) else {
+                    let Ok(spans) = crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                        parse_spans_for_lww_gate(&spans_json, &[])
+                    }) else {
                         continue;
                     };
                     spans
@@ -16648,9 +16663,11 @@ impl ShardRaftGroup {
                             auth_method: "raft",
                             forwarding_credential: None,
                         });
-                    match crate::server::routes::extract_http_lww_spans_for_raft_propose(
-                        &self.db, &req, &auth_p,
-                    ) {
+                    match crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                        crate::server::routes::extract_http_lww_spans_for_raft_propose(
+                            &self.db, &req, &auth_p,
+                        )
+                    }) {
                         Ok(Some(extracted)) => extracted.spans,
                         Ok(None) => continue,
                         // Fail closed if an unapplied HTTP span entry cannot be re-parsed.
@@ -47321,6 +47338,46 @@ mod tests {
             .propose_span_batch_quorum(0, vec![make_quorum_span("quorum_changed")], Duration::from_secs(5))
             .expect_err("changed propose_span_batch_quorum with start_ns=0 must still be refused");
         assert_refused(q_err, quorum_sid, "propose_span_batch_quorum omitted-start changed");
+
+        // 6. Identical retries carrying OpenAI nested `tool_calls` at `_version` 3 must succeed
+        //    at level 1 (REST `?dedup_span_id=1` and raw `IngestSpanBatch`), while changed writes
+        //    are still refused.
+        let tc_rest_sid = SpanId::new_random();
+        let tc_rest_body = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"nested_tc_rest","_version":3,"start_ns":1760000000000000000,"end_ns":1760000000001000000,"input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}}]}}]"#,
+            tid.to_hex(),
+            tc_rest_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans/batch", "dedup_span_id=1", tc_rest_body.as_bytes()),
+                None,
+            )?
+            .expect("initial nested tool_calls REST write commits at level 1");
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans/batch", "dedup_span_id=1", tc_rest_body.as_bytes()),
+                None,
+            )?
+            .expect("identical nested tool_calls REST retry at _version=3 must succeed at level 1");
+
+        let tc_batch_sid = SpanId::new_random();
+        let tc_batch_json = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"nested_tc_batch","_version":3,"start_ns":1760000000000000000,"end_ns":1760000000001000000,"input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}}]}}]"#,
+            tid.to_hex(),
+            tc_batch_sid.to_hex(),
+        );
+        let mk_batch_cmd = || MultiRaftCmd::IngestSpanBatch {
+            fencing_term: 0,
+            spans_json: tc_batch_json.clone(),
+            omitted_start_hints: Vec::new(),
+        };
+        group
+            .propose_cmd_local(mk_batch_cmd(), None)?
+            .expect("initial nested tool_calls IngestSpanBatch commits at level 1");
+        group
+            .propose_cmd_local(mk_batch_cmd(), None)?
+            .expect("identical nested tool_calls IngestSpanBatch retry at _version=3 must succeed at level 1");
 
         drop(group);
         drop(mgr);
@@ -78080,5 +78137,217 @@ mod routed_replication_tests {
 
         drop(dbs);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_input_follows_apply_level() -> Result<()> {
+        let dir = temp_dir("chat_input_apply_level");
+        let pad_2100 = "q".repeat(2100);
+        let mixed_input = format!(
+            r#"[{{"role":"user","content":"{pad_2100}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+        );
+        assert!(mixed_input.len() >= 2048);
+        let nested_msgs = r#"[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}]"#;
+
+        for target_level in [1u32, 2u32, 3u32] {
+            let sub = dir.join(format!("level_{target_level}"));
+            let mut db_cfg = DbConfig::new(sub.join("db"));
+            db_cfg.enable_pii_redaction = true;
+            let db = Arc::new(TrajectDb::open(db_cfg)?);
+            // Rename a spans extension column so ClickHouse HTTP JSONEachRow runs through
+            // `Span::from_json` (`can_move_native == false`) on the parallel >128 KiB worker path,
+            // exercising BOTH nested tool calls and incomplete large-input raw retention.
+            db.query("ALTER TABLE spans ADD COLUMN ch_lvl_orig String")?;
+            db.query("ALTER TABLE spans RENAME COLUMN ch_lvl_orig TO ch_lvl_renamed")?;
+
+            let mgr = MultiRaftManager::new(1, sub.join("raft"), "127.0.0.1:0");
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                sub.join("raft").join("shard_0"),
+                Arc::clone(&db),
+            );
+            if target_level == 1 {
+                cfg.preserve_downgrade = true;
+            }
+            cfg.apply_level_max_override = Some(target_level);
+            let group = mgr.open_and_add_shard(cfg)?;
+            let _ = group.trigger_election()?;
+            group.apply_committed()?;
+            if target_level > 1 {
+                let adopted = group.maybe_propose_apply_level_adoption()?;
+                assert!(adopted, "single-node shard must adopt level {target_level}");
+                group.apply_committed()?;
+            }
+            assert_eq!(group.apply_level(), target_level);
+
+            let expect_new = target_level >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+            let http_cmd = |path: &str, query: &str, body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: crate::codec::base64::base64_encode(body),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            };
+
+            // 1. Raw POST /api/v1/spans
+            let tid_rest = TraceId::new_random();
+            let sid_rest = SpanId::new_random();
+            let rest_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"rest_lvl","input":{mixed_input}}}"#,
+                tid_rest.to_hex(),
+                sid_rest.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", rest_body.as_bytes()), None)?
+                .expect("rest propose commits");
+
+            // 2. POST /v1/traces (OTLP JSON)
+            let tid_otlp = TraceId::new_random();
+            let sid_otlp = SpanId::new_random();
+            let msgs_lit = JsonValue::String(nested_msgs.to_string()).to_canonical_string();
+            let otlp_body = format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"otlp_lvl","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"stringValue":{msgs_lit}}}}}]}}]}}]}}]}}"#,
+                tid_otlp.to_hex(),
+                sid_otlp.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/v1/traces", "", otlp_body.as_bytes()), None)?
+                .expect("otlp propose commits");
+
+            // 3. SQL INSERT INTO spans (leader-materialized in ApplyLocalHttpWrite)
+            let tid_sql = TraceId::new_random();
+            let sid_sql = SpanId::new_random();
+            let sql_escaped = mixed_input.replace('\'', "''");
+            let sql_stmt = format!(
+                "INSERT INTO spans (trace_id, span_id, name, input_text) VALUES ('{}', '{}', 'sql_lvl', '{sql_escaped}')",
+                tid_sql.to_hex(),
+                sid_sql.to_hex(),
+            );
+            let mut sql_obj = BTreeMap::new();
+            sql_obj.insert("query".into(), JsonValue::String(sql_stmt));
+            let sql_body = JsonValue::Object(sql_obj).to_canonical_string();
+            group
+                .propose_cmd_local(http_cmd("/api/v1/query", "", sql_body.as_bytes()), None)?
+                .expect("sql insert propose commits");
+
+            // 4. PII-redacted leader-rewritten IngestSpanBatch (email triggers `*spans_json` rewrite)
+            let tid_pii = TraceId::new_random();
+            let sid_pii = SpanId::new_random();
+            let pii_input = format!(
+                r#"[{{"role":"user","content":"contact alice@example.com {pad_2100}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+            );
+            let pii_batch_json = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"pii_lvl","start_ns":1760000000000000000,"end_ns":1760000000001000000,"input":{pii_input}}}]"#,
+                tid_pii.to_hex(),
+                sid_pii.to_hex(),
+            );
+            group
+                .propose_cmd_local(
+                    MultiRaftCmd::IngestSpanBatch {
+                        fencing_term: 0,
+                        spans_json: pii_batch_json,
+                        omitted_start_hints: Vec::new(),
+                    },
+                    None,
+                )?
+                .expect("pii IngestSpanBatch commits");
+
+            // 5. >= 2 JSONEachRow lines totaling > 128 KiB (parallel NDJSON worker path)
+            let tid_ch1 = TraceId::new_random();
+            let sid_ch1 = SpanId::new_random();
+            let tid_ch2 = TraceId::new_random();
+            let sid_ch2 = SpanId::new_random();
+            let big_pad = "w".repeat(70_000);
+            let ch_big_input = format!(
+                r#"[{{"role":"user","content":"{big_pad}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+            );
+            let ch_ndjson = format!(
+                "{{\"trace_id\":\"{}\",\"span_id\":\"{}\",\"name\":\"ch_par_1\",\"input\":{ch_big_input}}}\n{{\"trace_id\":\"{}\",\"span_id\":\"{}\",\"name\":\"ch_par_2\",\"input\":{ch_big_input}}}\n",
+                tid_ch1.to_hex(),
+                sid_ch1.to_hex(),
+                tid_ch2.to_hex(),
+                sid_ch2.to_hex(),
+            );
+            assert!(ch_ndjson.len() > 128 * 1024);
+            group
+                .propose_cmd_local(
+                    http_cmd(
+                        "/",
+                        "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                        ch_ndjson.as_bytes(),
+                    ),
+                    None,
+                )?
+                .expect("parallel CH JSONEachRow commits");
+
+            group.apply_committed()?;
+
+            // Assert exact level-1/2 (v1.13.2) vs level-3 parity across all 5 paths.
+            for (label, tid, msg_idx, check_raw_attr) in [
+                ("rest", &tid_rest, 1usize, true),
+                ("otlp", &tid_otlp, 0usize, false),
+                ("sql_insert", &tid_sql, 1usize, true),
+                ("pii_batch", &tid_pii, 1usize, true),
+                ("ch_parallel_1", &tid_ch1, 1usize, true),
+                ("ch_parallel_2", &tid_ch2, 1usize, true),
+            ] {
+                let spans = db.get_trace_spans_hydrated(tid)?;
+                assert_eq!(spans.len(), 1, "level {target_level} {label}: expected 1 span");
+                let sp = &spans[0];
+                if label == "pii_batch" {
+                    assert!(
+                        sp.input_messages[0].content.contains("[REDACTED_EMAIL]"),
+                        "level {target_level} pii_batch must have triggered PII rewrite"
+                    );
+                }
+                if expect_new {
+                    assert_eq!(
+                        sp.input_messages[msg_idx].tool_calls.len(),
+                        1,
+                        "level {target_level} {label}: nested tool_calls must survive at level 3"
+                    );
+                    assert_eq!(sp.input_messages[msg_idx].tool_calls[0].id, "call_1");
+                    assert_eq!(sp.input_messages[msg_idx].tool_calls[0].name, "get_weather");
+                    assert_eq!(
+                        sp.input_messages[msg_idx].tool_calls[0].arguments,
+                        r#"{"city":"Paris"}"#
+                    );
+                    if check_raw_attr {
+                        let raw = sp
+                            .attributes
+                            .get("input")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or_else(|| {
+                                panic!("level {target_level} {label}: attributes.input must survive at level 3")
+                            });
+                        assert!(raw.contains("get_weather") && raw.contains("18C"));
+                    }
+                } else {
+                    assert!(
+                        sp.input_messages[msg_idx].tool_calls.is_empty(),
+                        "level {target_level} {label}: nested tool_calls must match v1.13.2 (dropped) below level 3"
+                    );
+                    if check_raw_attr {
+                        assert!(
+                            !sp.attributes.contains_key("input"),
+                            "level {target_level} {label}: large mixed attributes.input must match v1.13.2 (omitted) below level 3"
+                        );
+                    }
+                }
+            }
+
+            drop(group);
+            drop(mgr);
+            drop(db);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

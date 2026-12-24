@@ -818,14 +818,51 @@ impl ToolCall {
     }
 
     pub fn from_json(v: &JsonValue) -> Option<Self> {
-        let name = v.get("name").and_then(|x| x.as_str())?.to_string();
         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let arguments = match v.get("arguments") {
-            Some(JsonValue::String(s)) => s.clone(),
-            Some(other) => other.to_canonical_string(),
-            None => String::new(),
-        };
-        Some(Self { id, name, arguments })
+        if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+            let arguments = match v.get("arguments") {
+                Some(JsonValue::String(s)) => s.clone(),
+                Some(other) => other.to_canonical_string(),
+                None => String::new(),
+            };
+            return Some(Self {
+                id,
+                name: name.to_string(),
+                arguments,
+            });
+        }
+        if crate::cluster::apply_level::legacy_chat_input_active() {
+            return None;
+        }
+        if let Some(func) = v.get("function").and_then(|x| x.as_object())
+            && let Some(name) = func.get("name").and_then(|x| x.as_str())
+        {
+            let arguments = match func.get("arguments") {
+                Some(JsonValue::String(s)) => s.clone(),
+                Some(JsonValue::Null) | None => String::new(),
+                Some(other) => other.to_canonical_string(),
+            };
+            return Some(Self {
+                id,
+                name: name.to_string(),
+                arguments,
+            });
+        }
+        if let Some(custom) = v.get("custom").and_then(|x| x.as_object())
+            && let Some(name) = custom.get("name").and_then(|x| x.as_str())
+        {
+            let arguments = match custom.get("input") {
+                Some(JsonValue::String(s)) => s.clone(),
+                Some(JsonValue::Null) | None => String::new(),
+                Some(other) => other.to_canonical_string(),
+            };
+            return Some(Self {
+                id,
+                name: name.to_string(),
+                arguments,
+            });
+        }
+        None
     }
 }
 
@@ -3117,24 +3154,49 @@ impl Span {
                 other => other.to_canonical_string(),
             };
             if !raw_input_str.is_empty() {
-                if s.input_messages.is_empty() {
-                    let parsed = parse_input_to_messages(inp, &raw_input_str);
-                    // Avoid 2× Merkle storage for huge (>= 2 KiB) opaque non-chat `input` strings
-                    // that `parse_input_to_messages` merely wraps as a single fallback user message:
-                    // `attributes["input"]` already deduplicates them via 64 KiB FastCDC + Zstd!
-                    let is_large_opaque_dup = raw_input_str.len() >= 2048
-                        && parsed.len() == 1
-                        && parsed[0].role == "user"
-                        && parsed[0].content == raw_input_str;
-                    if !is_large_opaque_dup {
-                        s.input_messages = parsed;
+                if crate::cluster::apply_level::legacy_chat_input_active() {
+                    if s.input_messages.is_empty() {
+                        let parsed = parse_input_to_messages(inp, &raw_input_str);
+                        let is_large_opaque_dup = raw_input_str.len() >= 2048
+                            && parsed.len() == 1
+                            && parsed[0].role == "user"
+                            && parsed[0].content == raw_input_str;
+                        if !is_large_opaque_dup {
+                            s.input_messages = parsed;
+                        }
                     }
-                }
-                // Avoid 2× storage only for large (>= 2 KiB) chat payloads already stored in
-                // `input_messages`; always preserve small (< 2 KiB) `input` strings in
-                // `attributes["input"]` for ClickHouse / FutureAGI query parity.
-                if s.input_messages.is_empty() || raw_input_str.len() < 2048 {
-                    parsed_input_attr = Some(raw_input_str);
+                    if s.input_messages.is_empty() || raw_input_str.len() < 2048 {
+                        parsed_input_attr = Some(raw_input_str);
+                    }
+                } else {
+                    let mut keep_raw_incomplete = false;
+                    if s.input_messages.is_empty() {
+                        if let Some(parsed) = parse_input_to_messages_opt(inp) {
+                            s.input_messages = parsed.messages;
+                            keep_raw_incomplete = !parsed.complete;
+                        } else if raw_input_str.len() < 2048 {
+                            // Avoid 2× Merkle storage for huge (>= 2 KiB) opaque non-chat `input`
+                            // strings: `attributes["input"]` already deduplicates them via
+                            // 64 KiB FastCDC + Zstd.
+                            s.input_messages =
+                                vec![ChatMessage::new("user", raw_input_str.clone())];
+                        }
+                    } else if raw_input_str.len() >= 2048
+                        && let Some(parsed) = parse_input_to_messages_opt(inp)
+                        && !parsed.complete
+                        && !s.input_messages.iter().any(|m| m.content == raw_input_str)
+                    {
+                        keep_raw_incomplete = true;
+                    }
+                    // Avoid 2× storage only for large (>= 2 KiB) chat payloads already stored
+                    // losslessly in `input_messages`; always preserve small (< 2 KiB) `input`
+                    // strings and incomplete large chat arrays in `attributes["input"]`.
+                    if s.input_messages.is_empty()
+                        || raw_input_str.len() < 2048
+                        || keep_raw_incomplete
+                    {
+                        parsed_input_attr = Some(raw_input_str);
+                    }
                 }
             }
         }
@@ -3390,8 +3452,8 @@ impl Span {
             };
             if !raw_input_str.is_empty() {
                 if s.input_messages.is_empty() {
-                    if let Some(msgs) = parsed_msgs {
-                        s.input_messages = msgs;
+                    if let Some(parsed) = parsed_msgs {
+                        s.input_messages = parsed.messages;
                     } else if raw_input_str.len() < 2048 {
                         s.input_messages = vec![ChatMessage::new("user", raw_input_str.clone())];
                     }
@@ -3979,38 +4041,137 @@ fn take_first_non_null(
     None
 }
 
+struct ParsedInputMessages {
+    messages: Vec<ChatMessage>,
+    complete: bool,
+}
+
+fn is_empty_or_null(v: &JsonValue) -> bool {
+    match v {
+        JsonValue::Null => true,
+        JsonValue::String(s) => s.is_empty(),
+        JsonValue::Array(a) => a.is_empty(),
+        JsonValue::Object(o) => o.is_empty(),
+        JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => false,
+    }
+}
+
+fn tool_call_is_lossless(tc: &JsonValue) -> bool {
+    let Some(map) = tc.as_object() else {
+        return false;
+    };
+    if ToolCall::from_json(tc).is_none() {
+        return false;
+    }
+    if map.get("name").and_then(JsonValue::as_str).is_some() {
+        map.iter().all(|(k, v)| match k.as_str() {
+            "name" => v.as_str().is_some(),
+            "arguments" => true,
+            "id" => v.as_str().is_some() || is_empty_or_null(v),
+            "type" => v.as_str() == Some("function") || is_empty_or_null(v),
+            _ => is_empty_or_null(v),
+        })
+    } else if let Some(func) = map.get("function").and_then(JsonValue::as_object)
+        && func.get("name").and_then(JsonValue::as_str).is_some()
+    {
+        let func_ok = func.iter().all(|(fk, fv)| match fk.as_str() {
+            "name" => fv.as_str().is_some(),
+            "arguments" => true,
+            _ => is_empty_or_null(fv),
+        });
+        func_ok
+            && map.iter().all(|(k, v)| match k.as_str() {
+                "function" => true,
+                "id" => v.as_str().is_some() || is_empty_or_null(v),
+                "type" => v.as_str() == Some("function") || is_empty_or_null(v),
+                _ => is_empty_or_null(v),
+            })
+    } else {
+        false
+    }
+}
+
+fn input_message_is_lossless(it: &JsonValue) -> bool {
+    let Some(map) = it.as_object() else {
+        return false;
+    };
+    if !is_input_message(it) {
+        return false;
+    }
+    map.iter().all(|(k, v)| match k.as_str() {
+        "role" | "name" | "tool_call_id" => v.as_str().is_some() || is_empty_or_null(v),
+        "content" => true,
+        "parts" => v.as_array().is_some() || is_empty_or_null(v),
+        "tool_calls" => {
+            is_empty_or_null(v)
+                || v.as_array()
+                    .is_some_and(|arr| arr.iter().all(tool_call_is_lossless))
+        }
+        "type" => v.as_str() == Some("message") || is_empty_or_null(v),
+        _ => is_empty_or_null(v),
+    })
+}
+
 fn is_input_message(it: &JsonValue) -> bool {
     it.get("role").is_some()
         || it.get("content").is_some()
         || matches!(it.get("parts"), Some(JsonValue::Array(_)))
 }
 
-fn parse_input_str_messages_opt(st: &str) -> Option<Vec<ChatMessage>> {
+fn parse_input_str_messages_opt(st: &str) -> Option<ParsedInputMessages> {
     let trimmed = st.trim();
     if trimmed.starts_with('[')
         && let Ok(JsonValue::Array(arr)) = json::parse(trimmed)
     {
-        let msgs: Vec<ChatMessage> = arr
-            .into_iter()
-            .filter(is_input_message)
-            .filter_map(ChatMessage::from_json_owned)
-            .collect();
+        let mut msgs = Vec::new();
+        let mut complete = true;
+        for item in arr {
+            if !is_input_message(&item) {
+                complete = false;
+                continue;
+            }
+            if complete && !input_message_is_lossless(&item) {
+                complete = false;
+            }
+            if let Some(msg) = ChatMessage::from_json_owned(item) {
+                msgs.push(msg);
+            } else {
+                complete = false;
+            }
+        }
         if !msgs.is_empty() {
-            return Some(msgs);
+            return Some(ParsedInputMessages {
+                messages: msgs,
+                complete,
+            });
         }
     }
     None
 }
 
-fn parse_input_to_messages_opt(val: &JsonValue) -> Option<Vec<ChatMessage>> {
+fn parse_input_to_messages_opt(val: &JsonValue) -> Option<ParsedInputMessages> {
     if let Some(arr) = val.as_array() {
-        let msgs: Vec<ChatMessage> = arr
-            .iter()
-            .filter(|it| is_input_message(it))
-            .filter_map(ChatMessage::from_json)
-            .collect();
+        let mut msgs = Vec::new();
+        let mut complete = true;
+        for item in arr {
+            if !is_input_message(item) {
+                complete = false;
+                continue;
+            }
+            if complete && !input_message_is_lossless(item) {
+                complete = false;
+            }
+            if let Some(msg) = ChatMessage::from_json(item) {
+                msgs.push(msg);
+            } else {
+                complete = false;
+            }
+        }
         if !msgs.is_empty() {
-            return Some(msgs);
+            return Some(ParsedInputMessages {
+                messages: msgs,
+                complete,
+            });
         }
     } else if let JsonValue::String(st) = val {
         return parse_input_str_messages_opt(st);
@@ -4019,8 +4180,8 @@ fn parse_input_to_messages_opt(val: &JsonValue) -> Option<Vec<ChatMessage>> {
 }
 
 fn parse_input_to_messages(val: &JsonValue, raw_str: &str) -> Vec<ChatMessage> {
-    if let Some(msgs) = parse_input_to_messages_opt(val) {
-        return msgs;
+    if let Some(parsed) = parse_input_to_messages_opt(val) {
+        return parsed.messages;
     }
     vec![ChatMessage::new("user", raw_str.to_string())]
 }
