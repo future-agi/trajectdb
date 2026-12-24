@@ -217,3 +217,5 @@ mod e2e_lww_mixed_fast_count;
 mod tra287_mv_work_stats;
 #[path = "e2e_regex_deadline_explain_and_guardrails.rs"]
 mod e2e_regex_deadline_explain_and_guardrails;
+#[path = "e2e_wide_int_optimize_legacy_and_groupby_topk.rs"]
+mod e2e_wide_int_optimize_legacy_and_groupby_topk;

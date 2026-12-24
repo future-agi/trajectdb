@@ -22410,7 +22410,13 @@ impl CustomTableStore {
                     Some(TopKKey::Null)
                 } else {
                     entry.zone_map.as_ref().and_then(|zm| {
-                        TopKKey::from_zone_map_bound(zm, desc, order_tkind, entry.temporal_zm_mode)
+                        TopKKey::from_zone_map_bound(
+                            zm,
+                            desc,
+                            order_tkind,
+                            entry.temporal_zm_mode,
+                            order_wide,
+                        )
                     })
                 };
                 (b, all_nn)
@@ -23027,11 +23033,14 @@ impl CustomTableStore {
                 && ord_entry.is_some_and(|e| e.col_type == ord_def.col_type);
             let ord_temporal_sorted_ok = !order_temporal_v2
                 || ord_entry.is_some_and(|e| seg_ord_col_is_level2_monotonic(e, order_tkind));
+            let ord_wide_tail_ok = order_wide == CtWideIntKind::None
+                || ord_entry.is_some_and(|e| matches!(e.zone_map, Some(ZoneMapRange::Int { .. })));
 
             let sorted_tail_ok = all_non_null
                 && limit > 0
                 && fast_ord_eligible
                 && ord_temporal_sorted_ok
+                && ord_wide_tail_ok
                 && match sorted_tail_pin_col_idx {
                     Some(None) => true,
                     Some(Some(ob0_idx)) => {
@@ -23161,6 +23170,66 @@ impl CustomTableStore {
                         false
                     };
                     if !strictly_separated {
+                        ord_surviving = surviving.as_slice();
+                        if loaded_selective_ord_tail {
+                            raw_cache.remove(&ord_def.col_id);
+                            let num_tiles = row_count.div_ceil(CT_TILE_ROWS);
+                            let full_active_tiles: Option<Vec<bool>> =
+                                if num_tiles >= 2 && ord_surviving.len() < row_count {
+                                    let mut at = vec![false; num_tiles];
+                                    for &r in ord_surviving {
+                                        let t = r / CT_TILE_ROWS;
+                                        if t < num_tiles {
+                                            at[t] = true;
+                                        }
+                                    }
+                                    if at.iter().any(|&a| !a) {
+                                        Some(at)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                            read_ctseg_raw_blocks_selective_lazy(
+                                &mut file_opt,
+                                seg,
+                                &[ord_def.col_id],
+                                full_active_tiles.as_deref(),
+                                row_count,
+                                &mut raw_cache,
+                                schema_ref,
+                                kr_ref,
+                                bc_ref,
+                            )?;
+                        }
+                    }
+                }
+                // For wide-integer order columns (`UInt64`/`Int128`/`UInt128`), only trust
+                // `sorted_tail_ok` when the segment's stored block is a pure `Int64` block;
+                // string or JSON-lines blocks (including segments compacted by earlier releases)
+                // must scan all surviving rows through numeric wide-integer keying.
+                if sorted_tail_ok
+                    && ord_surviving.len() < surviving.len()
+                    && order_wide != CtWideIntKind::None
+                {
+                    let is_i64_block = raw_cache.get(&ord_def.col_id).is_some_and(|raw| {
+                        CtBlockView::parse_cached(
+                            raw,
+                            row_count,
+                            bc_ref,
+                            seg,
+                            schema_ref,
+                            ord_def.col_id,
+                            kr_ref,
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| {
+                            matches!(v, CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_))
+                        })
+                    });
+                    if !is_i64_block {
                         ord_surviving = surviving.as_slice();
                         if loaded_selective_ord_tail {
                             raw_cache.remove(&ord_def.col_id);
@@ -24871,6 +24940,7 @@ impl CustomTableStore {
                                 desc0,
                                 tkind0,
                                 entry.temporal_zm_mode,
+                                ord_wide_kinds[0],
                             )
                         })
                 };
@@ -36881,6 +36951,14 @@ impl CustomTableStore {
                 vals: Vec<i64>,
                 nulls: Option<Vec<u8>>,
             },
+            WideI128 {
+                vals: Vec<i128>,
+                nulls: Option<Vec<u8>>,
+            },
+            WideU128 {
+                vals: Vec<u128>,
+                nulls: Option<Vec<u8>>,
+            },
             Float {
                 vals: Vec<f64>,
                 nulls: Option<Vec<u8>>,
@@ -36900,6 +36978,8 @@ impl CustomTableStore {
             fn is_null(&self, r: usize) -> bool {
                 let nb = match self {
                     Self::Int { nulls, .. }
+                    | Self::WideI128 { nulls, .. }
+                    | Self::WideU128 { nulls, .. }
                     | Self::Float { nulls, .. }
                     | Self::Bool { nulls, .. }
                     | Self::Str { nulls, .. } => nulls.as_deref(),
@@ -36916,6 +36996,8 @@ impl CustomTableStore {
                     (false, true) => Ordering::Greater,
                     (false, false) => match self {
                         Self::Int { vals, .. } => vals[a].cmp(&vals[b]),
+                        Self::WideI128 { vals, .. } => vals[a].cmp(&vals[b]),
+                        Self::WideU128 { vals, .. } => vals[a].cmp(&vals[b]),
                         Self::Float { vals, .. } => vals[a].total_cmp(&vals[b]),
                         Self::Bool { vals, .. } => {
                             let ba = (vals[a >> 3] & (1u8 << (a & 7))) != 0;
@@ -37184,6 +37266,76 @@ impl CustomTableStore {
                             // always matches `TopKKey` ordering 100%!
                             all_keys_supported = false;
                             break;
+                        }
+                    } else if !crate::cluster::apply_level::legacy_wide_int_topk_active()
+                        && CtWideIntKind::from_col_type(&col.col_type) != CtWideIntKind::None
+                    {
+                        let wide = CtWideIntKind::from_col_type(&col.col_type);
+                        let mut all_wide_ok = true;
+                        match wide {
+                            CtWideIntKind::Int128 => {
+                                let mut vals = Vec::with_capacity(total_rows);
+                                for r in 0..total_rows {
+                                    if has_nulls && (null_bm[r >> 3] & (1u8 << (r & 7))) != 0 {
+                                        vals.push(0i128);
+                                    } else {
+                                        let b = &data[offsets[r] as usize..offsets[r + 1] as usize];
+                                        if let Ok(s) = std::str::from_utf8(b)
+                                            && let Ok(v) = s.trim().parse::<i128>()
+                                        {
+                                            vals.push(v);
+                                        } else {
+                                            all_wide_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if all_wide_ok {
+                                    key_cols.push(CompactSortKeyCol::WideI128 {
+                                        vals,
+                                        nulls: has_nulls.then_some(null_bm),
+                                    });
+                                } else {
+                                    all_keys_supported = false;
+                                    break;
+                                }
+                            }
+                            CtWideIntKind::UInt64 | CtWideIntKind::UInt128 => {
+                                let mut vals = Vec::with_capacity(total_rows);
+                                for r in 0..total_rows {
+                                    if has_nulls && (null_bm[r >> 3] & (1u8 << (r & 7))) != 0 {
+                                        vals.push(0u128);
+                                    } else {
+                                        let b = &data[offsets[r] as usize..offsets[r + 1] as usize];
+                                        let parsed = std::str::from_utf8(b).ok().and_then(|s| {
+                                            let t = s.trim();
+                                            match wide {
+                                                CtWideIntKind::UInt64 => {
+                                                    t.parse::<u64>().ok().map(u128::from)
+                                                }
+                                                CtWideIntKind::UInt128 => t.parse::<u128>().ok(),
+                                                _ => None,
+                                            }
+                                        });
+                                        if let Some(v) = parsed {
+                                            vals.push(v);
+                                        } else {
+                                            all_wide_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if all_wide_ok {
+                                    key_cols.push(CompactSortKeyCol::WideU128 {
+                                        vals,
+                                        nulls: has_nulls.then_some(null_bm),
+                                    });
+                                } else {
+                                    all_keys_supported = false;
+                                    break;
+                                }
+                            }
+                            CtWideIntKind::None => unreachable!(),
                         }
                     } else {
                         key_cols.push(CompactSortKeyCol::Str {
@@ -126726,6 +126878,7 @@ impl TopKKey {
         desc: bool,
         tkind: CtTemporalKind,
         zm_mode: TemporalZmMode,
+        wide: CtWideIntKind,
     ) -> Option<Self> {
         let is_temporal = tkind.is_temporal();
         let temporal_v2 = is_temporal && !legacy_ct_temporal_apply();
@@ -126781,8 +126934,8 @@ impl TopKKey {
                 }
             }
             ZoneMapRange::Str { min, max } => {
-                if is_temporal {
-                    // Never trust lexicographic `ZoneMapRange::Str` as chronological!
+                if is_temporal || wide != CtWideIntKind::None {
+                    // Never trust lexicographic `ZoneMapRange::Str` as chronological or wide-int numeric!
                     None
                 } else {
                     Some(TopKKey::Str(if desc { max.clone() } else { min.clone() }))
@@ -151475,7 +151628,13 @@ mod scan_perf_tests {
                 "legacy mixed int+string DateTime64({p}) must not false-prune"
             );
             assert!(
-                TopKKey::from_zone_map_bound(&mixed_zm, false, tk, TemporalZmMode::Legacy)
+                TopKKey::from_zone_map_bound(
+                    &mixed_zm,
+                    false,
+                    tk,
+                    TemporalZmMode::Legacy,
+                    CtWideIntKind::None,
+                )
                     .is_none(),
                 "TopKKey zone-map bound on mixed DateTime64({p}) must be None"
             );
@@ -151504,7 +151663,13 @@ mod scan_perf_tests {
                 "DateTime64({p}) CanonicalNs 2026 must prune 2025"
             );
             assert_eq!(
-                TopKKey::from_zone_map_bound(&zm_2026, true, tk, TemporalZmMode::CanonicalNs),
+                TopKKey::from_zone_map_bound(
+                    &zm_2026,
+                    true,
+                    tk,
+                    TemporalZmMode::CanonicalNs,
+                    CtWideIntKind::None,
+                ),
                 Some(TopKKey::Temporal(Some(ns_2026), None)),
                 "DateTime64({p}) CanonicalNs TopKKey bound must be exact level-2 signed Temporal bound"
             );

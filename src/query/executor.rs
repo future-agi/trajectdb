@@ -62195,6 +62195,45 @@ fn compare_json_ordered(
     }
 }
 
+#[inline]
+fn compare_json_ordered_wide(
+    a: &JsonValue,
+    b: &JsonValue,
+    desc: bool,
+    nulls_first: Option<bool>,
+    unsigned: bool,
+) -> Ordering {
+    match (matches!(a, JsonValue::Null), matches!(b, JsonValue::Null)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => match nulls_first {
+            Some(true) => Ordering::Less,
+            Some(false) => Ordering::Greater,
+            None => {
+                if desc {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+        },
+        (false, true) => match nulls_first {
+            Some(true) => Ordering::Greater,
+            Some(false) => Ordering::Less,
+            None => {
+                if desc {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+        },
+        (false, false) => {
+            let ord = compare_wide_int_json(a, b, unsigned);
+            if desc { ord.reverse() } else { ord }
+        }
+    }
+}
+
 /// Uses exact wide-integer ordering only when `wide_unsigned` is `Some(unsigned)` (gated off
 /// below `LEVEL_JOIN_EXACT_INT_AGG`). Otherwise preserves the default `compare_json_total` order.
 #[inline]
@@ -76027,23 +76066,34 @@ fn try_custom_table_fast_agg(
                     .find(|c| c.name.eq_ignore_ascii_case(col_name))
                     .is_some_and(|c| custom_col_type_is_temporal(&c.col_type))
             };
+            let col_is_wide_int = |col_name: &str| {
+                schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                    .is_some_and(|c| is_wide_int_col_type(Some(&c.col_type)))
+            };
+            let legacy_wide_topk = crate::cluster::apply_level::legacy_wide_int_topk_active();
             let mut order_by = Vec::with_capacity(order_col_indices.len());
             for &(pos, desc, _) in &order_col_indices {
                 match &out_kinds[pos] {
                     OutKind::GroupKey(g_idx) => {
-                        if !legacy_dml_temporal_apply() {
-                            let is_temp_gk = match group_keys.get(*g_idx) {
-                                Some(
-                                    CustomGroupKey::Column(cn)
-                                    | CustomGroupKey::CaseWhenIntEqAnd { then_col: cn, .. }
-                                    | CustomGroupKey::CaseWhenStrEq { then_col: cn, .. }
-                                    | CustomGroupKey::CaseWhenLike { then_col: cn, .. },
-                                ) => col_is_declared_temporal(cn),
-                                _ => false,
-                            };
-                            if is_temp_gk {
-                                return None;
-                            }
+                        let gk_col = match group_keys.get(*g_idx) {
+                            Some(
+                                CustomGroupKey::Column(cn)
+                                | CustomGroupKey::CaseWhenIntEqAnd { then_col: cn, .. }
+                                | CustomGroupKey::CaseWhenStrEq { then_col: cn, .. }
+                                | CustomGroupKey::CaseWhenLike { then_col: cn, .. },
+                            ) => Some(cn.as_str()),
+                            _ => None,
+                        };
+                        if !legacy_dml_temporal_apply()
+                            && gk_col.is_some_and(col_is_declared_temporal)
+                        {
+                            return None;
+                        }
+                        if !legacy_wide_topk && gk_col.is_some_and(col_is_wide_int) {
+                            return None;
                         }
                         order_by.push(crate::storage::custom_tables::CtAggOrderKey {
                             is_group_key: true,
@@ -76052,13 +76102,18 @@ fn try_custom_table_fast_agg(
                         });
                     }
                     OutKind::Agg(a_idx) => {
+                        let agg_col = match fast_aggs.get(*a_idx) {
+                            Some(CustomFastAgg::MinCol(cn) | CustomFastAgg::MaxCol(cn)) => {
+                                Some(cn.as_str())
+                            }
+                            _ => None,
+                        };
                         if !legacy_dml_temporal_apply()
-                            && matches!(
-                                fast_aggs.get(*a_idx),
-                                Some(CustomFastAgg::MinCol(cn) | CustomFastAgg::MaxCol(cn))
-                                    if col_is_declared_temporal(cn)
-                            )
+                            && agg_col.is_some_and(col_is_declared_temporal)
                         {
+                            return None;
+                        }
+                        if !legacy_wide_topk && agg_col.is_some_and(col_is_wide_int) {
                             return None;
                         }
                         order_by.push(crate::storage::custom_tables::CtAggOrderKey {
@@ -76503,6 +76558,41 @@ fn try_custom_table_fast_agg(
         }
     }
 
+    let wide_int_unsigned_for_out = |idx: usize| -> Option<bool> {
+        if crate::cluster::apply_level::legacy_wide_int_topk_active() {
+            return None;
+        }
+        let col_name = match out_kinds.get(idx) {
+            Some(OutKind::GroupKey(g_idx)) => match group_keys.get(*g_idx) {
+                Some(
+                    CustomGroupKey::Column(cn)
+                    | CustomGroupKey::CaseWhenIntEqAnd { then_col: cn, .. }
+                    | CustomGroupKey::CaseWhenStrEq { then_col: cn, .. }
+                    | CustomGroupKey::CaseWhenLike { then_col: cn, .. },
+                ) => Some(cn.as_str()),
+                _ => None,
+            },
+            Some(OutKind::Agg(a_idx)) => match fast_aggs.get(*a_idx) {
+                Some(CustomFastAgg::MinCol(cn) | CustomFastAgg::MaxCol(cn)) => Some(cn.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        let col = schema
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(col_name))?;
+        match unwrap_custom_col_type(&col.col_type) {
+            CustomColType::UInt64 | CustomColType::UInt128 => Some(true),
+            CustomColType::Int128 => Some(false),
+            _ => None,
+        }
+    };
+    let order_wide_unsigned: Vec<Option<bool>> = order_col_indices
+        .iter()
+        .map(|&(idx, _, _)| wide_int_unsigned_for_out(idx))
+        .collect();
+
     // When all derived projections are pure infallible expressions (e.g. FD-eliminated
     // `col - 1, col - 2`) and `ORDER BY` only references direct `GroupKey`/`Agg` columns,
     // sort and apply `OFFSET`/`LIMIT` before evaluating derived expressions. Gated on
@@ -76522,7 +76612,9 @@ fn try_custom_table_fast_agg(
         if !order_col_indices.is_empty() {
             let cmp_groups = |a: &(Vec<JsonValue>, Vec<JsonValue>),
                               b: &(Vec<JsonValue>, Vec<JsonValue>)| {
-                for &(idx, desc, nf) in &order_col_indices {
+                for (&(idx, desc, nf), &wide_unsigned) in
+                    order_col_indices.iter().zip(&order_wide_unsigned)
+                {
                     let va = match &out_kinds[idx] {
                         OutKind::GroupKey(gi) => a.0.get(*gi).unwrap_or(&JsonValue::Null),
                         OutKind::Agg(ai) => &a.1[*ai],
@@ -76535,7 +76627,10 @@ fn try_custom_table_fast_agg(
                         OutKind::ConstVal(_, v) => v,
                         OutKind::DerivedExpr(_) => unreachable!(),
                     };
-                    let cmp = compare_json_ordered(va, vb, desc, nf);
+                    let cmp = match wide_unsigned {
+                        Some(unsigned) => compare_json_ordered_wide(va, vb, desc, nf, unsigned),
+                        None => compare_json_ordered(va, vb, desc, nf),
+                    };
                     if cmp != Ordering::Equal {
                         return cmp;
                     }
@@ -76735,17 +76830,24 @@ fn try_custom_table_fast_agg(
                 })
                 .collect();
             let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
-                for (&(idx, desc, nf), &(is_ts, temporal_ty)) in
-                    order_col_indices.iter().zip(&order_temporal)
+                for ((&(idx, desc, nf), &(is_ts, temporal_ty)), &wide_unsigned) in order_col_indices
+                    .iter()
+                    .zip(&order_temporal)
+                    .zip(&order_wide_unsigned)
                 {
-                    let cmp = compare_json_ordered_temporal(
-                        &a[idx],
-                        &b[idx],
-                        desc,
-                        nf,
-                        is_ts,
-                        temporal_ty,
-                    );
+                    let cmp = match wide_unsigned {
+                        Some(unsigned) => {
+                            compare_json_ordered_wide(&a[idx], &b[idx], desc, nf, unsigned)
+                        }
+                        None => compare_json_ordered_temporal(
+                            &a[idx],
+                            &b[idx],
+                            desc,
+                            nf,
+                            is_ts,
+                            temporal_ty,
+                        ),
+                    };
                     if cmp != Ordering::Equal {
                         return cmp;
                     }
