@@ -20814,6 +20814,9 @@ fn handle_iceberg_rest_dynamic(
                 let required_location_prefix: Option<String> = if !principal.is_admin {
                     let (load_status, load_val) = cat.load_table(&ns, &table);
                     if load_status != 200 {
+                        if cat.try_skip_applied_table_raft_step(&ns, &table) {
+                            return HttpResponse::json(200, "{}".into());
+                        }
                         return HttpResponse::json(load_status, load_val.to_canonical_string());
                     }
                     let Some(loc) = load_val
@@ -20940,6 +20943,9 @@ fn handle_iceberg_rest_dynamic(
             {
                 let (load_status, load_val) = cat.load_table(&ns, &table);
                 if load_status != 200 {
+                    if cat.try_skip_applied_table_raft_step(&ns, &table) {
+                        return HttpResponse::json(200, "{}".into());
+                    }
                     return HttpResponse::json(load_status, load_val.to_canonical_string());
                 }
                 let Some(loc) = load_val
