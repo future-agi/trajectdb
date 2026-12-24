@@ -6810,9 +6810,19 @@ impl MaterializedViewCatalog {
         // registry.
         let defs: Vec<MaterializedViewDef> =
             replacements.iter().map(|fresh| fresh.def.clone()).collect();
+        let span_exts = self.span_extensions_snapshot();
         let needs_attr = |key: &str| {
-            let key = key.to_ascii_lowercase();
-            Self::span_defs_reference_any_key(defs.iter(), &[key.as_str()], true)
+            let key_low = key.to_ascii_lowercase();
+            let mut owned_names: Vec<String> = vec![key_low.clone()];
+            for ext in span_exts.iter() {
+                if ext.attr_key.eq_ignore_ascii_case(&key_low)
+                    && !ext.name.eq_ignore_ascii_case(&key_low)
+                {
+                    owned_names.push(ext.name.to_ascii_lowercase());
+                }
+            }
+            let key_refs: Vec<&str> = owned_names.iter().map(String::as_str).collect();
+            Self::span_defs_reference_any_key(defs.iter(), &key_refs, true)
         };
         const HEAVY_PAYLOAD_KEYS: &[&str] = &[
             "input",
@@ -6841,7 +6851,6 @@ impl MaterializedViewCatalog {
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
         let canonical_mode = self.canonical_non_finite_mode();
-        let span_exts = self.span_extensions_snapshot();
         scan(
             &mut |batch| {
                 for fresh in &mut replacements {
@@ -7668,7 +7677,7 @@ impl MaterializedViewCatalog {
     }
 
     /// `keys` must be lowercase. With `include_scope`, RLS filter columns count too.
-    fn span_defs_reference_any_key<'a>(
+    pub(crate) fn span_defs_reference_any_key<'a>(
         defs: impl Iterator<Item = &'a MaterializedViewDef>,
         keys: &[&str],
         include_scope: bool,

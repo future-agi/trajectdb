@@ -62,6 +62,7 @@ fn is_l3_only_span_mv_column(raw: &str) -> bool {
     matches!(
         stripped,
         "id" | "parent_id"
+            | "end_user_id"
             | "output_text"
             | "output"
             | "input_text"
@@ -87,7 +88,8 @@ fn canonical_col_name_for(raw: &str, l3_aliases: bool) -> String {
         "duration_ns" => "duration_ns".to_string(),
         "start_time" | "start_ns" | "timestamp" => "start_ns".to_string(),
         "end_time" | "end_ns" => "end_ns".to_string(),
-        "user_id" | "end_user_id" => "user_id".to_string(),
+        "user_id" => "user_id".to_string(),
+        "end_user_id" if l3_aliases => "user_id".to_string(),
         "kind" | "observation_type" | "span_kind" => "kind".to_string(),
         "status" | "status_code" => "status".to_string(),
         "model" | "model_name" => "model".to_string(),
@@ -837,6 +839,8 @@ pub fn try_transparent_mv_rewrite(
             .collect()
     };
 
+    let mut legacy_defaulted_ext_cols: Option<Vec<String>> = None;
+
     'cand: for def in cand_defs.iter() {
         // Require a true unconditional `COUNT(*)`/`COUNT(1)` aggregate on the MV (never `COUNT(nullable_col)`).
         let Some(uncond_count_alias) = def
@@ -861,9 +865,38 @@ pub fn try_transparent_mv_rewrite(
 
         // Only enable level-3 span column aliases when both the current execution level AND this
         // candidate MV itself were built under level-3 alias resolution, so pre-upgrade `v1.13.2`
-        // MVs (which stored NULL for newly supported alias columns) are never matched.
+        // MVs (which stored NULL for newly supported alias columns or defaulted `ALTER` extension
+        // columns) are never matched.
         let use_l3_aliases = def.span_alias_v3
             && crate::cluster::apply_level::span_mv_aliases_and_defaults_active();
+        if !use_l3_aliases {
+            let ext_cols = legacy_defaulted_ext_cols.get_or_insert_with(|| {
+                db.builtin_table_extensions("spans")
+                    .into_iter()
+                    .filter(|ext| {
+                        ext.default_value.is_some()
+                            || ext.default_expr.is_some()
+                            || !ext.name.eq_ignore_ascii_case(&ext.attr_key)
+                    })
+                    .flat_map(|ext| {
+                        [
+                            ext.name.to_ascii_lowercase(),
+                            ext.attr_key.to_ascii_lowercase(),
+                        ]
+                    })
+                    .collect()
+            });
+            if !ext_cols.is_empty() {
+                let key_refs: Vec<&str> = ext_cols.iter().map(String::as_str).collect();
+                if crate::storage::materialized_views::MaterializedViewCatalog::span_defs_reference_any_key(
+                    std::iter::once(def.as_ref()),
+                    &key_refs,
+                    true,
+                ) {
+                    continue 'cand;
+                }
+            }
+        }
 
         // Match WHERE predicates against MV group keys
         let Some(where_preds) = match_where_for_mv(stmt.where_clause.as_ref(), def, use_l3_aliases)

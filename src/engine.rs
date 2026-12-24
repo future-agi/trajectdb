@@ -27960,6 +27960,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
         let key = name.to_ascii_lowercase();
         let (before, before_keys) =
             load_effective_table_with_keys_in(&mut db, session_id, &key)?

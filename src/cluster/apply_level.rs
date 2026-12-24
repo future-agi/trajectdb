@@ -927,7 +927,8 @@ pub(crate) fn legacy_span_mv_aliases_and_defaults_active() -> bool {
 /// (`apply_level >= 3` or standalone).
 #[inline]
 pub(crate) fn mv_shared_rls_read_filter_active() -> bool {
-    !replicated_apply_below(LEVEL_MV_SHARED_RLS_READ_FILTER)
+    !LEGACY_LEVEL3_VIEW_REPLAY.with(Cell::get)
+        && !replicated_apply_below(LEVEL_MV_SHARED_RLS_READ_FILTER)
         && !WORKER_LEGACY_MV_SHARED_RLS_READ_FILTER.with(Cell::get)
 }
 

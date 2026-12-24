@@ -441,19 +441,163 @@ fn span_mv_startup_wal_replay_respects_persisted_level2_shard_state() {
     std::fs::create_dir_all(&shard_dir).unwrap();
     std::fs::write(shard_dir.join("apply_level.state"), "active_level=2\n").unwrap();
     // Simulate a crash before MV WAL/watermark commit so open-time WAL replay feeds the span.
-    let _ = std::fs::remove_file(g.0.join("mv_wal_watermark.lsn"));
+    let wm_path = g.0.join("mv_watermark.lsn");
+    let _ = std::fs::remove_file(&wm_path);
     let _ = std::fs::remove_file(g.0.join("mv_states").join("replay_tier_mv.wal"));
     let _ = std::fs::remove_file(g.0.join("mv_states").join("replay_tier_mv.bin"));
 
-    let reopened = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
-    let res = reopened
+    {
+        let reopened = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+        let res = reopened
+            .query("SELECT tier, countMerge(c) FROM replay_tier_mv GROUP BY tier")
+            .unwrap();
+        assert_eq!(res.rows.len(), 1, "got {:?}", res.rows);
+        assert_eq!(
+            res.rows[0][0],
+            JsonValue::Null,
+            "level-2 shard startup WAL replay must not apply level-3 column defaults"
+        );
+        assert_eq!(res.rows[0][1].as_i64(), Some(1));
+    }
+
+    // Positive control: once the shard adopts level 3, startup WAL replay resolves DEFAULT 'free'.
+    std::fs::write(shard_dir.join("apply_level.state"), "active_level=3\n").unwrap();
+    assert!(wm_path.exists(), "expected mv_watermark.lsn after l2 reopen");
+    std::fs::remove_file(&wm_path).unwrap();
+    let _ = std::fs::remove_file(g.0.join("mv_states").join("replay_tier_mv.wal"));
+    let _ = std::fs::remove_file(g.0.join("mv_states").join("replay_tier_mv.bin"));
+
+    let reopened_l3 = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    let res_l3 = reopened_l3
         .query("SELECT tier, countMerge(c) FROM replay_tier_mv GROUP BY tier")
         .unwrap();
-    assert_eq!(res.rows.len(), 1, "got {:?}", res.rows);
-    assert_eq!(
-        res.rows[0][0],
-        JsonValue::Null,
-        "level-2 shard startup WAL replay must not apply level-3 column defaults"
+    assert_eq!(res_l3.rows.len(), 1, "got {:?}", res_l3.rows);
+    assert_eq!(res_l3.rows[0][0], JsonValue::String("free".into()));
+    assert_eq!(res_l3.rows[0][1].as_i64(), Some(1));
+}
+
+/// Pre-upgrade (`span_alias_v3 == false`) MVs referencing `end_user_id` or defaulted `ALTER`
+/// extension columns must never match transparent MV rewrites at level 2 or after upgrading to
+/// level 3; and renamed large extension attributes must hydrate during `PURGE`/`DELETE` rebuilds.
+#[test]
+fn span_mv_end_user_id_defaulted_ext_rewrite_gating_and_renamed_attr_rebuild() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let g = DirGuard(temp_dir("end_user_ext_gate"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+
+    db.query("ALTER TABLE spans ADD COLUMN plan String DEFAULT 'starter'")
+        .unwrap();
+
+    // Create two pre-upgrade level-2 MVs (`span_alias_v3 == false`): one grouped by `end_user_id`
+    // and one grouped by the defaulted extension column `plan`.
+    {
+        let _lvl = ApplyLevelScope::enter(2);
+        db.query(
+            "CREATE MATERIALIZED VIEW legacy_end_user_mv ENGINE = AggregatingMergeTree() ORDER BY end_user_id AS \
+             SELECT end_user_id, countState() AS c FROM spans GROUP BY end_user_id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW legacy_plan_mv ENGINE = AggregatingMergeTree() ORDER BY plan AS \
+             SELECT plan, countState() AS c FROM spans GROUP BY plan",
+        )
+        .unwrap();
+        post_spans_http(
+            &db,
+            r#"{"trace_id":"7102030405060708090a0b0c0d0e0f10","span_id":"0000000000000071","name":"s1","user_id":"u_42"}"#,
+        );
+
+        // Confirm the legacy MVs themselves stored NULL under level-2 rules.
+        let raw_eu = db
+            .query("SELECT end_user_id, countMerge(c) FROM legacy_end_user_mv GROUP BY end_user_id")
+            .unwrap();
+        assert_eq!(raw_eu.rows[0][0], JsonValue::Null);
+        let raw_plan = db
+            .query("SELECT plan, countMerge(c) FROM legacy_plan_mv GROUP BY plan")
+            .unwrap();
+        assert_eq!(raw_plan.rows[0][0], JsonValue::Null);
+
+        // At level 2, SELECTs against `spans` must return exact base values, not legacy NULLs.
+        let q_uid_l2 = db
+            .query("SELECT user_id, count() FROM spans GROUP BY user_id")
+            .unwrap();
+        assert_eq!(q_uid_l2.rows[0][0], JsonValue::String("u_42".into()));
+        let q_eu_l2 = db
+            .query("SELECT end_user_id, count() FROM spans GROUP BY end_user_id")
+            .unwrap();
+        assert_eq!(q_eu_l2.rows[0][0], JsonValue::String("u_42".into()));
+        let q_plan_l2 = db
+            .query("SELECT plan, count() FROM spans GROUP BY plan")
+            .unwrap();
+        assert_eq!(q_plan_l2.rows[0][0], JsonValue::String("starter".into()));
+    }
+
+    // After upgrading to level 3, the pre-upgrade legacy MVs (`span_alias_v3 == false`) must STILL
+    // never match `SELECT user_id`, `SELECT end_user_id`, or `SELECT plan`.
+    let q_uid_l3 = db
+        .query("SELECT user_id, count() FROM spans GROUP BY user_id")
+        .unwrap();
+    assert_eq!(q_uid_l3.rows.len(), 1);
+    assert_eq!(q_uid_l3.rows[0][0], JsonValue::String("u_42".into()));
+    assert_eq!(q_uid_l3.rows[0][1].as_i64(), Some(1));
+
+    let q_eu_l3 = db
+        .query("SELECT end_user_id, count() FROM spans GROUP BY end_user_id")
+        .unwrap();
+    assert_eq!(q_eu_l3.rows.len(), 1);
+    assert_eq!(q_eu_l3.rows[0][0], JsonValue::String("u_42".into()));
+    assert_eq!(q_eu_l3.rows[0][1].as_i64(), Some(1));
+
+    let q_plan_l3 = db
+        .query("SELECT plan, count() FROM spans GROUP BY plan")
+        .unwrap();
+    assert_eq!(q_plan_l3.rows.len(), 1);
+    assert_eq!(q_plan_l3.rows[0][0], JsonValue::String("starter".into()));
+    assert_eq!(q_plan_l3.rows[0][1].as_i64(), Some(1));
+
+    // A fresh level-3 MV (`span_alias_v3 == true`) over `end_user_id` DOES populate `'u_42'`.
+    db.query(
+        "CREATE MATERIALIZED VIEW l3_end_user_mv ENGINE = AggregatingMergeTree() ORDER BY end_user_id POPULATE AS \
+         SELECT end_user_id, countState() AS c FROM spans GROUP BY end_user_id",
+    )
+    .unwrap();
+    let l3_mv_rows = db
+        .query("SELECT end_user_id, countMerge(c) FROM l3_end_user_mv GROUP BY end_user_id")
+        .unwrap();
+    assert_eq!(l3_mv_rows.rows[0][0], JsonValue::String("u_42".into()));
+    assert_eq!(l3_mv_rows.rows[0][1].as_i64(), Some(1));
+
+    // Renamed large extension attribute must hydrate during `PURGE TRACE` rebuild.
+    db.query("ALTER TABLE spans ADD COLUMN orig_big String")
+        .unwrap();
+    db.query("ALTER TABLE spans RENAME COLUMN orig_big TO renamed_big")
+        .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW renamed_big_mv ENGINE = AggregatingMergeTree() ORDER BY user_id AS \
+         SELECT user_id, countIfState(notEmpty(renamed_big)) AS c FROM spans GROUP BY user_id",
+    )
+    .unwrap();
+    let big_val = "B".repeat(8_192);
+    post_spans_http(
+        &db,
+        &format!(
+            r#"{{"trace_id":"7202030405060708090a0b0c0d0e0f10","span_id":"0000000000000072","name":"keep_big","user_id":"keep_b","attributes":{{"orig_big":"{big_val}"}}}}"#
+        ),
     );
-    assert_eq!(res.rows[0][1].as_i64(), Some(1));
+    post_spans_http(
+        &db,
+        &format!(
+            r#"{{"trace_id":"7302030405060708090a0b0c0d0e0f10","span_id":"0000000000000073","name":"drop_big","user_id":"drop_b","attributes":{{"orig_big":"{big_val}"}}}}"#
+        ),
+    );
+    db.flush().unwrap();
+    db.query("PURGE TRACE '7302030405060708090a0b0c0d0e0f10'")
+        .unwrap();
+
+    let rb = db
+        .query("SELECT user_id, countIfMerge(c) FROM renamed_big_mv WHERE user_id = 'keep_b' GROUP BY user_id")
+        .unwrap();
+    assert_eq!(rb.rows.len(), 1, "got {:?}", rb.rows);
+    assert_eq!(rb.rows[0][1].as_i64(), Some(1));
 }

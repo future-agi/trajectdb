@@ -40344,15 +40344,20 @@ impl CustomTableStore {
         state: &mut TableState,
     ) -> Result<()> {
         self.flush_state_locked(table, state, false)?;
+        let wal_path = self.wal_path(table);
+        let wal_file_non_empty = wal_path
+            .metadata()
+            .is_ok_and(|m| m.len() > WAL_HEADER_LEN as u64);
         if state.wal_reset_pending
             || state.wal_frames > 0
             || state.wal_bytes > WAL_HEADER_LEN as u64
+            || wal_file_non_empty
         {
             debug_assert!(
                 state.memtable.is_empty(),
                 "flush_state_locked must empty memtable before schema-alter WAL reset"
             );
-            init_wal_file(&self.wal_path(table))?;
+            init_wal_file(&wal_path)?;
             state.wal_reset_pending = false;
             state.wal_frames = 0;
             state.wal_bytes = WAL_HEADER_LEN as u64;

@@ -599,3 +599,66 @@ fn iceberg_apply_level_2_preserves_legacy_timestamp_behavior() {
         );
     }
 }
+
+/// `IcebergRestCatalog::commit_table_snapshot` must also clamp explicit lagging client-supplied
+/// `timestamp_ms` values monotonically against prior snapshots while preserving synthetic
+/// historical timestamps on fresh tables with no prior snapshots.
+#[test]
+fn iceberg_commit_table_snapshot_clamps_lagging_client_timestamps() {
+    use trajectdb::storage::iceberg_catalog::IcebergSnapshotCommit;
+
+    let g = DirGuard(temp_dir("snap_commit_clamp"));
+    let cat = IcebergRestCatalog::open(&g.0, local_file_uri(&g.0)).unwrap();
+    assert_eq!(cat.create_namespace("ns", BTreeMap::new()).0, 200);
+    let schema = json::parse(
+        r#"{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        cat.create_table_from_spec("ns", "t", Some(&schema), None, None, BTreeMap::new(), None)
+            .0,
+        200
+    );
+
+    // 1. Fresh table (no prior snapshot): historical timestamp 1000 is preserved as-is.
+    let mut c1 = IcebergSnapshotCommit::append(101, "file:///tmp/s101.avro");
+    c1.timestamp_ms = Some(1_000);
+    let (st1, r1) = cat.commit_table_snapshot("ns", "t", None, c1);
+    assert_eq!(st1, 200, "{r1:?}");
+    let m1 = r1.get("metadata").unwrap();
+    assert_iceberg_metadata_timestamps_valid(m1, "commit_snap_historical");
+    assert_eq!(
+        m1.get("snapshots").unwrap().as_array().unwrap()[0]
+            .get("timestamp-ms")
+            .and_then(|v| v.as_i64()),
+        Some(1_000)
+    );
+
+    // 2. Writer A commits a future-skewed timestamp.
+    let future_ts = 5_000_000_000_000i64;
+    let mut c2 = IcebergSnapshotCommit::append(202, "file:///tmp/s202.avro");
+    c2.timestamp_ms = Some(future_ts);
+    let (st2, r2) = cat.commit_table_snapshot("ns", "t", Some(101), c2);
+    assert_eq!(st2, 200, "{r2:?}");
+    let m2 = r2.get("metadata").unwrap();
+    assert_iceberg_metadata_timestamps_valid(m2, "commit_snap_future");
+
+    // 3. Writer B with lagging clock commits an earlier explicit timestamp: must clamp >= future_ts + 1.
+    let mut c3 = IcebergSnapshotCommit::append(303, "file:///tmp/s303.avro");
+    c3.timestamp_ms = Some(future_ts - 60_000);
+    let (st3, r3) = cat.commit_table_snapshot("ns", "t", Some(202), c3);
+    assert_eq!(st3, 200, "{r3:?}");
+    let m3 = r3.get("metadata").unwrap();
+    assert_iceberg_metadata_timestamps_valid(m3, "commit_snap_lagging");
+    let snaps3 = m3.get("snapshots").unwrap().as_array().unwrap();
+    let ts3 = snaps3
+        .iter()
+        .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(303))
+        .and_then(|s| s.get("timestamp-ms"))
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    assert!(
+        ts3 > future_ts,
+        "lagging explicit timestamp in commit_table_snapshot must clamp above prior snapshot {future_ts}, got {ts3}"
+    );
+}

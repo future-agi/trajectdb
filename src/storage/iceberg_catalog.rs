@@ -2889,13 +2889,36 @@ impl IcebergRestCatalog {
             .unwrap_or(0);
         let monotonic_ts = crate::cluster::apply_level::iceberg_monotonic_timestamps_active();
         let raw_now_ms = iceberg_server_now_ms();
-        let ts_ms = new_snapshot.timestamp_ms.unwrap_or_else(|| {
-            if monotonic_ts {
-                monotonic_last_updated_ms(&updated_meta, raw_now_ms, prev_updated_ms)
-            } else {
-                raw_now_ms
+        let prev_snap_floor = if monotonic_ts {
+            let existing_snap_max = updated_meta
+                .get("snapshots")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.get("timestamp-ms").and_then(|v| v.as_i64()))
+                        .fold(i64::MIN, i64::max)
+                })
+                .unwrap_or(i64::MIN);
+            max_log_timestamp_ms(&updated_meta, "snapshot-log").max(existing_snap_max)
+        } else {
+            i64::MIN
+        };
+        let ts_ms = match new_snapshot.timestamp_ms {
+            Some(client_ts) if monotonic_ts => {
+                if prev_snap_floor != i64::MIN && client_ts < prev_snap_floor {
+                    prev_snap_floor.saturating_add(1)
+                } else {
+                    client_ts
+                }
             }
-        });
+            Some(client_ts) => client_ts,
+            None if monotonic_ts => monotonic_last_updated_ms(
+                &updated_meta,
+                raw_now_ms.max(prev_snap_floor),
+                prev_updated_ms,
+            ),
+            None => raw_now_ms,
+        };
 
         // Append previous metadata location to `metadata-log`.
         let mut meta_log = updated_meta
@@ -2958,8 +2981,18 @@ impl IcebergRestCatalog {
                 .and_then(|v| v.as_array())
                 .map(<[JsonValue]>::to_vec)
                 .unwrap_or_default();
+            let log_ts = if monotonic_ts {
+                let log_floor = max_log_timestamp_ms(&updated_meta, "snapshot-log");
+                if log_floor != i64::MIN && ts_ms < log_floor {
+                    log_floor.saturating_add(1)
+                } else {
+                    ts_ms
+                }
+            } else {
+                ts_ms
+            };
             let mut snap_log_entry = BTreeMap::new();
-            snap_log_entry.insert("timestamp-ms".into(), JsonValue::Int(ts_ms));
+            snap_log_entry.insert("timestamp-ms".into(), JsonValue::Int(log_ts));
             snap_log_entry.insert(
                 "snapshot-id".into(),
                 JsonValue::Int(new_snapshot.snapshot_id),

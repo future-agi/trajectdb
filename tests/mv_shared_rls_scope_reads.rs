@@ -436,3 +436,87 @@ fn shared_custom_mv_keeps_tenant_filter_with_non_tenant_policy_and_enforces_all_
         "shared custom MV omitting customer_id must fail closed for customer_id-scoped role"
     );
 }
+
+/// Startup WAL replay of a `user_id`-scoped span MV on a persisted apply-level-2 shard must
+/// keep level-2 `mv_shared_rls_read_filter_active() == false` semantics (matching live level-2
+/// apply and `v1.13.2`), while a level-3 shard replays with level-3 `user_id` scope support.
+#[test]
+fn user_id_scoped_mv_startup_wal_replay_respects_persisted_level2_shard_state() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let g = DirGuard(temp_dir("uid_replay_l2"));
+    {
+        let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+        db.query("CREATE ROLE u_alice WRITE API_KEY 'k_u_alice'")
+            .unwrap();
+        db.query("GRANT WRITE ON * TO u_alice").unwrap();
+        db.query("CREATE POLICY p_uid ON spans FOR u_alice USING user_id = 'alice'")
+            .unwrap();
+
+        {
+            let _lvl = ApplyLevelScope::enter(2);
+            db.query_as_role(
+                "CREATE MATERIALIZED VIEW alice_l2_mv ENGINE = AggregatingMergeTree() ORDER BY name AS \
+                 SELECT name, countState() AS c FROM spans GROUP BY name",
+                Some("u_alice"),
+            )
+            .unwrap();
+            db.ingest_spans(vec![mk_span(41, "alice", None, None, None)])
+                .unwrap();
+
+            let live_l2 = db
+                .query_as_role(
+                    "SELECT name, countMerge(c) FROM alice_l2_mv GROUP BY name",
+                    Some("u_alice"),
+                )
+                .unwrap();
+            assert_eq!(
+                live_l2.rows.len(),
+                0,
+                "live level-2 ingest must not populate user_id-only span without core tenant col"
+            );
+        }
+        drop(db);
+    }
+
+    let shard_dir = g.0.join("multi_raft").join("shard_0");
+    std::fs::create_dir_all(&shard_dir).unwrap();
+    std::fs::write(shard_dir.join("apply_level.state"), "active_level=2\n").unwrap();
+    let wm_path = g.0.join("mv_watermark.lsn");
+    let _ = std::fs::remove_file(&wm_path);
+    let _ = std::fs::remove_file(g.0.join("mv_states").join("alice_l2_mv.wal"));
+    let _ = std::fs::remove_file(g.0.join("mv_states").join("alice_l2_mv.bin"));
+
+    {
+        let reopened_l2 = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+        let res_l2 = reopened_l2
+            .query_as_role(
+                "SELECT name, countMerge(c) FROM alice_l2_mv GROUP BY name",
+                Some("u_alice"),
+            )
+            .unwrap();
+        assert_eq!(
+            res_l2.rows.len(),
+            0,
+            "persisted level-2 shard WAL replay must match live level-2 state, got {:?}",
+            res_l2.rows
+        );
+    }
+
+    // Once the shard adopts level 3, startup WAL replay applies level-3 `user_id` scope matching.
+    std::fs::write(shard_dir.join("apply_level.state"), "active_level=3\n").unwrap();
+    assert!(wm_path.exists(), "expected mv_watermark.lsn after l2 reopen");
+    std::fs::remove_file(&wm_path).unwrap();
+    let _ = std::fs::remove_file(g.0.join("mv_states").join("alice_l2_mv.wal"));
+    let _ = std::fs::remove_file(g.0.join("mv_states").join("alice_l2_mv.bin"));
+
+    let reopened_l3 = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    let res_l3 = reopened_l3
+        .query_as_role(
+            "SELECT name, countMerge(c) FROM alice_l2_mv GROUP BY name",
+            Some("u_alice"),
+        )
+        .unwrap();
+    assert_eq!(res_l3.rows.len(), 1, "got {:?}", res_l3.rows);
+    assert_eq!(res_l3.rows[0][1].as_i64(), Some(1));
+}
