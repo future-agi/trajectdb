@@ -28,6 +28,8 @@ mod e2e_merkle_lww_reclaim;
 mod e2e_merkle_pack_rotation_fault;
 #[path = "e2e_mv_wal_midfile_corruption.rs"]
 mod e2e_mv_wal_midfile_corruption;
+#[path = "e2e_mv_plaintext_checkpoint_quarantine.rs"]
+mod e2e_mv_plaintext_checkpoint_quarantine;
 #[path = "e2e_non_finite_float_preservation.rs"]
 mod e2e_non_finite_float_preservation;
 #[path = "e2e_object_store_timed_publisher.rs"]

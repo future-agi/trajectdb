@@ -6272,11 +6272,13 @@ impl MaterializedViewCatalog {
             let mut quarantined_on_open = false;
             let state_path = states_dir.join(format!("{}.bin", loaded.def.name));
             let wal_path = states_dir.join(format!("{}.wal", loaded.def.name));
-            if loaded.def.source_table == MvSourceTable::Spans
-                && !state_path.try_exists()?
+            if matches!(
+                loaded.def.source_table,
+                MvSourceTable::Spans | MvSourceTable::Scores
+            ) && !state_path.try_exists()?
                 && wal_path.try_exists()?
             {
-                // Every writer creates the checkpoint before the log, so a span view log
+                // Every writer creates the checkpoint before the log, so a span/score view log
                 // without one (for example after an interrupted quarantine) lacks earlier
                 // groups and identity history. A view with neither file is simply empty.
                 loaded.mark_state_incomplete();
@@ -6350,9 +6352,26 @@ impl MaterializedViewCatalog {
                             &state_path,
                             &format!("MV '{}' snapshot: {err}", loaded.def.name),
                         );
-                        if loaded.def.source_table == MvSourceTable::Spans {
-                            loaded.mark_state_incomplete();
+                        if wal_path.exists() {
+                            quarantine_corrupt_file(
+                                &wal_path,
+                                &format!(
+                                    "MV '{}' WAL invalidated by corrupt snapshot: {err}",
+                                    loaded.def.name
+                                ),
+                            );
                         }
+                        let def_keep = loaded.def.clone();
+                        loaded = LoadedMv::new(def_keep);
+                        match loaded.def.source_table {
+                            MvSourceTable::Spans | MvSourceTable::Scores => {
+                                loaded.mark_state_incomplete();
+                            }
+                            MvSourceTable::Custom(_) => {
+                                loaded.init_custom_cursor(0, None);
+                            }
+                        }
+                        quarantined_on_open = true;
                     }
                 }
             }
@@ -6381,16 +6400,40 @@ impl MaterializedViewCatalog {
                             &wal_path,
                             &format!("MV '{}' WAL: {err}", loaded.def.name),
                         );
-                        if loaded.def.source_table == MvSourceTable::Spans {
-                            loaded.mark_state_incomplete();
-                            let bytes = loaded.encode_state_with_runs(&[], true);
-                            let disk_bytes = if let Some(kr) = active_kr {
-                                kr.encrypt(&mv_state_aad(&loaded.def.name), &bytes)?
-                            } else {
-                                bytes
-                            };
-                            atomic_write_bytes(&state_path, &disk_bytes)?;
-                            init_mv_wal_file(&wal_path)?;
+                        match loaded.def.source_table {
+                            MvSourceTable::Spans | MvSourceTable::Scores => {
+                                loaded.mark_state_incomplete();
+                                let bytes = loaded.encode_state_with_runs(&[], true);
+                                let disk_bytes = if let Some(kr) = active_kr {
+                                    kr.encrypt(&mv_state_aad(&loaded.def.name), &bytes)?
+                                } else {
+                                    bytes
+                                };
+                                atomic_write_bytes(&state_path, &disk_bytes)?;
+                                init_mv_wal_file(&wal_path)?;
+                            }
+                            MvSourceTable::Custom(_) => {
+                                if state_path.exists() {
+                                    quarantine_corrupt_file(
+                                        &state_path,
+                                        &format!(
+                                            "MV '{}' snapshot invalidated by corrupt WAL: {err}",
+                                            loaded.def.name
+                                        ),
+                                    );
+                                }
+                                let def_keep = loaded.def.clone();
+                                loaded = LoadedMv::new(def_keep);
+                                loaded.init_custom_cursor(0, None);
+                                let bytes = loaded.encode_state_with_runs(&[], true);
+                                let disk_bytes = if let Some(kr) = active_kr {
+                                    kr.encrypt(&mv_state_aad(&loaded.def.name), &bytes)?
+                                } else {
+                                    bytes
+                                };
+                                atomic_write_bytes(&state_path, &disk_bytes)?;
+                                init_mv_wal_file(&wal_path)?;
+                            }
                         }
                     }
                 }
@@ -7728,7 +7771,16 @@ impl MaterializedViewCatalog {
     ) -> Result<usize> {
         let lookup = {
             let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            guard.views[name].seen_store.lookup_keys(keys)
+            let mv = &guard.views[name];
+            if mv.state_corrupt {
+                if populate {
+                    return Err(DbError::InvalidArgument(format!(
+                        "materialized view '{name}' has corrupted or incomplete state and cannot be backfilled in place; rebuild with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE"
+                    )));
+                }
+                return Ok(0);
+            }
+            mv.seen_store.lookup_keys(keys)
         };
         let prefetched_seen = lookup.read(kr).map_err(|(_, err)| err)?;
         let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
