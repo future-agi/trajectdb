@@ -250,3 +250,147 @@ fn alias_shadowing_apply_level_2_preserves_legacy_rules() {
     assert_eq!(pg.rows.len(), 1);
     assert_eq!(pg.rows[0][1].as_i64(), Some(2));
 }
+
+/// Spilled PostgreSQL aggregation must match in-memory evaluation when `HAVING` references a
+/// column shadowed by a SELECT alias (`c * 10 AS c`): input column `c` resolves before the alias.
+#[test]
+fn postgres_spilled_aggregation_having_resolves_input_column_before_shadowing_alias() {
+    let g = DirGuard(temp_dir("pg_spill"));
+    let mut cfg = DbConfig::new(&g.0);
+    cfg.query_spill_threshold_bytes = Some(64);
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE t (term String, c Int64) ENGINE = MergeTree ORDER BY term")
+        .unwrap();
+    db.query("INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 5)")
+        .unwrap();
+
+    let pg_spilled = db
+        .execute_sql_in_database_as_role_with_pg_dialect(
+            "SELECT term, c * 10 AS c FROM t GROUP BY term, c HAVING c > 4 ORDER BY term",
+            None,
+            None,
+            None,
+            "s_pg_spill",
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        pg_spilled.rows.len(),
+        1,
+        "spilled PostgreSQL HAVING c > 4 must check input column c (1 row), got {:?}",
+        pg_spilled.rows
+    );
+    assert_eq!(pg_spilled.rows[0][0], JsonValue::String("d".into()));
+    assert_eq!(pg_spilled.rows[0][1].as_i64(), Some(50));
+
+    let ch_spilled = db
+        .query_as_role_clickhouse_dialect(
+            "SELECT term, c * 10 AS c FROM t GROUP BY term, c HAVING c > 4 ORDER BY term",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        ch_spilled.rows.len(),
+        4,
+        "spilled ClickHouse HAVING c > 4 must evaluate shadowed alias c*10 (4 rows), got {:?}",
+        ch_spilled.rows
+    );
+}
+
+/// ClickHouse dialect (`prefer_column_name_to_alias = 0`): `GROUP BY` resolves shadowing aliases,
+/// compound expressions (`GROUP BY c + 1`), chained aliases (`c * 10 AS c, c + 1 AS d`), and
+/// `GROUP BY` ordinals pointing to chained aliases, and `HAVING` expands shadowed aliases inside
+/// `IN (SELECT ...)` subqueries.
+#[test]
+fn clickhouse_dialect_shadowing_alias_group_by_and_subquery() {
+    let g = DirGuard(temp_dir("ch_gb"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+
+    db.query("CREATE TABLE ev (id Int64, ts DateTime) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(
+        "INSERT INTO ev VALUES (1, '2026-01-01 10:05:00'), (2, '2026-01-01 10:40:00')",
+    )
+    .unwrap();
+    let gb_ts = db
+        .query_as_role_clickhouse_dialect(
+            "SELECT toStartOfHour(ts) AS ts, count() AS cnt FROM ev GROUP BY ts",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        gb_ts.rows.len(),
+        1,
+        "ClickHouse GROUP BY ts must use shadowed alias toStartOfHour(ts) (1 row), got {:?}",
+        gb_ts.rows
+    );
+    assert_eq!(gb_ts.rows[0][1].as_i64(), Some(2));
+
+    db.query("CREATE TABLE nums (id Int64, c Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO nums VALUES (1, 1), (2, 2), (3, 11), (4, 12)")
+        .unwrap();
+
+    // Compound GROUP BY expression referencing shadowed alias `c` (`intDiv(c, 10) AS c`):
+    // `c + 1` groups into {1, 2} (2 rows of count 2) instead of {2, 3, 12, 13} (4 rows).
+    let gb_expr = db
+        .query_as_role_clickhouse_dialect(
+            "SELECT intDiv(c, 10) AS c, count() AS cnt FROM nums GROUP BY c + 1 ORDER BY c",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        gb_expr.rows.len(),
+        2,
+        "ClickHouse GROUP BY c + 1 must substitute shadowed alias intDiv(c, 10), got {:?}",
+        gb_expr.rows
+    );
+    assert_eq!(gb_expr.rows[0][1].as_i64(), Some(2));
+    assert_eq!(gb_expr.rows[1][1].as_i64(), Some(2));
+
+    // Chained alias in GROUP BY by name and by ordinal (`GROUP BY d` and `GROUP BY 2`).
+    let gb_chain = db
+        .query_as_role_clickhouse_dialect(
+            "SELECT intDiv(c, 10) AS c, c + 1 AS d, count() AS cnt FROM nums GROUP BY d ORDER BY d",
+            None,
+        )
+        .unwrap();
+    assert_eq!(gb_chain.rows.len(), 2, "got {:?}", gb_chain.rows);
+    assert_eq!(gb_chain.rows[0][1].as_i64(), Some(1));
+    assert_eq!(gb_chain.rows[0][2].as_i64(), Some(2));
+    assert_eq!(gb_chain.rows[1][1].as_i64(), Some(2));
+    assert_eq!(gb_chain.rows[1][2].as_i64(), Some(2));
+
+    let gb_ord = db
+        .query_as_role_clickhouse_dialect(
+            "SELECT intDiv(c, 10) AS c, c + 1 AS d, count() AS cnt FROM nums GROUP BY 2 ORDER BY d",
+            None,
+        )
+        .unwrap();
+    assert_eq!(gb_ord.rows, gb_chain.rows);
+
+    // HAVING aggregate inside IN (SELECT ...) subquery must also substitute shadowed alias `c`.
+    db.query("CREATE TABLE t (term String, c Int64) ENGINE = MergeTree ORDER BY term")
+        .unwrap();
+    db.query("INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 5)")
+        .unwrap();
+    db.query("CREATE TABLE allowed (v Int64) ENGINE = MergeTree ORDER BY v")
+        .unwrap();
+    db.query("INSERT INTO allowed VALUES (10), (20)").unwrap();
+    let in_sub = db
+        .query_as_role_clickhouse_dialect(
+            "SELECT term, c * 10 AS c FROM t GROUP BY term, c \
+             HAVING max(c) IN (SELECT v FROM allowed) ORDER BY term",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        in_sub.rows.len(),
+        2,
+        "ClickHouse HAVING max(c) IN (SELECT ...) must evaluate shadowed c*10 (2 rows), got {:?}",
+        in_sub.rows
+    );
+    assert_eq!(in_sub.rows[0][0], JsonValue::String("a".into()));
+    assert_eq!(in_sub.rows[1][0], JsonValue::String("b".into()));
+}

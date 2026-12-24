@@ -4327,9 +4327,17 @@ impl IcebergRestCatalog {
         );
         meta_log.push(JsonValue::Object(prev_log_entry));
         updated_meta.insert("metadata-log".into(), JsonValue::Array(meta_log));
+        let max_added_snap_ts = added_snapshots
+            .iter()
+            .map(|&(_, ts, _)| ts)
+            .fold(i64::MIN, i64::max);
         let final_updated_ms =
             if crate::cluster::apply_level::iceberg_monotonic_timestamps_active() {
-                monotonic_last_updated_ms(&updated_meta, now_ms, prev_updated_ms)
+                monotonic_last_updated_ms(
+                    &updated_meta,
+                    now_ms.max(max_added_snap_ts),
+                    prev_updated_ms,
+                )
             } else {
                 now_ms
             };

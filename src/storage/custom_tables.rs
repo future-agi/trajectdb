@@ -35664,8 +35664,13 @@ impl CustomTableStore {
         drop(guard);
         drop(_publish_guard);
         drop(lease);
-        if updated_count > 0 {
-            self.checkpoint_catalog_after_delta()?;
+        if updated_count > 0
+            && let Err(err) = self.checkpoint_catalog_after_delta()
+        {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after update failed ({err}); will retry later",
+                table
+            );
         }
         Ok(updated_count)
     }
@@ -36534,12 +36539,20 @@ impl CustomTableStore {
         let report = lease.rewrite(
             table,
             |state| self.compact_snapshot(table, state, opts, shutdown_cancel),
-            || init_wal_file(&self.wal_path(table)),
+            || {
+                init_wal_file(&self.wal_path(table))?;
+                remove_file_if_exists(&self.snap_path(table))
+            },
         )?;
         // A compaction to empty appends a catalog delta; checkpoint with no lease held.
         drop(_publish_guard);
         drop(lease);
-        self.checkpoint_catalog_after_delta()?;
+        if let Err(err) = self.checkpoint_catalog_after_delta() {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after compaction failed ({err}); will retry later",
+                table
+            );
+        }
         Ok(report)
     }
 

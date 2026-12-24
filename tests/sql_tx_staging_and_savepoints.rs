@@ -334,3 +334,92 @@ fn tx_per_row_savepoints_are_o_delta_without_cloning_overlay() {
         "60 per-row savepoints over 20,000 staged rows must be O(delta), not O(N*S): heavy={heavy_ms:.2}ms (baseline={baseline_ms:.2}ms)"
     );
 }
+
+/// Failed multi-op `mutate_user_table_in` batches inside a transaction must roll back earlier ops
+/// in the same batch atomically and release their reserved staged bytes; `TransactionState` undo
+/// entries also preserve exact overlay key casing for mixed-case tables.
+#[test]
+fn tx_failed_multi_op_mutate_rolls_back_atomically_and_preserves_overlay_case() {
+    use trajectdb::storage::relations::TransactionState;
+
+    // 1. Direct mixed-case overlay key rollback check on TransactionState::stage_insert.
+    let mut tx = TransactionState::new(1);
+    let cols = vec![
+        ColumnDef {
+            name: "id".into(),
+            col_type: "INT".into(),
+            primary_key: true,
+            not_null: true,
+        },
+        ColumnDef {
+            name: "v".into(),
+            col_type: "TEXT".into(),
+            primary_key: false,
+            not_null: true,
+        },
+    ];
+    let ov = trajectdb::storage::relations::StagedTableOverlay::new_created(
+        trajectdb::storage::relations::UserTable::new("MixedCaseTbl".into(), cols),
+    );
+    tx.insert_overlay("MixedCaseTbl".into(), ov);
+    tx.savepoint("sp_case").unwrap();
+    let mut r = BTreeMap::new();
+    r.insert("id".into(), JsonValue::Int(1));
+    r.insert("v".into(), JsonValue::String("a".into()));
+    tx.stage_insert("MixedCaseTbl", None, "MixedCaseTbl", vec![r])
+        .unwrap();
+    assert_eq!(tx.overlays["MixedCaseTbl"].inserted_rows.len(), 1);
+    tx.rollback_to_savepoint("sp_case").unwrap();
+    assert_eq!(
+        tx.overlays["MixedCaseTbl"].inserted_rows.len(),
+        0,
+        "ROLLBACK TO SAVEPOINT must undo inserts on mixed-case overlay keys"
+    );
+
+    // 2. Multi-op `mutate_user_table_in` (DELETE + INSERT with duplicate PK failure) must leave
+    //    both the transaction's overlay and staged-byte accounting completely unchanged.
+    let g = DirGuard(temp_dir("mutate_atom"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    db.create_table(
+        "mt",
+        vec![
+            ColumnDef {
+                name: "id".into(),
+                col_type: "INT".into(),
+                primary_key: true,
+                not_null: true,
+            },
+            ColumnDef {
+                name: "v".into(),
+                col_type: "TEXT".into(),
+                primary_key: false,
+                not_null: true,
+            },
+        ],
+    )
+    .unwrap();
+    db.query("INSERT INTO mt VALUES (1, 'keep1'), (2, 'keep2')")
+        .unwrap();
+
+    db.begin_tx_in("s_mut").unwrap();
+    let err = db.mutate_user_table_in("s_mut", "mt", |tbl| {
+        // Delete row 2 and append two rows that share duplicate PK id = 99 (triggers InsertRows failure).
+        tbl.rows.retain(|r| r.get("id").and_then(|v| v.as_i64()) != Some(2));
+        for _ in 0..2 {
+            let mut nr = BTreeMap::new();
+            nr.insert("id".into(), JsonValue::Int(99));
+            nr.insert("v".into(), JsonValue::String("dup".into()));
+            tbl.rows.push(nr);
+        }
+        Ok(3)
+    });
+    assert!(err.is_err(), "duplicate PK insert in multi-op mutate must fail");
+
+    // Row 2 must still be visible inside the transaction (partial DeleteRows rolled back).
+    let vis = db
+        .query_in_session("SELECT id FROM mt ORDER BY id", None, "s_mut")
+        .unwrap();
+    let ids: Vec<i64> = vis.rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
+    assert_eq!(ids, vec![1, 2]);
+    db.rollback_tx_in("s_mut").unwrap();
+}

@@ -231,3 +231,32 @@ fn sql_lww_span_updates_keep_inmem_fulltext_terms_bounded() {
         span_count
     );
 }
+
+/// Reaching `MAX_INMEM_FULLTEXT_DOCS` (250,000) total slots with fewer than 32,768 tombstones
+/// must reclaim those dead slots on demand via `ensure_capacity_for_insert` / `compact_in_memory`
+/// instead of reporting the index permanently at capacity.
+#[test]
+fn fulltext_250k_slot_boundary_reclaims_sub_threshold_tombstones() {
+    const CAP: usize = 250_000;
+    let mut idx = FullTextIndex::new();
+    // Insert 249,950 live docs + 50 tombstones -> total_slot_count() == 250_000 with only 50
+    // dead slots (far below both 50% and 32,768 automatic compaction thresholds).
+    for i in 1..=(CAP as u64) {
+        let (tid, sid) = make_ids(i);
+        idx.index_document_scoped("t", tid, sid, &["tok"], &[]);
+    }
+    for i in 1..=50u64 {
+        let (tid, sid) = make_ids(i);
+        assert!(idx.remove_document(tid, sid));
+    }
+    assert_eq!(idx.total_slot_count(), CAP);
+    assert_eq!(idx.deleted_doc_count(), 50);
+    assert_eq!(idx.doc_count(), CAP - 50);
+    assert!(idx.is_at_capacity(CAP));
+
+    // Reclaiming the 50 tombstones frees capacity immediately.
+    assert!(idx.ensure_capacity_for_insert(CAP));
+    assert_eq!(idx.deleted_doc_count(), 0);
+    assert_eq!(idx.total_slot_count(), CAP - 50);
+    assert!(!idx.is_at_capacity(CAP));
+}

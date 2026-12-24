@@ -221,6 +221,28 @@ fn iceberg_rest_commit_client_skew_and_monotonic_subsequent_ops() {
         ts4 >= client_future_ms,
         "legacy commit_table_snapshot server timestamp must stay non-decreasing (>= {client_future_ms}), got {ts4}"
     );
+
+    // 5. Staged / non-main branch `add-snapshot` with a further-ahead client timestamp (no
+    //    `snapshot-log` entry written for non-main refs) must still advance `last-updated-ms`.
+    let staged_future_ms = client_future_ms + 120_000;
+    let branch_updates = vec![
+        json::parse(&format!(
+            r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":203,"timestamp-ms":{staged_future_ms},"manifest-list":"file:///tmp/ml203.avro","summary":{{"operation":"append"}}}}}}"#
+        ))
+        .unwrap(),
+        json::parse(
+            r#"{"action":"set-snapshot-ref","ref-name":"dev_branch","type":"branch","snapshot-id":203}"#,
+        )
+        .unwrap(),
+    ];
+    let (st5, resp5) = cat.commit_table_updates("ns", "skewed", &[], &branch_updates);
+    assert_eq!(st5, 200, "{resp5:?}");
+    let meta5 = resp5.get("metadata").unwrap();
+    assert_iceberg_metadata_timestamps_valid(meta5, "non_main_branch_future_snapshot");
+    assert!(
+        meta5.get("last-updated-ms").and_then(|v| v.as_i64()).unwrap() >= staged_future_ms,
+        "non-main branch add-snapshot must advance last-updated-ms >= {staged_future_ms}"
+    );
 }
 
 /// Native local Iceberg export (`append_iceberg_v2_data_local`): simulate a backward server clock

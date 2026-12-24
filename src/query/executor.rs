@@ -12604,6 +12604,9 @@ fn execute_statement_inner_body(
                         .is_ok();
                 if is_priv || owner_ok || (mv.owner_role.is_none() && mv.tenant_scope.is_none() && explicit_grant) {
                     let stats = db.mv_catalog().mv_runtime_stats(&mv.name);
+                    let can_see_raw_counts = caller.is_admin
+                        || mv.owner_role.is_some()
+                        || mv.tenant_scope.is_some();
                     let row_cnt = db
                         .mv_catalog()
                         .query_mv_rows_scoped(
@@ -12612,7 +12615,13 @@ fn execute_statement_inner_body(
                             caller.is_admin,
                         )
                         .map(|r| r.len())
-                        .unwrap_or_else(|_| stats.map_or(0, |s| s.group_count));
+                        .unwrap_or_else(|_| {
+                            if can_see_raw_counts {
+                                stats.map_or(0, |s| s.group_count)
+                            } else {
+                                0
+                            }
+                        });
                     let mut desc = format!(
                         "AggregatingMergeTree FROM {} ({} aggs)",
                         mv.source_table.as_str(),
@@ -12621,10 +12630,14 @@ fn execute_statement_inner_body(
                     if let Some(st) = stats
                         && st.cardinality_overflow_drops > 0
                     {
-                        desc.push_str(&format!(
-                            " [overflow: {} dropped, max_groups={}]",
-                            st.cardinality_overflow_drops, st.max_groups
-                        ));
+                        if can_see_raw_counts {
+                            desc.push_str(&format!(
+                                " [overflow: {} dropped, max_groups={}]",
+                                st.cardinality_overflow_drops, st.max_groups
+                            ));
+                        } else {
+                            desc.push_str(" [overflow: incomplete]");
+                        }
                     }
                     rows.push(vec![
                         JsonValue::String(mv.name.clone()),
@@ -49565,6 +49578,21 @@ fn stmt_has_dialect_alias_shadow(
                 return true;
             }
             if stmt
+                .group_by
+                .iter()
+                .any(|g| !g.contains('.') && ch_scalar_aliases.contains(&g.to_ascii_lowercase()))
+                || stmt.group_by_exprs.iter().any(|ge| {
+                    expr_references_any_bare_col_in(ge, &ch_scalar_aliases)
+                        || matches!(ge, Expr::Ordinal(ord) if *ord >= 1
+                            && stmt.projections.get(*ord - 1).is_some_and(|p| {
+                                matches!(p, SelectItem::Expr { alias: Some(al), .. }
+                                    if ch_scalar_aliases.contains(&al.to_ascii_lowercase()))
+                            }))
+                })
+            {
+                return true;
+            }
+            if stmt
                 .having
                 .as_ref()
                 .is_some_and(|h| expr_references_any_bare_col_in(h, &ch_scalar_aliases))
@@ -49792,6 +49820,14 @@ fn substitute_select_aliases_in_agg_args(
         Expr::NotInList { expr: e, list } => Expr::NotInList {
             expr: Box::new(substitute_select_aliases_in_agg_args(e, alias_map)),
             list: list.clone(),
+        },
+        Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
+            expr: Box::new(substitute_select_aliases_in_agg_args(e, alias_map)),
+            subquery: subquery.clone(),
+        },
+        Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
+            expr: Box::new(substitute_select_aliases_in_agg_args(e, alias_map)),
+            subquery: subquery.clone(),
         },
         Expr::Between {
             expr: e,
@@ -67839,16 +67875,21 @@ fn lookup_group_col(row: &RowMap, col: &str) -> JsonValue {
 
 /// Resolve a `GROUP BY` expression against SELECT projection aliases & 1-based ordinals (`GROUP BY 1, hr, DATE_TRUNC(...)`)!
 fn resolve_group_by_exprs(stmt: &SelectStmt) -> Vec<Expr> {
-    resolve_group_by_exprs_for_dialect(stmt, None, false)
+    resolve_group_by_exprs_for_dialect(stmt, None, false, false)
 }
 
-/// Dialect-aware `GROUP BY` resolution: when `pg_input_first` is `true` (PostgreSQL dialect at
-/// apply level >= 3) and a bare `Expr::Column(name)` matches a source input column, resolve to
-/// the input column before considering a shadowing SELECT alias.
+/// Dialect-aware `GROUP BY` resolution:
+/// - When `pg_input_first` is `true` (PostgreSQL dialect at apply level >= 3) and a bare
+///   `Expr::Column(name)` matches a source input column, resolve to the input column before
+///   considering a shadowing SELECT alias.
+/// - When `ch_alias_first` is `true` (ClickHouse dialect at apply level >= 3), expand bare
+///   aliases, compound `GROUP BY` expressions (e.g. `GROUP BY c + 1`), and `Ordinal` targets
+///   against non-aggregate SELECT aliases using single-pass substitution.
 fn resolve_group_by_exprs_for_dialect(
     stmt: &SelectStmt,
     source_cols: Option<&HashSet<String>>,
     pg_input_first: bool,
+    ch_alias_first: bool,
 ) -> Vec<Expr> {
     let raw_exprs: Vec<Expr> = if !stmt.group_by_exprs.is_empty() {
         stmt.group_by_exprs.clone()
@@ -67869,11 +67910,25 @@ fn resolve_group_by_exprs_for_dialect(
             .collect()
     };
 
+    let ch_aliases = if ch_alias_first {
+        build_clickhouse_select_alias_map(&stmt.projections)
+    } else {
+        HashMap::new()
+    };
+
     raw_exprs
         .into_iter()
         .map(|e| match &e {
             Expr::Ordinal(ord) if *ord >= 1 => {
                 if let Some(SelectItem::Expr { expr, .. }) = stmt.projections.get(*ord - 1) {
+                    if ch_alias_first && *ord > 1 {
+                        let earlier = build_clickhouse_select_alias_map(
+                            &stmt.projections[..(*ord - 1)],
+                        );
+                        if !earlier.is_empty() {
+                            return substitute_select_aliases_once(expr, &earlier);
+                        }
+                    }
                     return expr.clone();
                 }
                 e
@@ -67886,6 +67941,12 @@ fn resolve_group_by_exprs_for_dialect(
                 {
                     return e;
                 }
+                if ch_alias_first
+                    && !name.contains('.')
+                    && let Some(aliased) = ch_aliases.get(&name.to_ascii_lowercase())
+                {
+                    return aliased.clone();
+                }
                 for p in &stmt.projections {
                     if let SelectItem::Expr { expr, alias: Some(al) } = p
                         && al.eq_ignore_ascii_case(name)
@@ -67895,7 +67956,13 @@ fn resolve_group_by_exprs_for_dialect(
                 }
                 e
             }
-            _ => e,
+            _ => {
+                if ch_alias_first && !ch_aliases.is_empty() {
+                    substitute_select_aliases_once(&e, &ch_aliases)
+                } else {
+                    e
+                }
+            }
         })
         .collect()
 }
@@ -67963,7 +68030,8 @@ fn execute_aggregation(
     };
     let stmt = rewritten_stmt_owned.as_ref().unwrap_or(stmt);
 
-    let resolved_gb = resolve_group_by_exprs_for_dialect(stmt, pg_source_cols.as_ref(), is_pg);
+    let resolved_gb =
+        resolve_group_by_exprs_for_dialect(stmt, pg_source_cols.as_ref(), is_pg, is_ch);
     let has_window = stmt_has_window(stmt);
     // Out-of-core hash-partitioned spill-to-disk GROUP BY via `ExternalHashAggregator`:
     // Zero overhead when working set fits under the spill budget (single multiply+compare);
@@ -67978,6 +68046,7 @@ fn execute_aggregation(
         && let Some(spilled_res) = try_execute_spilled_aggregation(
             stmt,
             &resolved_gb,
+            pg_source_cols.as_ref(),
             rows,
             ctx,
             qc,
@@ -68557,6 +68626,7 @@ fn rewrite_general_spill_expr(
     gb_names: &[String],
     proj_aliases: &HashMap<String, Expr>,
     prior_proj_aliases: &HashSet<String>,
+    pg_source_cols: Option<&HashSet<String>>,
     leaves: &mut Vec<GeneralSpillLeaf>,
     allow_alias_ref: bool,
     visiting: &mut HashSet<String>,
@@ -68566,6 +68636,33 @@ fn rewrite_general_spill_expr(
         && prior_proj_aliases.contains(&c.to_ascii_lowercase())
     {
         return None;
+    }
+    if let Some(source_cols) = pg_source_cols {
+        // Under PostgreSQL dialect (apply level >= 3), resolve GROUP BY expressions, GROUP BY
+        // column names, and source input columns before shadowing SELECT aliases in HAVING and
+        // non-bare ORDER BY expressions so spilled execution matches in-memory evaluation.
+        if let Some(gi) = resolved_gb.iter().position(|ge| {
+            ge == expr
+                || matches!(
+                    (ge, expr),
+                    (Expr::Column(a), Expr::Column(b)) if a.eq_ignore_ascii_case(b)
+                )
+        }) {
+            return Some(Expr::Column(format!("__grp_{gi}")));
+        }
+        if let Expr::Column(c) = expr {
+            if let Some(gi) = gb_names.iter().position(|g| g.eq_ignore_ascii_case(c)) {
+                return Some(Expr::Column(format!("__grp_{gi}")));
+            }
+            if !c.contains('.') && source_cols.contains(&c.to_ascii_lowercase()) {
+                let idx = leaves.len();
+                leaves.push(GeneralSpillLeaf::AnyVal {
+                    expr: Expr::Column(c.clone()),
+                    is_last: false,
+                });
+                return Some(Expr::Column(format!("__agg_{idx}")));
+            }
+        }
     }
     if allow_alias_ref && let Expr::Column(c) = expr {
         let cl = c.to_ascii_lowercase();
@@ -68578,6 +68675,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 true,
                 visiting,
@@ -68743,6 +68841,7 @@ fn rewrite_general_spill_expr(
                             gb_names,
                             proj_aliases,
                             prior_proj_aliases,
+                            pg_source_cols,
                             leaves,
                             allow_alias_ref,
                             visiting,
@@ -68762,6 +68861,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68773,6 +68873,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68784,6 +68885,7 @@ fn rewrite_general_spill_expr(
             gb_names,
             proj_aliases,
             prior_proj_aliases,
+            pg_source_cols,
             leaves,
             allow_alias_ref,
             visiting,
@@ -68794,6 +68896,7 @@ fn rewrite_general_spill_expr(
             gb_names,
             proj_aliases,
             prior_proj_aliases,
+            pg_source_cols,
             leaves,
             allow_alias_ref,
             visiting,
@@ -68805,6 +68908,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68821,6 +68925,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68839,6 +68944,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68849,6 +68955,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68859,6 +68966,7 @@ fn rewrite_general_spill_expr(
                 gb_names,
                 proj_aliases,
                 prior_proj_aliases,
+                pg_source_cols,
                 leaves,
                 allow_alias_ref,
                 visiting,
@@ -68877,6 +68985,7 @@ fn rewrite_general_spill_expr(
                     gb_names,
                     proj_aliases,
                     prior_proj_aliases,
+                    pg_source_cols,
                     leaves,
                     allow_alias_ref,
                     visiting,
@@ -68892,6 +69001,7 @@ fn rewrite_general_spill_expr(
                         gb_names,
                         proj_aliases,
                         prior_proj_aliases,
+                        pg_source_cols,
                         leaves,
                         allow_alias_ref,
                         visiting,
@@ -68902,6 +69012,7 @@ fn rewrite_general_spill_expr(
                         gb_names,
                         proj_aliases,
                         prior_proj_aliases,
+                        pg_source_cols,
                         leaves,
                         allow_alias_ref,
                         visiting,
@@ -68915,6 +69026,7 @@ fn rewrite_general_spill_expr(
                     gb_names,
                     proj_aliases,
                     prior_proj_aliases,
+                    pg_source_cols,
                     leaves,
                     allow_alias_ref,
                     visiting,
@@ -68931,9 +69043,11 @@ fn rewrite_general_spill_expr(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_execute_spilled_aggregation(
     stmt: &SelectStmt,
     resolved_gb: &[Expr],
+    pg_source_cols: Option<&HashSet<String>>,
     rows: &[RowMap],
     ctx: &EvalContext,
     qctx: &QueryExecutionContext,
@@ -68978,6 +69092,7 @@ fn try_execute_spilled_aggregation(
                     &stmt.group_by,
                     &proj_aliases,
                     &prior_proj_aliases,
+                    pg_source_cols,
                     &mut leaves,
                     false,
                     &mut visiting,
@@ -69003,6 +69118,7 @@ fn try_execute_spilled_aggregation(
                 &stmt.group_by,
                 &proj_aliases,
                 &prior_proj_aliases,
+                pg_source_cols,
                 &mut leaves,
                 true,
                 &mut visiting,
@@ -69035,6 +69151,7 @@ fn try_execute_spilled_aggregation(
             &stmt.group_by,
             &proj_aliases,
             &prior_proj_aliases,
+            pg_source_cols,
             &mut leaves,
             true,
             &mut visiting,
@@ -126504,6 +126621,9 @@ fn materialize_system_table(
                     let ddl = build_show_create_ddl(db, ShowCreateKind::View, &mv.name, caller)
                         .unwrap_or_default();
                     let mv_stats = db.mv_catalog().mv_runtime_stats(&mv.name);
+                    let can_see_raw_counts = caller.is_admin
+                        || mv.owner_role.is_some()
+                        || mv.tenant_scope.is_some();
                     let row_cnt = db
                         .mv_catalog()
                         .query_mv_rows_scoped(
@@ -126512,14 +126632,24 @@ fn materialize_system_table(
                             caller.is_admin,
                         )
                         .map(|v| v.len())
-                        .unwrap_or_else(|_| mv_stats.map_or(0, |s| s.group_count));
+                        .unwrap_or_else(|_| {
+                            if can_see_raw_counts {
+                                mv_stats.map_or(0, |s| s.group_count)
+                            } else {
+                                0
+                            }
+                        });
                     let comment = mv_stats
                         .filter(|s| s.cardinality_overflow_drops > 0)
                         .map(|s| {
-                            format!(
-                                "overflow: {} groups dropped, max_groups={}",
-                                s.cardinality_overflow_drops, s.max_groups
-                            )
+                            if can_see_raw_counts {
+                                format!(
+                                    "overflow: {} groups dropped, max_groups={}",
+                                    s.cardinality_overflow_drops, s.max_groups
+                                )
+                            } else {
+                                "overflow: incomplete".to_string()
+                            }
                         })
                         .unwrap_or_default();
                     let mut r = BTreeMap::new();

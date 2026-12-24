@@ -4989,6 +4989,7 @@ impl LoadedMv {
         }
 
         let pricing_hash = incoming_input_hash;
+        let overflow_before = self.cardinality_overflow_drops;
         if let Some((canon_key, contribs)) = self.ingest_row_returning_key(accessor, canonical_mode) {
             touched_groups.insert(canon_key.clone());
             if let Some(key_bytes) = lww_key_bytes {
@@ -5006,7 +5007,8 @@ impl LoadedMv {
             }
             true
         } else if retracted_prior
-            || (where_reads_cost
+            || (self.cardinality_overflow_drops == overflow_before
+                && where_reads_cost
                 && matches!(
                     span.cost_provenance,
                     crate::model::span::CostProvenance::AutoEstimated

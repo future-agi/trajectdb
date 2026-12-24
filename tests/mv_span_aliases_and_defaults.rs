@@ -227,4 +227,34 @@ fn span_mv_apply_level_2_preserves_legacy_lookup() {
         .unwrap();
     assert_eq!(res.rows.len(), 1);
     assert_eq!(res.rows[0][0], JsonValue::Null);
+
+    // At apply level 2, an MV created over alias `id` stores NULL for `id`; transparent MV rewrite
+    // must NOT alias `span_id` <-> `id` at level 2 and serve NULL rows from that MV.
+    db.query(
+        "CREATE MATERIALIZED VIEW id_l2_mv ENGINE = AggregatingMergeTree() ORDER BY id AS \
+         SELECT id, countState() AS c FROM spans GROUP BY id",
+    )
+    .unwrap();
+    {
+        let _lvl = ApplyLevelScope::enter(2);
+        post_spans_http(
+            &db,
+            r#"{"trace_id":"3102030405060708090a0b0c0d0e0f10","span_id":"0000000000000032","name":"s2"}"#,
+        );
+        let mv_raw = db
+            .query("SELECT id, countMerge(c) FROM id_l2_mv GROUP BY id")
+            .unwrap();
+        assert_eq!(mv_raw.rows.len(), 1);
+        assert_eq!(mv_raw.rows[0][0], JsonValue::Null);
+
+        let direct = db
+            .query("SELECT span_id, count() FROM spans WHERE name = 's2' GROUP BY span_id")
+            .unwrap();
+        assert_eq!(direct.rows.len(), 1);
+        assert_eq!(
+            direct.rows[0][0],
+            JsonValue::String("0000000000000032".into()),
+            "level-2 query on span_id must not rewrite onto NULL level-2 id_l2_mv"
+        );
+    }
 }

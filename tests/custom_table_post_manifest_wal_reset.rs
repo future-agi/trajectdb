@@ -3,17 +3,24 @@
 //! never rolls back `next_seq` below `flushed_through_seq`, so acknowledged follow-up `INSERT`s
 //! keep winning under `FINAL` and survive reopen without a flush.
 
+#[cfg(unix)]
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use trajectdb::cluster::multi_raft::{
     MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardGroupStatus,
 };
+#[cfg(unix)]
 use trajectdb::cluster::raft::RaftRole;
 use trajectdb::engine::{DbConfig, TrajectDb};
 
@@ -261,6 +268,7 @@ fn delete_where_and_optimize_failed_wal_reset_preserve_followup_inserts() {
     );
 }
 
+#[cfg(unix)]
 fn peer_map_for(nodes: &[Arc<MultiRaftClusterNode>], self_id: u64) -> HashMap<u64, String> {
     nodes
         .iter()
@@ -269,6 +277,7 @@ fn peer_map_for(nodes: &[Arc<MultiRaftClusterNode>], self_id: u64) -> HashMap<u6
         .collect()
 }
 
+#[cfg(unix)]
 fn wait_for_shard_leader(
     nodes: &[Arc<MultiRaftClusterNode>],
     shard_id: u32,

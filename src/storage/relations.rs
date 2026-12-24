@@ -2701,12 +2701,20 @@ impl StagedTableOverlay {
         rows: Vec<BTreeMap<String, JsonValue>>,
         check_cancel: impl FnMut() -> Result<()>,
     ) -> Result<Vec<TxInsertEntry>> {
-        self.stage_insert_cancellable_with_undo(committed, table_name, rows, check_cancel, false)
-            .map(|(entries, _)| entries)
+        self.stage_insert_cancellable_with_undo(
+            table_name,
+            committed,
+            table_name,
+            rows,
+            check_cancel,
+            false,
+        )
+        .map(|(entries, _)| entries)
     }
 
     pub(crate) fn stage_insert_cancellable_with_undo(
         &mut self,
+        table: &str,
         committed: Option<&LiveUserTable>,
         table_name: &str,
         rows: Vec<BTreeMap<String, JsonValue>>,
@@ -2849,7 +2857,7 @@ impl StagedTableOverlay {
         let end_local_id = self.next_local_id;
         self.next_rowid = Some(next_rowid);
         let undo = record_undo.then(|| TxOverlayUndo::Insert {
-            table: table_name.to_ascii_lowercase(),
+            table: table.to_string(),
             start_local_id,
             end_local_id,
             prev_next_rowid,
@@ -3264,8 +3272,10 @@ pub struct TransactionState {
     pub staged_builtin_writes: Vec<StagedBuiltinWrite>,
     /// Cumulative estimated staged bytes in this transaction (bounded per-tx and process-wide).
     pub staged_bytes: usize,
-    /// Undo log populated only while `savepoints` is non-empty.
+    /// Undo log populated only while `savepoints` is non-empty or an internal batch checkpoint is active.
     undo_log: Vec<TxOverlayUndo>,
+    /// Nesting depth of internal statement-atomicity checkpoints (does not count against user savepoints).
+    internal_undo_depth: usize,
     /// Stack of `(savepoint_name, delta_len, undo_log_len, staged_builtin_writes_len, staged_bytes)`.
     pub savepoints: Vec<TxSavepointEntry>,
 }
@@ -3291,6 +3301,7 @@ impl TransactionState {
             staged_builtin_writes: Vec::new(),
             staged_bytes: 0,
             undo_log: Vec::new(),
+            internal_undo_depth: 0,
             savepoints: Vec::new(),
         }
     }
@@ -3302,7 +3313,46 @@ impl TransactionState {
 
     #[inline]
     fn recording_undo(&self) -> bool {
-        !self.savepoints.is_empty()
+        !self.savepoints.is_empty() || self.internal_undo_depth > 0
+    }
+
+    /// Begin an internal undo checkpoint for multi-op statement atomicity without counting against
+    /// the user `SAVEPOINT` nesting limit.
+    pub(crate) fn begin_internal_checkpoint(&mut self) -> (usize, usize, usize, usize) {
+        self.internal_undo_depth += 1;
+        (
+            self.deltas.len(),
+            self.undo_log.len(),
+            self.staged_builtin_writes.len(),
+            self.staged_bytes,
+        )
+    }
+
+    /// Commit an internal undo checkpoint, discarding the undo log when no savepoints remain.
+    pub(crate) fn commit_internal_checkpoint(&mut self) {
+        self.internal_undo_depth = self.internal_undo_depth.saturating_sub(1);
+        if !self.recording_undo() {
+            self.undo_log.clear();
+        }
+    }
+
+    /// Roll back all overlay mutations, deltas, built-in writes, and reserved staged bytes made
+    /// since `mark` and end the internal undo checkpoint.
+    pub(crate) fn rollback_internal_checkpoint(&mut self, mark: (usize, usize, usize, usize)) {
+        let (delta_len, undo_len, builtin_len, saved_staged_bytes) = mark;
+        while self.undo_log.len() > undo_len {
+            if let Some(undo) = self.undo_log.pop() {
+                self.apply_undo(undo);
+            }
+        }
+        self.deltas.truncate(delta_len);
+        self.staged_builtin_writes.truncate(builtin_len);
+        let delta_bytes = self.staged_bytes.saturating_sub(saved_staged_bytes);
+        self.release_staged_bytes(delta_bytes);
+        self.internal_undo_depth = self.internal_undo_depth.saturating_sub(1);
+        if !self.recording_undo() {
+            self.undo_log.clear();
+        }
     }
 
     fn ensure_overlay_mut(&mut self, table: &str) -> &mut StagedTableOverlay {
@@ -3352,6 +3402,7 @@ impl TransactionState {
         let res = self
             .ensure_overlay_mut(table)
             .stage_insert_cancellable_with_undo(
+                table,
                 committed,
                 table_name,
                 rows,
@@ -3508,7 +3559,7 @@ impl TransactionState {
         let target = name.to_ascii_lowercase();
         if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _, _, _)| n == &target) {
             self.savepoints.truncate(pos);
-            if self.savepoints.is_empty() {
+            if !self.recording_undo() {
                 self.undo_log.clear();
             }
             Ok(())

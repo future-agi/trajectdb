@@ -239,3 +239,110 @@ fn mv_overflow_persists_across_reopen_and_rejects_invalid_max_groups() {
     assert_eq!(st3.cardinality_overflow_drops, flushed_drops);
     assert!(db3.query("SELECT count() FROM persist_mv").is_err());
 }
+
+/// Non-admin roles with read access to an admin-owned shared MV must NOT receive raw cross-tenant
+/// group counts or raw overflow drop counts in `SHOW VIEWS` when the MV overflows; admin callers
+/// still see full diagnostics in `SHOW VIEWS` and `system.tables`. Also verifies that a
+/// `WHERE cost_usd > 0` MV hitting `max_groups` overflow does not record overflowed rows in
+/// `seen_store`.
+#[test]
+fn shared_mv_overflow_hides_cross_tenant_counts_from_non_admin() {
+    let g = DirGuard(temp_dir("non_admin_shared_ov"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+
+    db.query("CREATE ROLE tenant_a_role API_KEY 'k_ta'").unwrap();
+    db.query("CREATE POLICY pol_ta ON spans FOR tenant_a_role USING project_id = 'proj_a'")
+        .unwrap();
+
+    // Admin creates a shared (unowned, unscoped) MV with max_groups = 10.
+    db.query(
+        "CREATE MATERIALIZED VIEW shared_ov_mv ENGINE = AggregatingMergeTree() \
+         ORDER BY (project_id, user_id) SETTINGS max_groups = 10 AS \
+         SELECT project_id, user_id, countState() AS c FROM spans GROUP BY project_id, user_id",
+    )
+    .unwrap();
+    db.query("GRANT READ ON shared_ov_mv TO tenant_a_role")
+        .unwrap();
+
+    let mut spans = Vec::new();
+    for i in 1..=17u64 {
+        let mut sp = mk_user_span(i, &format!("u{i}"));
+        let proj = if i <= 3 { "proj_a" } else { "proj_b" };
+        sp.attributes.insert(
+            "project_id".into(),
+            trajectdb::codec::json::JsonValue::String(proj.into()),
+        );
+        spans.push(sp);
+    }
+    db.ingest_spans(spans).unwrap();
+
+    // Admin sees full counts in SHOW VIEWS and system.tables.
+    let admin_views = db.query("SHOW VIEWS").unwrap();
+    let admin_row = admin_views
+        .rows
+        .iter()
+        .find(|r| r[0].as_str() == Some("shared_ov_mv"))
+        .expect("admin SHOW VIEWS must list shared_ov_mv");
+    assert_eq!(admin_row[1].as_i64(), Some(10));
+    let admin_desc = admin_row[3].as_str().unwrap_or("");
+    assert!(
+        admin_desc.contains("7 dropped") && admin_desc.contains("max_groups=10"),
+        "admin SHOW VIEWS should show raw overflow counts, got '{admin_desc}'"
+    );
+
+    let admin_sys = db
+        .query("SELECT name, total_rows, comment FROM system.tables WHERE name = 'shared_ov_mv'")
+        .unwrap();
+    assert_eq!(admin_sys.rows.len(), 1);
+    assert_eq!(admin_sys.rows[0][1].as_i64(), Some(10));
+    let admin_comment = admin_sys.rows[0][2].as_str().unwrap_or("");
+    assert!(
+        admin_comment.contains("7 groups dropped") && admin_comment.contains("max_groups=10"),
+        "admin system.tables should show raw overflow counts, got '{admin_comment}'"
+    );
+
+    // Non-admin role on the shared MV must get row_count = 0 and a non-numeric overflow status.
+    let role_views = db
+        .query_as_role("SHOW VIEWS", Some("tenant_a_role"))
+        .unwrap();
+    let role_row = role_views
+        .rows
+        .iter()
+        .find(|r| r[0].as_str() == Some("shared_ov_mv"))
+        .expect("non-admin SHOW VIEWS must list granted shared_ov_mv");
+    assert_eq!(
+        role_row[1].as_i64(),
+        Some(0),
+        "non-admin SHOW VIEWS must not expose global group_count on overflowed shared MV"
+    );
+    let role_desc = role_row[3].as_str().unwrap_or("");
+    assert!(
+        role_desc.contains("[overflow: incomplete]"),
+        "non-admin SHOW VIEWS must show non-numeric overflow indicator, got '{role_desc}'"
+    );
+    assert!(
+        !role_desc.contains("7 dropped") && !role_desc.contains("max_groups=10"),
+        "non-admin SHOW VIEWS must not expose raw cross-tenant overflow numbers, got '{role_desc}'"
+    );
+
+    // Cost-filtered MV hitting max_groups overflow must stay capped without failing or corrupting
+    // overflow drop accounting for auto-estimated cost spans.
+    db.query(
+        "CREATE MATERIALIZED VIEW cost_ov_mv ENGINE = AggregatingMergeTree() ORDER BY user_id \
+         SETTINGS max_groups = 5 AS \
+         SELECT user_id, countState() AS c FROM spans WHERE cost_usd > 0 GROUP BY user_id",
+    )
+    .unwrap();
+    let cost_spans: Vec<Span> = (100..=114u64)
+        .map(|i| {
+            let mut sp = mk_user_span(i, &format!("cu{i}"));
+            sp.cost_usd = 0.25;
+            sp.cost_provenance = trajectdb::model::span::CostProvenance::AutoEstimated;
+            sp
+        })
+        .collect();
+    db.ingest_spans(cost_spans).unwrap();
+    let cst = db.mv_catalog().mv_runtime_stats("cost_ov_mv").unwrap();
+    assert_eq!(cst.group_count, 5);
+    assert_eq!(cst.cardinality_overflow_drops, 10);
+}

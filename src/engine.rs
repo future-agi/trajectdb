@@ -1162,8 +1162,13 @@ impl AsyncIndexer {
             (true, true)
         } else {
             indexes
-                .read()
-                .map(|g| {
+                .write()
+                .map(|mut g| {
+                    if g.fulltext.total_slot_count() >= MAX_INMEM_FULLTEXT_DOCS
+                        && g.fulltext.deleted_doc_count() > 0
+                    {
+                        g.fulltext.compact_in_memory();
+                    }
                     (
                         g.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                         g.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
@@ -1215,6 +1220,11 @@ impl AsyncIndexer {
                                     apply_remove_index_ids(&mut idx, &ids);
                                 }
                                 if !disable_inmem {
+                                    if idx.fulltext.total_slot_count() >= MAX_INMEM_FULLTEXT_DOCS
+                                        && idx.fulltext.deleted_doc_count() > 0
+                                    {
+                                        idx.fulltext.compact_in_memory();
+                                    }
                                     ft_flag.store(
                                         idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                                         Ordering::Relaxed,
@@ -1235,14 +1245,21 @@ impl AsyncIndexer {
                         IndexMsg::Remove(ids) => {
                             if let Ok(mut idx) = indexes.write() {
                                 apply_remove_index_ids(&mut idx, &ids);
-                                ft_flag.store(
-                                    idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
-                                    Ordering::Relaxed,
-                                );
-                                vec_flag.store(
-                                    idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
-                                    Ordering::Relaxed,
-                                );
+                                if !disable_inmem {
+                                    if idx.fulltext.total_slot_count() >= MAX_INMEM_FULLTEXT_DOCS
+                                        && idx.fulltext.deleted_doc_count() > 0
+                                    {
+                                        idx.fulltext.compact_in_memory();
+                                    }
+                                    ft_flag.store(
+                                        idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
+                                        Ordering::Relaxed,
+                                    );
+                                    vec_flag.store(
+                                        idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                                        Ordering::Relaxed,
+                                    );
+                                }
                             }
                         }
                         IndexMsg::Sync(w) => {
@@ -27959,19 +27976,31 @@ impl TrajectDb {
                     added_bytes = added_bytes
                         .saturating_add(crate::storage::relations::estimate_row_bytes(&u.row));
                 }
-                if added_bytes > 0 {
-                    tx.reserve_staged_bytes(added_bytes)?;
+                added_bytes = added_bytes.saturating_add(
+                    tx_deletes
+                        .len()
+                        .saturating_mul(std::mem::size_of::<TxDeleteEntry>() + 32),
+                );
+                let batch_ckpt = tx.begin_internal_checkpoint();
+                if added_bytes > 0
+                    && let Err(e) = tx.reserve_staged_bytes(added_bytes)
+                {
+                    tx.rollback_internal_checkpoint(batch_ckpt);
+                    return Err(e);
                 }
                 let mut tx_deletes_opt = Some(tx_deletes);
                 let mut tx_updates_opt = Some(tx_updates);
                 for op in ops {
                     match op {
                         UserTableDeltaOp::AlterAddColumn { table, column } => {
-                            let _ = tx.stage_alter_add_column(
+                            if let Err(e) = tx.stage_alter_add_column(
                                 &key,
                                 committed.map(|c| c.table.columns.as_slice()),
                                 column.clone(),
-                            )?;
+                            ) {
+                                tx.rollback_internal_checkpoint(batch_ckpt);
+                                return Err(e);
+                            }
                             tx.deltas.push(TxDelta::AlterAddColumn { table, column });
                         }
                         UserTableDeltaOp::TruncateTable { table } => {
@@ -28004,7 +28033,7 @@ impl TrajectDb {
                             let staged = match tx.stage_insert(&key, committed, name, rows) {
                                 Ok(s) => s,
                                 Err(e) => {
-                                    tx.release_staged_bytes(added_bytes);
+                                    tx.rollback_internal_checkpoint(batch_ckpt);
                                     return Err(e);
                                 }
                             };
@@ -28016,6 +28045,7 @@ impl TrajectDb {
                         _ => {}
                     }
                 }
+                tx.commit_internal_checkpoint();
             } else {
                 let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
                 if let Some(step) = raft_step
@@ -40256,6 +40286,11 @@ impl TrajectDb {
                 && let Ok(mut idx) = db.indexes.write()
             {
                 apply_remove_index_ids(&mut idx, &superseded_ids);
+                if idx.fulltext.total_slot_count() >= MAX_INMEM_FULLTEXT_DOCS
+                    && idx.fulltext.deleted_doc_count() > 0
+                {
+                    idx.fulltext.compact_in_memory();
+                }
                 db.indexer.fulltext_full.store(
                     idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                     Ordering::Relaxed,
@@ -40854,6 +40889,11 @@ impl TrajectDb {
                         need_indexer_sync = true;
                     } else if let Ok(mut idx) = db.indexes.write() {
                         apply_remove_index_ids(&mut idx, &tomb_ids);
+                        if idx.fulltext.total_slot_count() >= MAX_INMEM_FULLTEXT_DOCS
+                            && idx.fulltext.deleted_doc_count() > 0
+                        {
+                            idx.fulltext.compact_in_memory();
+                        }
                         db.indexer.fulltext_full.store(
                             idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                             Ordering::Relaxed,
@@ -47503,6 +47543,11 @@ fn prune_secondary_indexes_for_erasure(
                                 .insert((*trace_id, sid), tags);
                         }
                     }
+                }
+                if idx.fulltext.total_slot_count() >= MAX_INMEM_FULLTEXT_DOCS
+                    && idx.fulltext.deleted_doc_count() > 0
+                {
+                    idx.fulltext.compact_in_memory();
                 }
                 db.indexer.fulltext_full.store(
                     idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
@@ -76449,5 +76494,107 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_follower);
+    }
+
+    #[test]
+    fn async_indexer_compacts_sub_threshold_tombstones_before_latching_fulltext_full() {
+        let mut fulltext = FullTextIndex::new();
+        // Fill exactly MAX_INMEM_FULLTEXT_DOCS slots with 100 tombstones (< 32,768 threshold).
+        for i in 1..=(MAX_INMEM_FULLTEXT_DOCS as u64) {
+            let mut tb = [0u8; 16];
+            tb[8..16].copy_from_slice(&i.to_be_bytes());
+            let sb = i.to_be_bytes();
+            fulltext.index_document_scoped("t", TraceId(tb), SpanId(sb), &["seed"], &[]);
+        }
+        for i in 1..=100u64 {
+            let mut tb = [0u8; 16];
+            tb[8..16].copy_from_slice(&i.to_be_bytes());
+            let sb = i.to_be_bytes();
+            assert!(fulltext.remove_document(TraceId(tb), SpanId(sb)));
+        }
+        assert_eq!(fulltext.total_slot_count(), MAX_INMEM_FULLTEXT_DOCS);
+        assert_eq!(fulltext.deleted_doc_count(), 100);
+
+        let sec = SecondaryIndexes {
+            fulltext,
+            fulltext_complete: true,
+            vector: HnswIndex::new(64, DistanceMetric::Cosine),
+            vector_partitions: BTreeMap::new(),
+            vector_partition_dims: HashMap::new(),
+            multimodal_vector_tenants: HashMap::new(),
+            skipped_explicit_dims: HashSet::new(),
+            linked_vector_ids: HashSet::new(),
+            compression_profile: crate::codec::compress::CompressionProfile::Balanced,
+            remote_ivf_dim: None,
+            remote_excluded_ids: HashSet::new(),
+            remote_excluded_traces: HashSet::new(),
+            ivf_vector: None,
+            ivf_covered_segments: HashSet::new(),
+            sketches_current: true,
+            multimodal_synth_ids_current: true,
+            ivf_delta: HashSet::new(),
+            ivf_delta_tenants: HashMap::new(),
+            ivf_delta_overflowed: false,
+            ivf_delta_dirty: false,
+            dirty: false,
+            has_unpersisted_erasure: false,
+        };
+
+        let shared = Arc::new(RwLock::new(sec));
+        let indexer = AsyncIndexer::spawn(shared.clone(), false);
+        assert!(
+            !indexer.fulltext_full.load(Ordering::Relaxed),
+            "AsyncIndexer::spawn must compact sub-threshold tombstones instead of latching fulltext_full=true"
+        );
+        {
+            let g = shared.read().unwrap();
+            assert_eq!(g.fulltext.deleted_doc_count(), 0);
+            assert_eq!(g.fulltext.total_slot_count(), MAX_INMEM_FULLTEXT_DOCS - 100);
+        }
+
+        // Now push 100 live items and remove 40 via AsyncIndexer so total_slot_count() hits
+        // MAX_INMEM_FULLTEXT_DOCS again with only 40 tombstones (< 32,768).
+        let mut batch = Vec::with_capacity(100);
+        for k in 0..100u64 {
+            let id = (MAX_INMEM_FULLTEXT_DOCS as u64) + 1 + k;
+            let mut tb = [0u8; 16];
+            tb[8..16].copy_from_slice(&id.to_be_bytes());
+            let sb = id.to_be_bytes();
+            batch.push(IndexWorkItem {
+                tenant_scope: "t".into(),
+                trace_id: TraceId(tb),
+                span_id: SpanId(sb),
+                lww_key: None,
+                lww_version: 0,
+                chunks: vec!["freshbatch".into()],
+                json_paths: Vec::new(),
+                embedding: None,
+                ivf_tenant_tags: ivf_delta::DeltaTenantHashes::default(),
+                sketch_input: None,
+                append_mode: false,
+                ft_truncated: false,
+            });
+        }
+        let remove_ids: Vec<(TraceId, SpanId)> = (101..=140u64)
+            .map(|i| {
+                let mut tb = [0u8; 16];
+                tb[8..16].copy_from_slice(&i.to_be_bytes());
+                (TraceId(tb), SpanId(i.to_be_bytes()))
+            })
+            .collect();
+        indexer.enqueue(batch);
+        indexer.enqueue_remove(remove_ids);
+        indexer.sync_barrier();
+
+        assert!(
+            !indexer.fulltext_full.load(Ordering::Relaxed),
+            "AsyncIndexer must compact sub-threshold tombstones after batch+remove before setting fulltext_full"
+        );
+        {
+            let g = shared.read().unwrap();
+            assert_eq!(g.fulltext.deleted_doc_count(), 0);
+            assert_eq!(g.fulltext.doc_count(), MAX_INMEM_FULLTEXT_DOCS - 40);
+            assert!(!g.fulltext.search("freshbatch", 10).is_empty());
+        }
     }
 }
