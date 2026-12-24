@@ -2366,12 +2366,30 @@ impl Default for CompactionEdgeIndex {
     }
 }
 
+/// Canonical map key for compaction index entries: 128-bit hex/UUID trace IDs normalize to
+/// lowercase 32-hex so dashed, uppercase, and plain-hex spellings share one ownership, duplicate,
+/// cycle, and lookup entry while stored `CompactionEdge` records keep their original strings.
+pub(super) fn canonical_compaction_trace_key(trace_id: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = trace_id.trim();
+    if let Ok(tid) = crate::model::ids::TraceId::from_hex(trimmed) {
+        let hex = tid.to_hex();
+        if hex == trimmed {
+            std::borrow::Cow::Borrowed(trimmed)
+        } else {
+            std::borrow::Cow::Owned(hex)
+        }
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
+}
+
 impl CompactionEdgeIndex {
     fn intern_trace_id(&self, trace_id: &str) -> Arc<str> {
-        if let Some((existing, _)) = self.trace_owner_tenant.get_key_value(trace_id) {
+        let canon = canonical_compaction_trace_key(trace_id);
+        if let Some((existing, _)) = self.trace_owner_tenant.get_key_value(canon.as_ref()) {
             Arc::clone(existing)
         } else {
-            Arc::<str>::from(trace_id)
+            Arc::<str>::from(canon.as_ref())
         }
     }
 
@@ -2390,7 +2408,7 @@ impl CompactionEdgeIndex {
             .saturating_add(edge.compacted_turn_hashes.len().saturating_mul(176));
         if is_new_trace {
             edge_bytes
-                .saturating_add(edge.trace_id.len())
+                .saturating_add(canonical_compaction_trace_key(edge.trace_id.as_str()).len())
                 .saturating_add(edge.tenant_id.len())
                 .saturating_add(512)
         } else {
@@ -2501,9 +2519,10 @@ impl CompactionEdgeIndex {
             return Ok((existing.clone(), false));
         }
 
-        // Strict fail-closed tenant ownership check per trace.
-        let is_new_trace = !self.trace_owner_tenant.contains_key(edge.trace_id.as_str());
-        if let Some(owner) = self.trace_owner_tenant.get(edge.trace_id.as_str())
+        // Strict fail-closed tenant ownership check per canonical trace ID.
+        let canon_trace = canonical_compaction_trace_key(edge.trace_id.as_str()).into_owned();
+        let is_new_trace = !self.trace_owner_tenant.contains_key(canon_trace.as_str());
+        if let Some(owner) = self.trace_owner_tenant.get(canon_trace.as_str())
             && owner.as_ref() != edge.tenant_id.as_str()
         {
             return Err(DbError::PermissionDenied(format!(
@@ -2529,7 +2548,7 @@ impl CompactionEdgeIndex {
                     .into(),
             ));
         }
-        let trace_compacted = self.compacted_by_edge.get(edge.trace_id.as_str());
+        let trace_compacted = self.compacted_by_edge.get(canon_trace.as_str());
         let mut seen_turns: HashSet<[u8; 32]> =
             HashSet::with_capacity(edge.compacted_turn_hashes.len());
         for &th in &edge.compacted_turn_hashes {
@@ -2569,7 +2588,7 @@ impl CompactionEdgeIndex {
             ));
         }
 
-        let trace_summaries = self.by_trace_summary.get(edge.trace_id.as_str());
+        let trace_summaries = self.by_trace_summary.get(canon_trace.as_str());
         if trace_summaries.is_some_and(|m| m.contains_key(&edge.summary_node_hash)) {
             return Err(DbError::InvalidArgument(format!(
                 "duplicate summary_node_hash {} in trace '{}'",
@@ -2578,7 +2597,7 @@ impl CompactionEdgeIndex {
             )));
         }
 
-        let existing_ids = self.by_trace.get(edge.trace_id.as_str());
+        let existing_ids = self.by_trace.get(canon_trace.as_str());
         let existing_count = existing_ids.map_or(0, Vec::len);
         if existing_count >= MAX_COMPACTION_CHAIN_DEPTH {
             return Err(DbError::InvalidArgument(format!(
@@ -2600,7 +2619,7 @@ impl CompactionEdgeIndex {
         }
 
         // Fast-path chronological DAG validation vs full iterative Kahn cycle & depth verification.
-        let referenced = self.by_trace_referenced.get(edge.trace_id.as_str());
+        let referenced = self.by_trace_referenced.get(canon_trace.as_str());
         let summary_unreferenced =
             referenced.is_none_or(|set| !set.contains(&edge.summary_node_hash));
         let post_unreferenced = match edge.post_compaction_first_hash {
@@ -2613,7 +2632,7 @@ impl CompactionEdgeIndex {
 
         let computed_depth = if summary_unreferenced && post_unreferenced {
             let mut max_child_depth = 0usize;
-            if let Some(depths) = self.summary_depth.get(edge.trace_id.as_str()) {
+            if let Some(depths) = self.summary_depth.get(canon_trace.as_str()) {
                 if let Some(&d) = depths.get(&edge.pre_compaction_head) {
                     max_child_depth = max_child_depth.max(d);
                 }
@@ -2834,8 +2853,9 @@ impl CompactionEdgeIndex {
                 "trace head hash must not be zero".into(),
             ));
         }
-        let is_new_trace = !self.trace_owner_tenant.contains_key(trace_id);
-        if let Some(owner) = self.trace_owner_tenant.get(trace_id)
+        let canon_trace = canonical_compaction_trace_key(trace_id).into_owned();
+        let is_new_trace = !self.trace_owner_tenant.contains_key(canon_trace.as_str());
+        if let Some(owner) = self.trace_owner_tenant.get(canon_trace.as_str())
             && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
@@ -2843,7 +2863,7 @@ impl CompactionEdgeIndex {
             )));
         }
         let delta_mem = if is_new_trace {
-            trace_id.len().saturating_add(tenant_id.len()).saturating_add(512)
+            canon_trace.len().saturating_add(tenant_id.len()).saturating_add(512)
         } else {
             0
         };
@@ -2855,7 +2875,7 @@ impl CompactionEdgeIndex {
                 self.approx_mem_bytes, delta_mem, self.max_mem_bytes
             )));
         }
-        let trace_key = self.intern_trace_id(trace_id);
+        let trace_key = self.intern_trace_id(canon_trace.as_str());
         self.trace_owner_tenant
             .entry(Arc::clone(&trace_key))
             .or_insert_with(|| Arc::<str>::from(tenant_id));
@@ -2870,14 +2890,15 @@ impl CompactionEdgeIndex {
                 "tenant_id must not be empty for trace head lookup".into(),
             ));
         }
-        if let Some(owner) = self.trace_owner_tenant.get(trace_id)
+        let canon = canonical_compaction_trace_key(trace_id);
+        if let Some(owner) = self.trace_owner_tenant.get(canon.as_ref())
             && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{trace_id}' belongs to another tenant; cross-tenant read denied"
             )));
         }
-        Ok(self.trace_heads.get(trace_id).copied())
+        Ok(self.trace_heads.get(canon.as_ref()).copied())
     }
 
     fn edges_for_trace(&self, trace_id: &str, tenant_id: &str) -> Result<Vec<CompactionEdge>> {
@@ -2886,14 +2907,15 @@ impl CompactionEdgeIndex {
                 "tenant_id must not be empty for compaction edge queries".into(),
             ));
         }
-        if let Some(owner) = self.trace_owner_tenant.get(trace_id)
+        let canon = canonical_compaction_trace_key(trace_id);
+        if let Some(owner) = self.trace_owner_tenant.get(canon.as_ref())
             && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{trace_id}' belongs to another tenant; cross-tenant compaction read denied"
             )));
         }
-        let Some(ids) = self.by_trace.get(trace_id) else {
+        let Some(ids) = self.by_trace.get(canon.as_ref()) else {
             return Ok(Vec::new());
         };
         let mut out = Vec::with_capacity(ids.len());
@@ -3151,34 +3173,35 @@ fn load_compaction_edges_log(
 }
 
 fn rollback_inserted_compaction_edge(idx: &mut CompactionEdgeIndex, edge: &CompactionEdge) {
+    let canon = canonical_compaction_trace_key(edge.trace_id.as_str()).into_owned();
     idx.edges_by_id.remove(&edge.edge_id);
-    if let Some(summaries) = idx.by_trace_summary.get_mut(edge.trace_id.as_str()) {
+    if let Some(summaries) = idx.by_trace_summary.get_mut(canon.as_str()) {
         summaries.remove(&edge.summary_node_hash);
         if summaries.is_empty() {
-            idx.by_trace_summary.remove(edge.trace_id.as_str());
+            idx.by_trace_summary.remove(canon.as_str());
         }
     }
-    if let Some(compacted) = idx.compacted_by_edge.get_mut(edge.trace_id.as_str()) {
+    if let Some(compacted) = idx.compacted_by_edge.get_mut(canon.as_str()) {
         for &th in &edge.compacted_turn_hashes {
             compacted.remove(&th);
         }
         if compacted.is_empty() {
-            idx.compacted_by_edge.remove(edge.trace_id.as_str());
+            idx.compacted_by_edge.remove(canon.as_str());
         }
     }
-    if let Some(depths) = idx.summary_depth.get_mut(edge.trace_id.as_str()) {
+    if let Some(depths) = idx.summary_depth.get_mut(canon.as_str()) {
         depths.remove(&edge.summary_node_hash);
         if depths.is_empty() {
-            idx.summary_depth.remove(edge.trace_id.as_str());
+            idx.summary_depth.remove(canon.as_str());
         }
     }
-    if let Some(list) = idx.by_trace.get_mut(edge.trace_id.as_str()) {
+    if let Some(list) = idx.by_trace.get_mut(canon.as_str()) {
         list.retain(|id| *id != edge.edge_id);
         if list.is_empty() {
-            idx.by_trace.remove(edge.trace_id.as_str());
-            idx.by_trace_referenced.remove(edge.trace_id.as_str());
-            if !idx.trace_heads.contains_key(edge.trace_id.as_str()) {
-                idx.trace_owner_tenant.remove(edge.trace_id.as_str());
+            idx.by_trace.remove(canon.as_str());
+            idx.by_trace_referenced.remove(canon.as_str());
+            if !idx.trace_heads.contains_key(canon.as_str()) {
+                idx.trace_owner_tenant.remove(canon.as_str());
             }
         }
     }
@@ -7303,8 +7326,9 @@ impl MerkleDagStore {
             .compaction_edges
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let prev_head = idx.trace_heads.get(trace_id).copied();
-        let had_owner = idx.trace_owner_tenant.contains_key(trace_id);
+        let canon = canonical_compaction_trace_key(trace_id).into_owned();
+        let prev_head = idx.trace_heads.get(canon.as_str()).copied();
+        let had_owner = idx.trace_owner_tenant.contains_key(canon.as_str());
         idx.set_trace_head(trace_id, tenant_id, head)?;
         let aad_tag = trace_head_aad_tag(tenant_id, trace_id, &head);
         let frame = match encode_trace_head_binary(trace_id, tenant_id, &head).and_then(|raw| {
@@ -7319,13 +7343,13 @@ impl MerkleDagStore {
             Ok(f) => f,
             Err(e) => {
                 if let Some(ph) = prev_head {
-                    let tk = idx.intern_trace_id(trace_id);
+                    let tk = idx.intern_trace_id(canon.as_str());
                     idx.trace_heads.insert(tk, ph);
                 } else {
-                    idx.trace_heads.remove(trace_id);
+                    idx.trace_heads.remove(canon.as_str());
                 }
                 if !had_owner {
-                    idx.trace_owner_tenant.remove(trace_id);
+                    idx.trace_owner_tenant.remove(canon.as_str());
                 }
                 idx.recompute_approx_mem_bytes();
                 return Err(e);
@@ -7336,13 +7360,13 @@ impl MerkleDagStore {
             let _ = self.compaction_log.set_len(orig_len);
             let _ = self.compaction_log.seek(SeekFrom::End(0));
             if let Some(ph) = prev_head {
-                let tk = idx.intern_trace_id(trace_id);
+                let tk = idx.intern_trace_id(canon.as_str());
                 idx.trace_heads.insert(tk, ph);
             } else {
-                idx.trace_heads.remove(trace_id);
+                idx.trace_heads.remove(canon.as_str());
             }
             if !had_owner {
-                idx.trace_owner_tenant.remove(trace_id);
+                idx.trace_owner_tenant.remove(canon.as_str());
             }
             idx.recompute_approx_mem_bytes();
             return Err(e.into());

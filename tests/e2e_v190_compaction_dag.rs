@@ -1715,5 +1715,104 @@ fn test_analyze_compaction_missing_trace_and_uuid_spelling_parity() {
         "REHYDRATE FULL_LOSSLESS must return identical turns for hex vs dashed trace_id"
     );
 
+    // (c) Cross-tenant lockout across spellings: a legacy dashed-UUID edge owned by tenant-a
+    // must reject cross-tenant plain-hex writes and reads in CompactionEdgeIndex.
+    {
+        let dag_dir = temp_dir("compaction_xtenant_spelling");
+        let mut dag = MerkleDagStore::open(&dag_dir).unwrap();
+        let n1 = dag.intern_messages(std::slice::from_ref(&m0)).unwrap().0.unwrap();
+        let n2 = dag.intern_messages(std::slice::from_ref(&summary)).unwrap().0.unwrap();
+        let n3 = dag.intern_messages(std::slice::from_ref(&next_u)).unwrap().0.unwrap();
+        let edge_a = CompactionEdge::new(
+            dashed_tid,
+            "tenant-a",
+            1,
+            n1.0,
+            vec![n1.0],
+            n2.0,
+            None,
+            1_000,
+            100,
+            20,
+            "summary_v1",
+            BTreeMap::new(),
+        );
+        dag.record_compaction_edge(edge_a).unwrap();
+
+        // Cross-tenant write with plain-hex spelling must fail with PermissionDenied.
+        let edge_b = CompactionEdge::new(
+            hex_tid,
+            "tenant-b",
+            2,
+            n3.0,
+            vec![n3.0],
+            n1.0,
+            None,
+            2_000,
+            50,
+            10,
+            "summary_v1",
+            BTreeMap::new(),
+        );
+        assert!(
+            matches!(dag.record_compaction_edge(edge_b), Err(DbError::PermissionDenied(_))),
+            "cross-tenant write under alternate UUID spelling must be denied"
+        );
+        assert!(
+            matches!(dag.compaction_edges_for_trace(hex_tid, "tenant-b"), Err(DbError::PermissionDenied(_))),
+            "cross-tenant read under alternate UUID spelling must be denied"
+        );
+        // Same-tenant read under plain-hex spelling sees the dashed edge directly from index.
+        assert_eq!(dag.compaction_edges_for_trace(hex_tid, "tenant-a").unwrap().len(), 1);
+        drop(dag);
+        let _ = fs::remove_dir_all(&dag_dir);
+    }
+
+    // (d) HTTP POST /api/v1/compaction/record with dashed UUID returns matching top-level and
+    // nested edge_id and trace_id.
+    {
+        use std::collections::HashMap;
+        use trajectdb::codec::base64;
+        use trajectdb::codec::json;
+        use trajectdb::server::http::HttpRequest;
+        use trajectdb::server::routes::handle_request;
+
+        let hex_tid2 = "5bf92f3577b34da6a3ce929d0e0e4737";
+        let dashed_tid2 = "5bf92f35-77b3-4da6-a3ce-929d0e0e4737";
+        let body = format!(
+            r#"{{"trace_id":"{dashed_tid2}","compaction_seq":1,"pre_compaction_head":"{}","compacted_turn_hashes":["{}"],"summary_node_hash":"{}","strategy":"summary_v1","tokens_before":100,"tokens_after":20}}"#,
+            base64::hex_encode(&pre_head.0),
+            base64::hex_encode(&pre_head.0),
+            base64::hex_encode(&sum_head.0),
+        );
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/compaction/record".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body.into_bytes(),
+            },
+        );
+        assert_eq!(resp.status, 201, "expected 201: {}", String::from_utf8_lossy(&resp.body));
+        let parsed = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        let top_eid = parsed.get("edge_id").and_then(|v| v.as_str()).unwrap();
+        let nested_eid = parsed
+            .get("edge")
+            .and_then(|e| e.get("edge_id"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        let top_tid = parsed.get("trace_id").and_then(|v| v.as_str()).unwrap();
+        let nested_tid = parsed
+            .get("edge")
+            .and_then(|e| e.get("trace_id"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(top_eid, nested_eid, "HTTP 201 edge_id must match nested edge.edge_id");
+        assert_eq!(top_tid, hex_tid2, "HTTP 201 trace_id must be canonical hex");
+        assert_eq!(top_tid, nested_tid, "HTTP 201 trace_id must match nested edge.trace_id");
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }

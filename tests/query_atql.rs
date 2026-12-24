@@ -627,6 +627,78 @@ fn test_cluster_where_trajectory_matches_and_similar_to() {
         sim_pos.rows
     );
 
+    // RLS isolation for CLUSTER ... WHERE MATCHES and SIMILAR_TO TOP 1:
+    // Tenant B has an exact-match span that must NOT steal TOP 1 or appear in Tenant A's clusters.
+    let t_rls_a = TraceId::new_random();
+    let t_rls_b = TraceId::new_random();
+    let mut sp_rls_a = Span {
+        trace_id: t_rls_a,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Tool,
+        tool_name: "bash".into(),
+        status: SpanStatus::Error,
+        output_text: "zeta_cluster_token alpha beta notes".into(),
+        start_ns: 10_000,
+        end_ns: 11_000,
+        step_index: 1,
+        ..Span::default()
+    };
+    sp_rls_a
+        .attributes
+        .insert("project_id".into(), JsonValue::String("cproj_a".into()));
+    let mut sp_rls_b = Span {
+        trace_id: t_rls_b,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Tool,
+        tool_name: "bash".into(),
+        status: SpanStatus::Error,
+        output_text: "zeta_cluster_token exact alpha beta gamma".into(),
+        start_ns: 12_000,
+        end_ns: 13_000,
+        step_index: 1,
+        ..Span::default()
+    };
+    sp_rls_b
+        .attributes
+        .insert("project_id".into(), JsonValue::String("cproj_b".into()));
+    db.ingest_spans(vec![sp_rls_a, sp_rls_b]).unwrap();
+    db.flush().unwrap();
+
+    db.query("CREATE ROLE role_cluster_a").unwrap();
+    db.query("GRANT SELECT ON spans TO role_cluster_a").unwrap();
+    db.query("CREATE POLICY pol_cluster_a ON spans FOR role_cluster_a USING (project_id = 'cproj_a')")
+        .unwrap();
+
+    let rls_ft = db
+        .query_as_role(
+            "CLUSTER FAILURES K = 2 WHERE MATCHES 'zeta_cluster_token'",
+            Some("role_cluster_a"),
+        )
+        .unwrap();
+    let total_rls_ft: i64 = rls_ft.rows.iter().map(|r| r[1].as_i64().unwrap_or(0)).sum();
+    assert_eq!(
+        total_rls_ft, 1,
+        "RLS CLUSTER WHERE MATCHES must see only role_cluster_a's span: {:?}",
+        rls_ft.rows
+    );
+
+    let rls_sim = db
+        .query_as_role(
+            "CLUSTER FAILURES K = 1 WHERE SIMILAR_TO 'zeta_cluster_token exact alpha beta gamma' TOP 1",
+            Some("role_cluster_a"),
+        )
+        .unwrap();
+    let total_rls_sim: i64 = rls_sim
+        .rows
+        .iter()
+        .map(|r| r[1].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(
+        total_rls_sim, 1,
+        "RLS CLUSTER WHERE SIMILAR_TO TOP 1 must rank only caller's visible spans: {:?}",
+        rls_sim.rows
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -740,6 +812,112 @@ fn test_trajectory_matches_similar_in_select_having_case_orderby() {
         qf.rows[0][0].as_i64().unwrap_or(0) >= 1,
         "countIf(SIMILAR_TO) failed: {:?}",
         qf.rows
+    );
+
+    // (g) countIf(SIMILAR_TO ... TOP 1) with WHERE filter AND multi-tenant RLS must rank ONLY
+    // rows permitted by WHERE and RLS (never let a closer excluded row steal TOP 1).
+    let t_other = TraceId::new_random();
+    let mut sp_other = Span {
+        trace_id: t_other,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Tool,
+        tool_name: "bash".into(),
+        status: SpanStatus::Error,
+        output_text: "exact match alpha beta gamma".into(),
+        start_ns: 10_000,
+        end_ns: 11_000,
+        step_index: 1,
+        ..Span::default()
+    };
+    sp_other
+        .attributes
+        .insert("project_id".into(), JsonValue::String("proj_b".into()));
+    let mut sp_mine = Span {
+        trace_id: t2,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Tool,
+        tool_name: "bash".into(),
+        status: SpanStatus::Ok,
+        output_text: "alpha beta notes".into(),
+        start_ns: 12_000,
+        end_ns: 13_000,
+        step_index: 2,
+        ..Span::default()
+    };
+    sp_mine
+        .attributes
+        .insert("project_id".into(), JsonValue::String("proj_a".into()));
+    db.ingest_spans(vec![sp_other, sp_mine]).unwrap();
+    db.flush().unwrap();
+
+    // With WHERE project_id = 'proj_a', proj_b's closer text must not steal TOP 1.
+    let q_where_sim = db
+        .query("SELECT countIf(SIMILAR_TO 'exact match alpha beta gamma' TOP 1) FROM spans WHERE project_id = 'proj_a'")
+        .unwrap();
+    assert_eq!(
+        q_where_sim.rows[0][0].as_i64(),
+        Some(1),
+        "WHERE-filtered countIf(SIMILAR_TO TOP 1) must rank within WHERE scope: {:?}",
+        q_where_sim.rows
+    );
+
+    // With RLS policy restricting role_a to project_id = 'proj_a', proj_b must not steal TOP 1.
+    db.query("CREATE ROLE role_sim_a").unwrap();
+    db.query("GRANT SELECT ON spans TO role_sim_a").unwrap();
+    db.query("CREATE POLICY pol_sim_a ON spans FOR role_sim_a USING (project_id = 'proj_a')")
+        .unwrap();
+    let q_rls_sim = db
+        .query_as_role(
+            "SELECT countIf(SIMILAR_TO 'exact match alpha beta gamma' TOP 1) FROM spans",
+            Some("role_sim_a"),
+        )
+        .unwrap();
+    assert_eq!(
+        q_rls_sim.rows[0][0].as_i64(),
+        Some(1),
+        "RLS-scoped countIf(SIMILAR_TO TOP 1) must rank only caller's visible spans: {:?}",
+        q_rls_sim.rows
+    );
+
+    // (h) SIMILAR_TO inside JOIN ON must evaluate against left-side ranking before join execution.
+    db.put_score(EvalScore {
+        score_id: "sc_join_sim".into(),
+        trace_id: t1,
+        span_id: None,
+        name: "q".into(),
+        value_num: Some(1.0),
+        value_bool: Some(true),
+        value_cat: None,
+        source: ScoreSource::LlmJudge,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: "exp_sim".into(),
+        dataset_item_id: "item_sim".into(),
+        created_ns: 20_000,
+        version_ns: 20_000,
+    })
+    .unwrap();
+    let q_join_sim = db
+        .query("SELECT s.trace_id FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id AND SIMILAR_TO 'critical timeout error' TOP 2")
+        .unwrap();
+    assert!(
+        !q_join_sim.rows.is_empty(),
+        "JOIN ON with SIMILAR_TO must evaluate vector ranking before join execution"
+    );
+    assert_eq!(q_join_sim.rows[0][0].as_str(), Some(t1.to_hex().as_str()));
+
+    // JOIN ON with SIMILAR_TO combined with a right-table WHERE filter must not evaluate the
+    // right-table predicate against left-only rows before `execute_join`.
+    let q_join_sim_where = db
+        .query("SELECT s.trace_id FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id AND SIMILAR_TO 'critical timeout error' TOP 2 WHERE sc.name = 'q'")
+        .unwrap();
+    assert!(
+        !q_join_sim_where.rows.is_empty(),
+        "JOIN ON with SIMILAR_TO and right-table WHERE filter must return matching rows"
+    );
+    assert_eq!(
+        q_join_sim_where.rows[0][0].as_str(),
+        Some(t1.to_hex().as_str())
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -902,6 +1080,79 @@ fn test_trajectory_on_scores_joins_conversations_users_and_custom_tables() {
     assert!(
         qe.is_err(),
         "TRAJECTORY on a custom table without trace_id must return an error, got: {qe:?}"
+    );
+
+    // (f) Custom table WITH trace_id column must retain trace_id during projection pruning
+    // (e.g. SELECT count() without projecting trace_id).
+    db.query("CREATE TABLE events (id Int64, trace_id String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(&format!(
+        "INSERT INTO events (id, trace_id) VALUES (1, '{}'), (2, '{}')",
+        t1.to_hex(),
+        t2.to_hex()
+    ))
+    .unwrap();
+    let q_ct_pos = db
+        .query("SELECT count() FROM events WHERE TRAJECTORY 'TOOL(bash, ERROR)'")
+        .unwrap();
+    assert_eq!(
+        q_ct_pos.rows[0][0].as_i64(),
+        Some(1),
+        "custom table with trace_id must match TRAJECTORY even when trace_id is not projected: {:?}",
+        q_ct_pos.rows
+    );
+    let q_ct_neg = db
+        .query("SELECT count() FROM events WHERE NOT TRAJECTORY 'TOOL(bash, ERROR)'")
+        .unwrap();
+    assert_eq!(
+        q_ct_neg.rows[0][0].as_i64(),
+        Some(1),
+        "custom table with trace_id must evaluate NOT TRAJECTORY accurately: {:?}",
+        q_ct_neg.rows
+    );
+
+    // (g) Keyless CTE, subquery, and view must be rejected explicitly rather than silently
+    // returning false.
+    let q_cte = db.query("WITH c AS (SELECT 1 AS x) SELECT * FROM c WHERE TRAJECTORY 'TOOL(bash)'");
+    assert!(
+        q_cte.is_err(),
+        "TRAJECTORY on a keyless CTE must return an error, got: {q_cte:?}"
+    );
+    let q_subq = db.query("SELECT * FROM (SELECT 1 AS x) sub WHERE TRAJECTORY 'TOOL(bash)'");
+    assert!(
+        q_subq.is_err(),
+        "TRAJECTORY on a keyless subquery must return an error, got: {q_subq:?}"
+    );
+    db.query("CREATE VIEW v_keyless_traj AS SELECT 1 AS x")
+        .unwrap();
+    let q_view = db.query("SELECT * FROM v_keyless_traj WHERE TRAJECTORY 'TOOL(bash)'");
+    assert!(
+        q_view.is_err(),
+        "TRAJECTORY on a keyless view must return an error, got: {q_view:?}"
+    );
+
+    // (h) FROM users WHERE TRAJECTORY must match anonymous user rows when user_id is empty.
+    let t_anon = TraceId::new_random();
+    db.ingest_spans(vec![Span {
+        trace_id: t_anon,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Tool,
+        tool_name: "anon_tool".into(),
+        status: SpanStatus::Ok,
+        user_id: String::new(),
+        start_ns: 20_000,
+        end_ns: 21_000,
+        step_index: 1,
+        ..Span::default()
+    }])
+    .unwrap();
+    let q_anon = db
+        .query("SELECT user_id FROM users WHERE TRAJECTORY 'TOOL(anon_tool)'")
+        .unwrap();
+    assert_eq!(
+        q_anon.rows,
+        vec![vec![JsonValue::String("anonymous".into())]],
+        "FROM users WHERE TRAJECTORY must match anonymous user_id spans"
     );
 
     let _ = fs::remove_dir_all(&dir);

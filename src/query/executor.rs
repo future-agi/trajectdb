@@ -44218,8 +44218,9 @@ fn execute_select_leaf_inner(
         let mut aux_traj_spans: Vec<Span> = Vec::new();
         if (!missing.is_empty() || need_entity_traj_maps) && !need_spans {
             // Non-span FROM sources (e.g. `scores`, `scores JOIN spans`, or a custom table with
-            // `trace_id`) did not populate `loaded_spans`; scan RLS-visible spans lock-free so
-            // TRAJECTORY evaluates against the caller's visible traces rather than an empty slice.
+            // `trace_id`) did not populate `loaded_spans`; scan RLS-visible spans lock-free while
+            // honoring `qctx` budgets and any active non-main branch overlay.
+            qctx.check()?;
             let had_guard = guard_opt.take().is_some();
             let span_filter = crate::engine::SpanScanFilter {
                 rls_policies: if span_rls_policies.is_empty() {
@@ -44230,6 +44231,20 @@ fn execute_select_leaf_inner(
                 ..Default::default()
             };
             aux_traj_spans = db.scan_spans_bounded(&span_filter)?;
+            qctx.check()?;
+            qctx.reserve_memory(aux_traj_spans.len().saturating_mul(512))?;
+            if let Some(ref br_name) = non_main_branch {
+                let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+                let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
+                let view = db.branches.resolve_branch_view(
+                    br_name,
+                    &br_tenant,
+                    &aux_traj_spans,
+                    &[],
+                )?;
+                aux_traj_spans = view.spans;
+                aux_traj_spans.sort_by_key(|a| (a.start_ns, a.step_index));
+            }
             if let Some(ref ex) = qctx.exclude_migrated_ring {
                 aux_traj_spans.retain(|sp| !ex.should_exclude_span(sp));
             }
@@ -44242,7 +44257,10 @@ fn execute_select_leaf_inner(
                     g.merkle.read_handle()
                 };
                 let mut kept = Vec::with_capacity(aux_traj_spans.len());
-                for mut sp in aux_traj_spans {
+                for (i, mut sp) in aux_traj_spans.into_iter().enumerate() {
+                    if i.is_multiple_of(256) {
+                        qctx.check()?;
+                    }
                     if span_policy_needs_payload
                         || deferred_policy_value(&sp, &span_rls_policies, &span_extensions)
                     {
@@ -44357,9 +44375,12 @@ fn execute_select_leaf_inner(
                         sp.display_trace_id().into_owned()
                     };
                     cset.insert(cid);
-                    if !sp.user_id.is_empty() {
-                        uset.insert(sp.user_id.clone());
-                    }
+                    let uid = if !sp.user_id.is_empty() {
+                        sp.user_id.clone()
+                    } else {
+                        "anonymous".to_string()
+                    };
+                    uset.insert(uid);
                 }
                 traj_convs.insert(pat.clone(), cset);
                 traj_users.insert(pat.clone(), uset);
@@ -44469,7 +44490,7 @@ fn execute_select_leaf_inner(
                                 qctx.check()?;
                                 rank.record_span(sp, row, Some(mh), qctx)?;
                             }
-                            rank.rank_rows(&mut rows, false, &mut ctx, qctx)?;
+                            rank.rank_rows(&mut rows, false, Some(w), &mut ctx, qctx)?;
                             let mut kept = 0;
                             for (i, row) in rows.into_iter().enumerate() {
                                 if i.is_multiple_of(1024) {
@@ -46837,12 +46858,21 @@ fn execute_select_leaf_inner(
                             return;
                         }
                         match expr {
-                            Expr::Literal(_)
-                            | Expr::Ordinal(_)
-                            | Expr::Matches(_)
-                            | Expr::SimilarTo { .. }
-                            | Expr::Trajectory(_)
-                            | Expr::QualifiedTrajectory(_) => {}
+                            Expr::Literal(_) | Expr::Ordinal(_) => {}
+                            Expr::Trajectory(_) | Expr::QualifiedTrajectory(_) => {
+                                for k in ["trace_id", "conversation_id", "user_id"] {
+                                    if let Some(actual) = declared_by_low.get(k) {
+                                        out.insert(actual.clone());
+                                    }
+                                }
+                            }
+                            Expr::Matches(_) | Expr::SimilarTo { .. } => {
+                                for k in ["trace_id", "span_id"] {
+                                    if let Some(actual) = declared_by_low.get(k) {
+                                        out.insert(actual.clone());
+                                    }
+                                }
+                            }
                             Expr::Exists(_) | Expr::ScalarSubquery(_) => {
                                 *need_all = true;
                             }
@@ -47191,6 +47221,23 @@ fn execute_select_leaf_inner(
                         } else {
                             all_declared = false;
                             break;
+                        }
+                    }
+                    if all_declared && !all_hints.trajectory_patterns.is_empty() {
+                        for k in ["trace_id", "conversation_id", "user_id"] {
+                            if let Some(actual) = declared_by_low.get(k) {
+                                out_cols.insert(actual.clone());
+                            }
+                        }
+                    }
+                    if all_declared
+                        && (!all_hints.fulltext_queries.is_empty()
+                            || !all_hints.vector_queries.is_empty())
+                    {
+                        for k in ["trace_id", "span_id"] {
+                            if let Some(actual) = declared_by_low.get(k) {
+                                out_cols.insert(actual.clone());
+                            }
                         }
                     }
                     if all_declared && !caller_is_admin {
@@ -48265,6 +48312,16 @@ fn execute_select_leaf_inner(
         reorder_inner_joins_with_cbo(db, &mut stmt);
     }
 
+    // If any JOIN ON predicate references `SIMILAR_TO`, evaluate those JOIN ON predicates against
+    // left-side rows prior to `execute_join` so `ctx.vector_hits` / `ctx.vector_traces` are
+    // populated for ON evaluation, while keeping any non-JOIN-ON predicates for post-join ranking.
+    if let Some(rank) = ranking.as_mut()
+        && rank.has_join_on_predicates()
+        && rank.rank_join_on(&mut source_rows, !is_span_table, &mut ctx, qctx)?
+    {
+        ranking = None;
+    }
+
     // Execute JOINs (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS` with O(N+M) Multi-Key Hash Join,
     // right-side projection pushdown, predicate pushdown, and generic semi-join pushdown!)
     for (join_idx, jc) in stmt.joins.iter().enumerate() {
@@ -48645,6 +48702,22 @@ fn execute_select_leaf_inner(
                         for rc in &ref_cols {
                             let actual = r_declared_by_low.get(&rc.to_ascii_lowercase())?;
                             needed.insert(actual.clone());
+                        }
+                        if !all_hints.trajectory_patterns.is_empty() {
+                            for k in ["trace_id", "conversation_id", "user_id"] {
+                                if let Some(actual) = r_declared_by_low.get(k) {
+                                    needed.insert(actual.clone());
+                                }
+                            }
+                        }
+                        if !all_hints.fulltext_queries.is_empty()
+                            || !all_hints.vector_queries.is_empty()
+                        {
+                            for k in ["trace_id", "span_id"] {
+                                if let Some(actual) = r_declared_by_low.get(k) {
+                                    needed.insert(actual.clone());
+                                }
+                            }
                         }
                         if let Some(ref rw) = residual_right_where {
                             let mut extra_refs = Vec::new();
@@ -49212,6 +49285,21 @@ fn execute_select_leaf_inner(
         )?;
     }
 
+    if !all_hints.trajectory_patterns.is_empty() {
+        let has_traj_col = default_cols.iter().any(|c| {
+            let bare = c.rsplit('.').next().unwrap_or(c);
+            bare.eq_ignore_ascii_case("trace_id")
+                || bare.eq_ignore_ascii_case("conversation_id")
+                || bare.eq_ignore_ascii_case("user_id")
+        });
+        if !has_traj_col {
+            return Err(DbError::InvalidArgument(
+                "TRAJECTORY requires a source with a trace_id, conversation_id, or user_id column"
+                    .into(),
+            ));
+        }
+    }
+
     // ClickHouse `[LEFT] ARRAY JOIN <expr> [AS <alias>]` clause row expansion!
     for aj in &stmt.array_joins {
         let target_col = aj
@@ -49270,7 +49358,13 @@ fn execute_select_leaf_inner(
     }
 
     if let Some(mut rank) = ranking {
-        rank.rank_rows(&mut source_rows, !is_span_table, &mut ctx, qctx)?;
+        rank.rank_rows(
+            &mut source_rows,
+            !is_span_table,
+            deferred_where.as_ref(),
+            &mut ctx,
+            qctx,
+        )?;
     }
     if deferred_where.is_some() {
         stmt.where_clause = deferred_where;
@@ -50581,6 +50675,7 @@ fn collect_all_index_predicates(expr: &Expr, hints: &mut PushdownHints) {
             }
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Exists(_)
@@ -53306,15 +53401,30 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             eval_literal_list(lhs, &eval_expr(lhs, row, ctx), list, negated, ctx)
         }
         Expr::Matches(q) => {
+            if !ctx.fulltext_hits.contains_key(q) && !ctx.fulltext_traces.contains_key(q) {
+                ctx.record_eval_error(DbError::InvalidArgument(format!(
+                    "MATCHES query '{q}' was not evaluated in this query context"
+                )));
+                return JsonValue::Bool(false);
+            }
             let matched = match_row_against_index(row, ctx.fulltext_hits.get(q), ctx.fulltext_traces.get(q));
             JsonValue::Bool(matched)
         }
         Expr::SimilarTo { text, .. } => {
+            if !ctx.vector_hits.contains_key(text) && !ctx.vector_traces.contains_key(text) {
+                ctx.record_eval_error(DbError::InvalidArgument(format!(
+                    "SIMILAR_TO query '{text}' was not evaluated in this query context"
+                )));
+                return JsonValue::Bool(false);
+            }
             let matched = match_row_against_index(row, ctx.vector_hits.get(text), ctx.vector_traces.get(text));
             JsonValue::Bool(matched)
         }
         Expr::Trajectory(pat) => {
             let Some(set) = ctx.trajectory_traces.get(pat) else {
+                if trajectory_prefilter_legacy() {
+                    return JsonValue::Bool(false);
+                }
                 ctx.record_eval_error(DbError::InvalidArgument(format!(
                     "TRAJECTORY pattern '{pat}' was not evaluated in this query context"
                 )));
@@ -53345,6 +53455,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         Expr::QualifiedTrajectory(qp) => {
             let (alias, pattern) = qp.as_ref();
             let Some(set) = ctx.trajectory_traces.get(pattern) else {
+                if trajectory_prefilter_legacy() {
+                    return JsonValue::Bool(false);
+                }
                 ctx.record_eval_error(DbError::InvalidArgument(format!(
                     "TRAJECTORY pattern '{pattern}' was not evaluated in this query context"
                 )));
@@ -122977,7 +123090,7 @@ pub(crate) fn collect_and_validate_cluster_where(
     vector_queries: &mut Vec<(String, usize)>,
 ) -> Result<()> {
     match expr {
-        Expr::Literal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => Ok(()),
+        Expr::Literal(_) | Expr::Ordinal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => Ok(()),
         Expr::Function { args, .. } => {
             for a in args {
                 collect_and_validate_cluster_where(
@@ -123119,9 +123232,13 @@ pub(crate) fn collect_and_validate_cluster_where(
 }
 
 /// Populate an [`EvalContext`] with `TRAJECTORY`, `MATCHES`, and `SIMILAR_TO` hit sets for
-/// `CLUSTER ... WHERE` evaluation over RLS-visible spans.
+/// `CLUSTER ... WHERE` evaluation strictly scoped to the caller's RLS-visible `visible_spans`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_cluster_where_context(
     db: &TrajectDb,
+    merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
+    vector_dim: usize,
+    only_errors: bool,
     trajectory_patterns: &[String],
     fulltext_queries: &[String],
     vector_queries: &[(String, usize)],
@@ -123131,8 +123248,14 @@ pub(crate) fn populate_cluster_where_context(
     if !trajectory_patterns.is_empty() {
         evaluate_trajectory_patterns_over_spans(trajectory_patterns, visible_spans, ctx)?;
     }
+    let qctx = db.default_query_ctx(None);
     if !fulltext_queries.is_empty() {
         db.sync_secondary_indexes();
+        let visible_keys: HashSet<(TraceId, SpanId)> = visible_spans
+            .iter()
+            .map(|s| (s.trace_id, s.span_id))
+            .collect();
+        let mut local_ft_opt: Option<crate::storage::fulltext::FullTextIndex> = None;
         for q in fulltext_queries {
             validate_fulltext_query_operands("MATCHES", q)?;
             let fast_hits: Option<Vec<(TraceId, SpanId)>> = {
@@ -123158,7 +123281,7 @@ pub(crate) fn populate_cluster_where_context(
                     && !ft_wan_hidden
                     && (idx.fulltext.primary_doc_count() as u64) == corpus_rows
                 {
-                    Some(idx.fulltext.matching_docs(q))
+                    Some(idx.fulltext.matching_docs_budgeted(q, Some(&qctx))?)
                 } else {
                     None
                 }
@@ -123167,13 +123290,53 @@ pub(crate) fn populate_cluster_where_context(
             let mut tr_set = HashSet::new();
             if let Some(hits) = fast_hits {
                 for (tid, sid) in hits {
-                    sp_set.insert((tid, sid));
-                    tr_set.insert(tid);
+                    if visible_keys.contains(&(tid, sid)) {
+                        sp_set.insert((tid, sid));
+                        tr_set.insert(tid);
+                    }
                 }
             } else {
-                for hit in db.search_fulltext(q, 10_000)? {
-                    sp_set.insert((hit.doc_ref.trace_id, hit.doc_ref.span_id));
-                    tr_set.insert(hit.doc_ref.trace_id);
+                let local_ft = local_ft_opt.get_or_insert_with(|| {
+                    let mut ft = crate::storage::fulltext::FullTextIndex::new();
+                    for &sp in visible_spans {
+                        let mut hydrated = sp.clone();
+                        let _ = crate::engine::hydrate_span_with_handle(&mut hydrated, merkle_handle);
+                        let mut owned_chunks: Vec<String> = Vec::new();
+                        if !hydrated.name.is_empty() {
+                            owned_chunks.push(hydrated.name.clone());
+                        }
+                        if !hydrated.status_message.is_empty() {
+                            owned_chunks.push(hydrated.status_message.clone());
+                        }
+                        if !hydrated.output_text.is_empty() {
+                            owned_chunks.push(hydrated.output_text.clone());
+                        }
+                        if !hydrated.tool_name.is_empty() {
+                            owned_chunks.push(hydrated.tool_name.clone());
+                        }
+                        if !hydrated.tool_args.is_empty() {
+                            owned_chunks.push(hydrated.tool_args.clone());
+                        }
+                        if !hydrated.tool_result.is_empty() {
+                            owned_chunks.push(hydrated.tool_result.clone());
+                        }
+                        for msg in &hydrated.input_messages {
+                            if !msg.content.is_empty() {
+                                owned_chunks.push(msg.content.clone());
+                            }
+                        }
+                        let mut json_paths: Vec<(String, String)> = Vec::new();
+                        for (ak, av) in &hydrated.attributes {
+                            av.flatten_paths(ak, &mut json_paths);
+                        }
+                        let refs: Vec<&str> = owned_chunks.iter().map(String::as_str).collect();
+                        ft.index_document(hydrated.trace_id, hydrated.span_id, &refs, &json_paths);
+                    }
+                    ft
+                });
+                for (tid, sid) in local_ft.matching_docs_budgeted(q, Some(&qctx))? {
+                    sp_set.insert((tid, sid));
+                    tr_set.insert(tid);
                 }
             }
             ctx.fulltext_hits.insert(q.clone(), sp_set);
@@ -123181,14 +123344,56 @@ pub(crate) fn populate_cluster_where_context(
         }
     }
     if !vector_queries.is_empty() {
-        db.sync_secondary_indexes();
+        let auto_sketch = {
+            let guard = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard.config.auto_sketch_embeddings
+        };
+        let mut span_vecs: Vec<((TraceId, SpanId), Vec<f32>)> =
+            Vec::with_capacity(visible_spans.len());
+        let mut text_buf = String::new();
+        for &sp in visible_spans {
+            qctx.check()?;
+            if only_errors && sp.status != crate::model::span::SpanStatus::Error {
+                continue;
+            }
+            if let Some(ref emb) = sp.embedding
+                && emb.len() == vector_dim
+            {
+                span_vecs.push(((sp.trace_id, sp.span_id), emb.clone()));
+            } else if auto_sketch
+                && matches!(
+                    crate::engine::span_sketch_text(sp, Some(merkle_handle), &mut text_buf, &qctx),
+                    Ok(true)
+                )
+            {
+                let v = embed_text_sketch(&text_buf, vector_dim);
+                span_vecs.push(((sp.trace_id, sp.span_id), v));
+            }
+        }
         for (q, k) in vector_queries {
-            let hits = db.search_vector_text(q, *k)?;
-            let mut sp_set = HashSet::with_capacity(hits.len());
+            let qv = embed_text_sketch(q, vector_dim);
+            let mut scored: Vec<(f32, (TraceId, SpanId))> = span_vecs
+                .iter()
+                .map(|(key, v)| {
+                    let norm = crate::query::simd::simd_dot_f32(v, v).sqrt();
+                    let cos = if norm > 0.0 && norm.is_finite() {
+                        (crate::query::simd::simd_dot_f32(&qv, v) / norm).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (1.0 - cos, *key)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            scored.truncate(*k);
+            let mut sp_set = HashSet::with_capacity(scored.len());
             let mut tr_set = HashSet::new();
-            for h in hits {
-                sp_set.insert((h.trace_id, h.span_id));
-                tr_set.insert(h.trace_id);
+            for (_, (tid, sid)) in scored {
+                sp_set.insert((tid, sid));
+                tr_set.insert(tid);
             }
             ctx.vector_hits.insert(q.clone(), sp_set);
             ctx.vector_traces.insert(q.clone(), tr_set);

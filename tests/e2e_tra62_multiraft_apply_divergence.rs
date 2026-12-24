@@ -1841,15 +1841,13 @@ fn test_replay_missing_trace_does_not_commit_or_halt_followers() {
         nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
     }
 
+    let admin_key = "tdb_replay_branch_admin_key_001";
     let mut dbs = Vec::new();
     for node in &nodes {
         let peers = peer_map_for(&nodes, node.node_id());
-        let db = Arc::new(
-            TrajectDb::open(DbConfig::new(
-                dir.join(format!("db_n{}_s0", node.node_id())),
-            ))
-            .expect("open db"),
-        );
+        let mut db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())));
+        db_cfg.api_keys = vec![admin_key.to_string()];
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
         node.add_shard(0, peers, Arc::clone(&db), None)
             .expect("add shard");
         dbs.push(db);
@@ -1881,7 +1879,7 @@ fn test_replay_missing_trace_does_not_commit_or_halt_followers() {
                 query: String::new(),
                 body_b64: base64::base64_encode(span_json.as_bytes()),
                 headers: BTreeMap::new(),
-                auth_token: None,
+                auth_token: Some(admin_key.into()),
                 principal: None,
             },
             None,
@@ -1901,7 +1899,7 @@ fn test_replay_missing_trace_does_not_commit_or_halt_followers() {
                 query: String::new(),
                 body_b64: String::new(),
                 headers: BTreeMap::new(),
-                auth_token: None,
+                auth_token: Some(admin_key.into()),
                 principal: None,
             },
             None,
@@ -1933,7 +1931,7 @@ fn test_replay_missing_trace_does_not_commit_or_halt_followers() {
             query: String::new(),
             body_b64: String::new(),
             headers: BTreeMap::new(),
-            auth_token: None,
+            auth_token: Some(admin_key.into()),
             principal: None,
         },
         None,
@@ -1953,7 +1951,7 @@ fn test_replay_missing_trace_does_not_commit_or_halt_followers() {
             query: String::new(),
             body_b64: base64::base64_encode(sql_body.as_bytes()),
             headers: BTreeMap::new(),
-            auth_token: None,
+            auth_token: Some(admin_key.into()),
             principal: None,
         },
         None,
@@ -1963,12 +1961,108 @@ fn test_replay_missing_trace_does_not_commit_or_halt_followers() {
         "SQL REPLAY for a missing trace must be rejected on the leader with NotFound before Raft commit, got: {missing_sql_res:?}"
     );
 
+    // Trigger 3: Authenticated admin (`tenant_scopes: ["*"]`) branch REPLAY via Multi-Raft must
+    // resolve the wildcard scope to `default` and succeed cleanly after branch creation.
+    let br_body = r#"{"name":"replay_br","parent":"main"}"#;
+    let (br_idx, br_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/branches".into(),
+                query: String::new(),
+                body_b64: base64::base64_encode(br_body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: Some(admin_key.into()),
+                principal: None,
+            },
+            None,
+        )
+        .expect("propose branch")
+        .expect("leader branch");
+    leader_group
+        .wait_for_commit(br_idx, br_term, 1, Duration::from_secs(5))
+        .expect("commit branch");
+    let (br_rep_idx, br_rep_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: format!("/api/v1/replay/{}/1", real_tid.to_hex()),
+                query: "branch=replay_br".into(),
+                body_b64: String::new(),
+                headers: BTreeMap::new(),
+                auth_token: Some(admin_key.into()),
+                principal: None,
+            },
+            None,
+        )
+        .expect("propose authenticated admin branch replay")
+        .expect("leader authenticated admin branch replay");
+    leader_group
+        .wait_for_commit(br_rep_idx, br_rep_term, 1, Duration::from_secs(5))
+        .expect("commit branch replay");
+
+    // Trigger 4: MCP `trajectdb_query_sql` branch REPLAY must forward `branch` into the leader
+    // pre-check (rejecting nonexistent branches before Raft commit, accepting existing branch).
+    let mcp_missing_br = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"REPLAY '{}' FROM STEP 1","branch":"no_such_br"}}}}}}"#,
+        real_tid.to_hex()
+    );
+    let mcp_missing_res = leader_group.propose_cmd_local(
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/mcp".into(),
+            query: String::new(),
+            body_b64: base64::base64_encode(mcp_missing_br.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: Some(admin_key.into()),
+            principal: None,
+        },
+        None,
+    );
+    assert!(
+        matches!(mcp_missing_res, Err(DbError::NotFound(_))),
+        "MCP REPLAY on a missing branch must be rejected on the leader with NotFound before Raft commit, got: {mcp_missing_res:?}"
+    );
+    let mcp_ok_br = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"REPLAY '{}' FROM STEP 1","branch":"replay_br"}}}}}}"#,
+        real_tid.to_hex()
+    );
+    let (mcp_idx, mcp_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: String::new(),
+                body_b64: base64::base64_encode(mcp_ok_br.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: Some(admin_key.into()),
+                principal: None,
+            },
+            None,
+        )
+        .expect("propose MCP branch replay")
+        .expect("leader MCP branch replay");
+    leader_group
+        .wait_for_commit(mcp_idx, mcp_term, 1, Duration::from_secs(5))
+        .expect("commit MCP branch replay");
+
     // Verify all followers remain completely unhalted.
-    std::thread::sleep(Duration::from_millis(200));
+    let br_deadline = Instant::now() + Duration::from_secs(5);
+    while nodes
+        .iter()
+        .any(|n| n.shard_status(0).unwrap().last_applied < mcp_idx)
+    {
+        assert!(Instant::now() < br_deadline, "replicas did not apply branch replay");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     for (i, db) in dbs.iter().enumerate() {
         assert!(
             !db.is_multi_raft_apply_halted(),
-            "replica {i} halted after missing-trace REPLAY"
+            "replica {i} halted after missing-trace or branch REPLAY"
         );
     }
 
@@ -1985,11 +2079,29 @@ fn test_rehydrate_trajectory_is_read_only_and_never_halts_followers() {
     use trajectdb::query::parser::parse_query;
     use trajectdb::{ChatMessage, Span, SpanId, SpanKind, TraceId};
 
-    // Part (a): REHYDRATE TRAJECTORY must be classified as read-only and work on a read-only node.
+    // Part (a): REHYDRATE TRAJECTORY must be classified as read-only, routed by trace_id on the
+    // coordinator, and work on a read-only node.
     let parsed = parse_query("REHYDRATE TRAJECTORY 'abc' EXACT_LLM").unwrap();
     assert!(
         is_read_only_sql_stmt(&parsed),
         "REHYDRATE TRAJECTORY must be classified as a read-only SQL statement"
+    );
+    let plan_pinned = trajectdb::cluster::coordinator::validate_coordinator_multi_shard_sql(
+        "REHYDRATE TRAJECTORY '4bf92f3577b34da6a3ce929d0e0e4736' EXACT_LLM",
+    );
+    assert!(
+        matches!(
+            plan_pinned,
+            Ok(trajectdb::cluster::coordinator::CoordinatorQueryPlanKind::SingleShardPinned { .. })
+        ),
+        "coordinator must pin REHYDRATE TRAJECTORY by trace_id, got: {plan_pinned:?}"
+    );
+    let plan_zero = trajectdb::cluster::coordinator::validate_coordinator_multi_shard_sql(
+        "REHYDRATE TRAJECTORY '00000000000000000000000000000000' EXACT_LLM",
+    );
+    assert!(
+        plan_zero.is_err(),
+        "coordinator must reject unroutable zero trace_id REHYDRATE TRAJECTORY, got: {plan_zero:?}"
     );
 
     let dir = make_temp_dir("rehydrate_readonly");
@@ -2042,15 +2154,13 @@ fn test_rehydrate_trajectory_is_read_only_and_never_halts_followers() {
         cfg.election_timeout_ms = 260;
         nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
     }
+    let admin_key = "tdb_replay_branch_admin_key_001";
     let mut dbs = Vec::new();
     for node in &nodes {
         let peers = peer_map_for(&nodes, node.node_id());
-        let db = Arc::new(
-            TrajectDb::open(DbConfig::new(
-                dir.join(format!("db_n{}_s0", node.node_id())),
-            ))
-            .expect("open db"),
-        );
+        let mut db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())));
+        db_cfg.api_keys = vec![admin_key.to_string()];
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
         node.add_shard(0, peers, Arc::clone(&db), None)
             .expect("add shard");
         dbs.push(db);

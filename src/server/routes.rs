@@ -17182,7 +17182,26 @@ fn handle_mcp_rpc(
                     if sql.trim().is_empty() {
                         return mcp_tool_result(id, "missing required 'query' argument".into(), true);
                     }
-                    match super::with_query_permit(sql, || db.query_stateless_as_role(sql, resolved_role)) {
+                    let branch_opt = resolve_request_branch_opt(req, Some(&args));
+                    let eff_branch = branch_opt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty() && *b != crate::storage::branching::MAIN_BRANCH);
+                    match super::with_query_permit(sql, || {
+                        if eff_branch.is_some() {
+                            db.execute_sql_with_database_role_dialect_filter_ro_and_branch(
+                                sql,
+                                None,
+                                principal,
+                                crate::query::lexer::SqlDialect::Standard,
+                                None,
+                                false,
+                                eff_branch,
+                            )
+                        } else {
+                            db.query_stateless_as_role(sql, resolved_role)
+                        }
+                    }) {
                         Ok(qr) => mcp_tool_result(id, qr.to_json().to_canonical_string(), false),
                         Err(e) => {
                             let msg = e.to_string();
@@ -21041,7 +21060,7 @@ pub(crate) const MAX_EDGE_SYNC_MEMORIES: usize = 4_096;
 /// SDK's `MAX_SYNC_DELTA_ITEMS = 100_000` page bound).
 pub(crate) const MAX_EDGE_SYNC_PAGE_ITEMS: usize = 100_000;
 
-fn principal_read_rls_args(
+pub(crate) fn principal_read_rls_args(
     principal: &AuthenticatedPrincipal,
 ) -> (Option<&str>, Vec<crate::RlsPolicy>) {
     if principal.is_superuser {
@@ -25068,7 +25087,7 @@ fn resolve_branch_tenant_filter_scoped(
     }))
 }
 
-fn resolve_branch_tenant_required_scoped(
+pub(crate) fn resolve_branch_tenant_required_scoped(
     db: &TrajectDb,
     principal: &AuthenticatedPrincipal,
     requested_tenant: Option<&str>,
@@ -25243,12 +25262,21 @@ fn handle_compaction_record(
         );
     }
 
-    let edge = match crate::storage::merkle_dag::CompactionEdge::from_json(&JsonValue::Object(
+    let mut edge = match crate::storage::merkle_dag::CompactionEdge::from_json(&JsonValue::Object(
         edge_obj,
     )) {
         Ok(e) => e,
         Err(e) => return db_err_to_http_resp(e),
     };
+    let old_computed_id = edge.compute_canonical_id();
+    let canon_tid = crate::query::compaction::canonical_compaction_trace_id(&edge.trace_id);
+    if canon_tid != edge.trace_id {
+        let valid_id = edge.edge_id == [0u8; 32] || edge.edge_id == old_computed_id;
+        edge.trace_id = canon_tid;
+        if valid_id {
+            edge.edge_id = edge.compute_canonical_id();
+        }
+    }
 
     let trace_head_opt: Option<[u8; 32]> = match val.get("trace_head") {
         None | Some(JsonValue::Null) => None,
@@ -25266,6 +25294,7 @@ fn handle_compaction_record(
         Ok(id) => id,
         Err(e) => return db_err_to_http_resp(e),
     };
+    edge.edge_id = edge_id;
     let mut trace_head_recorded = false;
     if let Some(head) = trace_head_opt {
         if let Err(e) = db.record_compaction_trace_head(&edge.trace_id, &eff_tenant, head) {

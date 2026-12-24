@@ -32412,6 +32412,9 @@ impl TrajectDb {
             let visible_refs: Vec<&Span> = rls_visible.iter().collect();
             crate::query::executor::populate_cluster_where_context(
                 self,
+                &merkle_handle,
+                dim,
+                only_errors,
                 &trajectory_patterns,
                 &fulltext_queries,
                 &vector_queries,
