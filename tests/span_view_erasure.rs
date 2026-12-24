@@ -1726,3 +1726,40 @@ fn stateless_open_retires_orphan_spills_and_preserves_active_scans() -> Result<(
     assert!(!live.exists());
     Ok(())
 }
+
+#[test]
+fn a_failed_rebuild_removes_runs_left_by_a_killed_one() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    seed(&db)?;
+    db.query("FLUSH")?;
+    db.mv_catalog().flush()?;
+
+    let runs_dir = dir.0.join("streaming/incremental_mvs.runs");
+    fs::create_dir_all(&runs_dir)?;
+    let stale_run = runs_dir.join("rv900.1.rrun");
+    let stale_tmp = runs_dir.join("rv900.2.rrun.tmp");
+    fs::write(&stale_run, b"abandoned")?;
+    fs::write(&stale_tmp, b"partial")?;
+
+    let path = dir.0.join("mv_states/per_user.bin");
+    let saved = dir.0.join("saved.bin");
+    fs::rename(&path, &saved)?;
+    fs::create_dir(&path)?;
+
+    assert!(db.query("DELETE FROM spans WHERE user_id = 'alice'").is_err());
+    assert!(
+        !stale_run.exists(),
+        "failed rebuild must remove leftover run file from an interrupted rebuild"
+    );
+    assert!(
+        !stale_tmp.exists(),
+        "failed rebuild must remove leftover temporary run file from an interrupted rebuild"
+    );
+
+    drop(db);
+    fs::remove_dir(&path)?;
+    fs::rename(saved, path)?;
+    let reopened = dir.open()?;
+    check_views(&reopened, false)
+}
