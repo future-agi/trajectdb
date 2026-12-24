@@ -518,12 +518,15 @@ fn asof_join_window_dateadd_unit_keyword_quarters_and_unit_named_columns() {
          ('a', '2026-04-15 00:00:00', 2, 'in_quarter'),
          ('a', '2026-05-31 18:00:00', 3, 'in_day'),
          ('a', '2026-06-01 12:00:10', 4, 'too_old_sec'),
-         ('a', '2026-06-01 12:00:45', 5, 'in_sec_window'),
-         ('a', '2026-06-01 12:01:20', 6, 'after_call')",
+         ('a', '2026-06-01 12:00:35', 5, 'in_sec_window_early'),
+         ('a', '2026-06-01 12:00:45', 6, 'in_sec_window'),
+         ('a', '2026-06-01 12:01:20', 7, 'after_call')",
     )
     .unwrap();
 
-    // 1. `dateAdd(second, -30, c.ts)` with left & right tables having a `second` column.
+    // 1a. `dateAdd(second, -30, c.ts)` with left & right tables BOTH having a `second` column:
+    // two rows lie inside the 30s window, and level 3 must anchor on `j.ts <= c.ts` (picking the
+    // latest row `in_sec_window` at 12:00:45).
     let res_sec = db
         .query(
             "SELECT c.id, j.tag FROM calls_unit c ASOF JOIN jobs_unit j \
@@ -535,6 +538,61 @@ fn asof_join_window_dateadd_unit_keyword_quarters_and_unit_named_columns() {
         res_sec.rows,
         vec![vec![JsonValue::Int(1), JsonValue::String("in_sec_window".into())]]
     );
+
+    // 1b. Direct exercise of `skip_first_unit` in `collect_asof_expr_cols`: a single-inequality
+    // `ASOF JOIN` using `dateAdd(second, -30, c.ts)` when BOTH sides have a `second` column
+    // succeeds at level 3 (because `second` is recognized as the unit keyword rather than a
+    // both-sides column, returning the earliest row >= 12:00:30 = `in_sec_window_early`).
+    let res_single_sec = db
+        .query(
+            "SELECT c.id, j.tag FROM calls_unit c ASOF JOIN jobs_unit j \
+             ON c.k = j.k AND j.ts >= dateAdd(second, -30, c.ts) \
+             ORDER BY c.id",
+        )
+        .expect("single-inequality ASOF JOIN with dateAdd(second, -30, c.ts) must succeed at level 3");
+    assert_eq!(
+        res_single_sec.rows,
+        vec![vec![
+            JsonValue::Int(1),
+            JsonValue::String("in_sec_window_early".into())
+        ]]
+    );
+
+    // 1c. Level-2 parity (`v1.13.2` semantics): under apply level 2, `collect_asof_expr_cols` does
+    // not skip unit-named columns (so the single-inequality query with `second` on both sides is
+    // rejected as lacking a cross-table inequality, matching v1.13.2), and a multi-inequality
+    // window with `dateAdd('second', -30, c.ts)` written first picks the first inequality as the
+    // ASOF match key (returning `in_sec_window_early` instead of `in_sec_window`).
+    {
+        let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let err_l2_single = db
+            .query(
+                "SELECT c.id, j.tag FROM calls_unit c ASOF JOIN jobs_unit j \
+                 ON c.k = j.k AND j.ts >= dateAdd(second, -30, c.ts) \
+                 ORDER BY c.id",
+            )
+            .expect_err("at level 2, bare `second` column on both sides must keep v1.13.2 behavior");
+        assert!(
+            matches!(err_l2_single, trajectdb::error::DbError::QueryParse(_)),
+            "expected QueryParse at level 2, got {err_l2_single:?}"
+        );
+
+        let res_l2_win = db
+            .query(
+                "SELECT c.id, j.tag FROM calls_unit c ASOF JOIN jobs_unit j \
+                 ON c.k = j.k AND j.ts >= dateAdd('second', -30, c.ts) AND j.ts <= c.ts \
+                 ORDER BY c.id",
+            )
+            .expect("level-2 window query with quoted unit must succeed");
+        assert_eq!(
+            res_l2_win.rows,
+            vec![vec![
+                JsonValue::Int(1),
+                JsonValue::String("in_sec_window_early".into())
+            ]],
+            "at level 2, first inequality `j.ts >= dateAdd(...)` must win as ASOF key (v1.13.2 parity)"
+        );
+    }
 
     // 2. `dateAdd(day, -1, c.ts)` with left table having a `day` column.
     let res_day = db

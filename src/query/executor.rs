@@ -120734,51 +120734,25 @@ fn execute_join(
         if matches!(jc.kind, JoinKind::Asof | JoinKind::AsofLeft) {
             let mut asof_pred: Option<(Expr, BinOp, Expr)> = None;
             let mut other_residuals: Vec<Expr> = Vec::new();
-
-            fn collect_asof_expr_cols(e: &Expr, out: &mut Vec<String>) {
+            let semantic_asof =
+                !crate::cluster::apply_level::legacy_asof_semantic_key_selection_active();
+            fn collect_asof_expr_cols(e: &Expr, semantic_asof: bool, out: &mut Vec<String>) {
                 match e {
                     Expr::Column(c) => out.push(c.clone()),
-                    Expr::JsonExtract { column, .. } => out.push(column.clone()),
                     Expr::Binary { left, right, .. } => {
-                        collect_asof_expr_cols(left, out);
-                        collect_asof_expr_cols(right, out);
+                        collect_asof_expr_cols(left, semantic_asof, out);
+                        collect_asof_expr_cols(right, semantic_asof, out);
                     }
-                    Expr::Not(expr)
-                    | Expr::UnaryNeg(expr)
-                    | Expr::Cast { expr, .. }
-                    | Expr::IsNull { expr, .. }
-                    | Expr::CountDistinct(expr)
-                    | Expr::InList { expr, .. }
-                    | Expr::NotInList { expr, .. } => collect_asof_expr_cols(expr, out),
-                    Expr::Between {
-                        expr, low, high, ..
-                    } => {
-                        collect_asof_expr_cols(expr, out);
-                        collect_asof_expr_cols(low, out);
-                        collect_asof_expr_cols(high, out);
-                    }
-                    Expr::Case {
-                        operand,
-                        branches,
-                        else_expr,
-                    } => {
-                        if let Some(op) = operand {
-                            collect_asof_expr_cols(op, out);
-                        }
-                        for (w, t) in branches {
-                            collect_asof_expr_cols(w, out);
-                            collect_asof_expr_cols(t, out);
-                        }
-                        if let Some(el) = else_expr {
-                            collect_asof_expr_cols(el, out);
-                        }
+                    Expr::Not(expr) | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
+                        collect_asof_expr_cols(expr, semantic_asof, out);
                     }
                     Expr::Function { name, args } => {
-                        // In unit-first date functions such as `dateAdd(second, -30, c.ts)`, the
-                        // unquoted first argument is a calendar time-unit keyword (matching
-                        // `eval_expr`), never a table column even if a table defines a column with
-                        // the same name.
-                        let skip_first_unit = is_unit_first_date_fn(name)
+                        // At level 3 (`semantic_asof`), skip unquoted calendar time-unit keywords
+                        // in unit-first date functions (e.g. `dateAdd(second, -30, c.ts)`) so a
+                        // table column with the same name never poisons side/column detection.
+                        // Below level 3, preserve v1.13.2 AST walking verbatim.
+                        let skip_first_unit = semantic_asof
+                            && is_unit_first_date_fn(name)
                             && args.len() >= 3
                             && matches!(
                                 args.first(),
@@ -120787,7 +120761,39 @@ fn execute_join(
                                         && CalendarInterval::from_unit(1, c).is_some()
                             );
                         for a in args.iter().skip(usize::from(skip_first_unit)) {
-                            collect_asof_expr_cols(a, out);
+                            collect_asof_expr_cols(a, semantic_asof, out);
+                        }
+                    }
+                    Expr::JsonExtract { column, .. } if semantic_asof => out.push(column.clone()),
+                    Expr::UnaryNeg(expr)
+                    | Expr::CountDistinct(expr)
+                    | Expr::InList { expr, .. }
+                    | Expr::NotInList { expr, .. }
+                        if semantic_asof =>
+                    {
+                        collect_asof_expr_cols(expr, semantic_asof, out);
+                    }
+                    Expr::Between {
+                        expr, low, high, ..
+                    } if semantic_asof => {
+                        collect_asof_expr_cols(expr, semantic_asof, out);
+                        collect_asof_expr_cols(low, semantic_asof, out);
+                        collect_asof_expr_cols(high, semantic_asof, out);
+                    }
+                    Expr::Case {
+                        operand,
+                        branches,
+                        else_expr,
+                    } if semantic_asof => {
+                        if let Some(op) = operand {
+                            collect_asof_expr_cols(op, semantic_asof, out);
+                        }
+                        for (w, t) in branches {
+                            collect_asof_expr_cols(w, semantic_asof, out);
+                            collect_asof_expr_cols(t, semantic_asof, out);
+                        }
+                        if let Some(el) = else_expr {
+                            collect_asof_expr_cols(el, semantic_asof, out);
                         }
                     }
                     _ => {}
@@ -120798,7 +120804,7 @@ fn execute_join(
                     return classify_side(c);
                 }
                 let mut cols: Vec<String> = Vec::new();
-                collect_asof_expr_cols(e, &mut cols);
+                collect_asof_expr_cols(e, semantic_asof, &mut cols);
                 let mut any_l = false;
                 let mut any_r = false;
                 for c in cols {
@@ -120868,8 +120874,6 @@ fn execute_join(
                     _ => false,
                 }
             }
-            let semantic_asof =
-                !crate::cluster::apply_level::legacy_asof_semantic_key_selection_active();
             if !semantic_asof {
                 for conj in residuals {
                     if asof_pred.is_none()
@@ -120900,7 +120904,7 @@ fn execute_join(
                 let expr_col_set =
                     |e: &Expr| -> std::collections::BTreeSet<(bool, bool, String)> {
                         let mut cols = Vec::new();
-                        collect_asof_expr_cols(e, &mut cols);
+                        collect_asof_expr_cols(e, semantic_asof, &mut cols);
                         cols.into_iter()
                             .filter_map(|c| {
                                 let (il, ir) = classify_side(&c);
