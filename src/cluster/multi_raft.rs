@@ -965,6 +965,30 @@ pub(crate) fn peek_raft_apply_step() -> Option<(u32, u64, u32)> {
     })
 }
 
+/// Peek the exact `(shard_id, raft_index, step_ordinal)` that the next call to
+/// [`next_raft_apply_step`] will return, without mutating thread-local counters.
+pub(crate) fn peek_next_raft_apply_step() -> Option<(u32, u64, u32)> {
+    CURRENT_RAFT_APPLY_ENTRY.with(|c| {
+        c.get().map(|(shard_id, raft_index)| {
+            let step = if IN_RAFT_APPLY_STATEMENT.with(|f| f.get()) {
+                let stmt_idx = CURRENT_RAFT_APPLY_STMT_INDEX.with(|s| s.get()).max(1);
+                let action_idx = CURRENT_RAFT_APPLY_ACTION_INDEX
+                    .with(|a| a.get())
+                    .clamp(1, RAFT_APPLY_STATEMENT_STRIDE - 1);
+                stmt_idx
+                    .saturating_mul(RAFT_APPLY_STATEMENT_STRIDE)
+                    .saturating_add(action_idx)
+            } else {
+                let next_stmt = CURRENT_RAFT_APPLY_STMT_INDEX.with(|s| s.get().saturating_add(1));
+                next_stmt
+                    .saturating_mul(RAFT_APPLY_STATEMENT_STRIDE)
+                    .saturating_add(1)
+            };
+            (shard_id, raft_index, step)
+        })
+    })
+}
+
 struct ScopedRaftApplyEntry {
     prev_entry: Option<(u32, u64)>,
     prev_step: u32,
@@ -77198,6 +77222,272 @@ mod routed_replication_tests {
 
         drop(group);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_iceberg_three_commit_add_add_expire_raft_crash_replay_stays_at_snapshot_3() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_3commit_replay_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_dir = dir.join("db");
+        let raft_dir = dir.join("raft");
+
+        let open_group = || -> (Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).expect("open db"));
+            let g = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &raft_dir,
+                Arc::clone(&db),
+            ))
+            .expect("open shard group");
+            (db, g)
+        };
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "test".into(),
+        };
+        let mk_write = |method: &str, path: &str, body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp.clone()),
+        };
+
+        let read_table = |db: &TrajectDb| -> (Option<i64>, Vec<i64>, i64, String) {
+            let (st, val) = db.iceberg_catalog().load_table("acme", "t");
+            assert_eq!(st, 200, "load_table failed: {val:?}");
+            let meta = val.get("metadata").expect("metadata");
+            let main_snap = meta
+                .get("refs")
+                .and_then(|r| r.get("main"))
+                .and_then(|m| m.get("snapshot-id"))
+                .and_then(|v| v.as_i64());
+            let mut snap_ids: Vec<i64> = meta
+                .get("snapshots")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.get("snapshot-id").and_then(|v| v.as_i64()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            snap_ids.sort_unstable();
+            let seq = meta
+                .get("last-sequence-number")
+                .and_then(|v| v.as_i64())
+                .unwrap();
+            let mloc = val
+                .get("metadata-location")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string();
+            (main_snap, snap_ids, seq, mloc)
+        };
+
+        let (db, group) = open_group();
+        group.trigger_election().unwrap();
+        let adopt_idx = group
+            .maybe_propose_apply_level_adoption()
+            .unwrap();
+        let _ = adopt_idx;
+        group.apply_committed().unwrap();
+
+        // 1. Setup: create namespace `acme` and table `acme.t`, persist `applied_index.state`.
+        let (ns_idx, _, _) = group
+            .propose_cmd_local(
+                mk_write("POST", "/v1/namespaces", br#"{"namespace":["acme"]}"#),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let (ct_idx, _, _) = group
+            .propose_cmd_local(
+                mk_write(
+                    "POST",
+                    "/v1/namespaces/acme/tables",
+                    br#"{"name":"t","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}}"#,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(ct_idx > ns_idx);
+        group.apply_committed().unwrap();
+        let base_applied_idx = group.status().unwrap().last_applied;
+        assert!(base_applied_idx >= ct_idx);
+
+        let tloc = db
+            .iceberg_catalog()
+            .load_table("acme", "t")
+            .1
+            .get("metadata")
+            .and_then(|m| m.get("location"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+
+        // 2. Propose ALL THREE commits before calling `apply_committed()` so they run in ONE apply pass:
+        //    (1) add snapshot 2 and publish to `main`
+        //    (2) add snapshot 3 and publish to `main`
+        //    (3) expire (remove) snapshot 2
+        let commit1 = format!(
+            r#"{{"requirements":[],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":2,"manifest-list":"{tloc}/metadata/s2.avro","summary":{{"operation":"append"}}}}}},{{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":2}}]}}"#
+        );
+        let commit2 = format!(
+            r#"{{"requirements":[],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":3,"manifest-list":"{tloc}/metadata/s3.avro","summary":{{"operation":"append"}}}}}},{{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":3}}]}}"#
+        );
+        let commit3 = r#"{"requirements":[],"updates":[{"action":"remove-snapshots","snapshot-ids":[2]}]}"#;
+
+        let (idx1, _, _) = group
+            .propose_cmd_local(
+                mk_write("POST", "/v1/namespaces/acme/tables/t", commit1.as_bytes()),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let (idx2, _, _) = group
+            .propose_cmd_local(
+                mk_write("POST", "/v1/namespaces/acme/tables/t", commit2.as_bytes()),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let (idx3, _, _) = group
+            .propose_cmd_local(
+                mk_write("POST", "/v1/namespaces/acme/tables/t", commit3.as_bytes()),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(idx1 < idx2 && idx2 < idx3);
+
+        // Execute all 3 commits in a single apply pass.
+        group.apply_committed().unwrap();
+        assert_eq!(group.status().unwrap().apply_error_count, 0);
+        let (main_before, snaps_before, seq_before, mloc_before) = read_table(&db);
+        assert_eq!(main_before, Some(3));
+        assert_eq!(snaps_before, vec![3]);
+        assert_eq!(seq_before, 3);
+        assert!(
+            mloc_before.ends_with("v3.metadata.json"),
+            "expected v3.metadata.json, got {mloc_before}"
+        );
+        let meta_dir = Path::new(&mloc_before).parent().unwrap().to_path_buf();
+        assert_eq!(
+            fs::read_to_string(meta_dir.join("version-hint.text")).unwrap(),
+            "3"
+        );
+        assert!(!meta_dir.join("v4.metadata.json").exists());
+
+        // 3. Simulate a crash after all 3 Iceberg commits persisted to disk but BEFORE
+        //    `applied_index.state` was updated: drop handles, rewind `applied_index.state`
+        //    to `base_applied_idx`, reopen, and replay all 3 entries!
+        let watermark = group.persist_dir.join("applied_index.state");
+        drop(group);
+        drop(db);
+        persist_applied_index(&watermark, base_applied_idx).unwrap();
+
+        let (db2, group2) = open_group();
+        assert_eq!(group2.status().unwrap().last_applied, base_applied_idx);
+        group2.trigger_election().unwrap();
+        group2.apply_committed().unwrap();
+
+        assert_eq!(
+            group2.status().unwrap().apply_error_count,
+            0,
+            "replaying all 3 commits must produce zero apply errors"
+        );
+        assert!(!db2.is_multi_raft_apply_halted());
+        assert!(group2.status().unwrap().last_applied >= idx3);
+
+        let (main_after, snaps_after, seq_after, mloc_after) = read_table(&db2);
+        assert_eq!(
+            main_after,
+            Some(3),
+            "main MUST remain at snapshot 3 after replaying add(2)+add(3)+expire(2)"
+        );
+        assert_eq!(
+            snaps_after,
+            vec![3],
+            "expired snapshot 2 MUST NOT be re-added on replay"
+        );
+        assert_eq!(
+            seq_after, seq_before,
+            "last-sequence-number MUST NOT advance on replay"
+        );
+        assert_eq!(
+            mloc_after, mloc_before,
+            "table metadata version MUST NOT change on replay"
+        );
+        assert_eq!(
+            fs::read_to_string(meta_dir.join("version-hint.text")).unwrap(),
+            "3"
+        );
+        assert!(
+            !meta_dir.join("v4.metadata.json").exists(),
+            "replay must not write a new v4.metadata.json file"
+        );
+
+        // 4. Subsequent normal commit (add snapshot 4 + publish to `main`) MUST still apply,
+        //    and single-commit crash replay of that entry MUST also stay idempotent.
+        let pre_commit4_applied = group2.status().unwrap().last_applied;
+        let commit4 = format!(
+            r#"{{"requirements":[{{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":3}}],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":4,"manifest-list":"{tloc}/metadata/s4.avro","summary":{{"operation":"append"}}}}}},{{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":4}}]}}"#
+        );
+        let (idx4, _, _) = group2
+            .propose_cmd_local(
+                mk_write("POST", "/v1/namespaces/acme/tables/t", commit4.as_bytes()),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        group2.apply_committed().unwrap();
+        assert_eq!(group2.status().unwrap().apply_error_count, 0);
+        let (main_c4, snaps_c4, seq_c4, mloc_c4) = read_table(&db2);
+        assert_eq!(main_c4, Some(4));
+        assert_eq!(snaps_c4, vec![3, 4]);
+        assert_eq!(seq_c4, 4);
+        assert!(mloc_c4.ends_with("v4.metadata.json"));
+
+        // Rewind before commit 4 and replay commit 4 alone (with `assert-ref-snapshot-id: 3`).
+        drop(group2);
+        drop(db2);
+        persist_applied_index(&watermark, pre_commit4_applied).unwrap();
+
+        let (db3, group3) = open_group();
+        group3.trigger_election().unwrap();
+        group3.apply_committed().unwrap();
+        assert_eq!(group3.status().unwrap().apply_error_count, 0);
+        assert!(!db3.is_multi_raft_apply_halted());
+        assert!(group3.status().unwrap().last_applied >= idx4);
+        let (main_c4_rep, snaps_c4_rep, seq_c4_rep, mloc_c4_rep) = read_table(&db3);
+        assert_eq!(main_c4_rep, Some(4));
+        assert_eq!(snaps_c4_rep, vec![3, 4]);
+        assert_eq!(seq_c4_rep, 4);
+        assert_eq!(mloc_c4_rep, mloc_c4);
+        assert!(!meta_dir.join("v5.metadata.json").exists());
+
+        drop(group3);
+        drop(db3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

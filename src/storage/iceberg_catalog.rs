@@ -1466,6 +1466,70 @@ impl CatalogNamespaceEntry {
     }
 }
 
+fn raft_steps_map_to_json(map: &BTreeMap<String, BTreeMap<u32, (u64, u32)>>) -> JsonValue {
+    let mut outer = BTreeMap::new();
+    for (k, per_shard) in map {
+        if per_shard.is_empty() {
+            continue;
+        }
+        let mut shard_obj = BTreeMap::new();
+        for (&shard_id, &(raft_idx, step)) in per_shard {
+            let idx_val = if raft_idx <= i64::MAX as u64 {
+                JsonValue::Int(raft_idx as i64)
+            } else {
+                JsonValue::String(raft_idx.to_string())
+            };
+            shard_obj.insert(
+                shard_id.to_string(),
+                JsonValue::Array(vec![idx_val, JsonValue::Int(i64::from(step))]),
+            );
+        }
+        outer.insert(k.clone(), JsonValue::Object(shard_obj));
+    }
+    JsonValue::Object(outer)
+}
+
+fn raft_steps_map_from_json(v: Option<&JsonValue>) -> BTreeMap<String, BTreeMap<u32, (u64, u32)>> {
+    let mut out = BTreeMap::new();
+    let Some(outer) = v.and_then(|x| x.as_object()) else {
+        return out;
+    };
+    for (k, shard_val) in outer {
+        let Some(shard_obj) = shard_val.as_object() else {
+            continue;
+        };
+        let mut per_shard = BTreeMap::new();
+        for (sid_str, pair_val) in shard_obj {
+            let Ok(shard_id) = sid_str.parse::<u32>() else {
+                continue;
+            };
+            let Some(arr) = pair_val.as_array() else {
+                continue;
+            };
+            if arr.len() < 2 {
+                continue;
+            }
+            let raft_idx = match &arr[0] {
+                JsonValue::Int(n) if *n >= 0 => *n as u64,
+                JsonValue::String(s) => match s.parse::<u64>() {
+                    Ok(n) => n,
+                    Err(_) => continue,
+                },
+                _ => continue,
+            };
+            let step = match &arr[1] {
+                JsonValue::Int(n) if *n >= 0 && *n <= u32::MAX as i64 => *n as u32,
+                _ => continue,
+            };
+            per_shard.insert(shard_id, (raft_idx, step));
+        }
+        if !per_shard.is_empty() {
+            out.insert(k.clone(), per_shard);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Default)]
 struct CatalogState {
     namespaces: BTreeMap<String, CatalogNamespaceEntry>,
@@ -1475,9 +1539,92 @@ struct CatalogState {
     /// keyed deterministically so re-creating a table at the same location advances past
     /// unpurged metadata files purely from replicated catalog state.
     dropped_metadata_versions: BTreeMap<String, i64>,
+    /// Per-table highest applied Multi-Raft `(raft_index, step)` keyed by `"{namespace}.{name}"`
+    /// -> `{ shard_id -> (raft_index, step) }`, persisted atomically inside `catalog_state.json`
+    /// so crash-replayed Raft entries before `applied_index.state` advances never re-apply.
+    table_raft_steps: BTreeMap<String, BTreeMap<u32, (u64, u32)>>,
+    /// Per-namespace highest applied Multi-Raft `(raft_index, step)` keyed by `namespace`
+    /// -> `{ shard_id -> (raft_index, step) }`.
+    namespace_raft_steps: BTreeMap<String, BTreeMap<u32, (u64, u32)>>,
 }
 
 impl CatalogState {
+    fn table_raft_key(namespace: &str, name: &str) -> String {
+        format!("{namespace}.{name}")
+    }
+
+    fn is_table_raft_step_applied(
+        &self,
+        namespace: &str,
+        name: &str,
+        shard_id: u32,
+        raft_index: u64,
+        step: u32,
+    ) -> bool {
+        let key = Self::table_raft_key(namespace, name);
+        self.table_raft_steps
+            .get(&key)
+            .and_then(|m| m.get(&shard_id))
+            .is_some_and(|&(applied_idx, applied_step)| {
+                (applied_idx, applied_step) >= (raft_index, step)
+            })
+    }
+
+    fn record_table_raft_step(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        shard_id: u32,
+        raft_index: u64,
+        step: u32,
+    ) {
+        let key = Self::table_raft_key(namespace, name);
+        self.table_raft_steps
+            .entry(key)
+            .or_default()
+            .entry(shard_id)
+            .and_modify(|v| {
+                if (raft_index, step) > *v {
+                    *v = (raft_index, step);
+                }
+            })
+            .or_insert((raft_index, step));
+    }
+
+    fn is_namespace_raft_step_applied(
+        &self,
+        namespace: &str,
+        shard_id: u32,
+        raft_index: u64,
+        step: u32,
+    ) -> bool {
+        self.namespace_raft_steps
+            .get(namespace)
+            .and_then(|m| m.get(&shard_id))
+            .is_some_and(|&(applied_idx, applied_step)| {
+                (applied_idx, applied_step) >= (raft_index, step)
+            })
+    }
+
+    fn record_namespace_raft_step(
+        &mut self,
+        namespace: &str,
+        shard_id: u32,
+        raft_index: u64,
+        step: u32,
+    ) {
+        self.namespace_raft_steps
+            .entry(namespace.to_string())
+            .or_default()
+            .entry(shard_id)
+            .and_modify(|v| {
+                if (raft_index, step) > *v {
+                    *v = (raft_index, step);
+                }
+            })
+            .or_insert((raft_index, step));
+    }
+
     fn to_json(&self) -> JsonValue {
         let mut ns_map = BTreeMap::new();
         for (ns, entry) in &self.namespaces {
@@ -1499,6 +1646,18 @@ impl CatalogState {
                 dm_map.insert(k.clone(), JsonValue::Int(*ver));
             }
             root.insert("dropped_metadata_versions".into(), JsonValue::Object(dm_map));
+        }
+        if !self.table_raft_steps.is_empty() {
+            root.insert(
+                "table_raft_steps".into(),
+                raft_steps_map_to_json(&self.table_raft_steps),
+            );
+        }
+        if !self.namespace_raft_steps.is_empty() {
+            root.insert(
+                "namespace_raft_steps".into(),
+                raft_steps_map_to_json(&self.namespace_raft_steps),
+            );
         }
         JsonValue::Object(root)
     }
@@ -1528,10 +1687,14 @@ impl CatalogState {
                 }
             }
         }
+        let table_raft_steps = raft_steps_map_from_json(v.get("table_raft_steps"));
+        let namespace_raft_steps = raft_steps_map_from_json(v.get("namespace_raft_steps"));
         Ok(Self {
             namespaces,
             pending_purges,
             dropped_metadata_versions,
+            table_raft_steps,
+            namespace_raft_steps,
         })
     }
 }
@@ -2074,6 +2237,65 @@ impl IcebergRestCatalog {
         Ok(())
     }
 
+    fn replay_noop_table_commit_response(
+        state: &CatalogState,
+        namespace: &str,
+        name: &str,
+    ) -> (u16, JsonValue) {
+        if let Some(entry) = state
+            .namespaces
+            .get(namespace)
+            .and_then(|ns| ns.tables.get(name))
+        {
+            (
+                200,
+                commit_table_result_json(&entry.metadata_location, &entry.metadata),
+            )
+        } else {
+            (200, JsonValue::Object(BTreeMap::new()))
+        }
+    }
+
+    fn replay_noop_table_create_response(
+        state: &CatalogState,
+        namespace: &str,
+        name: &str,
+    ) -> (u16, JsonValue) {
+        if let Some(entry) = state
+            .namespaces
+            .get(namespace)
+            .and_then(|ns| ns.tables.get(name))
+        {
+            (
+                200,
+                load_table_result_json(&entry.metadata_location, &entry.metadata),
+            )
+        } else {
+            (200, JsonValue::Object(BTreeMap::new()))
+        }
+    }
+
+    /// Check whether the next Multi-Raft apply step for `(namespace, name)` has already been
+    /// durably applied to this table. If so, consumes that step and returns `true` so callers
+    /// can return an idempotent 200 without re-running pre-checks against a table dropped by a
+    /// later entry in the same crash-replayed pass.
+    pub(crate) fn try_skip_applied_table_raft_step(&self, namespace: &str, name: &str) -> bool {
+        let Some((shard_id, raft_index, step)) =
+            crate::cluster::multi_raft::peek_next_raft_apply_step()
+        else {
+            return false;
+        };
+        let Ok(guard) = self.state.read() else {
+            return false;
+        };
+        if guard.is_table_raft_step_applied(namespace, name, shard_id, raft_index, step) {
+            let _ = crate::cluster::multi_raft::next_raft_apply_step();
+            true
+        } else {
+            false
+        }
+    }
+
     fn table_metadata_dir(&self, namespace: &str, name: &str) -> PathBuf {
         self.catalog_dir
             .join("warehouse")
@@ -2134,6 +2356,23 @@ impl IcebergRestCatalog {
                 return iceberg_error(500, "InternalServerError", "catalog lock poisoned");
             }
         };
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && guard.is_namespace_raft_step_applied(namespace, shard_id, raft_index, step)
+        {
+            let props_out = guard
+                .namespaces
+                .get(namespace)
+                .map(|ns| &ns.properties)
+                .unwrap_or(&properties);
+            let mut body = BTreeMap::new();
+            body.insert(
+                "namespace".into(),
+                JsonValue::Array(vec![JsonValue::String(namespace.to_string())]),
+            );
+            body.insert("properties".into(), string_map_to_json(props_out));
+            return (200, JsonValue::Object(body));
+        }
         if guard.namespaces.contains_key(namespace) {
             return iceberg_error(
                 409,
@@ -2149,6 +2388,9 @@ impl IcebergRestCatalog {
                 tables: BTreeMap::new(),
             },
         );
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            next.record_namespace_raft_step(namespace, shard_id, raft_index, step);
+        }
         if let Err(e) = self.persist_state(&next) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
@@ -2201,6 +2443,12 @@ impl IcebergRestCatalog {
                 return iceberg_error(500, "InternalServerError", "catalog lock poisoned");
             }
         };
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && guard.is_namespace_raft_step_applied(namespace, shard_id, raft_index, step)
+        {
+            return (204, JsonValue::Null);
+        }
         let Some(entry) = guard.namespaces.get(namespace) else {
             return iceberg_error(
                 404,
@@ -2217,6 +2465,9 @@ impl IcebergRestCatalog {
         }
         let mut next = guard.clone();
         next.namespaces.remove(namespace);
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            next.record_namespace_raft_step(namespace, shard_id, raft_index, step);
+        }
         if let Err(e) = self.persist_state(&next) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
@@ -2416,6 +2667,12 @@ impl IcebergRestCatalog {
                 return iceberg_error(500, "InternalServerError", "catalog lock poisoned");
             }
         };
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && guard.is_table_raft_step_applied(namespace, name, shard_id, raft_index, step)
+        {
+            return Self::replay_noop_table_create_response(&guard, namespace, name);
+        }
         let Some(ns_entry) = guard.namespaces.get(namespace) else {
             return iceberg_error(
                 404,
@@ -2574,6 +2831,9 @@ impl IcebergRestCatalog {
                 },
             );
         }
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            next.record_table_raft_step(namespace, name, shard_id, raft_index, step);
+        }
         if let Err(e) = self.persist_state(&next) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
@@ -2668,6 +2928,12 @@ impl IcebergRestCatalog {
             .state
             .write()
             .map_err(|_| DbError::LockPoisoned("IcebergRestCatalog state lock poisoned".into()))?;
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && guard.is_table_raft_step_applied(namespace, name, shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
         let mut next = guard.clone();
         let ns_entry = next.namespaces.entry(namespace.to_string()).or_default();
         ns_entry.tables.insert(
@@ -2678,6 +2944,9 @@ impl IcebergRestCatalog {
                 metadata: metadata_json,
             },
         );
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            next.record_table_raft_step(namespace, name, shard_id, raft_index, step);
+        }
         self.persist_state(&next)?;
         *guard = next;
         Ok(())
@@ -2765,6 +3034,12 @@ impl IcebergRestCatalog {
                 return iceberg_error(500, "InternalServerError", "catalog lock poisoned");
             }
         };
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && guard.is_table_raft_step_applied(namespace, name, shard_id, raft_index, step)
+        {
+            return Self::replay_noop_table_commit_response(&guard, namespace, name);
+        }
         let Some(ns_entry) = guard.namespaces.get(namespace) else {
             return iceberg_error(
                 404,
@@ -3005,6 +3280,9 @@ impl IcebergRestCatalog {
             tbl_mut.metadata_location = new_metadata_location.clone();
             tbl_mut.metadata = new_metadata_val.clone();
         }
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            next.record_table_raft_step(namespace, name, shard_id, raft_index, step);
+        }
         if let Err(e) = self.persist_state(&next) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
@@ -3040,6 +3318,12 @@ impl IcebergRestCatalog {
                 return iceberg_error(500, "InternalServerError", "catalog lock poisoned");
             }
         };
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && guard.is_table_raft_step_applied(namespace, name, shard_id, raft_index, step)
+        {
+            return Self::replay_noop_table_commit_response(&guard, namespace, name);
+        }
         let Some(ns_entry) = guard.namespaces.get(namespace) else {
             return iceberg_error(
                 404,
@@ -4329,6 +4613,9 @@ impl IcebergRestCatalog {
             tbl_mut.metadata_location = new_metadata_location.clone();
             tbl_mut.metadata = new_metadata_val.clone();
         }
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            next.record_table_raft_step(namespace, name, shard_id, raft_index, step);
+        }
         if let Err(e) = self.persist_state(&next) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
@@ -4438,6 +4725,12 @@ impl IcebergRestCatalog {
                 return iceberg_error(500, "InternalServerError", "catalog lock poisoned");
             }
         };
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && guard.is_table_raft_step_applied(namespace, table, shard_id, raft_index, step)
+        {
+            return Self::replay_noop_table_commit_response(&guard, namespace, table);
+        }
         let Some(ns_entry) = guard.namespaces.get(namespace) else {
             return iceberg_error(
                 404,
@@ -4586,6 +4879,9 @@ impl IcebergRestCatalog {
             tbl_mut.metadata_location = new_metadata_location.clone();
             tbl_mut.metadata = new_metadata_val.clone();
         }
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            next.record_table_raft_step(namespace, table, shard_id, raft_index, step);
+        }
         if let Err(e) = self.persist_state(&next) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
@@ -4628,6 +4924,12 @@ impl IcebergRestCatalog {
                 return iceberg_error(500, "InternalServerError", "catalog lock poisoned");
             }
         };
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && guard.is_table_raft_step_applied(namespace, table, shard_id, raft_index, step)
+        {
+            return Self::replay_noop_table_commit_response(&guard, namespace, table);
+        }
         let Some(ns_entry) = guard.namespaces.get(namespace) else {
             return iceberg_error(
                 404,
@@ -4739,6 +5041,9 @@ impl IcebergRestCatalog {
         {
             tbl_mut.metadata_location = new_metadata_location.clone();
             tbl_mut.metadata = new_metadata_val.clone();
+        }
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            next.record_table_raft_step(namespace, table, shard_id, raft_index, step);
         }
         if let Err(e) = self.persist_state(&next) {
             return iceberg_error(500, "InternalServerError", e.to_string());
@@ -5083,6 +5388,18 @@ impl IcebergRestCatalog {
                     return iceberg_error(500, "InternalServerError", "catalog lock poisoned");
                 }
             };
+            let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+            let has_matching_pending = purge_requested
+                && guard
+                    .pending_purges
+                    .keys()
+                    .any(|k| pending_purge_key_matches(k, namespace, name));
+            if let Some((shard_id, raft_index, step)) = raft_step
+                && !has_matching_pending
+                && guard.is_table_raft_step_applied(namespace, name, shard_id, raft_index, step)
+            {
+                return (204, JsonValue::Null);
+            }
             let existing_entry = guard
                 .namespaces
                 .get(namespace)
@@ -5229,6 +5546,9 @@ impl IcebergRestCatalog {
                         }
                         None
                     };
+                    if let Some((shard_id, raft_index, step)) = raft_step {
+                        next.record_table_raft_step(namespace, name, shard_id, raft_index, step);
+                    }
                     if let Err(e) = self.persist_state(&next) {
                         return iceberg_error(500, "InternalServerError", e.to_string());
                     }
@@ -10691,6 +11011,174 @@ mod tests {
         );
         IcebergRestCatalog::open(&dir, "file:///tmp/wh")
             .expect("catalog must remain reopenable after rejected statistics and nested struct updates");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_iceberg_catalog_raft_step_idempotency_multi_action_and_backward_compat() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_cat_raft_steps_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy catalog_state.json without raft step fields opens cleanly.
+        fs::write(
+            dir.join("catalog_state.json"),
+            r#"{"namespaces":{"legacy":{"properties":{},"tables":{}}},"version":1}"#,
+        )
+        .unwrap();
+        let cat = IcebergRestCatalog::open(&dir, "").unwrap();
+        assert_eq!(cat.get_namespace("legacy").0, 200);
+
+        // Standalone write (outside Raft apply) must omit table_raft_steps/namespace_raft_steps.
+        assert_eq!(cat.create_namespace("standalone", BTreeMap::new()).0, 200);
+        let raw_standalone = fs::read_to_string(dir.join("catalog_state.json")).unwrap();
+        assert!(!raw_standalone.contains("table_raft_steps"));
+        assert!(!raw_standalone.contains("namespace_raft_steps"));
+
+        // 2. Multi-action single Raft entry (two commits on the same table inside one Raft index):
+        //    both actions apply on first run, and replaying the entire Raft entry skips both cleanly.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 10, || {
+            assert_eq!(cat.create_namespace("acme", BTreeMap::new()).0, 200);
+            assert_eq!(
+                cat.create_table(
+                    "acme",
+                    "multi",
+                    vec![IcebergFieldDef::new(1, "id", "long", true)],
+                    BTreeMap::new(),
+                    None,
+                )
+                .0,
+                200
+            );
+        });
+        let tloc = cat
+            .load_table("acme", "multi")
+            .1
+            .get("metadata")
+            .and_then(|m| m.get("location"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+
+        let add_snap = |sid: i64| -> Vec<JsonValue> {
+            let body = format!(
+                r#"[{{"action":"add-snapshot","snapshot":{{"snapshot-id":{sid},"manifest-list":"{tloc}/metadata/s{sid}.avro","summary":{{"operation":"append"}}}}}},{{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":{sid}}}]"#
+            );
+            json::parse(&body).unwrap().as_array().unwrap().to_vec()
+        };
+
+        let u2 = add_snap(2);
+        let u3 = add_snap(3);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+            let (st1, _) = cat.commit_table_updates("acme", "multi", &[], &u2);
+            assert_eq!(st1, 200);
+            let (st2, _) = cat.commit_table_updates("acme", "multi", &[], &u3);
+            assert_eq!(st2, 200);
+        });
+        let (_, load_after_11) = cat.load_table("acme", "multi");
+        assert_eq!(
+            load_after_11
+                .get("metadata")
+                .and_then(|m| m.get("last-sequence-number"))
+                .and_then(|v| v.as_i64()),
+            Some(2),
+            "both actions in single Raft entry 11 must apply"
+        );
+        let mloc_11 = load_after_11
+            .get("metadata-location")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        // Verify on-disk Iceberg v2 metadata file contains ZERO non-standard raft step keys.
+        let parsed_meta = json::parse(&fs::read_to_string(&mloc_11).unwrap()).unwrap();
+        let meta_obj = parsed_meta.as_object().unwrap();
+        assert!(!meta_obj.contains_key("table_raft_steps"));
+        assert!(!meta_obj.contains_key("namespace_raft_steps"));
+        assert!(!meta_obj.contains_key("raft_step"));
+
+        // Reopen from disk and replay the entire multi-action Raft entry 11.
+        let cat_reopened = IcebergRestCatalog::open(&dir, "").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+            let (st1, _) = cat_reopened.commit_table_updates("acme", "multi", &[], &u2);
+            assert_eq!(st1, 200);
+            let (st2, _) = cat_reopened.commit_table_updates("acme", "multi", &[], &u3);
+            assert_eq!(st2, 200);
+        });
+        let (_, load_replayed) = cat_reopened.load_table("acme", "multi");
+        assert_eq!(
+            load_replayed
+                .get("metadata")
+                .and_then(|m| m.get("last-sequence-number"))
+                .and_then(|v| v.as_i64()),
+            Some(2),
+            "replaying multi-action entry 11 must not bump sequence number"
+        );
+        assert_eq!(
+            load_replayed.get("metadata-location").and_then(|v| v.as_str()),
+            Some(mloc_11.as_str())
+        );
+
+        // 3. Create + commit + drop in one unpersisted pass: replaying all 3 keeps table dropped.
+        let u5 = add_snap(5);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 20, || {
+            assert_eq!(
+                cat_reopened
+                    .create_table(
+                        "acme",
+                        "dropme",
+                        vec![IcebergFieldDef::new(1, "id", "long", true)],
+                        BTreeMap::new(),
+                        None,
+                    )
+                    .0,
+                200
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 21, || {
+            assert_eq!(
+                cat_reopened.commit_table_updates("acme", "dropme", &[], &u5).0,
+                200
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 22, || {
+            assert_eq!(cat_reopened.drop_table("acme", "dropme").0, 204);
+        });
+        assert_eq!(cat_reopened.load_table("acme", "dropme").0, 404);
+
+        let cat_reopened2 = IcebergRestCatalog::open(&dir, "").unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 20, || {
+            assert_eq!(
+                cat_reopened2
+                    .create_table(
+                        "acme",
+                        "dropme",
+                        vec![IcebergFieldDef::new(1, "id", "long", true)],
+                        BTreeMap::new(),
+                        None,
+                    )
+                    .0,
+                200
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 21, || {
+            assert_eq!(
+                cat_reopened2.commit_table_updates("acme", "dropme", &[], &u5).0,
+                200
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 22, || {
+            assert_eq!(cat_reopened2.drop_table("acme", "dropme").0, 204);
+        });
+        assert_eq!(
+            cat_reopened2.load_table("acme", "dropme").0,
+            404,
+            "table dropped at entry 22 must stay dropped after replaying entries 20..=22"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
