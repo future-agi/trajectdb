@@ -587,12 +587,6 @@ fn e2e_level_2_cluster_upgrades_to_level_3_with_dml_filter_parity_and_rollback_r
         db.flush().expect("flush seeded spans");
     }
 
-    let ddl_idx = commit_ddl(
-        &nodes,
-        "CREATE TABLE l3_probe (id Int64, cnt Int64) ENGINE = MergeTree ORDER BY id",
-    );
-    wait_all_applied(&nodes, ddl_idx, Duration::from_secs(10));
-
     // 2. Rolling upgrade nodes 1 & 2 to APPLY_LEVEL_MAX (3) while node 3 remains on level 2.
     for idx in [0usize, 1usize] {
         let id = addrs[idx].0;
@@ -607,14 +601,15 @@ fn e2e_level_2_cluster_upgrades_to_level_3_with_dml_filter_parity_and_rollback_r
     }
 
     let _ = wait_for_leader(&nodes, Duration::from_secs(6));
-    let l2_probe_idx = commit_ddl(
+    let l2_del_idx = commit_ddl(
         &nodes,
-        r#"INSERT INTO l3_probe VALUES (1, (SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')))"#,
+        r#"DELETE FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')"#,
     );
-    wait_all_applied(&nodes, l2_probe_idx, Duration::from_secs(10));
+    wait_all_applied(&nodes, l2_del_idx, Duration::from_secs(10));
     std::thread::sleep(Duration::from_millis(350));
 
-    // All 3 replicas MUST stay at apply level 2 and agree on level-2 DML count = 1 (inline only).
+    // All 3 replicas MUST stay at apply level 2 and agree on level-2 DML deletion: only the
+    // inline < 2 KiB span is deleted, leaving the offloaded >= 2 KiB span on every replica.
     for (i, n) in nodes.iter().flatten().enumerate() {
         assert_eq!(
             n.shard_status(0).expect("status").apply_level,
@@ -622,18 +617,18 @@ fn e2e_level_2_cluster_upgrades_to_level_3_with_dml_filter_parity_and_rollback_r
             "mixed level-2/level-3 cluster node {i} must stay at apply level 2"
         );
     }
-    let query_cnt = |db: &TrajectDb, id: i64| -> i64 {
+    let count_spans = |db: &TrajectDb| -> i64 {
         let res = db
-            .query(&format!("SELECT cnt FROM l3_probe WHERE id = {id}"))
-            .expect("query l3_probe");
-        assert_eq!(res.rows.len(), 1, "expected 1 row for id={id}");
-        res.rows[0][0].as_i64().expect("integer cnt")
+            .query("SELECT count() FROM spans")
+            .expect("count spans");
+        assert_eq!(res.rows.len(), 1);
+        res.rows[0][0].as_i64().expect("integer span count")
     };
     for (i, db) in dbs.iter().flatten().enumerate() {
         assert_eq!(
-            query_cnt(db, 1),
+            count_spans(db),
             1,
-            "node {i} must match v1.13.2 level-2 filter count (1) before level-3 adoption"
+            "node {i} must preserve v1.13.2 level-2 DELETE semantics (only inline span deleted)"
         );
     }
 
@@ -647,19 +642,19 @@ fn e2e_level_2_cluster_upgrades_to_level_3_with_dml_filter_parity_and_rollback_r
     dbs[2] = Some(db3_up);
 
     wait_all_apply_level(&nodes, APPLY_LEVEL_MAX, Duration::from_secs(10));
-    let l3_probe_idx = commit_ddl(
+    let l3_del_idx = commit_ddl(
         &nodes,
-        r#"INSERT INTO l3_probe VALUES (2, (SELECT count() FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')))"#,
+        r#"DELETE FROM spans WHERE ANY_ATTR_CONTAINS('print("done")')"#,
     );
-    wait_all_applied(&nodes, l3_probe_idx, Duration::from_secs(10));
+    wait_all_applied(&nodes, l3_del_idx, Duration::from_secs(10));
 
-    // Historical row stays 1; post-adoption level-3 DML row evaluates to 2 on every replica.
+    // At level 3, the replicated DELETE decodes the offloaded >= 2 KiB JSON attribute and
+    // deletes the remaining span identically on every replica (0 spans remaining).
     for (i, db) in dbs.iter().flatten().enumerate() {
-        assert_eq!(query_cnt(db, 1), 1, "node {i} historical level-2 row");
         assert_eq!(
-            query_cnt(db, 2),
-            2,
-            "node {i} post-adoption level-3 DML must match both offloaded and inline spans"
+            count_spans(db),
+            0,
+            "node {i} post-adoption level-3 DELETE must match and delete the offloaded >= 2 KiB span"
         );
     }
 
