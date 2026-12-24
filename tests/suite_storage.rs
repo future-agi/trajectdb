@@ -16,8 +16,6 @@ mod custom_table_delete_rows_and_cleanup;
 mod custom_table_recovery_fail_closed;
 #[path = "sql_tx_staging_and_savepoints.rs"]
 mod sql_tx_staging_and_savepoints;
-#[path = "iceberg_timestamp_monotonicity.rs"]
-mod iceberg_timestamp_monotonicity;
 #[path = "e2e_seg_stats_and_bloom.rs"]
 mod e2e_seg_stats_and_bloom;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
@@ -28,6 +26,12 @@ mod e2e_embedded_memory_symlink_and_cli_jsonl;
 mod e2e_lww_equal_version_tiebreak;
 #[path = "e2e_merkle_lww_reclaim.rs"]
 mod e2e_merkle_lww_reclaim;
+#[path = "e2e_merkle_pack_rotation_fault.rs"]
+mod e2e_merkle_pack_rotation_fault;
+#[path = "e2e_gc_retired_segments_delete_errors.rs"]
+mod e2e_gc_retired_segments_delete_errors;
+#[path = "e2e_gcs_conditional_create_keepalive.rs"]
+mod e2e_gcs_conditional_create_keepalive;
 #[path = "e2e_non_finite_float_preservation.rs"]
 mod e2e_non_finite_float_preservation;
 #[path = "e2e_object_store_timed_publisher.rs"]
@@ -236,5 +240,7 @@ mod tra53_replay;
 mod e2e_object_store_primary_manifest_refresh;
 #[path = "e2e_vector_hnsw_ivf_lww_erasure.rs"]
 mod e2e_vector_hnsw_ivf_lww_erasure;
+#[path = "iceberg_timestamp_monotonicity.rs"]
+mod iceberg_timestamp_monotonicity;
 #[path = "whole_row_lww_property.rs"]
 mod whole_row_lww_property;

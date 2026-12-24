@@ -11778,7 +11778,7 @@ fn dispatch_grpc_stream(
                     }
 
                     if let Err(e) =
-                        db.query_in_session("BEGIN", resolved_role.as_deref(), &session_id)
+                        db.begin_tx_in_with_ttl(&session_id, false, FLIGHT_TRANSACTION_TTL)
                     {
                         return send_grpc_error(
                             w,
@@ -11787,7 +11787,6 @@ fn dispatch_grpc_stream(
                             &e.to_string(),
                         );
                     }
-                    let _ = db.set_tx_ttl_in(&session_id, FLIGHT_TRANSACTION_TTL);
                     {
                         let Ok(mut guard) = flight_state.transactions.lock() else {
                             let _ = db.query_in_session(
@@ -11942,6 +11941,49 @@ fn dispatch_grpc_stream(
                         );
                     };
                     let Some(tx) = entry else {
+                        let expired_sid = format!("flight-tx-{tx_id}");
+                        if db.is_tx_session_expired(&expired_sid) {
+                            return match end_action {
+                                1 => match db.query_in_session(
+                                    "COMMIT",
+                                    resolved_role.as_deref(),
+                                    &expired_sid,
+                                ) {
+                                    Ok(_) => send_grpc_error(
+                                        w,
+                                        stream_id,
+                                        GRPC_INVALID_ARGUMENT,
+                                        "SQLSTATE 25P02: transaction expired and was rolled back; execute ROLLBACK to reset session",
+                                    ),
+                                    Err(e) => send_grpc_error(
+                                        w,
+                                        stream_id,
+                                        grpc_error_code_for_db(&e),
+                                        &e.to_string(),
+                                    ),
+                                },
+                                2 => match db.query_in_session(
+                                    "ROLLBACK",
+                                    resolved_role.as_deref(),
+                                    &expired_sid,
+                                ) {
+                                    Ok(_) => send_grpc_response_messages(
+                                        w,
+                                        stream_id,
+                                        &[],
+                                        GRPC_OK,
+                                        None,
+                                    ),
+                                    Err(e) => send_grpc_error(
+                                        w,
+                                        stream_id,
+                                        grpc_error_code_for_db(&e),
+                                        &e.to_string(),
+                                    ),
+                                },
+                                _ => unreachable!(),
+                            };
+                        }
                         return send_grpc_error(
                             w,
                             stream_id,
@@ -14150,7 +14192,8 @@ mod tests {
         let state = FlightSqlSessionState::new([0x11u8; 32]);
         let tx_id = state.alloc_id();
         let session_id = format!("flight-tx-{tx_id}");
-        db.begin_tx_in(&session_id).unwrap();
+        db.begin_tx_in_with_ttl(&session_id, false, FLIGHT_TRANSACTION_TTL)
+            .unwrap();
         assert!(db.in_transaction_in(&session_id));
 
         {

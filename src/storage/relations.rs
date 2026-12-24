@@ -3290,6 +3290,8 @@ pub struct TransactionState {
     /// Optional inactivity/TTL deadline (used for remote Arrow Flight SQL transactions so
     /// abandoned sessions release their share of the process-wide staged byte limit automatically).
     pub expires_at: Option<std::time::Instant>,
+    /// Original TTL duration configured on this transaction (preserved across `AND CHAIN`).
+    pub ttl: Option<std::time::Duration>,
     /// Undo log populated only while `savepoints` is non-empty or an internal batch checkpoint is active.
     undo_log: Vec<TxOverlayUndo>,
     /// Nesting depth of internal statement-atomicity checkpoints (does not count against user savepoints).
@@ -3319,6 +3321,7 @@ impl TransactionState {
             staged_builtin_writes: Vec::new(),
             staged_bytes: 0,
             expires_at: None,
+            ttl: None,
             undo_log: Vec::new(),
             internal_undo_depth: 0,
             savepoints: Vec::new(),
@@ -3328,6 +3331,11 @@ impl TransactionState {
     #[inline]
     pub fn has_writes(&self) -> bool {
         !self.deltas.is_empty() || !self.staged_builtin_writes.is_empty()
+    }
+
+    #[inline]
+    pub fn undo_log_len(&self) -> usize {
+        self.undo_log.len()
     }
 
     #[inline]

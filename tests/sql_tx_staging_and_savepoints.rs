@@ -9,14 +9,21 @@
 //!    `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `ALTER TABLE ADD COLUMN`, `CREATE TABLE`, and
 //!    `DROP TABLE`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use trajectdb::codec::json::JsonValue;
+use trajectdb::codec::protobuf::{ProtoReader, ProtoWriter, WireType};
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::error::DbError;
+use trajectdb::server::grpc::{
+    spawn_grpc_server, GrpcServerConfig, FLIGHT_SQL_ACTION_BEGIN_TRANSACTION_REQ,
+    FLIGHT_SQL_ACTION_END_TRANSACTION_REQ, FLIGHT_SQL_CMD_STATEMENT_UPDATE,
+};
 use trajectdb::storage::relations::ColumnDef;
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -143,6 +150,7 @@ fn tx_savepoint_and_builtin_staging_positive_control() {
 /// `DbError::ResourceExhausted` rather than buffering unbounded memory.
 #[test]
 fn tx_staged_builtin_span_writes_enforce_byte_limit() {
+    let _proc_lock = PROC_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let g = DirGuard(temp_dir("builtin_cap"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
 
@@ -252,6 +260,7 @@ fn tx_process_wide_staged_byte_cap_and_release_on_rollback() {
 /// index maps.
 #[test]
 fn tx_per_row_savepoints_are_o_delta_without_cloning_overlay() {
+    let _proc_lock = PROC_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let g = DirGuard(temp_dir("sp_perf"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
     db.create_table(
@@ -275,7 +284,6 @@ fn tx_per_row_savepoints_are_o_delta_without_cloning_overlay() {
 
     // Baseline: 60 (SAVEPOINT + INSERT 1 row) with 0 pre-staged rows.
     db.begin_tx_in("base_sp").unwrap();
-    let t0 = Instant::now();
     for i in 0..60i64 {
         db.savepoint_in("base_sp", &format!("sp_{i}")).unwrap();
         let mut row = BTreeMap::new();
@@ -284,7 +292,7 @@ fn tx_per_row_savepoints_are_o_delta_without_cloning_overlay() {
         db.insert_into_table_in("base_sp", "orm_rows", vec![row])
             .unwrap();
     }
-    let baseline_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let baseline_undo_len = db.tx_undo_log_len_in("base_sp").unwrap();
     db.rollback_tx_in("base_sp").unwrap();
 
     // Pre-stage 20,000 rows, then run 60 (SAVEPOINT + INSERT 1 row) iterations.
@@ -298,8 +306,9 @@ fn tx_per_row_savepoints_are_o_delta_without_cloning_overlay() {
     }
     db.insert_into_table_in("heavy_sp", "orm_rows", batch)
         .unwrap();
+    // Before any savepoint is created, the undo log must remain completely empty.
+    assert_eq!(db.tx_undo_log_len_in("heavy_sp"), Some(0));
 
-    let t1 = Instant::now();
     for i in 0..60i64 {
         db.savepoint_in("heavy_sp", &format!("sp_{i}")).unwrap();
         let mut row = BTreeMap::new();
@@ -308,7 +317,18 @@ fn tx_per_row_savepoints_are_o_delta_without_cloning_overlay() {
         db.insert_into_table_in("heavy_sp", "orm_rows", vec![row])
             .unwrap();
     }
-    let heavy_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let heavy_undo_len = db.tx_undo_log_len_in("heavy_sp").unwrap();
+    // Structural O(delta) invariant: 60 single-row inserts over 20,000 pre-staged rows record
+    // exactly 60 O(1) undo entries (independent of N), matching the 0-row baseline (1 initial
+    // table-overlay creation entry + 60 single-row insert entries = 61).
+    assert_eq!(
+        baseline_undo_len, 61,
+        "0-row baseline must record 1 overlay creation + 60 O(1) insert undo entries"
+    );
+    assert_eq!(
+        heavy_undo_len, 60,
+        "undo log growth over 20,000 pre-staged rows must be exactly 1 O(1) entry per insert"
+    );
 
     // Verify rollback to an intermediate savepoint restores exact count & PK availability.
     db.rollback_to_savepoint_in("heavy_sp", "sp_30").unwrap();
@@ -328,13 +348,6 @@ fn tx_per_row_savepoints_are_o_delta_without_cloning_overlay() {
         "PK from before savepoint must remain enforced after rollback"
     );
     db.rollback_tx_in("heavy_sp").unwrap();
-
-    // With Arc::make_mut deep-cloning 20,000-entry BTreeMap + PK HashMaps 60 times,
-    // `heavy_ms` is ~150-500ms; with an O(delta) undo log it is < 25ms (comparable to baseline).
-    assert!(
-        heavy_ms < 50.0,
-        "60 per-row savepoints over 20,000 staged rows must be O(delta), not O(N*S): heavy={heavy_ms:.2}ms (baseline={baseline_ms:.2}ms)"
-    );
 }
 
 /// Failed multi-op `mutate_user_table_in` batches inside a transaction must roll back earlier ops
@@ -673,10 +686,9 @@ fn tx_expired_session_refuses_writes_and_commit_until_rollback_and_flight_sessio
         .unwrap();
     db.query("INSERT INTO exp_tbl VALUES (1, 'seed')").unwrap();
 
-    // 1. Open a Flight-style transaction session, stage a row, set a short TTL, and let it expire.
+    // 1. Open a Flight-style transaction session with TTL, stage a row, and let it expire.
     let sid = "flight-tx-777";
-    db.query_in_session("BEGIN", None, sid).unwrap();
-    db.set_tx_ttl_in(sid, std::time::Duration::from_millis(20))
+    db.begin_tx_in_with_ttl(sid, false, Duration::from_millis(20))
         .unwrap();
     db.query_in_session("INSERT INTO exp_tbl VALUES (2, 'staged')", None, sid)
         .unwrap();
@@ -787,6 +799,7 @@ fn tx_expired_session_refuses_writes_and_commit_until_rollback_and_flight_sessio
 /// staging cap.
 #[test]
 fn tx_staged_span_counts_tool_calls_and_message_parts_bytes() {
+    let _proc_lock = PROC_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::sync::Arc;
     use trajectdb::model::span::{ChatMessage, Span, ToolCall};
     use trajectdb::storage::relations::{estimate_span_bytes, TransactionState};
@@ -838,4 +851,554 @@ fn tx_staged_span_counts_tool_calls_and_message_parts_bytes() {
         hit_cap,
         "17 x 4 MiB tool-call spans (~68 MiB) must hit ResourceExhausted against 64 MiB tx cap"
     );
+}
+
+/// An `INSERT INTO spans` or relational/custom-table `INSERT` that starts while a transaction
+/// is still active and finishes preparing rows after the transaction's TTL expires must fail
+/// explicitly (`SQLSTATE 25P02`) and store zero rows outside the transaction.
+#[test]
+fn tx_mid_statement_expiry_refuses_spans_relational_and_custom_table_writes() {
+    let _proc_lock = PROC_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = DirGuard(temp_dir("mid_stmt_exp"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    db.query("CREATE TABLE seed_t (id INT PRIMARY KEY, v TEXT)")
+        .unwrap();
+    db.query("CREATE TABLE rel_mid (id INT PRIMARY KEY, v TEXT)")
+        .unwrap();
+    db.query("CREATE TABLE ct_mid (id Int64, v String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+
+    // Calibrate a compact expression whose evaluation takes ~40ms across 16 rows while SQL
+    // parsing stays well under 2ms, so `ensure_tx_session_usable` runs while the tx is active
+    // and row preparation crosses the 8ms TTL deadline reliably.
+    let probe_lit = "abcdefghij".repeat(400); // 4 KiB literal
+    let probe_sql = format!("SELECT length(REPLACE_REGEXP_ALL('{probe_lit}', '[aeiou]', 'X'))");
+    let probe_t0 = Instant::now();
+    let _ = db.query(&probe_sql).unwrap();
+    let one_eval_us = probe_t0.elapsed().as_micros().max(50) as usize;
+    let repeat_cnt = ((400usize * 5_000) / one_eval_us).clamp(200, 3_000);
+    let lit = "abcdefghij".repeat(repeat_cnt);
+    let slow_expr = format!("REPLACE_REGEXP_ALL('{lit}', '[aeiou]', 'X')");
+
+    // 1. `INSERT INTO spans` starting before TTL and finishing row prep after TTL.
+    let span_tuples: Vec<String> = (1..=16u64)
+        .map(|i| {
+            format!(
+                "('{:032x}','{:016x}','mid_span_{i}',{slow_expr})",
+                0xaa00 + i,
+                0xbb00 + i
+            )
+        })
+        .collect();
+    let span_sql = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES {}",
+        span_tuples.join(",")
+    );
+    let s_spans = "mid_exp_spans";
+    db.begin_tx_in(s_spans).unwrap();
+    db.query_in_session("INSERT INTO seed_t VALUES (1, 'staged_before_exp')", None, s_spans)
+        .unwrap();
+    db.set_tx_ttl_in(s_spans, Duration::from_millis(8)).unwrap();
+    let res_spans = db.query_in_session(&span_sql, None, s_spans);
+    let err_spans = res_spans.expect_err("mid-statement expired INSERT INTO spans must fail");
+    assert!(
+        err_spans.to_string().contains("25P02"),
+        "expected SQLSTATE 25P02 on mid-statement expired span insert, got: {err_spans}"
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "zero spans may be stored outside an expired transaction"
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM seed_t").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "earlier staged relational writes must also be rolled back on expiry"
+    );
+    db.query_in_session("ROLLBACK", None, s_spans).unwrap();
+
+    // 2. Relational user-table `INSERT` crossing TTL mid-statement.
+    let rel_tuples: Vec<String> = (1..=16u64)
+        .map(|i| format!("({i}, {slow_expr})"))
+        .collect();
+    let rel_sql = format!(
+        "INSERT INTO rel_mid (id, v) VALUES {}",
+        rel_tuples.join(",")
+    );
+    let s_rel = "mid_exp_rel";
+    db.begin_tx_in(s_rel).unwrap();
+    db.set_tx_ttl_in(s_rel, Duration::from_millis(8)).unwrap();
+    let err_rel = db
+        .query_in_session(&rel_sql, None, s_rel)
+        .expect_err("mid-statement expired relational INSERT must fail");
+    assert!(
+        err_rel.to_string().contains("25P02"),
+        "expected SQLSTATE 25P02 on mid-statement expired relational insert, got: {err_rel}"
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM rel_mid").unwrap().rows[0][0].as_i64(),
+        Some(0)
+    );
+    db.query_in_session("ROLLBACK", None, s_rel).unwrap();
+
+    // 3. Custom `.ctseg` table `INSERT` inside active and expired transactions.
+    let ct_tuples: Vec<String> = (1..=16u64)
+        .map(|i| format!("({i}, {slow_expr})"))
+        .collect();
+    let ct_sql = format!("INSERT INTO ct_mid (id, v) VALUES {}", ct_tuples.join(","));
+    let s_ct = "mid_exp_ct";
+    db.begin_tx_in(s_ct).unwrap();
+    db.set_tx_ttl_in(s_ct, Duration::from_millis(20)).unwrap();
+    // While active, custom table insert is refused (0A000); after TTL expiry, refused (25P02).
+    assert!(
+        db.query_in_session(&ct_sql, None, s_ct).is_err(),
+        "custom table INSERT inside active tx must fail"
+    );
+    std::thread::sleep(Duration::from_millis(35));
+    let err_ct = db
+        .query_in_session(&ct_sql, None, s_ct)
+        .expect_err("custom table INSERT on expired tx must fail");
+    assert!(
+        err_ct.to_string().contains("25P02"),
+        "expected SQLSTATE 25P02 on expired custom table insert, got: {err_ct}"
+    );
+    assert_eq!(
+        db.query("SELECT count() FROM ct_mid").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "zero custom-table rows may be stored under active or expired tx"
+    );
+    db.query_in_session("ROLLBACK", None, s_ct).unwrap();
+}
+
+/// `COMMIT AND CHAIN` and `ROLLBACK AND CHAIN` must copy the transaction's TTL into the newly
+/// chained transaction, and explicit/prepared `BEGIN` or expired `ROLLBACK AND CHAIN` on a
+/// `flight-tx-*` session must be refused.
+#[test]
+fn tx_chain_preserves_ttl_and_flight_session_refuses_explicit_begin() {
+    let g = DirGuard(temp_dir("chain_ttl"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    db.query("CREATE TABLE ch_t (id INT PRIMARY KEY, v TEXT)")
+        .unwrap();
+
+    // 1. COMMIT AND CHAIN inherits TTL deadline.
+    let s1 = "chain_commit_ttl";
+    db.begin_tx_in_with_ttl(s1, false, Duration::from_millis(40))
+        .unwrap();
+    db.query_in_session("INSERT INTO ch_t VALUES (1, 'c1')", None, s1)
+        .unwrap();
+    db.query_in_session("COMMIT AND CHAIN", None, s1).unwrap();
+    assert!(db.in_transaction_in(s1));
+    std::thread::sleep(Duration::from_millis(65));
+    let err1 = db
+        .query_in_session("INSERT INTO ch_t VALUES (2, 'after_exp')", None, s1)
+        .expect_err("COMMIT AND CHAIN must preserve TTL so chained tx still expires");
+    assert!(err1.to_string().contains("25P02"), "got {err1}");
+    db.query_in_session("ROLLBACK", None, s1).unwrap();
+
+    // 2. ROLLBACK AND CHAIN inherits TTL deadline.
+    let s2 = "chain_rb_ttl";
+    db.begin_tx_in_with_ttl(s2, false, Duration::from_millis(40))
+        .unwrap();
+    db.query_in_session("INSERT INTO ch_t VALUES (3, 'rb1')", None, s2)
+        .unwrap();
+    db.query_in_session("ROLLBACK AND CHAIN", None, s2).unwrap();
+    assert!(db.in_transaction_in(s2));
+    std::thread::sleep(Duration::from_millis(65));
+    let err2 = db
+        .query_in_session("INSERT INTO ch_t VALUES (4, 'after_exp')", None, s2)
+        .expect_err("ROLLBACK AND CHAIN must preserve TTL so chained tx still expires");
+    assert!(err2.to_string().contains("25P02"), "got {err2}");
+    db.query_in_session("ROLLBACK", None, s2).unwrap();
+
+    // 3. Explicit BEGIN and prepared BEGIN on `flight-tx-*` sessions are refused; expired
+    //    `flight-tx-*` refuses `ROLLBACK AND CHAIN` while accepting plain `ROLLBACK`.
+    db.query("PREPARE p_begin_tx AS BEGIN").unwrap();
+    assert!(
+        db.query_in_session("BEGIN", None, "flight-tx-9001").is_err(),
+        "explicit BEGIN on flight-tx- session must fail"
+    );
+    assert!(
+        db.query_in_session("EXECUTE p_begin_tx", None, "flight-tx-9001")
+            .is_err(),
+        "prepared BEGIN on flight-tx- session must fail"
+    );
+    assert!(!db.in_transaction_in("flight-tx-9001"));
+
+    let fsid = "flight-tx-9002";
+    db.begin_tx_in_with_ttl(fsid, false, Duration::from_millis(20))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(45));
+    assert!(
+        db.query_in_session("ROLLBACK AND CHAIN", None, fsid)
+            .is_err(),
+        "ROLLBACK AND CHAIN on expired flight-tx- session must fail"
+    );
+    assert!(!db.in_transaction_in(fsid));
+    db.query_in_session("ROLLBACK", None, fsid).unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM ch_t ORDER BY id").unwrap().rows.len(),
+        1
+    );
+}
+
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+fn h2_write(s: &mut TcpStream, ftype: u8, flags: u8, sid: u32, payload: &[u8]) {
+    let l = payload.len();
+    let hdr = [
+        ((l >> 16) & 0xff) as u8,
+        ((l >> 8) & 0xff) as u8,
+        (l & 0xff) as u8,
+        ftype,
+        flags,
+        ((sid >> 24) & 0x7f) as u8,
+        ((sid >> 16) & 0xff) as u8,
+        ((sid >> 8) & 0xff) as u8,
+        (sid & 0xff) as u8,
+    ];
+    s.write_all(&hdr).unwrap();
+    if !payload.is_empty() {
+        s.write_all(payload).unwrap();
+    }
+}
+
+fn h2_read(s: &mut TcpStream) -> Option<(u8, u8, u32, Vec<u8>)> {
+    let mut hdr = [0u8; 9];
+    s.read_exact(&mut hdr).ok()?;
+    let l = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+    let mut buf = vec![0u8; l];
+    if l > 0 {
+        s.read_exact(&mut buf).ok()?;
+    }
+    Some((
+        hdr[3],
+        hdr[4],
+        u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]),
+        buf,
+    ))
+}
+
+fn hpack_int(out: &mut Vec<u8>, bits: u8, mask: u8, mut v: usize) {
+    let maxp = (1usize << bits) - 1;
+    if v < maxp {
+        out.push(mask | (v as u8));
+    } else {
+        out.push(mask | (maxp as u8));
+        v -= maxp;
+        while v >= 128 {
+            out.push(((v & 0x7f) as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+}
+
+fn hpack_lit(out: &mut Vec<u8>, k: &str, v: &str) {
+    out.push(0x00);
+    hpack_int(out, 7, 0, k.len());
+    out.extend_from_slice(k.as_bytes());
+    hpack_int(out, 7, 0, v.len());
+    out.extend_from_slice(v.as_bytes());
+}
+
+fn hpack_dec_int(d: &[u8], p: &mut usize, bits: u8) -> Option<usize> {
+    let mask = ((1u16 << bits) - 1) as u8;
+    let mut v = (d.get(*p)? & mask) as usize;
+    *p += 1;
+    if v < mask as usize {
+        return Some(v);
+    }
+    let mut sh = 0u32;
+    loop {
+        let b = *d.get(*p)?;
+        *p += 1;
+        v += ((b & 0x7f) as usize) << sh;
+        if (b & 0x80) == 0 {
+            return Some(v);
+        }
+        sh += 7;
+    }
+}
+
+fn hpack_dec_str(d: &[u8], p: &mut usize) -> Option<String> {
+    let l = hpack_dec_int(d, p, 7)?;
+    let s = String::from_utf8(d.get(*p..*p + l)?.to_vec()).ok()?;
+    *p += l;
+    Some(s)
+}
+
+fn pb_any(type_url: &str, value: &[u8]) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_string(1, type_url);
+    w.write_bytes(2, value);
+    w.into_bytes()
+}
+
+fn flight_grpc_call(addr: &str, path: &str, proto: &[u8]) -> (u32, String, Vec<Vec<u8>>) {
+    let mut s = TcpStream::connect(addr).expect("connect flight grpc");
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.write_all(H2_PREFACE).unwrap();
+    h2_write(&mut s, 0x4, 0, 0, &[]);
+
+    let mut hdrs = Vec::new();
+    hpack_lit(&mut hdrs, ":method", "POST");
+    hpack_lit(&mut hdrs, ":scheme", "http");
+    hpack_lit(&mut hdrs, ":path", path);
+    hpack_lit(&mut hdrs, "content-type", "application/grpc");
+    h2_write(&mut s, 0x1, 0x4, 1, &hdrs);
+
+    let mut frame = Vec::with_capacity(5 + proto.len());
+    frame.push(0);
+    frame.extend_from_slice(&(proto.len() as u32).to_be_bytes());
+    frame.extend_from_slice(proto);
+    h2_write(&mut s, 0x0, 0x1, 1, &frame);
+    s.flush().unwrap();
+
+    let mut resp_hdrs = HashMap::new();
+    let mut resp_data = Vec::new();
+    while let Some((ft, fl, sid, pl)) = h2_read(&mut s) {
+        if ft == 0x4 && (fl & 0x1) == 0 {
+            h2_write(&mut s, 0x4, 0x1, 0, &[]);
+            let _ = s.flush();
+        } else if sid == 1 && ft == 0x1 {
+            let mut pos = 0usize;
+            while pos < pl.len() {
+                let b = pl[pos];
+                if (b & 0x80) != 0 {
+                    let _ = hpack_dec_int(&pl, &mut pos, 7);
+                } else {
+                    let bits = if (b & 0x40) != 0 {
+                        6
+                    } else if (b & 0x20) != 0 {
+                        5
+                    } else {
+                        4
+                    };
+                    let idx = hpack_dec_int(&pl, &mut pos, bits).unwrap_or(0);
+                    if bits == 5 {
+                        continue;
+                    }
+                    let k = if idx == 0 {
+                        hpack_dec_str(&pl, &mut pos).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let v = hpack_dec_str(&pl, &mut pos).unwrap_or_default();
+                    if !k.is_empty() {
+                        resp_hdrs.insert(k.to_ascii_lowercase(), v);
+                    }
+                }
+            }
+            if (fl & 0x1) != 0 {
+                break;
+            }
+        } else if sid == 1 && ft == 0x0 {
+            resp_data.extend_from_slice(&pl);
+            if (fl & 0x1) != 0 {
+                break;
+            }
+        }
+    }
+    let st = resp_hdrs
+        .get("grpc-status")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let msg = resp_hdrs.get("grpc-message").cloned().unwrap_or_default();
+    let mut msgs = Vec::new();
+    let mut p = 0usize;
+    while p + 5 <= resp_data.len() {
+        let mlen = u32::from_be_bytes(resp_data[p + 1..p + 5].try_into().unwrap()) as usize;
+        p += 5;
+        if p + mlen <= resp_data.len() {
+            msgs.push(resp_data[p..p + mlen].to_vec());
+        }
+        p += mlen;
+    }
+    (st, msg, msgs)
+}
+
+/// Real Arrow Flight SQL gRPC E2E test verifying:
+/// 1. Repeating `UPDATE` statements inside a Flight transaction hits `GRPC_RESOURCE_EXHAUSTED` (8),
+///    then `EndTransaction(ROLLBACK)` succeeds cleanly and a fresh transaction can `UPDATE` and
+///    `EndTransaction(COMMIT)`.
+/// 2. After a Flight transaction expires, `EndTransaction(COMMIT)` returns an error with `25P02`,
+///    while the owner's `EndTransaction(ROLLBACK)` returns `GRPC_OK` and clears the expired mark.
+/// 3. Explicit `BEGIN` inside a Flight transaction session is refused.
+#[test]
+fn flight_sql_tx_resource_exhausted_rollback_recovery_and_expired_end_tx() {
+    let _proc_lock = PROC_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = DirGuard(temp_dir("flight_tx_e2e"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    db.query("CREATE TABLE fl_upd (id INT PRIMARY KEY, v TEXT)")
+        .unwrap();
+    // Seed 75 rows with a 512 KiB payload so `UPDATE ... SET v = CONCAT(v, v)` over Flight SQL
+    // uses a tiny wire frame while staging ~1 MiB per update in TransactionState.
+    let half_mb = "m".repeat(512 * 1024);
+    let seed_rows: Vec<BTreeMap<String, JsonValue>> = (1..=75i64)
+        .map(|i| {
+            let mut r = BTreeMap::new();
+            r.insert("id".into(), JsonValue::Int(i));
+            r.insert("v".into(), JsonValue::String(format!("s{i}_{half_mb}")));
+            r
+        })
+        .collect();
+    db.insert_into_table("fl_upd", seed_rows).unwrap();
+
+    let flight = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
+
+    let begin_tx = || -> Vec<u8> {
+        let mut act = ProtoWriter::new();
+        act.write_string(1, "BeginTransaction");
+        act.write_bytes(2, &pb_any(FLIGHT_SQL_ACTION_BEGIN_TRANSACTION_REQ, &[]));
+        let (st, msg, msgs) = flight_grpc_call(
+            &flight.addr,
+            "/arrow.flight.protocol.FlightService/DoAction",
+            &act.into_bytes(),
+        );
+        assert_eq!(st, 0, "Flight BeginTransaction failed: {msg}");
+        let mut r = ProtoReader::new(&msgs[0]);
+        let mut body = Vec::new();
+        while let Some((f, wt)) = r.read_tag().unwrap() {
+            if f == 1 && wt == WireType::LengthDelimited {
+                body = r.read_bytes().unwrap().to_vec();
+            } else {
+                r.skip(wt).unwrap();
+            }
+        }
+        let mut ra = ProtoReader::new(&body);
+        let mut any_val = Vec::new();
+        while let Some((f, wt)) = ra.read_tag().unwrap() {
+            if f == 2 && wt == WireType::LengthDelimited {
+                any_val = ra.read_bytes().unwrap().to_vec();
+            } else {
+                ra.skip(wt).unwrap();
+            }
+        }
+        let mut rt = ProtoReader::new(&any_val);
+        while let Some((f, wt)) = rt.read_tag().unwrap() {
+            if f == 1 && wt == WireType::LengthDelimited {
+                return rt.read_bytes().unwrap().to_vec();
+            }
+            rt.skip(wt).unwrap();
+        }
+        Vec::new()
+    };
+
+    let end_tx = |tx: &[u8], action: u64| -> (u32, String) {
+        let mut req = ProtoWriter::new();
+        req.write_bytes(1, tx);
+        req.write_varint(2, action);
+        let mut act = ProtoWriter::new();
+        act.write_string(1, "EndTransaction");
+        act.write_bytes(
+            2,
+            &pb_any(FLIGHT_SQL_ACTION_END_TRANSACTION_REQ, &req.into_bytes()),
+        );
+        let (st, msg, _) = flight_grpc_call(
+            &flight.addr,
+            "/arrow.flight.protocol.FlightService/DoAction",
+            &act.into_bytes(),
+        );
+        (st, msg)
+    };
+
+    let flight_update = |sql: &str, tx: &[u8]| -> (u32, String) {
+        let mut cmd = ProtoWriter::new();
+        cmd.write_string(1, sql);
+        cmd.write_bytes(2, tx);
+        let mut fd = ProtoWriter::new();
+        fd.write_varint(1, 2); // CMD
+        fd.write_bytes(2, &pb_any(FLIGHT_SQL_CMD_STATEMENT_UPDATE, &cmd.into_bytes()));
+        let mut msg = ProtoWriter::new();
+        msg.write_bytes(1, &fd.into_bytes());
+        let (st, m, _) = flight_grpc_call(
+            &flight.addr,
+            "/arrow.flight.protocol.FlightService/DoPut",
+            &msg.into_bytes(),
+        );
+        (st, m)
+    };
+
+    // 1. Repeat Flight UPDATEs (~1 MiB each) until GRPC_RESOURCE_EXHAUSTED (8), then ROLLBACK
+    //    and start a new transaction cleanly.
+    let tx1 = begin_tx();
+    let mut hit_exhausted = false;
+    for i in 1..=75i64 {
+        let sql = format!("UPDATE fl_upd SET v = CONCAT(v, v) WHERE id = {i}");
+        let (st, msg) = flight_update(&sql, &tx1);
+        if st == 8 {
+            hit_exhausted = true;
+            break;
+        }
+        assert_eq!(st, 0, "unexpected Flight UPDATE failure at row {i}: st={st} msg={msg}");
+    }
+    assert!(
+        hit_exhausted,
+        "repeating 1 MiB UPDATEs over Flight SQL must hit GRPC_RESOURCE_EXHAUSTED (8)"
+    );
+
+    let (rb_st, rb_msg) = end_tx(&tx1, 2);
+    assert_eq!(rb_st, 0, "Flight ROLLBACK after RESOURCE_EXHAUSTED failed: {rb_msg}");
+    assert!(
+        db.query("SELECT v FROM fl_upd WHERE id = 1").unwrap().rows[0][0]
+            .as_str()
+            .is_some_and(|s| s.starts_with("s1_") && s.len() < 600_000),
+        "rolled-back 1 MiB UPDATE must not persist"
+    );
+
+    // Start again with a fresh transaction, UPDATE, and COMMIT cleanly.
+    let tx2 = begin_tx();
+    let (u2_st, u2_msg) = flight_update(
+        "UPDATE fl_upd SET v = 'recovered_after_rollback' WHERE id = 1",
+        &tx2,
+    );
+    assert_eq!(u2_st, 0, "fresh Flight tx UPDATE failed: {u2_msg}");
+    let (c2_st, c2_msg) = end_tx(&tx2, 1);
+    assert_eq!(c2_st, 0, "fresh Flight tx COMMIT failed: {c2_msg}");
+    assert_eq!(
+        db.query("SELECT v FROM fl_upd WHERE id = 1").unwrap().rows[0][0].as_str(),
+        Some("recovered_after_rollback")
+    );
+
+    // 2. Expired Flight transaction: EndTransaction(COMMIT) returns 25P02, then owner's
+    //    EndTransaction(ROLLBACK) returns GRPC_OK and clears the expired mark.
+    let tx3 = begin_tx();
+    let tx3_id = u64::from_be_bytes(tx3[tx3.len() - 40..tx3.len() - 32].try_into().unwrap());
+    let tx3_sid = format!("flight-tx-{tx3_id}");
+    assert!(db.in_transaction_in(&tx3_sid));
+    let (u3_st, u3_msg) = flight_update("UPDATE fl_upd SET v = 'will_expire' WHERE id = 2", &tx3);
+    assert_eq!(u3_st, 0, "staging update before expiry failed: {u3_msg}");
+    db.set_tx_ttl_in(&tx3_sid, Duration::from_millis(15)).unwrap();
+    std::thread::sleep(Duration::from_millis(35));
+
+    let (exp_c_st, exp_c_msg) = end_tx(&tx3, 1);
+    assert_ne!(exp_c_st, 0, "EndTransaction(COMMIT) after expiry must fail");
+    assert!(
+        exp_c_msg.contains("25P02"),
+        "EndTransaction(COMMIT) after expiry must report 25P02, got st={exp_c_st} msg={exp_c_msg}"
+    );
+    let (exp_rb_st, exp_rb_msg) = end_tx(&tx3, 2);
+    assert_eq!(
+        exp_rb_st, 0,
+        "owner EndTransaction(ROLLBACK) after expiry must return OK and clear mark, got: {exp_rb_msg}"
+    );
+    let (dup_rb_st, _) = end_tx(&tx3, 2);
+    assert_ne!(
+        dup_rb_st, 0,
+        "second EndTransaction(ROLLBACK) after mark is cleared must report not found"
+    );
+    assert!(
+        db.query("SELECT v FROM fl_upd WHERE id = 2").unwrap().rows[0][0]
+            .as_str()
+            .is_some_and(|s| s.starts_with("s2_") && s.len() < 600_000),
+        "expired Flight tx UPDATE must not persist"
+    );
+
+    // 3. Explicit BEGIN inside a Flight transaction session is refused.
+    let tx4 = begin_tx();
+    let (begin_st, _) = flight_update("BEGIN", &tx4);
+    assert_ne!(begin_st, 0, "explicit BEGIN inside Flight tx must fail");
+    let (rb4_st, rb4_msg) = end_tx(&tx4, 2);
+    assert_eq!(rb4_st, 0, "cleanup ROLLBACK failed: {rb4_msg}");
 }

@@ -1965,7 +1965,9 @@ pub(crate) struct DbInner {
     pub active_txs: HashMap<String, TransactionState>,
     /// Sessions whose transaction expired after TTL and was rolled back; every subsequent
     /// statement and `COMMIT` fails until an explicit `ROLLBACK` clears the marker.
-    pub expired_tx_sessions: HashSet<String>,
+    /// Stores the prior transaction's configured TTL (if any) so non-Flight `ROLLBACK AND CHAIN`
+    /// preserves the time limit.
+    pub expired_tx_sessions: HashMap<String, Option<std::time::Duration>>,
     pub expired_tx_order: VecDeque<String>,
     pub next_tx_id: u64,
     /// Buffered replicated transactional `UserTableDelta` operations keyed by `tx_id`
@@ -2285,6 +2287,13 @@ impl IdempotencyStore {
             }
         }
     }
+}
+
+/// Three-state session transaction probe returned by [`TrajectDb::tx_session_status_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxSessionStatus {
+    NoTransaction,
+    Active,
 }
 
 /// Result returned by the group-commit leader to each coalesced writer thread once WAL + Merkle
@@ -8961,7 +8970,7 @@ impl TrajectDb {
                 query_cache: Mutex::new(HashMap::new()),
                 query_log: Mutex::new(VecDeque::with_capacity(256)),
                 active_txs: HashMap::new(),
-                expired_tx_sessions: HashSet::new(),
+                expired_tx_sessions: HashMap::new(),
                 expired_tx_order: VecDeque::new(),
                 next_tx_id: initial_next_tx_id,
                 pending_replicated_user_txs: HashMap::new(),
@@ -23966,7 +23975,7 @@ impl TrajectDb {
                     if need_hydrate_for_where {
                         let mut tmp = (*sp).clone();
                         let _ = hydrate_span_with_handle(&mut tmp, &merkle_handle)
-                            .map_err(&map_del_hydration_err)?;
+                            .map_err(map_del_hydration_err)?;
                         crate::query::executor::eval_where_on_span_with_ctx_checked(
                             wc,
                             &tmp,
@@ -24154,7 +24163,7 @@ impl TrajectDb {
                             if let Some(wc) = where_clause {
                                 let hydrated = if need_hydrate_for_where {
                                     hydrate_span_with_handle(&mut sp, &mh)
-                                        .map_err(&map_del_hydration_err)?
+                                        .map_err(map_del_hydration_err)?
                                 } else {
                                     0
                                 };
@@ -26117,6 +26126,104 @@ impl TrajectDb {
             .unwrap_or(false)
     }
 
+    /// Three-state session transaction probe:
+    /// - `Ok(TxSessionStatus::NoTransaction)`: no transaction is active and the session is usable.
+    /// - `Ok(TxSessionStatus::Active)`: a non-expired transaction is active in `session_id`.
+    /// - `Err(...)`: the session's transaction expired (`SQLSTATE 25P02`) or a `flight-tx-*`
+    ///   session no longer holds an active transaction (`SQLSTATE 25P01`).
+    pub fn tx_session_status_in(&self, session_id: &str) -> Result<TxSessionStatus> {
+        if !session_id.starts_with("flight-tx-")
+            && self.active_tx_count.load(Ordering::Acquire) == 0
+            && self.expired_tx_count.load(Ordering::Acquire) == 0
+        {
+            return Ok(TxSessionStatus::NoTransaction);
+        }
+        let now = std::time::Instant::now();
+        let needs_reap = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            match db.active_txs.get(session_id) {
+                Some(tx) if tx.expires_at.is_none_or(|d| now < d) => {
+                    return Ok(TxSessionStatus::Active);
+                }
+                Some(_) => true,
+                None => {
+                    if db.expired_tx_sessions.contains_key(session_id) {
+                        return Err(DbError::InvalidArgument(
+                            "SQLSTATE 25P02: transaction expired and was rolled back; execute ROLLBACK to reset session".into(),
+                        ));
+                    }
+                    if session_id.starts_with("flight-tx-") {
+                        return Err(DbError::InvalidArgument(
+                            "SQLSTATE 25P01: Arrow Flight SQL transaction is no longer active; statement refused".into(),
+                        ));
+                    }
+                    return Ok(TxSessionStatus::NoTransaction);
+                }
+            }
+        };
+        if needs_reap {
+            let mut db = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            self.reap_expired_txs_locked(&mut db);
+            let now = std::time::Instant::now();
+            if db
+                .active_txs
+                .get(session_id)
+                .is_some_and(|tx| tx.expires_at.is_none_or(|d| now < d))
+            {
+                return Ok(TxSessionStatus::Active);
+            }
+            if db.expired_tx_sessions.contains_key(session_id) {
+                return Err(DbError::InvalidArgument(
+                    "SQLSTATE 25P02: transaction expired and was rolled back; execute ROLLBACK to reset session".into(),
+                ));
+            }
+            if session_id.starts_with("flight-tx-") {
+                return Err(DbError::InvalidArgument(
+                    "SQLSTATE 25P01: Arrow Flight SQL transaction is no longer active; statement refused".into(),
+                ));
+            }
+        }
+        Ok(TxSessionStatus::NoTransaction)
+    }
+
+    pub fn tx_undo_log_len_in(&self, session_id: &str) -> Option<usize> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|db| db.active_txs.get(session_id).map(|tx| tx.undo_log_len()))
+    }
+
+    pub(crate) fn is_tx_session_expired(&self, session_id: &str) -> bool {
+        if self.active_tx_count.load(Ordering::Acquire) == 0
+            && self.expired_tx_count.load(Ordering::Acquire) == 0
+        {
+            return false;
+        }
+        let needs_reap = {
+            let Ok(db) = self.inner.read() else {
+                return false;
+            };
+            let now = std::time::Instant::now();
+            if db.expired_tx_sessions.contains_key(session_id) {
+                return true;
+            }
+            db.active_txs
+                .get(session_id)
+                .is_some_and(|tx| tx.expires_at.is_some_and(|d| now >= d))
+        };
+        if needs_reap && let Ok(mut db) = self.inner.write() {
+            self.reap_expired_txs_locked(&mut db);
+            return db.expired_tx_sessions.contains_key(session_id);
+        }
+        false
+    }
+
     pub fn is_tx_read_only_in(&self, session_id: &str) -> bool {
         self.inner
             .read()
@@ -26125,11 +26232,20 @@ impl TrajectDb {
             .unwrap_or(false)
     }
 
-    fn mark_tx_session_expired_locked(&self, db: &mut DbInner, session_id: String) {
+    fn mark_tx_session_expired_locked(
+        &self,
+        db: &mut DbInner,
+        session_id: String,
+        ttl: Option<std::time::Duration>,
+    ) {
         const MAX_EXPIRED_TX_TOMBSTONES: usize = 16_384;
-        if db.expired_tx_sessions.insert(session_id.clone()) {
+        let is_new = db
+            .expired_tx_sessions
+            .insert(session_id.clone(), ttl)
+            .is_none();
+        if is_new {
             db.expired_tx_order.push_back(session_id);
-            while db.expired_tx_sessions.len() > MAX_EXPIRED_TX_TOMBSTONES {
+            while db.expired_tx_order.len() > MAX_EXPIRED_TX_TOMBSTONES {
                 let Some(oldest) = db.expired_tx_order.pop_front() else {
                     break;
                 };
@@ -26141,7 +26257,7 @@ impl TrajectDb {
     }
 
     fn clear_tx_session_expired_locked(&self, db: &mut DbInner, session_id: &str) {
-        if db.expired_tx_sessions.remove(session_id) {
+        if db.expired_tx_sessions.remove(session_id).is_some() {
             self.expired_tx_count
                 .store(db.expired_tx_sessions.len(), Ordering::Release);
         }
@@ -26152,7 +26268,7 @@ impl TrajectDb {
         session_id: &str,
         is_write: bool,
     ) -> Result<()> {
-        if db.expired_tx_sessions.contains(session_id) {
+        if db.expired_tx_sessions.contains_key(session_id) {
             return Err(DbError::InvalidArgument(
                 "SQLSTATE 25P02: transaction expired and was rolled back; execute ROLLBACK to reset session".into(),
             ));
@@ -26180,13 +26296,13 @@ impl TrajectDb {
         let mut expired_keys = Vec::new();
         for (sid, tx) in &db.active_txs {
             if tx.expires_at.is_some_and(|deadline| now >= deadline) {
-                expired_keys.push(sid.clone());
+                expired_keys.push((sid.clone(), tx.ttl));
             }
         }
         if !expired_keys.is_empty() {
-            for sid in expired_keys {
+            for (sid, ttl) in expired_keys {
                 db.active_txs.remove(&sid);
-                self.mark_tx_session_expired_locked(db, sid);
+                self.mark_tx_session_expired_locked(db, sid, ttl);
             }
             self.active_tx_count
                 .store(db.active_txs.len(), Ordering::Release);
@@ -26197,12 +26313,15 @@ impl TrajectDb {
     /// releasing its staged bytes while keeping an expired-session marker until explicit `ROLLBACK`.
     pub(crate) fn expire_tx_in(&self, session_id: &str) {
         if let Ok(mut db) = self.inner.write() {
-            if db.active_txs.remove(session_id).is_some() {
+            let ttl = if let Some(prev) = db.active_txs.remove(session_id) {
                 db.data_generation.fetch_add(1, Ordering::Relaxed);
                 self.active_tx_count
                     .store(db.active_txs.len(), Ordering::Release);
-            }
-            self.mark_tx_session_expired_locked(&mut db, session_id.to_string());
+                prev.ttl
+            } else {
+                None
+            };
+            self.mark_tx_session_expired_locked(&mut db, session_id.to_string(), ttl);
         }
     }
 
@@ -26257,6 +26376,7 @@ impl TrajectDb {
             .active_txs
             .get_mut(session_id)
             .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+        tx.ttl = Some(ttl);
         tx.expires_at = std::time::Instant::now().checked_add(ttl);
         Ok(())
     }
@@ -26321,6 +26441,11 @@ impl TrajectDb {
     }
 
     pub fn begin_tx_in_with_mode(&self, session_id: &str, read_only: bool) -> Result<u64> {
+        if session_id.starts_with("flight-tx-") {
+            return Err(DbError::InvalidArgument(
+                "SQLSTATE 25P01: explicit BEGIN is not permitted on an Arrow Flight SQL transaction session; use BeginTransaction".into(),
+            ));
+        }
         let mut db = self
             .inner
             .write()
@@ -26338,6 +26463,36 @@ impl TrajectDb {
             session_id.to_string(),
             TransactionState::new_with_mode(tx_id, read_only || self.read_only),
         );
+        self.active_tx_count
+            .store(db.active_txs.len(), Ordering::Release);
+        Ok(tx_id)
+    }
+
+    /// Begin a session transaction with an explicit TTL deadline attached atomically (used by
+    /// Arrow Flight SQL `BeginTransaction` so `flight-tx-*` sessions never run untimed).
+    pub fn begin_tx_in_with_ttl(
+        &self,
+        session_id: &str,
+        read_only: bool,
+        ttl: std::time::Duration,
+    ) -> Result<u64> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.reap_expired_txs_locked(&mut db);
+        Self::check_tx_session_usable_locked(&db, session_id, false)?;
+        if db.active_txs.contains_key(session_id) {
+            return Err(DbError::InvalidArgument(format!(
+                "transaction already active in session '{session_id}'; commit or rollback before starting a new transaction"
+            )));
+        }
+        let tx_id = db.next_tx_id;
+        db.next_tx_id += 1;
+        let mut tx = TransactionState::new_with_mode(tx_id, read_only || self.read_only);
+        tx.ttl = Some(ttl);
+        tx.expires_at = std::time::Instant::now().checked_add(ttl);
+        db.active_txs.insert(session_id.to_string(), tx);
         self.active_tx_count
             .store(db.active_txs.len(), Ordering::Release);
         Ok(tx_id)
@@ -26411,27 +26566,34 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         self.reap_expired_txs_locked(&mut db);
-        let was_expired = db.expired_tx_sessions.contains(session_id);
+        let expired_ttl = db.expired_tx_sessions.get(session_id).copied();
+        if expired_ttl.is_some() && and_chain && session_id.starts_with("flight-tx-") {
+            return Err(DbError::InvalidArgument(
+                "SQLSTATE 25P01: ROLLBACK AND CHAIN is not permitted on an expired Arrow Flight SQL transaction session".into(),
+            ));
+        }
         self.clear_tx_session_expired_locked(&mut db, session_id);
         if let Some(prev) = db.active_txs.remove(session_id) {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
             if and_chain {
                 let tx_id = db.next_tx_id;
                 db.next_tx_id += 1;
-                db.active_txs.insert(
-                    session_id.to_string(),
-                    TransactionState::new_with_mode(tx_id, prev.read_only),
-                );
+                let mut chained = TransactionState::new_with_mode(tx_id, prev.read_only);
+                chained.ttl = prev.ttl;
+                chained.expires_at = prev.expires_at;
+                db.active_txs.insert(session_id.to_string(), chained);
             }
             self.active_tx_count
                 .store(db.active_txs.len(), Ordering::Release);
-        } else if was_expired && and_chain {
+        } else if let Some(prev_ttl) = expired_ttl
+            && and_chain
+        {
             let tx_id = db.next_tx_id;
             db.next_tx_id += 1;
-            db.active_txs.insert(
-                session_id.to_string(),
-                TransactionState::new_with_mode(tx_id, self.read_only),
-            );
+            let mut chained = TransactionState::new_with_mode(tx_id, self.read_only);
+            chained.ttl = prev_ttl;
+            chained.expires_at = prev_ttl.and_then(|d| std::time::Instant::now().checked_add(d));
+            db.active_txs.insert(session_id.to_string(), chained);
             self.active_tx_count
                 .store(db.active_txs.len(), Ordering::Release);
         }
@@ -26461,6 +26623,8 @@ impl TrajectDb {
         self.active_tx_count
             .store(db.active_txs.len(), Ordering::Release);
         let prev_read_only = tx.read_only;
+        let prev_ttl = tx.ttl;
+        let prev_expires_at = tx.expires_at;
         if tx.has_writes() && (self.read_only || prev_read_only) {
             return Err(DbError::PermissionDenied(if self.read_only {
                 "read-only replica: writes are not permitted".into()
@@ -27220,10 +27384,10 @@ impl TrajectDb {
         if and_chain {
             let tx_id = db.next_tx_id;
             db.next_tx_id += 1;
-            db.active_txs.insert(
-                session_id.to_string(),
-                TransactionState::new_with_mode(tx_id, prev_read_only),
-            );
+            let mut chained = TransactionState::new_with_mode(tx_id, prev_read_only);
+            chained.ttl = prev_ttl;
+            chained.expires_at = prev_expires_at;
+            db.active_txs.insert(session_id.to_string(), chained);
             self.active_tx_count
                 .store(db.active_txs.len(), Ordering::Release);
         }
