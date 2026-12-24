@@ -24842,6 +24842,14 @@ impl TrajectDb {
     }
 
     fn maintain_stateless_segments(&self) -> Result<(usize, usize)> {
+        self.maintain_stateless_segments_inner(false)
+    }
+
+    fn maintain_stateless_segments_for_vacuum(&self) -> Result<(usize, usize)> {
+        self.maintain_stateless_segments_inner(true)
+    }
+
+    fn maintain_stateless_segments_inner(&self, for_vacuum: bool) -> Result<(usize, usize)> {
         let Some(engine) = self.stateless_s3() else {
             return Ok((0, 0));
         };
@@ -24852,14 +24860,18 @@ impl TrajectDb {
         if self.merges_paused() {
             return Ok((0, engine.gc_orphans_configured()?.orphans_deleted));
         }
-        let (merged, gc) = engine.compact_and_gc()?;
+        let (merged, gc) = if for_vacuum {
+            engine.vacuum_and_gc()?
+        } else {
+            engine.compact_and_gc()?
+        };
         Ok((merged, gc.orphans_deleted))
     }
 
     pub fn compact_stateless_if_needed(&self, threshold: usize) -> Result<()> {
         if let Some(engine) = self.stateless_s3()
             && !self.merges_paused()
-            && engine.list_active_segments()?.len() >= threshold.max(2)
+            && engine.unsealed_active_segment_count()? >= threshold.max(2)
         {
             self.ensure_writable()?;
             self.maintain_stateless_segments()?;
@@ -24945,7 +24957,7 @@ impl TrajectDb {
             self.reclaim_payloads()?
         };
 
-        let (remote, orphans) = self.maintain_stateless_segments()?;
+        let (remote, orphans) = self.maintain_stateless_segments_for_vacuum()?;
         let blobs_deleted = self.sweep_stateless_state_blobs()?;
         let segs_compacted = segs_compacted.saturating_add(remote);
         let mut m = BTreeMap::new();
