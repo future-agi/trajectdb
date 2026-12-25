@@ -996,30 +996,45 @@ impl ShuffleExchange {
                     c
                 });
                 let mut extra_cols: Vec<String> = Vec::new();
+                let mut bare_allowed_extra_cols: HashSet<String> = HashSet::new();
                 if is_default {
                     for u in &col_uses {
-                        if u.bare_select_alias {
+                        let Some(extra) =
+                            crate::query::executor::shuffle_row_only_col(tbl, &u.name)
+                        else {
                             continue;
+                        };
+                        if let Some(ref q) = u.qualifier {
+                            if !non_physical_qualifiers.contains(q)
+                                && !src.aliases.contains(q)
+                                && physical_tables
+                                    .iter()
+                                    .any(|other| other.key != src.key && other.aliases.contains(q))
+                            {
+                                continue;
+                            }
+                        } else {
+                            if u.bare_select_alias
+                                || !other_tables_cannot_own_bare(
+                                    tbl,
+                                    &u.name,
+                                    extra,
+                                    &physical_tables,
+                                    &non_physical_qualifiers,
+                                )
+                            {
+                                continue;
+                            }
+                            bare_allowed_extra_cols.insert(extra.to_ascii_lowercase());
                         }
-                        if let Some(ref q) = u.qualifier
-                            && !non_physical_qualifiers.contains(q)
-                            && !src.aliases.contains(q)
-                            && physical_tables
-                                .iter()
-                                .any(|other| other.key != src.key && other.aliases.contains(q))
-                        {
-                            continue;
-                        }
-                        if let Some(extra) = crate::query::executor::shuffle_row_only_col(tbl, &u.name)
-                            && !extra_cols.iter().any(|c| c.eq_ignore_ascii_case(extra))
-                        {
+                        if !extra_cols.iter().any(|c| c.eq_ignore_ascii_case(extra)) {
                             extra_cols.push(extra.to_string());
                         }
                     }
                 }
                 // The merge map uses canonical keys, but shards need the original
                 // physical target to bind a non-default source before scanning.
-                if is_default {
+                let (fetched, mut table_extra_only) = if is_default {
                     self.fetch_table_from_shards_with_db_and_extra(
                         tbl,
                         "default",
@@ -1038,7 +1053,12 @@ impl ShuffleExchange {
                         has_wildcard,
                         fetcher,
                     )?
-                }
+                };
+                // Keep bare names immediately (before ON predicates) for extra columns that no
+                // other table in the join can own; carry qualified-only extra columns solely
+                // under `alias.column` so they never shadow another table's bare column.
+                table_extra_only.retain(|c| !bare_allowed_extra_cols.contains(c));
+                (fetched, table_extra_only)
             };
             tables.insert(src.key.clone(), fetched);
             if !table_extra_only.is_empty() {
@@ -2265,16 +2285,40 @@ fn collect_stmt_table_names_with_qualifiers<'a>(
             });
         }
     }
-    for (_, s) in &stmt.set_ops {
-        collect_stmt_table_names_with_qualifiers(
-            s,
-            &local_ctes,
-            active,
-            out,
-            non_physical_qualifiers,
-        )?;
-    }
     Ok(())
+}
+
+/// Return true only when no CTE/subquery is present and every other physical table in the join
+/// is a default-database built-in table whose `shuffle_known_table_cols` list does not contain
+/// `raw_name` or `extra_col`.
+fn other_tables_cannot_own_bare(
+    src_key: &str,
+    raw_name: &str,
+    extra_col: &str,
+    physical_tables: &[ShuffleSource<'_>],
+    non_physical_qualifiers: &HashSet<String>,
+) -> bool {
+    if !non_physical_qualifiers.is_empty() {
+        return false;
+    }
+    for other in physical_tables {
+        if other.key == src_key {
+            continue;
+        }
+        if !other.database.eq_ignore_ascii_case("default") {
+            return false;
+        }
+        let Some(known) = crate::query::executor::shuffle_table_known_cols(&other.key) else {
+            return false;
+        };
+        if known
+            .iter()
+            .any(|&c| c.eq_ignore_ascii_case(raw_name) || c.eq_ignore_ascii_case(extra_col))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn stmt_has_wildcard(stmt: &SelectStmt) -> bool {
@@ -2338,14 +2382,12 @@ fn push_col_use_item(
     });
 }
 
-fn is_bare_select_alias(raw: &str, select_aliases: &HashSet<String>) -> bool {
-    let trimmed = raw.trim();
-    !trimmed.is_empty()
-        && !trimmed.contains('.')
-        && select_aliases.contains(&trimmed.to_ascii_lowercase())
-}
-
-fn push_col_use(raw: &str, lambda_params: &HashSet<String>, out: &mut Vec<ColUse>) {
+fn push_col_use(
+    raw: &str,
+    lambda_params: &HashSet<String>,
+    select_aliases: Option<&HashSet<String>>,
+    out: &mut Vec<ColUse>,
+) {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "*" {
         return;
@@ -2355,7 +2397,8 @@ fn push_col_use(raw: &str, lambda_params: &HashSet<String>, out: &mut Vec<ColUse
         return;
     }
     if segs.len() == 1 {
-        push_col_use_item(None, segs[0].to_string(), false, out);
+        let is_alias = select_aliases.is_some_and(|al| al.contains(&segs[0].to_ascii_lowercase()));
+        push_col_use_item(None, segs[0].to_string(), is_alias, out);
         return;
     }
     if segs[0].eq_ignore_ascii_case("attributes") {
@@ -2383,28 +2426,33 @@ fn push_col_use(raw: &str, lambda_params: &HashSet<String>, out: &mut Vec<ColUse
     }
 }
 
-fn collect_expr_col_uses(expr: &Expr, lambda_params: &HashSet<String>, out: &mut Vec<ColUse>) {
+fn collect_expr_col_uses(
+    expr: &Expr,
+    lambda_params: &HashSet<String>,
+    select_aliases: Option<&HashSet<String>>,
+    out: &mut Vec<ColUse>,
+) {
     match expr {
-        Expr::Column(c) => push_col_use(c, lambda_params, out),
+        Expr::Column(c) => push_col_use(c, lambda_params, select_aliases, out),
         Expr::JsonExtract { column, .. } => {
-            push_col_use(column, lambda_params, out);
+            push_col_use(column, lambda_params, select_aliases, out);
         }
         Expr::Binary { left, right, .. } => {
-            collect_expr_col_uses(left, lambda_params, out);
-            collect_expr_col_uses(right, lambda_params, out);
+            collect_expr_col_uses(left, lambda_params, select_aliases, out);
+            collect_expr_col_uses(right, lambda_params, select_aliases, out);
         }
         Expr::Not(x)
         | Expr::UnaryNeg(x)
         | Expr::Cast { expr: x, .. }
         | Expr::IsNull { expr: x, .. }
         | Expr::CountDistinct(x) => {
-            collect_expr_col_uses(x, lambda_params, out);
+            collect_expr_col_uses(x, lambda_params, select_aliases, out);
         }
         Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
-            collect_expr_col_uses(expr, lambda_params, out);
+            collect_expr_col_uses(expr, lambda_params, select_aliases, out);
         }
         Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
-            collect_expr_col_uses(expr, lambda_params, out);
+            collect_expr_col_uses(expr, lambda_params, select_aliases, out);
             collect_stmt_col_uses(subquery, out);
         }
         Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
@@ -2413,9 +2461,9 @@ fn collect_expr_col_uses(expr: &Expr, lambda_params: &HashSet<String>, out: &mut
         Expr::Between {
             expr, low, high, ..
         } => {
-            collect_expr_col_uses(expr, lambda_params, out);
-            collect_expr_col_uses(low, lambda_params, out);
-            collect_expr_col_uses(high, lambda_params, out);
+            collect_expr_col_uses(expr, lambda_params, select_aliases, out);
+            collect_expr_col_uses(low, lambda_params, select_aliases, out);
+            collect_expr_col_uses(high, lambda_params, select_aliases, out);
         }
         Expr::Case {
             operand,
@@ -2423,19 +2471,19 @@ fn collect_expr_col_uses(expr: &Expr, lambda_params: &HashSet<String>, out: &mut
             else_expr,
         } => {
             if let Some(op) = operand {
-                collect_expr_col_uses(op, lambda_params, out);
+                collect_expr_col_uses(op, lambda_params, select_aliases, out);
             }
             for (c, v) in branches {
-                collect_expr_col_uses(c, lambda_params, out);
-                collect_expr_col_uses(v, lambda_params, out);
+                collect_expr_col_uses(c, lambda_params, select_aliases, out);
+                collect_expr_col_uses(v, lambda_params, select_aliases, out);
             }
             if let Some(e) = else_expr {
-                collect_expr_col_uses(e, lambda_params, out);
+                collect_expr_col_uses(e, lambda_params, select_aliases, out);
             }
         }
         Expr::Function { args, .. } => {
             for a in args {
-                collect_expr_col_uses(a, lambda_params, out);
+                collect_expr_col_uses(a, lambda_params, select_aliases, out);
             }
         }
         Expr::Lambda { params, body } => {
@@ -2443,7 +2491,7 @@ fn collect_expr_col_uses(expr: &Expr, lambda_params: &HashSet<String>, out: &mut
             for p in params {
                 inner_params.insert(p.to_ascii_lowercase());
             }
-            collect_expr_col_uses(body, &inner_params, out);
+            collect_expr_col_uses(body, &inner_params, select_aliases, out);
         }
         Expr::Window {
             args,
@@ -2453,18 +2501,18 @@ fn collect_expr_col_uses(expr: &Expr, lambda_params: &HashSet<String>, out: &mut
             ..
         } => {
             for a in args {
-                collect_expr_col_uses(a, lambda_params, out);
+                collect_expr_col_uses(a, lambda_params, select_aliases, out);
             }
             for p in partition_by {
-                push_col_use(p, lambda_params, out);
+                push_col_use(p, lambda_params, select_aliases, out);
             }
             for pe in partition_by_exprs {
-                collect_expr_col_uses(pe, lambda_params, out);
+                collect_expr_col_uses(pe, lambda_params, select_aliases, out);
             }
             for ob in order_by {
-                push_col_use(&ob.column, lambda_params, out);
+                push_col_use(&ob.column, lambda_params, select_aliases, out);
                 if let Some(ref e) = ob.expr {
-                    collect_expr_col_uses(e, lambda_params, out);
+                    collect_expr_col_uses(e, lambda_params, select_aliases, out);
                 }
             }
         }
@@ -2483,77 +2531,67 @@ fn collect_stmt_col_uses(stmt: &SelectStmt, out: &mut Vec<ColUse>) {
             select_aliases.insert(a.to_ascii_lowercase());
         }
     }
+    let alias_opt = if select_aliases.is_empty() {
+        None
+    } else {
+        Some(&select_aliases)
+    };
     for cte in &stmt.ctes {
         collect_stmt_col_uses(&cte.query, out);
     }
+    let mut prior_aliases = HashSet::new();
     for p in &stmt.projections {
-        if let SelectItem::Expr { expr, .. } = p {
-            collect_expr_col_uses(expr, &no_lambda, out);
+        if let SelectItem::Expr { expr, alias } = p {
+            let pa = if prior_aliases.is_empty() {
+                None
+            } else {
+                Some(&prior_aliases)
+            };
+            collect_expr_col_uses(expr, &no_lambda, pa, out);
+            if let Some(a) = alias {
+                prior_aliases.insert(a.to_ascii_lowercase());
+            }
         }
     }
     if let Some(ref w) = stmt.where_clause {
-        collect_expr_col_uses(w, &no_lambda, out);
+        collect_expr_col_uses(w, &no_lambda, alias_opt, out);
     }
     for jc in &stmt.joins {
         if let Some(ref on) = jc.on {
-            collect_expr_col_uses(on, &no_lambda, out);
+            collect_expr_col_uses(on, &no_lambda, None, out);
         }
         for uc in &jc.using_cols {
-            push_col_use(uc, &no_lambda, out);
+            push_col_use(uc, &no_lambda, None, out);
         }
         if let TableRef::Subquery(sub) = &jc.table {
             collect_stmt_col_uses(sub, out);
         }
     }
     for aj in &stmt.array_joins {
-        collect_expr_col_uses(&aj.expr, &no_lambda, out);
+        collect_expr_col_uses(&aj.expr, &no_lambda, None, out);
     }
     if let TableRef::Subquery(sub) = &stmt.from {
         collect_stmt_col_uses(sub, out);
     }
     for g in &stmt.group_by {
-        if is_bare_select_alias(g, &select_aliases) {
-            push_col_use_item(None, g.trim().to_string(), true, out);
-        } else {
-            push_col_use(g, &no_lambda, out);
-        }
+        push_col_use(g, &no_lambda, alias_opt, out);
     }
     for ge in &stmt.group_by_exprs {
-        if let Expr::Column(c) = ge
-            && is_bare_select_alias(c, &select_aliases)
-        {
-            push_col_use_item(None, c.trim().to_string(), true, out);
-        } else {
-            collect_expr_col_uses(ge, &no_lambda, out);
-        }
+        collect_expr_col_uses(ge, &no_lambda, alias_opt, out);
     }
     if let Some(ref h) = stmt.having {
-        if let Expr::Column(c) = h
-            && is_bare_select_alias(c, &select_aliases)
-        {
-            push_col_use_item(None, c.trim().to_string(), true, out);
-        } else {
-            collect_expr_col_uses(h, &no_lambda, out);
-        }
+        collect_expr_col_uses(h, &no_lambda, alias_opt, out);
     }
     for ob in &stmt.order_by {
         if let Some(ref e) = ob.expr {
-            if let Expr::Column(c) = e
-                && is_bare_select_alias(c, &select_aliases)
-            {
-                push_col_use_item(None, c.trim().to_string(), true, out);
-            } else {
-                collect_expr_col_uses(e, &no_lambda, out);
-            }
-        } else if is_bare_select_alias(&ob.column, &select_aliases) {
-            push_col_use_item(None, ob.column.trim().to_string(), true, out);
+            collect_expr_col_uses(e, &no_lambda, alias_opt, out);
         } else {
-            push_col_use(&ob.column, &no_lambda, out);
+            push_col_use(&ob.column, &no_lambda, alias_opt, out);
         }
     }
     if let Some((_, ref by_exprs)) = stmt.limit_by {
         for e in by_exprs {
-            collect_expr_col_uses(e, &no_lambda, out);
+            collect_expr_col_uses(e, &no_lambda, alias_opt, out);
         }
     }
     for (_, s) in &stmt.set_ops {
@@ -3384,7 +3422,6 @@ struct ShuffleJoinNullPad<'a> {
     right_cols: &'a [String],
     left_extra_cols: &'a HashSet<String>,
     right_extra_cols: &'a HashSet<String>,
-    deferred_left_aliases: &'a [(String, String)],
 }
 
 fn execute_repartitioned_rowmap_join(
@@ -3458,21 +3495,38 @@ fn execute_repartitioned_rowmap_join(
         }
         q
     };
-    let lookup_left_cell = |lr: &BTreeMap<String, JsonValue>, l_col: &str| -> Option<JsonValue> {
+    fn lookup_left_cell<'a>(
+        lr: &'a BTreeMap<String, JsonValue>,
+        l_col: &str,
+    ) -> Option<&'a JsonValue> {
         if let Some(v) = lr.get(l_col) {
-            return Some(v.clone());
+            return Some(v);
         }
-        if !l_col.contains('.') {
-            for (al, col) in pad.deferred_left_aliases {
-                if col.eq_ignore_ascii_case(l_col)
-                    && let Some(v) = lr.get(&format!("{al}.{col}"))
-                {
-                    return Some(v.clone());
-                }
+        if let Some((al, bare)) = l_col.split_once('.') {
+            if let Some(canon) = crate::query::executor::canonical_span_alias_target(bare)
+                && let Some(v) = lr.get(&format!("{al}.{canon}"))
+            {
+                return Some(v);
             }
+        } else if let Some(canon) = crate::query::executor::canonical_span_alias_target(l_col)
+            && let Some(v) = lr.get(canon)
+        {
+            return Some(v);
         }
         None
-    };
+    }
+    fn lookup_right_cell<'a>(
+        rr: &'a BTreeMap<String, JsonValue>,
+        r_col: &str,
+        r_bare: &str,
+    ) -> Option<&'a JsonValue> {
+        rr.get(r_bare)
+            .or_else(|| rr.get(r_col))
+            .or_else(|| {
+                crate::query::executor::canonical_span_alias_target(r_bare)
+                    .and_then(|canon| rr.get(canon))
+            })
+    }
 
     if let Some(ref on_cond) = jc.on
         && let Some(grace_kind) = join_kind.to_grace_join_type()
@@ -3602,9 +3656,7 @@ fn execute_repartitioned_rowmap_join(
                     }
                     let mut key = Vec::with_capacity(oriented.len());
                     for (_, r_col, r_bare, is_tid) in &oriented {
-                        let cell = rr
-                            .get(r_bare)
-                            .or_else(|| rr.get(r_col))
+                        let cell = lookup_right_cell(&rr, r_col, r_bare)
                             .map(|v| normalize_shuffle_key_cell(v, *is_tid))
                             .unwrap_or(JsonValue::Null);
                         key.push(cell);
@@ -3622,7 +3674,7 @@ fn execute_repartitioned_rowmap_join(
                     let mut key = Vec::with_capacity(oriented.len());
                     for (l_col, _, _, is_tid) in &oriented {
                         let cell = lookup_left_cell(&lr, l_col)
-                            .map(|v| normalize_shuffle_key_cell(&v, *is_tid))
+                            .map(|v| normalize_shuffle_key_cell(v, *is_tid))
                             .unwrap_or(JsonValue::Null);
                         key.push(cell);
                     }
@@ -3746,9 +3798,7 @@ fn execute_repartitioned_rowmap_join(
                 }
                 let mut raw_key = Vec::with_capacity(oriented.len());
                 for (_, r_col, r_bare, is_tid) in &oriented {
-                    let cell = rr
-                        .get(r_bare)
-                        .or_else(|| rr.get(r_col))
+                    let cell = lookup_right_cell(&rr, r_col, r_bare)
                         .map(|v| normalize_shuffle_key_cell(v, *is_tid))
                         .unwrap_or(JsonValue::Null);
                     raw_key.push(cell);
@@ -3768,7 +3818,7 @@ fn execute_repartitioned_rowmap_join(
                 let mut raw_key = Vec::with_capacity(oriented.len());
                 for (l_col, _, _, is_tid) in &oriented {
                     let cell = lookup_left_cell(&lr, l_col)
-                        .map(|v| normalize_shuffle_key_cell(&v, *is_tid))
+                        .map(|v| normalize_shuffle_key_cell(v, *is_tid))
                         .unwrap_or(JsonValue::Null);
                     raw_key.push(cell);
                 }
@@ -4194,37 +4244,11 @@ fn execute_multiway_shuffle_select_with_extra(
     } else {
         HashSet::new()
     };
-    let mut regular_bare_cols: HashSet<String> = HashSet::new();
-    let mut deferred_extra_aliases: Vec<(String, String)> = Vec::new();
     let mut accumulated_left_extra: HashSet<String> = left_extra.clone();
 
-    if has_joins {
-        for c in &default_cols {
-            let low = c.to_ascii_lowercase();
-            if !left_extra.contains(&low) {
-                regular_bare_cols.insert(low);
-            }
-        }
-        let mut left_extra_exact: Vec<String> = Vec::new();
-        for r in &source_rows {
-            for k in r.keys() {
-                if !k.contains('.') {
-                    let low = k.to_ascii_lowercase();
-                    if left_extra.contains(&low) {
-                        if !left_extra_exact.iter().any(|x| x == k) {
-                            left_extra_exact.push(k.clone());
-                        }
-                    } else {
-                        regular_bare_cols.insert(low);
-                    }
-                }
-            }
-        }
-        if let Some(ref alias) = left_alias {
-            for col in &left_extra_exact {
-                deferred_extra_aliases.push((alias.clone(), col.clone()));
-            }
-            for r in &mut source_rows {
+    if let Some(ref alias) = left_alias {
+        for r in &mut source_rows {
+            if left_extra.is_empty() {
                 let pairs: Vec<(String, JsonValue)> = r
                     .iter()
                     .map(|(k, v)| (format!("{alias}.{k}"), v.clone()))
@@ -4232,19 +4256,16 @@ fn execute_multiway_shuffle_select_with_extra(
                 for (k, v) in pairs {
                     r.entry(k).or_insert(v);
                 }
-                if !left_extra.is_empty() {
-                    r.retain(|k, _| k.contains('.') || !left_extra.contains(&k.to_ascii_lowercase()));
+            } else {
+                let orig = std::mem::take(r);
+                for (k, v) in orig {
+                    if !k.contains('.') && left_extra.contains(&k.to_ascii_lowercase()) {
+                        r.insert(format!("{alias}.{k}"), v);
+                    } else {
+                        r.insert(format!("{alias}.{k}"), v.clone());
+                        r.insert(k, v);
+                    }
                 }
-            }
-        }
-    } else if let Some(ref alias) = left_alias {
-        for r in &mut source_rows {
-            let pairs: Vec<(String, JsonValue)> = r
-                .iter()
-                .map(|(k, v)| (format!("{alias}.{k}"), v.clone()))
-                .collect();
-            for (k, v) in pairs {
-                r.entry(k).or_insert(v);
             }
         }
     }
@@ -4252,27 +4273,6 @@ fn execute_multiway_shuffle_select_with_extra(
     for jc in &sel.joins {
         let (r_cols, r_rows) = resolve_tref(&jc.table, jc.table_raw_name.as_deref(), &local_tables)?;
         let right_extra = lookup_extra_cols(&jc.table, jc.table_raw_name.as_deref(), &local_tables);
-        for c in &r_cols {
-            let low = c.to_ascii_lowercase();
-            if !right_extra.contains(&low) {
-                regular_bare_cols.insert(low);
-            }
-        }
-        let mut right_extra_exact: Vec<String> = Vec::new();
-        for r in &r_rows {
-            for k in r.keys() {
-                if !k.contains('.') {
-                    let low = k.to_ascii_lowercase();
-                    if right_extra.contains(&low) {
-                        if !right_extra_exact.iter().any(|x| x == k) {
-                            right_extra_exact.push(k.clone());
-                        }
-                    } else {
-                        regular_bare_cols.insert(low);
-                    }
-                }
-            }
-        }
         let l_pad_cols = default_cols.clone();
         for c in &r_cols {
             if !default_cols.contains(c) {
@@ -4315,33 +4315,11 @@ fn execute_multiway_shuffle_select_with_extra(
             right_cols: &r_cols,
             left_extra_cols: &accumulated_left_extra,
             right_extra_cols: &right_extra,
-            deferred_left_aliases: &deferred_extra_aliases,
         };
         let (joined, _metrics) =
             execute_repartitioned_rowmap_join(source_rows, r_rows, &eff_jc, join_cfg, qctx, &pad)?;
         source_rows = joined;
-        if let Some(ref ral) = eff_jc.alias {
-            for col in &right_extra_exact {
-                deferred_extra_aliases.push((ral.clone(), col.clone()));
-            }
-        }
         accumulated_left_extra.extend(right_extra);
-    }
-
-    if !deferred_extra_aliases.is_empty() {
-        for (alias, col) in &deferred_extra_aliases {
-            if regular_bare_cols.contains(&col.to_ascii_lowercase()) {
-                continue;
-            }
-            let qk = format!("{alias}.{col}");
-            for row in &mut source_rows {
-                if !row.contains_key(col)
-                    && let Some(v) = row.get(&qk).cloned()
-                {
-                    row.insert(col.clone(), v);
-                }
-            }
-        }
     }
 
     finish_shuffled_select(sel.clone(), default_cols, source_rows, start, qctx)
@@ -8110,15 +8088,28 @@ mod tests {
             "d.embedding must not send embedding to spans: {reqs_qual:?}"
         );
 
-        // Bare `embedding` must request `embedding` in `extra_columns` from `spans`.
-        let reqs_bare = run_capture(
-            "SELECT embedding FROM docs d JOIN spans s ON d.k = s.user_id",
+        // With a custom table (`docs`) in the join, bare `embedding` and bare `output` must NOT
+        // request extra columns from `spans`.
+        let reqs_bare_custom = run_capture(
+            "SELECT embedding, output FROM docs d JOIN spans s ON d.k = s.user_id",
         );
         assert!(
-            spans_extra(&reqs_bare)
+            !spans_extra(&reqs_bare_custom)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("embedding") || c.eq_ignore_ascii_case("output_text")),
+            "bare embedding/output with custom table must not send extra_columns to spans: {reqs_bare_custom:?}"
+        );
+
+        // When every other table is built-in without `embedding` (`memories`), bare `embedding`
+        // MUST request `embedding` in `extra_columns` from `spans`.
+        let reqs_bare_builtin = run_capture(
+            "SELECT embedding FROM memories m JOIN spans s ON m.user_id = s.user_id",
+        );
+        assert!(
+            spans_extra(&reqs_bare_builtin)
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case("embedding")),
-            "bare embedding must send embedding in extra_columns to spans: {reqs_bare:?}"
+            "bare embedding with built-in memories must send embedding in extra_columns to spans: {reqs_bare_builtin:?}"
         );
 
         // Lambda parameters are excluded while outer column references inside lambda bodies are collected.
@@ -8192,15 +8183,15 @@ mod tests {
             "ORDER BY duration_ms + 1 must retain duration_ms in columns: {reqs_ord_expr:?}"
         );
 
-        // Compound ORDER BY expression referencing a row-only column with same name as SELECT alias must still send extra_columns.
-        let reqs_ord_extra_expr = run_capture(
-            "SELECT s.cost_usd AS input_text FROM spans s JOIN memories m ON s.user_id = m.user_id ORDER BY concat(input_text, 'x')",
+        // Bare name matching a SELECT alias in WHERE must NOT request an extra column from `spans`.
+        let reqs_where_alias = run_capture(
+            "SELECT s.span_id, s.model AS input_text FROM spans s JOIN memories m ON s.user_id = m.user_id WHERE input_text = 'm1'",
         );
         assert!(
-            spans_extra(&reqs_ord_extra_expr)
+            !spans_extra(&reqs_where_alias)
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case("input_text")),
-            "compound ORDER BY expression must send input_text in extra_columns: {reqs_ord_extra_expr:?}"
+            "bare WHERE select alias must not send input_text in extra_columns: {reqs_where_alias:?}"
         );
 
         // Qualified `d.output` must NOT send `output_text` to `spans` in `extra_columns`.

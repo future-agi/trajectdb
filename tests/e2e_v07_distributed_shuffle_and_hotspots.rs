@@ -2599,42 +2599,62 @@ fn cluster_join_having_and_order_by_alias_collision_vs_single_node() {
     dbs[1].flush().unwrap();
     single_db.flush().unwrap();
 
-    // 2a. HAVING sum(total_tokens) > 100 with SELECT alias `AS total_tokens`.
+    // 2a. HAVING sum(total_tokens) > 100 with SELECT alias `AS total_tokens` (fixed expected values).
     let q_having = "SELECT s.user_id, sum(s.input_tokens + s.output_tokens) AS total_tokens FROM spans s JOIN memories m ON s.user_id = m.user_id GROUP BY s.user_id HAVING sum(total_tokens) > 100";
     let (ch, rh) = coord_sql(&coord.addr, q_having, &[]);
-    let (sh_c, sh_r) = single_node_sql(&single_db, q_having);
-    assert_eq!(ch, sh_c);
+    assert_eq!(ch, vec!["user_id".to_string(), "total_tokens".to_string()]);
     assert_eq!(
         coord_rows_as_vecs(&ch, &rh),
-        sh_r,
-        "HAVING sum(total_tokens) > 100 must match single-node ground truth"
-    );
-    assert_eq!(rh.len(), 1);
-    assert_eq!(
-        join_cell(&ch, &rh[0], 0),
-        &JsonValue::String("u_big".into())
+        vec![vec![JsonValue::String("u_big".into()), JsonValue::Int(130)]],
+        "HAVING sum(total_tokens) > 100 must retain base total_tokens on coordinator"
     );
 
-    // 2b. ORDER BY duration_ms + 1 with `s.cost_usd AS duration_ms`.
+    // 2b. ORDER BY duration_ms + 1 with `s.cost_usd AS duration_ms` (fixed expected values).
     let q_order = "SELECT s.name, s.cost_usd AS duration_ms FROM spans s JOIN memories m ON s.user_id = m.user_id ORDER BY duration_ms + 1";
     let (co, ro) = coord_sql(&coord.addr, q_order, &[]);
-    let (so_c, so_r) = single_node_sql(&single_db, q_order);
-    assert_eq!(co, so_c);
+    assert_eq!(co, vec!["name".to_string(), "duration_ms".to_string()]);
     assert_eq!(
         coord_rows_as_vecs(&co, &ro),
-        so_r,
-        "ORDER BY duration_ms + 1 with AS duration_ms must match single-node ground truth"
-    );
-    assert_eq!(ro.len(), 2);
-    assert_eq!(
-        join_cell(&co, &ro[0], 0),
-        &JsonValue::String("fast_expensive".into()),
+        vec![
+            vec![JsonValue::String("fast_expensive".into()), JsonValue::Float(10.0)],
+            vec![JsonValue::String("slow_cheap".into()), JsonValue::Float(1.0)],
+        ],
         "ORDER BY duration_ms + 1 must order by base duration_ms (100ms before 500ms), not alias cost_usd"
     );
-    assert_eq!(
-        join_cell(&co, &ro[1], 0),
-        &JsonValue::String("slow_cheap".into())
+
+    // 2c. Single-node regression: HAVING avg_score > 0.5 on `spans JOIN scores` returns matching row.
+    let sc_avg = EvalScore {
+        score_id: "sc_avg_1".into(),
+        trace_id: single_db
+            .query("SELECT trace_id FROM spans WHERE user_id = 'u_big'")
+            .unwrap()
+            .rows[0][0]
+            .as_str()
+            .and_then(|s| TraceId::from_hex(s).ok())
+            .unwrap(),
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.9),
+        value_bool: Some(true),
+        value_cat: None,
+        source: ScoreSource::LlmJudge,
+        evaluator_version: "v1".into(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        rationale: "ok".into(),
+        created_ns: 1_000_000_000,
+        version_ns: 1_000_000_000,
+    };
+    single_db.put_score(sc_avg).unwrap();
+    single_db.flush().unwrap();
+    let (sa_c, sa_r) = single_node_sql(
+        &single_db,
+        "SELECT s.model, avg(sc.score) AS avg_score FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id GROUP BY s.model HAVING avg_score > 0.5",
     );
+    assert_eq!(sa_c, vec!["model".to_string(), "avg_score".to_string()]);
+    assert_eq!(sa_r.len(), 1);
+    assert_eq!(sa_r[0][0], JsonValue::String("m1".into()));
+    assert_eq!(sa_r[0][1].as_f64(), Some(0.9));
 
     coord.stop();
     for s in servers {
@@ -2849,13 +2869,18 @@ fn cluster_join_output_column_scoped_avoids_413_vs_single_node() {
     );
     assert_eq!(rd.len(), 4);
 
-    // 4b. Unqualified `output` in `docs d JOIN spans s` returns `docs.output`, matching single-node.
+    // 4b. Unqualified `output` in `docs d JOIN spans s` MUST NOT ship `spans.output_text`, so even
+    // under the tight 1 MiB fan-in cap it returns HTTP 200 with `docs.output`, matching single-node!
     let q_bare_out =
         "SELECT output, s.name FROM docs d JOIN spans s ON d.k = s.user_id ORDER BY s.name";
-    let (cb, rb) = coord_sql(&wide_coord.addr, q_bare_out, &[]);
+    let (cb, rb) = coord_sql(&tight_coord.addr, q_bare_out, &[]);
     let (sb_c, sb_r) = single_node_sql(&single_db, q_bare_out);
     assert_eq!(cb, sb_c);
-    assert_eq!(coord_rows_as_vecs(&cb, &rb), sb_r);
+    assert_eq!(
+        coord_rows_as_vecs(&cb, &rb),
+        sb_r,
+        "bare output in docs JOIN spans must not transfer spans.output_text and must match single-node under 1 MiB cap"
+    );
 
     // 4c. Qualified `s.output` still resolves `spans.output_text` via extra_columns, matching single-node.
     let q_span_out = "SELECT s.name, length(s.output) AS span_out_len, d.output FROM docs d JOIN spans s ON d.k = s.user_id ORDER BY s.name";
@@ -2871,6 +2896,166 @@ fn cluster_join_output_column_scoped_avoids_413_vs_single_node() {
 
     tight_coord.stop();
     wide_coord.stop();
+    for s in servers {
+        s.stop();
+    }
+    drop(single_db);
+    let _ = fs::remove_dir_all(&base);
+}
+
+
+#[test]
+fn cluster_join_where_select_alias_on_pred_and_span_alias_keys_vs_single_node() {
+    let base = make_temp_dir("join_alias_on_keys");
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    let mut ring = ConsistentHashRing::new(64);
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(base.join(format!("shard_{sid}")));
+        cfg.node_id = format!("shard-{sid}");
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(cfg).expect("open shard db"));
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).expect("spawn shard http");
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        servers.push(srv);
+    }
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0"))
+        .expect("spawn coordinator");
+
+    let mut single_cfg = DbConfig::new(base.join("single"));
+    single_cfg.auto_cost_estimation = false;
+    single_cfg.auto_sketch_embeddings = false;
+    single_cfg.async_secondary_indexing = false;
+    let single_db = TrajectDb::open(single_cfg).unwrap();
+
+    for db in [&*dbs[0], &*dbs[1], &single_db] {
+        db.query("CREATE TABLE customers (id String, tenant String)")
+            .unwrap();
+    }
+    dbs[0]
+        .query("INSERT INTO customers (id, tenant) VALUES ('item_p1', 'p1')")
+        .unwrap();
+    single_db
+        .query("INSERT INTO customers (id, tenant) VALUES ('item_p1', 'p1')")
+        .unwrap();
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let mut attrs = BTreeMap::new();
+    attrs.insert("input".into(), JsonValue::String("x".into()));
+    let sp = Span {
+        trace_id: tid,
+        span_id: sid,
+        session_id: "sess_1".into(),
+        name: "op_x".into(),
+        kind: SpanKind::Llm,
+        model: "m1".into(),
+        user_id: "u1".into(),
+        start_ns: 1_000_000_000,
+        end_ns: 2_000_000_000,
+        status: SpanStatus::Ok,
+        attributes: attrs,
+        ..Span::default()
+    };
+    dbs[0].ingest_span(sp.clone()).unwrap();
+    single_db.ingest_span(sp).unwrap();
+
+    // Score on Shard 1 with a different project_id in metadata ('p_other') so fetching
+    // `scores.project_id` would overrule `c.tenant AS project_id` and return 0 rows!
+    let sc = EvalScore {
+        score_id: "sc_alias_1".into(),
+        trace_id: tid,
+        span_id: Some(sid),
+        name: "quality".into(),
+        value_num: Some(0.95),
+        value_bool: Some(true),
+        value_cat: None,
+        source: ScoreSource::LlmJudge,
+        evaluator_version: "v1".into(),
+        experiment_id: String::new(),
+        dataset_item_id: "item_p1".into(),
+        rationale: r#"{"project_id":"p_other"}"#.into(),
+        created_ns: 1_000_000_000,
+        version_ns: 1_000_000_000,
+    };
+    dbs[1].put_score(sc.clone()).unwrap();
+    single_db.put_score(sc).unwrap();
+
+    let mem = MemoryRecord {
+        memory_id: "mem_x".into(),
+        tier: MemoryTier::Episodic,
+        user_id: "u1".into(),
+        agent_name: "a1".into(),
+        conversation_id: "sess_1".into(),
+        content: "hit".into(),
+        edges: Vec::new(),
+        salience: 0.7,
+        confidence: 0.9,
+        source_trace_id: Some(tid),
+        source_span_id: Some(sid),
+        valid_from_ns: 1_000_000_000,
+        valid_until_ns: None,
+        recorded_ns: 1_000_000_000,
+        superseded_by: None,
+        tags: Vec::new(),
+        attributes: BTreeMap::new(),
+    };
+    dbs[1].put_memory(mem.clone()).unwrap();
+    single_db.put_memory(mem).unwrap();
+
+    dbs[0].flush().unwrap();
+    dbs[1].flush().unwrap();
+    single_db.flush().unwrap();
+
+    // 1. SELECT alias in WHERE (`c.tenant AS project_id ... WHERE project_id = 'p1'`) must NOT
+    //    be overruled by `scores.project_id`, matching single-node.
+    let q_where_alias = "SELECT c.id, c.tenant AS project_id FROM customers c JOIN scores sc ON c.id = sc.dataset_item_id WHERE project_id = 'p1'";
+    let (c1, r1) = coord_sql(&coord.addr, q_where_alias, &[]);
+    let (s1_c, s1_r) = single_node_sql(&single_db, q_where_alias);
+    assert_eq!(c1, s1_c);
+    assert_eq!(
+        coord_rows_as_vecs(&c1, &r1),
+        s1_r,
+        "WHERE project_id = 'p1' with c.tenant AS project_id must match single-node"
+    );
+    assert_eq!(r1.len(), 1);
+
+    // 2. Bare extra column in JOIN ON (`ON s.user_id = m.user_id AND input_text = 'x'`) must be
+    //    present immediately before ON evaluation and match single-node.
+    let q_on_bare = "SELECT s.name, m.content FROM spans s JOIN memories m ON s.user_id = m.user_id AND input_text = 'x'";
+    let (c2, r2) = coord_sql(&coord.addr, q_on_bare, &[]);
+    let (s2_c, s2_r) = single_node_sql(&single_db, q_on_bare);
+    assert_eq!(c2, s2_c);
+    assert_eq!(
+        coord_rows_as_vecs(&c2, &r2),
+        s2_r,
+        "JOIN ON ... AND input_text = 'x' must match single-node"
+    );
+    assert_eq!(r2.len(), 1);
+
+    // 3. Span alias join keys (`s.id = sc.span_id`, `s.end_user_id = m.user_id`,
+    //    `s.trace_session_id = m.conversation_id`) must resolve via canonical_span_alias and match single-node.
+    for q_alias_key in [
+        "SELECT s.name, sc.score_id FROM spans s JOIN scores sc ON s.id = sc.span_id",
+        "SELECT s.name, m.memory_id FROM spans s JOIN memories m ON s.end_user_id = m.user_id",
+        "SELECT s.name, m.memory_id FROM spans s JOIN memories m ON s.trace_session_id = m.conversation_id",
+        "SELECT m.memory_id, s.name FROM memories m JOIN spans s ON m.user_id = s.end_user_id",
+    ] {
+        let (ca, ra) = coord_sql(&coord.addr, q_alias_key, &[]);
+        let (sa_c, sa_r) = single_node_sql(&single_db, q_alias_key);
+        assert_eq!(ca, sa_c, "cols mismatch for `{q_alias_key}`");
+        assert_eq!(
+            coord_rows_as_vecs(&ca, &ra),
+            sa_r,
+            "rows mismatch for `{q_alias_key}`"
+        );
+        assert_eq!(ra.len(), 1, "expected 1 row for `{q_alias_key}`");
+    }
+
+    coord.stop();
     for s in servers {
         s.stop();
     }

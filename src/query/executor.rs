@@ -118987,11 +118987,7 @@ fn collect_alias_referenced_cols_with_on_override(
     }
     if !stmt.group_by_exprs.is_empty() {
         for ge in &stmt.group_by_exprs {
-            if let Expr::Column(c) = ge {
-                alias_allowed_cols.push(c.clone());
-            } else {
-                expr_collect_col_refs(ge, &mut table_cols, &mut has_wildcard);
-            }
+            expr_collect_col_refs(ge, &mut alias_allowed_cols, &mut has_wildcard);
         }
     } else {
         for g in &stmt.group_by {
@@ -119001,19 +118997,11 @@ fn collect_alias_referenced_cols_with_on_override(
         }
     }
     if let Some(ref h) = stmt.having {
-        if let Expr::Column(c) = h {
-            alias_allowed_cols.push(c.clone());
-        } else {
-            expr_collect_col_refs(h, &mut table_cols, &mut has_wildcard);
-        }
+        expr_collect_col_refs(h, &mut alias_allowed_cols, &mut has_wildcard);
     }
     for ob in &stmt.order_by {
         if let Some(ref e) = ob.expr {
-            if let Expr::Column(c) = e {
-                alias_allowed_cols.push(c.clone());
-            } else {
-                expr_collect_col_refs(e, &mut table_cols, &mut has_wildcard);
-            }
+            expr_collect_col_refs(e, &mut alias_allowed_cols, &mut has_wildcard);
         } else if !ob.column.is_empty() {
             alias_allowed_cols.push(ob.column.clone());
         }
@@ -126042,6 +126030,18 @@ fn shuffle_extra_col_for_ref(tref: &TableRef, name: &str) -> Option<&'static str
 /// row-only shuffle column list.
 pub(crate) fn shuffle_row_only_col(table: &str, name: &str) -> Option<&'static str> {
     shuffle_row_only_col_for_ref(&parse_shuffle_table_ref(table), name)
+}
+
+/// Return the fixed `shuffle_known_table_cols` list for a default-database built-in table,
+/// or `None` for custom tables, views, or entity tables without a fixed list.
+pub(crate) fn shuffle_table_known_cols(table: &str) -> Option<&'static [&'static str]> {
+    shuffle_known_table_cols(&parse_shuffle_table_ref(table))
+}
+
+/// Resolve a span alias (`id` -> `span_id`, `end_user_id` -> `user_id`, etc.) to its canonical
+/// row key.
+pub(crate) fn canonical_span_alias_target(bare: &str) -> Option<&'static str> {
+    canonical_span_alias(bare)
 }
 
 pub(crate) struct ShuffleTableScanResult {
@@ -148881,6 +148881,77 @@ mod tests {
                 "trace_to_row key `{key}` missing from shuffle lists"
             );
         }
+    }
+
+    #[test]
+    fn single_node_join_having_select_alias_and_short_col_list() {
+        let sql_cnt = "SELECT s.model, count(sc.score_id) AS cnt FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id GROUP BY s.model HAVING cnt > 5";
+        let crate::query::ast::Statement::Select(sel_cnt) =
+            crate::query::parser::parse_query(sql_cnt).unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        let cols = collect_alias_referenced_cols(&sel_cnt, "s")
+            .expect("HAVING cnt > 5 must preserve short alias column list");
+        assert!(
+            cols.iter().any(|c| c.eq_ignore_ascii_case("model"))
+                && cols.iter().any(|c| c.eq_ignore_ascii_case("trace_id"))
+                && cols.len() == 2,
+            "expected short column list [model, trace_id], got {cols:?}"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_having_avg_score_{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mut cfg = crate::engine::DbConfig::new(dir.clone());
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "op".into(),
+            kind: SpanKind::Llm,
+            model: "gpt-test".into(),
+            user_id: "u1".into(),
+            start_ns: 1_000_000_000,
+            end_ns: 2_000_000_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        })
+        .unwrap();
+        db.put_score(crate::model::eval::EvalScore {
+            score_id: "sc_1".into(),
+            trace_id: tid,
+            span_id: Some(sid),
+            name: "quality".into(),
+            value_num: Some(0.9),
+            value_bool: Some(true),
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: "ok".into(),
+            created_ns: 1_000_000_000,
+            version_ns: 1_000_000_000,
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        let res = db
+            .query("SELECT s.model, avg(sc.score) AS avg_score FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id GROUP BY s.model HAVING avg_score > 0.5")
+            .unwrap();
+        assert_eq!(res.rows.len(), 1, "expected 1 row for HAVING avg_score > 0.5");
+        assert_eq!(res.rows[0][0], JsonValue::String("gpt-test".into()));
+        assert_eq!(res.rows[0][1].as_f64(), Some(0.9));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 #[cfg(test)]
