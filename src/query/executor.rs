@@ -7185,6 +7185,9 @@ fn direct_source_col_of_expr(
 /// Enforce source-table row-level security policies on a non-superuser reader of a snapshot
 /// materialized view, filtering materialized rows when every applicable policy column is directly
 /// projected from a single source table and failing closed otherwise.
+///
+/// Returns `Ok(true)` when at least one wildcard (`"*"`) policy was applied to `mv_rows`, and
+/// `Ok(false)` when no wildcard policy ran (for example, a view that reads no base table at all).
 fn enforce_snapshot_mv_rls(
     db: &TrajectDb,
     guard: &crate::engine::DbInner,
@@ -7192,9 +7195,9 @@ fn enforce_snapshot_mv_rls(
     mv_rows: &mut Vec<Vec<JsonValue>>,
     role_policies: &[RlsPolicy],
     span_rls_policies: &[RlsPolicy],
-) -> Result<()> {
+) -> Result<bool> {
     if role_policies.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let (mv_name, mv_query_sql, mv_columns) = mv_meta;
     let deny = |source_table: &str, col: &str| -> DbError {
@@ -7238,9 +7241,13 @@ fn enforce_snapshot_mv_rls(
 
     let mut applicable: Vec<(String, &RlsPolicy)> = Vec::new();
     let mut seen_pols: HashSet<(String, String)> = HashSet::new();
+    let mut star_applied = false;
     for src_tbl in &referenced_tables {
         if is_span_or_trace_linked_table_for_mv_rls(src_tbl) {
             for pol in span_rls_policies {
+                if pol.table_name == "*" {
+                    star_applied = true;
+                }
                 let key = (
                     pol.filter_column.to_ascii_lowercase(),
                     pol.filter_value.clone(),
@@ -7252,6 +7259,9 @@ fn enforce_snapshot_mv_rls(
         }
         for pol in role_policies {
             if pol.table_name.eq_ignore_ascii_case(src_tbl) || pol.table_name == "*" {
+                if pol.table_name == "*" {
+                    star_applied = true;
+                }
                 let key = (
                     pol.filter_column.to_ascii_lowercase(),
                     pol.filter_value.clone(),
@@ -7263,7 +7273,7 @@ fn enforce_snapshot_mv_rls(
         }
     }
     if applicable.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let Statement::Select(ref sel) = parsed_stmt else {
@@ -7486,7 +7496,7 @@ fn enforce_snapshot_mv_rls(
             SnapshotRlsColSource::EmptyOk => false,
         })
     });
-    Ok(())
+    Ok(star_applied)
 }
 
 /// Decide whether `SELECT ... FROM traces` should target an explicitly created physical custom
@@ -8647,7 +8657,7 @@ fn pre_check_analyze_table_ref_exists(
                                     .cloned()
                                     .collect();
                                 let mut empty_rows = Vec::new();
-                                enforce_snapshot_mv_rls(
+                                let _ = enforce_snapshot_mv_rls(
                                     db,
                                     &guard,
                                     (&mv.name, &mv.query_sql, &mv.columns),
@@ -31377,6 +31387,81 @@ fn rename_rowmaps_with_column_aliases(
     Ok(())
 }
 
+/// Apply table row-level security policies and, when `pending_aliases` is `Some`, rename source
+/// columns and row keys using the `FROM ... AS alias(col, ...)` column alias list.
+///
+/// Policies are evaluated against stored column names before renaming (and the rename always runs
+/// even when no policies apply). When `star_checked` is true (a view whose underlying read already
+/// enforced wildcard `"*"` policies on source rows), policies named directly on the view run before
+/// renaming while wildcard `"*"` policies run after renaming.
+#[inline(never)]
+fn apply_table_rls_and_column_aliases(
+    default_cols: &mut Vec<String>,
+    source_rows: &mut Vec<RowMap>,
+    rls_policies: &[RlsPolicy],
+    table_name_lower: &str,
+    only_table_named_policies: bool,
+    pending_aliases: Option<&[String]>,
+    star_checked: bool,
+) -> Result<()> {
+    let effective_rls: Vec<&RlsPolicy> = if rls_policies.is_empty() {
+        Vec::new()
+    } else if only_table_named_policies {
+        rls_policies
+            .iter()
+            .filter(|p| p.table_name == table_name_lower)
+            .collect()
+    } else {
+        rls_policies.iter().collect()
+    };
+
+    if let Some(aliases) = pending_aliases {
+        if star_checked {
+            let pre_rename: Vec<&RlsPolicy> = effective_rls
+                .iter()
+                .copied()
+                .filter(|p| p.table_name != "*")
+                .collect();
+            let post_rename: Vec<&RlsPolicy> = effective_rls
+                .iter()
+                .copied()
+                .filter(|p| p.table_name == "*")
+                .collect();
+            if !pre_rename.is_empty() {
+                source_rows.retain(|row| {
+                    pre_rename
+                        .iter()
+                        .all(|pol| row_satisfies_rls(row, std::slice::from_ref(*pol)))
+                });
+            }
+            rename_rowmaps_with_column_aliases(default_cols, source_rows, aliases, "table alias")?;
+            if !post_rename.is_empty() {
+                source_rows.retain(|row| {
+                    post_rename
+                        .iter()
+                        .all(|pol| row_satisfies_rls(row, std::slice::from_ref(*pol)))
+                });
+            }
+        } else {
+            if !effective_rls.is_empty() {
+                source_rows.retain(|row| {
+                    effective_rls
+                        .iter()
+                        .all(|pol| row_satisfies_rls(row, std::slice::from_ref(*pol)))
+                });
+            }
+            rename_rowmaps_with_column_aliases(default_cols, source_rows, aliases, "table alias")?;
+        }
+    } else if !effective_rls.is_empty() {
+        source_rows.retain(|row| {
+            effective_rls
+                .iter()
+                .all(|pol| row_satisfies_rls(row, std::slice::from_ref(*pol)))
+        });
+    }
+    Ok(())
+}
+
 /// Canonical set of non-deterministic / volatile SQL functions whose results must never be
 /// cached across queries or hoisted out of correlated loops.
 pub(crate) fn is_volatile_function_name(name: &str) -> bool {
@@ -45692,6 +45777,10 @@ fn execute_select_leaf_inner(
         }
     }
 
+    let policy_on_aliases = !stmt.from_column_aliases.is_empty()
+        && crate::cluster::apply_level::legacy_rls_on_column_aliases_active();
+    let mut from_cte = false;
+    let mut star_checked = false;
     let mut live_view_sql: Option<(String, String, Vec<String>)> = None;
     let mut external_table_name: Option<String> = None;
     let mut lake_external_table_name: Option<String> = None;
@@ -47196,6 +47285,7 @@ fn execute_select_leaf_inner(
             if low == "__dual__" {
                 (Vec::new(), vec![BTreeMap::new()])
             } else if let Some((cols, rows, col_types, already_ns, sort_types)) = ctes.get(&low) {
+                from_cte = true;
                 let qual = stmt.from_alias.as_deref().unwrap_or(view_name.as_str());
                 ctx.bind_subscript_types_map(col_types, Some(qual));
                 ctx.comparison_sources
@@ -47308,6 +47398,7 @@ fn execute_select_leaf_inner(
                         };
                         mv_policy_filters.push((gk.output_name().to_string(), pol));
                     }
+                    star_checked = true;
                 }
                 let mut cols: Vec<String> = Vec::new();
                 for gk in &mv_def.group_by_keys {
@@ -48753,7 +48844,7 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
-                    let ct_push_rls: &[RlsPolicy] = if stmt.from_column_aliases.is_empty() {
+                    let ct_push_rls: &[RlsPolicy] = if !policy_on_aliases {
                         &rls_policies
                     } else {
                         &[]
@@ -48781,15 +48872,14 @@ fn execute_select_leaf_inner(
                     };
                     let apply_table_rls = !caller_is_admin
                         && !rls_policies.is_empty()
-                        && (stmt.from_column_aliases.is_empty()
+                        && (!policy_on_aliases
                             || (!schema.allow_extra_columns
                                 && stmt.from_column_aliases.len() == cols.len()));
-                    let ct_cols_have_dups = apply_table_rls
-                        && !stmt.from_column_aliases.is_empty()
-                        && has_ci_duplicate_cols(&cols);
+                    let ct_cols_have_dups =
+                        apply_table_rls && policy_on_aliases && has_ci_duplicate_cols(&cols);
                     let rls_filter = |row: &CustomRow| -> bool {
                         if apply_table_rls {
-                            let visible = if stmt.from_column_aliases.is_empty() {
+                            let visible = if !policy_on_aliases {
                                 row_satisfies_rls(row, &rls_policies)
                             } else {
                                 row_satisfies_rls_aliased(
@@ -48932,7 +49022,7 @@ fn execute_select_leaf_inner(
                     {
                         let role_policies: Vec<RlsPolicy> =
                             guard.policies_for_role_effective(role_name)?;
-                        enforce_snapshot_mv_rls(
+                        star_checked = enforce_snapshot_mv_rls(
                             db,
                             guard,
                             (&mv.name, &mv.query_sql, &cols),
@@ -48951,26 +49041,43 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
-                    let mv_cols_have_dups = !rls_policies.is_empty()
+                    let defer_mv_star_rls = !policy_on_aliases
                         && !stmt.from_column_aliases.is_empty()
+                        && star_checked;
+                    let mv_scan_rls_owned: Vec<RlsPolicy> = if defer_mv_star_rls {
+                        rls_policies
+                            .iter()
+                            .filter(|p| p.table_name != "*")
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let mv_scan_rls: &[RlsPolicy] = if defer_mv_star_rls {
+                        &mv_scan_rls_owned
+                    } else {
+                        &rls_policies
+                    };
+                    let mv_cols_have_dups = !mv_scan_rls.is_empty()
+                        && policy_on_aliases
                         && has_ci_duplicate_cols(&cols);
-                    let mut rows = Vec::with_capacity(if rls_policies.is_empty() {
+                    let mut rows = Vec::with_capacity(if mv_scan_rls.is_empty() {
                         mv_rows.len().min(4096)
                     } else {
                         0
                     });
                     let mut pending_mv = 0usize;
                     for (i, vals) in mv_rows.into_iter().enumerate() {
-                        let visible = if rls_policies.is_empty() {
+                        let visible = if mv_scan_rls.is_empty() {
                             true
-                        } else if stmt.from_column_aliases.is_empty() {
-                            slice_row_satisfies_rls(&cols, &vals, &rls_policies)
+                        } else if !policy_on_aliases {
+                            slice_row_satisfies_rls(&cols, &vals, mv_scan_rls)
                         } else {
                             aliased_slice_row_satisfies_rls(
                                 &cols,
                                 &stmt.from_column_aliases,
                                 &vals,
-                                &rls_policies,
+                                mv_scan_rls,
                                 mv_cols_have_dups,
                             )
                         };
@@ -49028,12 +49135,11 @@ fn execute_select_leaf_inner(
                             cols.len()
                         )));
                     }
-                    let ut_cols_have_dups =
-                        !stmt.from_column_aliases.is_empty() && has_ci_duplicate_cols(&cols);
+                    let ut_cols_have_dups = policy_on_aliases && has_ci_duplicate_cols(&cols);
                     let mut kept = Vec::new();
                     let mut pending_ut = 0usize;
                     for (i, r) in ut.rows.into_iter().enumerate() {
-                        let visible = if stmt.from_column_aliases.is_empty() {
+                        let visible = if !policy_on_aliases {
                             row_satisfies_rls(&r, &rls_policies)
                         } else {
                             row_satisfies_rls_aliased(
@@ -49195,6 +49301,7 @@ fn execute_select_leaf_inner(
             .collect();
         (cols, mapped)
     } else if let Some((ref vname, ref vsql, ref vcols)) = live_view_sql {
+        star_checked = true;
         let vkey = vname.to_ascii_lowercase();
         let cached_opt = qctx
             .live_view_cache
@@ -49496,13 +49603,23 @@ fn execute_select_leaf_inner(
     } else {
         (default_cols, source_rows)
     };
+    let mut renamed_from_aliases = false;
     if !stmt.from_column_aliases.is_empty() && !matches!(stmt.from, TableRef::Subquery(_)) {
-        rename_rowmaps_with_column_aliases(
-            &mut default_cols,
-            &mut source_rows,
-            &stmt.from_column_aliases,
-            "table alias",
-        )?;
+        if policy_on_aliases || from_cte {
+            rename_rowmaps_with_column_aliases(
+                &mut default_cols,
+                &mut source_rows,
+                &stmt.from_column_aliases,
+                "table alias",
+            )?;
+            renamed_from_aliases = true;
+        } else if default_cols.len() != stmt.from_column_aliases.len() {
+            return Err(DbError::InvalidArgument(format!(
+                "table alias specifies {} column alias(es) but table returned {} column(s)",
+                stmt.from_column_aliases.len(),
+                default_cols.len()
+            )));
+        }
     }
 
     // Rebalance ownership filter (`TRA-18`): ONLY filter `scores` (which rebalance backfill
@@ -49576,29 +49693,25 @@ fn execute_select_leaf_inner(
             TableRef::MaterializedView(ref v)
                 if is_virtual_catalog_table_lower(&v.to_ascii_lowercase())
         );
-    if !rls_policies.is_empty() {
-        let effective_rls: Vec<&RlsPolicy> = if attr_catalog_tenant_scoped
-            || derived_span_rollup_rls
-            || trace_linked_rls
-            || lake_external_table_name.is_some()
-            || is_virtual_system_tbl
-            || matches!(stmt.from, TableRef::RollupView { .. })
-        {
-            rls_policies
-                .iter()
-                .filter(|p| p.table_name == table_name_lower)
-                .collect()
-        } else {
-            rls_policies.iter().collect()
-        };
-        if !effective_rls.is_empty() {
-            source_rows.retain(|row| {
-                effective_rls
-                    .iter()
-                    .all(|pol| row_satisfies_rls(row, std::slice::from_ref(*pol)))
-            });
-        }
-    }
+    let only_table_named_policies = attr_catalog_tenant_scoped
+        || derived_span_rollup_rls
+        || trace_linked_rls
+        || lake_external_table_name.is_some()
+        || is_virtual_system_tbl
+        || matches!(stmt.from, TableRef::RollupView { .. });
+    let pending_aliases = (!renamed_from_aliases
+        && !stmt.from_column_aliases.is_empty()
+        && !matches!(stmt.from, TableRef::Subquery(_)))
+    .then_some(stmt.from_column_aliases.as_slice());
+    apply_table_rls_and_column_aliases(
+        &mut default_cols,
+        &mut source_rows,
+        &rls_policies,
+        &table_name_lower,
+        only_table_named_policies,
+        pending_aliases,
+        star_checked,
+    )?;
 
     // Apply `from_alias` qualification (e.g. `s.trace_id`) while preserving bare column names.
     // P0-3: Whenever a `FROM` table or `WITH` CTE has `from_alias: None`, also register its bare
@@ -148043,7 +148156,9 @@ mod tests {
 
     #[test]
     fn custom_table_rls_with_from_column_aliases_matches_post_rename_semantics() {
-        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_RLS_BEFORE_COLUMN_ALIASES,
+        };
 
         let dir = test_temp_dir("custom_table_rls_from_col_aliases");
         let mut cfg = DbConfig::new(&dir);
@@ -148061,6 +148176,8 @@ mod tests {
         let allowed: std::collections::HashSet<String> = [
             "ct_rls_alias".to_string(),
             "dst_rls_alias".to_string(),
+            "dst_rls_alias_l2".to_string(),
+            "dst_rls_alias_l3".to_string(),
         ]
         .into_iter()
         .collect();
@@ -148084,30 +148201,35 @@ mod tests {
         })
         .unwrap();
 
-        db.query_as_role(
-            "CREATE TABLE dst_rls_alias (k String) ENGINE = MergeTree ORDER BY k",
-            Some("r_ct_alias"),
-        )
-        .unwrap();
-        db.query_as_role(
-            "INSERT INTO dst_rls_alias VALUES ('acme'), ('x')",
-            Some("r_ct_alias"),
-        )
-        .unwrap();
+        for dst in ["dst_rls_alias", "dst_rls_alias_l2", "dst_rls_alias_l3"] {
+            db.query_as_role(
+                &format!("CREATE TABLE {dst} (k String) ENGINE = MergeTree ORDER BY k"),
+                Some("r_ct_alias"),
+            )
+            .unwrap();
+            db.query_as_role(
+                &format!("INSERT INTO {dst} VALUES ('acme'), ('x')"),
+                Some("r_ct_alias"),
+            )
+            .unwrap();
+        }
 
-        // Direct query: FROM column aliases rename (tenant, v) -> (z, tenant) before RLS
-        // evaluates `tenant = 'acme'`, so row 2 ('beta', 'acme') is kept and row 1 is filtered.
+        let pre_rename_expected = vec![vec![
+            JsonValue::String("acme".into()),
+            JsonValue::String("x".into()),
+        ]];
+        let legacy_expected = vec![vec![
+            JsonValue::String("beta".into()),
+            JsonValue::String("acme".into()),
+        ]];
+
+        // Direct query: row policy evaluates `tenant = 'acme'` against stored columns before
+        // applying `AS x(z, tenant)`, so ('acme', 'x') is kept and ('beta', 'acme') is filtered.
         let direct = db
             .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
             .unwrap();
         assert_eq!(direct.columns, vec!["z", "tenant"]);
-        assert_eq!(
-            direct.rows,
-            vec![vec![
-                JsonValue::String("beta".into()),
-                JsonValue::String("acme".into()),
-            ]]
-        );
+        assert_eq!(direct.rows, pre_rename_expected);
 
         // Alias-count mismatch still returns the standard InvalidArgument error.
         let mismatch = db.query_as_role(
@@ -148119,28 +148241,63 @@ mod tests {
             "expected InvalidArgument for alias-count mismatch, got {mismatch:?}"
         );
 
-        // Level-1 replicated apply preserves exact post-rename RLS semantics for both SELECT
-        // and DML subqueries.
-        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 781, || {
-            let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
-            let l1_sel = db
-                .query_as_role("SELECT * FROM ct_rls_alias AS x(z, tenant)", Some("r_ct_alias"))
+        // Level-1 and level-2 replicated apply preserve v1.13.2 post-rename RLS order.
+        for (idx, level, dst) in [
+            (781u64, APPLY_LEVEL_MIN, "dst_rls_alias"),
+            (782u64, LEVEL_RLS_BEFORE_COLUMN_ALIASES - 1, "dst_rls_alias_l2"),
+        ] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, idx, || {
+                let _level = ApplyLevelScope::enter(level);
+                let sel = db
+                    .query_as_role(
+                        "SELECT * FROM ct_rls_alias AS x(z, tenant)",
+                        Some("r_ct_alias"),
+                    )
+                    .unwrap();
+                assert_eq!(sel.columns, vec!["z", "tenant"]);
+                assert_eq!(sel.rows, legacy_expected);
+
+                db.query_as_role(
+                    &format!(
+                        "DELETE FROM {dst} WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_rls_alias AS x(z, tenant)) AS s)"
+                    ),
+                    Some("r_ct_alias"),
+                )
                 .unwrap();
-            assert_eq!(l1_sel.columns, vec!["z", "tenant"]);
-            assert_eq!(l1_sel.rows, direct.rows);
+            });
+            assert_eq!(
+                db.query(&format!("SELECT k FROM {dst} ORDER BY k"))
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("x".into())]],
+                "level-{level} replicated DELETE using aliased custom-table RLS must delete 'acme'"
+            );
+        }
+
+        // Level-3 replicated apply evaluates RLS on stored columns before renaming, deleting 'x'.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 783, || {
+            let _level = ApplyLevelScope::enter(LEVEL_RLS_BEFORE_COLUMN_ALIASES);
+            let sel = db
+                .query_as_role(
+                    "SELECT * FROM ct_rls_alias AS x(z, tenant)",
+                    Some("r_ct_alias"),
+                )
+                .unwrap();
+            assert_eq!(sel.columns, vec!["z", "tenant"]);
+            assert_eq!(sel.rows, pre_rename_expected);
 
             db.query_as_role(
-                "DELETE FROM dst_rls_alias WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_rls_alias AS x(z, tenant)) AS s)",
+                "DELETE FROM dst_rls_alias_l3 WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_rls_alias AS x(z, tenant)) AS s)",
                 Some("r_ct_alias"),
             )
             .unwrap();
         });
         assert_eq!(
-            db.query("SELECT k FROM dst_rls_alias ORDER BY k")
+            db.query("SELECT k FROM dst_rls_alias_l3 ORDER BY k")
                 .unwrap()
                 .rows,
-            vec![vec![JsonValue::String("x".into())]],
-            "level-1 replicated DELETE using aliased custom-table RLS must match dev and delete 'acme'"
+            vec![vec![JsonValue::String("acme".into())]],
+            "level-3 replicated DELETE using aliased custom-table RLS must delete 'x'"
         );
 
         drop(db);
@@ -148148,8 +148305,113 @@ mod tests {
     }
 
     #[test]
+    fn from_column_aliases_rls_worker_pool_apply_levels() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_RLS_BEFORE_COLUMN_ALIASES,
+        };
+        use std::sync::{Arc, Barrier};
+
+        let dir = test_temp_dir("from_col_alias_rls_workers");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE TABLE ct_worker_rls (tenant String, v String) ENGINE = MergeTree ORDER BY tenant",
+        )
+        .unwrap();
+        db.query("INSERT INTO ct_worker_rls VALUES ('acme', 'x'), ('beta', 'acme')")
+            .unwrap();
+        db.custom_tables().flush_table("ct_worker_rls").unwrap();
+
+        db.create_role(crate::security::RoleDef {
+            role_name: "r_worker_alias".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: std::collections::HashSet::from(["ct_worker_rls".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_worker_alias".into(),
+            table_name: "ct_worker_rls".into(),
+            role_name: "r_worker_alias".into(),
+            filter_column: "tenant".into(),
+            filter_value: "acme".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        let caller_tid = std::thread::current().id();
+        let legacy_rows = vec![vec![
+            JsonValue::String("beta".into()),
+            JsonValue::String("acme".into()),
+        ]];
+        let new_rows = vec![vec![
+            JsonValue::String("acme".into()),
+            JsonValue::String("x".into()),
+        ]];
+
+        let run_on_pool = |expected: &Vec<Vec<JsonValue>>, label: &str| {
+            let barrier = Arc::new(Barrier::new(2));
+            let results = crate::query::morsel::run_scoped_map(4, 16, |idx| {
+                if idx < 2 {
+                    barrier.wait();
+                }
+                let res = db
+                    .query_as_role(
+                        "SELECT * FROM ct_worker_rls AS x(z, tenant)",
+                        Some("r_worker_alias"),
+                    )
+                    .unwrap();
+                (std::thread::current().id(), res.rows)
+            });
+            assert!(
+                results.iter().any(|(tid, _)| *tid != caller_tid),
+                "{label}: at least one task must execute on a helper worker thread"
+            );
+            for (idx, (_, rows)) in results.iter().enumerate() {
+                assert_eq!(rows, expected, "{label}: task {idx} diverged");
+            }
+        };
+
+        // Direct query on pool workers uses the new stored-column order.
+        run_on_pool(&new_rows, "direct");
+
+        // Levels 1 and 2 preserve v1.13.2 post-rename order on every worker.
+        for (idx, level, label) in [
+            (791u64, APPLY_LEVEL_MIN, "level-1"),
+            (792u64, LEVEL_RLS_BEFORE_COLUMN_ALIASES - 1, "level-2"),
+        ] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, idx, || {
+                let _level = ApplyLevelScope::enter(level);
+                run_on_pool(&legacy_rows, label);
+            });
+        }
+
+        // Standalone migration outside Multi-Raft adopts the new stored-column order on every worker.
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            run_on_pool(&new_rows, "standalone-migration");
+        }
+
+        // Level 3 adopts the new stored-column order on every worker.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 793, || {
+            let _level = ApplyLevelScope::enter(LEVEL_RLS_BEFORE_COLUMN_ALIASES);
+            run_on_pool(&new_rows, "level-3");
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn custom_table_fixed_schema_aliased_rls_filters_before_budget_and_matches_level1() {
-        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_RLS_BEFORE_COLUMN_ALIASES,
+        };
 
         let dir = test_temp_dir("custom_table_fixed_schema_aliased_rls");
         {
@@ -148189,8 +148451,38 @@ mod tests {
             db.custom_tables().insert_rows("ct_fixed_rls", batch).unwrap();
             db.custom_tables().flush_table("ct_fixed_rls").unwrap();
 
+            // Swapped-tenant fixed-schema table for direct & level-3 pre-rename budget checks:
+            // 1,000 hidden `beta` rows with `v = 'acme'` (~650 KiB) plus 2 visible `acme` rows.
+            db.query(
+                "CREATE TABLE ct_fixed_rls_l3 (tenant String, v String, payload String)                  ENGINE = MergeTree ORDER BY tenant SETTINGS allow_extra_columns = 0",
+            )
+            .unwrap();
+            let mut batch_l3 = Vec::with_capacity(1_002);
+            for i in 0..1_000i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("beta".into()));
+                row.insert("v".into(), JsonValue::String("acme".into()));
+                row.insert(
+                    "payload".into(),
+                    JsonValue::String(format!("h-{i:04}:{pad}")),
+                );
+                batch_l3.push(row);
+            }
+            for i in 0..2i64 {
+                let mut row = BTreeMap::new();
+                row.insert("tenant".into(), JsonValue::String("acme".into()));
+                row.insert("v".into(), JsonValue::String("other".into()));
+                row.insert("payload".into(), JsonValue::String(format!("ok-{i}")));
+                batch_l3.push(row);
+            }
+            db.custom_tables()
+                .insert_rows("ct_fixed_rls_l3", batch_l3)
+                .unwrap();
+            db.custom_tables().flush_table("ct_fixed_rls_l3").unwrap();
+
             let allowed: std::collections::HashSet<String> = [
                 "ct_fixed_rls".to_string(),
+                "ct_fixed_rls_l3".to_string(),
                 "dst_fixed_rls".to_string(),
             ]
             .into_iter()
@@ -148208,6 +148500,15 @@ mod tests {
             db.create_policy(RlsPolicy {
                 policy_name: "p_fixed_rls_tenant".into(),
                 table_name: "ct_fixed_rls".into(),
+                role_name: "r_fixed_rls".into(),
+                filter_column: "tenant".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: "p_fixed_rls_l3_tenant".into(),
+                table_name: "ct_fixed_rls_l3".into(),
                 role_name: "r_fixed_rls".into(),
                 filter_column: "tenant".into(),
                 filter_value: "acme".into(),
@@ -148241,30 +148542,54 @@ mod tests {
             "expected ResourceExhausted for admin scan, got {admin_err:?}"
         );
 
-        // Direct query: fixed-schema aliased RLS runs `row_satisfies_rls_aliased` in-scan before
-        // memory reservation, returning the 2 visible rows without tripping the 64 KiB budget.
+        let expected_l3_rows = vec![
+            vec![
+                JsonValue::String("acme".into()),
+                JsonValue::String("other".into()),
+                JsonValue::String("ok-0".into()),
+            ],
+            vec![
+                JsonValue::String("acme".into()),
+                JsonValue::String("other".into()),
+                JsonValue::String("ok-1".into()),
+            ],
+        ];
+        let legacy_rows = vec![
+            vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("ok-0".into()),
+            ],
+            vec![
+                JsonValue::String("beta".into()),
+                JsonValue::String("acme".into()),
+                JsonValue::String("ok-1".into()),
+            ],
+        ];
+
+        // Direct query: fixed-schema aliased RLS evaluates stored `tenant = 'acme'` in-scan
+        // before memory reservation, returning the 2 visible rows without tripping 64 KiB.
         let direct = db
             .query_as_role(
-                "SELECT * FROM ct_fixed_rls AS x(z, tenant, payload) ORDER BY payload",
+                "SELECT * FROM ct_fixed_rls_l3 AS x(z, tenant, payload) ORDER BY payload",
                 Some("r_fixed_rls"),
             )
             .expect("fixed-schema aliased RLS must filter hidden rows before charging budget");
         assert_eq!(direct.columns, vec!["z", "tenant", "payload"]);
-        assert_eq!(
-            direct.rows,
-            vec![
-                vec![
-                    JsonValue::String("beta".into()),
-                    JsonValue::String("acme".into()),
-                    JsonValue::String("ok-0".into()),
-                ],
-                vec![
-                    JsonValue::String("beta".into()),
-                    JsonValue::String("acme".into()),
-                    JsonValue::String("ok-1".into()),
-                ],
-            ]
-        );
+        assert_eq!(direct.rows, expected_l3_rows);
+
+        // Level-3 replicated apply matches direct query and filters before charging 64 KiB.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 784, || {
+            let _level = ApplyLevelScope::enter(LEVEL_RLS_BEFORE_COLUMN_ALIASES);
+            let l3 = db
+                .query_as_role(
+                    "SELECT * FROM ct_fixed_rls_l3 AS x(z, tenant, payload) ORDER BY payload",
+                    Some("r_fixed_rls"),
+                )
+                .expect("level-3 fixed-schema aliased RLS must filter before charging budget");
+            assert_eq!(l3.columns, vec!["z", "tenant", "payload"]);
+            assert_eq!(l3.rows, expected_l3_rows);
+        });
 
         // Alias-count mismatch on a fixed-schema table fails early with InvalidArgument rather
         // than charging hidden rows and failing with ResourceExhausted.
@@ -148277,7 +148602,7 @@ mod tests {
             "expected InvalidArgument for fixed-schema alias-count mismatch, got {mismatch:?}"
         );
 
-        // Level-1 replicated apply produces the exact same visible aliased rows and DML result.
+        // Level-1 replicated apply preserves v1.13.2 post-rename visible rows and DML result.
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 782, || {
             let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
             let l1 = db
@@ -148286,8 +148611,8 @@ mod tests {
                     Some("r_fixed_rls"),
                 )
                 .unwrap();
-            assert_eq!(l1.columns, direct.columns);
-            assert_eq!(l1.rows, direct.rows);
+            assert_eq!(l1.columns, vec!["z", "tenant", "payload"]);
+            assert_eq!(l1.rows, legacy_rows);
 
             db.query_as_role(
                 "DELETE FROM dst_fixed_rls WHERE k IN (SELECT s.tenant FROM (SELECT * FROM ct_fixed_rls AS x(z, tenant, payload)) AS s)",
