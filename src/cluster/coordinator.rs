@@ -32907,7 +32907,8 @@ fn expr_references_agg_alias(e: &crate::query::ast::Expr, agg_aliases: &HashSet<
         | Expr::Not(x)
         | Expr::Cast { expr: x, .. }
         | Expr::IsNull { expr: x, .. }
-        | Expr::CountDistinct(x) => expr_references_agg_alias(x, agg_aliases),
+        | Expr::CountDistinct(x)
+        | Expr::Lambda { body: x, .. } => expr_references_agg_alias(x, agg_aliases),
         Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
             expr_references_agg_alias(expr, agg_aliases)
         }
@@ -33076,6 +33077,12 @@ fn ship_dremel_post_expr_args(
                     return ship_one(e, map_items, map_kinds, group_key_map);
                 }
                 return Some(());
+            }
+            if expr_references_agg_alias(e, agg_aliases)
+                && (!is_dremel_post_scalar_fn(name.as_str())
+                    || !post_scalar_args_supported(name.as_str(), args))
+            {
+                return None;
             }
             let skip_first = matches!(name.as_str(), "DATEADD" | "DATE_ADD")
                 && post_scalar_args_supported(name.as_str(), args);
@@ -33491,10 +33498,18 @@ fn build_dremel_plan_with_dialect_full(
             .iter()
             .map(|sp| sp.name().to_ascii_lowercase())
             .collect();
-        let agg_aliases: HashSet<String> = final_specs
+        let agg_aliases: HashSet<String> = sel
+            .projections
             .iter()
-            .filter(|sp| !matches!(sp, FinalColSpec::Direct { .. }))
-            .map(|sp| sp.name().to_ascii_lowercase())
+            .zip(final_specs.iter())
+            .filter(|(proj, sp)| {
+                !matches!(sp, FinalColSpec::Direct { .. })
+                    || matches!(
+                        proj,
+                        SelectItem::Expr { expr, .. } if expr_contains_any_agg(expr)
+                    )
+            })
+            .map(|(_, sp)| sp.name().to_ascii_lowercase())
             .collect();
         for sp in &final_specs {
             if let FinalColSpec::PostExpr { expr, .. } = sp {
@@ -56729,6 +56744,63 @@ mod route_fence_cutover_tests {
                 "SELECT model FROM spans GROUP BY model HAVING max(start_ns) < now()"
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn dremel_post_expr_tracks_direct_agg_aliases_and_lambdas() {
+        let parse_select = |sql: &str| {
+            let crate::query::ast::Statement::Select(sel) =
+                crate::query::parser::parse_query(sql).expect("parse select")
+            else {
+                panic!("expected Select");
+            };
+            sel
+        };
+
+        // Supported post-scalar expression referencing a Direct aggregate alias (`max(...) AS latest`)
+        // alongside an unresolved qualified column (`s.model`): must ship ONLY `s.model`, NEVER
+        // `concat(...)` or `toString(latest)`, to shards.
+        let sql_supported = "SELECT model, max(start_ns) AS latest,             if(count(*) > 0, concat(s.model, ':', toString(latest)), '') AS tag             FROM spans s GROUP BY model";
+        let plan = build_dremel_plan(sql_supported, &parse_select(sql_supported))
+            .expect("supported PostExpr referencing Direct agg alias must plan");
+        let map_low = plan.map_sql.to_ascii_lowercase();
+        assert!(
+            !map_low.contains("concat(") && !map_low.contains("tostring("),
+            "PostExpr referencing Direct agg alias `latest` must not ship to shards: {}",
+            plan.map_sql
+        );
+        assert!(
+            map_low.contains("s.model as __tdb_arg_"),
+            "unresolved non-agg argument `s.model` should still ship as AnyVal: {}",
+            plan.map_sql
+        );
+
+        // Unsupported scalar function over a Direct aggregate alias (`toDateTime(latest)`) must
+        // neither ship `toDateTime(latest)` to shards nor silently evaluate to NULL on coordinator.
+        let sql_unsupported = "SELECT model, max(start_ns) AS latest,             toDateTime(latest) - min(start_ns) AS diff FROM spans GROUP BY model";
+        assert!(
+            build_dremel_plan(sql_unsupported, &parse_select(sql_unsupported)).is_none(),
+            "unsupported scalar call referencing Direct agg alias must fail closed"
+        );
+
+        // Lambda body referencing a Direct aggregate alias (`count(*) AS n`) must be detected by
+        // `expr_references_agg_alias` and fail closed rather than shipping to shards.
+        let sql_lambda = "SELECT model, count(*) AS n,             if(min(start_ns) > 0, arrayMap(x -> x + n, [1, 2]), []) AS arr             FROM spans GROUP BY model";
+        assert!(
+            build_dremel_plan(sql_lambda, &parse_select(sql_lambda)).is_none(),
+            "lambda referencing Direct agg alias must fail closed"
+        );
+
+        // Control: non-key non-agg Direct projection (`CAST(... AS Int64) AS ts`) is NOT an agg
+        // alias, so an aggregate-free unsupported scalar call (`toDateTime(ts)`) still ships cleanly.
+        let sql_non_agg = "SELECT model, CAST(1717200000000000000 AS Int64) AS ts,             toDateTime(ts) - min(start_ns) AS diff FROM spans GROUP BY model";
+        let non_agg_plan = build_dremel_plan(sql_non_agg, &parse_select(sql_non_agg))
+            .expect("non-agg Direct alias must remain shippable");
+        assert!(
+            non_agg_plan.map_sql.to_ascii_lowercase().contains("todatetime("),
+            "non-agg Direct alias expression should ship to shards: {}",
+            non_agg_plan.map_sql
         );
     }
 

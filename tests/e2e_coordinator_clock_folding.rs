@@ -320,6 +320,28 @@ fn coord_clock_folding_and_non_key_projections_match_single_node() {
     let (_, r6) = query_ok("SELECT concat(s.model, toString(count(*))) AS t FROM spans s GROUP BY model ORDER BY t");
     assert_eq!(r6, gt6.rows, "q6 concat(s.model, toString(count(*))) must match single node");
 
+    // 6b. PostExpr referencing a Direct aggregate alias (`max(start_ns) AS latest`) alongside an
+    // unresolved qualified column (`s.model`): must evaluate `concat`/`toString(latest)` post-merge
+    // on the coordinator (not per-shard) and match single-node ground truth.
+    let q6b = "SELECT model, max(start_ns) AS latest, if(count(*) > 0, concat(s.model, ':', toString(latest)), '') AS tag FROM spans s GROUP BY model ORDER BY model";
+    let gt6b = gt_db.query(q6b).unwrap();
+    let (_, r6b) = query_ok(q6b);
+    assert_eq!(
+        r6b, gt6b.rows,
+        "q6b PostExpr referencing Direct agg alias `latest` must match single node"
+    );
+
+    // 6c. Unsupported scalar call over a Direct aggregate alias (`toDateTime(latest) - min(start_ns)`)
+    // must fail closed rather than shipping `toDateTime(latest)` to shards or returning NULL.
+    let (st6c, body6c) = post_sql_json(
+        &coord_addr,
+        "SELECT model, max(start_ns) AS latest, toDateTime(latest) - min(start_ns) AS diff FROM spans GROUP BY model",
+    );
+    assert_eq!(
+        st6c, 400,
+        "q6c unsupported scalar over Direct agg alias must fail closed with 400: {body6c}"
+    );
+
     // 7. generateUUIDv4() beside GROUP BY model: 2 rows (full counts = 3), not 6 split rows.
     let (_, r7) = query_ok("SELECT model, generateUUIDv4() AS id, count(*) AS n FROM spans GROUP BY model ORDER BY model");
     assert_eq!(r7.len(), 2, "q7 expected 2 rows, got {r7:?}");
@@ -375,6 +397,31 @@ fn coord_clock_folding_and_non_key_projections_match_single_node() {
     assert!(
         !c_set[0].to_ascii_uppercase().starts_with("CAST("),
         "SetOp header must be restored: {c_set:?}"
+    );
+
+    // Coordinator query cache bypass on clock queries (`enable_query_cache = true`):
+    // both `SELECT now()` and a folded query with whitespace before `(` (`now ()`, where the
+    // substring check in `sql_is_coord_cacheable` alone would not match) must advance over time.
+    let (_, r_now_a) = query_ok("SELECT now()");
+    std::thread::sleep(Duration::from_millis(5));
+    let (_, r_now_b) = query_ok("SELECT now()");
+    let now_a = r_now_a[0][0].as_i64().expect("SELECT now() first timestamp");
+    let now_b = r_now_b[0][0].as_i64().expect("SELECT now() second timestamp");
+    assert!(
+        now_b > now_a,
+        "SELECT now() must bypass coordinator query cache and advance: {now_a} -> {now_b}"
+    );
+
+    let (_, r_fold_a) = query_ok("SELECT count(*) AS n, now () AS ts FROM spans");
+    std::thread::sleep(Duration::from_millis(5));
+    let (_, r_fold_b) = query_ok("SELECT count(*) AS n, now () AS ts FROM spans");
+    assert_eq!(r_fold_a[0][0], JsonValue::Int(6));
+    assert_eq!(r_fold_b[0][0], JsonValue::Int(6));
+    let fold_a = r_fold_a[0][1].as_i64().expect("folded now () first timestamp");
+    let fold_b = r_fold_b[0][1].as_i64().expect("folded now () second timestamp");
+    assert!(
+        fold_b > fold_a,
+        "folded clock query must skip coordinator query cache and advance: {fold_a} -> {fold_b}"
     );
 
     // Controls: non-aggregate queries keep every row (never collapsed to 1 row).
