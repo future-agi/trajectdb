@@ -82633,7 +82633,13 @@ mod routed_replication_tests {
 
         for apply_level in [1u32, 2, 3] {
             let db_dir = root.join(format!("lvl{apply_level}_db"));
-            let raft_dir = root.join(format!("lvl{apply_level}_raft"));
+            let persist_dir = db_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                crate::cluster::apply_level::encode_apply_level_state(apply_level),
+            )
+            .unwrap();
             let tid = format!("d{apply_level}34567890abcdef1234567890abcdef");
             let sid = format!("d{apply_level}11222233334444");
 
@@ -82653,11 +82659,17 @@ mod routed_replication_tests {
                     2,
                     "127.0.0.1:0",
                     HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
-                    &raft_dir,
+                    &db_dir,
                     db,
                 );
                 cfg.apply_level_max_override = Some(apply_level);
-                ShardRaftGroup::open(cfg).unwrap()
+                let group = ShardRaftGroup::open(cfg).unwrap();
+                assert_eq!(
+                    group.apply_level(),
+                    apply_level,
+                    "shard must open at recorded apply_level {apply_level}"
+                );
+                group
             };
 
             let q = format!(

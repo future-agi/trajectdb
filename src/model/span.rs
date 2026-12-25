@@ -2695,17 +2695,6 @@ impl Span {
         }
     }
 
-    /// Merge omitted fields and attributes from `older` into `self` using explicit presence masks.
-    ///
-    /// - If `self` has NO [`ATTR_PARTIAL_MASK`] (e.g. a legacy wholesale span or struct literal),
-    ///   this is a strict NO-OP (wholesale replacement preserved for backward compatibility).
-    /// - If `self` HAS a [`PartialSpanMask`], ONLY fields whose presence bit is `0` inherit from
-    ///   `older` (if `older`'s mask has that bit set, or `older` is a full span without a mask).
-    ///   Explicit zeros (`0`, `0.0`), empty strings (`""`), `null`s, `SpanKind::Custom`, and
-    ///   `SpanStatus::Unset` have their presence bit set to `1` and are NEVER overwritten!
-    /// - Merged masks record `self.present | older.present`, `self.clear_all || older.clear_all`,
-    ///   and `self.cleared ∪ (older.cleared \ keys(self.attrs))`, making repeated merges strictly
-    ///   associative across partial compaction and arbitrary scan groupings.
     #[inline]
     fn is_partial_attr_control_key(k: &str) -> bool {
         is_internal_raw_id_attr(k)
@@ -2758,6 +2747,17 @@ impl Span {
         true
     }
 
+    /// Merge omitted fields and attributes from `older` into `self` using explicit presence masks.
+    ///
+    /// - If `self` has NO [`ATTR_PARTIAL_MASK`] (e.g. a legacy wholesale span or struct literal),
+    ///   this is a strict NO-OP (wholesale replacement preserved for backward compatibility).
+    /// - If `self` HAS a [`PartialSpanMask`], ONLY fields whose presence bit is `0` inherit from
+    ///   `older` (if `older`'s mask has that bit set, or `older` is a full span without a mask).
+    ///   Explicit zeros (`0`, `0.0`), empty strings (`""`), `null`s, `SpanKind::Custom`, and
+    ///   `SpanStatus::Unset` have their presence bit set to `1` and are NEVER overwritten!
+    /// - Merged masks record `self.present | older.present`, `self.clear_all || older.clear_all`,
+    ///   and `self.cleared ∪ (older.cleared \ keys(self.attrs))`, making repeated merges strictly
+    ///   associative across partial compaction and arbitrary scan groupings.
     pub fn merge_partial_from(&mut self, older: &Span) {
         let Some(mut cur_mask) = self.partial_mask() else {
             return;
