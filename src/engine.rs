@@ -24312,7 +24312,7 @@ impl TrajectDb {
             };
         let by_visible = !is_plain_form
             && !crate::cluster::apply_level::in_scoped_apply_level()
-            && (db.lww_read_dedup_needed.load(Ordering::Acquire) || db.memtable_has_lww_attrs());
+            && db.lww_read_dedup_needed.load(Ordering::Acquire);
 
         let visible_selection = if by_visible {
             // Resolve visible merged spans BEFORE flushing the memtable so equal-version tie
@@ -24546,9 +24546,12 @@ impl TrajectDb {
                             if let Some(ref sel) = visible_selection {
                                 let id = span_row_id(row)?;
                                 if *id != [0u8; 24] {
-                                    if sel.unique_ids.contains(id) {
+                                    let is_visible_unique = sel.unique_ids.contains(id);
+                                    let is_hidden_unique =
+                                        !is_visible_unique && sel.hidden_unique_ids.contains(id);
+                                    if is_visible_unique || is_hidden_unique {
                                         plan.add_row(*id, row);
-                                        if wan_feed_on {
+                                        if wan_feed_on && is_visible_unique {
                                             let sp = Span::decode_bin(row)?;
                                             if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
                                                 &sp,
@@ -24570,46 +24573,28 @@ impl TrajectDb {
                                         }
                                         return Ok(());
                                     }
-                                    let mut sp = Span::decode_bin(row)?;
+                                    let sp = Span::decode_bin(row)?;
                                     let key = sp.lww_key();
-                                    let matched_multi = if sel.multi_keys.contains(&key) {
-                                        true
-                                    } else if let Some(&tv) = sel.hidden_multi_keys.get(&key)
-                                        && !span_is_deleted(&sp)
-                                        && span_lww_version(&sp) <= tv
-                                    {
-                                        let rls_ok = rls_policies.is_empty()
-                                            || span_matches_rls_policies(&sp, rls_policies);
-                                        if !rls_ok {
-                                            false
-                                        } else if let Some(wc) = where_clause {
-                                            let hydrated = if need_hydrate_for_where {
-                                                hydrate_span_with_handle(&mut sp, &mh)
-                                                    .map_err(map_del_hydration_err)?
-                                            } else {
-                                                0
-                                            };
-                                            let ok = crate::query::executor::eval_where_on_span_with_ctx_checked(
-                                                wc, &sp, eval_ctx,
-                                            )?;
-                                            if !ok && cold && hydrated > 0 {
-                                                sp = Span::decode_bin(row)?;
-                                            }
-                                            ok
-                                        } else {
-                                            true
-                                        }
-                                    } else {
-                                        false
-                                    };
-                                    if !matched_multi {
+                                    let is_visible_multi = sel.multi_keys.contains(&key);
+                                    let hidden_multi = (!is_visible_multi)
+                                        .then(|| sel.hidden_multi_keys.get(&key).copied())
+                                        .flatten()
+                                        .filter(|&(tv, _)| span_lww_version(&sp) <= tv);
+                                    if !is_visible_multi && hidden_multi.is_none() {
                                         if cold {
                                             kept.push(sp);
                                         }
                                         return Ok(());
                                     }
-                                    plan.add_row(*id, row);
+                                    if let Some((_, visible_survives)) = hidden_multi
+                                        && visible_survives
+                                    {
+                                        plan.add_hidden_row(*id, row);
+                                    } else {
+                                        plan.add_row(*id, row);
+                                    }
                                     if wan_feed_on
+                                        && is_visible_multi
                                         && let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
                                             &sp,
                                             wan_oidc_col.as_deref(),

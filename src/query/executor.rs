@@ -11284,7 +11284,7 @@ fn execute_statement_inner_body(
                                 Some(&where_clause),
                                 &rls_policies,
                                 &ctx,
-                                Some(action_qctx),
+                                (!in_replicated_apply_context()).then_some(action_qctx),
                             )?;
                             affected += deleted;
                         }

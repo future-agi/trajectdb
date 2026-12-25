@@ -8,10 +8,12 @@
 //!   them (storing only the 24-byte ID on a match), and routes rows whose ID may repeat into
 //!   hash-partitioned spill buffers keyed by the 24-byte ID.
 //! - Each partition is resolved independently with [`SpanLwwMerger`] (pushing active LWW
-//!   tombstones as barriers before [`SpanLwwMerger::finalize`]) so merge memory stays bounded
-//!   regardless of store size, with no artificial row limit.
-//! - Stored rows lying at or below an active LWW tombstone are also tested individually so a
-//!   matching hidden row is removed without incrementing the visible deleted count.
+//!   tombstones as barriers before [`SpanLwwMerger::finalize`]) so merge memory scales with the
+//!   largest partition and the number of copies of a single span rather than the entire store.
+//! - Stored rows lying at or below an active LWW tombstone are also tested individually; when any
+//!   such row matches, all stored copies of that span at or below the mark are removed without
+//!   incrementing the visible deleted count (and without replicating the cleanup when a visible
+//!   version stays).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -55,17 +57,22 @@ pub(super) struct SpillOptions {
 }
 
 pub(super) struct VisibleDeleteSelection {
-    /// 24-byte `(trace_id, span_id)` IDs of unique-occurrence tracked spans selected for deletion
-    /// (both visible matches and matching tombstone-shadowed rows). Because each ID occurred once
-    /// across the store, 24-byte matching is exact across projects without storing `SpanLwwKey`.
+    /// 24-byte `(trace_id, span_id)` IDs of unique-occurrence tracked spans whose visible row
+    /// satisfied RLS and `WHERE`. Because each ID occurred once across the store, 24-byte
+    /// matching is exact across projects without storing `SpanLwwKey`.
     pub(super) unique_ids: HashSet<[u8; 24]>,
+    /// 24-byte `(trace_id, span_id)` IDs of unique-occurrence tracked spans lying at or below an
+    /// active LWW tombstone whose stored row matched RLS and `WHERE` (removed without counting or
+    /// sending a cross-region delete).
+    pub(super) hidden_unique_ids: HashSet<[u8; 24]>,
     /// Multi-occurrence tracked [`SpanLwwKey`]s whose merged visible span satisfied RLS and
     /// `WHERE`; every stored physical copy of these keys is deleted.
     pub(super) multi_keys: HashSet<SpanLwwKey>,
     /// Multi-occurrence tracked [`SpanLwwKey`]s not in `multi_keys` that had at least one stored
-    /// row at or below their active LWW tombstone (`tv`) matching RLS and `WHERE`; only those
-    /// matching hidden rows are deleted, without incrementing `visible_count`.
-    pub(super) hidden_multi_keys: HashMap<SpanLwwKey, u64>,
+    /// row at or below their active LWW tombstone matching RLS and `WHERE`. Maps each key to
+    /// `(tombstone_version, visible_survives)`: every stored copy at or below `tombstone_version`
+    /// is removed without incrementing `visible_count` or replicating a cross-region delete.
+    pub(super) hidden_multi_keys: HashMap<SpanLwwKey, (u64, bool)>,
     /// 24-byte `(trace_id, span_id)` filter covering `multi_keys` and `hidden_multi_keys` so the
     /// final purge loop can skip non-matching local rows before decoding `Span`.
     pub(super) multi_id_filter: HashSet<[u8; 24]>,
@@ -89,6 +96,7 @@ impl VisibleDeleteSelection {
     #[inline]
     pub(super) fn has_no_segment_work(&self) -> bool {
         self.unique_ids.is_empty()
+            && self.hidden_unique_ids.is_empty()
             && self.multi_keys.is_empty()
             && self.hidden_multi_keys.is_empty()
             && !self.has_untracked_segment_rows
@@ -221,7 +229,7 @@ struct MultiRowPartitions {
 
 struct MultiFinishOut<'a> {
     multi_keys: &'a mut HashSet<SpanLwwKey>,
-    hidden_multi_keys: &'a mut HashMap<SpanLwwKey, u64>,
+    hidden_multi_keys: &'a mut HashMap<SpanLwwKey, (u64, bool)>,
     multi_id_filter: &'a mut HashSet<[u8; 24]>,
     visible_count: &'a mut usize,
     mem_has_match: &'a mut bool,
@@ -353,6 +361,7 @@ impl MultiRowPartitions {
     fn scan_hidden_rows_in_frame(
         bytes: &[u8],
         resolved: &HashMap<SpanLwwKey, u64>,
+        surviving_visible: &HashSet<SpanLwwKey>,
         qctx: Option<&QueryExecutionContext>,
         eval_visible: &mut impl FnMut(&mut Span) -> Result<bool>,
         out: &mut MultiFinishOut<'_>,
@@ -363,7 +372,7 @@ impl MultiRowPartitions {
                 return Ok(());
             }
             let key = sp.lww_key();
-            if out.multi_keys.contains(&key) {
+            if out.multi_keys.contains(&key) || out.hidden_multi_keys.contains_key(&key) {
                 return Ok(());
             }
             if let Some(&tv) = resolved.get(&key)
@@ -371,8 +380,9 @@ impl MultiRowPartitions {
                 && eval_visible(&mut sp)?
             {
                 let id = pack_ivf_id(sp.trace_id, sp.span_id);
+                let visible_survives = surviving_visible.contains(&key);
                 out.multi_id_filter.insert(id);
-                out.hidden_multi_keys.insert(key, tv);
+                out.hidden_multi_keys.insert(key, (tv, visible_survives));
                 if source_order == u64::MAX {
                     *out.mem_has_match = true;
                 }
@@ -430,6 +440,7 @@ impl MultiRowPartitions {
             let mut ordered: Vec<(u64, SpanLwwKey, SpanLwwMerger)> =
                 mergers.into_iter().map(|(k, (ord, m))| (ord, k, m)).collect();
             ordered.sort_unstable_by_key(|(ord, _, _)| *ord);
+            let mut surviving_visible: HashSet<SpanLwwKey> = HashSet::new();
             for (idx, (_, key, merger)) in ordered.into_iter().enumerate() {
                 if (idx & 255) == 0 {
                     check_cancel(qctx)?;
@@ -444,11 +455,16 @@ impl MultiRowPartitions {
                     if out.multi_keys.insert(key) {
                         *out.visible_count = out.visible_count.saturating_add(1);
                     }
+                } else if resolved_tombs
+                    .as_ref()
+                    .is_some_and(|r| r.contains_key(&key))
+                {
+                    surviving_visible.insert(key);
                 }
             }
-            // Test stored rows lying at or below an active LWW tombstone individually so a
-            // matching hidden row is removed (without counting it) rather than surviving to
-            // resurface after a later VACUUM.
+            // Test stored rows lying at or below an active LWW tombstone individually; if any
+            // matches, remove all stored rows of that key at or below the mark (without counting
+            // them or replicating the cleanup to other regions when a visible version stays).
             if let Some(ref resolved) = resolved_tombs
                 && resolved
                     .keys()
@@ -464,11 +480,25 @@ impl MultiRowPartitions {
                                 .ok_or_else(|| {
                                     DbError::Corruption("missing visible delete spill frame".into())
                                 })?;
-                        Self::scan_hidden_rows_in_frame(&bytes, resolved, qctx, eval_visible, out)?;
+                        Self::scan_hidden_rows_in_frame(
+                            &bytes,
+                            resolved,
+                            &surviving_visible,
+                            qctx,
+                            eval_visible,
+                            out,
+                        )?;
                     }
                 }
                 if !part.buf.is_empty() {
-                    Self::scan_hidden_rows_in_frame(&part.buf, resolved, qctx, eval_visible, out)?;
+                    Self::scan_hidden_rows_in_frame(
+                        &part.buf,
+                        resolved,
+                        &surviving_visible,
+                        qctx,
+                        eval_visible,
+                        out,
+                    )?;
                 }
             }
         }
@@ -478,6 +508,7 @@ impl MultiRowPartitions {
 
 struct UniqueBatchOut<'a> {
     unique_ids: &'a mut HashSet<[u8; 24]>,
+    hidden_unique_ids: &'a mut HashSet<[u8; 24]>,
     visible_count: &'a mut usize,
     mem_has_match: &'a mut bool,
 }
@@ -503,8 +534,10 @@ fn flush_unique_tomb_batch(
             .get(&key)
             .is_some_and(|&tv| span_lww_version(&sp) <= tv);
         if eval_visible(&mut sp)? {
-            out.unique_ids.insert(id);
-            if !shadowed {
+            if shadowed {
+                out.hidden_unique_ids.insert(id);
+            } else {
+                out.unique_ids.insert(id);
                 *out.visible_count = out.visible_count.saturating_add(1);
             }
             if from_mem {
@@ -546,6 +579,7 @@ pub(super) fn select_visible_with_options(
     if total_rows == 0 {
         return Ok(VisibleDeleteSelection {
             unique_ids: HashSet::new(),
+            hidden_unique_ids: HashSet::new(),
             multi_keys: HashSet::new(),
             hidden_multi_keys: HashMap::new(),
             multi_id_filter: HashSet::new(),
@@ -617,8 +651,9 @@ pub(super) fn select_visible_with_options(
     let mut partitions =
         MultiRowPartitions::new(storage_root, kr.as_ref(), repeat_filter.dup_hits, spill_opts);
     let mut unique_ids: HashSet<[u8; 24]> = HashSet::new();
+    let mut hidden_unique_ids: HashSet<[u8; 24]> = HashSet::new();
     let mut multi_keys: HashSet<SpanLwwKey> = HashSet::new();
-    let mut hidden_multi_keys: HashMap<SpanLwwKey, u64> = HashMap::new();
+    let mut hidden_multi_keys: HashMap<SpanLwwKey, (u64, bool)> = HashMap::new();
     let mut multi_id_filter: HashSet<[u8; 24]> = HashSet::new();
     let mut visible_count = 0usize;
     let mut mem_has_match = false;
@@ -666,6 +701,7 @@ pub(super) fn select_visible_with_options(
                         &mut eval_visible,
                         &mut UniqueBatchOut {
                             unique_ids: &mut unique_ids,
+                            hidden_unique_ids: &mut hidden_unique_ids,
                             visible_count: &mut visible_count,
                             mem_has_match: &mut mem_has_match,
                         },
@@ -718,6 +754,7 @@ pub(super) fn select_visible_with_options(
                     &mut eval_visible,
                     &mut UniqueBatchOut {
                         unique_ids: &mut unique_ids,
+                        hidden_unique_ids: &mut hidden_unique_ids,
                         visible_count: &mut visible_count,
                         mem_has_match: &mut mem_has_match,
                     },
@@ -741,6 +778,7 @@ pub(super) fn select_visible_with_options(
             &mut eval_visible,
             &mut UniqueBatchOut {
                 unique_ids: &mut unique_ids,
+                hidden_unique_ids: &mut hidden_unique_ids,
                 visible_count: &mut visible_count,
                 mem_has_match: &mut mem_has_match,
             },
@@ -765,14 +803,17 @@ pub(super) fn select_visible_with_options(
     )?;
 
     if !mem_has_match
-        && (!unique_ids.is_empty() || !multi_keys.is_empty() || !hidden_multi_keys.is_empty())
+        && (!unique_ids.is_empty()
+            || !hidden_unique_ids.is_empty()
+            || !multi_keys.is_empty()
+            || !hidden_multi_keys.is_empty())
     {
         mem_has_match = mem_snap.iter().any(|sp| {
             if sp.trace_id.is_zero() && sp.span_id.is_zero() {
                 return false;
             }
             let id = pack_ivf_id(sp.trace_id, sp.span_id);
-            if unique_ids.contains(&id) {
+            if unique_ids.contains(&id) || hidden_unique_ids.contains(&id) {
                 return true;
             }
             if !multi_id_filter.contains(&id) {
@@ -785,6 +826,7 @@ pub(super) fn select_visible_with_options(
 
     Ok(VisibleDeleteSelection {
         unique_ids,
+        hidden_unique_ids,
         multi_keys,
         hidden_multi_keys,
         multi_id_filter,
@@ -976,6 +1018,7 @@ mod tests {
                 spilled.spilled_frames
             );
             assert_eq!(in_mem.unique_ids, spilled.unique_ids);
+            assert_eq!(in_mem.hidden_unique_ids, spilled.hidden_unique_ids);
             assert_eq!(in_mem.multi_keys, spilled.multi_keys);
             assert_eq!(in_mem.hidden_multi_keys, spilled.hidden_multi_keys);
             assert_eq!(in_mem.visible_count, spilled.visible_count);
@@ -1118,8 +1161,15 @@ mod tests {
     }
 
     #[test]
-    fn alter_table_delete_where_honors_explicit_cancel() -> Result<()> {
-        let dir = temp_dir("alter_cancel");
+    fn alter_table_delete_where_honors_context_cancel_after_entry() -> Result<()> {
+        struct ResetPause;
+        impl Drop for ResetPause {
+            fn drop(&mut self) {
+                crate::query::executor::set_alter_action_test_pause_ms(0);
+            }
+        }
+
+        let dir = temp_dir("alter_cancel_after_entry");
         let db = TrajectDb::open(test_cfg(&dir, None))?;
         let tid = "77777777777777777777777777777777";
         let sid = "7777777777777771";
@@ -1131,25 +1181,97 @@ mod tests {
             r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"ERROR"}}"#
         ))])?;
 
-        let cancelled = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
-        cancelled.cancel.store(true, Ordering::Release);
-        let stmt = crate::query::parser::parse_query("ALTER TABLE spans DELETE WHERE status = 'ERROR'")?;
+        // Leave cancel=false at statement entry so Action 0 (`ADD COLUMN`) commits, then flip
+        // cancel=true during the inter-action pause before Action 1 (`DELETE WHERE`) executes.
+        let qctx = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
+        let cancel_flag = std::sync::Arc::clone(&qctx.cancel);
+        let _reset = ResetPause;
+        crate::query::executor::set_alter_action_test_pause_ms(120);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_flag.store(true, Ordering::Release);
+        });
+        let stmt = crate::query::parser::parse_query(
+            "ALTER TABLE spans ADD COLUMN alter_cancel_probe String, DELETE WHERE status = 'ERROR'",
+        )?;
         let err = crate::query::executor::execute_statement_with_ctx(
             &db,
             stmt,
             None,
             "test-cancel",
-            &cancelled,
+            &qctx,
         )
-        .expect_err("cancelled ALTER TABLE spans DELETE WHERE must abort");
+        .expect_err("ALTER TABLE spans DELETE WHERE must abort when context cancels before Action 1");
+        flipper.join().unwrap();
         assert!(
             matches!(err, DbError::QueryCancelled(_)),
             "expected QueryCancelled, got {err:?}"
+        );
+        // Confirm Action 0 ran (statement did not abort at entry) while Action 1 left the span intact.
+        let cols = db.query("DESCRIBE TABLE spans")?;
+        assert!(
+            cols.rows
+                .iter()
+                .any(|r| r[0].as_str() == Some("alter_cancel_probe")),
+            "Action 0 ADD COLUMN must have committed before Action 1 aborted"
         );
         let remaining = db.query("SELECT name, status FROM spans")?;
         assert_eq!(remaining.rows.len(), 1);
         assert_eq!(remaining.rows[0][0].as_str(), Some("alt_target"));
         assert_eq!(remaining.rows[0][1].as_str(), Some("ERROR"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn single_versioned_memtable_span_does_not_enable_by_visible_when_dedup_off() -> Result<()> {
+        let dir = temp_dir("single_ver_mem");
+        let db = TrajectDb::open(test_cfg(&dir, None))?;
+        let tid = "81818181818181818181818181818181";
+        let sid = "8181818181818181";
+        // Flush span + delete marker in two separate segments, then VACUUM so 0 stored rows
+        // remain and `lww_read_dedup_needed` resets to false (while durable tombstone tv=2 stays).
+        db.ingest_spans(vec![parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"solo_ver","status":"OK","start_ns":1700000001000000000,"_version":1}}"#
+        ))])?;
+        db.flush()?;
+        db.ingest_spans(vec![parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true}}"#
+        ))])?;
+        db.flush()?;
+        db.query("VACUUM")?;
+
+        // Resend without `_version`, flush with an unrelated span, and VACUUM so SELECT shows it
+        // (`lww_read_dedup_needed` is false).
+        db.ingest_spans(vec![parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"solo_ver","status":"OK","start_ns":1700000001200000000}}"#
+        ))])?;
+        db.flush()?;
+        db.ingest_spans(vec![parse_span(
+            r#"{"trace_id":"82828282828282828282828282828282","span_id":"8282828282828281","name":"other","status":"OK","start_ns":1700000001300000000}"#,
+        )])?;
+        db.flush()?;
+        db.query("VACUUM")?;
+
+        // Ingest an unrelated versioned span via reconciled LWW ingest so `memtable_has_lww_attrs()`
+        // is true while `lww_read_dedup_needed` stays false. SELECT still shows `solo_ver`, so
+        // DELETE must take the same path and answer 1 (not 0).
+        db.ingest_spans_lww(vec![parse_span(
+            r#"{"trace_id":"83838383838383838383838383838383","span_id":"8383838383838381","name":"mem_ver","status":"OK","start_ns":1700000001400000000,"_version":1}"#,
+        )])?;
+        {
+            let inner = db.inner.read().unwrap();
+            assert!(!inner.lww_read_dedup_needed.load(Ordering::Acquire));
+            assert!(inner.memtable_has_lww_attrs());
+        }
+        let sel_before = db.query("SELECT COUNT(*) FROM spans WHERE name = 'solo_ver'")?;
+        assert_eq!(sel_before.rows[0][0].as_i64(), Some(1));
+        let del = db.query("DELETE FROM spans WHERE name = 'solo_ver'")?;
+        assert_eq!(del.rows[0][1].as_i64(), Some(1));
+        let sel_after = db.query("SELECT COUNT(*) FROM spans WHERE name = 'solo_ver'")?;
+        assert_eq!(sel_after.rows[0][0].as_i64(), Some(0));
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

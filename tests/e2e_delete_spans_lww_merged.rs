@@ -936,20 +936,31 @@ fn delete_spans_lww_hydrated_partial_payload() {
     assert_eq!(count_spans(&reopened, Some(&format!("span_id = '{sid}'"))), 0);
 }
 
-/// Deleting with `is_deleted`, running `VACUUM`, resending the same span without `_version`,
-/// and issuing `DELETE` either BEFORE or AFTER a second `VACUUM` leaves 0 visible rows both
-/// immediately and after one more `VACUUM`. Also covers a row hidden solely by a stored LWW
-/// delete mark (with zero inline `is_deleted` rows remaining) and a multi-occurrence key where
-/// the stored delete mark separates old fields from a newer version.
+fn count_segment_files(data_dir: &Path) -> usize {
+    let seg_dir = data_dir.join("segments");
+    let Ok(rd) = fs::read_dir(&seg_dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tseg"))
+        .count()
+}
+
+/// Deleting with `is_deleted`, flushing the span and delete row separately so `VACUUM` merges
+/// them away completely (0 stored rows), resending the same span without `_version`, and running
+/// `DELETE` either AFTER or BEFORE a second `VACUUM` leaves 0 visible rows both immediately and
+/// after another `VACUUM`. Also verifies multi-part cleanup under a stored delete mark when a
+/// newer partial span without a name stays visible.
 #[test]
 fn delete_spans_lww_is_deleted_vacuum_reinsert_before_and_after_second_vacuum() {
     let tid = "78787878787878787878787878787878";
     let sid = "7878787878787871";
-    let bg_tid = "79797979797979797979797979797979";
-    let bg_sid = "7979797979797971";
+    let other_tid = "79797979797979797979797979797979";
+    let other_sid = "7979797979797971";
+    let extra_tid = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a";
+    let extra_sid = "7a7a7a7a7a7a7a71";
 
-    // Case 1: DELETE runs AFTER the second VACUUM (no active multi-copy flag -> SELECT shows the
-    // re-sent span and DELETE removes it cleanly).
+    // Case 1: DELETE runs AFTER the second VACUUM.
     {
         let dir = TempDirGuard::new("tomb_vac_delete_after");
         let db = TrajectDb::open(test_cfg(dir.path())).unwrap();
@@ -960,30 +971,55 @@ fn delete_spans_lww_is_deleted_vacuum_reinsert_before_and_after_second_vacuum() 
         let del = parse_span(&format!(
             r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true}}"#
         ));
-        db.ingest_spans(vec![v1, del]).unwrap();
+        // Flush span and delete row separately into two segment files so VACUUM compacts them.
+        db.ingest_spans(vec![v1]).unwrap();
         db.flush().unwrap();
-        db.query("VACUUM").unwrap();
-        assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+        db.ingest_spans(vec![del]).unwrap();
+        db.flush().unwrap();
+        assert_eq!(count_segment_files(dir.path()), 2);
 
-        // Client resends the same span without `_version`, then VACUUM runs a second time.
+        db.query("VACUUM").unwrap();
+        assert_eq!(count_spans(&db, None), 0);
+        assert_eq!(
+            count_segment_files(dir.path()),
+            0,
+            "first VACUUM must compact away both segments, leaving 0 stored rows"
+        );
+
+        // Resend the span without `_version`, flush one unrelated span, then run second VACUUM.
         let resent = parse_span(&format!(
             r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"phoenix","status":"OK","start_ns":1700000001200000000}}"#
         ));
+        let other = parse_span(&format!(
+            r#"{{"trace_id":"{other_tid}","span_id":"{other_sid}","name":"other","status":"OK","start_ns":1700000001300000000}}"#
+        ));
         db.ingest_spans(vec![resent]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![other]).unwrap();
         db.flush().unwrap();
         db.query("VACUUM").unwrap();
 
-        // DELETE removes whatever SELECT shows, leaving 0 rows now and after one more VACUUM.
-        let _ = exec_delete(&db, "DELETE FROM spans WHERE name = 'phoenix'", None);
+        assert_eq!(
+            count_spans(&db, Some("name = 'phoenix'")),
+            1,
+            "SELECT must show phoenix after second VACUUM"
+        );
+        let deleted = exec_delete(&db, "DELETE FROM spans WHERE name = 'phoenix'", None);
+        assert_eq!(deleted, 1, "DELETE must remove visible phoenix and report 1");
         assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+
+        // One more VACUUM (with a second segment so compaction runs) must keep phoenix absent.
+        let extra = parse_span(&format!(
+            r#"{{"trace_id":"{extra_tid}","span_id":"{extra_sid}","name":"extra","status":"OK","start_ns":1700000001400000000}}"#
+        ));
+        db.ingest_spans(vec![extra]).unwrap();
+        db.flush().unwrap();
         db.query("VACUUM").unwrap();
         assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
     }
 
-    // Case 2: DELETE runs BEFORE the second VACUUM while `lww_read_dedup_needed` is ON (so the
-    // re-sent span is hidden ONLY by the stored durable LWW delete mark — zero inline `is_deleted`
-    // rows exist anywhere). DELETE must remove that hidden row (without counting it as visible)
-    // so the second VACUUM and a third VACUUM still show 0 rows!
+    // Case 2: DELETE runs BEFORE the second VACUUM while phoenix is hidden solely by the stored
+    // durable LWW delete mark (0 inline `is_deleted` rows exist anywhere).
     {
         let dir = TempDirGuard::new("tomb_vac_delete_before");
         let db = TrajectDb::open(test_cfg(dir.path())).unwrap();
@@ -994,81 +1030,121 @@ fn delete_spans_lww_is_deleted_vacuum_reinsert_before_and_after_second_vacuum() 
         let del = parse_span(&format!(
             r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true}}"#
         ));
-        db.ingest_spans(vec![v1, del]).unwrap();
+        db.ingest_spans(vec![v1]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![del]).unwrap();
         db.flush().unwrap();
         db.query("VACUUM").unwrap();
-        assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+        assert_eq!(count_segment_files(dir.path()), 0);
 
-        // Keep `lww_read_dedup_needed` active via an unrelated multi-version span AND resend
-        // `phoenix` without `_version` (hidden solely by the stored durable LWW delete mark).
-        let bg1 = parse_span(&format!(
-            r#"{{"trace_id":"{bg_tid}","span_id":"{bg_sid}","name":"bg","status":"OK","start_ns":1700000001150000000}}"#
-        ));
         let resent = parse_span(&format!(
             r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"phoenix","status":"OK","start_ns":1700000001200000000}}"#
         ));
-        db.ingest_spans(vec![bg1, resent]).unwrap();
-        db.flush().unwrap();
-        let bg2 = parse_span(&format!(
-            r#"{{"trace_id":"{bg_tid}","span_id":"{bg_sid}","status":"ERROR"}}"#
+        let other = parse_span(&format!(
+            r#"{{"trace_id":"{other_tid}","span_id":"{other_sid}","name":"other","status":"OK","start_ns":1700000001300000000}}"#
         ));
-        db.ingest_spans(vec![bg2]).unwrap();
+        db.ingest_spans(vec![resent]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![other]).unwrap();
         db.flush().unwrap();
 
-        // Confirm `phoenix` is currently hidden solely by the stored LWW delete mark.
-        assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
-
-        // DELETE BEFORE second VACUUM removes the hidden row without counting it as visible.
+        assert_eq!(
+            count_spans(&db, Some("name = 'phoenix'")),
+            0,
+            "phoenix must be hidden solely by the stored LWW delete mark before second VACUUM"
+        );
         let deleted = exec_delete(&db, "DELETE FROM spans WHERE name = 'phoenix'", None);
-        assert_eq!(deleted, 0, "tombstone-shadowed row must not be counted as visible");
+        assert_eq!(deleted, 0, "hidden row removal must report 0 visible spans deleted");
         assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
 
-        // Second VACUUM (and a third VACUUM) must NOT resurrect `phoenix`.
+        // Second VACUUM must NOT bring phoenix back, nor a third VACUUM.
         db.query("VACUUM").unwrap();
         assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
+        let extra = parse_span(&format!(
+            r#"{{"trace_id":"{extra_tid}","span_id":"{extra_sid}","name":"extra","status":"OK","start_ns":1700000001400000000}}"#
+        ));
+        db.ingest_spans(vec![extra]).unwrap();
+        db.flush().unwrap();
         db.query("VACUUM").unwrap();
         assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
-        assert_eq!(count_spans(&db, Some("name = 'bg'")), 1);
+        assert_eq!(count_spans(&db, Some("name = 'other'")), 1);
     }
 
-    // Case 3: Multi-occurrence span where a stored durable LWW delete mark (no inline delete row)
-    // sits between an older row (`v1`, name="old_barrier") and a newer partial row (`v3`, status="ERROR").
-    // The stored delete mark MUST keep acting as a barrier so `v3` does NOT inherit `old_barrier`,
-    // while `DELETE WHERE name = 'old_barrier'` returns 0, keeps `v3`, and removes `v1`.
+    // Case 3: Stored durable LWW delete mark (0 stored rows after first VACUUM) separates TWO
+    // older parts (`v0` carrying `model='old_model'`, `v1` carrying `name='old_barrier'`) from a
+    // newer partial row (`v3`, `status='ERROR'`, NO `name` field).
+    // - The delete mark prevents `v3` from inheriting `old_barrier` or `old_model`.
+    // - `DELETE WHERE name = 'old_barrier'` reports 0, removes BOTH older parts (`v0` and `v1`,
+    //   all rows `<= tv=2`), and keeps `v3` untouched so even after VACUUM neither old part returns.
     {
         let dir = TempDirGuard::new("tomb_stored_barrier_multi");
         let db = TrajectDb::open(test_cfg(dir.path())).unwrap();
         let m_tid = "80808080808080808080808080808080";
         let m_sid = "8080808080808081";
 
+        let m_seed = parse_span(&format!(
+            r#"{{"trace_id":"{m_tid}","span_id":"{m_sid}","name":"seed","status":"OK","start_ns":1700000000900000000,"_version":1}}"#
+        ));
         let m_del = parse_span(&format!(
             r#"{{"trace_id":"{m_tid}","span_id":"{m_sid}","start_ns":1700000001000000000,"_version":2,"is_deleted":true}}"#
         ));
+        db.ingest_spans(vec![m_seed]).unwrap();
+        db.flush().unwrap();
         db.ingest_spans(vec![m_del]).unwrap();
         db.flush().unwrap();
-        db.query("VACUUM").unwrap(); // Compacts inline delete row; only durable tombstone tv=2 remains.
+        db.query("VACUUM").unwrap();
+        assert_eq!(count_segment_files(dir.path()), 0);
 
+        let m_v0 = parse_span(&format!(
+            r#"{{"trace_id":"{m_tid}","span_id":"{m_sid}","name":"old_part_a","model":"old_model","status":"OK","start_ns":1700000001100000000}}"#
+        ));
         let m_v1 = parse_span(&format!(
-            r#"{{"trace_id":"{m_tid}","span_id":"{m_sid}","name":"old_barrier","status":"OK","start_ns":1700000001100000000,"_version":1}}"#
+            r#"{{"trace_id":"{m_tid}","span_id":"{m_sid}","name":"old_barrier","status":"OK","start_ns":1700000001150000000,"_version":1}}"#
         ));
+        // Newer partial span above the delete mark with NO `name` field.
         let m_v3 = parse_span(&format!(
-            r#"{{"trace_id":"{m_tid}","span_id":"{m_sid}","name":"new_live","status":"ERROR","start_ns":1700000001200000000,"_version":3}}"#
+            r#"{{"trace_id":"{m_tid}","span_id":"{m_sid}","status":"ERROR","start_ns":1700000001200000000,"_version":3}}"#
         ));
+        db.ingest_spans(vec![m_v0]).unwrap();
+        db.flush().unwrap();
         db.ingest_spans(vec![m_v1]).unwrap();
         db.flush().unwrap();
         db.ingest_spans(vec![m_v3]).unwrap();
         db.flush().unwrap();
 
         assert_eq!(count_spans(&db, Some("name = 'old_barrier'")), 0);
-        assert_eq!(count_spans(&db, Some("name = 'new_live'")), 1);
+        assert_eq!(count_spans(&db, Some("name = 'old_part_a'")), 0);
+        let live_before = db
+            .query(&format!(
+                "SELECT name, model, status FROM spans WHERE span_id = '{m_sid}'"
+            ))
+            .unwrap();
+        assert_eq!(live_before.rows.len(), 1);
+        assert_ne!(live_before.rows[0][0].as_str(), Some("old_barrier"));
+        assert_ne!(live_before.rows[0][0].as_str(), Some("old_part_a"));
+        assert_ne!(live_before.rows[0][1].as_str(), Some("old_model"));
+        assert_eq!(live_before.rows[0][2].as_str(), Some("ERROR"));
 
+        // Matching `v1` removes ALL rows at or below tv=2 (both `v0` and `v1`), keeps `v3`, reports 0.
         let del_old = exec_delete(&db, "DELETE FROM spans WHERE name = 'old_barrier'", None);
         assert_eq!(del_old, 0);
-        assert_eq!(count_spans(&db, Some("name = 'new_live'")), 1);
-        assert_eq!(count_spans(&db, Some("name = 'old_barrier'")), 0);
 
+        let other = parse_span(&format!(
+            r#"{{"trace_id":"{other_tid}","span_id":"{other_sid}","name":"other","status":"OK","start_ns":1700000001300000000}}"#
+        ));
+        db.ingest_spans(vec![other]).unwrap();
+        db.flush().unwrap();
         db.query("VACUUM").unwrap();
-        assert_eq!(count_spans(&db, Some("name = 'new_live'")), 1);
-        assert_eq!(count_spans(&db, Some("name = 'old_barrier'")), 0);
+
+        let live_after = db
+            .query(&format!(
+                "SELECT name, model, status FROM spans WHERE span_id = '{m_sid}'"
+            ))
+            .unwrap();
+        assert_eq!(live_after.rows.len(), 1);
+        assert_ne!(live_after.rows[0][0].as_str(), Some("old_barrier"));
+        assert_ne!(live_after.rows[0][0].as_str(), Some("old_part_a"));
+        assert_ne!(live_after.rows[0][1].as_str(), Some("old_model"));
+        assert_eq!(live_after.rows[0][2].as_str(), Some("ERROR"));
     }
 }
