@@ -7168,6 +7168,7 @@ fn json_to_i64(v: &JsonValue) -> i64 {
 fn json_to_u64(v: &JsonValue) -> u64 {
     match v {
         JsonValue::Int(i) => *i as u64,
+        JsonValue::UInt(u) => *u,
         JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => *f as u64,
         JsonValue::Bool(b) => u64::from(*b),
         JsonValue::String(s) => s.trim().parse::<u64>().unwrap_or(0),
