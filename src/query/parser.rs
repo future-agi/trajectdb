@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use crate::error::{DbError, Result};
 use crate::query::ast::*;
 use crate::query::lexer::{
-    tokenize_query, tokenize_query_with_dialect, tokenize_query_with_dialect_and_legacy_ch,
-    SqlDialect, Token,
+    tokenize_query, tokenize_query_with_dialect_and_legacy_ch,
+    tokenize_query_with_dialect_with_double_quotes, SqlDialect, Token,
 };
 use crate::storage::custom_tables::ColumnEncryption;
 use crate::storage::relations::ColumnDef;
@@ -108,10 +108,12 @@ fn parse_query_inner(
         ));
     }
 
-    let tokens = tokenize_query_with_dialect(sql, dialect)?;
+    let (tokens, double_quoted_positions) =
+        tokenize_query_with_dialect_with_double_quotes(sql, dialect)?;
     let mut p = Parser {
         create_database,
         tokens,
+        double_quoted_positions,
         pos: 0,
         depth: 0,
         expr_nodes: 0,
@@ -374,6 +376,8 @@ struct Parser<'a> {
     // Non-default CREATE must retain the custom schema, even without an ENGINE clause.
     create_database: Option<&'a str>,
     tokens: Vec<Token>,
+    /// Sorted indices of `Token::StringLit` tokens lexed from SQL double-quoted identifiers.
+    double_quoted_positions: Vec<usize>,
     pos: usize,
     depth: usize,
     expr_nodes: usize,
@@ -478,8 +482,10 @@ impl Parser<'_> {
     }
 
     fn expect_ident_only(&mut self) -> Result<String> {
+        let is_double_quoted = self.double_quoted_positions.binary_search(&self.pos).is_ok();
         match self.advance() {
             Token::Ident(s) | Token::QuotedIdent(s) => Ok(s),
+            Token::StringLit(s) if is_double_quoted => Ok(s),
             other => Err(DbError::QueryParse(format!(
                 "expected identifier, found {other:?}"
             ))),
@@ -2041,7 +2047,12 @@ impl Parser<'_> {
                 return Ok(Statement::AnalyzeVoice { target_id });
             }
             let _ = self.eat_kw("TABLE");
-            let (database, table_name) = self.parse_db_and_table_ident_strict()?;
+            let (database, table_name) =
+                if crate::cluster::apply_level::legacy_analyze_table_scoped_role_active() {
+                    self.parse_db_and_table_ident()?
+                } else {
+                    self.parse_db_and_table_ident_strict()?
+                };
             return Ok(Statement::AnalyzeTable { database, table_name });
         }
         if self.eat_kw("DETECT") {
@@ -8951,6 +8962,7 @@ pub(crate) fn parse_table_ref_str(raw: &str) -> Result<(TableRef, Option<String>
     let mut p = Parser {
         create_database: None,
         tokens,
+        double_quoted_positions: Vec::new(),
         pos: 0,
         depth: 0,
         expr_nodes: 0,
@@ -8980,6 +8992,7 @@ pub(crate) fn parse_expr_str(raw: &str) -> Result<Expr> {
     let mut p = Parser {
         create_database: None,
         tokens,
+        double_quoted_positions: Vec::new(),
         pos: 0,
         depth: 0,
         expr_nodes: 0,
@@ -9009,6 +9022,7 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
     let mut p = Parser {
         create_database: None,
         tokens,
+        double_quoted_positions: Vec::new(),
         pos: 0,
         depth: 0,
         expr_nodes: 0,
@@ -10656,6 +10670,7 @@ mod first_arg_linear_and_needle_depth_tests {
         let mut p = Parser {
             create_database: None,
             tokens,
+            double_quoted_positions: Vec::new(),
             pos: 0,
             depth: 0,
             expr_nodes: MAX_EXPR_NODES - 14, // 15 `+` crosses MAX_EXPR_NODES -> speculative IN fails
