@@ -5723,6 +5723,29 @@ fn pre_check_ddl_authorization_at_level_inner(
 /// the leader stamped the entry, which it does only while every peer advertises that check
 /// (`STRICT_WRITE_VALUES_CAPABILITY`); a stamped entry with such a value is refused on every
 /// replica with nothing written.
+fn alter_schema_changed_columns(actions: &[AlterTableAction]) -> HashSet<String> {
+    let mut changed = HashSet::new();
+    for action in actions {
+        match action {
+            AlterTableAction::AddColumn { column, .. } => {
+                changed.insert(column.name.to_ascii_lowercase());
+            }
+            AlterTableAction::DropColumn { name, .. }
+            | AlterTableAction::ModifyColumn { name, .. } => {
+                changed.insert(name.to_ascii_lowercase());
+            }
+            AlterTableAction::RenameColumn {
+                old_name, new_name, ..
+            } => {
+                changed.insert(old_name.to_ascii_lowercase());
+                changed.insert(new_name.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
 fn pre_check_enum_literal(expr: &Expr) -> Option<JsonValue> {
     match expr {
         Expr::Literal(Literal::Null) => Some(JsonValue::Null),
@@ -5896,13 +5919,15 @@ pub(crate) fn pre_check_container_text_at_level_for_role(
             .filter_map(|(col, expr)| vector_literal(expr).map(|v| (col.clone(), v)))
             .collect()
     }
-    fn enum_row(assignments: &[(String, Expr)]) -> CustomRow {
+    fn enum_row(assignments: &[(String, Expr)], skip_cols: &HashSet<String>) -> CustomRow {
         assignments
             .iter()
+            .filter(|(col, _)| !skip_cols.contains(&col.to_ascii_lowercase()))
             .filter_map(|(col, expr)| pre_check_enum_literal(expr).map(|v| (col.clone(), v)))
             .collect()
     }
     let check_enum = apply_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES;
+    let empty_skip = HashSet::new();
     let (table, rows, vector_rows, enum_rows): (&str, Vec<CustomRow>, Vec<CustomRow>, Vec<CustomRow>) =
         match stmt {
             Statement::InsertInto {
@@ -5934,22 +5959,23 @@ pub(crate) fn pre_check_container_text_at_level_for_role(
                             .collect::<CustomRow>()
                     })
                     .collect();
-                let enum_rows = if check_enum {
-                    values
-                        .iter()
-                        .map(|tuple| {
-                            target_cols
-                                .iter()
-                                .zip(tuple.iter())
-                                .filter_map(|(col, expr)| {
-                                    pre_check_enum_literal(expr).map(|v| (col.clone(), v))
-                                })
-                                .collect::<CustomRow>()
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let enum_rows =
+                    if check_enum && db.custom_tables().table_has_enum_column(&actual_name)? {
+                        values
+                            .iter()
+                            .map(|tuple| {
+                                target_cols
+                                    .iter()
+                                    .zip(tuple.iter())
+                                    .filter_map(|(col, expr)| {
+                                        pre_check_enum_literal(expr).map(|v| (col.clone(), v))
+                                    })
+                                    .collect::<CustomRow>()
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 // `INSERT` already applies the `Vector(N)` check on every replica.
                 (table.as_str(), rows, Vec::new(), enum_rows)
             }
@@ -5960,12 +5986,13 @@ pub(crate) fn pre_check_container_text_at_level_for_role(
                 vec![assignment_row(assignments)],
                 vec![vector_row(assignments)],
                 if check_enum {
-                    vec![enum_row(assignments)]
+                    vec![enum_row(assignments, &empty_skip)]
                 } else {
                     Vec::new()
                 },
             ),
             Statement::AlterTable { table, actions, .. } => {
+                let changed_cols = alter_schema_changed_columns(actions);
                 let updates: Vec<&[(String, Expr)]> = actions
                     .iter()
                     .filter_map(|action| match action {
@@ -5978,7 +6005,11 @@ pub(crate) fn pre_check_container_text_at_level_for_role(
                     updates.iter().copied().map(assignment_row).collect(),
                     updates.iter().copied().map(vector_row).collect(),
                     if check_enum {
-                        updates.iter().copied().map(enum_row).collect()
+                        updates
+                            .iter()
+                            .copied()
+                            .map(|a| enum_row(a, &changed_cols))
+                            .collect()
                     } else {
                         Vec::new()
                     },
@@ -6517,6 +6548,7 @@ pub(crate) fn pre_check_container_text_for_columns_with_level(
                 vec![row_of(assignments, pre_check_enum_literal)],
             ),
             Statement::AlterTable { table, actions, .. } => {
+                let changed_cols = alter_schema_changed_columns(actions);
                 let updates: Vec<&[(String, Expr)]> = actions
                     .iter()
                     .filter_map(|action| match action {
@@ -6530,7 +6562,14 @@ pub(crate) fn pre_check_container_text_for_columns_with_level(
                     updates.iter().map(|a| row_of(a, vector_literal)).collect(),
                     updates
                         .iter()
-                        .map(|a| row_of(a, pre_check_enum_literal))
+                        .map(|a| {
+                            a.iter()
+                                .filter(|(col, _)| !changed_cols.contains(&col.to_ascii_lowercase()))
+                                .filter_map(|(col, expr)| {
+                                    pre_check_enum_literal(expr).map(|v| (col.clone(), v))
+                                })
+                                .collect::<CustomRow>()
+                        })
                         .collect(),
                 )
             }

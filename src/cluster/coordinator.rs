@@ -26175,25 +26175,39 @@ fn central_migration_value_check(
             if let Err(e) = checked {
                 return Some(refuse(idx, e));
             }
-            match blocked {
-                Some((MigrationColumns::Unreadable, _)) => {
-                    return Some(HttpResponse::error_json(
-                        503,
-                        &format!(
-                            "migration '{version}' statement {}/{total} cannot be checked by the coordinator because no replica answered its catalog read; the migration was not sent to any replica, retry once the replicas answer",
-                            idx + 1
-                        ),
-                    ));
+            let insert_has_no_text = matches!(
+                crate::query::executor::unwrap_explain_analyze(stmt),
+                Statement::InsertInto { values, .. }
+                    if values.iter().all(|tuple| {
+                        tuple.iter().all(|expr| {
+                            !matches!(
+                                expr,
+                                crate::query::ast::Expr::Literal(crate::query::ast::Literal::Str(_))
+                            )
+                        })
+                    })
+            );
+            if !insert_has_no_text {
+                match blocked {
+                    Some((MigrationColumns::Unreadable, _)) => {
+                        return Some(HttpResponse::error_json(
+                            503,
+                            &format!(
+                                "migration '{version}' statement {}/{total} cannot be checked by the coordinator because no replica answered its catalog read; the migration was not sent to any replica, retry once the replicas answer",
+                                idx + 1
+                            ),
+                        ));
+                    }
+                    Some((MigrationColumns::Missing, table)) => {
+                        return Some(refuse(
+                            idx,
+                            DbError::InvalidArgument(format!(
+                                "table '{table}' is not listed by the replica the coordinator read, and no earlier statement of this migration creates it"
+                            )),
+                        ));
+                    }
+                    _ => {}
                 }
-                Some((MigrationColumns::Missing, table)) => {
-                    return Some(refuse(
-                        idx,
-                        DbError::InvalidArgument(format!(
-                            "table '{table}' is not listed by the replica the coordinator read, and no earlier statement of this migration creates it"
-                        )),
-                    ));
-                }
-                _ => {}
             }
         }
         if !record_migration_schema_change(stmt, &mut plans) {
@@ -56540,6 +56554,110 @@ mod route_fence_cutover_tests {
             "valid rollup-only migration must pass coordinator check"
         );
         drop(coord);
+    }
+
+    #[test]
+    fn coordinator_central_migration_check_allows_textless_dictionary_insert_and_per_col_alter_enum() {
+        // 1. Dictionary INSERT without text values (`INSERT INTO parents (id, parent_id) VALUES (1, 2)`):
+        //    when the replica's SHOW TABLES does not list `parents` (Missing) or no replica answers
+        //    the catalog read (Unreadable), coordinator leaves the statement to the servers.
+        let (missing_ep, _) = spawn_route_stub(|req| {
+            if req.starts_with("GET ") {
+                (200, r#"{"applied":false}"#.to_string())
+            } else {
+                // SHOW TABLES returns an empty custom-table list -> `parents` is Missing.
+                (200, r#"{"columns":["name","engine"],"rows":[]}"#.to_string())
+            }
+        });
+        let (coord_m, _stale_m) = stale_ring_coordinator(&missing_ep);
+        let dict_ins = br#"{"version":"v_dict_ins","statements":["INSERT INTO parents (id, parent_id) VALUES (1, 2)"]}"#;
+        assert!(
+            central_migration_value_check(
+                coord_m.state(),
+                &[(0u32, missing_ep.clone())],
+                &[],
+                dict_ins,
+                "v_dict_ins",
+            )
+            .is_none(),
+            "textless INSERT into unlisted dictionary must be left to the servers"
+        );
+        // Contrast: INSERT WITH a text value into an unlisted table is still refused with 400.
+        let text_ins = br#"{"version":"v_text_ins","statements":["INSERT INTO missing_tbl (id, payload) VALUES (1, 'abc')"]}"#;
+        let refused_missing = central_migration_value_check(
+            coord_m.state(),
+            &[(0u32, missing_ep)],
+            &[],
+            text_ins,
+            "v_text_ins",
+        )
+        .expect("INSERT with text value into unlisted table must be refused");
+        assert_eq!(refused_missing.status, 400);
+        drop(coord_m);
+
+        // Unreadable catalog (replica answers 500 to POST /api/v1/query): textless INSERT still passes.
+        let (unreadable_ep, _) = spawn_route_stub(|req| {
+            if req.starts_with("GET ") {
+                (200, r#"{"applied":false}"#.to_string())
+            } else {
+                (500, r#"{"error":"catalog unavailable"}"#.to_string())
+            }
+        });
+        let (coord_u, _stale_u) = stale_ring_coordinator(&unreadable_ep);
+        assert!(
+            central_migration_value_check(
+                coord_u.state(),
+                &[(0u32, unreadable_ep.clone())],
+                &[],
+                dict_ins,
+                "v_dict_ins_u",
+            )
+            .is_none(),
+            "textless INSERT with unreadable catalog must be left to the servers"
+        );
+        let refused_unreadable = central_migration_value_check(
+            coord_u.state(),
+            &[(0u32, unreadable_ep)],
+            &[],
+            text_ins,
+            "v_text_ins_u",
+        )
+        .expect("INSERT with text value and unreadable catalog must return 503");
+        assert_eq!(refused_unreadable.status, 503);
+        drop(coord_u);
+
+        // 2. Per-column ALTER enum skip in coordinator pre-check:
+        //    MODIFY COLUMN state Enum8(..., 'timeout'=2), UPDATE state = 'timeout' passes,
+        //    ADD COLUMN x Int64, UPDATE state = 'err' passes,
+        //    ADD COLUMN x Int64, UPDATE state = 'timeout' is refused with 400.
+        // Return non-200 on /health so probe_shards_apply_level falls back to APPLY_LEVEL_MAX (3).
+        let (enum_ep, _) = spawn_route_stub(|req| {
+            if req.starts_with("GET /health") {
+                (503, r#"{"status":"unavailable"}"#.to_string())
+            } else {
+                (200, r#"{"applied":false}"#.to_string())
+            }
+        });
+        let (coord_e, _stale_e) = stale_ring_coordinator(&enum_ep);
+        let endpoints_e = [(0u32, enum_ep)];
+        let ok_modify = br#"{"version":"v_e1","statements":["CREATE TABLE jobs (id Int64, state Enum8('ok'=0, 'err'=1)) ENGINE = MergeTree ORDER BY id","ALTER TABLE jobs MODIFY COLUMN state Enum8('ok'=0, 'err'=1, 'timeout'=2), UPDATE state = 'timeout' WHERE id = 1"]}"#;
+        assert!(
+            central_migration_value_check(coord_e.state(), &endpoints_e, &[], ok_modify, "v_e1")
+                .is_none(),
+            "coordinator must allow MODIFY COLUMN state + UPDATE state = 'timeout'"
+        );
+        let ok_add = br#"{"version":"v_e2","statements":["CREATE TABLE jobs (id Int64, state Enum8('ok'=0, 'err'=1)) ENGINE = MergeTree ORDER BY id","ALTER TABLE jobs ADD COLUMN x Int64, UPDATE state = 'err' WHERE id = 1"]}"#;
+        assert!(
+            central_migration_value_check(coord_e.state(), &endpoints_e, &[], ok_add, "v_e2")
+                .is_none(),
+            "coordinator must allow ADD COLUMN x + UPDATE state = 'err'"
+        );
+        let bad_add = br#"{"version":"v_e3","statements":["CREATE TABLE jobs (id Int64, state Enum8('ok'=0, 'err'=1)) ENGINE = MergeTree ORDER BY id","ALTER TABLE jobs ADD COLUMN x Int64, UPDATE state = 'timeout' WHERE id = 1"]}"#;
+        let refused_bad_add =
+            central_migration_value_check(coord_e.state(), &endpoints_e, &[], bad_add, "v_e3")
+                .expect("coordinator must refuse ADD COLUMN x + UPDATE state = 'timeout'");
+        assert_eq!(refused_bad_add.status, 400);
+        drop(coord_e);
     }
 
     #[test]

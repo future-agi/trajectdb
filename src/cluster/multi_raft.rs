@@ -16354,6 +16354,11 @@ impl ShardRaftGroup {
                 self.db
                     .custom_tables()
                     .reject_undecodable_container_rows_at_level(&actual_table, &rows, rows_level)?;
+                if rows_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES {
+                    self.db
+                        .custom_tables()
+                        .reject_invalid_enum_rows(&actual_table, &rows)?;
+                }
                 if self
                     .db
                     .custom_tables()
@@ -27323,6 +27328,10 @@ fn pre_check_http_write_container_text_tracked(
     {
         db.custom_tables()
             .reject_undecodable_container_rows_at_level(&table_name, &rows, apply_level)?;
+        if apply_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES {
+            db.custom_tables()
+                .reject_invalid_enum_rows(&table_name, &rows)?;
+        }
         return Ok(db
             .custom_tables()
             .table_has_enum_column(&table_name)
@@ -88473,6 +88482,169 @@ mod routed_replication_tests {
             assert!(week_rem.is_empty(), "expired row matching toStartOfWeek GMT TTL must be deleted");
             db.query("ALTER TABLE t_week_gmt_ttl DROP COLUMN a")
                 .unwrap_or_else(|e| panic!("DROP COLUMN a with toStartOfWeek GMT TTL must succeed: {e}"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enum_per_column_alter_skip_and_coerced_member_literals() {
+        let dir = temp_dir("enum_alter_skip_and_coerced");
+
+        // 1. Level-3 leader pre-check + apply for ALTER TABLE combining schema changes and UPDATE,
+        //    plus coerced scalar enum literals (`1` -> '1', `true` -> 'true', `1.5` -> '1.5').
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("l3_enum"))).unwrap());
+            db.query(
+                "CREATE TABLE jobs (id Int64, state Enum8('ok' = 0, 'err' = 1)) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO jobs VALUES (1, 'ok')").unwrap();
+
+            db.query(
+                "CREATE TABLE enum_lit8 (id Int64, v Enum8('1' = 10, 'true' = 20, '1.5' = 30)) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query(
+                "CREATE TABLE enum_lit16 (id Int64, v Enum16('1' = 1000, 'true' = 2000, '1.5' = 3000)) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+
+            let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("l3_enum_raft"),
+                db.clone(),
+            ))
+            .unwrap();
+            let _ = leader.trigger_election().unwrap();
+            leader.apply_committed().unwrap();
+            let _ = leader.maybe_propose_apply_level_adoption().unwrap();
+            leader.apply_committed().unwrap();
+            assert_eq!(leader.apply_level(), 3);
+
+            // (a) ADD COLUMN x Int64, UPDATE state = 'timeout' must STAY REFUSED (state was not altered).
+            let idx_before = leader.runtime.lock().unwrap().node.last_log_index();
+            let err = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "ALTER TABLE jobs ADD COLUMN x Int64, UPDATE state = 'timeout' WHERE id = 1".into(),
+                        None,
+                    ),
+                    None,
+                )
+                .expect_err("ADD COLUMN x + UPDATE state='timeout' must be refused");
+            assert!(matches!(err, DbError::InvalidArgument(_)), "{err:?}");
+            assert_eq!(leader.runtime.lock().unwrap().node.last_log_index(), idx_before);
+
+            // (b) ADD COLUMN x Int64, UPDATE state = 'err' (valid member) succeeds!
+            let _ = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "ALTER TABLE jobs ADD COLUMN x Int64, UPDATE state = 'err' WHERE id = 1".into(),
+                        None,
+                    ),
+                    None,
+                )
+                .unwrap();
+            leader.apply_committed().unwrap();
+            assert_eq!(
+                db.query("SELECT state FROM jobs WHERE id = 1").unwrap().rows,
+                vec![vec![JsonValue::String("err".into())]]
+            );
+
+            // (c) MODIFY COLUMN state Enum8(..., 'timeout' = 2), UPDATE state = 'timeout' succeeds!
+            let _ = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "ALTER TABLE jobs MODIFY COLUMN state Enum8('ok' = 0, 'err' = 1, 'timeout' = 2), UPDATE state = 'timeout' WHERE id = 1".into(),
+                        None,
+                    ),
+                    None,
+                )
+                .unwrap();
+            leader.apply_committed().unwrap();
+            assert_eq!(
+                db.query("SELECT state FROM jobs WHERE id = 1").unwrap().rows,
+                vec![vec![JsonValue::String("timeout".into())]]
+            );
+
+            // (d) RENAME COLUMN state TO status, UPDATE status = 'ok' succeeds!
+            let _ = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "ALTER TABLE jobs RENAME COLUMN state TO status, UPDATE status = 'ok' WHERE id = 1".into(),
+                        None,
+                    ),
+                    None,
+                )
+                .unwrap();
+            leader.apply_committed().unwrap();
+            assert_eq!(
+                db.query("SELECT status FROM jobs WHERE id = 1").unwrap().rows,
+                vec![vec![JsonValue::String("ok".into())]]
+            );
+
+            // (e) Coerced scalar enum values: 1 -> '1', true -> 'true', 1.5 -> '1.5' accepted
+            //     on both direct SQL and level-3 leader pre-check for Enum8 and Enum16;
+            //     non-members (2, false, 2.5) stay refused.
+            for tbl in ["enum_lit8", "enum_lit16"] {
+                db.query(&format!("INSERT INTO {tbl} VALUES (1, 1), (2, true), (3, 1.5)"))
+                    .unwrap_or_else(|e| panic!("direct insert of 1/true/1.5 into {tbl} must succeed: {e}"));
+                let _ = leader
+                    .propose_cmd_local(
+                        MultiRaftCmd::execute_ddl(
+                            0,
+                            format!("INSERT INTO {tbl} VALUES (4, 1), (5, true), (6, 1.5)"),
+                            None,
+                        ),
+                        None,
+                    )
+                    .unwrap_or_else(|e| panic!("leader pre-check for 1/true/1.5 into {tbl} must succeed: {e}"));
+                leader.apply_committed().unwrap();
+                let rows = db
+                    .query(&format!("SELECT id, v FROM {tbl} ORDER BY id"))
+                    .unwrap()
+                    .rows;
+                assert_eq!(
+                    rows,
+                    vec![
+                        vec![JsonValue::Int(1), JsonValue::String("1".into())],
+                        vec![JsonValue::Int(2), JsonValue::String("true".into())],
+                        vec![JsonValue::Int(3), JsonValue::String("1.5".into())],
+                        vec![JsonValue::Int(4), JsonValue::String("1".into())],
+                        vec![JsonValue::Int(5), JsonValue::String("true".into())],
+                        vec![JsonValue::Int(6), JsonValue::String("1.5".into())],
+                    ],
+                    "{tbl}: coerced values must store their declared member strings"
+                );
+                for bad in ["2", "false", "2.5"] {
+                    assert!(
+                        db.query(&format!("INSERT INTO {tbl} VALUES (99, {bad})")).is_err(),
+                        "direct insert of non-member {bad} into {tbl} must fail"
+                    );
+                    assert!(
+                        leader
+                            .propose_cmd_local(
+                                MultiRaftCmd::execute_ddl(
+                                    0,
+                                    format!("INSERT INTO {tbl} VALUES (99, {bad})"),
+                                    None,
+                                ),
+                                None,
+                            )
+                            .is_err(),
+                        "leader pre-check for non-member {bad} into {tbl} must fail"
+                    );
+                }
+            }
+            drop(leader);
         }
 
         let _ = fs::remove_dir_all(&dir);

@@ -9546,7 +9546,10 @@ pub(crate) fn validate_enum_value_for_type(
                             .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c))
                 }
                 _ => false,
-            };
+            } || matches!(
+                coerce_enum_i8(val, entries),
+                JsonValue::String(ref coerced) if entries.iter().any(|(k, _)| k == coerced)
+            );
             if !valid {
                 return Err(DbError::InvalidArgument(format!(
                     "column '{col_name}' Enum8 does not declare value '{}'",
@@ -9574,7 +9577,10 @@ pub(crate) fn validate_enum_value_for_type(
                             .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c))
                 }
                 _ => false,
-            };
+            } || matches!(
+                coerce_enum_i16(val, entries),
+                JsonValue::String(ref coerced) if entries.iter().any(|(k, _)| k == coerced)
+            );
             if !valid {
                 return Err(DbError::InvalidArgument(format!(
                     "column '{col_name}' Enum16 does not declare value '{}'",
@@ -18516,12 +18522,11 @@ impl CustomTableStore {
         &self,
         table: &str,
         rows: &[CustomRow],
-        apply_level: u32,
+        _apply_level: u32,
     ) -> Result<()> {
         let Some(state) = self.tables.lookup(table, true)? else {
             return Ok(());
         };
-        let check_enum = apply_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES;
         for row in rows {
             for col in &state.schema.columns {
                 if let Some(value) = row.get(&col.name) {
@@ -18530,9 +18535,6 @@ impl CustomTableStore {
                         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
                     ) {
                         col.reject_invalid_temporal_value(value)?;
-                    }
-                    if check_enum {
-                        validate_enum_value_for_type(&col.name, &col.col_type, value)?;
                     }
                 }
             }
