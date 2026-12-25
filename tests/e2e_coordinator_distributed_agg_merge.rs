@@ -1961,3 +1961,881 @@ fn coordinator_arg_min_max_skips_nan_keys_across_shards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn http_request_full(
+    addr: &str,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, BTreeMap<String, String>, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr)
+        .unwrap_or_else(|e| panic!("connect to {addr} failed: {e}"));
+    let mut hdrs = String::new();
+    for (k, v) in extra_headers {
+        hdrs.push_str(&format!("{k}: {v}\r\n"));
+    }
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let body_bytes = if split + 4 <= raw.len() {
+        raw[split + 4..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut resp_hdrs = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            resp_hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    (status, resp_hdrs, body_bytes)
+}
+
+#[test]
+fn width_error_needs_all_shards() {
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::query::executor::RebalanceExcludeFilter;
+
+    let dir = make_temp_dir("width_error_needs_all_shards");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+    let vec_json = |dim: usize, hot_idx: usize, slope: f32| -> String {
+        let mut parts = vec!["0.0".to_string(); dim];
+        parts[0] = "1.0".to_string();
+        parts[hot_idx] = format!("{slope:.4}");
+        format!("[{}]", parts.join(","))
+    };
+
+    // Ingest 20 spans with 768-wide embeddings directly on shard 0.
+    for i in 0..20usize {
+        let tid = format!("{:032x}", 0xA000 + i);
+        let sid = format!("{:016x}", 0x1000 + i);
+        let emb = vec_json(768, 1, (i as f32) * 0.02);
+        let span_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"s0_768_{i:02}","kind":"LLM","status":"OK","output_text":"shared_migration_needle shard0_{i:02}","start_ns":{},"end_ns":{},"embedding":{emb}}}"#,
+            1_700_000_000_000_000_000u64 + (i as u64) * 1_000,
+            1_700_000_000_000_000_500u64 + (i as u64) * 1_000,
+        );
+        let (st, resp) = http_request(&a0, "POST", "/api/v1/spans", &span_body);
+        assert!(
+            st == 200 || st == 201 || st == 202,
+            "ingest s0 span {i} failed ({st}): {resp}"
+        );
+    }
+
+    // Ingest 20 spans with 1024-wide embeddings directly on shard 1.
+    for i in 0..20usize {
+        let tid = format!("{:032x}", 0xB000 + i);
+        let sid = format!("{:016x}", 0x2000 + i);
+        let emb = vec_json(1024, 1, (i as f32) * 0.02);
+        let span_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"s1_1024_{i:02}","kind":"LLM","status":"OK","output_text":"shared_migration_needle shard1_{i:02}","start_ns":{},"end_ns":{},"embedding":{emb}}}"#,
+            1_700_000_001_000_000_000u64 + (i as u64) * 1_000,
+            1_700_000_001_000_000_500u64 + (i as u64) * 1_000,
+        );
+        let (st, resp) = http_request(&a1, "POST", "/api/v1/spans", &span_body);
+        assert!(
+            st == 200 || st == 201 || st == 202,
+            "ingest s1 span {i} failed ({st}): {resp}"
+        );
+    }
+
+    let q1024 = vec_json(1024, 1, 0.0);
+    let q512 = vec_json(512, 1, 0.0);
+
+    // 1a. 1024-wide vector query via coordinator returns 10 rows from shard 1 (not 400 from shard 0).
+    let sql_1024 = format!(
+        "SELECT name FROM spans ORDER BY cosineDistance(embedding, {q1024}) ASC LIMIT 10"
+    );
+    let doc_1024 = run_sql_ok(&coord, &sql_1024);
+    let rows_1024 = extract_rows(&doc_1024, &sql_1024);
+    assert_eq!(rows_1024.len(), 10, "1024D cluster query must return 10 rows");
+    assert!(
+        rows_1024
+            .iter()
+            .all(|r| r[0].as_str().unwrap_or("").starts_with("s1_1024_")),
+        "1024D rows must come from shard 1: {rows_1024:?}"
+    );
+
+    // 1b. 1024-wide RRF query via coordinator returns text hits from BOTH shards.
+    let sql_rrf = format!(
+        "SELECT name FROM spans ORDER BY RRF(BM25('shared_migration_needle'), cosineDistance(embedding, {q1024})) DESC LIMIT 40"
+    );
+    let doc_rrf = run_sql_ok(&coord, &sql_rrf);
+    let rows_rrf = extract_rows(&doc_rrf, &sql_rrf);
+    let has_s0 = rows_rrf
+        .iter()
+        .any(|r| r[0].as_str().unwrap_or("").starts_with("s0_768_"));
+    let has_s1 = rows_rrf
+        .iter()
+        .any(|r| r[0].as_str().unwrap_or("").starts_with("s1_1024_"));
+    assert!(
+        has_s0 && has_s1,
+        "1024D RRF cluster query must return text hits from both shards, got {rows_rrf:?}"
+    );
+
+    // 2. 512-wide query, read-only, TWICE via coordinator: BOTH calls return 400 naming 768 and 1024.
+    let sql_512 = format!(
+        "SELECT name FROM spans ORDER BY cosineDistance(embedding, {q512}) ASC LIMIT 10"
+    );
+    let body_512 = format!(
+        r#"{{"query":{}}}"#,
+        JsonValue::String(sql_512.clone()).to_canonical_string()
+    );
+    for attempt in 1..=2 {
+        let (st, resp) = http_request_with_headers(
+            &coord,
+            "POST",
+            "/api/v1/query",
+            &[("X-TrajectDB-Read-Only", "1")],
+            &body_512,
+        );
+        assert_eq!(
+            st, 400,
+            "512D read-only cluster query attempt {attempt} must return 400, got ({st}): {resp}"
+        );
+        assert!(
+            resp.contains("512") && resp.contains("768") && resp.contains("1024"),
+            "512D read-only attempt {attempt} error must name 512, 768, and 1024: {resp}"
+        );
+    }
+
+    // 2b. LIMIT 0 with 512-wide query via coordinator must NOT return 400.
+    let sql_512_lim0 = format!(
+        "SELECT name FROM spans ORDER BY cosineDistance(embedding, {q512}) ASC LIMIT 0"
+    );
+    let doc_lim0 = run_sql_ok(&coord, &sql_512_lim0);
+    assert!(
+        extract_rows(&doc_lim0, &sql_512_lim0).is_empty(),
+        "LIMIT 0 query must succeed with 0 rows"
+    );
+
+    // 2c. EXPLAIN ANALYZE reports widths too: 1024D succeeds, 512D returns 400 naming 768 and 1024.
+    let sql_ea_1024 = format!("EXPLAIN ANALYZE {sql_1024}");
+    let _ = run_sql_ok(&coord, &sql_ea_1024);
+    let sql_ea_512 = format!("EXPLAIN ANALYZE {sql_512}");
+    let (st_ea, resp_ea) = run_sql_status(&coord, &sql_ea_512);
+    assert_eq!(
+        st_ea, 400,
+        "EXPLAIN ANALYZE 512D cluster query must return 400, got ({st_ea}): {resp_ea}"
+    );
+    assert!(
+        resp_ea.contains("768") && resp_ea.contains("1024"),
+        "EXPLAIN ANALYZE 512D error must name 768 and 1024: {resp_ea}"
+    );
+
+    // 2d. Filtered EXPLAIN ANALYZE where shard 0 matches 768D rows and shard 1 matches 0 rows
+    // must return 400 naming 512 and 768 (empty shard still reports unmatched width instead of
+    // hiding behind its EXPLAIN ANALYZE plan row).
+    let sql_ea_filtered = format!(
+        "EXPLAIN ANALYZE SELECT name FROM spans WHERE name LIKE 's0_%' ORDER BY cosineDistance(embedding, {q512}) ASC LIMIT 10"
+    );
+    let (st_ea_f, resp_ea_f) = run_sql_status(&coord, &sql_ea_filtered);
+    assert_eq!(
+        st_ea_f, 400,
+        "filtered EXPLAIN ANALYZE 512D query must return 400, got ({st_ea_f}): {resp_ea_f}"
+    );
+    assert!(
+        resp_ea_f.contains("512") && resp_ea_f.contains("768"),
+        "filtered EXPLAIN ANALYZE 512D error must name 512 and 768: {resp_ea_f}"
+    );
+
+    // 2f. Shard query cache stays active for non-vector read-only coordinator queries:
+    // running the same non-vector read-only query twice increments shard query_cache_hits.
+    let shard_cache_hits = |addr: &str| -> i64 {
+        let (st, body) = http_request_with_headers(addr, "GET", "/api/v1/stats", &[], "");
+        assert_eq!(st, 200, "GET /api/v1/stats on {addr} failed ({st}): {body}");
+        let doc = json::parse(&body).expect("parse stats json");
+        doc.get("query_cache_hits")
+            .and_then(|v| v.as_i64())
+            .expect("query_cache_hits in stats")
+    };
+    let non_vec_body = r#"{"query":"SELECT kind, count() AS c FROM spans GROUP BY kind"}"#;
+    let (st_nv1, resp_nv1) = http_request_with_headers(
+        &coord,
+        "POST",
+        "/api/v1/query",
+        &[("X-TrajectDB-Read-Only", "1")],
+        non_vec_body,
+    );
+    assert_eq!(st_nv1, 200, "first non-vector read-only query failed: {resp_nv1}");
+    let hits_before = shard_cache_hits(&a0) + shard_cache_hits(&a1);
+    let (st_nv2, resp_nv2) = http_request_with_headers(
+        &coord,
+        "POST",
+        "/api/v1/query",
+        &[("X-TrajectDB-Read-Only", "1")],
+        non_vec_body,
+    );
+    assert_eq!(st_nv2, 200, "second non-vector read-only query failed: {resp_nv2}");
+    let hits_after = shard_cache_hits(&a0) + shard_cache_hits(&a1);
+    assert!(
+        hits_after > hits_before,
+        "repeated non-vector read-only coordinator query must hit shard query_cache (before={hits_before}, after={hits_after})"
+    );
+
+    // 2g. Clean-match vector query (shard 1 holds only 1024D embeddings) IS cached on shard 1,
+    // while shard 0 (unmatched 768D) does not cache it.
+    let body_1024_ro = format!(
+        r#"{{"query":{}}}"#,
+        JsonValue::String(sql_1024.clone()).to_canonical_string()
+    );
+    let (st_v1, resp_v1) = http_request_with_headers(
+        &coord,
+        "POST",
+        "/api/v1/query",
+        &[("X-TrajectDB-Read-Only", "1")],
+        &body_1024_ro,
+    );
+    assert_eq!(st_v1, 200, "first 1024D read-only query failed: {resp_v1}");
+    let s0_hits_before = shard_cache_hits(&a0);
+    let s1_hits_before = shard_cache_hits(&a1);
+    let (st_v2, resp_v2) = http_request_with_headers(
+        &coord,
+        "POST",
+        "/api/v1/query",
+        &[("X-TrajectDB-Read-Only", "1")],
+        &body_1024_ro,
+    );
+    assert_eq!(st_v2, 200, "second 1024D read-only query failed: {resp_v2}");
+    let s0_hits_after = shard_cache_hits(&a0);
+    let s1_hits_after = shard_cache_hits(&a1);
+    assert_eq!(
+        s0_hits_after, s0_hits_before,
+        "unmatched shard 0 must not cache 1024D vector query"
+    );
+    assert!(
+        s1_hits_after > s1_hits_before,
+        "clean-match shard 1 must hit shard query_cache on repeated 1024D vector query (before={s1_hits_before}, after={s1_hits_after})"
+    );
+
+    // 2e. 512-wide RRF query must still return 400 naming 768 and 1024 even when both shards
+    // produce lexical BM25 rows.
+    let sql_rrf_512 = format!(
+        "SELECT name FROM spans ORDER BY RRF(BM25('shared_migration_needle'), cosineDistance(embedding, {q512})) DESC LIMIT 10"
+    );
+    let (st_rrf_512, resp_rrf_512) = run_sql_status(&coord, &sql_rrf_512);
+    assert_eq!(
+        st_rrf_512, 400,
+        "512D RRF cluster query must return 400, got ({st_rrf_512}): {resp_rrf_512}"
+    );
+    assert!(
+        resp_rrf_512.contains("512")
+            && resp_rrf_512.contains("768")
+            && resp_rrf_512.contains("1024"),
+        "512D RRF cluster error must name 512, 768, and 1024: {resp_rrf_512}"
+    );
+
+    // 3. 1024-wide query as JSON directly on shard 0: still returns 400.
+    let body_1024 = format!(
+        r#"{{"query":{}}}"#,
+        JsonValue::String(sql_1024.clone()).to_canonical_string()
+    );
+    let (st_s0_json, resp_s0_json) = http_request_with_headers(
+        &a0,
+        "POST",
+        "/api/v1/query",
+        &[("Accept", "application/json")],
+        &body_1024,
+    );
+    assert_eq!(
+        st_s0_json, 400,
+        "direct JSON 1024D query on 768D shard 0 must still return 400, got ({st_s0_json}): {resp_s0_json}"
+    );
+    assert!(
+        resp_s0_json.contains("768"),
+        "direct JSON 1024D error on shard 0 must name 768: {resp_s0_json}"
+    );
+
+    // 3b. Direct TDBR 1024D on shard 0 returns 200 with unmatched width header, and on shard 1
+    // returns 200 with matched=20 width header (fails without width-report support).
+    let (st_s0_tdbr, hdrs_s0_tdbr, _) = http_request_full(
+        &a0,
+        "POST",
+        "/api/v1/query",
+        &[("Accept", "application/x-trajectdb-bin")],
+        &body_1024,
+    );
+    assert_eq!(st_s0_tdbr, 200, "TDBR 1024D on shard 0 must return 200");
+    assert_eq!(
+        hdrs_s0_tdbr.get("x-trajectdb-vector-widths").map(String::as_str),
+        Some("query=1024;matched=0;widths=768"),
+        "TDBR 1024D on shard 0 must report unmatched width 768, got {hdrs_s0_tdbr:?}"
+    );
+    let (st_s1_tdbr, hdrs_s1_tdbr, _) = http_request_full(
+        &a1,
+        "POST",
+        "/api/v1/query",
+        &[("Accept", "application/x-trajectdb-bin")],
+        &body_1024,
+    );
+    assert_eq!(st_s1_tdbr, 200, "TDBR 1024D on shard 1 must return 200");
+    assert_eq!(
+        hdrs_s1_tdbr.get("x-trajectdb-vector-widths").map(String::as_str),
+        Some("query=1024;matched=20;widths="),
+        "TDBR 1024D on shard 1 must report matched=20, got {hdrs_s1_tdbr:?}"
+    );
+
+    // 4. Shard 1 with X-TrajectDB-Exclude-Migrated-To (and TDBR Accept): skips vector_topk/CBO
+    // so it returns rows and NO width header (contrasting with 3b above).
+    let mut target_ring = ConsistentHashRing::new(16);
+    target_ring.add_shard(1, vec![a1.clone()]);
+    target_ring.add_shard(99, vec![a0.clone()]);
+    let exclude_hdr = RebalanceExcludeFilter::encode_header(99, &target_ring);
+    assert!(
+        RebalanceExcludeFilter::parse_header(&exclude_hdr).is_some(),
+        "test exclude header must parse cleanly"
+    );
+    let (st_s1_ex, hdrs_s1_ex, body_s1_ex) = http_request_full(
+        &a1,
+        "POST",
+        "/api/v1/query",
+        &[
+            ("Accept", "application/x-trajectdb-bin"),
+            ("X-TrajectDB-Exclude-Migrated-To", &exclude_hdr),
+        ],
+        &body_1024,
+    );
+    assert_eq!(
+        st_s1_ex,
+        200,
+        "shard 1 with Exclude-Migrated-To must return 200, got ({st_s1_ex}): {}",
+        String::from_utf8_lossy(&body_s1_ex)
+    );
+    assert!(
+        !hdrs_s1_ex.contains_key("x-trajectdb-vector-widths"),
+        "shard 1 with Exclude-Migrated-To must not emit X-TrajectDB-Vector-Widths, got {hdrs_s1_ex:?}"
+    );
+    assert!(
+        !body_s1_ex.is_empty(),
+        "shard 1 with Exclude-Migrated-To must return TDBR rows"
+    );
+    // Also verify JSON response on shard 1 with Exclude-Migrated-To returns 10 rows and no header.
+    let (st_s1_ex_json, hdrs_s1_ex_json, body_s1_ex_json) = http_request_full(
+        &a1,
+        "POST",
+        "/api/v1/query",
+        &[
+            ("Accept", "application/json"),
+            ("X-TrajectDB-Exclude-Migrated-To", &exclude_hdr),
+        ],
+        &body_1024,
+    );
+    assert_eq!(st_s1_ex_json, 200);
+    assert!(!hdrs_s1_ex_json.contains_key("x-trajectdb-vector-widths"));
+    let doc_s1_ex = json::parse(std::str::from_utf8(&body_s1_ex_json).unwrap()).unwrap();
+    let ex_rows = extract_rows(&doc_s1_ex, &sql_1024);
+    assert!(
+        !ex_rows.is_empty() && ex_rows.len() <= 10,
+        "shard 1 with Exclude-Migrated-To must return non-migrated rows, got {}",
+        ex_rows.len()
+    );
+
+    // 5. Zero-norm matching-width shard: shard 0 holds 768D vectors, shard 1 holds ONLY
+    // zero-norm 1024D vectors (returns 0 rows, but matched=5 > 0). Querying 1024D must return
+    // 200 with 0 rows (NOT 400), while 512D still returns 400 naming 768 and 1024.
+    let dir_z = make_temp_dir("width_error_zero_norm_shard");
+    let (_zs0, za0) = spawn_shard(&dir_z, "s0");
+    let (_zs1, za1) = spawn_shard(&dir_z, "s1");
+    let (_zc, zcoord) = spawn_coordinator(&[za0.clone(), za1.clone()], &[]);
+    for i in 0..5usize {
+        let tid = format!("{:032x}", 0xC000 + i);
+        let sid = format!("{:016x}", 0x3000 + i);
+        let emb = vec_json(768, 1, 0.1);
+        let body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"zs0_{i}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{},"embedding":{emb}}}"#,
+            1_700_000_000_000_000_000u64 + (i as u64) * 1_000,
+            1_700_000_000_000_000_500u64 + (i as u64) * 1_000,
+        );
+        let (st, resp) = http_request(&za0, "POST", "/api/v1/spans", &body);
+        assert!(st == 200 || st == 201 || st == 202, "ingest zs0 failed ({st}): {resp}");
+    }
+    let zero_1024 = format!("[{}]", vec!["0.0"; 1024].join(","));
+    for i in 0..5usize {
+        let tid = format!("{:032x}", 0xD000 + i);
+        let sid = format!("{:016x}", 0x4000 + i);
+        let body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"zs1_zero_{i}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{},"embedding":{zero_1024}}}"#,
+            1_700_000_001_000_000_000u64 + (i as u64) * 1_000,
+            1_700_000_001_000_000_500u64 + (i as u64) * 1_000,
+        );
+        let (st, resp) = http_request(&za1, "POST", "/api/v1/spans", &body);
+        assert!(st == 200 || st == 201 || st == 202, "ingest zs1 failed ({st}): {resp}");
+    }
+    for attempt in 1..=2 {
+        let doc_z1024 = run_sql_ok(&zcoord, &sql_1024);
+        assert!(
+            extract_rows(&doc_z1024, &sql_1024).is_empty(),
+            "zero-norm 1024D shard attempt {attempt} must yield 200 with 0 rows instead of 400"
+        );
+    }
+    let (st_z512, resp_z512) = run_sql_status(&zcoord, &sql_512);
+    assert_eq!(st_z512, 400, "512D query on zero-norm 1024D cluster must still return 400: {resp_z512}");
+    assert!(
+        resp_z512.contains("768") && resp_z512.contains("1024"),
+        "512D error must name 768 and 1024: {resp_z512}"
+    );
+
+    // 6. CREATE / REFRESH MATERIALIZED VIEW directly on a shard with TDBR must NOT swallow the
+    //    inner SELECT width error into an empty view.
+    let sql_create_mv = format!(
+        "CREATE MATERIALIZED VIEW mv_bad_vec AS SELECT name FROM spans ORDER BY cosineDistance(embedding, {q512}) ASC LIMIT 5"
+    );
+    let body_create_mv = format!(
+        r#"{{"query":{}}}"#,
+        JsonValue::String(sql_create_mv).to_canonical_string()
+    );
+    let (st_mv, _hdrs_mv, body_mv) = http_request_full(
+        &a0,
+        "POST",
+        "/api/v1/query",
+        &[("Accept", "application/x-trajectdb-bin")],
+        &body_create_mv,
+    );
+    assert_eq!(
+        st_mv,
+        400,
+        "CREATE MATERIALIZED VIEW with wrong width over TDBR must return 400, got ({st_mv}): {}",
+        String::from_utf8_lossy(&body_mv)
+    );
+    let (st_mv_sel, _) = run_sql_status(&a0, "SELECT * FROM mv_bad_vec");
+    assert_ne!(
+        st_mv_sel, 200,
+        "failed CREATE MATERIALIZED VIEW must not leave an empty view behind"
+    );
+
+    // Also verify REFRESH MATERIALIZED VIEW directly on a shard with TDBR returns 400 once wrong-width
+    // rows arrive.
+    let (_s_mv, a_mv) = spawn_shard(&dir, "s_mv");
+    let sql_mv_def = format!(
+        "CREATE MATERIALIZED VIEW mv_refresh_vec AS SELECT name FROM spans ORDER BY cosineDistance(embedding, {q512}) ASC LIMIT 5"
+    );
+    let _ = run_sql_ok(&a_mv, &sql_mv_def);
+    let tid_mv = format!("{:032x}", 0xC101usize);
+    let sid_mv = format!("{:016x}", 0x3101usize);
+    let emb_768 = vec_json(768, 1, 0.1);
+    let span_mv = format!(
+        r#"{{"trace_id":"{tid_mv}","span_id":"{sid_mv}","name":"mv_768","kind":"LLM","status":"OK","start_ns":1700000002000000000,"end_ns":1700000002000000500,"embedding":{emb_768}}}"#
+    );
+    let (st_in_mv, resp_in_mv) = http_request(&a_mv, "POST", "/api/v1/spans", &span_mv);
+    assert!(st_in_mv == 200 || st_in_mv == 201 || st_in_mv == 202, "ingest s_mv failed: {resp_in_mv}");
+    let body_refresh_mv = r#"{"query":"REFRESH MATERIALIZED VIEW mv_refresh_vec"}"#;
+    let (st_ref_mv, _, body_ref_mv) = http_request_full(
+        &a_mv,
+        "POST",
+        "/api/v1/query",
+        &[("Accept", "application/x-trajectdb-bin")],
+        body_refresh_mv,
+    );
+    assert_eq!(
+        st_ref_mv,
+        400,
+        "REFRESH MATERIALIZED VIEW with wrong width over TDBR must return 400, got ({st_ref_mv}): {}",
+        String::from_utf8_lossy(&body_ref_mv)
+    );
+
+    // 7. Real rebalance (`prune_source: false`) activating `X-TrajectDB-Exclude-Migrated-To` through
+    //    the coordinator: place 768D traces on s0 that migrate to new shard s2 and 1024D traces on
+    //    s1 that remain on s1. After rebalance with `prune_source: false`, s2 holds ONLY 768D rows
+    //    (emits `query=1024;matched=0;widths=768`) while s1 receives `X-TrajectDB-Exclude-Migrated-To`
+    //    (takes the generic scan path and emits NO width header). The coordinator must still succeed
+    //    for 1024D (using s1's rows) and return 400 for 512D.
+    let (_s_r0, a_r0) = spawn_shard(&dir, "s_r0");
+    let (_s_r1, a_r1) = spawn_shard(&dir, "s_r1");
+    let (_s_r2, a_r2) = spawn_shard(&dir, "s_r2");
+    let (_c_reb, coord_reb) = spawn_coordinator(&[a_r0.clone(), a_r1.clone()], &[]);
+
+    let mut ring3 = ConsistentHashRing::new(trajectdb::cluster::sharding::DEFAULT_VNODES_PER_SHARD);
+    ring3.add_shard(0, vec![format!("http://{a_r0}")]);
+    ring3.add_shard(1, vec![format!("http://{a_r1}")]);
+    ring3.add_shard(2, vec![format!("http://{a_r2}")]);
+
+    let mut migrated_768 = 0usize;
+    let mut stayed_1024 = 0usize;
+    let mut seq = 0u64;
+    while migrated_768 < 10 || stayed_1024 < 10 {
+        seq += 1;
+        let tid = format!("{:032x}", 0xD000_0000u64 + seq);
+        let target_sid = ring3.route_span(Some(&tid), None).unwrap().shard_id;
+        if target_sid == 2 && migrated_768 < 10 {
+            let sid = format!("{:016x}", 0x4000u64 + seq);
+            let emb = vec_json(768, 1, (migrated_768 as f32) * 0.02);
+            let body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"reb_768_{migrated_768:02}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{},"embedding":{emb}}}"#,
+                1_700_000_010_000_000_000u64 + seq * 1_000,
+                1_700_000_010_000_000_500u64 + seq * 1_000,
+            );
+            let (st, resp) = http_request(&a_r0, "POST", "/api/v1/spans", &body);
+            assert!(st == 200 || st == 201 || st == 202, "ingest reb s0 failed: {resp}");
+            migrated_768 += 1;
+        } else if target_sid == 1 && stayed_1024 < 10 {
+            let sid = format!("{:016x}", 0x5000u64 + seq);
+            let emb = vec_json(1024, 1, (stayed_1024 as f32) * 0.02);
+            let body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"reb_1024_{stayed_1024:02}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{},"embedding":{emb}}}"#,
+                1_700_000_011_000_000_000u64 + seq * 1_000,
+                1_700_000_011_000_000_500u64 + seq * 1_000,
+            );
+            let (st, resp) = http_request(&a_r1, "POST", "/api/v1/spans", &body);
+            assert!(st == 200 || st == 201 || st == 202, "ingest reb s1 failed: {resp}");
+            stayed_1024 += 1;
+        }
+    }
+
+    let rebal_req = format!(
+        r#"{{"shard_id":2,"endpoints":["http://{a_r2}"],"prune_source":false}}"#
+    );
+    let (st_reb, body_reb) = http_request(&coord_reb, "POST", "/api/v1/cluster/rebalance", &rebal_req);
+    assert_eq!(st_reb, 200, "prune_source=false rebalance failed ({st_reb}): {body_reb}");
+    assert!(
+        body_reb.contains(r#""phase":"COMMITTED""#),
+        "expected COMMITTED rebalance response, got: {body_reb}"
+    );
+
+    // Confirm s2 really holds migrated 768D spans and emits the width header for 1024D.
+    let (st_r2_chk, hdrs_r2_chk, _) = http_request_full(
+        &a_r2,
+        "POST",
+        "/api/v1/query",
+        &[("Accept", "application/x-trajectdb-bin")],
+        &body_1024,
+    );
+    assert_eq!(st_r2_chk, 200);
+    assert_eq!(
+        hdrs_r2_chk.get("x-trajectdb-vector-widths").map(String::as_str),
+        Some("query=1024;matched=0;widths=768"),
+        "migrated target shard s2 must report unmatched 768D width, got {hdrs_r2_chk:?}"
+    );
+
+    // Through coordinator: s1 has `X-TrajectDB-Exclude-Migrated-To` (no width header, 10 rows),
+    // s2 emits `query=1024;matched=0;widths=768` -> coordinator MUST succeed with 10 rows!
+    let doc_reb_1024 = run_sql_ok(&coord_reb, &sql_1024);
+    let rows_reb_1024 = extract_rows(&doc_reb_1024, &sql_1024);
+    assert_eq!(
+        rows_reb_1024.len(),
+        10,
+        "1024D query through coordinator with active Exclude-Migrated-To must return 10 rows"
+    );
+    assert!(
+        rows_reb_1024
+            .iter()
+            .all(|r| r[0].as_str().unwrap_or("").starts_with("reb_1024_")),
+        "expected reb_1024_* rows from s1: {rows_reb_1024:?}"
+    );
+    let (st_reb_512, resp_reb_512) = run_sql_status(&coord_reb, &sql_512);
+    assert_eq!(
+        st_reb_512, 400,
+        "512D query after prune_source=false rebalance must still return 400, got ({st_reb_512}): {resp_reb_512}"
+    );
+    assert!(
+        resp_reb_512.contains("512") && resp_reb_512.contains("768"),
+        "512D rebalance error must name 512 and 768: {resp_reb_512}"
+    );
+}
+
+#[test]
+fn execute_prepared_wrong_width_returns_400_on_multiraft_coordinator_level3() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::engine::{DbConfig, TrajectDb};
+    use trajectdb::server::http::spawn_server;
+
+    let dir = make_temp_dir("execute_prepared_wrong_width_l3");
+    let mut ring = ConsistentHashRing::new(16);
+    let mut replica_map: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+    let mut nodes = Vec::new();
+    let mut servers = Vec::new();
+    let mut http_eps = Vec::new();
+    let mut mr_reps = Vec::new();
+
+    for r in 0..3u64 {
+        let nid = r + 1;
+        let mut cfg = MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("raft_{nid}")));
+        cfg.heartbeat_ms = 50;
+        cfg.election_timeout_ms = 240;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
+    }
+    for node in &nodes {
+        let nid = node.node_id();
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(format!("db_{nid}")))).unwrap());
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap();
+        let http_url = format!("http://{}", srv.addr);
+        http_eps.push(http_url.clone());
+        mr_reps.push(ShardReplicaEndpoint::new(
+            nid,
+            0,
+            http_url,
+            node.addr().to_string(),
+        ));
+        let peers: HashMap<u64, String> = nodes
+            .iter()
+            .filter(|n| n.node_id() != nid)
+            .map(|n| (n.node_id(), n.addr().to_string()))
+            .collect();
+        node.add_shard(0, peers, db, None).unwrap();
+        servers.push(srv);
+    }
+    ring.add_shard(0, http_eps);
+    replica_map.insert(0, mr_reps);
+
+    // Wait for leader election and apply level 3 adoption on shard 0.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if nodes.iter().any(|n| {
+            n.shard_status(0).is_ok_and(|st| {
+                st.role == RaftRole::Leader
+                    && st.commit_index >= 1
+                    && st.apply_level >= trajectdb::cluster::apply_level::APPLY_LEVEL_MAX
+            })
+        }) {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(ready, "shard 0 must elect a leader and adopt apply level 3");
+
+    let router = Arc::new(ShardLeaderRouter::with_replicas(
+        replica_map,
+        None,
+        "localhost",
+    ));
+    let coord = spawn_coordinator_with_config(
+        ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+    )
+    .unwrap();
+    let caddr = coord.addr.to_string();
+
+    let vec_json = |dim: usize| -> String {
+        let mut parts = vec!["0.0".to_string(); dim];
+        parts[0] = "1.0".to_string();
+        format!("[{}]", parts.join(","))
+    };
+    let emb_768 = vec_json(768);
+    let q512 = vec_json(512);
+    let span_body = format!(
+        r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"mr_span_0","kind":"LLM","status":"OK","start_ns":1700000000000000000,"end_ns":1700000000000001000,"embedding":{emb_768}}}"#,
+        0xE001u64, 0x5001u64
+    );
+    let (st_ing, resp_ing) = http_request(&caddr, "POST", "/api/v1/spans", &span_body);
+    assert!(st_ing == 200 || st_ing == 201 || st_ing == 202, "ingest failed ({st_ing}): {resp_ing}");
+
+    run_sql_ok(
+        &caddr,
+        &format!(
+            "PREPARE bad_vec_q AS SELECT name FROM spans ORDER BY cosineDistance(embedding, {q512}) ASC LIMIT 5"
+        ),
+    );
+    let (st_exec, resp_exec) = run_sql_status(&caddr, "EXECUTE bad_vec_q");
+    assert_eq!(
+        st_exec, 400,
+        "EXECUTE of prepared wrong-width vector search on 1-shard Multi-Raft coordinator at level 3 must return 400, got ({st_exec}): {resp_exec}"
+    );
+    assert!(
+        resp_exec.contains("512") && resp_exec.contains("768"),
+        "EXECUTE error must name 512 and 768: {resp_exec}"
+    );
+}
+
+#[test]
+fn avg_float_literal_column_name_unchanged_across_shards() {
+    let dir = make_temp_dir("avg_float_literal_col_name");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+    for (idx, addr) in [(&a0), (&a1)].into_iter().enumerate() {
+        let body = format!(
+            r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"cost_span_{idx}","kind":"LLM","status":"OK","cost_usd":0.5,"start_ns":{},"end_ns":{}}}"#,
+            0xF100 + idx,
+            0x6100 + idx,
+            1_700_000_000_000_000_000u64 + (idx as u64) * 1_000,
+            1_700_000_000_000_000_500u64 + (idx as u64) * 1_000,
+        );
+        let (st, resp) = http_request(addr, "POST", "/api/v1/spans", &body);
+        assert!(st == 200 || st == 201 || st == 202, "ingest failed ({st}): {resp}");
+    }
+
+    let sql = "SELECT avg(cost_usd) * 100.0 FROM spans";
+    let doc_cluster = run_sql_ok(&coord, sql);
+    let cols_cluster: Vec<String> = doc_cluster
+        .get("columns")
+        .and_then(|v| v.as_array())
+        .expect("cluster columns")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        cols_cluster,
+        vec!["(AVG(cost_usd) * 100)".to_string()],
+        "unaliased float literal column label across shards must stay unchanged"
+    );
+}
+
+#[test]
+fn hierarchical_coordinators_defer_vector_width_errors_to_root() {
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+
+    let dir = make_temp_dir("hier_coord_vector_width");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_s2, a2) = spawn_shard(&dir, "s2");
+    let (_s3, a3) = spawn_shard(&dir, "s3");
+
+    let vec_json = |dim: usize, slope: f32| -> String {
+        let mut parts = vec!["0.0".to_string(); dim];
+        parts[0] = "1.0".to_string();
+        parts[1] = format!("{slope:.4}");
+        format!("[{}]", parts.join(","))
+    };
+
+    // Shards 0 & 1 (under mixer A): 768-dim embeddings only.
+    for (s_idx, addr) in [&a0, &a1].into_iter().enumerate() {
+        for i in 0..5usize {
+            let tid = format!("{:032x}", 0x11000 + s_idx * 100 + i);
+            let sid = format!("{:016x}", 0x21000 + s_idx * 100 + i);
+            let emb = vec_json(768, (i as f32) * 0.05);
+            let body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"mixA_s{s_idx}_{i}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{},"embedding":{emb}}}"#,
+                1_700_000_000_000_000_000u64 + (i as u64) * 1_000,
+                1_700_000_000_000_000_500u64 + (i as u64) * 1_000,
+            );
+            let (st, resp) = http_request(addr, "POST", "/api/v1/spans", &body);
+            assert!(st == 200 || st == 201 || st == 202, "ingest mixA failed ({st}): {resp}");
+        }
+    }
+
+    // Shards 2 & 3 (under mixer B): 1024-dim embeddings only.
+    for (s_idx, addr) in [&a2, &a3].into_iter().enumerate() {
+        for i in 0..5usize {
+            let tid = format!("{:032x}", 0x12000 + s_idx * 100 + i);
+            let sid = format!("{:016x}", 0x22000 + s_idx * 100 + i);
+            let emb = vec_json(1024, (i as f32) * 0.05);
+            let body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"mixB_s{s_idx}_{i}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{},"embedding":{emb}}}"#,
+                1_700_000_001_000_000_000u64 + (i as u64) * 1_000,
+                1_700_000_001_000_000_500u64 + (i as u64) * 1_000,
+            );
+            let (st, resp) = http_request(addr, "POST", "/api/v1/spans", &body);
+            assert!(st == 200 || st == 201 || st == 202, "ingest mixB failed ({st}): {resp}");
+        }
+    }
+
+    // Build two intermediate Mixer Coordinators with coordinator query cache enabled to also verify
+    // deferred unmatched results are never cached on an intermediate coordinator.
+    let mut ring_a = ConsistentHashRing::new(16);
+    ring_a.add_shard(0, vec![format!("http://{a0}")]);
+    ring_a.add_shard(1, vec![format!("http://{a1}")]);
+    let mixer_a = spawn_coordinator_with_config(
+        ring_a,
+        CoordinatorConfig::new("127.0.0.1:0").with_query_cache(true),
+    )
+    .unwrap();
+
+    let mut ring_b = ConsistentHashRing::new(16);
+    ring_b.add_shard(0, vec![format!("http://{a2}")]);
+    ring_b.add_shard(1, vec![format!("http://{a3}")]);
+    let mixer_b = spawn_coordinator_with_config(
+        ring_b,
+        CoordinatorConfig::new("127.0.0.1:0").with_query_cache(true),
+    )
+    .unwrap();
+
+    // Root Coordinator pointing at the two Mixer Coordinators.
+    let mut ring_root = ConsistentHashRing::new(16);
+    ring_root.add_shard(0, vec![format!("http://{}", mixer_a.addr)]);
+    ring_root.add_shard(1, vec![format!("http://{}", mixer_b.addr)]);
+    let root = spawn_coordinator_with_config(ring_root, CoordinatorConfig::new("127.0.0.1:0"))
+        .unwrap();
+    let root_addr = root.addr.to_string();
+    let mixer_a_addr = mixer_a.addr.to_string();
+
+    let q1024 = vec_json(1024, 0.0);
+    let q768 = vec_json(768, 0.0);
+    let q512 = vec_json(512, 0.0);
+    let sql_1024 = format!(
+        "SELECT name FROM spans ORDER BY cosineDistance(embedding, {q1024}) ASC LIMIT 6"
+    );
+    let sql_768 = format!(
+        "SELECT name FROM spans ORDER BY cosineDistance(embedding, {q768}) ASC LIMIT 6"
+    );
+    let sql_512 = format!(
+        "SELECT name FROM spans ORDER BY cosineDistance(embedding, {q512}) ASC LIMIT 6"
+    );
+
+    // 1. 1024D search via Root returns 6 rows from mixer B (twice, exercising mixer B's cache).
+    for attempt in 1..=2 {
+        let doc = run_sql_ok(&root_addr, &sql_1024);
+        let rows = extract_rows(&doc, &sql_1024);
+        assert_eq!(rows.len(), 6, "attempt {attempt}: 1024D hierarchical search must return 6 rows");
+        assert!(
+            rows.iter()
+                .all(|r| r[0].as_str().unwrap_or("").starts_with("mixB_")),
+            "attempt {attempt}: 1024D rows must come from mixer B: {rows:?}"
+        );
+    }
+
+    // 2. 768D search via Root returns 6 rows from mixer A.
+    let doc_768 = run_sql_ok(&root_addr, &sql_768);
+    let rows_768 = extract_rows(&doc_768, &sql_768);
+    assert_eq!(rows_768.len(), 6, "768D hierarchical search must return 6 rows");
+    assert!(
+        rows_768
+            .iter()
+            .all(|r| r[0].as_str().unwrap_or("").starts_with("mixA_")),
+        "768D rows must come from mixer A: {rows_768:?}"
+    );
+
+    // 3. 512D search via Root returns HTTP 400 naming 512, 768, and 1024 (twice).
+    for attempt in 1..=2 {
+        let (st, resp) = run_sql_status(&root_addr, &sql_512);
+        assert_eq!(
+            st, 400,
+            "attempt {attempt}: 512D hierarchical search must return 400, got ({st}): {resp}"
+        );
+        assert!(
+            resp.contains("512") && resp.contains("768") && resp.contains("1024"),
+            "attempt {attempt}: 512D hierarchical error must name 512, 768, and 1024: {resp}"
+        );
+    }
+
+    // 4. Direct JSON 1024D query on mixer A must still return HTTP 400 (deferred TDBR empty
+    //    answer from step 1 must NOT have poisoned mixer A's coordinator query cache).
+    let (st_ma, resp_ma) = run_sql_status(&mixer_a_addr, &sql_1024);
+    assert_eq!(
+        st_ma, 400,
+        "direct JSON 1024D query on 768D mixer A must return 400, got ({st_ma}): {resp_ma}"
+    );
+    assert!(
+        resp_ma.contains("1024") && resp_ma.contains("768"),
+        "direct JSON 1024D error on mixer A must name 1024 and 768: {resp_ma}"
+    );
+}
