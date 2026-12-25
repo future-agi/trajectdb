@@ -2013,7 +2013,7 @@ pub(crate) struct DbInner {
     pub flush_errors_total: AtomicU64,
     pub s3_errors_total: AtomicU64,
     pub scrub_corrupted_objects: AtomicU64,
-    pub query_cache: Mutex<HashMap<String, (u64, QueryResult, bool)>>,
+    pub query_cache: Mutex<HashMap<String, ShardQueryCacheEntry>>,
     pub query_log: Mutex<VecDeque<QueryLogEntry>>,
     pub active_txs: HashMap<String, TransactionState>,
     /// Sessions whose transaction expired after TTL and was rolled back; every subsequent
@@ -5271,6 +5271,8 @@ pub fn parse_spans_clear_modes_json(val: &JsonValue) -> Option<BTreeMap<String, 
     }
     Some(out)
 }
+
+pub(crate) type ShardQueryCacheEntry = (u64, QueryResult, bool, Option<crate::query::executor::VectorWidthReport>);
 
 impl TrajectDb {
     /// Open or create a TrajectDB instance at `config.data_dir` with full WAL crash recovery
@@ -35772,6 +35774,9 @@ impl TrajectDb {
                 // A replicated apply (a Multi-Raft entry, or a migration statement under
                 // `ReplicatedApplyGuard`) neither reads nor fills it: some SELECT semantics, such
                 // as span-named map subscripts on custom tables, differ there.
+                // Outermost `query_inner_full` consumes the thread-local width report scope once so
+                // nested statements (`EXECUTE`, view creation/refresh, `COPY TO`) never inherit it.
+                let taken_width_report = crate::query::executor::take_width_report();
                 let is_cacheable_select = use_query_cache
                     && eff_branch.is_none()
                     && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
@@ -35800,7 +35805,12 @@ impl TrajectDb {
                         (false, crate::query::lexer::SqlDialect::Standard) => "std",
                     };
                     let level_tag = crate::cluster::apply_level::current_apply_level();
-                    Some(format!("{role_tag}\0{db_tag}\0{actor_tag}\0{dialect_tag}\0{level_tag}\0{trimmed}"))
+                    let width_report_tag = if taken_width_report.is_some() {
+                        "wr1"
+                    } else {
+                        "wr0"
+                    };
+                    Some(format!("{role_tag}\0{db_tag}\0{actor_tag}\0{dialect_tag}\0{level_tag}\0{width_report_tag}\0{trimmed}"))
                 } else {
                     None
                 };
@@ -35818,11 +35828,16 @@ impl TrajectDb {
                             ))
                         && db.data_generation.load(Ordering::SeqCst) == gen_now
                         && let Ok(cache) = db.query_cache.lock()
-                        && let Some((cached_gen, cached_res, cached_named_enc)) = cache.get(ck)
+                        && let Some((cached_gen, cached_res, cached_named_enc, cached_width_report)) = cache.get(ck)
                         && *cached_gen == gen_now
                     {
                         if *cached_named_enc {
                             crate::storage::custom_tables::mark_named_encrypted_col_read();
+                        }
+                        if let (Some(target), Some(cached_rep)) = (&taken_width_report, cached_width_report)
+                            && let Ok(mut guard) = target.lock()
+                        {
+                            *guard = cached_rep.clone();
                         }
                         db.query_cache_hits.fetch_add(1, Ordering::Relaxed);
                         let mut out = cached_res.clone();
@@ -35896,6 +35911,26 @@ impl TrajectDb {
                 }
                 if let Some(flag) = lww_scan_used {
                     qctx = qctx.with_lww_scan_used(flag);
+                }
+                let can_report_vector_widths = (matches!(
+                    &stmt,
+                    crate::query::ast::Statement::Select(_)
+                        | crate::query::ast::Statement::SetOp { .. }
+                ) || matches!(
+                    &stmt,
+                    crate::query::ast::Statement::ExplainAnalyze(inner)
+                        if matches!(
+                            inner.as_ref(),
+                            crate::query::ast::Statement::Select(_)
+                                | crate::query::ast::Statement::SetOp { .. }
+                        )
+                )) && !in_replicated_apply()
+                    && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+                    && !crate::cluster::apply_level::in_scoped_apply_level();
+                if can_report_vector_widths
+                    && let Some(report) = taken_width_report
+                {
+                    qctx.vector_width_report = Some(report);
                 }
                 // Derive query_log text strictly from the parsed AST (including through EXPLAIN / EXPLAIN ANALYZE
                 // wrappers!) for credential-bearing statements so NO lexer syntax can leak secrets into `query_log`.
@@ -35977,8 +36012,16 @@ impl TrajectDb {
                     )));
                 }
 
+                let cached_width_report = qctx
+                    .vector_width_report
+                    .as_ref()
+                    .and_then(|r| r.lock().ok().filter(|g| g.has_query()).map(|g| g.clone()));
+                let skip_cache_for_width_report = cached_width_report
+                    .as_ref()
+                    .is_some_and(|r| !r.is_clean_match());
                 if let Ok(db) = self.inner.read() {
                     if let Some(ck) = cache_key
+                        && !skip_cache_for_width_report
                         && cache_cap > 0
                         && self.span_memtable.in_flight_inserts() == 0
                         && db.data_generation.load(Ordering::SeqCst) == gen_now
@@ -35987,7 +36030,10 @@ impl TrajectDb {
                         if cache.len() >= cache_cap {
                             cache.clear();
                         }
-                        cache.insert(ck, (gen_now, res.clone(), saw_named_encrypted_col));
+                        cache.insert(
+                            ck,
+                            (gen_now, res.clone(), saw_named_encrypted_col, cached_width_report),
+                        );
                     }
                     if let Ok(mut log) = db.query_log.lock() {
                         if log.len() >= 256 {

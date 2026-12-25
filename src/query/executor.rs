@@ -63,6 +63,13 @@ mod vector_topk;
 mod similarity;
 pub(crate) use similarity::partial_scope_active as similar_to_partial_scope_active;
 pub use similarity::SimilarToPartialScope;
+pub use vector_topk::{
+    MAX_REPORTED_VECTOR_WIDTHS, VECTOR_WIDTH_REPORT_HEADER, VectorWidthReport, WidthReportScope,
+    parse_vector_width_report_header,
+};
+pub(crate) use vector_topk::{
+    check_or_report_vector_widths, format_vector_width_mismatch_msg, take_width_report,
+};
 #[cfg(test)]
 pub(crate) use similarity::note_partial_skip_for_test as note_similar_to_partial_skip_for_test;
 mod rank_fusion;
@@ -347,6 +354,8 @@ pub struct QueryExecutionContext {
     pub live_view_cache: Arc<std::sync::Mutex<HashMap<String, Arc<QueryResult>>>>,
     /// Per-query execution statistics shared by every clone of this context (`TRA-84`, `TRA-8`).
     pub exec_stats: Arc<QueryExecStats>,
+    /// Shared collector for shard vector query width observations when serving a coordinator `TDBR` read.
+    pub vector_width_report: Option<Arc<std::sync::Mutex<VectorWidthReport>>>,
 }
 
 /// Per-query execution statistics, shared by every clone of one [`QueryExecutionContext`] so a
@@ -494,6 +503,7 @@ impl QueryExecutionContext {
             lww_scan_used: None,
             live_view_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             exec_stats: Arc::new(QueryExecStats::default()),
+            vector_width_report: None,
         }
     }
 
@@ -132578,6 +132588,16 @@ fn try_execute_cbo_hybrid_search(
                               bm25_out: &mut HashMap<(String, String), f64>|
      -> Result<(Vec<RowMap>, Option<JsonValue>)> {
         if allowed_map.is_empty() {
+            if let Some(ref qvec) = spec.query_vector
+                && !qvec.is_empty()
+            {
+                check_or_report_vector_widths(
+                    qvec.len(),
+                    0,
+                    &std::collections::BTreeSet::new(),
+                    qctx,
+                )?;
+            }
             return Ok((Vec::new(), None));
         }
         let allowed_ids_bytes = allowed_map.len().saturating_mul(64);
@@ -132782,17 +132802,14 @@ fn try_execute_cbo_hybrid_search(
                     }
                 }
             }
-            if visible_matched_w == 0 && !visible_mismatched_dims.is_empty() {
-                let dims_list: Vec<String> = visible_mismatched_dims
-                    .iter()
-                    .map(usize::to_string)
-                    .collect();
+            if let Err(err) = check_or_report_vector_widths(
+                qvec.len(),
+                visible_matched_w,
+                &visible_mismatched_dims,
+                qctx,
+            ) {
                 qctx.release_memory(allowed_ids_bytes);
-                return Err(DbError::InvalidArgument(format!(
-                    "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
-                    qvec.len(),
-                    dims_list.join(", ")
-                )));
+                return Err(err);
             }
             if visible_matched_w > 0 && visible_mismatched_rows > 0 {
                 let total_with_vec = visible_matched_w.saturating_add(visible_mismatched_rows);
@@ -132960,6 +132977,7 @@ fn try_execute_cbo_hybrid_search(
         };
 
     let mut need_prefilter_fallback = !use_index_first;
+    let mut index_first_vec_matched: usize = 0;
     if use_index_first {
         // Exact-scan ONLY segments not listed in `ivf_covered_segs` (`TRA-79`, e.g., post-build
         // flushes, newly compacted/repacked segments, or pre-coverage `.tivf` builds) with a bounded
@@ -133180,6 +133198,7 @@ fn try_execute_cbo_hybrid_search(
 
             let leg_starved = (spec.bm25_query.is_some() && bm25_ver.is_empty())
                 || (spec.query_vector.is_some() && vec_ver.is_empty());
+            index_first_vec_matched = vec_ver.len();
 
             rrf_score_map.clear();
             bm25_score_map.clear();
@@ -133285,6 +133304,17 @@ fn try_execute_cbo_hybrid_search(
             } else {
                 need_prefilter_fallback = true;
             }
+        }
+        if !need_prefilter_fallback
+            && let Some(ref qvec) = spec.query_vector
+            && !qvec.is_empty()
+        {
+            check_or_report_vector_widths(
+                qvec.len(),
+                index_first_vec_matched,
+                &std::collections::BTreeSet::new(),
+                qctx,
+            )?;
         }
     }
 
@@ -148992,6 +149022,62 @@ mod tests {
                 );
             });
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cbo_prefilter_rank_empty_allowed_map_records_vector_width_report() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_cbo_empty_prefilter_width_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = crate::engine::DbConfig::new(&dir);
+        cfg.auto_sketch_embeddings = false;
+        let db = crate::engine::TrajectDb::open(cfg).unwrap();
+
+        let sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "present_span".to_string(),
+            kind: crate::model::span::SpanKind::Llm,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            ..Default::default()
+        };
+        db.ingest_span(sp).unwrap();
+
+        let sql = "SELECT name FROM spans WHERE name = nonexistent_span ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 5";
+        let crate::query::ast::Statement::Select(stmt) =
+            crate::query::parser::parse_query(sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+
+        let report = Arc::new(std::sync::Mutex::new(VectorWidthReport::default()));
+        let mut qctx = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
+        qctx.vector_width_report = Some(Arc::clone(&report));
+        let mut eval_ctx = EvalContext::default();
+        let res = try_execute_cbo_hybrid_search(
+            &db,
+            &stmt,
+            &mut eval_ctx,
+            &[],
+            true,
+            std::time::Instant::now(),
+            &qctx,
+        )
+        .expect("empty prefilter rank with width report must succeed")
+        .expect("query must execute on CBO hybrid route");
+        assert!(res.rows.is_empty());
+        assert_eq!(
+            report.lock().unwrap().format_header_value(),
+            Some("query=8;matched=0;widths=".to_string()),
+            "empty allowed_map early return in run_prefilter_rank must still record query_dim and matched=0"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

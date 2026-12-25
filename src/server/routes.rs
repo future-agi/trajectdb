@@ -8713,6 +8713,7 @@ fn execute_audited_http_query_with_filter(
     let eff_branch = branch
         .map(str::trim)
         .filter(|b| !b.is_empty() && *b != crate::storage::branching::MAIN_BRANCH);
+    let width_report_scope = want_tdbr.then(crate::query::executor::WidthReportScope::enter);
     let (query_res, saw_named_encrypted_col) =
         crate::storage::custom_tables::track_named_encrypted_col_reads(|| {
             crate::query::executor::with_internal_dremel_aggs_allowed(
@@ -8838,11 +8839,15 @@ fn execute_audited_http_query_with_filter(
                 normalize_custom_table_datetime_int_cells(db, sql, active_db, &mut res);
                 HttpResponse::json(200, res.to_json().to_canonical_string())
             };
-            if saw_named_encrypted_col {
+            let mut resp = if saw_named_encrypted_col {
                 resp.with_header("X-TrajectDB-No-Coord-Cache", "1")
             } else {
                 resp
+            };
+            if let Some(hdr) = width_report_scope.as_ref().and_then(|s| s.header_value()) {
+                resp = resp.with_header(crate::query::executor::VECTOR_WIDTH_REPORT_HEADER, hdr);
             }
+            resp
         }
         Err(e) => query_error_response(&e),
     }
