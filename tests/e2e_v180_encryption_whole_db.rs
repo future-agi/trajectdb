@@ -1333,3 +1333,357 @@ fn test_multi_raft_encrypted_streaming_snapshot_replication() {
     );
 }
 
+
+fn craft_oversized_thn3_65536(t0: TraceId, s0: SpanId) -> Vec<u8> {
+    use trajectdb::codec::{lz4, varint};
+    let dim = 65_536usize;
+    let n = 4_100usize;
+    let mut raw = Vec::with_capacity(n * (dim + 36));
+    varint::encode_u64(dim as u64, &mut raw);
+    raw.push(0u8); // DistanceMetric::Cosine
+    varint::encode_u64(0, &mut raw); // max_level = 0
+    raw.push(1u8); // has_entry_point = true
+    varint::encode_u64(0, &mut raw); // entry_point = 0
+    varint::encode_u64(n as u64, &mut raw);
+
+    let mut codes0 = vec![0u8; dim];
+    codes0[..dim / 2].fill(255u8);
+    let codes_other = vec![128u8; dim];
+
+    for i in 0..n {
+        if i == 0 {
+            raw.extend_from_slice(&t0.0);
+            raw.extend_from_slice(&s0.0);
+            raw.extend_from_slice(&0.0f32.to_le_bytes());
+            raw.extend_from_slice(&(1.0f32 / 255.0).to_le_bytes());
+            raw.extend_from_slice(&codes0);
+        } else {
+            let mut tid = [0u8; 16];
+            tid[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let mut sid = [0u8; 8];
+            sid.copy_from_slice(&(i as u64).to_le_bytes());
+            raw.extend_from_slice(&tid);
+            raw.extend_from_slice(&sid);
+            raw.extend_from_slice(&0.0f32.to_le_bytes());
+            raw.extend_from_slice(&(1.0f32 / 255.0).to_le_bytes());
+            raw.extend_from_slice(&codes_other);
+        }
+        varint::encode_u64(1, &mut raw); // 1 layer
+        varint::encode_u64(0, &mut raw); // 0 neighbors
+    }
+    assert!(
+        raw.len() > 256 * 1024 * 1024,
+        "crafted THN3 graph must exceed 256 MiB, got {}",
+        raw.len()
+    );
+    let comp = lz4::compress(&raw);
+    let mut out = Vec::with_capacity(4 + 4 + comp.len() + 1 + 4);
+    out.extend_from_slice(b"THN3");
+    out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&comp);
+    out.push(0u8); // no exact vectors trailer
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+fn craft_broken_lz4_thn3() -> Vec<u8> {
+    let broken_lz4 = [0x7Fu8, 16, 0, 0, 0, 0xAA, 0xBB];
+    let mut out = Vec::with_capacity(4 + 4 + broken_lz4.len() + 1 + 4);
+    out.extend_from_slice(b"THN3");
+    out.extend_from_slice(&(broken_lz4.len() as u32).to_le_bytes());
+    out.extend_from_slice(&broken_lz4);
+    out.push(0u8);
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+#[test]
+fn oversized_old_vector_file_opens() {
+    let tmp = TempDirGuard::new("oversized_old_thn3");
+    let key = derive_key_from_secret("oversized-thn3-master-key");
+    let t0 = TraceId::new_random();
+    let s0 = SpanId::new_random();
+    let thn3_bytes = craft_oversized_thn3_65536(t0, s0);
+
+    let mut q0 = vec![0.0f32; 65_536];
+    q0[..32_768].fill(1.0f32);
+
+    // 1. Encrypted store: writable open AND read-only open must load the >256 MiB legacy THN3 file.
+    let enc_dir = tmp.path().join("enc");
+    {
+        let mut cfg = DbConfig::new(&enc_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("create encrypted store");
+        let sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "seed".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_001_000_000,
+            ..Span::default()
+        };
+        db.ingest_span(sp).unwrap();
+        db.flush().unwrap();
+    }
+    let kr = KeyRing::new(1, key);
+    let sealed = kr
+        .encrypt(b"trajectdb:idx:hnsw", &thn3_bytes)
+        .expect("seal oversized THN3");
+    fs::write(enc_dir.join("indexes").join("vectors_d65536.thnsw"), &sealed).unwrap();
+
+    // Encrypted read-only open
+    {
+        let mut cfg = DbConfig::new(&enc_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.read_only = true;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("encrypted read-only open must load oversized THN3");
+        let hits = db.search_vector_raw(&q0, 5).expect("search 65536-dim");
+        assert!(
+            hits.iter().any(|h| h.trace_id == t0 && h.span_id == s0),
+            "node 0 must be found on encrypted read-only open, got {hits:?}"
+        );
+    }
+
+    // Encrypted writable open
+    {
+        let mut cfg = DbConfig::new(&enc_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("encrypted writable open must load oversized THN3");
+        let hits = db.search_vector_raw(&q0, 5).expect("search 65536-dim");
+        assert!(
+            hits.iter().any(|h| h.trace_id == t0 && h.span_id == s0),
+            "node 0 must be found on encrypted writable open, got {hits:?}"
+        );
+    }
+
+    // 2. Keyless read-only open on plaintext oversized THN3 must also load node 0.
+    let plain_dir = tmp.path().join("plain");
+    {
+        let mut cfg = DbConfig::new(&plain_dir);
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("create plaintext store");
+        let sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "seed_plain".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_001_000_000,
+            ..Span::default()
+        };
+        db.ingest_span(sp).unwrap();
+        db.flush().unwrap();
+    }
+    fs::write(
+        plain_dir.join("indexes").join("vectors_d65536.thnsw"),
+        &thn3_bytes,
+    )
+    .unwrap();
+    {
+        let mut cfg = DbConfig::new(&plain_dir);
+        cfg.read_only = true;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("keyless read-only open must load oversized THN3");
+        let hits = db.search_vector_raw(&q0, 5).expect("search 65536-dim");
+        assert!(
+            hits.iter().any(|h| h.trace_id == t0 && h.span_id == s0),
+            "node 0 must be found on keyless read-only open, got {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn encrypted_open_rebuilds_undecodable_vector_index() {
+    use trajectdb::storage::vector::HnswIndex;
+
+    let tmp = TempDirGuard::new("enc_rebuild_undecodable_thnsw");
+    let key = derive_key_from_secret("rebuild-undecodable-master-key");
+    let base_dir = tmp.path().join("base");
+    let t_primary = TraceId::new_random();
+    let s_primary = SpanId::new_random();
+    let t_part = TraceId::new_random();
+    let s_part = SpanId::new_random();
+    let emb_primary = vec![0.25f32; 128];
+    let emb_part = vec![0.8f32, 0.6f32, 0.0f32];
+
+    {
+        let mut cfg = DbConfig::new(&base_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("open base encrypted db");
+        let sp_primary = Span {
+            trace_id: t_primary,
+            span_id: s_primary,
+            name: "primary_vec_span".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_001_000_000,
+            embedding: Some(emb_primary.clone()),
+            ..Span::default()
+        };
+        let sp_part = Span {
+            trace_id: t_part,
+            span_id: s_part,
+            name: "part_vec_span".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_002_000_000,
+            end_ns: 1_700_000_000_003_000_000,
+            embedding: Some(emb_part.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp_primary, sp_part]).unwrap();
+        db.flush().unwrap();
+    }
+
+    let kr = KeyRing::new(1, key);
+    let sealed_broken = kr
+        .encrypt(b"trajectdb:idx:hnsw", &craft_broken_lz4_thn3())
+        .expect("seal broken THN3");
+
+    // Case 1: Sealed broken LZ4 in primary `vectors.thnsw`.
+    let primary_broken_dir = tmp.path().join("primary_broken");
+    copy_dir_recursive(&base_dir, &primary_broken_dir);
+    fs::write(
+        primary_broken_dir.join("indexes").join("vectors.thnsw"),
+        &sealed_broken,
+    )
+    .unwrap();
+
+    // 1a. Read-only open MUST refuse.
+    {
+        let mut cfg = DbConfig::new(&primary_broken_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.read_only = true;
+        cfg.async_secondary_indexing = false;
+        assert!(
+            TrajectDb::open(cfg).is_err(),
+            "read-only encrypted open must refuse undecodable vectors.thnsw"
+        );
+    }
+
+    // 1b. Flipped bit in another vector file (`vectors_d3.thnsw`) MUST refuse even when
+    // `vectors.thnsw` would otherwise trigger a rebuild!
+    {
+        let tampered_part_dir = tmp.path().join("tampered_part_alongside_broken_primary");
+        copy_dir_recursive(&primary_broken_dir, &tampered_part_dir);
+        let part_path = tampered_part_dir.join("indexes").join("vectors_d3.thnsw");
+        let mut bytes = fs::read(&part_path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x01;
+        fs::write(&part_path, &bytes).unwrap();
+
+        let mut cfg = DbConfig::new(&tampered_part_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.async_secondary_indexing = false;
+        assert!(
+            TrajectDb::open(cfg).is_err(),
+            "tampered partition file must fail AEAD authentication before rebuild"
+        );
+    }
+
+    // 1c. Writable open rebuilds cleanly, finds both spans, and persists decodable files BEFORE flush.
+    {
+        let mut cfg = DbConfig::new(&primary_broken_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("writable encrypted open must rebuild broken vectors.thnsw");
+        let hits_p = db.search_vector_raw(&emb_primary, 5).unwrap();
+        assert!(
+            hits_p.iter().any(|h| h.trace_id == t_primary && h.span_id == s_primary),
+            "primary span must be found after rebuild, got {hits_p:?}"
+        );
+        let hits_3 = db.search_vector_raw(&emb_part, 5).unwrap();
+        assert!(
+            hits_3.iter().any(|h| h.trace_id == t_part && h.span_id == s_part),
+            "partition span must be found after rebuild, got {hits_3:?}"
+        );
+
+        // Before calling flush(), on-disk vectors.thnsw must already decrypt and decode!
+        let disk_raw = fs::read(primary_broken_dir.join("indexes").join("vectors.thnsw")).unwrap();
+        assert!(is_aead_envelope(&disk_raw));
+        let plain = kr.decrypt(b"trajectdb:idx:hnsw", &disk_raw).unwrap();
+        let decoded = HnswIndex::from_bytes(&plain)
+            .expect("rebuilt vectors.thnsw on disk must decode before any flush");
+        assert!(!decoded.is_empty());
+    }
+
+    // Case 2: Sealed broken LZ4 in partition `vectors_d3.thnsw`.
+    let part_broken_dir = tmp.path().join("part_broken");
+    copy_dir_recursive(&base_dir, &part_broken_dir);
+    fs::write(
+        part_broken_dir.join("indexes").join("vectors_d3.thnsw"),
+        &sealed_broken,
+    )
+    .unwrap();
+
+    // 2a. Read-only open MUST refuse.
+    {
+        let mut cfg = DbConfig::new(&part_broken_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.read_only = true;
+        cfg.async_secondary_indexing = false;
+        assert!(
+            TrajectDb::open(cfg).is_err(),
+            "read-only encrypted open must refuse undecodable vectors_d3.thnsw"
+        );
+    }
+
+    // 2b. Writable open rebuilds cleanly, finds the 3-dim span, and persists decodable partition BEFORE flush.
+    {
+        let mut cfg = DbConfig::new(&part_broken_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("writable encrypted open must rebuild broken vectors_d3.thnsw");
+        let hits_3 = db.search_vector_raw(&emb_part, 5).unwrap();
+        assert!(
+            hits_3.iter().any(|h| h.trace_id == t_part && h.span_id == s_part),
+            "partition span must be found after rebuild, got {hits_3:?}"
+        );
+        let disk_raw = fs::read(part_broken_dir.join("indexes").join("vectors_d3.thnsw")).unwrap();
+        assert!(is_aead_envelope(&disk_raw));
+        let plain = kr.decrypt(b"trajectdb:idx:hnsw", &disk_raw).unwrap();
+        let decoded = HnswIndex::from_bytes(&plain)
+            .expect("rebuilt vectors_d3.thnsw on disk must decode before any flush");
+        assert_eq!(decoded.len(), 1);
+    }
+
+    // 2c. Two partitions: `vectors_d3.thnsw` has sealed broken LZ4 (inner error) while
+    // `vectors_d4.thnsw` has a flipped bit (outer AEAD auth failure). The partition loader must
+    // NOT stop at the first inner error and MUST refuse open on the tampered second partition.
+    {
+        let two_part_dir = tmp.path().join("two_parts_broken_and_tampered");
+        copy_dir_recursive(&part_broken_dir, &two_part_dir);
+        // Re-write broken sealed LZ4 into vectors_d3.thnsw and a tampered sealed file into vectors_d4.thnsw.
+        fs::write(
+            two_part_dir.join("indexes").join("vectors_d3.thnsw"),
+            &sealed_broken,
+        )
+        .unwrap();
+        let mut tampered_d4 = sealed_broken.clone();
+        let mid = tampered_d4.len() / 2;
+        tampered_d4[mid] ^= 0x01;
+        fs::write(
+            two_part_dir.join("indexes").join("vectors_d4.thnsw"),
+            &tampered_d4,
+        )
+        .unwrap();
+
+        let mut cfg = DbConfig::new(&two_part_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.async_secondary_indexing = false;
+        assert!(
+            TrajectDb::open(cfg).is_err(),
+            "tampered second partition must fail AEAD authentication even after an earlier inner decode error"
+        );
+    }
+}

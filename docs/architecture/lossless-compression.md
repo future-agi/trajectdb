@@ -102,11 +102,12 @@ Vector databases typically force a lossy tradeoff (PQ / SQ8 / binary quantizatio
 
 `encode_f32_tensor_lossless(vals, profile)` automatically benchmarks `{Raw, Rle, ByteStreamSplit+Lz4Hc, ByteStreamSplit+LzRans, BitShuffle+Lz4Hc, BitShuffle+LzRans, Chimp128F32}` (and `{Raw, ByteStreamSplit+LzRans, Chimp128F64}` for `f64`) and writes the strictly smallest **`TV01`** frame with count and CRC32C validation.
 
-### `.thnsw` v3 (`THN3`) Exact Lossless Vector Persistence
+### `.thnsw` v3/v4 (`THN3` / `THN4`) Exact Lossless Vector Persistence
 
-TrajectDB's `HnswIndex` (`src/storage/vector.rs`) stores full-precision `f32` vectors losslessly alongside 1-bit RaBitQ + SQ8 search codes and persists them in **`.thnsw` v3 (`THN3`)** via an optional **`TV01` exact-vector trailer** (length + outer CRC32C + inner `TV01` CRC32C):
+TrajectDB's `HnswIndex` (`src/storage/vector.rs`) stores full-precision `f32` vectors losslessly alongside 1-bit RaBitQ + SQ8 search codes and persists them in **`.thnsw` v3 (`THN3`)** up to 256 MiB raw graph size (via an optional **`TV01` exact-vector trailer** with outer CRC32C + inner `TV01` CRC32C) and switches automatically to framed **`.thnsw` v4 (`THN4`)** above 256 MiB raw:
 
-- **100% Backwards-Compatible:** Legacy `THNS` v1/v2 index files load cleanly with `exact_vectors` empty.
+- **Bounded Framed `THN4` Above 256 MiB:** Splits the HNSW graph into whole-node LZ4 frames of at most 64 MiB raw each and stores full-precision vectors in whole-vector raw `TV01` frames of at most 16 Mi `f32` elements each, streamed with incremental CRC32C (`crc32c_append`) so large indexes save and reload cleanly without hitting the 256 MiB single-block LZ4 limit.
+- **100% Backwards-Compatible:** Legacy `THNS` v1/v2 and single-block `THN3` index files (including oversized legacy blocks up to 4 GiB raw) load cleanly; `THNS` files load with `exact_vectors` empty.
 - **Exact Retrieval & Telemetry:** `get_exact_vector(node_id)` / `get_exact_vector_for_span(...)` recover bit-exact `f32` embeddings (including `-0.0` sign bits) across restarts, while `vector_raw_bytes` and `vector_compressed_bytes` are reported live via `GET /api/v1/stats`.
 
 ---

@@ -16,7 +16,7 @@ These identifiers describe the logical payload. Encryption or a container format
 | `.tsst` | TSST | [Evaluation store](https://github.com/future-agi/trajectdb/blob/main/src/storage/eval_lsm.rs), sorted score data | No |
 | `.tidx` | TIX1, TIX2, TIXE | [Full-text indexes](https://github.com/future-agi/trajectdb/blob/main/src/storage/fst_index.rs) | Use `rebuild-fst` for supported indexes |
 | `.ctidx` | CTIX, CTIE | [Custom text index](https://github.com/future-agi/trajectdb/blob/main/src/storage/ct_text_index.rs) | Use maintenance tools |
-| `.thnsw` | THNS | [Vector graph](https://github.com/future-agi/trajectdb/blob/main/src/storage/vector.rs) | No |
+| `.thnsw` | THNS, THN3, THN4 | [Vector graph](https://github.com/future-agi/trajectdb/blob/main/src/storage/vector.rs) | No |
 | `.tivf` | TIV1, TIV2 | [Vector partitions](https://github.com/future-agi/trajectdb/blob/main/src/storage/ivf_vector.rs) | No |
 | Remote `.tpak` and companion index | TPAK, MTIX | [Content-addressed chunks](https://github.com/future-agi/trajectdb/blob/main/src/storage/merkle_dag.rs) | No |
 | `.ttape` | TTAP | [Cold archive](https://github.com/future-agi/trajectdb/blob/main/src/storage/tiering.rs) | Preserve the tape and erasure ledger |

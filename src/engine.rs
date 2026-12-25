@@ -6156,14 +6156,44 @@ impl TrajectDb {
             FullTextIndex::new()
         };
 
+        let can_rebuild_vector = !read_only && !config.object_store_primary;
+        let mut vector_file_unreadable = false;
         let thnsw_path = idx_dir.join("vectors.thnsw");
         let mut vector = if thnsw_path.exists() {
-            match load_secondary_vector_index(&thnsw_path, active_master_kr) {
-                Ok(v) if v.dim() != config.vector_dim && !read_only && !config.object_store_primary => {
-                    need_full_rebuild = true;
-                    HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+            match load_secondary_vector_index_checked(&thnsw_path, active_master_kr) {
+                Ok(Ok(v)) => {
+                    if v.dim() != config.vector_dim && can_rebuild_vector {
+                        need_full_rebuild = true;
+                        HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                    } else if v.is_oversized_v3()
+                        && active_master_kr.is_none()
+                        && can_rebuild_vector
+                    {
+                        // Keyless writable open: rebuild once so the oversized legacy file is
+                        // rewritten in framed THN4 with exact vectors persisted.
+                        need_full_rebuild = true;
+                        vector_file_unreadable = true;
+                        HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                    } else {
+                        v
+                    }
                 }
-                Ok(v) => v,
+                Ok(Err(err)) => {
+                    if can_rebuild_vector {
+                        eprintln!(
+                            "[trajectdb] rebuilding secondary vector index {}: {err}",
+                            thnsw_path.display()
+                        );
+                        need_full_rebuild = true;
+                        vector_file_unreadable = true;
+                        HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                    } else if active_master_kr.is_some() {
+                        return Err(err);
+                    } else {
+                        need_full_rebuild = true;
+                        HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                    }
+                }
                 Err(err) => {
                     let is_env = fs::read(&thnsw_path)
                         .ok()
@@ -6192,21 +6222,48 @@ impl TrajectDb {
         let mut vector_partitions: BTreeMap<usize, HnswIndex> = BTreeMap::new();
         let mut vector_partition_dims: HashMap<(TraceId, SpanId), usize> = HashMap::new();
         let mut skipped_explicit_dims: HashSet<usize> = HashSet::new();
-        if !need_full_rebuild && !config.disable_inmem_secondary_indexes && idx_dir.exists() {
-            match load_secondary_vector_partitions(
+        let mut had_partition_files = false;
+        if idx_dir.exists() {
+            let decode_partitions = !need_full_rebuild && !config.disable_inmem_secondary_indexes;
+            match load_secondary_vector_partitions_checked(
                 &idx_dir,
                 config.vector_dim,
                 config.compression_profile,
                 active_master_kr,
+                decode_partitions,
             ) {
-                Ok((parts, dims)) => {
-                    vector_partitions = parts;
-                    vector_partition_dims = dims;
-                    skipped_explicit_dims =
-                        load_skipped_explicit_dims(&idx_dir, active_master_kr);
+                Ok(loaded) => {
+                    had_partition_files = loaded.had_partition_files;
+                    if let Some((bad_path, err)) = loaded.first_decode_err {
+                        if can_rebuild_vector {
+                            eprintln!(
+                                "[trajectdb] rebuilding secondary vector partition {}: {err}",
+                                bad_path.display()
+                            );
+                            need_full_rebuild = true;
+                            vector_file_unreadable = true;
+                        } else if active_master_kr.is_some() {
+                            return Err(err);
+                        } else {
+                            need_full_rebuild = true;
+                        }
+                    } else if loaded.had_oversized_v3
+                        && active_master_kr.is_none()
+                        && can_rebuild_vector
+                    {
+                        need_full_rebuild = true;
+                        vector_file_unreadable = true;
+                    } else if decode_partitions {
+                        vector_partitions = loaded.parts;
+                        vector_partition_dims = loaded.dims;
+                        skipped_explicit_dims =
+                            load_skipped_explicit_dims(&idx_dir, active_master_kr);
+                    }
                 }
                 Err(err) => {
-                    if active_master_kr.is_some() {
+                    if active_master_kr.is_some()
+                        || matches!(&err, DbError::Corruption(m) if m.contains("AEAD-encrypted"))
+                    {
                         return Err(err);
                     }
                     need_full_rebuild = true;
@@ -6272,6 +6329,9 @@ impl TrajectDb {
         // - If persisted indexes loaded cleanly and watermark.lsn exists, ONLY index segments with
         //   `max_lsn > watermark_lsn` (O(delta) startup, never re-reads historical segments!)
         // - Skipped in stateless `object_store_primary` boot so compute pods NEVER download petabytes!
+        let had_explicit_vectors = had_partition_files
+            || !vector_partitions.is_empty()
+            || vector.len() > MAX_AUTO_SKETCH_HNSW_NODES;
         let mut need_index_rebuild = need_full_rebuild;
         if !config.object_store_primary && !read_only {
             let seg_total_rows = columnar.total_rows();
@@ -6298,7 +6358,11 @@ impl TrajectDb {
                     }
                     if !fulltext.ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS) {
                         fulltext_complete = false;
-                        if vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES {
+                        if secondary_rebuild_may_stop_early(
+                            vector.len(),
+                            vector_file_unreadable,
+                            had_explicit_vectors,
+                        ) {
                             break;
                         }
                     }
@@ -7909,6 +7973,9 @@ impl TrajectDb {
         }
         let span_memtable = retained_memtable;
         if gdpr_replayed && !config.object_store_primary {
+            let purge_had_explicit_vectors = had_explicit_vectors
+                || !vector_partitions.is_empty()
+                || vector.len() > MAX_AUTO_SKETCH_HNSW_NODES;
             // Rebuild in-memory secondary indexes so spans purged during WAL replay cannot leak
             // through BM25 or HNSW index hits.
             fulltext = FullTextIndex::new();
@@ -7923,7 +7990,11 @@ impl TrajectDb {
             for seg in columnar.segments.iter().rev() {
                 if !fulltext.ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS) {
                     fulltext_complete = false;
-                    if vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES {
+                    if secondary_rebuild_may_stop_early(
+                        vector.len(),
+                        vector_file_unreadable,
+                        purge_had_explicit_vectors,
+                    ) {
                         break;
                     }
                 }
@@ -9644,6 +9715,37 @@ impl TrajectDb {
                 Err(e) => {
                     eprintln!(
                         "[trajectdb] could not rebuild secondary vector indexes on open: {e}"
+                    );
+                }
+            }
+        }
+        if vector_file_unreadable
+            && !is_stateless
+            && !read_only
+            && let Ok(db) = opened.inner.read()
+            && !db.config.object_store_primary
+            && let Ok(mut idx) = db.indexes.write()
+        {
+            let idx_dir = db.config.data_dir.join("indexes");
+            let kr = db.config.resolved_key_ring();
+            let wm_lsn = db.columnar.flushed_lsn;
+            let has_unflushed_wal = db.span_memtable.total_len() > 0;
+            match persist_secondary_indexes(
+                &mut idx,
+                &idx_dir,
+                &db.config.data_dir,
+                kr.as_ref(),
+                wm_lsn,
+            ) {
+                Ok(()) => {
+                    if has_unflushed_wal {
+                        idx.dirty = true;
+                    }
+                }
+                Err(e) => {
+                    idx.dirty = true;
+                    eprintln!(
+                        "[trajectdb] could not save rebuilt secondary indexes on open: {e}"
                     );
                 }
             }
@@ -42201,33 +42303,13 @@ fn flush_local_data(
         let kr = db.config.resolved_key_ring();
         let wm_lsn = db.columnar.flushed_lsn.max(target_lsn);
         if include_secondary_indexes && idx.dirty {
-            save_secondary_fulltext_index(
-                &idx.fulltext,
-                &idx_dir.join("fulltext.tidx"),
+            persist_secondary_indexes(
+                &mut idx,
+                &idx_dir,
+                &db.config.data_dir,
                 kr.as_ref(),
+                wm_lsn,
             )?;
-            save_secondary_vector_index(&idx.vector, &idx_dir.join("vectors.thnsw"), kr.as_ref())?;
-            save_secondary_vector_partitions(&idx.vector_partitions, &idx_dir, kr.as_ref())?;
-            save_skipped_explicit_dims(&idx_dir, &idx.skipped_explicit_dims, kr.as_ref())?;
-            if idx.sketches_current {
-                // Best effort: a missing or stale stamp only makes the next open rebuild the index.
-                let _ = write_sketch_input_stamp(
-                    &idx_dir.join("vectors.thnsw"),
-                    &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
-                );
-            }
-            if idx.multimodal_synth_ids_current {
-                let _ = write_multimodal_synth_id_stamp(
-                    &idx_dir.join("fulltext.tidx"),
-                    &idx_dir.join("vectors.thnsw"),
-                    &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
-                );
-            }
-            let wm_final = idx_dir.join("watermark.lsn");
-            write_watermark_atomic(&wm_final, &format!("{wm_lsn}\n"))?;
-            let _ = fs::remove_file(osp_secondary_exclusions_path(&db.config.data_dir));
-            idx.dirty = false;
-            idx.has_unpersisted_erasure = false;
         } else {
             if !idx.skipped_explicit_dims.is_empty() {
                 save_skipped_explicit_dims(&idx_dir, &idx.skipped_explicit_dims, kr.as_ref())?;
@@ -42726,28 +42808,115 @@ fn save_secondary_vector_index(
     Ok(())
 }
 
-fn load_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<HnswIndex> {
+fn secondary_rebuild_may_stop_early(
+    vector_len: usize,
+    vector_file_unreadable: bool,
+    had_explicit_vectors: bool,
+) -> bool {
+    !vector_file_unreadable
+        && !had_explicit_vectors
+        && vector_len >= MAX_AUTO_SKETCH_HNSW_NODES
+}
+
+fn persist_secondary_indexes(
+    idx: &mut SecondaryIndexes,
+    idx_dir: &Path,
+    data_dir: &Path,
+    key_ring: Option<&KeyRing>,
+    wm_lsn: u64,
+) -> Result<()> {
+    save_secondary_fulltext_index(
+        &idx.fulltext,
+        &idx_dir.join("fulltext.tidx"),
+        key_ring,
+    )?;
+    save_secondary_vector_index(&idx.vector, &idx_dir.join("vectors.thnsw"), key_ring)?;
+    save_secondary_vector_partitions(&idx.vector_partitions, idx_dir, key_ring)?;
+    save_skipped_explicit_dims(idx_dir, &idx.skipped_explicit_dims, key_ring)?;
+    if idx.sketches_current {
+        // Best effort: a missing or stale stamp only makes the next open rebuild the index.
+        let _ = write_sketch_input_stamp(
+            &idx_dir.join("vectors.thnsw"),
+            &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
+        );
+    }
+    if idx.multimodal_synth_ids_current {
+        let _ = write_multimodal_synth_id_stamp(
+            &idx_dir.join("fulltext.tidx"),
+            &idx_dir.join("vectors.thnsw"),
+            &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+        );
+    }
+    let wm_final = idx_dir.join("watermark.lsn");
+    write_watermark_atomic(&wm_final, &format!("{wm_lsn}\n"))?;
+    let _ = fs::remove_file(osp_secondary_exclusions_path(data_dir));
+    idx.dirty = false;
+    idx.has_unpersisted_erasure = false;
+    Ok(())
+}
+
+fn authenticate_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<()> {
+    let active_kr = key_ring.filter(|kr| kr.has_master_key());
+    if active_kr.is_none() {
+        let mut hdr = [0u8; 4];
+        let mut f = fs::File::open(path)?;
+        let n = std::io::Read::read(&mut f, &mut hdr)?;
+        if n == 4 && crate::crypto::aead::is_aead_envelope(&hdr) {
+            return Err(DbError::Corruption(format!(
+                "{} is AEAD-encrypted but no KMS KeyRing is configured",
+                path.display()
+            )));
+        }
+        return Ok(());
+    }
+    let raw = fs::read(path)?;
+    let kr = active_kr.unwrap();
+    if crate::crypto::aead::is_aead_envelope(&raw) {
+        let mut plain = kr.decrypt(SECONDARY_HNSW_AAD, &raw)?;
+        crate::crypto::aead::zeroize_bytes(&mut plain);
+        Ok(())
+    } else {
+        Err(DbError::Corruption(format!(
+            "plaintext or tampered {} rejected while KMS KeyRing is configured",
+            path.display()
+        )))
+    }
+}
+
+/// Load a persisted `.thnsw` vector index, separating transport/authentication failures
+/// (outer `Err`: I/O error, missing key on an AEAD envelope, plaintext while a key is
+/// configured, or failed AEAD decryption/authentication) from graph decode failures
+/// (inner `Ok(Err(_))`).
+fn load_secondary_vector_index_checked(
+    path: &Path,
+    key_ring: Option<&KeyRing>,
+) -> Result<Result<HnswIndex>> {
     let raw = fs::read(path)?;
     let is_env = crate::crypto::aead::is_aead_envelope(&raw);
     let active_kr = key_ring.filter(|kr| kr.has_master_key());
     if is_env {
         let kr = active_kr.ok_or_else(|| {
-            DbError::Corruption(
-                "indexes/vectors.thnsw is AEAD-encrypted but no KMS KeyRing is configured".into(),
-            )
+            DbError::Corruption(format!(
+                "{} is AEAD-encrypted but no KMS KeyRing is configured",
+                path.display()
+            ))
         })?;
         let mut plain = kr.decrypt(SECONDARY_HNSW_AAD, &raw)?;
         let res = HnswIndex::from_bytes(&plain);
         crate::crypto::aead::zeroize_bytes(&mut plain);
-        res
+        Ok(res)
     } else if active_kr.is_some() {
-        Err(DbError::Corruption(
-            "plaintext or tampered indexes/vectors.thnsw rejected while KMS KeyRing is configured"
-                .into(),
-        ))
+        Err(DbError::Corruption(format!(
+            "plaintext or tampered {} rejected while KMS KeyRing is configured",
+            path.display()
+        )))
     } else {
-        HnswIndex::from_bytes(&raw)
+        Ok(HnswIndex::from_bytes(&raw))
     }
+}
+
+fn load_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<HnswIndex> {
+    load_secondary_vector_index_checked(path, key_ring)?
 }
 
 fn vector_partition_filename(dim: usize) -> String {
@@ -42861,38 +43030,72 @@ fn prune_stale_vector_partition_files(
     }
 }
 
-type LoadedVectorPartitions = (BTreeMap<usize, HnswIndex>, HashMap<(TraceId, SpanId), usize>);
+struct LoadedVectorPartitionsChecked {
+    parts: BTreeMap<usize, HnswIndex>,
+    dims: HashMap<(TraceId, SpanId), usize>,
+    had_partition_files: bool,
+    had_oversized_v3: bool,
+    first_decode_err: Option<(std::path::PathBuf, DbError)>,
+}
 
-fn load_secondary_vector_partitions(
+fn load_secondary_vector_partitions_checked(
     idx_dir: &Path,
     primary_dim: usize,
     compression_profile: crate::codec::compress::CompressionProfile,
     key_ring: Option<&KeyRing>,
-) -> Result<LoadedVectorPartitions> {
-    let mut parts = BTreeMap::new();
-    let mut dims = HashMap::new();
-    let Ok(entries) = fs::read_dir(idx_dir) else {
-        return Ok((parts, dims));
+    decode_graphs: bool,
+) -> Result<LoadedVectorPartitionsChecked> {
+    let mut out = LoadedVectorPartitionsChecked {
+        parts: BTreeMap::new(),
+        dims: HashMap::new(),
+        had_partition_files: false,
+        had_oversized_v3: false,
+        first_decode_err: None,
     };
+    let active_kr = key_ring.filter(|kr| kr.has_master_key());
+    let entries = match fs::read_dir(idx_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) if active_kr.is_some() => return Err(e.into()),
+        Err(_) => return Ok(out),
+    };
+    let mut files: Vec<(String, std::path::PathBuf, usize)> = Vec::new();
     for entry in entries.flatten() {
         let fname = entry.file_name().to_string_lossy().to_string();
-        let Some(dim) = parse_vector_partition_filename(&fname) else {
-            continue;
-        };
-        if dim == primary_dim {
-            continue;
+        if let Some(dim) = parse_vector_partition_filename(&fname) {
+            files.push((fname, entry.path(), dim));
         }
-        let mut hnsw = load_secondary_vector_index(&entry.path(), key_ring)?;
-        hnsw.set_compression_profile(compression_profile);
-        if hnsw.dim() != dim || hnsw.is_empty() {
-            continue;
-        }
-        for (tid, sid) in hnsw.live_ids() {
-            dims.insert((tid, sid), dim);
-        }
-        parts.insert(dim, hnsw);
     }
-    Ok((parts, dims))
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (_fname, path, dim) in files {
+        if dim != primary_dim {
+            out.had_partition_files = true;
+        }
+        if !decode_graphs || dim == primary_dim || out.first_decode_err.is_some() {
+            authenticate_secondary_vector_index(&path, key_ring)?;
+            continue;
+        }
+        match load_secondary_vector_index_checked(&path, key_ring)? {
+            Ok(mut hnsw) => {
+                if hnsw.is_oversized_v3() {
+                    out.had_oversized_v3 = true;
+                }
+                hnsw.set_compression_profile(compression_profile);
+                if hnsw.dim() != dim || hnsw.is_empty() {
+                    continue;
+                }
+                for (tid, sid) in hnsw.live_ids() {
+                    out.dims.insert((tid, sid), dim);
+                }
+                out.parts.insert(dim, hnsw);
+            }
+            Err(err) => {
+                out.first_decode_err = Some((path, err));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn remove_span_from_hnsw_parts(

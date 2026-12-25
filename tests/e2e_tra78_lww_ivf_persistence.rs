@@ -2668,3 +2668,321 @@ fn corrupt_or_mismatched_ivf_delta_marks_stale_and_falls_back_cleanly_across_res
         assert_eq!(batch_out[1].0.first().map(|h| h.span_id), Some(s_anchor));
     }
 }
+
+
+fn copy_dir_recursive_for_hnsw_test(src: &std::path::Path, dst: &std::path::Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive_for_hnsw_test(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+/// Rebuilding secondary vector indexes on open (either after an unreadable `.thnsw` file or
+/// after WAL purge replay) must NOT stop early at the 250k full-text / 25k auto-sketch caps
+/// when explicit embeddings exist in older segments.
+#[test]
+fn rebuild_keeps_old_embeddings_past_caps() {
+    use trajectdb::model::span::{ChatMessage, SpanKind, SpanStatus};
+    use trajectdb::storage::vector::HnswIndex;
+
+    let tmp = TempDirGuard::new("rebuild_keeps_old_emb_past_caps");
+    let base_dir = tmp.0.join("base");
+    let t_oldest = TraceId::new_random();
+    let s_oldest = SpanId::new_random();
+    let t_purge = TraceId::new_random();
+    let s_purge = SpanId::new_random();
+
+    {
+        let mut cfg = DbConfig::new(&base_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = true;
+        cfg.span_memtable_flush_rows = 100_000;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // Segment 1: 100 spans with explicit 3-dim embeddings plus 1 sacrificial trace for Part B.
+        let mut emb_spans = Vec::with_capacity(101);
+        for i in 0..100usize {
+            let (tid, sid, emb) = if i == 0 {
+                (t_oldest, s_oldest, vec![1.0f32, 0.0, 0.0])
+            } else {
+                (
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    vec![0.0f32, 1.0, (i as f32) * 0.001],
+                )
+            };
+            emb_spans.push(Span {
+                trace_id: tid,
+                span_id: sid,
+                name: format!("emb_{i}"),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000,
+                end_ns: 1_700_000_000_000_000_500 + (i as u64) * 1_000,
+                embedding: Some(emb),
+                ..Span::default()
+            });
+        }
+        emb_spans.push(Span {
+            trace_id: t_purge,
+            span_id: s_purge,
+            name: "sacrificial_purge_target".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_001_000_000,
+            end_ns: 1_700_000_000_001_001_000,
+            ..Span::default()
+        });
+        db.ingest_spans(emb_spans).unwrap();
+        db.flush().unwrap();
+
+        // Follow with 260,000 LLM text spans in batches (past 250k fulltext & 25k sketch caps).
+        let batch_size = 10_000usize;
+        let total_text = 260_000usize;
+        for batch_start in (0..total_text).step_by(batch_size) {
+            let mut batch = Vec::with_capacity(batch_size);
+            for j in 0..batch_size {
+                let idx = batch_start + j;
+                batch.push(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: "text_llm".into(),
+                    kind: SpanKind::Llm,
+                    status: SpanStatus::Ok,
+                    input_messages: vec![ChatMessage::new("user", format!("llm prompt token_{idx} topic_{}", idx % 97))],
+                    start_ns: 1_700_000_001_000_000_000 + (idx as u64) * 1_000,
+                    end_ns: 1_700_000_001_000_000_500 + (idx as u64) * 1_000,
+                    ..Span::default()
+                });
+            }
+            db.ingest_spans(batch).unwrap();
+            if (batch_start + batch_size).is_multiple_of(50_000) {
+                db.flush().unwrap();
+            }
+        }
+        db.flush().unwrap();
+    }
+
+    let base_d3 = base_dir.join("indexes").join("vectors_d3.thnsw");
+    assert_eq!(
+        HnswIndex::load(&base_d3).unwrap().len(),
+        100,
+        "base store must persist all 100 3-dim embeddings"
+    );
+
+    // Part A: Corrupt `vectors_d3.thnsw`, reopen, and confirm oldest 3-dim span is found and
+    // persisted cleanly before any flush.
+    {
+        let corrupt_dir = tmp.0.join("corrupt_d3");
+        copy_dir_recursive_for_hnsw_test(&base_dir, &corrupt_dir);
+        fs::write(
+            corrupt_dir.join("indexes").join("vectors_d3.thnsw"),
+            b"THN3corrupt_lz4_body_here",
+        )
+        .unwrap();
+
+        let mut cfg = DbConfig::new(&corrupt_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        let db = TrajectDb::open(cfg).expect("corrupt vectors_d3.thnsw must rebuild cleanly");
+        let hits = db.search_vector_raw(&[1.0f32, 0.0, 0.0], 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.trace_id == t_oldest && h.span_id == s_oldest),
+            "oldest 3-dim embedding must survive full rebuild past 260k text spans, got {hits:?}"
+        );
+        let reloaded = HnswIndex::load(corrupt_dir.join("indexes").join("vectors_d3.thnsw"))
+            .expect("rebuilt vectors_d3.thnsw must decode before any flush");
+        assert_eq!(reloaded.len(), 100);
+    }
+
+    // Part B: Repeat with an intact `vectors_d3.thnsw` and a purge replayed from a crash copy.
+    {
+        let crash_dir = tmp.0.join("crash_purge_replay");
+        copy_dir_recursive_for_hnsw_test(&base_dir, &crash_dir);
+        {
+            let mut cfg = DbConfig::new(&crash_dir);
+            cfg.async_secondary_indexing = false;
+            cfg.auto_cost_estimation = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            // Purge sacrificial trace without calling flush() -> WAL holds PurgeTrace at lsn > flushed_lsn.
+            db.purge_trace(&t_purge).unwrap();
+            // Simulate crash before index rewrite by dropping without flush().
+        }
+        // Confirm `vectors_d3.thnsw` is still intact on disk before the crash-recovery open.
+        assert_eq!(
+            HnswIndex::load(crash_dir.join("indexes").join("vectors_d3.thnsw"))
+                .unwrap()
+                .len(),
+            100,
+            "vectors_d3.thnsw must be intact prior to purge-replay open"
+        );
+
+        let mut cfg = DbConfig::new(&crash_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        let db = TrajectDb::open(cfg).expect("purge-replay open must succeed");
+        let hits = db.search_vector_raw(&[1.0f32, 0.0, 0.0], 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.trace_id == t_oldest && h.span_id == s_oldest),
+            "oldest 3-dim embedding must survive purge-replay rebuild past 260k text spans, got {hits:?}"
+        );
+        let purged_cnt = db
+            .query("SELECT COUNT(*) FROM spans WHERE name = 'sacrificial_purge_target'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64();
+        assert_eq!(purged_cnt, Some(0), "replayed purge must remove sacrificial trace");
+    }
+}
+
+/// Scale regression test (run with `--ignored` on a host with >= 6 GiB RAM):
+/// Ingests 175,000 random 1536-dim embeddings (>256 MiB raw HNSW graph), flushes, verifies
+/// `vectors_d1536.thnsw` directly as `THN4` with bit-exact `f32` vectors, and reopens cleanly
+/// (both writable and read-only) with and without at-rest encryption.
+#[test]
+#[ignore]
+fn scale_175k_1536d_thn4_encrypted_and_plain() {
+    use trajectdb::model::span::{SpanKind, SpanStatus};
+    use trajectdb::storage::vector::HnswIndex;
+
+    let n = 175_000usize;
+    let dim = 1536usize;
+    let sample_indices: [usize; 8] = [0, 1, 10_000, 43_690, 87_500, 170_979, 174_998, 174_999];
+    let key = [0x5Au8; 32];
+
+    for use_encryption in [true, false] {
+        let label = if use_encryption { "enc" } else { "plain" };
+        let tmp = TempDirGuard::new(&format!("scale_175k_1536d_{label}"));
+        let data_dir = tmp.0.join("db");
+
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ if use_encryption { 1 } else { 2 };
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut samples: Vec<(usize, TraceId, SpanId, Vec<f32>)> = Vec::new();
+        let mut pre_flush_hits: Vec<Vec<(TraceId, SpanId)>> = Vec::new();
+        {
+            let mut cfg = DbConfig::new(&data_dir);
+            cfg.async_secondary_indexing = false;
+            cfg.auto_cost_estimation = false;
+            cfg.auto_sketch_embeddings = false;
+            cfg.span_memtable_flush_rows = 50_000;
+            cfg.span_memtable_flush_bytes = 512 * 1024 * 1024;
+            if use_encryption {
+                cfg.key_ring = Some(KeyRing::new(1, key));
+            }
+            let db = TrajectDb::open(cfg).expect("open scale db");
+
+            let batch_size = 5_000usize;
+            for batch_start in (0..n).step_by(batch_size) {
+                let mut batch = Vec::with_capacity(batch_size);
+                for j in 0..batch_size {
+                    let i = batch_start + j;
+                    let tid = TraceId::new_random();
+                    let sid = SpanId::new_random();
+                    let mut v = vec![0.0f32; dim];
+                    let mut norm_sq = 0.0f64;
+                    for slot in &mut v {
+                        let r = ((next_u64() >> 40) as f32) * (1.0 / 16_777_216.0) * 2.0 - 1.0;
+                        *slot = r;
+                        norm_sq += (r as f64) * (r as f64);
+                    }
+                    let inv = (1.0 / norm_sq.sqrt()) as f32;
+                    for slot in &mut v {
+                        *slot *= inv;
+                    }
+                    if i == 0 {
+                        v[0] = -0.0f32;
+                    }
+                    if sample_indices.contains(&i) {
+                        samples.push((i, tid, sid, v.clone()));
+                    }
+                    batch.push(Span {
+                        trace_id: tid,
+                        span_id: sid,
+                        name: "emb1536".into(),
+                        kind: SpanKind::Llm,
+                        status: SpanStatus::Ok,
+                        start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000,
+                        end_ns: 1_700_000_000_000_000_500 + (i as u64) * 1_000,
+                        embedding: Some(v),
+                        ..Span::default()
+                    });
+                }
+                db.ingest_spans(batch).unwrap();
+            }
+            db.flush().expect("flush 175k 1536-dim spans");
+            for (_, _, _, orig) in &samples {
+                let hits = db.search_vector_raw(orig, 10).unwrap();
+                assert_eq!(hits.len(), 10, "pre-flush search must return 10 hits");
+                pre_flush_hits.push(hits.into_iter().map(|h| (h.trace_id, h.span_id)).collect());
+            }
+        }
+
+        // Decode `indexes/vectors_d1536.thnsw` directly and verify THN4 + bit-exact f32 vectors.
+        let part_path = data_dir.join("indexes").join("vectors_d1536.thnsw");
+        let raw = fs::read(&part_path).expect("read vectors_d1536.thnsw");
+        let plain = if use_encryption {
+            assert!(is_aead_envelope(&raw), "encrypted vectors_d1536.thnsw must be AEAD");
+            KeyRing::new(1, key)
+                .decrypt(b"trajectdb:idx:hnsw", &raw)
+                .expect("decrypt vectors_d1536.thnsw")
+        } else {
+            raw
+        };
+        assert_eq!(
+            &plain[..4],
+            b"THN4",
+            "175k 1536-dim index (>256 MiB raw) must persist as THN4 ({label})"
+        );
+        let decoded = HnswIndex::from_bytes(&plain)
+            .expect("direct HnswIndex::from_bytes on 175k THN4 must succeed");
+        assert_eq!(decoded.len(), n);
+        for (idx, tid, sid, orig) in &samples {
+            let got = decoded
+                .get_exact_vector_for_span(*tid, *sid)
+                .expect("exact vector must be present in THN4");
+            let got_bits: Vec<u32> = got.iter().map(|f| f.to_bits()).collect();
+            let orig_bits: Vec<u32> = orig.iter().map(|f| f.to_bits()).collect();
+            assert_eq!(got_bits, orig_bits, "bit-exact match at sample {idx} ({label})");
+        }
+        drop(decoded);
+        drop(plain);
+
+        // Reopen both writable and read-only and verify search finds sampled vectors.
+        for ro in [false, true] {
+            let mut cfg = DbConfig::new(&data_dir);
+            cfg.async_secondary_indexing = false;
+            cfg.auto_cost_estimation = false;
+            cfg.auto_sketch_embeddings = false;
+            cfg.read_only = ro;
+            if use_encryption {
+                cfg.key_ring = Some(KeyRing::new(1, key));
+            }
+            let db = TrajectDb::open(cfg)
+                .expect("reopen 175k 1536-dim THN4 store must succeed");
+            for (si, (idx, _tid, _sid, orig)) in samples.iter().enumerate() {
+                let hits = db.search_vector_raw(orig, 10).unwrap();
+                let ids: Vec<(TraceId, SpanId)> =
+                    hits.iter().map(|h| (h.trace_id, h.span_id)).collect();
+                assert_eq!(
+                    ids, pre_flush_hits[si],
+                    "reopened ({label}, ro={ro}) search must match pre-flush graph at sample {idx}"
+                );
+
+            }
+        }
+    }
+}

@@ -8888,7 +8888,7 @@ const TV01_CODEC_RAW: u8 = 0;
 
 /// Encode exact `f32` vectors as a 100% standard lossless `TV01` (`CODEC_RAW`) tensor frame
 /// with CRC32C verification — decodable by both `decode_tv01_f32_fast` and `decode_f32_tensor_lossless`.
-fn encode_tv01_f32_raw(vals: &[f32]) -> Result<Vec<u8>> {
+pub(crate) fn encode_tv01_f32_raw(vals: &[f32]) -> Result<Vec<u8>> {
     if vals.len() > MAX_TENSOR_ELEMS {
         return Err(DbError::Storage(format!(
             "TIV1 TV01 raw tensor count {} exceeds MAX_TENSOR_ELEMS ({MAX_TENSOR_ELEMS})",

@@ -9,7 +9,7 @@ const MIN_MATCH: usize = 4;
 const LAST_LITERALS: usize = 5;
 const MFLIMIT: usize = 12;
 const MAX_DISTANCE: usize = 65535;
-const MAX_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024; // 256 MiB safety cap
+pub(crate) const MAX_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024; // 256 MiB safety cap
 
 #[inline(always)]
 fn hash4(seq: u32) -> usize {
@@ -53,16 +53,12 @@ fn lz4_err(msg: &'static str) -> DbError {
     DbError::Codec(msg.into())
 }
 
-/// Decompress framed LZ4 block back to original bytes, rejecting any declared
-/// output size exceeding `max_decompressed` (also capped at `MAX_DECOMPRESSED_SIZE`)
-/// BEFORE allocating output memory.
-pub fn decompress_bounded(input: &[u8], max_decompressed: usize) -> Result<Vec<u8>> {
+fn decompress_with_cap(input: &[u8], cap: usize) -> Result<Vec<u8>> {
     if input.len() < 5 {
         return Err(lz4_err("LZ4 frame too short"));
     }
     let mode = input[0];
     let orig_len = u32::from_le_bytes([input[1], input[2], input[3], input[4]]) as usize;
-    let cap = max_decompressed.min(MAX_DECOMPRESSED_SIZE);
     if orig_len > cap {
         #[cfg(target_arch = "wasm32")]
         return Err(lz4_err("LZ4 output exceeds limit"));
@@ -91,6 +87,20 @@ pub fn decompress_bounded(input: &[u8], max_decompressed: usize) -> Result<Vec<u
             }
         }
     }
+}
+
+/// Decompress framed LZ4 block back to original bytes, rejecting any declared
+/// output size exceeding `max_decompressed` (also capped at `MAX_DECOMPRESSED_SIZE`)
+/// BEFORE allocating output memory.
+pub fn decompress_bounded(input: &[u8], max_decompressed: usize) -> Result<Vec<u8>> {
+    decompress_with_cap(input, max_decompressed.min(MAX_DECOMPRESSED_SIZE))
+}
+
+/// Decompress a single-block legacy `.thnsw` (`THNS`/`THN3`) graph payload up to the
+/// 32-bit frame length field limit (`u32::MAX`). Restricted to vector graph loading so
+/// all other callers stay bounded by `MAX_DECOMPRESSED_SIZE`.
+pub(crate) fn decompress_vector_graph_legacy(input: &[u8]) -> Result<Vec<u8>> {
+    decompress_with_cap(input, u32::MAX as usize)
 }
 
 /// Decompress framed LZ4 block back to original bytes.
