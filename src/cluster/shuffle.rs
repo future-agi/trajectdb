@@ -893,22 +893,28 @@ impl ShuffleExchange {
                     }
                     c
                 });
+                let source_use = crate::query::cross_shard_sources::table_use_in_select(
+                    sel,
+                    bare.unwrap_or(&tbl),
+                );
                 // The merge map uses canonical keys, but shards need the original
                 // physical target to bind a non-default source before scanning.
                 if is_default {
-                    self.fetch_table_from_shards_with_db(
+                    self.fetch_table_from_shards_with_db_and_use(
                         &tbl,
                         "default",
                         req_cols.as_deref(),
                         fetcher,
+                        Some(&source_use),
                     )?
                 } else {
                     let target = format!("{database}.{}", bare.unwrap_or(&tbl));
-                    self.fetch_table_from_shards_with_db(
+                    self.fetch_table_from_shards_with_db_and_use(
                         &target,
                         database,
                         req_cols.as_deref(),
                         fetcher,
+                        Some(&source_use),
                     )?
                 }
             };
@@ -938,6 +944,24 @@ impl ShuffleExchange {
         requested_cols: Option<&[String]>,
         fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<ShuffleTableData, (u16, String)> {
+        self.fetch_table_from_shards_with_db_and_use(
+            table_name,
+            default_db,
+            requested_cols,
+            fetcher,
+            None,
+        )
+    }
+
+    fn fetch_table_from_shards_with_db_and_use(
+        &self,
+        table_name: &str,
+        default_db: &str,
+        requested_cols: Option<&[String]>,
+        fetcher: Option<ShuffleShardFetcher<'_>>,
+        source_use: Option<&crate::query::cross_shard_sources::SourceUse>,
+    ) -> std::result::Result<ShuffleTableData, (u16, String)> {
+        let is_broadcast = self.is_broadcast_dimension_table_in_db(table_name, default_db);
         let mut req_map = BTreeMap::new();
         req_map.insert("mode".into(), JsonValue::String("table_scan".into()));
         req_map.insert("table".into(), JsonValue::String(table_name.to_string()));
@@ -949,11 +973,24 @@ impl ShuffleExchange {
                 JsonValue::Array(cols.iter().cloned().map(JsonValue::String).collect()),
             );
         }
+        if !is_broadcast
+            && self.shard_endpoints.len() > 1
+            && let Some(use_spec) = source_use
+        {
+            let carrier = crate::query::cross_shard_sources::CrossShardCarrier::for_table_scan(
+                &self.broadcast_dimension_tables,
+                use_spec.clone(),
+            );
+            req_map.insert(
+                crate::query::cross_shard_sources::CROSS_SHARD_BODY_KEY.into(),
+                carrier.to_json(),
+            );
+        }
         let body = JsonValue::Object(req_map)
             .to_canonical_string()
             .into_bytes();
 
-        let shard_blobs = if self.is_broadcast_dimension_table_in_db(table_name, default_db) {
+        let shard_blobs = if is_broadcast {
             self.fetch_one_healthy_shard_ipc_with(&body, fetcher)?
         } else {
             self.fetch_all_shards_ipc_with(&body, fetcher)?
@@ -1958,6 +1995,18 @@ fn collect_stmt_table_names<'a>(
     let sources = std::iter::once((&stmt.from, stmt.from_raw_name.as_deref()))
         .chain(stmt.joins.iter().map(|j| (&j.table, j.table_raw_name.as_deref())));
     for (tref, raw) in sources {
+        if matches!(tref, TableRef::RollupView { .. }) {
+            return Err((
+                400,
+                crate::cluster::route_classes::ROLLUP_QUERY_REASON.to_string(),
+            ));
+        }
+        if crate::query::cross_shard_sources::rollout_forest_has_args(tref) {
+            return Err((
+                400,
+                crate::cluster::route_classes::ROLLOUT_FOREST_REASON.to_string(),
+            ));
+        }
         if let TableRef::Subquery(sub) = tref {
             collect_stmt_table_names(sub, &local_ctes, active, out)?;
             continue;

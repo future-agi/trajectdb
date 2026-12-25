@@ -1702,3 +1702,445 @@ fn coordinator_sum_if_mixed_empty_and_all_empty_shards_match_single_node() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+struct CrossShardViewFixture {
+    dir: std::path::PathBuf,
+    _shards: Vec<ChildGuard>,
+    shard_addrs: Vec<String>,
+    by_shard: [Vec<String>; 3],
+    _coord: ChildGuard,
+    coord_addr: String,
+    _single: ChildGuard,
+    single_addr: String,
+}
+
+impl Drop for CrossShardViewFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn spawn_cross_shard_view_fixture(tag: &str, extra_coord_args: &[&str]) -> CrossShardViewFixture {
+    let dir = make_temp_dir(tag);
+    let (s0, a0) = spawn_shard(&dir, "s0");
+    let (s1, a1) = spawn_shard(&dir, "s1");
+    let (s2, a2) = spawn_shard(&dir, "s2");
+    let (coord, coord_addr) = spawn_coordinator(&[a0.clone(), a1.clone(), a2.clone()], extra_coord_args);
+    let (single, single_addr) = spawn_shard(&dir, "single");
+
+    let vt_ddl = "CREATE TABLE vt (trace_id String, id Int64, model String, lat Float64) ENGINE = MergeTree() ORDER BY id";
+    let view_ddl = "CREATE VIEW model_calls AS SELECT model, count() AS c, avg(lat) AS l FROM vt GROUP BY model";
+    let col_view_ddl = "CREATE VIEW mc (m, n, avg_l) AS SELECT model, count(), avg(lat) FROM vt GROUP BY model";
+
+    for addr in [&coord_addr, &single_addr] {
+        run_sql_ok(addr, vt_ddl);
+        run_sql_ok(addr, view_ddl);
+        run_sql_ok(addr, col_view_ddl);
+    }
+
+    // Pick 36 trace_ids that spread across all 3 shards (12 per shard) so every shard holds m1 rows.
+    run_sql_ok(
+        &coord_addr,
+        "CREATE TABLE vt_probe (trace_id String, id Int64) ENGINE = MergeTree() ORDER BY id",
+    );
+    let mut probe_vals = Vec::new();
+    for i in 0..180i64 {
+        let tid = format!("{:032x}", 0x90000 + i * 7919);
+        probe_vals.push(format!("('{tid}', {})", i + 1));
+    }
+    run_sql_ok(
+        &coord_addr,
+        &format!("INSERT INTO vt_probe VALUES {}", probe_vals.join(", ")),
+    );
+    let mut by_shard: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (idx, sa) in [&a0, &a1, &a2].iter().enumerate() {
+        let r = run_sql_ok(sa, "SELECT trace_id FROM vt_probe ORDER BY id");
+        for row in extract_rows(&r, "probe") {
+            if let Some(tid) = row[0].as_str() {
+                by_shard[idx].push(tid.to_string());
+            }
+        }
+        assert!(
+            by_shard[idx].len() >= 36,
+            "shard {idx} only got {} probe traces",
+            by_shard[idx].len()
+        );
+    }
+
+    let mut vt_rows = Vec::new();
+    let mut row_id = 1i64;
+    for (shard_idx, shard_tids) in by_shard.iter().enumerate() {
+        for (j, tid) in shard_tids.iter().enumerate().take(36) {
+            let lat = 10.0 + (shard_idx as f64) * 100.0 + (j as f64);
+            vt_rows.push(format!("('{tid}', {row_id}, 'm1', {lat})"));
+            row_id += 1;
+        }
+        // Add a few m2 rows on every shard too.
+        for (j, tid) in shard_tids.iter().enumerate().take(3) {
+            let lat = 5.0 + (shard_idx as f64) * 10.0 + (j as f64);
+            vt_rows.push(format!("('{tid}', {row_id}, 'm2', {lat})"));
+            row_id += 1;
+        }
+    }
+    let insert_sql = format!("INSERT INTO vt VALUES {}", vt_rows.join(", "));
+    for addr in [&coord_addr, &single_addr] {
+        run_sql_ok(addr, &insert_sql);
+    }
+    for (idx, sa) in [&a0, &a1, &a2].iter().enumerate() {
+        let cnt = extract_rows(
+            &run_sql_ok(sa, "SELECT count() FROM vt WHERE model = 'm1'"),
+            "shard m1 count",
+        )[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(cnt, 36, "shard {idx} must hold 36 m1 rows");
+    }
+
+    CrossShardViewFixture {
+        dir,
+        _shards: vec![s0, s1, s2],
+        shard_addrs: vec![a0, a1, a2],
+        by_shard,
+        _coord: coord,
+        coord_addr,
+        _single: single,
+        single_addr,
+    }
+}
+
+#[test]
+fn partial_refused() {
+    let fx = spawn_cross_shard_view_fixture("views_partial_refused", &[]);
+    for sql in [
+        "SELECT * FROM model_calls",
+        "SELECT count() FROM model_calls",
+        "SELECT AVG(c) FROM model_calls",
+    ] {
+        let (st, body) = run_sql_status(&fx.coord_addr, sql);
+        assert_eq!(
+            st, 400,
+            "expected HTTP 400 for partial-view query `{sql}`, got {st}: {body}"
+        );
+        assert!(
+            body.contains("model_calls"),
+            "refusal for `{sql}` should name the view: {body}"
+        );
+    }
+}
+
+#[test]
+fn reaggregation_kept() {
+    let fx = spawn_cross_shard_view_fixture("views_reagg_kept", &[]);
+    for (label, sql) in [
+        (
+            "sum_c",
+            "SELECT model, SUM(c) AS total FROM model_calls GROUP BY model ORDER BY model",
+        ),
+        (
+            "sum_c_mul_2",
+            "SELECT model, SUM(c * 2) AS doubled FROM model_calls GROUP BY model ORDER BY model",
+        ),
+        (
+            "derived_sum_c",
+            "SELECT model, SUM(c) AS total FROM (SELECT * FROM model_calls) t GROUP BY model ORDER BY model",
+        ),
+        (
+            "union_all_derived_sum_c",
+            "SELECT model, SUM(c) AS total FROM (SELECT * FROM model_calls UNION ALL SELECT * FROM model_calls) t GROUP BY model ORDER BY model",
+        ),
+        (
+            "col_alias_sum_n",
+            "SELECT m, SUM(n) AS total FROM mc GROUP BY m ORDER BY m",
+        ),
+        (
+            "col_alias_sum_n_mul_2",
+            "SELECT m, SUM(n * 2) AS doubled FROM mc GROUP BY m ORDER BY m",
+        ),
+        (
+            "col_alias_derived_sum_n",
+            "SELECT m, SUM(n) AS total FROM (SELECT * FROM mc) t GROUP BY m ORDER BY m",
+        ),
+    ] {
+        let rows = assert_rows_parity(&fx.coord_addr, &fx.single_addr, sql, 1e-9, label);
+        assert_eq!(rows.len(), 2, "{label} must return 2 model rows: {rows:?}");
+    }
+}
+
+#[test]
+fn complete_views_kept() {
+    let fx = spawn_cross_shard_view_fixture("views_complete_kept", &[]);
+
+    let trace_grouped_ddl = "CREATE VIEW per_trace_v AS SELECT trace_id, count() AS cnt FROM vt GROUP BY trace_id HAVING count() > 0";
+    let plain_items_ddl = "CREATE TABLE plain_items (id Int64, grp String, val Int64) ENGINE = MergeTree() ORDER BY id SETTINGS allow_extra_columns = 0";
+    let plain_meta_ddl = "CREATE TABLE plain_meta (grp String, tag String) ENGINE = MergeTree() ORDER BY grp SETTINGS allow_extra_columns = 0";
+    let plain_grp_view_ddl = "CREATE VIEW plain_grp_v AS SELECT grp, count() AS c, sum(val) AS s FROM plain_items GROUP BY grp";
+    let plain_join_view_ddl = "CREATE VIEW plain_join_v AS SELECT i.id AS id, i.grp AS grp, m.tag AS tag FROM plain_items i JOIN plain_meta m ON i.grp = m.grp";
+
+    for addr in [&fx.coord_addr, &fx.single_addr] {
+        for ddl in [
+            trace_grouped_ddl,
+            plain_items_ddl,
+            plain_meta_ddl,
+            plain_grp_view_ddl,
+            plain_join_view_ddl,
+        ] {
+            run_sql_ok(addr, ddl);
+        }
+        run_sql_ok(
+            addr,
+            "INSERT INTO plain_items VALUES (1, 'g1', 10), (2, 'g1', 20), (3, 'g2', 5)",
+        );
+        run_sql_ok(addr, "INSERT INTO plain_meta VALUES ('g1', 'alpha'), ('g2', 'beta')");
+    }
+
+    assert_rows_parity(
+        &fx.coord_addr,
+        &fx.single_addr,
+        "SELECT trace_id, cnt FROM per_trace_v ORDER BY trace_id",
+        1e-9,
+        "per_trace_having_view",
+    );
+    assert_rows_parity(
+        &fx.coord_addr,
+        &fx.single_addr,
+        "SELECT grp, c, s FROM plain_grp_v ORDER BY grp",
+        1e-9,
+        "shard0_grouped_view",
+    );
+    assert_rows_parity(
+        &fx.coord_addr,
+        &fx.single_addr,
+        "SELECT id, grp, tag FROM plain_join_v ORDER BY id",
+        1e-9,
+        "shard0_joined_view",
+    );
+}
+
+#[test]
+fn join_fanout_refused() {
+    let fx = spawn_cross_shard_view_fixture("views_join_fanout_refused", &[]);
+    let sql = "SELECT SUM(v.id) FROM vt v JOIN model_calls m ON v.model = m.model";
+    let (st, body) = run_sql_status(&fx.coord_addr, sql);
+    assert_eq!(
+        st, 400,
+        "expected HTTP 400 for cross-shard join against partial view, got {st}: {body}"
+    );
+    assert!(
+        body.contains("model_calls"),
+        "join refusal should name the partial view: {body}"
+    );
+}
+
+#[test]
+fn mv_raw_refused() {
+    let fx = spawn_cross_shard_view_fixture("views_mv_raw_refused", &[]);
+
+    let inc_mv_ddl = "CREATE MATERIALIZED VIEW IF NOT EXISTS vt_mv \
+        TO ev_mv_t \
+        ENGINE = AggregatingMergeTree \
+        ORDER BY (model) \
+        AS SELECT model, countState() AS c, sumState(lat) AS s_lat FROM vt GROUP BY model";
+    let snap_mv_ddl = "CREATE MATERIALIZED VIEW snap_mc AS SELECT model, count() AS c FROM vt GROUP BY model";
+
+    for addr in [&fx.coord_addr, &fx.single_addr] {
+        run_sql_ok(addr, inc_mv_ddl);
+        run_sql_ok(addr, snap_mv_ddl);
+    }
+    // Insert 3 rows per shard into vt so ev_mv_t holds partial rows on all 3 shards.
+    for (shard_idx, shard_tids) in fx.by_shard.iter().enumerate() {
+        for (i, tid) in shard_tids.iter().take(3).enumerate() {
+            let row_id = 9000 + shard_idx as i64 * 100 + i as i64;
+            let lat = 40.0 + shard_idx as f64 * 10.0 + i as f64;
+            let sql = format!("INSERT INTO vt VALUES ('{tid}', {row_id}, 'm1', {lat})");
+            for addr in [&fx.coord_addr, &fx.single_addr] {
+                run_sql_ok(addr, &sql);
+            }
+        }
+    }
+
+    let (st_inc, body_inc) = run_sql_status(&fx.coord_addr, "SELECT * FROM ev_mv_t");
+    assert_eq!(
+        st_inc, 400,
+        "expected HTTP 400 for raw SELECT * FROM incremental MV target ev_mv_t, got {st_inc}: {body_inc}"
+    );
+
+    let (st_snap, body_snap) = run_sql_status(&fx.coord_addr, "SELECT * FROM snap_mc");
+    assert_eq!(
+        st_snap, 400,
+        "expected HTTP 400 for raw SELECT * FROM grouped snapshot MV snap_mc, got {st_snap}: {body_snap}"
+    );
+
+    // Re-aggregating both incremental MV (*Merge) and snapshot MV (SUM) continues to match single node.
+    assert_rows_parity(
+        &fx.coord_addr,
+        &fx.single_addr,
+        "SELECT model, countMerge(c) AS total FROM ev_mv_t GROUP BY model ORDER BY model",
+        1e-9,
+        "ev_mv_t_count_merge",
+    );
+    assert_rows_parity(
+        &fx.coord_addr,
+        &fx.single_addr,
+        "SELECT model, SUM(c) AS total FROM snap_mc GROUP BY model ORDER BY model",
+        1e-9,
+        "snap_mc_sum_c",
+    );
+}
+
+#[test]
+fn grants_and_protocols() {
+    use trajectdb::cluster::coordinator::{
+        CoordinatorConfig, ReadRoutingPolicy, parse_shard_spec, spawn_coordinator_with_config,
+    };
+
+    let pg_port = free_port();
+    let pg_addr = format!("127.0.0.1:{pg_port}");
+    let fx = spawn_cross_shard_view_fixture("views_grants_protocols", &["--pg-bind", &pg_addr]);
+
+    // Protocol sweep BEFORE enabling auth (open mode): REST, Arrow (/flight/query & /arrow/query),
+    // Parquet, ClickHouse HTTP, MCP, PostgreSQL wire, and PreferReaders.
+    let raw_sql = "SELECT * FROM model_calls";
+    let q_body = r#"{"query":"SELECT * FROM model_calls"}"#;
+
+    let (st_rest, body_rest) = http_request(&fx.coord_addr, "POST", "/api/v1/query", q_body);
+    assert_eq!(st_rest, 400, "REST must return 400: {body_rest}");
+
+    let (st_fl, body_fl) = http_request(&fx.coord_addr, "POST", "/api/v1/flight/query", q_body);
+    assert_eq!(st_fl, 400, "Arrow /flight/query must return 400: {body_fl}");
+
+    let (st_ar, body_ar) = http_request(&fx.coord_addr, "POST", "/api/v1/arrow/query", q_body);
+    assert_eq!(st_ar, 400, "Arrow /arrow/query must return 400: {body_ar}");
+
+    let (st_pq, body_pq) = http_request(&fx.coord_addr, "POST", "/api/v1/export/parquet", q_body);
+    assert_eq!(st_pq, 400, "Parquet export must return 400: {body_pq}");
+
+    let (st_ch, body_ch) = http_request(&fx.coord_addr, "POST", "/", raw_sql);
+    assert_eq!(st_ch, 400, "ClickHouse HTTP must return 400: {body_ch}");
+
+    let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"SELECT * FROM model_calls"}}}"#;
+    let (st_mcp, body_mcp) = http_request(&fx.coord_addr, "POST", "/mcp", mcp_body);
+    assert_eq!(st_mcp, 200, "MCP HTTP envelope: {body_mcp}");
+    assert!(
+        body_mcp.contains("\"isError\":true") && body_mcp.contains("model_calls"),
+        "MCP tool must report partial-view error: {body_mcp}"
+    );
+
+    // PostgreSQL wire v3.0 simple query against coordinator --pg-bind returns ErrorResponse ('E').
+    {
+        let mut stream = TcpStream::connect(&pg_addr).expect("connect coord pgwire");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut startup = Vec::new();
+        startup.extend_from_slice(&196608u32.to_be_bytes());
+        startup.extend_from_slice(b"user\0postgres\0database\0default\0\0");
+        let len = (startup.len() as u32 + 4).to_be_bytes();
+        stream.write_all(&len).unwrap();
+        stream.write_all(&startup).unwrap();
+        let read_until_ready = |s: &mut TcpStream| -> (bool, String) {
+            let mut saw_err = false;
+            let mut err_msg = String::new();
+            loop {
+                let mut hdr = [0u8; 5];
+                s.read_exact(&mut hdr).expect("read pg msg hdr");
+                let tag = hdr[0] as char;
+                let mlen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut payload = vec![0u8; mlen.saturating_sub(4)];
+                if !payload.is_empty() {
+                    s.read_exact(&mut payload).expect("read pg payload");
+                }
+                if tag == 'E' {
+                    saw_err = true;
+                    err_msg = String::from_utf8_lossy(&payload).to_string();
+                }
+                if tag == 'Z' {
+                    break;
+                }
+            }
+            (saw_err, err_msg)
+        };
+        let (st_err, st_msg) = read_until_ready(&mut stream);
+        assert!(!st_err, "pgwire startup error: {st_msg}");
+        let mut qmsg = Vec::new();
+        qmsg.push(b'Q');
+        qmsg.extend_from_slice(&((raw_sql.len() + 5) as u32).to_be_bytes());
+        qmsg.extend_from_slice(raw_sql.as_bytes());
+        qmsg.push(0);
+        stream.write_all(&qmsg).unwrap();
+        let (q_err, q_msg) = read_until_ready(&mut stream);
+        assert!(
+            q_err && q_msg.contains("model_calls"),
+            "pgwire coordinator must return partial-view error, got err={q_err} msg={q_msg}"
+        );
+    }
+
+    // PreferReaders coordinator pointing at the shard servers as readers falls back to writer and returns 400.
+    {
+        let spec = format!(
+            "0=http://{},1=http://{},2=http://{}",
+            fx.shard_addrs[0], fx.shard_addrs[1], fx.shard_addrs[2]
+        );
+        let ring = parse_shard_spec(&spec).expect("parse ring");
+        let cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(ReadRoutingPolicy::PreferReaders)
+            .with_reader_endpoints(vec![
+                vec![format!("http://{}", fx.shard_addrs[0])],
+                vec![format!("http://{}", fx.shard_addrs[1])],
+                vec![format!("http://{}", fx.shard_addrs[2])],
+            ]);
+        let pr_coord = spawn_coordinator_with_config(ring, cfg).expect("spawn PreferReaders coord");
+        let (st_pr, body_pr) = http_request(&pr_coord.addr, "POST", "/api/v1/query", q_body);
+        assert_eq!(st_pr, 400, "PreferReaders must return 400: {body_pr}");
+        pr_coord.stop();
+    }
+
+    // Grants check on all 3 shards: granted non-owner gets 400; ungranted role gets permission denied.
+    for sa in &fx.shard_addrs {
+        run_sql_ok(sa, "CREATE ROLE owner_su SUPERUSER API_KEY 'sk-su'");
+        for sql in [
+            "CREATE ROLE granted_reader API_KEY 'sk-granted'",
+            "GRANT SELECT ON model_calls TO granted_reader",
+            "GRANT SELECT ON vt TO granted_reader",
+            "CREATE ROLE denied_reader API_KEY 'sk-denied'",
+        ] {
+            let (st, b) = http_request_with_headers(
+                sa,
+                "POST",
+                "/api/v1/query",
+                &[("X-API-Key", "sk-su")],
+                &format!(r#"{{"query":{}}}"#, JsonValue::String(sql.into()).to_canonical_string()),
+            );
+            assert_eq!(st, 200, "role setup `{sql}` on {sa} failed ({st}): {b}");
+        }
+    }
+
+    let (st_gr, body_gr) = http_request_with_headers(
+        &fx.coord_addr,
+        "POST",
+        "/api/v1/query",
+        &[("X-API-Key", "sk-granted")],
+        q_body,
+    );
+    assert_eq!(st_gr, 400, "granted non-owner must get 400: {body_gr}");
+    assert!(
+        body_gr.contains("partial"),
+        "granted non-owner must see partial-view refusal: {body_gr}"
+    );
+
+    let (st_dn, body_dn) = http_request_with_headers(
+        &fx.coord_addr,
+        "POST",
+        "/api/v1/query",
+        &[("X-API-Key", "sk-denied")],
+        q_body,
+    );
+    assert!(
+        body_dn.to_ascii_lowercase().contains("permission denied"),
+        "ungranted role must still get permission denied (status={st_dn}): {body_dn}"
+    );
+    assert!(
+        !body_dn.contains("holds partial"),
+        "ungranted role must not get partial-view refusal: {body_dn}"
+    );
+}
