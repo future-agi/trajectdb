@@ -9070,6 +9070,7 @@ impl TrajectDb {
                         && initial_rl_signal_tenants
                             .get_legacy_raw(&sig.signal_id)
                             .is_none()
+                        && !initial_rl_signal_tenants.is_multi_tenant_legacy(&sig.signal_id)
                 })
                 .map(|sig| sig.trace_id)
                 .collect();
@@ -9128,10 +9129,9 @@ impl TrajectDb {
                 .filter(|(sid, info)| {
                     !info.legacy_tids.is_empty()
                         && (info.all_tids.len() > 1
-                            || !info.exact_owners.is_empty()
                             || initial_rl_signal_tenants.is_multi_tenant_legacy(sid))
                 })
-                .flat_map(|(_, info)| info.legacy_tids.iter().copied())
+                .flat_map(|(_, info)| info.all_tids.iter().copied())
                 .collect();
             let mut shared_trace_tenants = resolved_trace_tenants.clone();
             if !shared_legacy_tids.is_empty() {
@@ -9142,9 +9142,9 @@ impl TrajectDb {
                 );
             }
             // Prefer the posted tenant unless there is proof that two different tenants used the
-            // same bare `signal_id` (already recorded as collided, >=2 exact owners, exact owner
-            // disagreeing with legacy owner or legacy trace span tenant, or legacy traces carrying
-            // spans of different or contested tenants).
+            // same bare `signal_id`: already recorded as collided, >=2 exact owners, exact owner
+            // disagreeing with legacy owner, or distinct/contested span tenants across traces
+            // sharing the `signal_id` (comparing span tenants only against other span tenants).
             let mut multi_tenant_legacy_ids: HashSet<String> = initial_rl_signal_tenants
                 .multi_tenant_legacy_signal_ids
                 .clone();
@@ -9159,41 +9159,23 @@ impl TrajectDb {
                 {
                     is_multi_tenant = true;
                 }
-                if !is_multi_tenant && !info.legacy_tids.is_empty() {
-                    if !info.exact_owners.is_empty() {
-                        for &tid in &info.legacy_tids {
-                            match shared_trace_tenants.get(&tid) {
-                                Some(Some(t))
-                                    if info.exact_owners.iter().any(|&e| e != t.as_str()) =>
-                                {
+                if !is_multi_tenant && !info.legacy_tids.is_empty() && info.all_tids.len() > 1 {
+                    let mut distinct_span_tenant: Option<&str> = None;
+                    for &tid in &info.all_tids {
+                        match shared_trace_tenants.get(&tid) {
+                            Some(Some(t)) => match distinct_span_tenant {
+                                None => distinct_span_tenant = Some(t.as_str()),
+                                Some(prev) if prev != t.as_str() => {
                                     is_multi_tenant = true;
                                     break;
                                 }
-                                Some(None) => {
-                                    is_multi_tenant = true;
-                                    break;
-                                }
-                                _ => {}
+                                Some(_) => {}
+                            },
+                            Some(None) => {
+                                is_multi_tenant = true;
+                                break;
                             }
-                        }
-                    } else if info.legacy_tids.len() > 1 {
-                        let mut distinct_span_tenant: Option<&str> = None;
-                        for &tid in &info.legacy_tids {
-                            match shared_trace_tenants.get(&tid) {
-                                Some(Some(t)) => match distinct_span_tenant {
-                                    None => distinct_span_tenant = Some(t.as_str()),
-                                    Some(prev) if prev != t.as_str() => {
-                                        is_multi_tenant = true;
-                                        break;
-                                    }
-                                    Some(_) => {}
-                                },
-                                Some(None) => {
-                                    is_multi_tenant = true;
-                                    break;
-                                }
-                                None => {}
-                            }
+                            None => {}
                         }
                     }
                 }
@@ -79387,10 +79369,28 @@ mod tests {
             assert_isolated(&db, "after_second_restart");
         }
 
-        // 4. Even if an older upgraded file had `signals.step1 = tenant_b` alongside `lsm_keys`
-        //    (without `collided_signals`), open() must still detect the conflict against tenant_a's
-        //    spans and keep both tenants isolated.
+        // 4. Even if a synthetic hybrid file had `signals.step1 = tenant_b` alongside `lsm_keys`
+        //    (without `collided_signals`), distinct span tenants across tid_a1 (`tenant_a`) and
+        //    tid_b1 (`tenant_b`) still trigger multi-tenant collision detection and isolate both.
         {
+            let db = TrajectDb::open(DbConfig::new(&dir)).expect("open before hybrid");
+            let now = now_unix_nanos();
+            let mut attrs_b = BTreeMap::new();
+            attrs_b.insert("tenant_id".into(), JsonValue::String("tenant_b".into()));
+            db.ingest_spans(vec![Span {
+                trace_id: tid_b1,
+                span_id: SpanId::new_random(),
+                name: "b_step".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: now,
+                end_ns: now + 1_000,
+                attributes: attrs_b,
+                ..Span::default()
+            }])
+            .unwrap();
+            drop(db);
+
             let hybrid_json = format!(
                 r#"{{"lsm_keys":{{"{sig_b1_lsm_key}":"tenant_b","{sig_b2_lsm_key}":"tenant_b"}},"signals":{{"a_only":"tenant_a","b_only":"tenant_b","step1":"tenant_b"}},"version":1}}"#
             );
@@ -79401,6 +79401,114 @@ mod tests {
             .expect("write hybrid map");
             let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen hybrid");
             assert_isolated(&db, "after_hybrid_reopen");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_grpo_v1_upgrade_same_tenant_unlabeled_spans_keeps_posted_tenant() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_live_grpo_v1_upgrade_same_tenant_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let tid1 = TraceId([0x91; 16]);
+        let tid2 = TraceId([0x92; 16]);
+
+        // 1. Seed a v1.13.2-style database: tenant "lab" writes `dup_step` on tid1 with unlabeled
+        //    spans (span_tenant_id = "default"), persisted with bare `signals` only.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).expect("open v1 seed");
+            let now = now_unix_nanos();
+            db.ingest_spans(vec![Span {
+                trace_id: tid1,
+                span_id: SpanId::new_random(),
+                name: "unlabeled_step".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: now,
+                end_ns: now + 1_000,
+                ..Span::default()
+            }])
+            .unwrap();
+            db.put_rl_signal_for_tenant(
+                "lab",
+                RlSignal {
+                    signal_id: "dup_step".into(),
+                    trace_id: tid1,
+                    rollout_group_id: "p".into(),
+                    step_index: 1,
+                    token_ids: vec![111],
+                    loss_mask: vec![1],
+                    outcome_reward: Some(0.0),
+                    ..RlSignal::default()
+                },
+            )
+            .unwrap();
+            drop(db);
+            let v1_json = r#"{"signals":{"dup_step":"lab"},"version":1}"#;
+            fs::write(
+                dir.join("training_per").join(RL_SIGNAL_TENANTS_FILE),
+                v1_json.as_bytes(),
+            )
+            .expect("write v1 map");
+        }
+
+        // 2. Reopen after upgrade: same tenant "lab" writes `dup_step` on tid2 (also unlabeled spans).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen upgraded");
+            let now = now_unix_nanos();
+            db.ingest_spans(vec![Span {
+                trace_id: tid2,
+                span_id: SpanId::new_random(),
+                name: "unlabeled_step_2".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: now,
+                end_ns: now + 1_000,
+                ..Span::default()
+            }])
+            .unwrap();
+            db.put_rl_signal_for_tenant(
+                "lab",
+                RlSignal {
+                    signal_id: "dup_step".into(),
+                    trace_id: tid2,
+                    rollout_group_id: "p".into(),
+                    step_index: 1,
+                    token_ids: vec![222],
+                    loss_mask: vec![1],
+                    outcome_reward: Some(1.0),
+                    ..RlSignal::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // 3. Reopen again: "lab" must retain both tid1 and tid2, and "default" must stay empty.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen final");
+            let (batches_lab, _) = db
+                .stream_grpo_batches("lab", 0, 1, 1, 0, 7, 2, 0, true, None)
+                .expect("stream lab");
+            assert_eq!(batches_lab.len(), 1, "lab must retain both tid1 and tid2");
+            let toks_lab = batches_lab[0].packed.token_ids.as_i64_slice().unwrap();
+            assert!(
+                toks_lab.contains(&111) && toks_lab.contains(&222),
+                "lab missing expected tokens: {toks_lab:?}"
+            );
+            let (batches_default, _) = db
+                .stream_grpo_batches("default", 0, 1, 1, 0, 7, 2, 0, true, None)
+                .expect("stream default");
+            assert!(batches_default.is_empty(), "default must stay empty");
+            let stores = db.training_stores.read().unwrap();
+            assert!(
+                stores.get("default").is_none_or(|st| st.traces.is_empty()),
+                "default training store must remain empty"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
