@@ -52,6 +52,7 @@
 //! - [`LEVEL_MV_MAP_CUSTOM_ROW_ACCESS`]: custom-row `Map` column subscript access and case-insensitive custom-row field lookup in incremental materialized views.
 //! - [`LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ`]: treating omitted or `null` `ee_pose` and `control_hz` on robotics `SensorFrame` payloads as absent with 7-element validation and `"optional_pose_hz": true` storage tagging.
 //! - [`LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES`]: recognizing OpenLLMetry underscore prompt-cache token aliases (`gen_ai.usage.cache_read_input_tokens` and `gen_ai.usage.cache_creation_input_tokens`) in OTLP span decoding and automatic span cost estimation.
+//! - [`LEVEL_PRE_PROJECTION_LIMIT`]: pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards.
 //! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
 //! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
 //! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
@@ -807,6 +808,14 @@ pub const LEVEL_GDPR_BRANCH_OVERLAY_ERASURE: u32 = 3;
 /// keeps `v1.13.2` pre-filter evaluation order so rolling upgrades never diverge.
 pub const LEVEL_SPAN_POLICY_BEFORE_PREFILTER: u32 = 3;
 
+/// First level at which Multi-Raft apply slices matching source rows by `LIMIT`/`OFFSET` before
+/// select-list projection in `finish_select_with_scratch`, resolves schema-qualified
+/// `db.table.col` / `public.table.col` column prefixes, and applies exact-case single-table
+/// column-pruning and top-k qualifier guards during replicated SQL DML. Below it, replicated SQL
+/// DML preserves `v1.13.2` (level-2) behavior, while direct queries and standalone migrations
+/// without a lower apply-level scope always use level-3 semantics.
+pub const LEVEL_PRE_PROJECTION_LIMIT: u32 = 3;
+
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
 /// - lookup errors from `dictGet*`, `dictHas`, `dictGetOrDefault`, and `dictGetOrNull`
 ///   (unknown dictionary, unknown attribute, unparseable `FLAT` UInt64 key, or wrong key arity)
@@ -983,6 +992,7 @@ std::thread_local! {
     static WORKER_LEGACY_OTLP_OPENLLMETRY_CACHE_ALIASES: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_MERGE_COMBINATOR_CHECK: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_PRE_PROJECTION_LIMIT: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -1091,6 +1101,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_otlp_openllmetry_cache_aliases: bool,
     legacy_optional_sensor_frame_pose_hz: bool,
     legacy_merge_combinator_check: bool,
+    legacy_pre_projection_limit: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -1137,6 +1148,7 @@ impl ApplyContextSnapshot {
             || self.legacy_otlp_openllmetry_cache_aliases
             || self.legacy_optional_sensor_frame_pose_hz
             || self.legacy_merge_combinator_check
+            || self.legacy_pre_projection_limit
     }
 }
 
@@ -1555,6 +1567,17 @@ pub(crate) fn legacy_merge_combinator_check_active() -> bool {
         || WORKER_LEGACY_MERGE_COMBINATOR_CHECK.with(Cell::get)
 }
 
+/// Returns `true` when level-3 pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified
+/// `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards must keep
+/// pre-level-3 replicated SQL DML parity on this thread or on a scoped worker executing on its
+/// behalf. Direct queries, standalone migrations (without a lower apply-level scope), and level-3+
+/// replicated apply always return `false`.
+#[inline]
+pub(crate) fn legacy_pre_projection_limit_active() -> bool {
+    !apply_semantics_at_least(LEVEL_PRE_PROJECTION_LIMIT)
+        || WORKER_LEGACY_PRE_PROJECTION_LIMIT.with(Cell::get)
+}
+
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
 /// replicated-apply state) so unrelated worker-side gates remain unchanged at level 1.
 #[inline]
@@ -1601,6 +1624,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_otlp_openllmetry_cache_aliases: legacy_otlp_openllmetry_cache_aliases_active(),
         legacy_optional_sensor_frame_pose_hz: legacy_optional_sensor_frame_pose_hz_active(),
         legacy_merge_combinator_check: legacy_merge_combinator_check_active(),
+        legacy_pre_projection_limit: legacy_pre_projection_limit_active(),
     }
 }
 
@@ -1649,6 +1673,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_otlp_cache_aliases: bool,
         prev_optional_sensor_frame_pose_hz: bool,
         prev_merge_combinator: bool,
+        prev_pre_proj_limit: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1707,6 +1732,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ
                 .with(|c| c.set(self.prev_optional_sensor_frame_pose_hz));
             WORKER_LEGACY_MERGE_COMBINATOR_CHECK.with(|c| c.set(self.prev_merge_combinator));
+            WORKER_LEGACY_PRE_PROJECTION_LIMIT.with(|c| c.set(self.prev_pre_proj_limit));
         }
     }
     let _restore = Restore {
@@ -1789,6 +1815,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_optional_sensor_frame_pose_hz)),
         prev_merge_combinator: WORKER_LEGACY_MERGE_COMBINATOR_CHECK
             .with(|c| c.replace(ctx.legacy_merge_combinator_check)),
+        prev_pre_proj_limit: WORKER_LEGACY_PRE_PROJECTION_LIMIT
+            .with(|c| c.replace(ctx.legacy_pre_projection_limit)),
     };
     f()
 }
@@ -3721,5 +3749,63 @@ mod tests {
             });
         });
         assert!(helper_checked_l3.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn worker_pool_forwards_level3_pre_projection_limit_gate() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+
+        assert!(!legacy_pre_projection_limit_active());
+
+        let helper_checked_l2 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 33, || {
+            let _level = ApplyLevelScope::enter(2);
+            assert!(legacy_pre_projection_limit_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(legacy_pre_projection_limit_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l2.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(helper_checked_l2.load(Ordering::SeqCst));
+
+        let helper_checked_l3 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 34, || {
+            let _level = ApplyLevelScope::enter(3);
+            assert!(!legacy_pre_projection_limit_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_pre_projection_limit_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
+
+        // Standalone migrations enter `ReplicatedApplyGuard::enter(0)` without an
+        // `ApplyLevelScope` and must run at level 3 (not legacy v1.13.2).
+        let helper_checked_standalone_mig = AtomicBool::new(false);
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!legacy_pre_projection_limit_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_pre_projection_limit_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_standalone_mig.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_standalone_mig.load(Ordering::SeqCst));
     }
 }

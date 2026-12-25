@@ -655,3 +655,95 @@ fn e2e_mixed_version_level2_to_level3_merge_combinator_upgrade() {
     dbs.clear();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_mixed_version_level2_to_level3_pre_projection_limit_upgrade() {
+    assert_eq!(APPLY_LEVEL_MAX, 3);
+    let dir = make_temp_dir("mixed_l2_to_l3_pre_proj_limit");
+    let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+
+    let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+    let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+    for &(id, ref addr) in &addrs {
+        let (node, db) = spawn_replica(&dir, id, addr, &addrs, Some(2), false);
+        nodes.push(Some(node));
+        dbs.push(Some(db));
+    }
+    wait_all_apply_level(&nodes, 2, Duration::from_secs(10));
+
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE l23_ev (id Int64, s String) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(
+        &nodes,
+        "INSERT INTO l23_ev VALUES (1, '2026-01-01 00:00:00'), (2, 'not_a_ts')",
+    );
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE l23_dst (id Int64, hit Int64) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(&nodes, "INSERT INTO l23_dst VALUES (1, 0)");
+
+    // Upgrade 2 of 3 nodes to level 3; cluster stays at apply level 2 until node 3 upgrades.
+    for idx in 0..2 {
+        if let Some(n) = nodes[idx].take() {
+            n.stop();
+        }
+        dbs[idx] = None;
+        let (n_up, db_up) = spawn_replica(&dir, (idx + 1) as u64, &addrs[idx].1, &addrs, None, false);
+        nodes[idx] = Some(n_up);
+        dbs[idx] = Some(db_up);
+    }
+    wait_all_apply_level(&nodes, 2, Duration::from_secs(10));
+
+    // At level 2, replicated LIMIT 1 over unpushable WHERE still projects row 2 (matching v1.13.2).
+    let (lim_l2_idx, lim_l2_res) = commit_ddl_expect_outcome(
+        &nodes,
+        "UPDATE l23_dst SET hit = 1 WHERE (SELECT CAST(s AS DateTime) FROM l23_ev WHERE id + 0 < 10 ORDER BY id LIMIT 1) IS NOT NULL",
+    );
+    assert!(
+        lim_l2_res.is_err(),
+        "level-2 replicated LIMIT 1 must fail on row 2's invalid DateTime cast"
+    );
+    wait_all_applied(&nodes, lim_l2_idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let rows = db.query("SELECT hit FROM l23_dst ORDER BY id").unwrap().rows;
+        assert_eq!(
+            rows,
+            vec![vec![JsonValue::Int(0)]],
+            "node {i}: level-2 replicated LIMIT 1 must keep v1.13.2 post-projection semantics"
+        );
+    }
+
+    // Upgrade node 3 -> cluster adopts apply level 3.
+    if let Some(n3) = nodes[2].take() {
+        n3.stop();
+    }
+    dbs[2] = None;
+    let (n3_up, db3_up) = spawn_replica(&dir, 3, &addrs[2].1, &addrs, None, false);
+    nodes[2] = Some(n3_up);
+    dbs[2] = Some(db3_up);
+    wait_all_apply_level(&nodes, 3, Duration::from_secs(10));
+
+    // At level 3, pre-projection LIMIT 1 skips failing row 2 and updates hit = 1 on all 3 nodes.
+    let lim_l3_idx = commit_ddl(
+        &nodes,
+        "UPDATE l23_dst SET hit = 1 WHERE (SELECT CAST(s AS DateTime) FROM l23_ev WHERE id + 0 < 10 ORDER BY id LIMIT 1) IS NOT NULL",
+    );
+    wait_all_applied(&nodes, lim_l3_idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let rows = db.query("SELECT hit FROM l23_dst ORDER BY id").unwrap().rows;
+        assert_eq!(
+            rows,
+            vec![vec![JsonValue::Int(1)]],
+            "node {i}: level-3 replicated LIMIT 1 must pre-slice before projection"
+        );
+    }
+
+    for n in nodes.drain(..).flatten() {
+        n.stop();
+    }
+    dbs.clear();
+    let _ = fs::remove_dir_all(&dir);
+}
