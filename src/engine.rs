@@ -25640,6 +25640,16 @@ impl TrajectDb {
         db.eval_lsm.raft_entry_progress(shard_id, raft_index)
     }
 
+    /// Return `true` when a SQL materialized view named `name` (case-insensitive) exists in the
+    /// metadata store.
+    pub(crate) fn has_materialized_view(&self, name: &str) -> Result<bool> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.eval_lsm.get_materialized_view(name)?.is_some())
+    }
+
     /// O(1) schema-only lookup for a single relational user table (never clones rows).
     pub fn get_user_table_schema(&self, name: &str) -> Option<Vec<(String, String)>> {
         let Ok(db) = self.inner.read() else {

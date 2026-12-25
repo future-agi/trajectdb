@@ -10137,6 +10137,88 @@ fn execute_statement_inner_body(
             _ => unreachable!(),
         });
     }
+    if crate::cluster::multi_raft::raft_migration_later_statement_already_applied() {
+        match &stmt {
+            Statement::DeleteFrom { table, .. }
+                if table.eq_ignore_ascii_case("spans")
+                    || resolve_custom_table_name(db, table).is_some() =>
+            {
+                return Ok(ok_status_res("DELETE", 0, start));
+            }
+            Statement::UpdateTable { table, .. }
+                if resolve_custom_table_name(db, table).is_some() =>
+            {
+                return Ok(ok_status_res("UPDATE", 0, start));
+            }
+            Statement::AlterTable { table, actions, .. }
+                if !actions.is_empty()
+                    && actions.iter().all(|a| {
+                        matches!(
+                            a,
+                            AlterTableAction::Update { .. } | AlterTableAction::DeleteWhere { .. }
+                        )
+                    })
+                    && resolve_custom_table_name(db, table).is_some() =>
+            {
+                return Ok(ok_status_res(&format!("ALTER TABLE {table}"), 0, start));
+            }
+            Statement::CreateMaterializedView { name, .. } if db.has_materialized_view(name)? => {
+                return Ok(QueryResult {
+                    columns: vec!["view_name".into(), "status".into(), "row_count".into()],
+                    rows: vec![vec![
+                        JsonValue::String(name.clone()),
+                        JsonValue::String("CREATED".into()),
+                        JsonValue::Int(0),
+                    ]],
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    segments_scanned: 0,
+                    segments_pruned: 0,
+                    text_output: None,
+                    extra_json: None,
+                });
+            }
+            Statement::CreateClickHouseMv { name, .. }
+                if db
+                    .mv_catalog()
+                    .get_mv(name)?
+                    .is_some_and(|def| def.name.eq_ignore_ascii_case(name))
+                    || db
+                        .mv_catalog()
+                        .get_mv(&name.to_ascii_lowercase())?
+                        .is_some_and(|def| def.name.eq_ignore_ascii_case(name)) =>
+            {
+                return Ok(QueryResult {
+                    columns: vec!["view_name".into(), "status".into(), "row_count".into()],
+                    rows: vec![vec![
+                        JsonValue::String(name.clone()),
+                        JsonValue::String("CREATED".into()),
+                        JsonValue::Int(0),
+                    ]],
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    segments_scanned: 0,
+                    segments_pruned: 0,
+                    text_output: None,
+                    extra_json: None,
+                });
+            }
+            Statement::RefreshMaterializedView { name } if db.has_materialized_view(name)? => {
+                return Ok(QueryResult {
+                    columns: vec!["view_name".into(), "status".into(), "row_count".into()],
+                    rows: vec![vec![
+                        JsonValue::String(name.clone()),
+                        JsonValue::String("REFRESHED".into()),
+                        JsonValue::Int(0),
+                    ]],
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    segments_scanned: 0,
+                    segments_pruned: 0,
+                    text_output: None,
+                    extra_json: None,
+                });
+            }
+            _ => {}
+        }
+    }
     match stmt {
         Statement::Select(sel) => execute_select(db, sel, start, active_role, session_id, qctx),
         Statement::SetOp {
@@ -11123,6 +11205,9 @@ fn execute_statement_inner_body(
                             mut assignments,
                             mut where_clause,
                         } => {
+                            if crate::cluster::multi_raft::raft_migration_later_statement_already_applied() {
+                                continue;
+                            }
                             let schema = db.custom_tables().describe_table(&actual_name)?;
                             schema.check_owner_access(
                                 caller.role_name.as_deref(),
@@ -11202,6 +11287,9 @@ fn execute_statement_inner_body(
                             affected += updated;
                         }
                         AlterTableAction::DeleteWhere { mut where_clause } => {
+                            if crate::cluster::multi_raft::raft_migration_later_statement_already_applied() {
+                                continue;
+                            }
                             let schema = db.custom_tables().describe_table(&actual_name)?;
                             schema.check_owner_access(
                                 caller.role_name.as_deref(),
