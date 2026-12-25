@@ -47,11 +47,13 @@ COMMENT 'Immutable prompt execution audit trail';
 
 ### 2. `ReplacingMergeTree` (LWW, Tombstones & PeerDB CDC)
 
-Deduplicates rows sharing the exact `ORDER BY` sorting key using TrajectDB's deterministic **3-level LWW tie-breaker**:
+Deduplicates rows sharing the exact `ORDER BY` sorting key:
 
-1. **Strictly higher version wins:** `incoming[ver_col] > existing[ver_col]`.
-2. **Tombstone beats live row at equal version:** If `ver` is equal, a row with `is_deleted = 1` (or `_peerdb_is_deleted = 1`) beats a live row (`0`).
-3. **Write-order tie-breaker:** At equal version and delete flag, the strictly higher monotonic `write_seq` wins.
+- **With a version column** (an explicit `ReplacingMergeTree(ver)` / `ReplacingMergeTree(ver, is_deleted)` argument, or a declared `_version` / `_peerdb_version` column on a bare `ReplacingMergeTree()`): uses TrajectDB's deterministic **3-level LWW tie-breaker**:
+  1. **Strictly higher version wins:** `incoming[ver_col] > existing[ver_col]`.
+  2. **Tombstone beats live row at equal version:** If `ver` is equal, a delete row (`1`) beats a live row (`0`).
+  3. **Write-order tie-breaker:** At equal version and delete flag, the strictly higher monotonic `write_seq` wins.
+- **Bare `ReplacingMergeTree()` with no version column:** On newly created standalone tables, deduplication uses **write order** (`write_seq`) first — matching ClickHouse's bare `ReplacingMergeTree` semantics — so a plain `version` or `is_deleted` user column (or an undeclared JSON key) is treated as ordinary user data, and a live row inserted after a `_peerdb_is_deleted = 1` row becomes visible again. Existing tables created on earlier releases and Multi-Raft cluster tables preserve the legacy implicit `version` / `is_deleted` lookup.
 
 <!-- test -->
 ```sql
@@ -74,15 +76,13 @@ WHERE project_id = 'acme_prod';
 OPTIMIZE TABLE session_versions FINAL;
 ```
 
-!!! tip "Implicit Version / Delete Columns & PeerDB / CDC Compatibility"
-    When `ReplacingMergeTree` is created **without** a version argument (`ReplacingMergeTree` / `ReplacingMergeTree()`), TrajectDB uses a **declared** `_version` or `_peerdb_version` column if present; otherwise write order (`write_seq`) decides, matching ClickHouse. Plain user columns named `version` (and undeclared JSON keys) are **never** used implicitly — pass `ReplacingMergeTree(version)` explicitly when a `version` column should control merge ordering.
-
-    Similarly, when no `is_deleted` engine argument is given, only a **declared** `_peerdb_is_deleted` column is recognized implicitly (never a plain user `is_deleted` column or undeclared JSON key). `SHOW CREATE TABLE` displays the effective version (and delete) column whenever an explicit or recognized implicit column is active.
+!!! tip "PeerDB / CDC Compatibility"
+    TrajectDB natively recognizes declared `_version`, `_peerdb_version`, and `_peerdb_is_deleted` columns on bare `ReplacingMergeTree` tables (as well as explicit `version_col` and `is_deleted_col` engine arguments), allowing direct drop-in ingestion from PostgreSQL CDC pipelines without affecting plain user `version` or `is_deleted` columns on new standalone tables.
 
 !!! note "Delete rows survive compaction, as in ClickHouse"
-    `OPTIMIZE TABLE ... FINAL`, `VACUUM [TABLE]` and `SYSTEM COMPACT` drop every superseded version of a key but keep the winning delete row (`is_deleted = 1` or `_peerdb_is_deleted = 1`). A row with a lower version that arrives later, for example a late CDC event, therefore stays hidden under `FINAL`. A `SELECT` from a `ReplacingMergeTree` resolves versions with or without `FINAL`, so delete rows never appear in query results, unlike ClickHouse, where a `SELECT` without `FINAL` can return them. Kept delete rows stay on disk and are reported as `delete_rows_kept`. While a table holds one, every `SELECT` on the table runs that version resolution, until a compaction leaves no delete row, for example `OPTIMIZE TABLE ... FINAL CLEANUP`. Earlier releases dropped delete rows on every explicit compaction, so such a late row became visible again.
+    `OPTIMIZE TABLE ... FINAL`, `VACUUM [TABLE]` and `SYSTEM COMPACT` drop every superseded version of a key but keep the winning delete row (the engine's `is_deleted` argument, declared `_peerdb_is_deleted`, or legacy `is_deleted` on existing/Multi-Raft tables). A row with a lower version that arrives later, for example a late CDC event, therefore stays hidden under `FINAL`. A `SELECT` from a `ReplacingMergeTree` resolves versions with or without `FINAL`, so delete rows never appear in query results, unlike ClickHouse, where a `SELECT` without `FINAL` can return them. Kept delete rows stay on disk and are reported as `delete_rows_kept`. While a table holds one, every `SELECT` on the table runs that version resolution, until a compaction leaves no delete row, for example `OPTIMIZE TABLE ... FINAL CLEANUP`. Earlier releases dropped delete rows on every explicit compaction, so such a late row became visible again.
 
-    `OPTIMIZE TABLE <table> FINAL CLEANUP` also drops the delete rows. It needs a `ReplacingMergeTree` with a delete column (the engine's `is_deleted` argument, or a declared `_peerdb_is_deleted` column) and the table setting `allow_experimental_replacing_merge_with_cleanup = 1`; otherwise it is refused. After `CLEANUP`, a lower-version row inserted later for a deleted key is visible again, the same limit ClickHouse documents. A table `TTL` can also remove an expired delete row, with the same effect. An `ALTER TABLE ... UPDATE` or `UPDATE ... SET` that matches at least one row of a `ReplacingMergeTree` rewrites the table from its live rows, so it also drops every delete row, with the same effect. The ClickHouse table setting `clean_deleted_rows` is not implemented and has no effect on compaction.
+    `OPTIMIZE TABLE <table> FINAL CLEANUP` also drops the delete rows. It needs a `ReplacingMergeTree` with a recognized delete column (the engine's `is_deleted` argument, a declared `_peerdb_is_deleted` column, or `is_deleted` on existing/Multi-Raft tables) and the table setting `allow_experimental_replacing_merge_with_cleanup = 1`; otherwise it is refused. After `CLEANUP`, a lower-version row inserted later for a deleted key is visible again, the same limit ClickHouse documents. A table `TTL` can also remove an expired delete row, with the same effect. An `ALTER TABLE ... UPDATE` or `UPDATE ... SET` that matches at least one row of a `ReplacingMergeTree` rewrites the table from its live rows, so it also drops every delete row, with the same effect. The ClickHouse table setting `clean_deleted_rows` is not implemented and has no effect on compaction.
 
     On a Multi-Raft shard, compaction statements keep delete rows only once every replica runs a build that supports it; until then they keep the earlier behaviour, and `FINAL CLEANUP` is refused. See [Rolling upgrades](../operations/upgrades.md).
 

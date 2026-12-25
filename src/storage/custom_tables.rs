@@ -12869,6 +12869,12 @@ pub struct CustomTableSchema {
     /// Persistent per-table random UUID disambiguating remote `.ctseg` keys across
     /// `DROP TABLE` + `CREATE TABLE` recreations (empty on legacy pre-v1.12 metadata).
     pub table_uuid: String,
+    /// For bare `ReplacingMergeTree` tables (no explicit version/delete engine arguments),
+    /// starting `write_seq` at or above which write order decides instead of legacy implicit
+    /// `version` fallback (ignored while `_version` or `_peerdb_version` is declared), and
+    /// implicit delete detection recognizes only a declared `_peerdb_is_deleted` column.
+    /// `None` preserves legacy rules on existing tables and Multi-Raft shards prior to level 3.
+    pub write_order_from_seq: Option<u64>,
 }
 
 impl CustomTableSchema {
@@ -12900,6 +12906,7 @@ impl CustomTableSchema {
             indexes: Vec::new(),
             projections: Vec::new(),
             table_uuid: generate_table_uuid(),
+            write_order_from_seq: None,
         };
         schema.ensure_col_ids();
         schema
@@ -13023,9 +13030,39 @@ impl CustomTableSchema {
         )
     }
 
-    /// Effective `ReplacingMergeTree` version column under current (non-legacy) semantics:
-    /// explicit engine argument if given, otherwise a declared `_version` or `_peerdb_version`
-    /// column (never a plain user `version` column or an undeclared JSON key).
+    /// `true` when the table uses `ReplacingMergeTree` with no explicit version or delete
+    /// column arguments.
+    pub(crate) fn is_bare_replacing_engine(&self) -> bool {
+        matches!(
+            self.engine,
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
+                is_deleted_col: None,
+            }
+        )
+    }
+
+    /// Starting `write_seq` at or above which write order (`write_seq`) decides `ReplacingMergeTree`
+    /// winners on this table. Returns `None` when the engine has explicit arguments, when no mark
+    /// is set in the schema, or while a declared `_version` or `_peerdb_version` column is present.
+    pub(crate) fn write_order_from(&self) -> Option<u64> {
+        if !self.is_bare_replacing_engine() {
+            return None;
+        }
+        let mark = self.write_order_from_seq?;
+        if self
+            .columns
+            .iter()
+            .any(|c| c.name == "_version" || c.name == "_peerdb_version")
+        {
+            return None;
+        }
+        Some(mark)
+    }
+
+    /// Declared `ReplacingMergeTree` version column under the declared-only rule: explicit engine
+    /// argument if given, otherwise a declared `_version` or `_peerdb_version` column (never a
+    /// plain user `version` column or an undeclared JSON key).
     pub(crate) fn effective_replacing_version_col(&self) -> Option<&str> {
         let CustomTableEngine::ReplacingMergeTree { version_col, .. } = &self.engine else {
             return None;
@@ -13042,9 +13079,9 @@ impl CustomTableSchema {
         None
     }
 
-    /// Effective `ReplacingMergeTree` delete tombstone column under current (non-legacy)
-    /// semantics: explicit engine argument if given, otherwise a declared `_peerdb_is_deleted`
-    /// column (never a plain user `is_deleted` column or an undeclared JSON key).
+    /// Declared `ReplacingMergeTree` delete column under the declared-only rule: explicit engine
+    /// argument if given, otherwise a declared `_peerdb_is_deleted` column (never a plain user
+    /// `is_deleted` column or an undeclared JSON key).
     pub(crate) fn effective_replacing_is_deleted_col(&self) -> Option<&str> {
         let CustomTableEngine::ReplacingMergeTree { is_deleted_col, .. } = &self.engine else {
             return None;
@@ -13058,35 +13095,72 @@ impl CustomTableSchema {
         None
     }
 
-    /// Informational warning emitted when opening an existing `ReplacingMergeTree` table whose
-    /// engine omits an explicit `version` and/or `is_deleted` argument while declaring a plain
-    /// `version` and/or `is_deleted` column that is no longer used implicitly for merges.
+    /// Signature of declared implicit version/delete columns on a `ReplacingMergeTree` table, used
+    /// to invalidate cached `clean_deduped` state when `ALTER TABLE` adds, drops, or renames them.
+    fn replacing_implicit_col_signature(&self) -> (bool, bool, bool, bool) {
+        match self.engine {
+            CustomTableEngine::ReplacingMergeTree {
+                ref version_col,
+                ref is_deleted_col,
+            } => (
+                version_col.is_none() && self.columns.iter().any(|c| c.name == "_version"),
+                version_col.is_none() && self.columns.iter().any(|c| c.name == "_peerdb_version"),
+                is_deleted_col.is_none()
+                    && self.columns.iter().any(|c| c.name == "_peerdb_is_deleted"),
+                is_deleted_col.is_none() && self.columns.iter().any(|c| c.name == "is_deleted"),
+            ),
+            _ => (false, false, false, false),
+        }
+    }
+
+    /// Informational warning emitted when opening a bare `ReplacingMergeTree` table that declares
+    /// a plain `version` and/or `is_deleted` column without a recognized implicit system column.
     pub(crate) fn replacing_implicit_col_open_notice(&self) -> Option<String> {
-        let CustomTableEngine::ReplacingMergeTree {
-            version_col,
-            is_deleted_col,
-        } = &self.engine
-        else {
+        if !self.is_bare_replacing_engine() {
             return None;
-        };
-        let has_plain_version = version_col.is_none()
-            && self.effective_replacing_version_col().is_none()
+        }
+        let has_plain_version = self.effective_replacing_version_col().is_none()
             && self.columns.iter().any(|c| c.name == "version");
-        let has_plain_is_deleted = is_deleted_col.is_none()
-            && self.effective_replacing_is_deleted_col().is_none()
+        let has_plain_is_deleted = self.effective_replacing_is_deleted_col().is_none()
             && self.columns.iter().any(|c| c.name == "is_deleted");
+        let detail = if let Some(mark) = self.write_order_from_seq {
+            format!(
+                concat!(
+                    "write order decides for rows with write_seq >= {} unless explicit ",
+                    "ReplacingMergeTree(...) or declared ",
+                    "_version/_peerdb_version/_peerdb_is_deleted columns are configured"
+                ),
+                mark
+            )
+        } else {
+            concat!(
+                "this unmarked table currently keeps legacy implicit resolution; specify explicit ",
+                "ReplacingMergeTree(version) or ReplacingMergeTree(version, is_deleted) if you ",
+                "rely on these columns"
+            )
+            .to_string()
+        };
         match (has_plain_version, has_plain_is_deleted) {
             (true, true) => Some(format!(
-                "[trajectdb] WARN: custom table '{}' uses ReplacingMergeTree without explicit                  version/is_deleted arguments and declares 'version' and 'is_deleted'                  columns; neither column is used implicitly for merge resolution (write order                  decides unless explicit ReplacingMergeTree(version, is_deleted) or declared                  _version/_peerdb_version/_peerdb_is_deleted columns are configured)",
-                self.name
+                concat!(
+                    "[trajectdb] WARN: custom table '{}' uses ReplacingMergeTree without explicit ",
+                    "version/is_deleted arguments and declares 'version' and 'is_deleted' columns; {}"
+                ),
+                self.name, detail
             )),
             (true, false) => Some(format!(
-                "[trajectdb] WARN: custom table '{}' uses ReplacingMergeTree without a version                  argument and declares a 'version' column; 'version' is no longer used                  implicitly as the merge version (write order decides unless explicit                  ReplacingMergeTree(version) or a declared _version/_peerdb_version column is                  configured)",
-                self.name
+                concat!(
+                    "[trajectdb] WARN: custom table '{}' uses ReplacingMergeTree without a version ",
+                    "argument and declares a 'version' column; {}"
+                ),
+                self.name, detail
             )),
             (false, true) => Some(format!(
-                "[trajectdb] WARN: custom table '{}' uses ReplacingMergeTree without an                  is_deleted argument and declares an 'is_deleted' column; 'is_deleted'                  is no longer used implicitly as a delete column (unless explicit                  ReplacingMergeTree(ver, is_deleted) or a declared _peerdb_is_deleted column is                  configured)",
-                self.name
+                concat!(
+                    "[trajectdb] WARN: custom table '{}' uses ReplacingMergeTree without an ",
+                    "is_deleted argument and declares an 'is_deleted' column; {}"
+                ),
+                self.name, detail
             )),
             (false, false) => None,
         }
@@ -13515,6 +13589,14 @@ impl CustomTableSchema {
                 JsonValue::String(self.table_uuid.clone()),
             );
         }
+        if let Some(seq) = self.write_order_from_seq {
+            let val = if seq <= i64::MAX as u64 {
+                JsonValue::Int(seq as i64)
+            } else {
+                JsonValue::UInt(seq)
+            };
+            m.insert("write_order_from_seq".into(), val);
+        }
         JsonValue::Object(m)
     }
 
@@ -13647,6 +13729,7 @@ impl CustomTableSchema {
             })
             .unwrap_or("")
             .to_string();
+        let write_order_from_seq = v.get("write_order_from_seq").and_then(|x| x.as_u64());
         let mut schema = Self {
             name,
             columns,
@@ -13669,6 +13752,7 @@ impl CustomTableSchema {
             indexes,
             projections,
             table_uuid,
+            write_order_from_seq,
         };
         schema.ensure_col_ids();
         Ok(schema)
@@ -18184,6 +18268,22 @@ impl CustomTableStore {
             | CustomTableEngine::ReplacingMergeTree { .. }
             | CustomTableEngine::AggregatingMergeTree => {}
         }
+        // Always overwrite `write_order_from_seq` on CREATE so callers cannot inject a mark via a
+        // cloned schema. Standalone bare `ReplacingMergeTree` tables start at 0; replicated
+        // entries and stores attached to any Multi-Raft shard keep `None`.
+        let shard_attached = self.is_multi_raft_member()
+            || self
+                .shard_apply_levels
+                .read()
+                .is_ok_and(|levels| !levels.is_empty());
+        schema.write_order_from_seq = if schema.is_bare_replacing_engine()
+            && !crate::cluster::apply_level::in_scoped_apply_level()
+            && !shard_attached
+        {
+            Some(0)
+        } else {
+            None
+        };
         schema.ensure_col_ids();
         // Always assign a fresh per-table UUID so DROP TABLE + CREATE TABLE (even when reusing a
         // cloned schema) NEVER collides with previously published remote `.ctseg` segment keys!
@@ -21323,7 +21423,60 @@ impl CustomTableStore {
                 set.insert(p.col.clone());
             }
             if apply_final {
-                collect_lww_required_cols(&state.schema, &mut set);
+                match &state.schema.engine {
+                    CustomTableEngine::ReplacingMergeTree {
+                        version_col,
+                        is_deleted_col,
+                    } => {
+                        for k in &state.schema.order_by {
+                            set.insert(k.clone());
+                        }
+                        if let Some(vc) = version_col {
+                            set.insert(vc.clone());
+                        } else {
+                            set.insert("_version".into());
+                            set.insert("_peerdb_version".into());
+                            set.insert("version".into());
+                        }
+                        if let Some(dc) = is_deleted_col {
+                            set.insert(dc.clone());
+                        } else {
+                            set.insert("is_deleted".into());
+                            set.insert("_peerdb_is_deleted".into());
+                        }
+                    }
+                    CustomTableEngine::SummingMergeTree { cols } => {
+                        for k in &state.schema.order_by {
+                            set.insert(k.clone());
+                        }
+                        if cols.is_empty() {
+                            for c in &state.schema.columns {
+                                set.insert(c.name.clone());
+                            }
+                        } else {
+                            for c in cols {
+                                set.insert(c.clone());
+                            }
+                        }
+                    }
+                    CustomTableEngine::CollapsingMergeTree { sign_col } => {
+                        for k in &state.schema.order_by {
+                            set.insert(k.clone());
+                        }
+                        set.insert(sign_col.clone());
+                    }
+                    CustomTableEngine::VersionedCollapsingMergeTree {
+                        sign_col,
+                        version_col,
+                    } => {
+                        for k in &state.schema.order_by {
+                            set.insert(k.clone());
+                        }
+                        set.insert(sign_col.clone());
+                        set.insert(version_col.clone());
+                    }
+                    CustomTableEngine::MergeTree | CustomTableEngine::AggregatingMergeTree => {}
+                }
             }
             set
         });
@@ -35095,11 +35248,22 @@ impl CustomTableStore {
         // change (so pre-ALTER WAL frames can never conflict with new/encrypted columns on reopen).
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let prev_implicit_sig = state.schema.replacing_implicit_col_signature();
         col.col_id = state.schema.next_col_id;
         state.schema.next_col_id = state.schema.next_col_id.saturating_add(1);
         state.schema.columns.insert(insert_idx, col);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
+        if (state.clean_deduped || state.clean_deduped_level2)
+            && prev_implicit_sig != state.schema.replacing_implicit_col_signature()
+        {
+            state.clean_deduped = false;
+            state.clean_deduped_level2 = false;
+            let table_dir = self.table_dir(&state.schema.name);
+            fs::create_dir_all(&table_dir)?;
+            let manifest = state.manifest_with_raft_step(None);
+            write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
+        }
         self.persist_entry(state, None)?;
         drop(guard);
         drop(_publish_guard);
@@ -35200,6 +35364,7 @@ impl CustomTableStore {
 
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let prev_implicit_sig = state.schema.replacing_implicit_col_signature();
         let removed = state.schema.columns.remove(idx);
         if !state.schema.dropped_col_ids.contains(&removed.col_id) {
             state.schema.dropped_col_ids.push(removed.col_id);
@@ -35221,6 +35386,17 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
+        if (state.clean_deduped || state.clean_deduped_level2)
+            && prev_implicit_sig != state.schema.replacing_implicit_col_signature()
+        {
+            state.clean_deduped = false;
+            state.clean_deduped_level2 = false;
+            let table_dir = self.table_dir(&state.schema.name);
+            fs::create_dir_all(&table_dir)?;
+            let kr = self.key_ring_clone();
+            let manifest = state.manifest_with_raft_step(None);
+            write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
+        }
         self.block_cache.invalidate_table(table);
         self.persist_entry(state, None)?;
         drop(guard);
@@ -35359,6 +35535,7 @@ impl CustomTableStore {
 
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let prev_implicit_sig = state.schema.replacing_implicit_col_signature();
         state.schema.columns[idx].name = new_name.to_string();
         for idx_def in &mut state.schema.indexes {
             if let Some(new_expr) = rewrite_text_index_expr_col(&idx_def.expr, old_name, new_name) {
@@ -35419,6 +35596,17 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
+        if (state.clean_deduped || state.clean_deduped_level2)
+            && prev_implicit_sig != state.schema.replacing_implicit_col_signature()
+        {
+            state.clean_deduped = false;
+            state.clean_deduped_level2 = false;
+            let table_dir = self.table_dir(&state.schema.name);
+            fs::create_dir_all(&table_dir)?;
+            let kr = self.key_ring_clone();
+            let manifest = state.manifest_with_raft_step(None);
+            write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
+        }
         self.persist_entry(state, None)?;
         drop(guard);
         drop(_publish_guard);
@@ -36623,35 +36811,6 @@ impl CustomTableStore {
         self.node_local_legacy_relational_coercion_store_wide()
     }
 
-    /// Returns `true` when a node-local compaction on `state` must keep pre-level-3 implicit
-    /// `ReplacingMergeTree` column fallback because the owning Multi-Raft shard(s) have not yet
-    /// adopted [`crate::cluster::apply_level::LEVEL_REPLACING_IMPLICIT_VERSION`].
-    fn node_local_legacy_replacing_implicit_version_for_table(&self, state: &TableState) -> bool {
-        if crate::cluster::apply_level::legacy_replacing_implicit_version_active() {
-            return true;
-        }
-        if crate::engine::in_replicated_apply()
-            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
-        {
-            return false;
-        }
-        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
-            return state
-                .applied_raft_indices
-                .keys()
-                .chain(state.applied_raft_steps.keys())
-                .any(|&sid| {
-                    self.shard_apply_level_below(
-                        sid,
-                        crate::cluster::apply_level::LEVEL_REPLACING_IMPLICIT_VERSION,
-                    )
-                });
-        }
-        self.node_local_shard_apply_level_below_store_wide(
-            crate::cluster::apply_level::LEVEL_REPLACING_IMPLICIT_VERSION,
-        )
-    }
-
     fn node_local_shard_apply_level_below_store_wide(&self, min_level: u32) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && !levels.is_empty()
@@ -36794,31 +36953,24 @@ impl CustomTableStore {
     }
 
     /// Refuse `OPTIMIZE TABLE ... FINAL CLEANUP` unless `table` is a `ReplacingMergeTree` with
-    /// a delete column (declared as the engine's `is_deleted` argument, or a declared implicit
-    /// `_peerdb_is_deleted` column; pre-level-3 Multi-Raft apply also accepts a declared
-    /// `is_deleted` column) and its table setting `allow_experimental_replacing_merge_with_cleanup`
-    /// is enabled, as ClickHouse requires.
+    /// a delete column (declared as the engine's `is_deleted` argument, or the implicit
+    /// `is_deleted` / `_peerdb_is_deleted` column) and its table setting
+    /// `allow_experimental_replacing_merge_with_cleanup` is enabled, as ClickHouse requires.
     pub fn check_cleanup_allowed(&self, table: &str) -> Result<()> {
         let schema = self.describe_table(table)?;
-        let legacy = crate::cluster::apply_level::legacy_replacing_implicit_version_active();
         let has_delete_col = match &schema.engine {
+            CustomTableEngine::ReplacingMergeTree { is_deleted_col: Some(_), .. } => true,
             CustomTableEngine::ReplacingMergeTree {
-                is_deleted_col: Some(_),
-                ..
-            } => true,
-            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
                 is_deleted_col: None,
-                ..
-            } => {
-                if legacy {
-                    schema
-                        .columns
-                        .iter()
-                        .any(|c| c.name == "is_deleted" || c.name == "_peerdb_is_deleted")
-                } else {
-                    schema.effective_replacing_is_deleted_col().is_some()
-                }
-            }
+            } if schema.write_order_from_seq == Some(0) => schema
+                .columns
+                .iter()
+                .any(|c| c.name == "_peerdb_is_deleted"),
+            CustomTableEngine::ReplacingMergeTree { is_deleted_col: None, .. } => schema
+                .columns
+                .iter()
+                .any(|c| c.name == "is_deleted" || c.name == "_peerdb_is_deleted"),
             _ => false,
         };
         if !has_delete_col {
@@ -37020,7 +37172,6 @@ impl CustomTableStore {
             .filter(|c| is_retired_missing_named_key(c, kr.as_ref(), &retired_keys))
             .map(|c| c.name.clone())
             .collect();
-        let legacy_replacing = self.node_local_legacy_replacing_implicit_version_for_table(state);
         let required_compact_cols: Option<HashSet<String>> = if retired_col_names.is_empty() {
             None
         } else {
@@ -37029,10 +37180,7 @@ impl CustomTableStore {
                 .map(|c| c.to_ascii_lowercase())
                 .collect();
             let mut engine_req: HashSet<String> = HashSet::new();
-            crate::cluster::apply_level::with_worker_legacy_replacing_implicit_version(
-                legacy_replacing,
-                || collect_lww_required_cols(&state.schema, &mut engine_req),
-            );
+            collect_lww_required_cols(&state.schema, &mut engine_req);
             let mut needed_for_engine_or_ttl = engine_req
                 .iter()
                 .any(|c| retired_low.contains(&c.to_ascii_lowercase()));
@@ -37075,33 +37223,30 @@ impl CustomTableStore {
         )?;
         check_shutdown()?;
         let rows_read = all_rows.len();
-        let is_rmt = matches!(
-            state.schema.engine,
-            CustomTableEngine::ReplacingMergeTree { .. }
-        );
+        let rmt_delete_col = match &state.schema.engine {
+            CustomTableEngine::ReplacingMergeTree { is_deleted_col, .. } => {
+                Some(is_deleted_col.clone())
+            }
+            _ => None,
+        };
         let (mut compacted, engine_dropped, mut delete_rows_kept) =
             if state.schema.engine.has_final_merge_semantics() {
-                crate::cluster::apply_level::with_worker_legacy_replacing_implicit_version(
-                    legacy_replacing,
+                crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
+                    legacy_coercion,
                     || {
-                        crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
-                            legacy_coercion,
-                            || {
-                                resolve_engine_final_for_compaction_cancellable(
-                                    &all_rows,
-                                    &state.schema,
-                                    &state.col_types,
-                                    opts.keep_delete_rows,
-                                    shutdown_cancel,
-                                )
-                            },
+                        resolve_engine_final_for_compaction_cancellable(
+                            &all_rows,
+                            &state.schema,
+                            &state.col_types,
+                            opts.keep_delete_rows,
+                            shutdown_cancel,
                         )
                     },
                 )?
             } else {
                 (all_rows, 0, 0)
             };
-        let delete_rows_purged = if is_rmt { engine_dropped } else { 0 };
+        let delete_rows_purged = if rmt_delete_col.is_some() { engine_dropped } else { 0 };
         let versions_collapsed =
             rows_read.saturating_sub(compacted.len().saturating_add(delete_rows_purged));
         let mut ttl_expired = 0usize;
@@ -37119,12 +37264,10 @@ impl CustomTableStore {
             compacted = surviving;
             ttl_expired = before_ttl.saturating_sub(compacted.len());
             // A TTL rule can expire a kept delete row too, as in ClickHouse.
-            if ttl_expired > 0 && delete_rows_kept > 0 && is_rmt {
-                let del_lookup =
-                    ReplacingDeleteLookup::for_schema(&state.schema, legacy_replacing);
+            if ttl_expired > 0 && delete_rows_kept > 0 && rmt_delete_col.is_some() {
                 delete_rows_kept = compacted
                     .iter()
-                    .filter(|r| is_row_deleted(&r.data, del_lookup))
+                    .filter(|r| is_row_deleted_for_schema(r, &state.schema))
                     .count();
             }
         }
@@ -40769,6 +40912,57 @@ impl CustomTableStore {
     /// directory lock: a read-only opener shares the directory with other processes and must not
     /// write. Errors are logged, not returned: the rows are already durable in the directory, and
     /// a table whose record was not written gets it at its next flush.
+    /// Remove `write_order_from_seq` from every custom table schema in this store and persist the
+    /// catalog updates durably. Used when attaching a store to a Multi-Raft shard so every replica
+    /// evaluates `ReplacingMergeTree` tables identically. Fails closed on any persistence error.
+    pub(crate) fn clear_replacing_write_order_marks(&self) -> Result<usize> {
+        let mut cleared = 0usize;
+        self.tables.flush_all(|name, slot| {
+            let cur = slot.current()?;
+            if cur.schema.write_order_from_seq.is_none() {
+                return Ok(());
+            }
+            drop(cur);
+            let mut edit = slot.edit(name)?;
+            if edit.schema.write_order_from_seq.is_none() {
+                edit.discard();
+                return Ok(());
+            }
+            #[cfg(test)]
+            if let Some(err) = CLEAR_WRITE_ORDER_MARKS_FAIL.with(|slot| slot.borrow_mut().take()) {
+                edit.discard();
+                return Err(err);
+            }
+            if edit.clean_deduped || edit.clean_deduped_level2 {
+                edit.clean_deduped = false;
+                edit.clean_deduped_level2 = false;
+                let table_dir = self.table_dir(&edit.schema.name);
+                if let Err(err) = fs::create_dir_all(&table_dir)
+                    .map_err(DbError::from)
+                    .and_then(|()| {
+                        let kr = self.key_ring_clone();
+                        let manifest = edit.manifest_with_raft_step(None);
+                        write_table_manifest(&table_dir, &edit.schema.name, &manifest, kr.as_ref())
+                    })
+                {
+                    edit.discard();
+                    return Err(err);
+                }
+            }
+            edit.schema.write_order_from_seq = None;
+            if let Err(err) = self.persist_entry(&edit, None) {
+                edit.discard();
+                return Err(err);
+            }
+            cleared += 1;
+            Ok(())
+        })?;
+        if cleared > 0 && self.catalog_log.has_pending() && !self.has_interrupted_rename() {
+            self.fold_catalog(false)?;
+        }
+        Ok(cleared)
+    }
+
     pub fn record_unrecorded_flushes(&self) {
         let mut recorded = false;
         let scan_res = self.tables.flush_all(|name, slot| {
@@ -51747,6 +51941,66 @@ fn ctseg_zone_map_payload_len(zone_map: Option<&ZoneMapRange>) -> usize {
     }
 }
 
+const CTSEG_LONG_TYPE_MARKER_PREFIX: &str = "Dynamic('long-type:";
+const CTSEG_LONG_TYPE_MARKER_SUFFIX: &str = "')";
+
+#[inline]
+fn is_json_shred_col_id(col_id: u32) -> bool {
+    (ct_json_shred::JSON_SHRED_COL_ID_START..ct_json_shred::JSON_SHRED_COL_ID_END).contains(&col_id)
+}
+
+fn ctseg_long_type_hash_hex(type_str: &str) -> String {
+    let digest = crate::crypto::blake3::hash(type_str.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn parse_ctseg_long_type_marker(type_str: &str) -> Option<&str> {
+    let hash = type_str
+        .strip_prefix(CTSEG_LONG_TYPE_MARKER_PREFIX)?
+        .strip_suffix(CTSEG_LONG_TYPE_MARKER_SUFFIX)?;
+    if hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
+/// Directory type string for a `.ctseg` entry. Types whose ClickHouse text fits in `u16` are
+/// written verbatim; longer types are encoded as `Dynamic('long-type:<64-hex-blake3>')` so
+/// both older readers (`CustomColType::Dynamic`) and schema-aware readers can open the segment.
+fn ctseg_dir_type_str(col_type: &CustomColType) -> String {
+    let type_s = col_type.to_ch_type_str();
+    if type_s.len() > u16::MAX as usize {
+        format!(
+            "{CTSEG_LONG_TYPE_MARKER_PREFIX}{}{CTSEG_LONG_TYPE_MARKER_SUFFIX}",
+            ctseg_long_type_hash_hex(&type_s)
+        )
+    } else {
+        type_s
+    }
+}
+
+/// Directory column name for a `.ctseg` entry. Regular columns are looked up by `col_id`, so
+/// names longer than `u16::MAX` outside the shredded sub-column range are truncated at a UTF-8
+/// character boundary; shredded sub-column names are returned unchanged so encoding refuses any
+/// over-limit entry.
+fn ctseg_dir_col_name(col_id: u32, col_name: &str) -> &str {
+    let max_len = u16::MAX as usize;
+    if col_name.len() <= max_len || is_json_shred_col_id(col_id) {
+        return col_name;
+    }
+    let mut end = max_len;
+    while end > 0 && !col_name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &col_name[..end]
+}
+
 /// Length of `encode_ctseg_directory(entries)` without building it.
 fn ctseg_directory_len(entries: &[CtsegColEntry]) -> usize {
     // Fixed part of an entry: col_id(4) + name_len(2) + type_len(2) + non_null(4) + offset(8)
@@ -51755,8 +52009,8 @@ fn ctseg_directory_len(entries: &[CtsegColEntry]) -> usize {
     let mut len = 4usize;
     for e in entries {
         let entry_len = FIXED_ENTRY_BYTES
-            + e.col_name.len()
-            + e.col_type.to_ch_type_str().len()
+            + ctseg_dir_col_name(e.col_id, &e.col_name).len()
+            + ctseg_dir_type_str(&e.col_type).len()
             + ctseg_zone_map_payload_len(e.zone_map.as_ref());
         len = len.saturating_add(entry_len);
     }
@@ -51797,17 +52051,33 @@ fn fit_ctseg_directory_zone_maps(entries: &mut [CtsegColEntry], limit: usize) {
     }
 }
 
-fn encode_ctseg_directory(entries: &[CtsegColEntry]) -> Vec<u8> {
+fn encode_ctseg_directory(entries: &[CtsegColEntry]) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(4 + entries.len() * 64);
     buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for e in entries {
         buf.extend_from_slice(&e.col_id.to_le_bytes());
-        let name_b = e.col_name.as_bytes();
-        buf.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        let name_b = ctseg_dir_col_name(e.col_id, &e.col_name).as_bytes();
+        let name_len = u16::try_from(name_b.len()).map_err(|_| {
+            DbError::InvalidArgument(format!(
+                ".ctseg column id {} name length {} exceeds {}-byte directory limit",
+                e.col_id,
+                name_b.len(),
+                u16::MAX
+            ))
+        })?;
+        buf.extend_from_slice(&name_len.to_le_bytes());
         buf.extend_from_slice(name_b);
-        let type_s = e.col_type.to_ch_type_str();
+        let type_s = ctseg_dir_type_str(&e.col_type);
         let type_b = type_s.as_bytes();
-        buf.extend_from_slice(&(type_b.len() as u16).to_le_bytes());
+        let type_len = u16::try_from(type_b.len()).map_err(|_| {
+            DbError::InvalidArgument(format!(
+                ".ctseg column id {} type length {} exceeds {}-byte directory limit",
+                e.col_id,
+                type_b.len(),
+                u16::MAX
+            ))
+        })?;
+        buf.extend_from_slice(&type_len.to_le_bytes());
         buf.extend_from_slice(type_b);
         buf.extend_from_slice(&e.non_null_count.to_le_bytes());
         buf.extend_from_slice(&e.offset.to_le_bytes());
@@ -51842,7 +52112,7 @@ fn encode_ctseg_directory(entries: &[CtsegColEntry]) -> Vec<u8> {
             }
         }
     }
-    buf
+    Ok(buf)
 }
 
 fn decode_ctseg_directory(raw: &[u8]) -> Result<Vec<CtsegColEntry>> {
@@ -51853,6 +52123,13 @@ fn decode_ctseg_directory(raw: &[u8]) -> Result<Vec<CtsegColEntry>> {
 /// occupy. Bytes after the last entry (the optional tile-index trailer) are not inspected here,
 /// which is also how every earlier reader of this format treats them.
 fn decode_ctseg_directory_entries(raw: &[u8]) -> Result<(Vec<CtsegColEntry>, usize)> {
+    decode_ctseg_directory_entries_with_schema(raw, None)
+}
+
+fn decode_ctseg_directory_entries_with_schema(
+    raw: &[u8],
+    schema: Option<&CustomTableSchema>,
+) -> Result<(Vec<CtsegColEntry>, usize)> {
     if raw.len() < 4 {
         return Err(DbError::Corruption("truncated .ctseg directory".into()));
     }
@@ -51892,7 +52169,19 @@ fn decode_ctseg_directory_entries(raw: &[u8]) -> Result<(Vec<CtsegColEntry>, usi
         }
         let type_str = std::str::from_utf8(&raw[pos..pos + type_len])
             .map_err(|e| DbError::Corruption(e.to_string()))?;
-        let col_type = CustomColType::parse_ch_type(type_str)?;
+        let col_type = if let Some(expected_hash) = parse_ctseg_long_type_marker(type_str) {
+            schema
+                .and_then(|s| s.columns.iter().find(|c| c.col_id == col_id))
+                .and_then(|col| {
+                    let full = col.col_type.to_ch_type_str();
+                    (full.len() > u16::MAX as usize
+                        && ctseg_long_type_hash_hex(&full) == expected_hash)
+                        .then(|| col.col_type.clone())
+                })
+                .unwrap_or(CustomColType::Dynamic)
+        } else {
+            CustomColType::parse_ch_type(type_str)?
+        };
         pos += type_len;
 
         let non_null_count = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
@@ -55287,8 +55576,8 @@ mod ctseg_tile_index_tests {
         assert_eq!(&dir_bytes[used..used + 4], CTSEG_TILE_INDEX_MAGIC);
         let with_trailer = decode_ctseg_directory(dir_bytes).unwrap();
         let without_trailer = decode_ctseg_directory(&dir_bytes[..used]).unwrap();
-        assert_eq!(encode_ctseg_directory(&with_trailer), encode_ctseg_directory(&entries));
-        assert_eq!(encode_ctseg_directory(&without_trailer), dir_bytes[..used].to_vec());
+        assert_eq!(encode_ctseg_directory(&with_trailer).unwrap(), encode_ctseg_directory(&entries).unwrap());
+        assert_eq!(encode_ctseg_directory(&without_trailer).unwrap(), dir_bytes[..used].to_vec());
         // The statistics held after the write are exactly those of the trailer on disk.
         let ctx_slice = parse_ctseg_directory_trailers(&dir_bytes[used..])
             .0
@@ -55424,7 +55713,7 @@ mod ctseg_tile_index_tests {
             e.offset = off;
             off += b.len() as u64;
         }
-        let mut dir = encode_ctseg_directory(&entries);
+        let mut dir = encode_ctseg_directory(&entries).unwrap();
         assert_eq!(dir.len(), used);
         dir.extend_from_slice(&trailer);
         let mut out = bytes[..60].to_vec();
@@ -55691,10 +55980,63 @@ mod ctseg_tile_index_tests {
         // nor changes any entry.
         let old = base_tree_decode_ctseg_directory(dir_bytes)
             .expect("the base-tree decoder accepts a directory with a trailer");
-        assert_eq!(encode_ctseg_directory(&old), encode_ctseg_directory(&entries));
-        assert_eq!(encode_ctseg_directory(&old), dir_bytes[..used].to_vec());
+        assert_eq!(encode_ctseg_directory(&old).unwrap(), encode_ctseg_directory(&entries).unwrap());
+        assert_eq!(encode_ctseg_directory(&old).unwrap(), dir_bytes[..used].to_vec());
         let old_plain = base_tree_decode_ctseg_directory(&dir_bytes[..used]).unwrap();
-        assert_eq!(encode_ctseg_directory(&old_plain), encode_ctseg_directory(&old));
+        assert_eq!(encode_ctseg_directory(&old_plain).unwrap(), encode_ctseg_directory(&old).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_tree_decoder_reads_long_type() {
+        let dir = tmp_dir("basedec_long_type");
+        let enum_entries: Vec<(String, i16)> = (0..5_000i16)
+            .map(|i| (format!("label_{i:08}"), i))
+            .collect();
+        let long_enum = CustomColType::Enum16(enum_entries);
+        assert!(
+            long_enum.to_ch_type_str().len() > u16::MAX as usize,
+            "test precondition: Enum16 type string must exceed u16::MAX"
+        );
+        let seg_path = {
+            let store = open_fast_store(&dir);
+            let schema = CustomTableSchema::new(
+                "tz_long_enum",
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("e", long_enum.clone()),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    "tz_long_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("e".into(), JsonValue::String("label_00000042".into())),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table("tz_long_enum").unwrap();
+            let g = store.tables.get("tz_long_enum").unwrap();
+            g.segments[0].path.clone()
+        };
+        let bytes = fs::read(&seg_path).unwrap();
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let dir_bytes = &bytes[CTSEG_HEADER_LEN..CTSEG_HEADER_LEN + dir_len];
+        let old = base_tree_decode_ctseg_directory(dir_bytes)
+            .expect("base-tree decoder must read a segment carrying a long-type marker");
+        let e_entry = old
+            .iter()
+            .find(|e| e.col_name == "e")
+            .expect("column e must be present in directory");
+        assert_eq!(
+            e_entry.col_type,
+            CustomColType::Dynamic,
+            "base-tree decoder must see long-type marker as Dynamic"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -56411,6 +56753,23 @@ fn write_ctseg_from_encoded_blocks_full(
             )));
         }
     }
+    // Validate shredded sub-column directory names and clear zone maps on over-long types
+    // (which serialize with a `Dynamic('long-type:...')` marker while keeping their exact
+    // `entry.col_type` in memory).
+    for entry in &mut entries {
+        if is_json_shred_col_id(entry.col_id) && entry.col_name.len() > u16::MAX as usize {
+            return Err(DbError::InvalidArgument(format!(
+                ".ctseg shredded column id {} name length {} exceeds {}-byte directory limit",
+                entry.col_id,
+                entry.col_name.len(),
+                u16::MAX
+            )));
+        }
+        if entry.col_type.to_ch_type_str().len() > u16::MAX as usize {
+            entry.zone_map = None;
+            entry.temporal_zm_mode = TemporalZmMode::Legacy;
+        }
+    }
     // Keep the directory under the reader's cap (large string zone maps are dropped). Under
     // Whole-DB TDE the directory is sealed, so leave room for the envelope.
     let dir_key_ring = key_ring.filter(|k| k.has_master_key());
@@ -56422,7 +56781,7 @@ fn write_ctseg_from_encoded_blocks_full(
     fit_ctseg_directory_zone_maps(&mut entries, dir_limit);
     // Compute exact (plaintext or AEAD-encrypted under Whole-DB TDE) directory length
     // & fill exact block offsets before writing the final directory bytes.
-    let mut dir_placeholder = encode_ctseg_directory(&entries);
+    let mut dir_placeholder = encode_ctseg_directory(&entries)?;
     // Optional per-tile index trailer: opt-in per table, plaintext segments only (never under a
     // master key or with an encrypted `__write_seq` block). It holds block-relative offsets only,
     // so the same bytes stay valid after the absolute block offsets are assigned below.
@@ -56465,7 +56824,7 @@ fn write_ctseg_from_encoded_blocks_full(
             entry.offset = cur_offset;
             cur_offset += entry.compressed_len as u64;
         }
-        let mut plain_dir = encode_ctseg_directory(&entries);
+        let mut plain_dir = encode_ctseg_directory(&entries)?;
         plain_dir.extend_from_slice(&int_stats_trailer);
         debug_assert_eq!(plain_dir.len(), dir_placeholder.len());
         let enc_dir = kr.encrypt(dir_aad.as_bytes(), &plain_dir)?;
@@ -56485,7 +56844,7 @@ fn write_ctseg_from_encoded_blocks_full(
             entry.offset = cur_offset;
             cur_offset += entry.compressed_len as u64;
         }
-        let mut plain_dir = encode_ctseg_directory(&entries);
+        let mut plain_dir = encode_ctseg_directory(&entries)?;
         plain_dir.extend_from_slice(&tile_trailer);
         plain_dir.extend_from_slice(&int_stats_trailer);
         debug_assert_eq!(plain_dir.len(), plain_dir_len);
@@ -58128,6 +58487,7 @@ fn open_ctseg_meta(
         CtsegSource::Local(path.to_path_buf()),
         file_len,
         table_name,
+        schema,
         expected_seg_id,
         key_ring,
     )?;
@@ -58251,6 +58611,7 @@ fn open_ctseg_meta_remote(
                 source,
                 actual_len,
                 table_name,
+                schema,
                 expected_seg_id,
                 key_ring,
             );
@@ -58291,6 +58652,7 @@ fn open_ctseg_meta_remote(
             source,
             actual_len,
             table_name,
+            schema,
             expected_seg_id,
             key_ring,
         )?;
@@ -58360,12 +58722,14 @@ fn open_ctseg_meta_remote(
     Ok(meta)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_ctseg_meta_from_reader(
     reader: &mut CtsegReader,
     path: PathBuf,
     source: CtsegSource,
     file_len: u64,
     table_name: &str,
+    schema: &CustomTableSchema,
     expected_seg_id: u64,
     key_ring: Option<&KeyRing>,
 ) -> Result<CtsegMeta> {
@@ -58495,7 +58859,8 @@ fn open_ctseg_meta_from_reader(
         (dir_bytes, false)
     };
 
-    let (entries, dir_entries_len) = decode_ctseg_directory_entries(&plain_dir_bytes)?;
+    let (entries, dir_entries_len) =
+        decode_ctseg_directory_entries_with_schema(&plain_dir_bytes, Some(schema))?;
     // Parse optional sequential directory trailers after the column entries:
     //   - `CTX1`: per-tile index trailer (plaintext V2 segments only)
     //   - `CTS1`: exact per-column integer stats trailer (plaintext & TDE V2 segments)
@@ -127025,32 +127390,26 @@ fn expr_mentions_any_ident(expr: &str, idents_low: &HashSet<String>) -> bool {
 }
 
 fn collect_lww_required_cols(schema: &CustomTableSchema, set: &mut HashSet<String>) {
-    let legacy = crate::cluster::apply_level::legacy_replacing_implicit_version_active();
     match &schema.engine {
-        CustomTableEngine::ReplacingMergeTree { .. } => {
+        CustomTableEngine::ReplacingMergeTree {
+            version_col,
+            is_deleted_col,
+        } => {
             for k in &schema.order_by {
                 set.insert(k.clone());
             }
-            match ReplacingVersionLookup::for_schema(schema, legacy) {
-                ReplacingVersionLookup::Column(vc) => {
-                    set.insert(vc.to_string());
-                }
-                ReplacingVersionLookup::WriteOrderOnly => {}
-                ReplacingVersionLookup::LegacyImplicit => {
-                    set.insert("_version".into());
-                    set.insert("_peerdb_version".into());
-                    set.insert("version".into());
-                }
+            if let Some(vc) = version_col {
+                set.insert(vc.clone());
+            } else {
+                set.insert("_version".into());
+                set.insert("_peerdb_version".into());
+                set.insert("version".into());
             }
-            match ReplacingDeleteLookup::for_schema(schema, legacy) {
-                ReplacingDeleteLookup::Column(dc) => {
-                    set.insert(dc.to_string());
-                }
-                ReplacingDeleteLookup::None => {}
-                ReplacingDeleteLookup::LegacyImplicit => {
-                    set.insert("is_deleted".into());
-                    set.insert("_peerdb_is_deleted".into());
-                }
+            if let Some(dc) = is_deleted_col {
+                set.insert(dc.clone());
+            } else {
+                set.insert("is_deleted".into());
+                set.insert("_peerdb_is_deleted".into());
             }
         }
         CustomTableEngine::SummingMergeTree { cols } => {
@@ -130949,6 +131308,13 @@ fn materialize_memtable_row_opts(
 
 #[cfg(test)]
 thread_local! {
+    /// Injects a one-shot error on this thread inside [`CustomTableStore::clear_replacing_write_order_marks`].
+    pub(crate) static CLEAR_WRITE_ORDER_MARKS_FAIL: std::cell::RefCell<Option<DbError>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Runs once on this thread when the next [`CustomTableStore::upgrade_to_tde_key_ring`] has
     /// read every table and has not yet called its `enable_master` closure.
     pub(crate) static TDE_UPGRADE_TABLES_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -131246,80 +131612,11 @@ impl PartialOrd for VersionKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplacingVersionLookup<'a> {
-    Column(&'a str),
-    WriteOrderOnly,
-    LegacyImplicit,
-}
-
-impl<'a> ReplacingVersionLookup<'a> {
-    fn for_schema(schema: &'a CustomTableSchema, legacy: bool) -> Self {
-        match &schema.engine {
-            CustomTableEngine::ReplacingMergeTree {
-                version_col: Some(vc),
-                ..
-            } => Self::Column(vc.as_str()),
-            CustomTableEngine::ReplacingMergeTree {
-                version_col: None, ..
-            } => {
-                if legacy {
-                    Self::LegacyImplicit
-                } else {
-                    match schema.effective_replacing_version_col() {
-                        Some(col) => Self::Column(col),
-                        None => Self::WriteOrderOnly,
-                    }
-                }
-            }
-            _ => Self::WriteOrderOnly,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplacingDeleteLookup<'a> {
-    Column(&'a str),
-    None,
-    LegacyImplicit,
-}
-
-impl<'a> ReplacingDeleteLookup<'a> {
-    fn for_schema(schema: &'a CustomTableSchema, legacy: bool) -> Self {
-        match &schema.engine {
-            CustomTableEngine::ReplacingMergeTree {
-                is_deleted_col: Some(dc),
-                ..
-            } => Self::Column(dc.as_str()),
-            CustomTableEngine::ReplacingMergeTree {
-                is_deleted_col: None,
-                ..
-            } => {
-                if legacy {
-                    Self::LegacyImplicit
-                } else {
-                    match schema.effective_replacing_is_deleted_col() {
-                        Some(col) => Self::Column(col),
-                        None => Self::None,
-                    }
-                }
-            }
-            _ => Self::None,
-        }
-    }
-}
-
-fn is_row_deleted(row: &CustomRow, lookup: ReplacingDeleteLookup<'_>) -> bool {
-    let val = match lookup {
-        ReplacingDeleteLookup::Column(col) => row.get(col),
-        ReplacingDeleteLookup::None => return false,
-        ReplacingDeleteLookup::LegacyImplicit => {
-            row.get("is_deleted").or_else(|| row.get("_peerdb_is_deleted"))
-        }
-    };
+fn is_truthy_delete_value(val: Option<&JsonValue>) -> bool {
     match val {
         Some(JsonValue::Bool(b)) => *b,
         Some(JsonValue::Int(i)) => *i != 0,
+        Some(JsonValue::UInt(u)) => *u != 0,
         Some(JsonValue::Float(f)) => *f != 0.0 && f.is_finite(),
         Some(JsonValue::String(s)) => {
             let t = s.trim();
@@ -131329,16 +131626,79 @@ fn is_row_deleted(row: &CustomRow, lookup: ReplacingDeleteLookup<'_>) -> bool {
     }
 }
 
-fn row_version(row: &CustomRow, lookup: ReplacingVersionLookup<'_>) -> VersionKey {
-    let val = match lookup {
-        ReplacingVersionLookup::Column(col) => row.get(col),
-        ReplacingVersionLookup::WriteOrderOnly => return VersionKey::Missing,
-        ReplacingVersionLookup::LegacyImplicit => row
-            .get("_version")
-            .or_else(|| row.get("_peerdb_version"))
-            .or_else(|| row.get("version")),
+fn is_row_deleted_for_schema(row: &StoredRow, schema: &CustomTableSchema) -> bool {
+    let CustomTableEngine::ReplacingMergeTree { is_deleted_col, .. } = &schema.engine else {
+        return false;
     };
-    VersionKey::from_value(val)
+    if let Some(col) = is_deleted_col {
+        return is_truthy_delete_value(row.data.get(col));
+    }
+    if schema.is_bare_replacing_engine()
+        && schema
+            .write_order_from_seq
+            .is_some_and(|mark| row.write_seq >= mark)
+    {
+        return schema
+            .effective_replacing_is_deleted_col()
+            .is_some_and(|col| is_truthy_delete_value(row.data.get(col)));
+    }
+    is_truthy_delete_value(
+        row.data
+            .get("is_deleted")
+            .or_else(|| row.data.get("_peerdb_is_deleted")),
+    )
+}
+
+fn row_version_for_schema(row: &StoredRow, schema: &CustomTableSchema) -> VersionKey {
+    let CustomTableEngine::ReplacingMergeTree { version_col, .. } = &schema.engine else {
+        return VersionKey::Missing;
+    };
+    if let Some(col) = version_col {
+        return VersionKey::from_value(row.data.get(col));
+    }
+    if schema.is_bare_replacing_engine()
+        && schema
+            .write_order_from_seq
+            .is_some_and(|mark| row.write_seq >= mark)
+    {
+        return match schema.effective_replacing_version_col() {
+            Some(col) => VersionKey::from_value(row.data.get(col)),
+            None => VersionKey::Missing,
+        };
+    }
+    VersionKey::from_value(
+        row.data
+            .get("_version")
+            .or_else(|| row.data.get("_peerdb_version"))
+            .or_else(|| row.data.get("version")),
+    )
+}
+
+/// Shared row-winner comparison for both `ReplacingMergeTree` merge loops.
+///
+/// When `write_order_mark` is `Some(mark)` (a marked bare table without a declared `_version` or
+/// `_peerdb_version` column) and either row has `write_seq >= mark`, write order decides BEFORE
+/// the delete flag so a live row written after a delete is visible. When both rows are below the
+/// mark or `write_order_mark` is `None`, legacy `(version, delete, write_seq)` ordering applies.
+#[inline]
+fn compare_replacing_rows(
+    cand_ver: &VersionKey,
+    cand_del: bool,
+    cand_seq: u64,
+    cur_ver: &VersionKey,
+    cur_del: bool,
+    cur_seq: u64,
+    write_order_mark: Option<u64>,
+) -> Ordering {
+    if let Some(mark) = write_order_mark
+        && (cand_seq >= mark || cur_seq >= mark)
+    {
+        return cand_seq.cmp(&cur_seq).then_with(|| cand_del.cmp(&cur_del));
+    }
+    cand_ver
+        .cmp(cur_ver)
+        .then_with(|| cand_del.cmp(&cur_del))
+        .then_with(|| cand_seq.cmp(&cur_seq))
 }
 
 fn write_order_by_key_part(v: &JsonValue, out: &mut String) {
@@ -131456,10 +131816,8 @@ fn resolve_replacing_lww_with_cancellable(
         }
         Ok(())
     };
-    let legacy = crate::cluster::apply_level::legacy_replacing_implicit_version_active();
-    let ver_lookup = ReplacingVersionLookup::for_schema(schema, legacy);
-    let del_lookup = ReplacingDeleteLookup::for_schema(schema, legacy);
     let order_by = &schema.order_by;
+    let write_order_mark = schema.write_order_from();
     let mut winners: BTreeMap<String, (VersionKey, bool, u64, &StoredRow)> = BTreeMap::new();
     for (idx, r) in rows.iter().enumerate() {
         if (idx & 1023) == 0 {
@@ -131470,16 +131828,21 @@ fn resolve_replacing_lww_with_cancellable(
         } else {
             order_by_key_canonical(&r.data, order_by, col_types)
         };
-        let ver = row_version(&r.data, ver_lookup);
-        let del = is_row_deleted(&r.data, del_lookup);
+        let ver = row_version_for_schema(r, schema);
+        let del = is_row_deleted_for_schema(r, schema);
         let seq = r.write_seq;
         match winners.get(&key) {
             Some((cur_ver, cur_del, cur_seq, _)) => {
-                let cmp = ver
-                    .cmp(cur_ver)
-                    .then_with(|| del.cmp(cur_del))
-                    .then_with(|| seq.cmp(cur_seq));
-                if cmp == Ordering::Greater {
+                if compare_replacing_rows(
+                    &ver,
+                    del,
+                    seq,
+                    cur_ver,
+                    *cur_del,
+                    *cur_seq,
+                    write_order_mark,
+                ) == Ordering::Greater
+                {
                     winners.insert(key, (ver, del, seq, r));
                 }
             }
@@ -131817,10 +132180,8 @@ fn resolve_replacing_lww_checked(
     col_types: &HashMap<String, CustomColType>,
 ) -> Result<(Vec<StoredRow>, usize)> {
     let mut mem = CtMemGuard::current();
-    let legacy = crate::cluster::apply_level::legacy_replacing_implicit_version_active();
-    let ver_lookup = ReplacingVersionLookup::for_schema(schema, legacy);
-    let del_lookup = ReplacingDeleteLookup::for_schema(schema, legacy);
     let order_by = &schema.order_by;
+    let write_order_mark = schema.write_order_from();
     let mut winners: BTreeMap<String, (VersionKey, bool, u64, &StoredRow)> = BTreeMap::new();
     let mut batch_bytes = 0usize;
     for (idx, r) in rows.iter().enumerate() {
@@ -131833,16 +132194,21 @@ fn resolve_replacing_lww_checked(
         } else {
             order_by_key_canonical(&r.data, order_by, col_types)
         };
-        let ver = row_version(&r.data, ver_lookup);
-        let del = is_row_deleted(&r.data, del_lookup);
+        let ver = row_version_for_schema(r, schema);
+        let del = is_row_deleted_for_schema(r, schema);
         let seq = r.write_seq;
         match winners.get(&key) {
             Some((cur_ver, cur_del, cur_seq, _)) => {
-                let cmp = ver
-                    .cmp(cur_ver)
-                    .then_with(|| del.cmp(cur_del))
-                    .then_with(|| seq.cmp(cur_seq));
-                if cmp == Ordering::Greater {
+                if compare_replacing_rows(
+                    &ver,
+                    del,
+                    seq,
+                    cur_ver,
+                    *cur_del,
+                    *cur_seq,
+                    write_order_mark,
+                ) == Ordering::Greater
+                {
                     winners.insert(key, (ver, del, seq, r));
                 }
             }
@@ -133153,21 +133519,7 @@ fn format_create_table_ddl(schema: &CustomTableSchema) -> String {
 
     out.push_str(&body_lines.join(",\n"));
     out.push_str("\n)\n");
-    let engine_ddl = if !crate::cluster::apply_level::legacy_replacing_implicit_version_active()
-        && matches!(schema.engine, CustomTableEngine::ReplacingMergeTree { .. })
-    {
-        match (
-            schema.effective_replacing_version_col(),
-            schema.effective_replacing_is_deleted_col(),
-        ) {
-            (Some(v), Some(d)) => format!("ReplacingMergeTree({v}, {d})"),
-            (Some(v), None) => format!("ReplacingMergeTree({v})"),
-            (None, _) => "ReplacingMergeTree()".to_string(),
-        }
-    } else {
-        schema.engine.to_ddl_str()
-    };
-    out.push_str(&format!("ENGINE = {engine_ddl}"));
+    out.push_str(&format!("ENGINE = {}", schema.engine.to_ddl_str()));
 
     if let Some(ref pb) = schema.partition_by {
         out.push_str(&format!("\nPARTITION BY {pb}"));
@@ -135151,13 +135503,13 @@ mod tests {
             ct_dir_entry(6, "nóte", nullable, None),
         ];
         let full_len = ctseg_directory_len(&entries);
-        assert_eq!(full_len, encode_ctseg_directory(&entries).len());
+        assert_eq!(full_len, encode_ctseg_directory(&entries).unwrap().len());
         assert!(full_len > MAX_CTSEG_DIR_BYTES, "the directory must start over the reader cap");
 
         for limit in [MAX_CTSEG_DIR_BYTES, MAX_CTSEG_DIR_WRITE_BYTES] {
             let mut fitted = entries.clone();
             fit_ctseg_directory_zone_maps(&mut fitted, limit);
-            let encoded = encode_ctseg_directory(&fitted);
+            let encoded = encode_ctseg_directory(&fitted).unwrap();
             assert_eq!(ctseg_directory_len(&fitted), encoded.len());
             assert!(encoded.len() <= limit, "{} > {limit}", encoded.len());
             // Only the largest zone map goes; the 9 MiB one and the rest still fit.
@@ -135195,7 +135547,7 @@ mod tests {
         });
         let dir_len = ctseg_directory_len(&entries);
         assert_eq!(dir_len, target);
-        assert_eq!(dir_len, encode_ctseg_directory(&entries).len());
+        assert_eq!(dir_len, encode_ctseg_directory(&entries).unwrap().len());
         assert!(dir_len > MAX_CTSEG_DIR_WRITE_BYTES);
         assert!(dir_len <= MAX_CTSEG_DIR_BYTES);
 
@@ -135208,7 +135560,7 @@ mod tests {
         let mut sealed = entries.clone();
         fit_ctseg_directory_zone_maps(&mut sealed, MAX_CTSEG_DIR_WRITE_BYTES);
         assert!(sealed[0].zone_map.is_none());
-        assert!(encode_ctseg_directory(&sealed).len() <= MAX_CTSEG_DIR_WRITE_BYTES);
+        assert!(encode_ctseg_directory(&sealed).unwrap().len() <= MAX_CTSEG_DIR_WRITE_BYTES);
     }
 
     #[test]
@@ -135292,6 +135644,478 @@ mod tests {
         assert!(texts.iter().copied().max() == Some(big_max.as_str()), "scanned MAX(t)");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_long_enum16(count: usize) -> CustomColType {
+        let entries: Vec<(String, i16)> = (0..count)
+            .map(|i| (format!("lbl_{i:010}"), i as i16))
+            .collect();
+        let ty = CustomColType::Enum16(entries);
+        assert!(
+            ty.to_ch_type_str().len() > u16::MAX as usize,
+            "long Enum16 type text must exceed u16::MAX"
+        );
+        ty
+    }
+
+    #[test]
+    fn long_enum16_survives_restart() {
+        let dir = temp_test_dir("long_enum16_restart");
+        let table = "long_enum16_tbl";
+        let long_enum = make_long_enum16(5_000);
+        let long_col_name = "c".repeat(70_000);
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("e", long_enum.clone()),
+                    CustomColDef::new(long_col_name.clone(), CustomColType::Int64),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(1)),
+                            ("e".into(), JsonValue::String("lbl_0000000100".into())),
+                            (long_col_name.clone(), JsonValue::Int(10)),
+                        ]),
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(2)),
+                            ("e".into(), JsonValue::String("lbl_0000004500".into())),
+                            (long_col_name.clone(), JsonValue::Int(20)),
+                        ]),
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(3)),
+                            ("e".into(), JsonValue::String("lbl_0000000100".into())),
+                            (long_col_name.clone(), JsonValue::Int(30)),
+                        ]),
+                    ],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        {
+            let guard = store.tables.read().unwrap();
+            let st = guard.get(table).unwrap();
+            assert_eq!(st.segments.len(), 1);
+            let enum_col_id = st.schema.columns[1].col_id;
+            assert_eq!(
+                st.segments[0].cols_by_id[&enum_col_id].col_type,
+                long_enum,
+                "reopened segment must restore exact Enum16 schema type"
+            );
+            assert!(
+                st.segments[0].cols_by_id[&enum_col_id].zone_map.is_none(),
+                "over-long type entry must clear zone_map"
+            );
+        }
+
+        // Filter on Enum16 column.
+        let filtered = store
+            .scan_rows_filtered(
+                table,
+                false,
+                &[CustomScanPredicate::eq(
+                    "e",
+                    JsonValue::String("lbl_0000004500".into()),
+                )],
+                None,
+            )
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].get("id"), Some(&JsonValue::Int(2)));
+        assert_eq!(filtered[0].get(&long_col_name), Some(&JsonValue::Int(20)));
+
+        // GROUP BY on Enum16 column.
+        let mut grouped = store
+            .aggregate_columnar_fast_multi_topk(
+                table,
+                false,
+                &[],
+                &["e".into()],
+                &[CustomFastAgg::CountStar, CustomFastAgg::SumCol(long_col_name.clone())],
+                None,
+            )
+            .unwrap()
+            .expect("GROUP BY e must succeed");
+        grouped.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].0, vec![JsonValue::String("lbl_0000000100".into())]);
+        assert_eq!(grouped[0].1[0], JsonValue::Int(2));
+        assert_eq!(grouped[0].1[1], JsonValue::Int(40));
+        assert_eq!(grouped[1].0, vec![JsonValue::String("lbl_0000004500".into())]);
+        assert_eq!(grouped[1].1[0], JsonValue::Int(1));
+        assert_eq!(grouped[1].1[1], JsonValue::Int(20));
+
+        // MIN / MAX on Enum16 column.
+        let minmax = store
+            .aggregate_columnar_fast_multi_topk(
+                table,
+                false,
+                &[],
+                &[],
+                &[
+                    CustomFastAgg::MinCol("e".into()),
+                    CustomFastAgg::MaxCol("e".into()),
+                ],
+                None,
+            )
+            .unwrap()
+            .expect("MIN/MAX(e) must succeed");
+        assert_eq!(
+            minmax[0].1,
+            vec![
+                JsonValue::String("lbl_0000000100".into()),
+                JsonValue::String("lbl_0000004500".into()),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_json_path_boundary() {
+        let dir = temp_test_dir("long_json_path_boundary");
+        let table = "t_json_boundary";
+        let exact_key;
+        let over_key;
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("j", CustomColType::Json),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            let j_col_id = {
+                let guard = store.tables.read().unwrap();
+                guard.get(table).unwrap().schema.columns[1].col_id
+            };
+            let prefix_len = format!("__jshred:{j_col_id}:0:").len();
+            let max_key_len = (u16::MAX as usize) - prefix_len;
+            exact_key = "k".repeat(max_key_len);
+            over_key = "m".repeat(max_key_len + 1);
+            assert_eq!(prefix_len + exact_key.len(), u16::MAX as usize);
+            assert_eq!(prefix_len + over_key.len(), (u16::MAX as usize) + 1);
+
+            let mut j_map = BTreeMap::new();
+            j_map.insert(exact_key.clone(), JsonValue::Int(42));
+            j_map.insert(over_key.clone(), JsonValue::Int(99));
+            store
+                .insert_rows(
+                    table,
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("j".into(), JsonValue::Object(j_map)),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert!(
+            store.resolve_json_subcol(table, "j", &exact_key).is_some(),
+            "65,535-byte full shredded directory name must be promoted"
+        );
+        assert!(
+            store.resolve_json_subcol(table, "j", &over_key).is_none(),
+            "65,536-byte full shredded directory name must stay in residual JSON"
+        );
+        {
+            let guard = store.tables.read().unwrap();
+            let seg = &guard.get(table).unwrap().segments[0];
+            assert!(
+                seg.cols_by_id
+                    .values()
+                    .any(|e| is_json_shred_col_id(e.col_id) && e.col_name.len() == u16::MAX as usize),
+                "segment directory must contain the exact 65,535-byte promoted entry"
+            );
+        }
+        let rows = store.scan_rows(table, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        let j_obj = rows[0].get("j").unwrap().as_object().unwrap();
+        assert_eq!(j_obj.get(&exact_key), Some(&JsonValue::Int(42)));
+        assert_eq!(j_obj.get(&over_key), Some(&JsonValue::Int(99)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_json_path_over_limit() {
+        let dir = temp_test_dir("nested_json_path_over_limit");
+        let table = "t_nested_json";
+        let keys: Vec<String> = (0..8u8)
+            .map(|i| std::iter::repeat_n((b'a' + i) as char, 9_000).collect())
+            .collect();
+        let joined_path = keys.join(".");
+        assert!(joined_path.len() > u16::MAX as usize);
+
+        let mut nested = JsonValue::Int(777);
+        for k in keys.iter().rev() {
+            let mut m = BTreeMap::new();
+            m.insert(k.clone(), nested);
+            nested = JsonValue::Object(m);
+        }
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("j", CustomColType::Json),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("j".into(), nested.clone()),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert!(
+            store.resolve_json_subcol(table, "j", &joined_path).is_none(),
+            "joined nested path > 65,535 bytes must remain in residual JSON"
+        );
+        let rows = store.scan_rows(table, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        let mut cur = rows[0].get("j").unwrap();
+        for k in &keys {
+            cur = cur.as_object().unwrap().get(k).unwrap();
+        }
+        assert_eq!(cur, &JsonValue::Int(777));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_type_keeps_exact_decimal() {
+        let dir = temp_test_dir("long_type_exact_decimal");
+        let table = "t_tuple_enum_dec";
+        let enum_entries: Vec<(String, i16)> = (0..5_000i16)
+            .map(|i| (format!("lbl_{i:010}"), i))
+            .collect();
+        let tuple_ty = CustomColType::Tuple(vec![
+            CustomColType::Enum16(enum_entries),
+            CustomColType::Decimal {
+                precision: 38,
+                scale: 10,
+            },
+        ]);
+        assert!(tuple_ty.to_ch_type_str().len() > u16::MAX as usize);
+        let exact_dec = "12345678901234567890.1234567891";
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("v", tuple_ty.clone()),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        (
+                            "v".into(),
+                            JsonValue::Array(vec![
+                                JsonValue::String("lbl_0000001234".into()),
+                                JsonValue::String(exact_dec.into()),
+                            ]),
+                        ),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        // Reopen after flush, check exact decimal digits, then compact (OPTIMIZE) and reopen again.
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let rows = store.scan_rows(table, false).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get("v"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("lbl_0000001234".into()),
+                    JsonValue::String(exact_dec.into()),
+                ]))
+            );
+            store.compact_table(table).unwrap();
+        }
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let rows = store.scan_rows(table, false).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get("v"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("lbl_0000001234".into()),
+                    JsonValue::String(exact_dec.into()),
+                ]))
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_type_modified_then_reopened() {
+        let dir = temp_test_dir("long_type_modified_reopen");
+        let table = "t_enum_mod_str";
+        let enum_entries: Vec<(String, i16)> = (0..5_000i16)
+            .map(|i| (format!("lbl_{i:010}"), i))
+            .collect();
+        let long_enum = CustomColType::Enum16(enum_entries);
+        assert!(long_enum.to_ch_type_str().len() > u16::MAX as usize);
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("e", long_enum),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(1)),
+                            ("e".into(), JsonValue::String("lbl_0000000100".into())),
+                        ]),
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(2)),
+                            ("e".into(), JsonValue::String("lbl_0000004500".into())),
+                        ]),
+                    ],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+            store
+                .modify_column(
+                    table,
+                    "e",
+                    CustomColType::String,
+                    None,
+                    None,
+                    false,
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        {
+            let guard = store.tables.read().unwrap();
+            let st = guard.get(table).unwrap();
+            let col_id = st.schema.columns[1].col_id;
+            assert_eq!(
+                st.segments[0].cols_by_id[&col_id].col_type,
+                CustomColType::Dynamic,
+                "after MODIFY COLUMN to String, mismatched long-type hash must decode as Dynamic"
+            );
+        }
+        let mut rows = store.scan_rows(table, false).unwrap();
+        rows.sort_by_key(|r| r.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("e"), Some(&JsonValue::String("lbl_0000000100".into())));
+        assert_eq!(rows[1].get("e"), Some(&JsonValue::String("lbl_0000004500".into())));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_key_levels_and_wal() {
+        let big_key = "a".repeat(70_000);
+        let mut expected_j = BTreeMap::new();
+        expected_j.insert(big_key.clone(), JsonValue::Int(1));
+        let expected_j = JsonValue::Object(expected_j);
+
+        for level in [1u32, 2u32] {
+            let dir = temp_test_dir(&format!("long_key_lvl_{level}_wal_tde"));
+            let table = "t_wal_lvl";
+            let kr = KeyRing::new(1, [73 + level as u8; 32]);
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+
+            // Step 1: write row to WAL without flushing, then drop.
+            {
+                let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+                let schema = CustomTableSchema::new(
+                    table,
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("j", CustomColType::Json),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                );
+                store.create_table(schema, false).unwrap();
+                store
+                    .insert_rows(
+                        table,
+                        vec![CustomRow::from([
+                            ("id".into(), JsonValue::Int(1)),
+                            ("j".into(), expected_j.clone()),
+                        ])],
+                    )
+                    .unwrap();
+            }
+
+            // Step 2: reopen to replay from WAL, verify row, then flush to TDE-sealed .ctseg.
+            {
+                let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+                let wal_rows = store.scan_rows(table, false).unwrap();
+                assert_eq!(wal_rows.len(), 1);
+                assert_eq!(wal_rows[0].get("id"), Some(&JsonValue::Int(1)));
+                assert_eq!(wal_rows[0].get("j"), Some(&expected_j));
+                store.flush_table(table).unwrap();
+            }
+
+            // Step 3: reopen from TDE-sealed .ctseg and verify row is intact.
+            {
+                let store = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
+                let seg_rows = store.scan_rows(table, false).unwrap();
+                assert_eq!(seg_rows.len(), 1);
+                assert_eq!(seg_rows[0].get("id"), Some(&JsonValue::Int(1)));
+                assert_eq!(seg_rows[0].get("j"), Some(&expected_j));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// A later release may add keys to a custom table's catalog entry, for example a per-table
@@ -157010,7 +157834,7 @@ mod ctseg_cts1_stats_and_bloom_tests {
             e.offset = off;
             off += b.len() as u64;
         }
-        let new_dir = encode_ctseg_directory(&entries);
+        let new_dir = encode_ctseg_directory(&entries).unwrap();
         assert_eq!(new_dir.len(), used);
 
         let mut out = bytes[..56].to_vec();
@@ -157606,6 +158430,349 @@ mod ctseg_cts1_stats_and_bloom_tests {
             "TDE .ctb Bloom must prune non-matching segments"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_write_order_from_rules_and_json_roundtrip() {
+        let bare_cols = vec![
+            CustomColDef::new("id", CustomColType::Int64),
+            CustomColDef::new("version", CustomColType::String),
+            CustomColDef::new("is_deleted", CustomColType::UInt8),
+        ];
+        let mut s = CustomTableSchema::new(
+            "t_bare",
+            bare_cols.clone(),
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        assert_eq!(s.write_order_from_seq, None);
+        assert_eq!(s.write_order_from(), None);
+        let j_none = s.to_json();
+        assert!(
+            j_none.get("write_order_from_seq").is_none(),
+            "None mark must be omitted from catalog JSON"
+        );
+        let round_none = CustomTableSchema::from_json(&j_none).unwrap();
+        assert_eq!(round_none.write_order_from_seq, None);
+
+        s.write_order_from_seq = Some(0);
+        assert_eq!(s.write_order_from(), Some(0));
+        let j_some = s.to_json();
+        assert_eq!(j_some.get("write_order_from_seq"), Some(&JsonValue::Int(0)));
+        let round_some = CustomTableSchema::from_json(&j_some).unwrap();
+        assert_eq!(round_some.write_order_from_seq, Some(0));
+
+        // Explicit engine args always disable write_order_from().
+        let mut explicit = CustomTableSchema::new(
+            "t_exp",
+            bare_cols.clone(),
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: Some("version".into()),
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        explicit.write_order_from_seq = Some(0);
+        assert_eq!(explicit.write_order_from(), None);
+
+        // Declared `_version` or `_peerdb_version` disables write_order_from().
+        for ver_col in ["_version", "_peerdb_version"] {
+            let mut cols = bare_cols.clone();
+            cols.push(CustomColDef::new(ver_col, CustomColType::UInt64));
+            let mut s_ver = CustomTableSchema::new(
+                "t_ver",
+                cols,
+                CustomTableEngine::ReplacingMergeTree {
+                    version_col: None,
+                    is_deleted_col: None,
+                },
+                vec!["id".into()],
+            );
+            s_ver.write_order_from_seq = Some(0);
+            assert_eq!(s_ver.write_order_from(), None, "declared {ver_col}");
+        }
+
+        // Declared `_peerdb_is_deleted` alone (no version col) still uses write_order_from().
+        let mut del_cols = bare_cols.clone();
+        del_cols.push(CustomColDef::new(
+            "_peerdb_is_deleted",
+            CustomColType::UInt8,
+        ));
+        let mut s_del = CustomTableSchema::new(
+            "t_del",
+            del_cols,
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        s_del.write_order_from_seq = Some(7);
+        assert_eq!(s_del.write_order_from(), Some(7));
+        assert_eq!(
+            s_del.effective_replacing_is_deleted_col(),
+            Some("_peerdb_is_deleted")
+        );
+
+        // Open notice must not contain double spaces for either marked or unmarked tables.
+        let mut marked = CustomTableSchema::new(
+            "t_notice_marked",
+            bare_cols.clone(),
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        marked.write_order_from_seq = Some(0);
+        let msg_marked = marked.replacing_implicit_col_open_notice().unwrap();
+        assert!(
+            !msg_marked.contains("  "),
+            "extra spaces in notice: {msg_marked}"
+        );
+        assert!(msg_marked.contains("write order"), "{msg_marked}");
+
+        let unmarked = CustomTableSchema::new(
+            "t_notice_legacy",
+            bare_cols,
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        let msg_unmarked = unmarked.replacing_implicit_col_open_notice().unwrap();
+        assert!(
+            !msg_unmarked.contains("  "),
+            "extra spaces in notice: {msg_unmarked}"
+        );
+        assert!(msg_unmarked.contains("legacy"), "{msg_unmarked}");
+    }
+
+    #[test]
+    fn replacing_create_table_always_overwrites_write_order_mark() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ut_rmt_mark_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CustomTableStore::open(&dir).unwrap();
+
+        let make_bare = |name: &str, preset: Option<u64>| {
+            let mut s = CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("version", CustomColType::Int64),
+                ],
+                CustomTableEngine::ReplacingMergeTree {
+                    version_col: None,
+                    is_deleted_col: None,
+                },
+                vec!["id".into()],
+            );
+            s.write_order_from_seq = preset;
+            s
+        };
+
+        // 1. Standalone bare create overwrites caller-supplied preset to Some(0).
+        store
+            .create_table(make_bare("t_standalone", Some(99)), false)
+            .unwrap();
+        assert_eq!(
+            store
+                .describe_table("t_standalone")
+                .unwrap()
+                .write_order_from_seq,
+            Some(0)
+        );
+
+        // 2. Explicit ReplacingMergeTree(version) overwrites preset to None.
+        let mut exp = CustomTableSchema::new(
+            "t_explicit",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("version", CustomColType::Int64),
+            ],
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: Some("version".into()),
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        exp.write_order_from_seq = Some(0);
+        store.create_table(exp, false).unwrap();
+        assert_eq!(
+            store
+                .describe_table("t_explicit")
+                .unwrap()
+                .write_order_from_seq,
+            None
+        );
+
+        // 3. Inside ApplyLevelScope, bare create overwrites preset to None.
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            store
+                .create_table(make_bare("t_scoped", Some(0)), false)
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .describe_table("t_scoped")
+                .unwrap()
+                .write_order_from_seq,
+            None
+        );
+
+        // 4. Once marked as a Multi-Raft member, bare create leaves mark None.
+        store.set_multi_raft_member(true);
+        store
+            .create_table(make_bare("t_multiraft", Some(0)), false)
+            .unwrap();
+        assert_eq!(
+            store
+                .describe_table("t_multiraft")
+                .unwrap()
+                .write_order_from_seq,
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_mixed_mark_boundary_preserves_below_mark_and_orders_above_mark() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ut_rmt_boundary_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Start with an unmarked (legacy) bare table so rows 1..=4 are written below the mark.
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+                store
+                    .create_table(
+                        CustomTableSchema::new(
+                            "mixed",
+                            vec![
+                                CustomColDef::new("id", CustomColType::Int64),
+                                CustomColDef::new("version", CustomColType::Int64),
+                                CustomColDef::new("is_deleted", CustomColType::UInt8),
+                                CustomColDef::new("val", CustomColType::String),
+                            ],
+                            CustomTableEngine::ReplacingMergeTree {
+                                version_col: None,
+                                is_deleted_col: None,
+                            },
+                            vec!["id".into()],
+                        ),
+                        false,
+                    )
+                    .unwrap();
+            }
+            let row = |id: i64, ver: i64, del: i64, val: &str| {
+                let mut m = BTreeMap::new();
+                m.insert("id".into(), JsonValue::Int(id));
+                m.insert("version".into(), JsonValue::Int(ver));
+                m.insert("is_deleted".into(), JsonValue::Int(del));
+                m.insert("val".into(), JsonValue::String(val.into()));
+                m
+            };
+            // Key 1 (both below mark): legacy rule keeps version 5 over later version 3.
+            // Key 2 (both below mark): legacy rule hides is_deleted = 1.
+            // Key 3 (one below mark, one will be inserted at/above mark): below mark has version 999.
+            store
+                .insert_rows(
+                    "mixed",
+                    vec![
+                        row(1, 5, 0, "k1-v5"),
+                        row(1, 3, 0, "k1-v3"),
+                        row(2, 10, 1, "k2-legacy-del"),
+                        row(3, 999, 0, "k3-old-v999"),
+                    ],
+                )
+                .unwrap();
+
+            // Set mark to current next_seq (5) in catalog.json, simulating a future mark at open.
+            let next_seq = {
+                let guard = store.tables.read().unwrap();
+                guard.get("mixed").unwrap().next_seq
+            };
+            assert!(next_seq >= 5);
+            let cat_path = store.root_dir.join("catalog.json");
+            let mut cat: JsonValue =
+                crate::codec::json::parse(&std::fs::read_to_string(&cat_path).unwrap()).unwrap();
+            if let JsonValue::Object(ref mut root) = cat
+                && let Some(JsonValue::Array(tables)) = root.get_mut("tables")
+            {
+                for t in tables.iter_mut() {
+                    if let JsonValue::Object(obj) = t
+                        && obj.get("name").and_then(|v| v.as_str()) == Some("mixed")
+                    {
+                        obj.insert(
+                            "write_order_from_seq".into(),
+                            JsonValue::Int(next_seq as i64),
+                        );
+                    }
+                }
+            }
+            std::fs::write(&cat_path, cat.to_string()).unwrap();
+        }
+
+        // Reopen with the mark in place, then insert a new row for key 3 at write_seq >= mark
+        // with lower plain `version = 1` and plain `is_deleted = 1`.
+        let store = CustomTableStore::open(&dir).unwrap();
+        let mut r3_new = BTreeMap::new();
+        r3_new.insert("id".into(), JsonValue::Int(3));
+        r3_new.insert("version".into(), JsonValue::Int(1));
+        r3_new.insert("is_deleted".into(), JsonValue::Int(1));
+        r3_new.insert("val".into(), JsonValue::String("k3-new-write-order".into()));
+        store.insert_rows("mixed", vec![r3_new]).unwrap();
+
+        let check_rows = |rows: &[CustomRow], label: &str| {
+            let mut got: Vec<(i64, String)> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.get("id").and_then(|v| v.as_i64()).unwrap(),
+                        r.get("val").and_then(|v| v.as_str()).unwrap().to_string(),
+                    )
+                })
+                .collect();
+            got.sort();
+            assert_eq!(
+                got,
+                vec![
+                    (1, "k1-v5".to_string()),
+                    (3, "k3-new-write-order".to_string()),
+                ],
+                "{label}"
+            );
+        };
+
+        let before_opt = store.scan_rows("mixed", true).unwrap();
+        check_rows(&before_opt, "scan_rows(final=true) before optimize");
+
+        store.compact_table("mixed").unwrap();
+        let after_opt = store.scan_rows("mixed", true).unwrap();
+        check_rows(&after_opt, "scan_rows(final=true) after optimize");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -161212,199 +162379,6 @@ mod fdbp_storage_compact_tests {
                 "normal V2 write should emit TILED_STR_FLAG_PER_TILE_ASCII"
             );
         });
-    }
-    #[test]
-    fn replacing_implicit_version_required_cols_open_notice_and_shard_level_compaction() {
-        use crate::cluster::apply_level::{
-            ApplyLevelScope, LEVEL_REPLACING_IMPLICIT_VERSION,
-        };
-        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
-
-        let dir = std::env::temp_dir().join(format!(
-            "tdb_rmt_implicit_unit_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let make_agents = |name: &str| {
-            CustomTableSchema::new(
-                name,
-                vec![
-                    CustomColDef::new("agent_id", CustomColType::String),
-                    CustomColDef::new("version", CustomColType::String),
-                    CustomColDef::new("config", CustomColType::String),
-                ],
-                CustomTableEngine::ReplacingMergeTree {
-                    version_col: None,
-                    is_deleted_col: None,
-                },
-                vec!["agent_id".into()],
-            )
-        };
-        let make_plain_del = |name: &str| {
-            CustomTableSchema::new(
-                name,
-                vec![
-                    CustomColDef::new("id", CustomColType::Int64),
-                    CustomColDef::new("is_deleted", CustomColType::UInt8),
-                    CustomColDef::new("val", CustomColType::String),
-                ],
-                CustomTableEngine::ReplacingMergeTree {
-                    version_col: None,
-                    is_deleted_col: None,
-                },
-                vec!["id".into()],
-            )
-        };
-        let make_both_plain = |name: &str| {
-            CustomTableSchema::new(
-                name,
-                vec![
-                    CustomColDef::new("id", CustomColType::Int64),
-                    CustomColDef::new("version", CustomColType::String),
-                    CustomColDef::new("is_deleted", CustomColType::UInt8),
-                ],
-                CustomTableEngine::ReplacingMergeTree {
-                    version_col: None,
-                    is_deleted_col: None,
-                },
-                vec!["id".into()],
-            )
-        };
-        let make_explicit = |name: &str| {
-            CustomTableSchema::new(
-                name,
-                vec![
-                    CustomColDef::new("id", CustomColType::Int64),
-                    CustomColDef::new("version", CustomColType::UInt64),
-                    CustomColDef::new("is_deleted", CustomColType::UInt8),
-                ],
-                CustomTableEngine::ReplacingMergeTree {
-                    version_col: Some("version".into()),
-                    is_deleted_col: Some("is_deleted".into()),
-                },
-                vec!["id".into()],
-            )
-        };
-        let make_implicit_underscore = |name: &str| {
-            CustomTableSchema::new(
-                name,
-                vec![
-                    CustomColDef::new("id", CustomColType::Int64),
-                    CustomColDef::new("_version", CustomColType::UInt64),
-                    CustomColDef::new("version", CustomColType::String),
-                ],
-                CustomTableEngine::ReplacingMergeTree {
-                    version_col: None,
-                    is_deleted_col: None,
-                },
-                vec!["id".into()],
-            )
-        };
-
-        let agents = make_agents("agents");
-        let plain_del = make_plain_del("plain_del");
-        let both_plain = make_both_plain("both_plain");
-        let explicit = make_explicit("explicit_tbl");
-        let implicit_u = make_implicit_underscore("implicit_u");
-
-        // 1. Open notice fires ONLY when omitted engine arg + plain version/is_deleted without
-        //    recognized implicit column.
-        let n_agents = agents.replacing_implicit_col_open_notice().unwrap();
-        assert!(n_agents.contains("agents") && n_agents.contains("version"), "{n_agents}");
-        let n_del = plain_del.replacing_implicit_col_open_notice().unwrap();
-        assert!(n_del.contains("plain_del") && n_del.contains("is_deleted"), "{n_del}");
-        let n_both = both_plain.replacing_implicit_col_open_notice().unwrap();
-        assert!(
-            n_both.contains("version") && n_both.contains("is_deleted"),
-            "{n_both}"
-        );
-        assert!(explicit.replacing_implicit_col_open_notice().is_none());
-        assert!(implicit_u.replacing_implicit_col_open_notice().is_none());
-
-        // 2. collect_lww_required_cols avoids pulling plain `version` / `is_deleted` or extra JSON
-        //    blocks at level 3 / direct, while keeping exact legacy sets at level 2.
-        let mut req_new = HashSet::new();
-        collect_lww_required_cols(&agents, &mut req_new);
-        assert_eq!(req_new, HashSet::from(["agent_id".to_string()]));
-
-        let mut req_del_new = HashSet::new();
-        collect_lww_required_cols(&plain_del, &mut req_del_new);
-        assert_eq!(req_del_new, HashSet::from(["id".to_string()]));
-
-        let mut req_u_new = HashSet::new();
-        collect_lww_required_cols(&implicit_u, &mut req_u_new);
-        assert_eq!(
-            req_u_new,
-            HashSet::from(["id".to_string(), "_version".to_string()])
-        );
-
-        with_raft_apply_entry_for_test(0, 100, || {
-            let _l2 = ApplyLevelScope::enter(LEVEL_REPLACING_IMPLICIT_VERSION - 1);
-            let mut req_l2 = HashSet::new();
-            collect_lww_required_cols(&agents, &mut req_l2);
-            assert!(req_l2.contains("version"));
-            assert!(req_l2.contains("_version"));
-            assert!(req_l2.contains("_peerdb_version"));
-            assert!(req_l2.contains("is_deleted"));
-            assert!(req_l2.contains("_peerdb_is_deleted"));
-        });
-
-        // 3. Node-local compaction respects owning Multi-Raft shard apply level (level 2 keeps
-        //    legacy `1.9.0 > 1.10.0` so mixed-version rolling upgrades stay identical; level 3
-        //    uses write order so `1.10.0` wins).
-        let store = CustomTableStore::open(&dir).unwrap();
-        store.set_multi_raft_member(true);
-        store.set_shard_apply_level(0, LEVEL_REPLACING_IMPLICIT_VERSION - 1);
-        store.set_shard_apply_level(1, LEVEL_REPLACING_IMPLICIT_VERSION);
-        store.create_table(make_agents("agents_s0"), false).unwrap();
-        store.create_table(make_agents("agents_s1"), false).unwrap();
-        let mk_row = |ver: &str, cfg: &str| {
-            CustomRow::from([
-                ("agent_id".into(), JsonValue::String("a1".into())),
-                ("version".into(), JsonValue::String(ver.into())),
-                ("config".into(), JsonValue::String(cfg.into())),
-            ])
-        };
-        with_raft_apply_entry_for_test(0, 1, || {
-            store
-                .insert_rows("agents_s0", vec![mk_row("1.9.0", "old"), mk_row("1.10.0", "new")])
-                .unwrap();
-        });
-        with_raft_apply_entry_for_test(1, 1, || {
-            store
-                .insert_rows("agents_s1", vec![mk_row("1.9.0", "old"), mk_row("1.10.0", "new")])
-                .unwrap();
-        });
-
-        store
-            .compact_table_with("agents_s0", CompactionOptions::layout_only())
-            .unwrap();
-        store
-            .compact_table_with("agents_s1", CompactionOptions::layout_only())
-            .unwrap();
-
-        let s0_rows = store.scan_rows("agents_s0", false).unwrap();
-        assert_eq!(s0_rows.len(), 1);
-        assert_eq!(
-            s0_rows[0].get("version"),
-            Some(&JsonValue::String("1.9.0".into())),
-            "node-local compaction on level-2 shard must match v1.13.2 merge winner"
-        );
-        let s1_rows = store.scan_rows("agents_s1", false).unwrap();
-        assert_eq!(s1_rows.len(), 1);
-        assert_eq!(
-            s1_rows[0].get("version"),
-            Some(&JsonValue::String("1.10.0".into())),
-            "node-local compaction on level-3 shard must use write order"
-        );
-
-        drop(store);
-        let _ = fs::remove_dir_all(&dir);
     }
 
 }

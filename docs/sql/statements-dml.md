@@ -334,8 +334,8 @@ TrajectDB natively implements ClickHouse `ReplacingMergeTree` and CDC (PeerDB / 
 
 | Column / Attribute | Type | Meaning |
 | :--- | :--- | :--- |
-| `_version` / `_peerdb_version` | `UInt64` / `Int64` | Monotonic version stamp. When two rows share the same key (`(trace_id, span_id)` on `spans`, or `ORDER BY` key on custom tables), the higher version wins; ties break deterministically by write sequence (`write_seq`). |
-| `is_deleted` / `_peerdb_is_deleted` | `UInt8` / `Bool` | Tombstone flag (`1` / `true` hides the winning row on read and retracts reversible contributions from incremental span MVs). |
+| `_version` / `_peerdb_version` | `UInt64` / `Int64` | Monotonic version stamp. When two rows share the same key (`(trace_id, span_id)` on `spans`, or `ORDER BY` key on custom tables with a declared `_version`/`_peerdb_version` or explicit `ReplacingMergeTree(ver)` argument), the higher version wins; ties break deterministically by write sequence (`write_seq`). |
+| `is_deleted` / `_peerdb_is_deleted` | `UInt8` / `Bool` | Tombstone flag (`1` / `true` hides the winning row on read and retracts reversible contributions from incremental span MVs). On newly created standalone bare `ReplacingMergeTree()` custom tables, declare `_peerdb_is_deleted` or pass `ReplacingMergeTree(ver, is_deleted)` explicitly; plain `is_deleted` is treated as user data. |
 
 <!-- test -->
 ```sql
@@ -453,7 +453,8 @@ A replayed write can create duplicates after cache expiry or process restart. Ch
 
 ## Not supported
 
-`INSERT ... SELECT` is unavailable. Use `COPY TO`/`COPY FROM` or the `JSONEachRow` backfill above.
+- `INSERT ... SELECT` is unavailable. Use `COPY TO`/`COPY FROM` or the `JSONEachRow` backfill above.
+- **Cross-shard DML subqueries:** On a multi-shard coordinator, `DELETE`, `UPDATE`, `ALTER TABLE ... DELETE`, and `ALTER TABLE ... UPDATE` statements (including when wrapped in `EXPLAIN ANALYZE` or `PREPARE`) whose `WHERE` or `SET` clauses contain a subquery reading sharded rows are refused with HTTP `400` before contacting any shard, because each shard would evaluate the subquery against only its local rows. Run the subquery first and pass its result as literal values instead. The one exception preserved on multi-shard coordinators (when no shard rebalance is in flight) is `WHERE trace_id IN (SELECT [DISTINCT] trace_id FROM spans|scores [WHERE ...])` (alone or combined with `AND`/`OR`) against bare `spans` in the `default` database, where `spans` and `scores` are co-located by `trace_id`; `NOT IN` and subqueries with `GROUP BY`, `HAVING`, `JOIN`, or `LIMIT` are still refused.
 
 ## See Also
 
