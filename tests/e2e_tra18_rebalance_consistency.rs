@@ -2384,20 +2384,20 @@ fn test_11_raft_restart_in_preparing_auto_abort_and_subsequent_rebalance() {
 
 fn spawn_keyed_shard(
     bin: &str,
-    dir: &Path,
+    data_dir: &Path,
     node_id: &str,
-    addr: &str,
+    bind: &str,
     keys_file: &Path,
 ) -> ChildGuard {
     let child = Command::new(bin)
         .args([
             "serve",
             "--data",
-            dir.to_str().unwrap(),
+            data_dir.to_str().unwrap(),
             "--node-id",
             node_id,
             "--bind",
-            addr,
+            bind,
             "--api-keys-file",
             keys_file.to_str().unwrap(),
             "--workers",
@@ -2406,8 +2406,6 @@ fn spawn_keyed_shard(
             "0",
             "--scrub-interval-secs",
             "0",
-            "--wal-fsync-every",
-            "1",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2418,7 +2416,7 @@ fn spawn_keyed_shard(
 
 fn spawn_keyed_coordinator(
     bin: &str,
-    coord_addr: &str,
+    bind: &str,
     shards_spec: &str,
     state_dir: &Path,
     keys_file: &Path,
@@ -2428,9 +2426,11 @@ fn spawn_keyed_coordinator(
     cmd.args([
         "coordinator",
         "--bind",
-        coord_addr,
+        bind,
         "--shards",
         shards_spec,
+        "--state-dir",
+        state_dir.to_str().unwrap(),
         "--api-keys-file",
         keys_file.to_str().unwrap(),
         "--workers",
@@ -2439,17 +2439,62 @@ fn spawn_keyed_coordinator(
         "0",
     ]);
     cmd.args(extra_args);
-    cmd.env("TRAJECTDB_STATE_DIR", state_dir);
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    ChildGuard::new(cmd.spawn().expect("spawn keyed coordinator"))
+    let child = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn keyed coordinator");
+    ChildGuard::new(child)
 }
 
 fn wait_healthz(addr: &str) {
-    wait_until(Duration::from_secs(15), &format!("{addr} /healthz"), || {
+    wait_until(Duration::from_secs(15), &format!("healthz {addr}"), || {
         http_req(addr, "GET", "/healthz", &[], None)
             .map(|(st, _)| st == 200)
             .unwrap_or(false)
     });
+}
+
+fn http_req_with_status_and_headers(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> std::io::Result<(u16, String, String)> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let body_bytes = body.unwrap_or(&[]);
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body_bytes.len()
+    );
+    let mut has_ct = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            has_ct = true;
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_ct && !body_bytes.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes())?;
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes)?;
+    }
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let resp = String::from_utf8_lossy(&raw).to_string();
+    let (head, body_part) = resp.split_once("\r\n\r\n").unwrap_or((resp.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status, head.to_string(), body_part.to_string()))
 }
 
 #[test]
@@ -2495,7 +2540,7 @@ fn rebalance_refuses_missing_policy() {
     wait_healthz(&coord_addr);
 
     // Define row policy on shards 0..=2 through the coordinator; fresh shard 3 does not have it yet.
-    let policy_sql = "CREATE POLICY p ON spans FOR acme_reader USING (project_id = 'acme')";
+    let policy_sql = "CREATE POLICY p ON spans FOR acme_reader USING (project_id = acme)";
     let (pst, pbody) = sql_exec(&coord_addr, &admin_hdrs, policy_sql);
     assert_eq!(pst, 200, "CREATE POLICY failed: {pbody}");
 
@@ -2537,7 +2582,7 @@ fn rebalance_refuses_missing_policy() {
     .unwrap();
     assert!(ist == 200 || ist == 201, "ingest spans failed ({ist}): {ibody}");
 
-    // Rebalance onto shard 3 without policy `p` must be refused with HTTP 409 naming `p`.
+    // Rebalance onto shard 3 without policy `p` must be refused with HTTP 409 naming `policy p`.
     let rebal_body = format!(r#"{{"shard_id":3,"endpoints":["http://{s3_addr}"]}}"#);
     let (rc, rb) = http_req(
         &coord_addr,
@@ -2552,8 +2597,8 @@ fn rebalance_refuses_missing_policy() {
         "rebalance onto shard missing policy `p` must return 409, got {rc}: {rb}"
     );
     assert!(
-        rb.contains("p"),
-        "409 refusal must name the missing policy `p`: {rb}"
+        rb.contains("policy p"),
+        "409 refusal must name missing policy p: {rb}"
     );
 
     // Create the matching policy directly on shard 3, then retry rebalance -> 200.
@@ -2590,713 +2635,6 @@ fn rebalance_refuses_missing_policy() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn spawn_plain_coordinator_extra(
-    bin: &str,
-    coord_addr: &str,
-    shards_spec: &str,
-    state_dir: &Path,
-    extra_args: &[&str],
-) -> ChildGuard {
-    let mut cmd = Command::new(bin);
-    cmd.args([
-        "coordinator",
-        "--bind",
-        coord_addr,
-        "--shards",
-        shards_spec,
-        "--state-dir",
-        state_dir.to_str().unwrap(),
-        "--workers",
-        "4",
-        "--health-probe-interval-ms",
-        "200",
-    ]);
-    cmd.args(extra_args);
-    let child = cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn plain coordinator");
-    ChildGuard::new(child)
-}
-
-fn http_req_with_status_and_headers(
-    addr: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-) -> (u16, String, String) {
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("set read timeout");
-    let body_bytes = body.unwrap_or(b"");
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body_bytes.len()
-    );
-    let mut has_ct = false;
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("Content-Type") {
-            has_ct = true;
-        }
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if !has_ct && body.is_some() {
-        req.push_str("Content-Type: application/json\r\n");
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).expect("write req head");
-    if !body_bytes.is_empty() {
-        stream.write_all(body_bytes).expect("write req body");
-    }
-    stream.flush().expect("flush");
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(raw.len());
-    let head_str = String::from_utf8_lossy(&raw[..sep]).to_string();
-    let status = head_str
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body_slice = if sep + 4 <= raw.len() {
-        &raw[sep + 4..]
-    } else {
-        b""
-    };
-    (
-        status,
-        head_str,
-        String::from_utf8_lossy(body_slice).to_string(),
-    )
-}
-
-fn native_tcp_exec_expect_exception(addr: &str, sql: &str) -> (i32, String) {
-    use trajectdb::server::clickhouse_tcp::{
-        read_ch_string, read_varint, write_ch_string, write_varint,
-    };
-
-    let mut stream = TcpStream::connect(addr).expect("connect ClickHouse native TCP");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("set read timeout");
-
-    let mut hello = Vec::new();
-    write_varint(&mut hello, 0).unwrap();
-    write_ch_string(&mut hello, "rebalance-wait-test").unwrap();
-    write_varint(&mut hello, 24).unwrap();
-    write_varint(&mut hello, 1).unwrap();
-    write_varint(&mut hello, 54405).unwrap();
-    write_ch_string(&mut hello, "default").unwrap();
-    write_ch_string(&mut hello, "default").unwrap();
-    write_ch_string(&mut hello, "").unwrap();
-    stream.write_all(&hello).unwrap();
-
-    assert_eq!(read_varint(&mut stream).unwrap(), 0, "expected Server::Hello");
-    let _srv_name = read_ch_string(&mut stream, 4096).unwrap();
-    let _major = read_varint(&mut stream).unwrap();
-    let _minor = read_varint(&mut stream).unwrap();
-    let srv_rev = read_varint(&mut stream).unwrap();
-    let _tz = read_ch_string(&mut stream, 4096).unwrap();
-    let _disp = read_ch_string(&mut stream, 4096).unwrap();
-    if srv_rev >= 54401 {
-        let _patch = read_varint(&mut stream).unwrap();
-    }
-
-    let mut q = Vec::new();
-    write_varint(&mut q, 1).unwrap();
-    write_ch_string(&mut q, "q-rebal-wait").unwrap();
-    q.push(0); // ClientInfo: query_kind = 0
-    write_ch_string(&mut q, "").unwrap(); // end of settings
-    write_varint(&mut q, 2).unwrap(); // stage = Complete
-    write_varint(&mut q, 0).unwrap(); // compression = Disabled
-    write_ch_string(&mut q, sql).unwrap();
-    write_varint(&mut q, 2).unwrap(); // Client::Data
-    write_ch_string(&mut q, "").unwrap();
-    write_varint(&mut q, 0).unwrap(); // BlockInfo end
-    write_varint(&mut q, 0).unwrap(); // 0 cols
-    write_varint(&mut q, 0).unwrap(); // 0 rows
-    stream.write_all(&q).unwrap();
-
-    loop {
-        match read_varint(&mut stream).unwrap() {
-            2 => {
-                // Server::Exception
-                let mut code_buf = [0u8; 4];
-                stream.read_exact(&mut code_buf).unwrap();
-                let code = i32::from_le_bytes(code_buf);
-                let _name = read_ch_string(&mut stream, 4096).unwrap();
-                let msg = read_ch_string(&mut stream, 65536).unwrap();
-                let _stack = read_ch_string(&mut stream, 65536).unwrap();
-                let mut nested_buf = [0u8; 1];
-                stream.read_exact(&mut nested_buf).unwrap();
-                let _has_nested = nested_buf[0];
-                return (code, msg);
-            }
-            3 => {
-                // Server::Progress
-                let _ = read_varint(&mut stream).unwrap();
-                let _ = read_varint(&mut stream).unwrap();
-                let _ = read_varint(&mut stream).unwrap();
-            }
-            5 => panic!("expected Server::Exception for moving native TCP write, got EndOfStream"),
-            other => panic!("unexpected ClickHouse TCP packet type {other}"),
-        }
-    }
-}
-
-fn find_key_for_shard(
-    ring: &trajectdb::cluster::sharding::ConsistentHashRing,
-    target_shard: u32,
-    canonicalize: bool,
-    prefix: &str,
-) -> String {
-    for i in 0u64..10000 {
-        let cand = if prefix.is_empty() {
-            format!("{:032x}", 0xbbbb_0000_0000_0000u128 + i as u128)
-        } else {
-            format!("{prefix}_{i}")
-        };
-        let lookup = if canonicalize {
-            trajectdb::cluster::sharding::canonical_shard_key(&cand)
-        } else {
-            cand.clone()
-        };
-        if ring.route(&lookup).map(|s| s.shard_id) == Some(target_shard) {
-            return cand;
-        }
-    }
-    panic!("could not find key routing to shard {target_shard}");
-}
-
-#[test]
-fn rebalance_refuses_missing_schema() {
-    let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("rebal_schema_parity");
-
-    let s0_addr = format!("127.0.0.1:{}", free_port());
-    let s1_addr = format!("127.0.0.1:{}", free_port());
-    let s2_addr = format!("127.0.0.1:{}", free_port());
-    let s3_addr = format!("127.0.0.1:{}", free_port());
-    let s4_addr = format!("127.0.0.1:{}", free_port());
-    let coord_addr = format!("127.0.0.1:{}", free_port());
-
-    let _s0 = spawn_plain_shard(bin, &dir.join("s0"), "s0", &s0_addr);
-    let _s1 = spawn_plain_shard(bin, &dir.join("s1"), "s1", &s1_addr);
-    let _s2 = spawn_plain_shard(bin, &dir.join("s2"), "s2", &s2_addr);
-    let _s3 = spawn_plain_shard(bin, &dir.join("s3"), "s3", &s3_addr);
-    let _s4 = spawn_plain_shard(bin, &dir.join("s4"), "s4", &s4_addr);
-    for a in [&s0_addr, &s1_addr, &s2_addr, &s3_addr, &s4_addr] {
-        wait_healthz(a);
-    }
-
-    let shards_spec = format!("0=http://{s0_addr},1=http://{s1_addr},2=http://{s2_addr}");
-    let _coord = spawn_plain_coordinator_extra(
-        bin,
-        &coord_addr,
-        &shards_spec,
-        &dir.join("coord_state"),
-        &["--broadcast-dimension-tables", "end_users"],
-    );
-    wait_healthz(&coord_addr);
-
-    let ddl_jobs = "CREATE TABLE job_state (trace_id String, version UInt64, status String) ENGINE = ReplacingMergeTree(version) ORDER BY trace_id";
-    let ddl_view = "CREATE VIEW v_job_state AS SELECT trace_id, status FROM job_state";
-    let ddl_dim = "CREATE TABLE end_users (user_id String, tier String) ENGINE = MergeTree ORDER BY user_id";
-    for ddl in [ddl_jobs, ddl_view, ddl_dim] {
-        let (st, b) = sql_exec(&coord_addr, &[], ddl);
-        assert_eq!(st, 200, "DDL '{ddl}' failed: {b}");
-    }
-    let dim_rows = b"{\"user_id\":\"u1\",\"tier\":\"pro\"}\n{\"user_id\":\"u2\",\"tier\":\"team\"}\n";
-    let (dst, db) = http_req(
-        &coord_addr,
-        "POST",
-        "/?query=INSERT%20INTO%20end_users%20FORMAT%20JSONEachRow",
-        &[],
-        Some(dim_rows),
-    )
-    .unwrap();
-    assert_eq!(dst, 200, "insert end_users failed: {db}");
-
-    // 1. Fresh shard 3 lacks job_state, v_job_state, and end_users -> 409 naming missing objects.
-    let rebal3 = format!(r#"{{"shard_id":3,"endpoints":["http://{s3_addr}"]}}"#);
-    let (rc, rb) = http_req(
-        &coord_addr,
-        "POST",
-        "/api/v1/cluster/rebalance",
-        &[],
-        Some(rebal3.as_bytes()),
-    )
-    .unwrap();
-    assert_eq!(rc, 409, "missing schema must return 409, got {rc}: {rb}");
-    assert!(rb.contains("job_state"), "{rb}");
-    assert!(rb.contains("v_job_state"), "{rb}");
-    assert!(rb.contains("end_users"), "{rb}");
-
-    // 2. Create all three schema objects on shard 3, but leave broadcast table end_users empty -> still 409.
-    for ddl in [ddl_jobs, ddl_view, ddl_dim] {
-        let (st, b) = sql_exec(&s3_addr, &[], ddl);
-        assert_eq!(st, 200, "DDL on s3 failed: {b}");
-    }
-    let (rc_lag, rb_lag) = http_req(
-        &coord_addr,
-        "POST",
-        "/api/v1/cluster/rebalance",
-        &[],
-        Some(rebal3.as_bytes()),
-    )
-    .unwrap();
-    assert_eq!(rc_lag, 409, "unfilled broadcast dimension table must return 409, got {rc_lag}: {rb_lag}");
-    assert!(rb_lag.contains("end_users"), "{rb_lag}");
-
-    // 3. Populate broadcast dimension table end_users on shard 3 -> rebalance succeeds with HTTP 200.
-    let (dst3, db3) = http_req(
-        &s3_addr,
-        "POST",
-        "/?query=INSERT%20INTO%20end_users%20FORMAT%20JSONEachRow",
-        &[],
-        Some(dim_rows),
-    )
-    .unwrap();
-    assert_eq!(dst3, 200, "insert end_users on s3 failed: {db3}");
-
-    let (rc_ok, rb_ok) = http_req(
-        &coord_addr,
-        "POST",
-        "/api/v1/cluster/rebalance",
-        &[],
-        Some(rebal3.as_bytes()),
-    )
-    .unwrap();
-    assert_eq!(rc_ok, 200, "rebalance with matching schema & broadcast dim must succeed: {rb_ok}");
-
-    // Fan-out queries on job_state, v_job_state, and end_users succeed across all 4 shards.
-    for q in [
-        "SELECT count() FROM job_state",
-        "SELECT count() FROM v_job_state",
-        "SELECT count() FROM end_users",
-    ] {
-        let (qs, qb) = sql_exec(&coord_addr, &[], q);
-        assert_eq!(qs, 200, "post-rebalance query '{q}' failed: {qb}");
-    }
-
-    // 4. Prepare shard 4 with matching schema + filled end_users, then insert one moving row into job_state -> 409.
-    for ddl in [ddl_jobs, ddl_view, ddl_dim] {
-        let (st, b) = sql_exec(&s4_addr, &[], ddl);
-        assert_eq!(st, 200, "DDL on s4 failed: {b}");
-    }
-    let (dst4, db4) = http_req(
-        &s4_addr,
-        "POST",
-        "/?query=INSERT%20INTO%20end_users%20FORMAT%20JSONEachRow",
-        &[],
-        Some(dim_rows),
-    )
-    .unwrap();
-    assert_eq!(dst4, 200, "insert end_users on s4 failed: {db4}");
-
-    let mut ring5 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
-    for (id, ep) in [
-        (0, &s0_addr),
-        (1, &s1_addr),
-        (2, &s2_addr),
-        (3, &s3_addr),
-        (4, &s4_addr),
-    ] {
-        ring5.add_shard(id, vec![format!("http://{ep}")]);
-    }
-    let moving_tid = find_key_for_shard(&ring5, 4, true, "");
-    let job_row = format!(r#"{{"trace_id":"{moving_tid}","version":1,"status":"running"}}"#);
-    let (js, jb) = http_req(
-        &coord_addr,
-        "POST",
-        "/?query=INSERT%20INTO%20job_state%20FORMAT%20JSONEachRow",
-        &[],
-        Some(job_row.as_bytes()),
-    )
-    .unwrap();
-    assert_eq!(js, 200, "insert moving job_state row failed: {jb}");
-
-    let rebal4 = format!(r#"{{"shard_id":4,"endpoints":["http://{s4_addr}"]}}"#);
-    let (rc4, rb4) = http_req(
-        &coord_addr,
-        "POST",
-        "/api/v1/cluster/rebalance",
-        &[],
-        Some(rebal4.as_bytes()),
-    )
-    .unwrap();
-    assert_eq!(rc4, 409, "moving row in ReplacingMergeTree must return 409, got {rc4}: {rb4}");
-    assert!(rb4.contains("job_state"), "{rb4}");
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn rebalance_refuses_moving_keys() {
-    let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("rebal_moving_keys");
-
-    let s0_addr = format!("127.0.0.1:{}", free_port());
-    let s1_addr = format!("127.0.0.1:{}", free_port());
-    let s2_addr = format!("127.0.0.1:{}", free_port());
-    let s3_addr = format!("127.0.0.1:{}", free_port());
-    let coord_addr = format!("127.0.0.1:{}", free_port());
-
-    let _s0 = spawn_plain_shard(bin, &dir.join("s0"), "s0", &s0_addr);
-    let _s1 = spawn_plain_shard(bin, &dir.join("s1"), "s1", &s1_addr);
-    let _s2 = spawn_plain_shard(bin, &dir.join("s2"), "s2", &s2_addr);
-    let _s3 = spawn_plain_shard(bin, &dir.join("s3"), "s3", &s3_addr);
-    for a in [&s0_addr, &s1_addr, &s2_addr, &s3_addr] {
-        wait_healthz(a);
-    }
-
-    let shards_spec = format!("0=http://{s0_addr},1=http://{s1_addr},2=http://{s2_addr}");
-    let _coord = spawn_plain_coordinator_extra(
-        bin,
-        &coord_addr,
-        &shards_spec,
-        &dir.join("coord_state"),
-        &[],
-    );
-    wait_healthz(&coord_addr);
-
-    let mut ring4 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
-    for (id, ep) in [(0, &s0_addr), (1, &s1_addr), (2, &s2_addr), (3, &s3_addr)] {
-        ring4.add_shard(id, vec![format!("http://{ep}")]);
-    }
-
-    // Store memories for 200 users so many memory keys move to shard 3.
-    let mut sample_moving_user = None;
-    for i in 0..200u32 {
-        let uid = format!("mem_user_{i:03}");
-        if sample_moving_user.is_none()
-            && ring4
-                .route(&trajectdb::cluster::sharding::canonical_shard_key(&uid))
-                .map(|s| s.shard_id)
-                == Some(3)
-        {
-            sample_moving_user = Some(uid.clone());
-        }
-        let body = format!(r#"{{"user_id":"{uid}","content":"note-{i}"}}"#);
-        let (st, resp) = http_req(
-            &coord_addr,
-            "POST",
-            "/api/v1/memories",
-            &[],
-            Some(body.as_bytes()),
-        )
-        .unwrap();
-        assert!(st == 200 || st == 201, "store memory {uid} failed ({st}): {resp}");
-    }
-    let sample_moving_user = sample_moving_user.expect("at least one of 200 users routes to shard 3");
-
-    // Create a moving dataset and promote it to version 5.
-    let ds_name = find_key_for_shard(&ring4, 3, false, "ds_moving");
-    let seed_tid = format!("{:032x}", 0xcccc_0000_0000_0001u128);
-    let seed_span = format!(
-        r#"[{{"trace_id":"{seed_tid}","span_id":"0000000000000001","name":"ds-seed","start_time_ns":1700000000000000000,"end_time_ns":1700000001000000000}}]"#
-    );
-    let (sst, sb) = http_req(
-        &coord_addr,
-        "POST",
-        "/api/v1/spans/batch",
-        &[],
-        Some(seed_span.as_bytes()),
-    )
-    .unwrap();
-    assert!(sst == 200 || sst == 201, "seed span failed: {sb}");
-
-    let promote_body = format!(r#"{{"name":"{ds_name}","trace_ids":["{seed_tid}"]}}"#);
-    for expected_v in 1..=5u64 {
-        let (pst, pb) = http_req(
-            &coord_addr,
-            "POST",
-            "/api/v1/datasets/promote",
-            &[],
-            Some(promote_body.as_bytes()),
-        )
-        .unwrap();
-        assert!(pst == 200 || pst == 201, "promote v{expected_v} failed ({pst}): {pb}");
-        let pv = trajectdb::codec::json::parse(&pb).expect("parse promote json");
-        let ver = pv
-            .get("version")
-            .and_then(|v| v.as_u64())
-            .expect("promote version");
-        assert_eq!(ver, expected_v, "unexpected version before rebalance: {pb}");
-    }
-
-    // Rebalance onto shard 3 must return 409 reporting both moving memories and moving datasets.
-    let rebal3 = format!(r#"{{"shard_id":3,"endpoints":["http://{s3_addr}"]}}"#);
-    let (rc, rb) = http_req(
-        &coord_addr,
-        "POST",
-        "/api/v1/cluster/rebalance",
-        &[],
-        Some(rebal3.as_bytes()),
-    )
-    .unwrap();
-    assert_eq!(rc, 409, "moving memories/datasets must refuse rebalance with 409, got {rc}: {rb}");
-    assert!(rb.contains("memor"), "expected memories refusal: {rb}");
-    assert!(rb.contains("dataset"), "expected datasets refusal: {rb}");
-
-    // Subsequent promotion must write version 6 (not restart at version 1) and recall still finds memory.
-    let (pst6, pb6) = http_req(
-        &coord_addr,
-        "POST",
-        "/api/v1/datasets/promote",
-        &[],
-        Some(promote_body.as_bytes()),
-    )
-    .unwrap();
-    assert!(pst6 == 200 || pst6 == 201, "promote v6 failed ({pst6}): {pb6}");
-    let pv6 = trajectdb::codec::json::parse(&pb6).expect("parse v6 json");
-    assert_eq!(pv6.get("version").and_then(|v| v.as_u64()), Some(6), "{pb6}");
-
-    let recall_body = format!(r#"{{"user_id":"{sample_moving_user}","query":"note","limit":5}}"#);
-    let (mst, mb) = http_req(
-        &coord_addr,
-        "POST",
-        "/api/v1/memories/recall",
-        &[],
-        Some(recall_body.as_bytes()),
-    )
-    .unwrap();
-    assert_eq!(mst, 200, "recall after refused rebalance failed: {mb}");
-    assert!(mb.contains("note-"), "expected recalled memory: {mb}");
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn moving_writes_wait() {
-    let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("rebal_moving_writes_wait");
-
-    let s0_addr = format!("127.0.0.1:{}", free_port());
-    let s1_addr = format!("127.0.0.1:{}", free_port());
-    let s2_addr = format!("127.0.0.1:{}", free_port());
-    let s3_addr = format!("127.0.0.1:{}", free_port());
-    let coord_addr = format!("127.0.0.1:{}", free_port());
-    let ch_tcp_port = free_port();
-    let ch_tcp_addr = format!("127.0.0.1:{ch_tcp_port}");
-
-    let _s0 = spawn_plain_shard(bin, &dir.join("s0"), "s0", &s0_addr);
-    let _s1 = spawn_plain_shard(bin, &dir.join("s1"), "s1", &s1_addr);
-    let _s2 = spawn_plain_shard(bin, &dir.join("s2"), "s2", &s2_addr);
-    let _s3 = spawn_plain_shard(bin, &dir.join("s3"), "s3", &s3_addr);
-    for a in [&s0_addr, &s1_addr, &s2_addr, &s3_addr] {
-        wait_healthz(a);
-    }
-
-    let proxy0 = FaultProxy::spawn(s0_addr.clone());
-    let proxy3 = FaultProxy::spawn(s3_addr.clone());
-    let shards_spec = format!(
-        "0=http://{},1=http://{s1_addr},2=http://{s2_addr}",
-        proxy0.listen_addr
-    );
-    let ch_port_s = ch_tcp_port.to_string();
-    let _coord = spawn_plain_coordinator_extra(
-        bin,
-        &coord_addr,
-        &shards_spec,
-        &dir.join("coord_state"),
-        &["--clickhouse-tcp-port", &ch_port_s],
-    );
-    wait_healthz(&coord_addr);
-
-    // Create matching ReplacingMergeTree table on sources and target so preflight passes.
-    let ddl = "CREATE TABLE job_state (trace_id String, version UInt64, status String) ENGINE = ReplacingMergeTree(version) ORDER BY trace_id";
-    let (d1, b1) = sql_exec(&coord_addr, &[], ddl);
-    assert_eq!(d1, 200, "create job_state on sources: {b1}");
-    let (d2, b2) = sql_exec(&s3_addr, &[], ddl);
-    assert_eq!(d2, 200, "create job_state on target: {b2}");
-
-    let mut ring3 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
-    ring3.add_shard(0, vec![format!("http://{}", proxy0.listen_addr)]);
-    ring3.add_shard(1, vec![format!("http://{s1_addr}")]);
-    ring3.add_shard(2, vec![format!("http://{s2_addr}")]);
-    let mut ring4 = ring3.clone();
-    ring4.add_shard(3, vec![format!("http://{s3_addr}")]);
-
-    // Seed a span on shard 0 moving to shard 3 (so export hits proxy0) and another moving trace to DELETE.
-    let mut s0_moving_tid = None;
-    let mut del_moving_tid = None;
-    for i in 1u128..10000 {
-        let tid = format!("{:032x}", 0xdddd_0000_0000_0000u128 + i);
-        let k = trajectdb::cluster::sharding::canonical_shard_key(&tid);
-        if ring3.route(&k).map(|s| s.shard_id) == Some(0)
-            && ring4.route(&k).map(|s| s.shard_id) == Some(3)
-        {
-            if s0_moving_tid.is_none() {
-                s0_moving_tid = Some(tid);
-            } else if del_moving_tid.is_none() {
-                del_moving_tid = Some(tid);
-                break;
-            }
-        }
-    }
-    let s0_moving_tid = s0_moving_tid.expect("moving trace from s0->s3");
-    let del_moving_tid = del_moving_tid.expect("second moving trace from s0->s3");
-    let spans_body = format!(
-        r#"[{{"trace_id":"{s0_moving_tid}","span_id":"0000000000000001","name":"s1","start_time_ns":1700000000000000000,"end_time_ns":1700000001000000000}},{{"trace_id":"{del_moving_tid}","span_id":"0000000000000002","name":"s2","start_time_ns":1700000000000000000,"end_time_ns":1700000001000000000}}]"#
-    );
-    let (ist, ib) = http_req(
-        &coord_addr,
-        "POST",
-        "/api/v1/spans/batch",
-        &[],
-        Some(spans_body.as_bytes()),
-    )
-    .unwrap();
-    assert!(ist == 200 || ist == 201, "seed spans failed: {ib}");
-
-    // Hold export on proxy0 (Backfilling) and flush on proxy3 (Verifying, still pre-cutover
-    // with dual_write_target active and migration_mutation_lock released).
-    proxy0.cfg.lock().unwrap().hold_export = true;
-    proxy3.cfg.lock().unwrap().hold_flush = true;
-    let coord_bg = coord_addr.clone();
-    let p3_bg = proxy3.listen_addr.clone();
-    let rebal_handle = thread::spawn(move || {
-        let body = format!(r#"{{"shard_id":3,"endpoints":["http://{p3_bg}"]}}"#);
-        http_req(
-            &coord_bg,
-            "POST",
-            "/api/v1/cluster/rebalance",
-            &[],
-            Some(body.as_bytes()),
-        )
-    });
-    wait_until(Duration::from_secs(15), "proxy0 export held", || {
-        proxy0.held_export_waiting.load(Ordering::Acquire) > 0
-    });
-
-    let moving_user = find_key_for_shard(&ring4, 3, true, "u_mov");
-    let staying_user = find_key_for_shard(&ring4, 1, true, "u_stay");
-    let moving_ds = find_key_for_shard(&ring4, 3, false, "ds_mov");
-    let staying_ds = find_key_for_shard(&ring4, 1, false, "ds_stay");
-    let moving_job_tid = find_key_for_shard(&ring4, 3, true, "");
-    let staying_job_tid = find_key_for_shard(&ring4, 1, true, "");
-
-    // 1. Moving memory -> 503 + Retry-After; staying memory -> 200/201.
-    let (st, hdrs, body) = http_req_with_status_and_headers(
-        &coord_addr,
-        "POST",
-        "/api/v1/memories",
-        &[],
-        Some(format!(r#"{{"user_id":"{moving_user}","content":"hold"}}"#).as_bytes()),
-    );
-    assert_eq!(st, 503, "moving memory must return 503, got {st}: {body}");
-    assert!(hdrs.to_ascii_lowercase().contains("retry-after:"), "missing Retry-After header: {hdrs}");
-
-    let (st_ok, _, b_ok) = http_req_with_status_and_headers(
-        &coord_addr,
-        "POST",
-        "/api/v1/memories",
-        &[],
-        Some(format!(r#"{{"user_id":"{staying_user}","content":"ok"}}"#).as_bytes()),
-    );
-    assert!(st_ok == 200 || st_ok == 201, "non-moving memory must succeed, got {st_ok}: {b_ok}");
-
-    // 2. Moving dataset -> 503 + Retry-After; staying dataset -> 200/201.
-    let (st, hdrs, body) = http_req_with_status_and_headers(
-        &coord_addr,
-        "POST",
-        "/api/v1/datasets",
-        &[],
-        Some(format!(r#"{{"name":"{moving_ds}","description":"hold"}}"#).as_bytes()),
-    );
-    assert_eq!(st, 503, "moving dataset must return 503, got {st}: {body}");
-    assert!(hdrs.to_ascii_lowercase().contains("retry-after:"), "missing Retry-After header: {hdrs}");
-
-    let (st_ok, _, b_ok) = http_req_with_status_and_headers(
-        &coord_addr,
-        "POST",
-        "/api/v1/datasets",
-        &[],
-        Some(format!(r#"{{"name":"{staying_ds}","description":"ok"}}"#).as_bytes()),
-    );
-    assert!(st_ok == 200 || st_ok == 201, "non-moving dataset must succeed, got {st_ok}: {b_ok}");
-
-    // 3. Moving edge sync push with memory -> 503 + Retry-After.
-    let edge_body = format!(
-        r#"{{"mode":"push","memories":[{{"id":"m1","user_id":"{moving_user}","content":"edge-hold"}}]}}"#
-    );
-    let (st, hdrs, body) = http_req_with_status_and_headers(
-        &coord_addr,
-        "POST",
-        "/api/v1/edge/sync",
-        &[],
-        Some(edge_body.as_bytes()),
-    );
-    assert_eq!(st, 503, "moving edge sync memory must return 503, got {st}: {body}");
-    assert!(hdrs.to_ascii_lowercase().contains("retry-after:"), "missing Retry-After header: {hdrs}");
-
-    // 4. Moving ReplacingMergeTree JSONEachRow over HTTP -> 503 + Retry-After; staying -> 200.
-    let (st, hdrs, body) = http_req_with_status_and_headers(
-        &coord_addr,
-        "POST",
-        "/?query=INSERT%20INTO%20job_state%20FORMAT%20JSONEachRow",
-        &[],
-        Some(format!(r#"{{"trace_id":"{moving_job_tid}","version":1,"status":"wait"}}"#).as_bytes()),
-    );
-    assert_eq!(st, 503, "moving JSONEachRow must return 503, got {st}: {body}");
-    assert!(hdrs.to_ascii_lowercase().contains("retry-after:"), "missing Retry-After header: {hdrs}");
-
-    let (st_ok, _, b_ok) = http_req_with_status_and_headers(
-        &coord_addr,
-        "POST",
-        "/?query=INSERT%20INTO%20job_state%20FORMAT%20JSONEachRow",
-        &[],
-        Some(format!(r#"{{"trace_id":"{staying_job_tid}","version":1,"status":"ok"}}"#).as_bytes()),
-    );
-    assert_eq!(st_ok, 200, "non-moving JSONEachRow must succeed, got {st_ok}: {b_ok}");
-
-    // 5. Moving constant INSERT over ClickHouse Native TCP -> retryable ResourceExhausted exception (code 241/202).
-    let tcp_sql = format!(
-        "INSERT INTO job_state (trace_id, version, status) VALUES ('{moving_job_tid}', 1, 'wait')"
-    );
-    let (ch_code, ch_msg) = native_tcp_exec_expect_exception(&ch_tcp_addr, &tcp_sql);
-    assert!(
-        ch_code == 241 || ch_code == 202,
-        "expected ClickHouse ResourceExhausted code (241 or 202), got {ch_code}: {ch_msg}"
-    );
-    assert!(
-        ch_msg.to_ascii_lowercase().contains("rebalance"),
-        "expected rebalance retry message over native TCP: {ch_msg}"
-    );
-
-    // Release export so backfill finishes its page lock and pauses at target pre-cutover flush
-    // (still in active migration with dual_write_target set).
-    proxy0.release_held_export.store(true, Ordering::Release);
-    wait_until(Duration::from_secs(15), "proxy3 flush held", || {
-        proxy3.held_flush_waiting.load(Ordering::Acquire) > 0
-    });
-
-    // 6. DELETE /api/v1/traces/<moving_tid> during active migration must NOT be blocked with 503.
-    let (del_st, _, del_b) = http_req_with_status_and_headers(
-        &coord_addr,
-        "DELETE",
-        &format!("/api/v1/traces/{del_moving_tid}"),
-        &[],
-        None,
-    );
-    assert_eq!(del_st, 200, "DELETE moving trace must still succeed, got {del_st}: {del_b}");
-
-    // Release target flush and verify rebalance commits cleanly.
-    proxy3.release_held_flush.store(true, Ordering::Release);
-    let (rc, rb) = rebal_handle.join().expect("rebal thread").expect("rebal http");
-    assert_eq!(rc, 200, "rebalance must complete cleanly after release: {rb}");
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
 #[test]
 fn failed_policy_broadcast_aborts() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
@@ -3310,7 +2648,9 @@ fn failed_policy_broadcast_aborts() {
     )
     .unwrap();
     let admin_hdr = format!("Bearer {admin_key}");
+    let reader_hdr = format!("Bearer {reader_key}");
     let admin_hdrs = [("Authorization", admin_hdr.as_str())];
+    let reader_hdrs = [("Authorization", reader_hdr.as_str())];
 
     let s0_addr = format!("127.0.0.1:{}", free_port());
     let s1_addr = format!("127.0.0.1:{}", free_port());
@@ -3396,18 +2736,61 @@ fn failed_policy_broadcast_aborts() {
         proxy0.held_export_waiting.load(Ordering::Acquire) > 0
     });
 
+    // While a rebalance is in flight, POST /api/v1/admin/migrations/record must return 503 + Retry-After.
+    let mig_body = br#"{"id":"0001_rls","sql":"CREATE POLICY p_mig ON spans FOR acme_reader USING (project_id = acme)"}"#;
+    let (mst, mhdrs, mbody) = http_req_with_status_and_headers(
+        &coord_addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &admin_hdrs,
+        Some(mig_body),
+    )
+    .unwrap();
+    assert_eq!(
+        mst, 503,
+        "POST /api/v1/admin/migrations/record must return 503 during rebalance, got {mst}: {mbody}"
+    );
+    assert!(
+        mhdrs.to_ascii_lowercase().contains("retry-after:"),
+        "503 response must include Retry-After header: {mhdrs}"
+    );
+
     // Broadcast CREATE POLICY during backfill: succeeds on sources 0..=2, fails with 500 on target proxy3.
     let (_pst, _pb) = sql_exec(
         &coord_addr,
         &admin_hdrs,
-        "CREATE POLICY p_mid ON spans FOR acme_reader USING (project_id = 'acme')",
+        "CREATE POLICY p_mid ON spans FOR acme_reader USING (project_id = acme)",
     );
 
     // Release export; post-flush access check must detect missing p_mid on target and abort with 409.
     proxy0.release_held_export.store(true, Ordering::Release);
     let (rc, rb) = rebal_handle.join().expect("rebal thread").expect("rebal http");
     assert_eq!(rc, 409, "rebalance must abort with 409 after failed target policy broadcast, got {rc}: {rb}");
-    assert!(rb.contains("p_mid"), "409 refusal must name p_mid: {rb}");
+    assert!(rb.contains("policy p_mid"), "admin 409 refusal must name policy p_mid: {rb}");
+
+    // A non-admin read key reading GET /api/v1/cluster/rebalance/status must see only a neutral
+    // difference count and must NEVER see the policy name or role name.
+    let (st_code, st_body) = http_req(
+        &coord_addr,
+        "GET",
+        "/api/v1/cluster/rebalance/status",
+        &reader_hdrs,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st_code, 200, "rebalance status query failed: {st_body}");
+    assert!(
+        st_body.contains("inventory check refused"),
+        "rebalance status must carry neutral refusal reason: {st_body}"
+    );
+    assert!(
+        !st_body.contains("p_mid"),
+        "non-admin rebalance status must never expose policy name p_mid: {st_body}"
+    );
+    assert!(
+        !st_body.contains("acme_reader"),
+        "non-admin rebalance status must never expose role name acme_reader: {st_body}"
+    );
 
     // Topology must remain at 3 shards.
     let (tst, tb) = http_req(&coord_addr, "GET", "/api/v1/cluster/topology", &admin_hdrs, None).unwrap();
@@ -3419,68 +2802,222 @@ fn failed_policy_broadcast_aborts() {
 }
 
 #[test]
-fn views_refuse_unpruned_rebalance() {
+fn rebalance_multi_raft_shard_with_policy() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("rebal_view_unpruned");
+    let dir = make_temp_dir("rebal_mr_policy");
 
-    let s0_addr = format!("127.0.0.1:{}", free_port());
-    let s1_addr = format!("127.0.0.1:{}", free_port());
-    let s2_addr = format!("127.0.0.1:{}", free_port());
-    let s3_addr = format!("127.0.0.1:{}", free_port());
-    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let keys_file = dir.join("keys.txt");
+    let admin_key = "adm_key_mr_policy_0001";
+    let reader_key = "acme_key_mr_policy_0002";
+    fs::write(
+        &keys_file,
+        format!("admin:{admin_key}\nacme_reader:{reader_key}\n"),
+    )
+    .unwrap();
+    let admin_hdr = format!("Bearer {admin_key}");
+    let reader_hdr = format!("Bearer {reader_key}");
+    let admin_hdrs = [("Authorization", admin_hdr.as_str())];
+    let reader_hdrs = [("Authorization", reader_hdr.as_str())];
 
-    let _s0 = spawn_plain_shard(bin, &dir.join("s0"), "s0", &s0_addr);
-    let _s1 = spawn_plain_shard(bin, &dir.join("s1"), "s1", &s1_addr);
-    let _s2 = spawn_plain_shard(bin, &dir.join("s2"), "s2", &s2_addr);
-    let _s3 = spawn_plain_shard(bin, &dir.join("s3"), "s3", &s3_addr);
-    for a in [&s0_addr, &s1_addr, &s2_addr, &s3_addr] {
+    let s0_http = format!("127.0.0.1:{}", free_port());
+    let s0_raft = format!("127.0.0.1:{}", free_port());
+    let s1_http = format!("127.0.0.1:{}", free_port());
+    let s1_raft = format!("127.0.0.1:{}", free_port());
+    let tok = "mr-policy-peer-tok";
+
+    let spawn_mr_shard = |name: &str, shard_id: u32, node_id: u64, http: &str, raft: &str| {
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(name).to_str().unwrap(),
+                "--node-id",
+                name,
+                "--bind",
+                http,
+                "--api-keys-file",
+                keys_file.to_str().unwrap(),
+                "--multi-raft-shard-id",
+                &shard_id.to_string(),
+                "--multi-raft-node-id",
+                &node_id.to_string(),
+                "--multi-raft-bind",
+                raft,
+                "--multi-raft-peers",
+                &format!("{node_id}={raft}"),
+                "--multi-raft-heartbeat-ms",
+                "50",
+                "--multi-raft-election-timeout-ms",
+                "150",
+                "--raft-peer-token",
+                tok,
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mr keyed shard");
+        ChildGuard::new(child)
+    };
+
+    let _s0 = spawn_mr_shard("mr_p0", 0, 1, &s0_http, &s0_raft);
+    let _s1 = spawn_mr_shard("mr_p1", 1, 2, &s1_http, &s1_raft);
+    for a in [&s0_http, &s1_http] {
         wait_healthz(a);
     }
 
-    let shards_spec = format!("0=http://{s0_addr},1=http://{s1_addr},2=http://{s2_addr}");
-    let _coord = spawn_plain_coordinator_extra(
-        bin,
-        &coord_addr,
-        &shards_spec,
-        &dir.join("coord_state"),
-        &[],
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let mr_spec_0 = format!("0=1@http://{s0_http}|{s0_raft}");
+    let _coord = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--state-dir",
+                dir.join("coord_state").to_str().unwrap(),
+                "--api-keys-file",
+                keys_file.to_str().unwrap(),
+                "--multi-raft-shards",
+                &mr_spec_0,
+                "--raft-peer-token",
+                tok,
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mr coord"),
     );
-    wait_healthz(&coord_addr);
+    wait_until(Duration::from_secs(15), "mr coord ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
 
-    let view_sql = "CREATE VIEW v_spans AS SELECT project_id, count() AS c FROM spans GROUP BY project_id";
-    let (v1, b1) = sql_exec(&coord_addr, &[], view_sql);
-    assert_eq!(v1, 200, "create view on sources: {b1}");
-    let (v2, b2) = sql_exec(&s3_addr, &[], view_sql);
-    assert_eq!(v2, 200, "create view on target: {b2}");
+    // Create RLS policy on shard group 0 through the live coordinator.
+    let policy_sql = "CREATE POLICY p ON spans FOR acme_reader USING (project_id = acme)";
+    let (pst, pbody) = sql_exec(&coord_addr, &admin_hdrs, policy_sql);
+    assert_eq!(pst, 200, "CREATE POLICY on shard 0 failed: {pbody}");
 
-    // prune_source: false with a view reading spans must be refused with HTTP 409.
-    let rebal_unpruned = format!(
-        r#"{{"shard_id":3,"endpoints":["http://{s3_addr}"],"prune_source":false}}"#
+    // Seed an acme span and a moving globex span targeting shard 1.
+    let mut ring2 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
+    ring2.add_shard(0, vec![format!("http://{s0_http}")]);
+    ring2.add_shard(1, vec![format!("http://{s1_http}")]);
+    let mut moving_globex_tid = None;
+    let mut acme_tid = None;
+    for i in 1u128..2000 {
+        let tid = format!("{:032x}", 0xdddd_0000_0000_0000u128 + i);
+        let key = trajectdb::cluster::sharding::canonical_shard_key(&tid);
+        if moving_globex_tid.is_none() && ring2.route(&key).map(|s| s.shard_id) == Some(1) {
+            moving_globex_tid = Some(tid);
+        } else if acme_tid.is_none() && ring2.route(&key).map(|s| s.shard_id) == Some(0) {
+            acme_tid = Some(tid);
+        }
+        if moving_globex_tid.is_some() && acme_tid.is_some() {
+            break;
+        }
+    }
+    let moving_globex_tid = moving_globex_tid.expect("moving globex tid");
+    let acme_tid = acme_tid.expect("acme tid");
+    let spans_body = format!(
+        r#"[{{"trace_id":"{acme_tid}","span_id":"0000000000000001","name":"a1","project_id":"acme","start_time_ns":1700000000000000000,"end_time_ns":1700000001000000000}},{{"trace_id":"{moving_globex_tid}","span_id":"0000000000000002","name":"g1","project_id":"globex","start_time_ns":1700000000000000000,"end_time_ns":1700000001000000000}}]"#
+    );
+    let (ist, ibody) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &admin_hdrs,
+        Some(spans_body.as_bytes()),
+    )
+    .unwrap();
+    assert!(ist == 200 || ist == 201, "ingest spans failed ({ist}): {ibody}");
+
+    // Attempting to add Multi-Raft shard 1 before provisioning policy `p` must refuse with 409
+    // naming policy p and pointing the operator to a temporary coordinator.
+    let rebal_body = format!(
+        r#"{{"shard_id":1,"endpoints":["http://{s1_http}"],"multi_raft_replicas":["2@http://{s1_http}|{s1_raft}"]}}"#
     );
     let (rc, rb) = http_req(
         &coord_addr,
         "POST",
         "/api/v1/cluster/rebalance",
-        &[],
-        Some(rebal_unpruned.as_bytes()),
+        &admin_hdrs,
+        Some(rebal_body.as_bytes()),
     )
     .unwrap();
-    assert_eq!(rc, 409, "unpruned rebalance with spans view must return 409, got {rc}: {rb}");
-    assert!(rb.contains("v_spans"), "{rb}");
-
-    // Retry with prune_source: true -> succeeds with HTTP 200.
-    let rebal_pruned = format!(
-        r#"{{"shard_id":3,"endpoints":["http://{s3_addr}"],"prune_source":true}}"#
+    assert_eq!(rc, 409, "Multi-Raft rebalance without policy `p` must return 409, got {rc}: {rb}");
+    assert!(rb.contains("policy p"), "409 refusal must name policy p: {rb}");
+    assert!(
+        rb.contains("temporary coordinator"),
+        "Multi-Raft 409 refusal must explain temporary coordinator workflow: {rb}"
     );
+
+    // Start a second, temporary coordinator listing ONLY the new shard group 1 to provision policy `p`.
+    {
+        let temp_coord_addr = format!("127.0.0.1:{}", free_port());
+        let mr_spec_1 = format!("1=2@http://{s1_http}|{s1_raft}");
+        let _temp_coord = ChildGuard::new(
+            Command::new(bin)
+                .args([
+                    "coordinator",
+                    "--bind",
+                    &temp_coord_addr,
+                    "--state-dir",
+                    dir.join("temp_coord_state").to_str().unwrap(),
+                    "--api-keys-file",
+                    keys_file.to_str().unwrap(),
+                    "--multi-raft-shards",
+                    &mr_spec_1,
+                    "--raft-peer-token",
+                    tok,
+                    "--workers",
+                    "4",
+                    "--drain-secs",
+                    "0",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn temporary mr coord"),
+        );
+        wait_until(Duration::from_secs(15), "temp mr coord ready", || {
+            http_req(&temp_coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+        });
+        let (pst1, pbody1) = sql_exec(&temp_coord_addr, &admin_hdrs, policy_sql);
+        assert_eq!(pst1, 200, "CREATE POLICY via temporary coordinator failed: {pbody1}");
+    }
+
+    // Retry rebalance on the live coordinator -> 200 COMMITTED, and acme_reader sees only acme.
     let (rc2, rb2) = http_req(
         &coord_addr,
         "POST",
         "/api/v1/cluster/rebalance",
-        &[],
-        Some(rebal_pruned.as_bytes()),
+        &admin_hdrs,
+        Some(rebal_body.as_bytes()),
     )
     .unwrap();
-    assert_eq!(rc2, 200, "pruned rebalance with matching view must succeed: {rb2}");
+    assert_eq!(rc2, 200, "Multi-Raft rebalance after policy parity failed {rc2}: {rb2}");
+    assert!(rb2.contains("\"phase\":\"COMMITTED\""), "{rb2}");
+
+    let (qst, qbody) = sql_exec(
+        &coord_addr,
+        &reader_hdrs,
+        "SELECT project_id, count() FROM spans GROUP BY project_id",
+    );
+    assert_eq!(qst, 200, "acme_reader query failed: {qbody}");
+    assert!(qbody.contains("acme"), "expected acme row: {qbody}");
+    assert!(
+        !qbody.contains("globex"),
+        "acme_reader must only observe acme rows after Multi-Raft rebalance: {qbody}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

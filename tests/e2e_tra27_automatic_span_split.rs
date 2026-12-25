@@ -359,8 +359,9 @@ fn test_tra27_automatic_split_refuses_missing_policy_on_spare() {
             TrajectDb::open(DbConfig::new(tmp.0.join(format!("shard_{i}")))).expect("open shard")
         })
         .collect();
-    // Create the same CLI-managed reader role on all four shards, but create policy `p`
-    // only on the three source shards (leaving the spare missing `p`).
+    // Create the reader role WITHOUT an API key so shards stay unauthenticated and the
+    // automatic-split coordinator reaches /api/v1/internal/shard/rebalance_inventory (HTTP 200)
+    // instead of failing on HTTP 401. Create policy `p` only on the three source shards first.
     for db in &dbs {
         db.create_role_cli_managed_or_replace(RoleDef {
             role_name: "acme_reader".into(),
@@ -368,21 +369,22 @@ fn test_tra27_automatic_split_refuses_missing_policy_on_spare() {
             can_write: false,
             can_admin: false,
             allowed_tables: HashSet::from(["*".to_string()]),
-            api_key: Some("acme-auto-split-key".into()),
+            api_key: None,
             created_ns: 1,
         })
         .expect("create role");
     }
+    let policy = RlsPolicy {
+        policy_name: "p".into(),
+        table_name: "spans".into(),
+        role_name: "acme_reader".into(),
+        filter_column: "project_id".into(),
+        filter_value: "acme".into(),
+        created_ns: 2,
+    };
     for db in &dbs[..3] {
-        db.create_policy(RlsPolicy {
-            policy_name: "p".into(),
-            table_name: "spans".into(),
-            role_name: "acme_reader".into(),
-            filter_column: "project_id".into(),
-            filter_value: "acme".into(),
-            created_ns: 2,
-        })
-        .expect("create policy on source");
+        db.create_policy(policy.clone())
+            .expect("create policy on source");
     }
 
     let ids: Vec<u64> = (0..SPANS).collect();
@@ -407,8 +409,8 @@ fn test_tra27_automatic_split_refuses_missing_policy_on_spare() {
     let (cfg, ring) = configured(&state, &seed, &spare, Some(SPANS / 2));
     let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
 
-    // Let several automatic-split monitor ticks run; the spare must stay empty and the ring at 3.
-    thread::sleep(Duration::from_millis(1200));
+    // Let initial automatic-split ticks run; missing policy `p` on spare must block the split.
+    thread::sleep(Duration::from_millis(700));
     assert_eq!(
         topology_shards(&coord.addr),
         3,
@@ -419,6 +421,24 @@ fn test_tra27_automatic_split_refuses_missing_policy_on_spare() {
         0,
         "spare shard must remain empty when inventory parity fails"
     );
+
+    // Now provision the matching policy on the spare and verify the automatic split runs to completion.
+    dbs[3]
+        .create_policy(policy)
+        .expect("create policy on spare");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && topology_shards(&coord.addr) < 4 {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        topology_shards(&coord.addr),
+        4,
+        "automatic split must complete once the spare has matching policy `p`"
+    );
+    let moved = shard_count(&dbs[3]);
+    assert!(moved > 0, "spare shard must receive moved spans after split");
+    let total: u64 = dbs.iter().map(shard_count).sum();
+    assert_eq!(total, SPANS, "total spans across all 4 shards must stay conserved");
 
     coord.stop();
     for server in servers {

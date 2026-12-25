@@ -607,7 +607,7 @@ fn policy_bound_admin_role_is_scoped_across_http_engine_mv_and_clickhouse_tcp() 
         ("GET", "/api/v1/stream", "channel=errs&format=json", ""),
         ("GET", "/api/v1/internal/shard/export", "offset=0&limit=10", ""),
         ("GET", "/api/v1/internal/shard/export_scores", "", ""),
-        ("GET", "/api/v1/internal/shard/rebalance_inventory", "target_ring_filter=1;128;0,1", ""),
+        ("GET", "/api/v1/internal/shard/rebalance_inventory", "", ""),
         (
             "POST",
             "/api/v1/internal/shard/prune_traces",
@@ -661,7 +661,7 @@ fn policy_bound_admin_role_is_scoped_across_http_engine_mv_and_clickhouse_tcp() 
         &db,
         "GET",
         "/api/v1/internal/shard/rebalance_inventory",
-        "target_ring_filter=1;128;0,1",
+        "",
         uadmin_key,
         &[],
         "",

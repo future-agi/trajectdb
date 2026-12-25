@@ -298,11 +298,6 @@ impl RebalanceExcludeFilter {
     }
 
     #[inline]
-    pub fn matches_key(&self, key: &str) -> bool {
-        self.rules.iter().any(|r| r.matches_key(key))
-    }
-
-    #[inline]
     pub fn should_exclude_trace_id(&self, tid: &TraceId) -> bool {
         let key = crate::cluster::coordinator::canonical_shard_key(&tid.to_hex());
         self.rules.iter().any(|r| r.matches_key(&key))
