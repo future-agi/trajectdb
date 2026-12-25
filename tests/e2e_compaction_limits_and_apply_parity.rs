@@ -101,7 +101,38 @@ fn make_compaction_record_body(
     .into_bytes()
 }
 
-fn post_compaction_record(db: &TrajectDb, body: Vec<u8>) -> u16 {
+fn make_compaction_record_body_with_turns(
+    trace_id: &str,
+    tenant_id: &str,
+    strategy: &str,
+    seed: u32,
+    turn_count: usize,
+) -> Vec<u8> {
+    let mut pre = [0u8; 32];
+    pre[0..4].copy_from_slice(&seed.to_le_bytes());
+    pre[30] = 0x31;
+    let mut sum = [0u8; 32];
+    sum[0..4].copy_from_slice(&seed.to_le_bytes());
+    sum[30] = 0x33;
+    let hashes = make_turn_hashes(seed, turn_count);
+    let mut hashes_json = String::with_capacity(turn_count.saturating_mul(67));
+    for (idx, h) in hashes.iter().enumerate() {
+        if idx > 0 {
+            hashes_json.push(',');
+        }
+        hashes_json.push('"');
+        hashes_json.push_str(&hex_encode(h));
+        hashes_json.push('"');
+    }
+    format!(
+        r#"{{"trace_id":"{trace_id}","tenant_id":"{tenant_id}","compaction_seq":1,"pre_compaction_head":"{}","compacted_turn_hashes":[{hashes_json}],"summary_node_hash":"{}","strategy":"{strategy}","timestamp_ns":1000001}}"#,
+        hex_encode(&pre),
+        hex_encode(&sum),
+    )
+    .into_bytes()
+}
+
+fn post_compaction_record_resp(db: &TrajectDb, body: Vec<u8>) -> (u16, String) {
     let req = HttpRequest {
         method: "POST".into(),
         path: "/api/v1/compaction/record".into(),
@@ -109,7 +140,12 @@ fn post_compaction_record(db: &TrajectDb, body: Vec<u8>) -> u16 {
         headers: HashMap::new(),
         body,
     };
-    handle_request(db, &req).status
+    let resp = handle_request(db, &req);
+    (resp.status, String::from_utf8_lossy(&resp.body).into_owned())
+}
+
+fn post_compaction_record(db: &TrajectDb, body: Vec<u8>) -> u16 {
+    post_compaction_record_resp(db, body).0
 }
 
 #[test]
@@ -183,7 +219,9 @@ fn e2e_compaction_id_cap_respects_apply_level_and_leader_precheck() {
 #[test]
 fn e2e_compaction_per_tenant_isolation_zero_growth_head_and_metrics() {
     let dir = make_temp_dir("tenant_isolation");
-    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.compaction_index_max_bytes = Some(256 * 1024 * 1024);
+    let db = TrajectDb::open(cfg).expect("open db");
 
     // Fill tenant-a's compaction index share with 100,000-turn edges until tenant-a hits its cap.
     let mut hit_cap = false;
@@ -467,5 +505,264 @@ fn e2e_compaction_multiraft_replicas_with_different_index_sizes_do_not_diverge()
     for n in nodes {
         n.stop();
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_compaction_budget_preserved_across_erasure_and_vacuum_repack() {
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::model::span::Span;
+
+    let dir = make_temp_dir("vacuum_preserves_budget");
+    let total_cap = 16 * 1024 * 1024usize;
+    let tenant_cap = 4 * 1024 * 1024usize;
+    let mut cfg = DbConfig::new(&dir);
+    cfg.compaction_index_max_bytes = Some(total_cap);
+    cfg.compaction_index_per_tenant_max_bytes = Some(tenant_cap);
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    assert_eq!(
+        db.compaction_index_mem_stats().expect("initial stats").1,
+        total_cap
+    );
+    assert_eq!(
+        db.compaction_index_mem_stats().expect("initial stats").2,
+        tenant_cap
+    );
+
+    // Store a span for `alice` with unique payload large enough to be stored in Merkle chunks,
+    // plus a live span for `bob` so VACUUM repacks local chunks rather than dropping everything.
+    let make_span = |user: &str, unique_tag: &str| {
+        let mut sp = Span::default();
+        sp.trace_id = TraceId::new_random();
+        sp.span_id = SpanId::new_random();
+        sp.name = format!("span_{user}");
+        sp.user_id = user.to_string();
+        sp.output_text = format!("{unique_tag}-{}", "p".repeat(8192));
+        sp.start_ns = 1_700_000_000_000_000_000;
+        sp.end_ns = sp.start_ns + 1_000;
+        sp
+    };
+    db.ingest_span(make_span("alice", "alice-exclusive-payload-9911"))
+        .expect("ingest alice span");
+    db.ingest_span(make_span("bob", "bob-retained-payload-2233"))
+        .expect("ingest bob span");
+    db.flush().expect("flush segments");
+
+    db.query("DELETE USER 'alice'")
+        .expect("DELETE USER 'alice'");
+
+    let mut merkle_reclaim = None;
+    for _ in 0..10 {
+        let vac = db.vacuum().expect("VACUUM");
+        let status = vac
+            .get("merkle_reclaim")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if status.as_deref() == Some("reclaimed_local") {
+            merkle_reclaim = status;
+            break;
+        }
+        assert_eq!(
+            status.as_deref(),
+            Some("deferred_busy"),
+            "unexpected merkle_reclaim status: {vac:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        merkle_reclaim.as_deref(),
+        Some("reclaimed_local"),
+        "VACUUM must execute local Merkle repack"
+    );
+
+    let (_, got_total, got_tenant) = db.compaction_index_mem_stats().expect("stats after VACUUM");
+    assert_eq!(
+        got_total, 16_777_216,
+        "VACUUM repack must preserve total compaction index limit"
+    );
+    assert_eq!(
+        got_tenant, 4_194_304,
+        "VACUUM repack must preserve per-tenant compaction index limit"
+    );
+
+    let metrics = db.prometheus_metrics().expect("metrics after VACUUM");
+    assert!(
+        metrics.contains("trajectdb_compaction_index_limit_bytes 16777216\n"),
+        "metrics must still expose 16 MiB total limit after VACUUM: {metrics}"
+    );
+    assert!(
+        metrics.contains("trajectdb_compaction_index_per_tenant_limit_bytes 4194304\n"),
+        "metrics must still expose 4 MiB per-tenant limit after VACUUM: {metrics}"
+    );
+
+    // A record with 30,000 hashes (~5.28 MiB > 4 MiB per-tenant cap) must still be refused.
+    let (status, body) = post_compaction_record_resp(
+        &db,
+        make_compaction_record_body_with_turns("post-vacuum-over", "tenant-a", "summary", 101, 30_000),
+    );
+    assert_eq!(
+        status, 413,
+        "30,000-hash compaction record must still be refused after VACUUM: {body}"
+    );
+    assert!(
+        matches!(
+            db.record_compaction_edge(make_edge("post-vacuum-over-api", "tenant-a", 102, 30_000)),
+            Err(DbError::PayloadTooLarge(_))
+        ),
+        "direct record_compaction_edge with 30,000 hashes must still be refused after VACUUM"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_compaction_default_unlimited_accepts_four_100k_requests_and_reopen() {
+    let dir = make_temp_dir("default_unlimited");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open default db");
+        let (_, total_lim, tenant_lim) = db.compaction_index_mem_stats().expect("default stats");
+        assert_eq!(total_lim, usize::MAX, "default total limit must be usize::MAX");
+        assert_eq!(
+            tenant_lim,
+            usize::MAX,
+            "default per-tenant limit must be usize::MAX"
+        );
+
+        let metrics = db.prometheus_metrics().expect("default metrics");
+        assert!(
+            metrics.contains("trajectdb_compaction_index_limit_bytes +Inf\n"),
+            "default metrics must report +Inf for total limit: {metrics}"
+        );
+        assert!(
+            metrics.contains("trajectdb_compaction_index_per_tenant_limit_bytes +Inf\n"),
+            "default metrics must report +Inf for per-tenant limit: {metrics}"
+        );
+
+        // Four POST /api/v1/compaction/record requests for one tenant, each with a new trace_id
+        // and 100,000 distinct compacted_turn_hashes (~70 MiB total > old 64 MiB default cap).
+        for i in 1..=4u32 {
+            let (status, body) = post_compaction_record_resp(
+                &db,
+                make_compaction_record_body_with_turns(
+                    &format!("unlimited-trace-{i}"),
+                    "single-tenant",
+                    "summary",
+                    1000 + i,
+                    100_000,
+                ),
+            );
+            assert_eq!(
+                status, 201,
+                "default unlimited store must accept 100k-hash request #{i}, got {status}: {body}"
+            );
+        }
+    }
+
+    // Reopen with default config: limits remain unlimited and one more record returns 201.
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen default db");
+    let (used, total_lim, tenant_lim) = db.compaction_index_mem_stats().expect("reopened stats");
+    assert!(used > 64 * 1024 * 1024, "reopened index must hold loaded edges (used={used})");
+    assert_eq!(total_lim, usize::MAX);
+    assert_eq!(tenant_lim, usize::MAX);
+    let (status, body) = post_compaction_record_resp(
+        &db,
+        make_compaction_record_body("unlimited-trace-5", "single-tenant", "summary", 1005),
+    );
+    assert_eq!(
+        status, 201,
+        "record after reopen must return 201 under default unlimited config: {body}"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_compaction_explicit_budget_413_names_both_options_and_isolates_tenants() {
+    let dir = make_temp_dir("explicit_budget_413");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.compaction_index_max_bytes = Some(16 * 1024 * 1024);
+    cfg.compaction_index_per_tenant_max_bytes = Some(4 * 1024 * 1024);
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    // 1. Per-tenant cap exceeded: HTTP 413 names BOTH CLI flags, and a second tenant still succeeds.
+    let (status_a, body_a) = post_compaction_record_resp(
+        &db,
+        make_compaction_record_body_with_turns("tenant-a-over", "tenant-a", "summary", 2001, 30_000),
+    );
+    assert_eq!(status_a, 413, "expected 413 for tenant-a over 4 MiB cap: {body_a}");
+    assert!(
+        body_a.contains("--compaction-index-max-mb")
+            && body_a.contains("--compaction-index-per-tenant-max-mb"),
+        "per-tenant 413 message must name both options, got: {body_a}"
+    );
+
+    let (status_b, body_b) = post_compaction_record_resp(
+        &db,
+        make_compaction_record_body_with_turns("tenant-b-ok", "tenant-b", "summary", 2002, 10_000),
+    );
+    assert_eq!(
+        status_b, 201,
+        "second tenant must still be able to record when tenant-a hits per-tenant cap: {body_b}"
+    );
+
+    // 2. Total cap exceeded across multiple tenants: HTTP 413 also names BOTH CLI flags.
+    for t in 1..=5u32 {
+        let (st, _) = post_compaction_record_resp(
+            &db,
+            make_compaction_record_body_with_turns(
+                &format!("tenant-fill-{t}"),
+                &format!("tenant-fill-{t}"),
+                "summary",
+                2100 + t,
+                20_000,
+            ),
+        );
+        if st == 413 {
+            break;
+        }
+        assert_eq!(st, 201);
+    }
+    let (status_tot, body_tot) = post_compaction_record_resp(
+        &db,
+        make_compaction_record_body_with_turns("tenant-tot-over", "tenant-fresh", "summary", 2200, 20_000),
+    );
+    assert_eq!(
+        status_tot, 413,
+        "expected 413 when total 16 MiB cap is exceeded: {body_tot}"
+    );
+    assert!(
+        body_tot.contains("--compaction-index-max-mb")
+            && body_tot.contains("--compaction-index-per-tenant-max-mb"),
+        "total 413 message must name both options, got: {body_tot}"
+    );
+
+    // 3. Total-only sets per-tenant to a quarter; per-tenant-only leaves total unlimited (+Inf).
+    let dir_tot_only = make_temp_dir("total_only_quarter");
+    let mut cfg_tot = DbConfig::new(&dir_tot_only);
+    cfg_tot.compaction_index_max_bytes = Some(16 * 1024 * 1024);
+    let db_tot = TrajectDb::open(cfg_tot).expect("open total-only db");
+    let (_, tot_l, ten_l) = db_tot.compaction_index_mem_stats().expect("total-only stats");
+    assert_eq!(tot_l, 16 * 1024 * 1024);
+    assert_eq!(ten_l, 4 * 1024 * 1024);
+    drop(db_tot);
+    let _ = fs::remove_dir_all(&dir_tot_only);
+
+    let dir_ten_only = make_temp_dir("tenant_only_unlimited_total");
+    let mut cfg_ten = DbConfig::new(&dir_ten_only);
+    cfg_ten.compaction_index_per_tenant_max_bytes = Some(4 * 1024 * 1024);
+    let db_ten = TrajectDb::open(cfg_ten).expect("open per-tenant-only db");
+    let (_, tot_l2, ten_l2) = db_ten.compaction_index_mem_stats().expect("tenant-only stats");
+    assert_eq!(tot_l2, usize::MAX);
+    assert_eq!(ten_l2, 4 * 1024 * 1024);
+    let m_ten = db_ten.prometheus_metrics().expect("tenant-only metrics");
+    assert!(m_ten.contains("trajectdb_compaction_index_limit_bytes +Inf\n"));
+    assert!(m_ten.contains("trajectdb_compaction_index_per_tenant_limit_bytes 4194304\n"));
+    drop(db_ten);
+    let _ = fs::remove_dir_all(&dir_ten_only);
+
+    drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
