@@ -37278,6 +37278,16 @@ fn json_val_is_truthy(v: &JsonValue) -> bool {
     }
 }
 
+fn json_val_not(v: &JsonValue) -> JsonValue {
+    match v {
+        JsonValue::Null => JsonValue::Null,
+        JsonValue::String(s) => {
+            JsonValue::Bool(!crate::query::executor::numeric_int_str_is_nonzero(s))
+        }
+        other => JsonValue::Bool(!json_val_is_truthy(other)),
+    }
+}
+
 fn json_val_to_string(v: &JsonValue) -> String {
     match v {
         JsonValue::String(s) => s.clone(),
@@ -37904,10 +37914,13 @@ fn eval_having_val_guarded(
             JsonValue::Float(f) => JsonValue::Float(-f),
             _ => JsonValue::Null,
         },
-        Expr::Not(x) => match eval_having_val_guarded(x, acc, plan, active_specs, depth + 1) {
-            JsonValue::Null => JsonValue::Null,
-            v => JsonValue::Bool(!json_val_is_truthy(&v)),
-        },
+        Expr::Not(x) => json_val_not(&eval_having_val_guarded(
+            x,
+            acc,
+            plan,
+            active_specs,
+            depth + 1,
+        )),
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(
                 eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1),
@@ -39133,14 +39146,7 @@ fn eval_derived_row_expr_guarded(
         Expr::Function { name, args } => {
             if name.eq_ignore_ascii_case("TOTYPENAME")
                 && args.len() == 1
-                && let Some(ty) = crate::query::executor::infer_merged_type_name(
-                    args.first(),
-                    &|col| {
-                        resolve_derived_col_idx(col, ctx.from_alias, ctx.in_cols)
-                            .and_then(|idx| row.get(idx))
-                            .map(|v| crate::query::executor::json_value_ch_type_name(v).to_string())
-                    },
-                )
+                && let Some(ty) = crate::query::executor::static_merged_type_name(args.first())
             {
                 return JsonValue::String(ty);
             }
@@ -39391,7 +39397,7 @@ fn eval_derived_row_expr_guarded(
             JsonValue::Float(f) => JsonValue::Float(-f),
             _ => JsonValue::Null,
         },
-        Expr::Not(x) => match eval_derived_row_expr_guarded(
+        Expr::Not(x) => json_val_not(&eval_derived_row_expr_guarded(
             x,
             row,
             ctx,
@@ -39399,10 +39405,7 @@ fn eval_derived_row_expr_guarded(
             alias_cache,
             hit_cycle,
             depth + 1,
-        ) {
-            JsonValue::Null => JsonValue::Null,
-            v => JsonValue::Bool(!json_val_is_truthy(&v)),
-        },
+        )),
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(
                 eval_derived_row_expr_guarded(
@@ -39778,6 +39781,8 @@ fn find_derived_order_by_output_col(
 fn validate_derived_outer_aggs_expr(
     e: &crate::query::ast::Expr,
     agg_allowed: bool,
+    known_in_cols: Option<&[String]>,
+    from_alias: Option<&str>,
     depth: usize,
 ) -> std::result::Result<(), (u16, String)> {
     use crate::query::ast::{BinOp, Expr};
@@ -39810,7 +39815,7 @@ fn validate_derived_outer_aggs_expr(
                 }
                 validate_derived_outer_agg_args(name, upper.as_str(), args)?;
                 for a in args {
-                    validate_derived_outer_aggs_expr(a, false, 0)?;
+                    validate_derived_outer_aggs_expr(a, false, known_in_cols, from_alias, 0)?;
                 }
                 return Ok(());
             }
@@ -39826,20 +39831,35 @@ fn validate_derived_outer_aggs_expr(
             if upper == "TOTYPENAME"
                 && args.len() == 1
                 && (agg_allowed || !expr_contains_any_agg(&args[0]))
-                && crate::query::executor::can_infer_merged_type_name(&args[0])
+                && crate::query::executor::static_merged_type_name(args.first()).is_some()
             {
                 return Ok(());
             }
-            if !post_scalar_args_supported(upper.as_str(), args) {
-                return Err((
-                    400,
-                    format!(
-                        "multi-shard coordinator cannot evaluate {upper} with that unit in the outer query over a derived table; compute it inside the subquery"
-                    ),
-                ));
+            if matches!(upper.as_str(), "DATEADD" | "DATE_ADD") {
+                let unit_ok = args.len() == 3
+                    && (crate::query::executor::is_date_add_unit(&args[0])
+                        || matches!(
+                            &args[0],
+                            Expr::Column(c)
+                                if match known_in_cols {
+                                    Some(cols) => {
+                                        resolve_derived_col_idx(c, from_alias, cols).is_some()
+                                    }
+                                    // Inner `SELECT *` columns are resolved once inner rows arrive.
+                                    None => true,
+                                }
+                        ));
+                if !unit_ok {
+                    return Err((
+                        400,
+                        format!(
+                            "multi-shard coordinator cannot evaluate {upper} with that unit in the outer query over a derived table; compute it inside the subquery"
+                        ),
+                    ));
+                }
             }
             for a in args {
-                validate_derived_outer_aggs_expr(a, agg_allowed, depth + 1)?;
+                validate_derived_outer_aggs_expr(a, agg_allowed, known_in_cols, from_alias, depth + 1)?;
             }
             Ok(())
         }
@@ -39850,7 +39870,7 @@ fn validate_derived_outer_aggs_expr(
                     "multi-shard coordinator cannot evaluate COUNT(DISTINCT ...) in WHERE, GROUP BY, or nested inside another aggregate in the outer query over a derived table; compute it inside the subquery".into(),
                 ));
             }
-            validate_derived_outer_aggs_expr(inner, false, 0)
+            validate_derived_outer_aggs_expr(inner, false, known_in_cols, from_alias, 0)
         }
         Expr::Binary { left, op, right } => {
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
@@ -39861,7 +39881,13 @@ fn validate_derived_outer_aggs_expr(
                     ));
                 }
                 for operand in shift.operands() {
-                    validate_derived_outer_aggs_expr(operand, agg_allowed, depth + 1)?;
+                    validate_derived_outer_aggs_expr(
+                        operand,
+                        agg_allowed,
+                        known_in_cols,
+                        from_alias,
+                        depth + 1,
+                    )?;
                 }
                 return Ok(());
             }
@@ -39879,8 +39905,8 @@ fn validate_derived_outer_aggs_expr(
                     ),
                 ));
             }
-            validate_derived_outer_aggs_expr(left, agg_allowed, depth + 1)?;
-            validate_derived_outer_aggs_expr(right, agg_allowed, depth + 1)
+            validate_derived_outer_aggs_expr(left, agg_allowed, known_in_cols, from_alias, depth + 1)?;
+            validate_derived_outer_aggs_expr(right, agg_allowed, known_in_cols, from_alias, depth + 1)
         }
         Expr::Column(c) => {
             if c.ends_with(".*") {
@@ -39900,14 +39926,14 @@ fn validate_derived_outer_aggs_expr(
         | Expr::Cast { expr: inner, .. }
         | Expr::InList { expr: inner, .. }
         | Expr::NotInList { expr: inner, .. } => {
-            validate_derived_outer_aggs_expr(inner, agg_allowed, depth + 1)
+            validate_derived_outer_aggs_expr(inner, agg_allowed, known_in_cols, from_alias, depth + 1)
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_derived_outer_aggs_expr(expr, agg_allowed, depth + 1)?;
-            validate_derived_outer_aggs_expr(low, agg_allowed, depth + 1)?;
-            validate_derived_outer_aggs_expr(high, agg_allowed, depth + 1)
+            validate_derived_outer_aggs_expr(expr, agg_allowed, known_in_cols, from_alias, depth + 1)?;
+            validate_derived_outer_aggs_expr(low, agg_allowed, known_in_cols, from_alias, depth + 1)?;
+            validate_derived_outer_aggs_expr(high, agg_allowed, known_in_cols, from_alias, depth + 1)
         }
         Expr::Case {
             operand,
@@ -39915,14 +39941,14 @@ fn validate_derived_outer_aggs_expr(
             else_expr,
         } => {
             if let Some(op) = operand {
-                validate_derived_outer_aggs_expr(op, agg_allowed, depth + 1)?;
+                validate_derived_outer_aggs_expr(op, agg_allowed, known_in_cols, from_alias, depth + 1)?;
             }
             for (c, v) in branches {
-                validate_derived_outer_aggs_expr(c, agg_allowed, depth + 1)?;
-                validate_derived_outer_aggs_expr(v, agg_allowed, depth + 1)?;
+                validate_derived_outer_aggs_expr(c, agg_allowed, known_in_cols, from_alias, depth + 1)?;
+                validate_derived_outer_aggs_expr(v, agg_allowed, known_in_cols, from_alias, depth + 1)?;
             }
             if let Some(el) = else_expr {
-                validate_derived_outer_aggs_expr(el, agg_allowed, depth + 1)?;
+                validate_derived_outer_aggs_expr(el, agg_allowed, known_in_cols, from_alias, depth + 1)?;
             }
             Ok(())
         }
@@ -39964,14 +39990,40 @@ fn validate_derived_outer_aggs(
     sel: &crate::query::ast::SelectStmt,
     in_cols: Option<&[String]>,
 ) -> std::result::Result<(), (u16, String)> {
-    use crate::query::ast::{Expr, SelectItem};
+    use crate::query::ast::{Expr, SelectItem, TableRef};
+    let derived_inner_cols: Option<Vec<String>> = if in_cols.is_none() {
+        if let TableRef::Subquery(sub) = &sel.from {
+            let mut names = Vec::new();
+            let mut has_star = false;
+            for item in &sub.projections {
+                match item {
+                    SelectItem::Wildcard => {
+                        has_star = true;
+                        break;
+                    }
+                    SelectItem::Expr { expr, alias } => {
+                        if let Some(n) = alias.clone().or_else(|| format_expr_label(expr)) {
+                            names.push(n);
+                        }
+                    }
+                }
+            }
+            if has_star { None } else { Some(names) }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let known_in_cols: Option<&[String]> = in_cols.or(derived_inner_cols.as_deref());
+    let from_alias = sel.from_alias.as_deref();
     for p in &sel.projections {
         if let SelectItem::Expr { expr, .. } = p {
-            validate_derived_outer_aggs_expr(expr, true, 0)?;
+            validate_derived_outer_aggs_expr(expr, true, known_in_cols, from_alias, 0)?;
         }
     }
     if let Some(ref w) = sel.where_clause {
-        validate_derived_outer_aggs_expr(w, false, 0)?;
+        validate_derived_outer_aggs_expr(w, false, known_in_cols, from_alias, 0)?;
     }
     if !sel.group_by_exprs.is_empty() {
         for ge in &sel.group_by_exprs {
@@ -39979,21 +40031,27 @@ fn validate_derived_outer_aggs(
                 if *ord >= 1
                     && let Some(SelectItem::Expr { expr, .. }) = sel.projections.get(*ord - 1)
                 {
-                    validate_derived_outer_aggs_expr(expr, false, 0)?;
+                    validate_derived_outer_aggs_expr(expr, false, known_in_cols, from_alias, 0)?;
                 }
                 continue;
             }
-            validate_derived_outer_aggs_expr(ge, false, 0)?;
+            validate_derived_outer_aggs_expr(ge, false, known_in_cols, from_alias, 0)?;
         }
     } else {
         for g in &sel.group_by {
             if g.ends_with(".*") {
-                validate_derived_outer_aggs_expr(&Expr::Column(g.clone()), false, 0)?;
+                validate_derived_outer_aggs_expr(
+                    &Expr::Column(g.clone()),
+                    false,
+                    known_in_cols,
+                    from_alias,
+                    0,
+                )?;
             }
         }
     }
     if let Some(ref hav) = sel.having {
-        validate_derived_outer_aggs_expr(hav, true, 0)?;
+        validate_derived_outer_aggs_expr(hav, true, known_in_cols, from_alias, 0)?;
     }
     let (out_cols, proj_expr_sqls, unresolved_wildcard) =
         build_derived_output_col_specs(sel, in_cols);
@@ -40011,9 +40069,15 @@ fn validate_derived_outer_aggs(
             }
         }
         if let Some(ref expr) = ob.expr {
-            validate_derived_outer_aggs_expr(expr, true, 0)?;
+            validate_derived_outer_aggs_expr(expr, true, known_in_cols, from_alias, 0)?;
         } else if ob.column.ends_with(".*") {
-            validate_derived_outer_aggs_expr(&Expr::Column(ob.column.clone()), true, 0)?;
+            validate_derived_outer_aggs_expr(
+                &Expr::Column(ob.column.clone()),
+                true,
+                known_in_cols,
+                from_alias,
+                0,
+            )?;
         }
     }
     Ok(())
@@ -40934,18 +40998,7 @@ fn eval_derived_group_expr(
             let upper = name.to_ascii_uppercase();
             if upper == "TOTYPENAME"
                 && args.len() == 1
-                && let Some(ty) = crate::query::executor::infer_merged_type_name(
-                    args.first(),
-                    &|col| {
-                        group.first().and_then(|row| {
-                            resolve_derived_col_idx(col, ctx.from_alias, ctx.in_cols)
-                                .and_then(|idx| row.get(idx))
-                                .map(|v| {
-                                    crate::query::executor::json_value_ch_type_name(v).to_string()
-                                })
-                        })
-                    },
-                )
+                && let Some(ty) = crate::query::executor::static_merged_type_name(args.first())
             {
                 return Ok(JsonValue::String(ty));
             }
@@ -41083,10 +41136,13 @@ fn eval_derived_group_expr(
             JsonValue::Float(f) => Ok(JsonValue::Float(-f)),
             _ => Ok(JsonValue::Null),
         },
-        Expr::Not(x) => match eval_derived_group_expr(x, group, ctx, active_projs, depth + 1)? {
-            JsonValue::Null => Ok(JsonValue::Null),
-            v => Ok(JsonValue::Bool(!json_val_is_truthy(&v))),
-        },
+        Expr::Not(x) => Ok(json_val_not(&eval_derived_group_expr(
+            x,
+            group,
+            ctx,
+            active_projs,
+            depth + 1,
+        )?)),
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(
                 eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?,
@@ -56848,13 +56904,21 @@ mod route_fence_cutover_tests {
             }
         }
 
-        // Dynamic fractional calendar interval also fails with 400 instead of silent NULL.
+        // Dynamic fractional calendar interval (expression or column count) fails with 400.
         let dyn_iv_sel = parse_sel(
             "SELECT ts + INTERVAL(1 + 0.5, 'MONTH') FROM (SELECT start_time AS ts FROM spans)",
         );
         let dyn_iv_err = eval_select_over_derived_table(&dyn_iv_sel, &cols, &sample_rows)
             .expect_err("dynamic fractional MONTH interval must return 400");
         assert_eq!(dyn_iv_err.0, 400);
+        let col_iv_cols = vec!["ts".to_string(), "k".to_string()];
+        let col_iv_rows = vec![vec![JsonValue::Int(1_731_844_800_000_000_000), JsonValue::Float(1.5)]];
+        let col_iv_sel = parse_sel(
+            "SELECT ts + INTERVAL(k, 'month') FROM (SELECT ts, k FROM spans)",
+        );
+        let col_iv_err = eval_select_over_derived_table(&col_iv_sel, &col_iv_cols, &col_iv_rows)
+            .expect_err("column fractional MONTH interval must return 400");
+        assert_eq!(col_iv_err.0, 400);
 
         // Multi-shard Dremel path also refuses fractional calendar interval on merged aggregates.
         assert!(
@@ -57029,20 +57093,83 @@ mod route_fence_cutover_tests {
             ]
         );
 
-        // `toTypeName(...)` over expressions with statically inferable ClickHouse types and
-        // `ORDER BY tuple()` are allowed over nested queries.
+        // `toTypeName(...)` over statically inferable expressions and runtime aggregates
+        // (evaluating the actual merged value rather than sampling row 0) + `ORDER BY tuple()`.
         for (sql, expected_ty) in [
             ("SELECT toTypeName(toUInt8(1)) FROM (SELECT n FROM spans)", "UInt8"),
-            ("SELECT toTypeName([lower(s)]) FROM (SELECT s FROM spans)", "Array("),
-            ("SELECT toTypeName(tuple(n, s)) FROM (SELECT n, s FROM spans)", "Tuple("),
+            ("SELECT toTypeName([lower(s)]) FROM (SELECT s FROM spans)", "Array(String)"),
+            ("SELECT toTypeName(tuple(1, 'a')) FROM (SELECT n FROM spans)", "Tuple(UInt8, String)"),
         ] {
             let sel = parse_sel(sql);
             let (_, out) = eval_select_over_derived_table(&sel, &cols, &rows)
                 .unwrap_or_else(|e| panic!("toTypeName `{sql}` failed: {e:?}"));
-            assert_eq!(out.len(), 1);
-            let ty = out[0][0].as_str().expect("toTypeName returns string");
-            assert!(ty.starts_with(expected_ty), "`{sql}` expected prefix {expected_ty}, got {ty}");
+            assert_eq!(out, vec![vec![JsonValue::String(expected_ty.into())]], "`{sql}`");
         }
+        let ttn_agg_cols = vec!["c".to_string()];
+        let ttn_agg_sel = parse_sel("SELECT toTypeName(max(c)) FROM (SELECT c FROM spans)");
+        let (_, ttn_agg_out) = eval_select_over_derived_table(
+            &ttn_agg_sel,
+            &ttn_agg_cols,
+            &[vec![JsonValue::Int(5)], vec![JsonValue::Int(300)]],
+        )
+        .expect("toTypeName(max(c)) with 5 then 300");
+        assert_eq!(ttn_agg_out, vec![vec![JsonValue::String("UInt16".into())]]);
+        let (_, ttn_null_out) = eval_select_over_derived_table(
+            &ttn_agg_sel,
+            &ttn_agg_cols,
+            &[vec![JsonValue::Null], vec![JsonValue::Int(300)]],
+        )
+        .expect("toTypeName(max(c)) with NULL then 300");
+        assert_eq!(ttn_null_out, vec![vec![JsonValue::String("UInt16".into())]]);
+
+        // `dateAdd(u, 1, ts)` with unit stored in an inner column still evaluates.
+        let da_cols = vec!["u".to_string(), "ts".to_string()];
+        let da_rows = vec![vec![
+            JsonValue::String("day".into()),
+            JsonValue::Int(1_731_844_800_000_000_000),
+        ]];
+        let da_sel = parse_sel("SELECT dateAdd(u, 1, ts) FROM (SELECT u, ts FROM spans)");
+        let (_, da_out) = eval_select_over_derived_table(&da_sel, &da_cols, &da_rows)
+            .expect("dateAdd(u, 1, ts) with column unit must succeed");
+        assert_eq!(da_out, vec![vec![JsonValue::Int(1_731_844_800_000_000_000 + 86_400_000_000_000)]]);
+
+        // Non-numeric text in fixed-unit `INTERVAL(k, 'day')` yields NULL for that row.
+        let iv_txt_cols = vec!["id".to_string(), "k".to_string(), "ts".to_string()];
+        let iv_txt_rows = vec![
+            vec![JsonValue::Int(1), JsonValue::String("not-a-num".into()), JsonValue::Int(1_731_844_800_000_000_000)],
+            vec![JsonValue::Int(2), JsonValue::String("1".into()), JsonValue::Int(1_731_844_800_000_000_000)],
+        ];
+        let iv_txt_sel = parse_sel(
+            "SELECT id, ts + INTERVAL(k, 'day') FROM (SELECT id, k, ts FROM spans) ORDER BY id",
+        );
+        let (_, iv_txt_out) = eval_select_over_derived_table(&iv_txt_sel, &iv_txt_cols, &iv_txt_rows)
+            .expect("non-numeric fixed-unit INTERVAL(k, 'day') must return NULL for that row");
+        assert_eq!(
+            iv_txt_out,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Null],
+                vec![JsonValue::Int(2), JsonValue::Int(1_731_844_800_000_000_000 + 86_400_000_000_000)],
+            ]
+        );
+
+        // `NOT` over wide Int128 decimal strings above Int64 range treats non-zero digits as truthy.
+        let wide_cols = vec!["id".to_string(), "w".to_string()];
+        let wide_rows = vec![
+            vec![JsonValue::Int(1), JsonValue::String("170141183460469231731687303715884105727".into())],
+            vec![JsonValue::Int(2), JsonValue::String("-170141183460469231731687303715884105728".into())],
+            vec![JsonValue::Int(3), JsonValue::String("0".into())],
+        ];
+        let wide_sel = parse_sel("SELECT id, NOT w FROM (SELECT id, w FROM t) ORDER BY id");
+        let (_, wide_out) = eval_select_over_derived_table(&wide_sel, &wide_cols, &wide_rows)
+            .expect("NOT over Int128 decimal strings");
+        assert_eq!(
+            wide_out,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Bool(false)],
+                vec![JsonValue::Int(2), JsonValue::Bool(false)],
+                vec![JsonValue::Int(3), JsonValue::Bool(true)],
+            ]
+        );
 
         let sel_tuple_ob = parse_sel("SELECT n FROM (SELECT n FROM spans) ORDER BY tuple()");
         let (_, out_tuple_ob) = eval_select_over_derived_table(&sel_tuple_ob, &cols, &rows)

@@ -438,23 +438,48 @@ fn coordinator_not_uint8_totypename_order_by_tuple_and_interval_parity() {
         shard_srvs.push(srv);
     }
 
-    let ddl = "CREATE TABLE flags (id Int64, grp String, is_deleted UInt8, maybe_flag Nullable(UInt8), ts Int64) ENGINE = MergeTree ORDER BY id";
-    reference.query(ddl).unwrap();
-    for db in &shard_dbs {
-        db.query(ddl).unwrap();
+    let ddl = "CREATE TABLE flags (id Int64, grp String, is_deleted UInt8, maybe_flag Nullable(UInt8), ts Int64, unit_col String, frac_k Float64, day_k String, big_i128 Int128) ENGINE = MergeTree ORDER BY id";
+    let counts_ddl = "CREATE TABLE grp_vals (id Int64, grp String, v Nullable(Int64)) ENGINE = MergeTree ORDER BY id";
+    for sql in [ddl, counts_ddl] {
+        reference.query(sql).unwrap();
+        for db in &shard_dbs {
+            db.query(sql).unwrap();
+        }
     }
 
     // Split rows across shard 0 and shard 1; reference holds the union.
     let s0_ins = format!(
-        "INSERT INTO flags VALUES (1, 'alpha', 0, 0, {MIN_TS}), (2, 'beta', 1, 1, {MAX_TS})"
+        "INSERT INTO flags VALUES          (1, 'alpha', 0, 0, {MIN_TS}, 'day', 1.5, 'not-a-num', '170141183460469231731687303715884105727'),          (2, 'beta', 1, 1, {MAX_TS}, 'day', 1.5, '1', 0)"
     );
     let s1_ins = format!(
-        "INSERT INTO flags VALUES (3, 'alpha', 0, NULL, {MIN_TS}), (4, 'gamma', 1, 0, {MAX_TS})"
+        "INSERT INTO flags VALUES          (3, 'alpha', 0, NULL, {MIN_TS}, 'day', 1.5, '2', '-170141183460469231731687303715884105728'),          (4, 'gamma', 1, 0, {MAX_TS}, 'day', 1.5, '1', 0)"
     );
     shard_dbs[0].query(&s0_ins).unwrap();
     shard_dbs[1].query(&s1_ins).unwrap();
     reference.query(&s0_ins).unwrap();
     reference.query(&s1_ins).unwrap();
+
+    // Seed spans across two shards with 5 spans for `m_small` (first alphabetically) and 300 for `m_big`,
+    // plus `grp_vals` with NULL in row 1 and 300 in row 2, for exact `toTypeName(max(...))` parity.
+    for i in 0..5u64 {
+        let mut s = span_at(MIN_TS + (i as i64) * 1_000);
+        s.model = "a_small".into();
+        shard_dbs[0].ingest_span(s.clone()).unwrap();
+        reference.ingest_span(s).unwrap();
+    }
+    for i in 0..300u64 {
+        let mut s = span_at(MIN_TS + (i as i64) * 1_000);
+        s.model = "z_big".into();
+        let target = if i % 2 == 0 { 0 } else { 1 };
+        shard_dbs[target].ingest_span(s.clone()).unwrap();
+        reference.ingest_span(s).unwrap();
+    }
+    let gv_s0 = "INSERT INTO grp_vals VALUES (1, 'a', NULL)";
+    let gv_s1 = "INSERT INTO grp_vals VALUES (2, 'b', 300)";
+    shard_dbs[0].query(gv_s0).unwrap();
+    shard_dbs[1].query(gv_s1).unwrap();
+    reference.query(gv_s0).unwrap();
+    reference.query(gv_s1).unwrap();
 
     let ring = parse_shard_spec(&spec_parts.join(",")).unwrap();
     let coord =
@@ -510,23 +535,61 @@ fn coordinator_not_uint8_totypename_order_by_tuple_and_interval_parity() {
         "Derived HAVING NOT min(is_deleted)"
     );
 
-    // 2. toTypeName(...) and ORDER BY tuple() over nested queries succeed.
+    // 1b. NOT over Int128 values outside Int64 range treats non-zero digit strings as truthy.
+    let not_i128_sql =
+        "SELECT id, NOT big_i128 AS is_zero FROM (SELECT id, big_i128 FROM flags) ORDER BY id";
+    assert_eq!(
+        json_rows(&coord_addr, not_i128_sql),
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Bool(false)],
+            vec![JsonValue::Int(2), JsonValue::Bool(true)],
+            vec![JsonValue::Int(3), JsonValue::Bool(false)],
+            vec![JsonValue::Int(4), JsonValue::Bool(true)],
+        ],
+        "NOT over Int128 column across two shards"
+    );
+
+    // 2. toTypeName(...) (including max(c) with 5 in row 0 and 300 max, and NULL in row 0),
+    //    ORDER BY tuple(), dateAdd(unit_col, 1, ts), and non-numeric fixed-unit INTERVAL(day_k, 'day')
+    //    all succeed and match single-node execution.
     for sql in [
         "SELECT toTypeName(toUInt8(1)) AS t FROM (SELECT id FROM flags) LIMIT 1",
-        "SELECT toTypeName([lower(grp)]) AS t FROM (SELECT grp FROM flags) LIMIT 1",
-        "SELECT toTypeName(tuple(id, is_deleted)) AS t FROM (SELECT id, is_deleted FROM flags) LIMIT 1",
-        "SELECT id FROM (SELECT id FROM flags) ORDER BY tuple()",
+        "SELECT toTypeName(tuple(1, 'a')) AS t FROM (SELECT id FROM flags) LIMIT 1",
+        "SELECT toTypeName(max(c)) AS t FROM (SELECT model, count() AS c FROM spans GROUP BY model ORDER BY model)",
+        "SELECT toTypeName(max(v)) AS t FROM (SELECT id, v FROM grp_vals ORDER BY id)",
+        "SELECT id, dateAdd(unit_col, 1, ts) AS next_ts FROM (SELECT id, unit_col, ts FROM flags) ORDER BY id",
+        "SELECT id, ts + INTERVAL(day_k, 'day') AS shifted FROM (SELECT id, day_k, ts FROM flags) ORDER BY id",
     ] {
-        let rows = json_rows(&coord_addr, sql);
-        assert!(!rows.is_empty(), "`{sql}` should return rows");
+        let coord_rows = json_rows(&coord_addr, sql);
+        let ref_rows = reference.query(sql).unwrap().rows;
+        assert_eq!(coord_rows, ref_rows, "coordinator vs single-node mismatch for `{sql}`");
     }
+    assert_eq!(
+        json_rows(
+            &coord_addr,
+            "SELECT toTypeName(max(c)) AS t FROM (SELECT model, count() AS c FROM spans GROUP BY model ORDER BY model)"
+        ),
+        vec![vec![JsonValue::String("UInt16".into())]],
+        "toTypeName(max(c)) must report UInt16 for 300, not UInt8 from row 0"
+    );
+    assert_eq!(
+        json_rows(
+            &coord_addr,
+            "SELECT toTypeName(max(v)) AS t FROM (SELECT id, v FROM grp_vals ORDER BY id)"
+        ),
+        vec![vec![JsonValue::String("UInt16".into())]],
+        "toTypeName(max(v)) with NULL in row 0 must report UInt16"
+    );
+    let tuple_ob_rows = json_rows(&coord_addr, "SELECT id FROM (SELECT id FROM flags) ORDER BY tuple()");
+    assert_eq!(tuple_ob_rows.len(), 4, "ORDER BY tuple() over nested query must return all 4 rows");
 
-    // 3. Unknown dateAdd unit (bare or string) and fractional calendar INTERVAL return 400
-    //    across both derived-table and Dremel aggregate/HAVING paths.
+    // 3. Unknown dateAdd unit (bare or string) and fractional calendar INTERVAL (static,
+    //    expression, or column `k = 1.5`) return 400 across derived-table and Dremel paths.
     for bad_sql in [
         "SELECT dateAdd(fortnight, 1, ts) FROM (SELECT ts FROM flags)",
         "SELECT dateAdd('fortnight', 1, ts) FROM (SELECT ts FROM flags)",
         "SELECT ts + INTERVAL 1.5 MONTH FROM (SELECT ts FROM flags)",
+        "SELECT ts + INTERVAL(frac_k, 'month') FROM (SELECT ts, frac_k FROM flags)",
         "SELECT ts + INTERVAL(1 + 0.5, 'MONTH') FROM (SELECT ts FROM flags)",
         "SELECT max(ts) + INTERVAL(1 + 0.5, 'MONTH') FROM flags",
         "SELECT grp FROM flags GROUP BY grp HAVING max(ts) + INTERVAL(1 + 0.5, 'MONTH') > 0",

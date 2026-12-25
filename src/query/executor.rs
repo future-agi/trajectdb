@@ -59802,9 +59802,10 @@ impl<'a> IntervalShift<'a> {
         interval_operand_statically_valid(self.interval)
     }
 
-    /// Resolve the interval and then the date with `eval` and apply the exact shift,
-    /// distinguishing SQL NULL operands (`Ok(Some(Null))`) from an invalid non-NULL interval
-    /// count/unit such as `INTERVAL 1.5 MONTH` (`Err(...)`).
+    /// Resolve the interval and then the date with `eval` and apply the exact shift.
+    /// SQL NULL operands and non-numeric counts on fixed units (`day`, `hour`, etc.) yield
+    /// `Ok(Some(Null))` matching single-node execution; invalid non-NULL counts on calendar units
+    /// (`month`, `quarter`, `year`) return `Err(...)`.
     pub(crate) fn eval_checked(
         &self,
         mut eval: impl FnMut(&Expr) -> JsonValue,
@@ -59821,23 +59822,48 @@ impl<'a> IntervalShift<'a> {
             if saw_null {
                 return Ok(Some(JsonValue::Null));
             }
-            return Err("invalid calendar INTERVAL count or unit");
+            if interval_has_calendar_unit_runtime(self.interval, &mut eval) {
+                return Err("invalid calendar INTERVAL count or unit");
+            }
+            return Ok(Some(JsonValue::Null));
         };
         Ok(apply_calendar_interval(iv, &eval(self.date)))
+    }
+}
+
+fn is_calendar_interval_unit_name(unit: &str) -> bool {
+    matches!(
+        unit.trim().to_ascii_lowercase().as_str(),
+        "month" | "months" | "quarter" | "quarters" | "year" | "years"
+    )
+}
+
+fn interval_has_calendar_unit_runtime<F: FnMut(&Expr) -> JsonValue>(
+    e: &Expr,
+    eval: &mut F,
+) -> bool {
+    match e {
+        Expr::Function { name, args } if name == "INTERVAL" && args.len() >= 2 => {
+            let uv = eval(&args[1]);
+            !matches!(uv, JsonValue::Null) && is_calendar_interval_unit_name(&format_cell(&uv))
+        }
+        Expr::UnaryNeg(inner) => interval_has_calendar_unit_runtime(inner, eval),
+        Expr::Binary {
+            left,
+            op: BinOp::Mul | BinOp::Add | BinOp::Sub,
+            right,
+        } => {
+            interval_has_calendar_unit_runtime(left, eval)
+                || interval_has_calendar_unit_runtime(right, eval)
+        }
+        _ => false,
     }
 }
 
 fn interval_expr_has_calendar_unit(e: &Expr) -> bool {
     match e {
         Expr::Function { name, args } if name == "INTERVAL" && args.len() >= 2 => {
-            match &args[1] {
-                Expr::Literal(Literal::Str(unit)) => {
-                    let u = unit.trim().to_ascii_lowercase();
-                    CalendarInterval::from_unit(1, &u).is_some()
-                        && interval_unit_ns_fixed(&u).is_none()
-                }
-                _ => false,
-            }
+            matches!(&args[1], Expr::Literal(Literal::Str(unit)) if is_calendar_interval_unit_name(unit))
         }
         Expr::UnaryNeg(inner) => interval_expr_has_calendar_unit(inner),
         Expr::Binary {
@@ -59849,15 +59875,13 @@ fn interval_expr_has_calendar_unit(e: &Expr) -> bool {
     }
 }
 
-fn static_interval_scalar_check(e: &Expr, allow_fractional: bool) -> bool {
+fn static_calendar_interval_scalar_check(e: &Expr) -> bool {
     match e {
         Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Null) => true,
-        Expr::Literal(Literal::Float(f)) => {
-            f.is_finite() && (allow_fractional || f.fract() == 0.0)
-        }
+        Expr::Literal(Literal::Float(f)) => f.is_finite() && f.fract() == 0.0,
         Expr::Literal(Literal::Str(s)) => s.trim().parse::<i64>().is_ok(),
         Expr::Literal(Literal::Bool(_)) => false,
-        Expr::UnaryNeg(inner) => static_interval_scalar_check(inner, allow_fractional),
+        Expr::UnaryNeg(inner) => static_calendar_interval_scalar_check(inner),
         _ => true,
     }
 }
@@ -59865,19 +59889,19 @@ fn static_interval_scalar_check(e: &Expr, allow_fractional: bool) -> bool {
 fn interval_operand_statically_valid(e: &Expr) -> bool {
     match e {
         Expr::Function { name, args } if name == "INTERVAL" && args.len() >= 2 => {
-            let allow_fractional = match &args[1] {
+            let is_calendar = match &args[1] {
                 Expr::Literal(Literal::Str(unit)) => {
                     let u = unit.trim().to_ascii_lowercase();
                     if CalendarInterval::from_unit(1, &u).is_none() {
                         return false;
                     }
-                    interval_unit_ns_fixed(&u).is_some()
+                    is_calendar_interval_unit_name(&u)
                 }
-                Expr::Literal(Literal::Null) => true,
+                Expr::Literal(Literal::Null) => false,
                 Expr::Literal(_) => return false,
-                _ => true,
+                _ => false,
             };
-            static_interval_scalar_check(&args[0], allow_fractional)
+            !is_calendar || static_calendar_interval_scalar_check(&args[0])
         }
         Expr::UnaryNeg(inner) => interval_operand_statically_valid(inner),
         Expr::Binary {
@@ -59893,10 +59917,8 @@ fn interval_operand_statically_valid(e: &Expr) -> bool {
                 return false;
             };
             interval_operand_statically_valid(iv_side)
-                && static_interval_scalar_check(
-                    scalar_side,
-                    !interval_expr_has_calendar_unit(iv_side),
-                )
+                && (!interval_expr_has_calendar_unit(iv_side)
+                    || static_calendar_interval_scalar_check(scalar_side))
         }
         Expr::Binary {
             left,
@@ -63874,7 +63896,7 @@ fn expr_is_wide_int_or_uint64(expr: &Expr, ctx: &EvalContext) -> bool {
         .is_some_and(is_wide_int_or_uint64_col_type)
 }
 
-fn numeric_int_str_is_nonzero(s: &str) -> bool {
+pub(crate) fn numeric_int_str_is_nonzero(s: &str) -> bool {
     let t = s.trim();
     let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
     !digits.is_empty()
@@ -64945,8 +64967,25 @@ fn merged_date_add(args: &[Expr], values: &[JsonValue]) -> Option<JsonValue> {
 }
 
 /// The `TOTYPENAME` arm of `eval_expr` without column types.
-/// ClickHouse type name for a runtime JSON cell value.
-pub(crate) fn json_value_ch_type_name(value: &JsonValue) -> &'static str {
+/// Type name that `merged_type_name` can infer purely from the AST without column types.
+pub(crate) fn static_merged_type_name(arg: Option<&Expr>) -> Option<String> {
+    let a = arg?;
+    if let Expr::Literal(Literal::Int(i)) = a {
+        return Some(clickhouse_int_type_name(*i).into());
+    }
+    let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy()
+        || crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active();
+    if legacy_apply {
+        infer_expr_ch_type_legacy(a, &|_| None)
+    } else {
+        infer_expr_ch_type_for_name(a, &|_| None)
+    }
+}
+
+fn merged_type_name(arg: Option<&Expr>, value: &JsonValue) -> String {
+    if let Some(ty) = static_merged_type_name(arg) {
+        return ty;
+    }
     match value {
         JsonValue::Null => "Nullable(Nothing)",
         JsonValue::Bool(_) => "Bool",
@@ -64957,42 +64996,7 @@ pub(crate) fn json_value_ch_type_name(value: &JsonValue) -> &'static str {
         JsonValue::Array(_) => "Array(Dynamic)",
         JsonValue::Object(_) => "JSON",
     }
-}
-
-/// Type name that `merged_type_name` can infer from the AST with a caller-supplied column type
-/// lookup, without evaluating the operand.
-pub(crate) fn infer_merged_type_name(
-    arg: Option<&Expr>,
-    column_type: &dyn Fn(&str) -> Option<String>,
-) -> Option<String> {
-    let a = arg?;
-    if let Expr::Literal(Literal::Int(i)) = a {
-        return Some(clickhouse_int_type_name(*i).into());
-    }
-    let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy()
-        || crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active();
-    if legacy_apply {
-        infer_expr_ch_type_legacy(a, column_type)
-    } else {
-        infer_expr_ch_type_for_name(a, column_type)
-    }
-}
-
-/// Type name that `merged_type_name` can infer purely from the AST without column types.
-pub(crate) fn static_merged_type_name(arg: Option<&Expr>) -> Option<String> {
-    infer_merged_type_name(arg, &|_| None)
-}
-
-/// True when `toTypeName(arg)` can infer a ClickHouse type name once column types are known.
-pub(crate) fn can_infer_merged_type_name(arg: &Expr) -> bool {
-    infer_merged_type_name(Some(arg), &|_| Some("Int64".into())).is_some()
-}
-
-fn merged_type_name(arg: Option<&Expr>, value: &JsonValue) -> String {
-    if let Some(ty) = static_merged_type_name(arg) {
-        return ty;
-    }
-    json_value_ch_type_name(value).into()
+    .into()
 }
 
 /// The narrowest ClickHouse integer type holding `i`, as `toTypeName` reports for a literal.
