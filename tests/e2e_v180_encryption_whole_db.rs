@@ -1686,4 +1686,127 @@ fn encrypted_open_rebuilds_undecodable_vector_index() {
             "tampered second partition must fail AEAD authentication even after an earlier inner decode error"
         );
     }
+
+    // Case 3: `disable_inmem_secondary_indexes = true` authenticates `vectors.thnsw` under the
+    // active master key without rebuilding or overwriting it with an empty graph, and refuses
+    // tampered ciphertext.
+    {
+        let disabled_dir = tmp.path().join("disabled_inmem_encrypted");
+        copy_dir_recursive(&base_dir, &disabled_dir);
+        fs::write(
+            disabled_dir.join("indexes").join("vectors.thnsw"),
+            &sealed_broken,
+        )
+        .unwrap();
+
+        let mut cfg = DbConfig::new(&disabled_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.disable_inmem_secondary_indexes = true;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg)
+            .expect("disable_inmem_secondary_indexes open must authenticate without rebuilding");
+        drop(db);
+        assert_eq!(
+            fs::read(disabled_dir.join("indexes").join("vectors.thnsw")).unwrap(),
+            sealed_broken,
+            "disable_inmem_secondary_indexes open must not overwrite vectors.thnsw on disk"
+        );
+
+        let mut tampered_primary = sealed_broken.clone();
+        let mid = tampered_primary.len() / 2;
+        tampered_primary[mid] ^= 0x01;
+        fs::write(
+            disabled_dir.join("indexes").join("vectors.thnsw"),
+            &tampered_primary,
+        )
+        .unwrap();
+        let mut cfg = DbConfig::new(&disabled_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.disable_inmem_secondary_indexes = true;
+        cfg.async_secondary_indexing = false;
+        assert!(
+            TrajectDb::open(cfg).is_err(),
+            "disable_inmem_secondary_indexes open must still reject tampered vectors.thnsw"
+        );
+    }
+}
+
+#[test]
+fn keyless_open_refuses_encrypted_vector_partition_when_primary_missing_or_corrupt() {
+    use trajectdb::crypto::aead::CipherSuite;
+
+    let tmp = TempDirGuard::new("keyless_refuses_enc_vec_partition");
+    let key = derive_key_from_secret("keyless-partition-refusal-key");
+    let base_dir = tmp.path().join("plain_base");
+    let t_primary = TraceId::new_random();
+    let s_primary = SpanId::new_random();
+    let t_part = TraceId::new_random();
+    let s_part = SpanId::new_random();
+
+    {
+        let mut cfg = DbConfig::new(&base_dir);
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("open base plaintext db");
+        let sp_primary = Span {
+            trace_id: t_primary,
+            span_id: s_primary,
+            name: "primary_plain_span".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_001_000_000,
+            embedding: Some(vec![0.25f32; 128]),
+            ..Span::default()
+        };
+        let sp_part = Span {
+            trace_id: t_part,
+            span_id: s_part,
+            name: "part_plain_span".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_002_000_000,
+            end_ns: 1_700_000_000_003_000_000,
+            embedding: Some(vec![0.8f32, 0.6f32, 0.0f32]),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp_primary, sp_part]).unwrap();
+        db.flush().unwrap();
+    }
+
+    let plain_d3 = fs::read(base_dir.join("indexes").join("vectors_d3.thnsw"))
+        .expect("plaintext vectors_d3.thnsw must exist");
+    let sealed_tae2 = KeyRing::new(1, key)
+        .encrypt(b"trajectdb:idx:hnsw", &plain_d3)
+        .expect("seal TAE2 vectors_d3.thnsw");
+    let sealed_tae3_pq = KeyRing::new(1, key)
+        .with_cipher_suite(CipherSuite::PqHybridMlKem768XChaCha20)
+        .encrypt(b"trajectdb:idx:hnsw", &plain_d3)
+        .expect("seal TAE3 PQ-hybrid vectors_d3.thnsw");
+
+    for (label, sealed_d3, remove_primary) in [
+        ("missing_primary_tae2", &sealed_tae2, true),
+        ("corrupt_primary_tae2", &sealed_tae2, false),
+        ("missing_primary_tae3_pq", &sealed_tae3_pq, true),
+    ] {
+        let case_dir = tmp.path().join(label);
+        copy_dir_recursive(&base_dir, &case_dir);
+        let primary_path = case_dir.join("indexes").join("vectors.thnsw");
+        if remove_primary {
+            fs::remove_file(&primary_path).unwrap();
+        } else {
+            fs::write(&primary_path, craft_broken_lz4_thn3()).unwrap();
+        }
+        fs::write(case_dir.join("indexes").join("vectors_d3.thnsw"), sealed_d3).unwrap();
+
+        let mut cfg = DbConfig::new(&case_dir);
+        cfg.async_secondary_indexing = false;
+        let err = TrajectDb::open(cfg).err().unwrap_or_else(|| {
+            panic!("{label}: keyless open must refuse AEAD-encrypted vectors_d3.thnsw")
+        });
+        let msg = err.to_string();
+        assert!(
+            msg.contains("AEAD-encrypted") && msg.contains("vectors_d3.thnsw"),
+            "{label}: expected AEAD-encrypted refusal for vectors_d3.thnsw, got: {msg}"
+        );
+    }
 }

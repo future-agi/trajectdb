@@ -6156,53 +6156,72 @@ impl TrajectDb {
             FullTextIndex::new()
         };
 
-        let can_rebuild_vector = !read_only && !config.object_store_primary;
+        let can_rebuild_vector =
+            !read_only && !config.object_store_primary && !config.disable_inmem_secondary_indexes;
         let mut vector_file_unreadable = false;
+        let mut loaded_vector_exceeded_auto_cap = false;
         let thnsw_path = idx_dir.join("vectors.thnsw");
         let mut vector = if thnsw_path.exists() {
-            match load_secondary_vector_index_checked(&thnsw_path, active_master_kr) {
-                Ok(Ok(v)) => {
-                    if v.dim() != config.vector_dim && can_rebuild_vector {
-                        need_full_rebuild = true;
-                        HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
-                    } else if v.is_oversized_v3()
-                        && active_master_kr.is_none()
-                        && can_rebuild_vector
-                    {
-                        // Keyless writable open: rebuild once so the oversized legacy file is
-                        // rewritten in framed THN4 with exact vectors persisted.
-                        need_full_rebuild = true;
-                        vector_file_unreadable = true;
-                        HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
-                    } else {
-                        v
-                    }
-                }
-                Ok(Err(err)) => {
-                    if can_rebuild_vector {
-                        eprintln!(
-                            "[trajectdb] rebuilding secondary vector index {}: {err}",
-                            thnsw_path.display()
-                        );
-                        need_full_rebuild = true;
-                        vector_file_unreadable = true;
-                        HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
-                    } else if active_master_kr.is_some() {
-                        return Err(err);
-                    } else {
-                        need_full_rebuild = true;
+            if config.disable_inmem_secondary_indexes {
+                match authenticate_secondary_vector_index(&thnsw_path, active_master_kr) {
+                    Ok(()) => HnswIndex::new(config.vector_dim, DistanceMetric::Cosine),
+                    Err(err) => {
+                        if active_master_kr.is_some()
+                            || matches!(&err, DbError::Corruption(m) if m.contains("AEAD-encrypted"))
+                        {
+                            return Err(err);
+                        }
                         HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
                     }
                 }
-                Err(err) => {
-                    let is_env = fs::read(&thnsw_path)
-                        .ok()
-                        .is_some_and(|b| crate::crypto::aead::is_aead_envelope(&b));
-                    if active_master_kr.is_some() || is_env {
-                        return Err(err);
+            } else {
+                match load_secondary_vector_index_checked(&thnsw_path, active_master_kr) {
+                    Ok(Ok(v)) => {
+                        if v.len() > MAX_AUTO_SKETCH_HNSW_NODES {
+                            loaded_vector_exceeded_auto_cap = true;
+                        }
+                        if v.dim() != config.vector_dim && can_rebuild_vector {
+                            need_full_rebuild = true;
+                            HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                        } else if v.is_oversized_v3()
+                            && active_master_kr.is_none()
+                            && can_rebuild_vector
+                        {
+                            // Keyless writable open: rebuild once so the oversized legacy file is
+                            // rewritten in framed THN4 with exact vectors persisted.
+                            need_full_rebuild = true;
+                            vector_file_unreadable = true;
+                            HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                        } else {
+                            v
+                        }
                     }
-                    need_full_rebuild = true;
-                    HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                    Ok(Err(err)) => {
+                        if can_rebuild_vector {
+                            eprintln!(
+                                "[trajectdb] rebuilding secondary vector index {}: {err}",
+                                thnsw_path.display()
+                            );
+                            need_full_rebuild = true;
+                            vector_file_unreadable = true;
+                            HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                        } else if active_master_kr.is_some() {
+                            return Err(err);
+                        } else {
+                            need_full_rebuild = true;
+                            HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                        }
+                    }
+                    Err(err) => {
+                        if active_master_kr.is_some()
+                            || matches!(&err, DbError::Corruption(m) if m.contains("AEAD-encrypted"))
+                        {
+                            return Err(err);
+                        }
+                        need_full_rebuild = true;
+                        vector_file_unreadable |= can_rebuild_vector;
+                        HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                    }
                 }
             }
         } else {
@@ -6215,6 +6234,9 @@ impl TrajectDb {
         };
         vector.set_compression_profile(config.compression_profile);
         if vector.dim() != config.vector_dim {
+            if vector.len() > MAX_AUTO_SKETCH_HNSW_NODES {
+                loaded_vector_exceeded_auto_cap = true;
+            }
             need_full_rebuild = true;
             vector = HnswIndex::new(config.vector_dim, DistanceMetric::Cosine);
             vector.set_compression_profile(config.compression_profile);
@@ -6267,6 +6289,7 @@ impl TrajectDb {
                         return Err(err);
                     }
                     need_full_rebuild = true;
+                    vector_file_unreadable |= can_rebuild_vector;
                 }
             }
         }
@@ -6331,6 +6354,7 @@ impl TrajectDb {
         // - Skipped in stateless `object_store_primary` boot so compute pods NEVER download petabytes!
         let had_explicit_vectors = had_partition_files
             || !vector_partitions.is_empty()
+            || loaded_vector_exceeded_auto_cap
             || vector.len() > MAX_AUTO_SKETCH_HNSW_NODES;
         let mut need_index_rebuild = need_full_rebuild;
         if !config.object_store_primary && !read_only {
@@ -9724,6 +9748,7 @@ impl TrajectDb {
             && !read_only
             && let Ok(db) = opened.inner.read()
             && !db.config.object_store_primary
+            && !db.config.disable_inmem_secondary_indexes
             && let Ok(mut idx) = db.indexes.write()
         {
             let idx_dir = db.config.data_dir.join("indexes");
@@ -42858,10 +42883,18 @@ fn persist_secondary_indexes(
 fn authenticate_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<()> {
     let active_kr = key_ring.filter(|kr| kr.has_master_key());
     if active_kr.is_none() {
-        let mut hdr = [0u8; 4];
+        let mut buf = [0u8; crate::crypto::aead::TAE_MAX_ENVELOPE_OVERHEAD];
         let mut f = fs::File::open(path)?;
-        let n = std::io::Read::read(&mut f, &mut hdr)?;
-        if n == 4 && crate::crypto::aead::is_aead_envelope(&hdr) {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match std::io::Read::read(&mut f, &mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if crate::crypto::aead::is_aead_envelope(&buf[..filled]) {
             return Err(DbError::Corruption(format!(
                 "{} is AEAD-encrypted but no KMS KeyRing is configured",
                 path.display()
