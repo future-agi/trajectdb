@@ -1172,12 +1172,17 @@ fn rollup_refused() {
     let (_s1, a1) = spawn_shard(&dir, "s1");
     let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
 
-    let create_body = r#"{"name":"v","bucket_secs":60,"group_by":["model"],"metrics":["COUNT"]}"#;
-    let (st_cr, body_cr) = http_request(&coord, "POST", "/api/v1/streaming/rollups", create_body);
-    assert!(
-        st_cr == 200 || st_cr == 201,
-        "create streaming rollup failed ({st_cr}): {body_cr}"
-    );
+    for name in ["v", "a", "b"] {
+        let create_body = format!(
+            r#"{{"name":"{name}","bucket_secs":60,"group_by":["model"],"metrics":["COUNT"]}}"#
+        );
+        let (st_cr, body_cr) =
+            http_request(&coord, "POST", "/api/v1/streaming/rollups", &create_body);
+        assert!(
+            st_cr == 200 || st_cr == 201,
+            "create streaming rollup '{name}' failed ({st_cr}): {body_cr}"
+        );
+    }
 
     // Ingest same-minute spans of model 'm1' across both shards so each shard holds a partial bucket.
     let now_ns = now_unix_nanos();
@@ -1273,6 +1278,59 @@ fn rollup_refused() {
     assert!(
         hav_rows.is_empty(),
         "expected 0 rows for HAVING n > 100 when total is 24: {body_hav}"
+    );
+    let (st_hav23, body_hav23) = query(
+        &coord,
+        "SELECT model, SUM(count) AS n FROM rollup('v') GROUP BY model HAVING n > 23",
+    );
+    assert_eq!(
+        st_hav23, 200,
+        "rollup GROUP BY ... HAVING n > 23 must return 200, got {st_hav23}: {body_hav23}"
+    );
+    let hav23_v = json::parse(&body_hav23).unwrap();
+    let hav23_rows = hav23_v.get("rows").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(
+        hav23_rows.len(),
+        1,
+        "expected 1 row for HAVING n > 23 when total is 24: {body_hav23}"
+    );
+    let hav23_n = hav23_rows[0]
+        .get("n")
+        .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)));
+    assert_eq!(hav23_n, Some(24), "expected n=24 for HAVING n > 23: {body_hav23}");
+
+    // Aggregating over a UNION ALL of rollups stays allowed (200) with exact total (24 + 24 = 48),
+    // while a raw UNION ALL of rollups without an outer aggregate returns 400.
+    let (st_ua_ok, body_ua_ok) = query(
+        &coord,
+        "SELECT model, SUM(count) AS n FROM (SELECT model, count FROM rollup('a') UNION ALL SELECT model, count FROM rollup('b')) t GROUP BY model",
+    );
+    assert_eq!(
+        st_ua_ok, 200,
+        "aggregated UNION ALL of rollups must return 200, got {st_ua_ok}: {body_ua_ok}"
+    );
+    let ua_v = json::parse(&body_ua_ok).unwrap();
+    let ua_rows = ua_v.get("rows").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(
+        ua_rows.len(),
+        1,
+        "expected 1 merged model row for aggregated UNION ALL of rollups: {body_ua_ok}"
+    );
+    let ua_total = ua_rows[0]
+        .get("n")
+        .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)));
+    assert_eq!(
+        ua_total,
+        Some(48),
+        "expected summed count 48 across rollup('a') UNION ALL rollup('b'): {body_ua_ok}"
+    );
+    let (st_ua_bad, body_ua_bad) = query(
+        &coord,
+        "SELECT * FROM rollup('a') UNION ALL SELECT * FROM rollup('b')",
+    );
+    assert_eq!(
+        st_ua_bad, 400,
+        "raw UNION ALL of rollups must return 400, got {st_ua_bad}: {body_ua_bad}"
     );
 
     // Caller permission check runs before the multi-shard 400 refusal: an ungranted role gets 403.

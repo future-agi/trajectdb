@@ -2251,6 +2251,22 @@ fn forest_refused() {
         "JOIN with ROLLOUT_FOREST(prompt_group='g') must return 400, got {st_jn}: {body_jn}"
     );
 
+    // Bare ROLLOUT_FOREST() and bare rollout_forest also return 400 when no custom table of that name exists.
+    for bare_q in [
+        r#"{"query":"SELECT * FROM ROLLOUT_FOREST()"}"#,
+        r#"{"query":"SELECT * FROM rollout_forest"}"#,
+    ] {
+        let (st_b, body_b) = http_request(&coord, "POST", "/api/v1/query", bare_q);
+        assert_eq!(
+            st_b, 400,
+            "bare ROLLOUT_FOREST without a custom table must return 400 for {bare_q}, got {st_b}: {body_b}"
+        );
+        assert!(
+            body_b.contains("prompt group"),
+            "bare ROLLOUT_FOREST refusal should include the route reason: {body_b}"
+        );
+    }
+
     // Positive control: a custom table literally named `rollout_forest` queried without arguments still works.
     let (st_ct, body_ct) = http_request(
         &coord,

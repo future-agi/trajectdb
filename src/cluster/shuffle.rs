@@ -1958,18 +1958,6 @@ fn collect_stmt_table_names<'a>(
     let sources = std::iter::once((&stmt.from, stmt.from_raw_name.as_deref()))
         .chain(stmt.joins.iter().map(|j| (&j.table, j.table_raw_name.as_deref())));
     for (tref, raw) in sources {
-        if matches!(tref, TableRef::RollupView { .. }) {
-            return Err((
-                400,
-                crate::cluster::route_classes::ROLLUP_QUERY_REASON.to_string(),
-            ));
-        }
-        if crate::cluster::coordinator::rollout_forest_has_args(tref) {
-            return Err((
-                400,
-                crate::cluster::route_classes::ROLLOUT_FOREST_REASON.to_string(),
-            ));
-        }
         if let TableRef::Subquery(sub) = tref {
             collect_stmt_table_names(sub, &local_ctes, active, out)?;
             continue;
