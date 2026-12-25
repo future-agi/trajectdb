@@ -143,3 +143,5 @@ mod enterprise_protocols_cdc_rls;
 mod e2e_derived_attrs_string_limit_by_and_coordinator;
 #[path = "e2e_coordinator_cross_shard_dml_subquery.rs"]
 mod e2e_coordinator_cross_shard_dml_subquery;
+#[path = "e2e_coordinator_clock_folding.rs"]
+mod e2e_coordinator_clock_folding;

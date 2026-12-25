@@ -1,0 +1,539 @@
+//! End-to-end 3-shard coordinator tests for single-evaluation clock folding (`now()`, `now64()`,
+//! `today()`, `yesterday()`), non-key aggregate-free projection handling, post-merge expression
+//! argument shipping, header restoration, Arrow pure scans, and wire protocol parity (REST,
+//! ClickHouse HTTP, ClickHouse native TCP, and PostgreSQL wire).
+
+use super::cluster_http_common::*;
+
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use trajectdb::cluster::coordinator::{
+    CoordinatorClickHouseHandler, CoordinatorConfig, parse_shard_spec,
+    spawn_coordinator_with_config,
+};
+use trajectdb::cluster::sharding::canonical_shard_key;
+use trajectdb::cluster::shuffle::decode_arrow_ipc_to_rows;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::model::span::Span;
+use trajectdb::server::clickhouse_tcp::ClickHouseTcpHandler;
+use trajectdb::server::http::spawn_server;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_coord_clock_fold_{tag}_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn post_raw(addr: &str, path: &str, body: &[u8], content_type: &str) -> (u16, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response separator");
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("HTTP status");
+    let rest = &raw[sep + 4..];
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        let mut decoded = Vec::new();
+        let mut pos = 0usize;
+        while pos < rest.len() {
+            let Some(crlf) = rest[pos..].windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
+            let sz = usize::from_str_radix(
+                String::from_utf8_lossy(&rest[pos..pos + crlf])
+                    .trim()
+                    .split(';')
+                    .next()
+                    .unwrap_or("0"),
+                16,
+            )
+            .unwrap_or(0);
+            pos += crlf + 2;
+            if sz == 0 || pos + sz > rest.len() {
+                break;
+            }
+            decoded.extend_from_slice(&rest[pos..pos + sz]);
+            pos += sz + 2;
+        }
+        (status, decoded)
+    } else {
+        (status, rest.to_vec())
+    }
+}
+
+fn post_sql_json(addr: &str, sql: &str) -> (u16, String) {
+    let body = format!(
+        r#"{{"query":{}}}"#,
+        JsonValue::String(sql.to_string()).to_canonical_string()
+    );
+    let (st, bytes) = post_raw(addr, "/api/v1/query", body.as_bytes(), "application/json");
+    (st, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn parse_cols_and_rows(body: &str) -> (Vec<String>, Vec<Vec<JsonValue>>) {
+    let doc = json::parse(body).unwrap_or_else(|e| panic!("invalid JSON ({e}): {body}"));
+    let cols: Vec<String> = doc
+        .get("columns")
+        .and_then(JsonValue::as_array)
+        .unwrap_or_else(|| panic!("missing columns: {body}"))
+        .iter()
+        .map(|c| c.as_str().unwrap_or("").to_string())
+        .collect();
+    let rows: Vec<Vec<JsonValue>> = doc
+        .get("rows")
+        .and_then(JsonValue::as_array)
+        .unwrap_or_else(|| panic!("missing rows: {body}"))
+        .iter()
+        .map(|r| match r {
+            JsonValue::Array(arr) => arr.clone(),
+            JsonValue::Object(m) => cols
+                .iter()
+                .map(|c| m.get(c).cloned().unwrap_or(JsonValue::Null))
+                .collect(),
+            other => vec![other.clone()],
+        })
+        .collect();
+    (cols, rows)
+}
+
+fn seed_span(trace_hex: &str, span_num: u8, model: &str, start_ns: u64, dur_ms: u64) -> Span {
+    Span {
+        trace_id: TraceId::from_hex(trace_hex).unwrap(),
+        span_id: SpanId([span_num; 8]),
+        name: format!("op-{span_num}"),
+        model: model.into(),
+        start_ns,
+        end_ns: start_ns + dur_ms * 1_000_000,
+        ..Default::default()
+    }
+}
+
+/// Minimal PostgreSQL v3 simple-query client returning text rows.
+fn pg_simple_query(addr: &str, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    let mut s = TcpStream::connect(addr).expect("connect pgwire");
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    // StartupMessage (protocol 3.0)
+    let mut startup = 196_608u32.to_be_bytes().to_vec();
+    startup.extend_from_slice(b"user\0default\0database\0trajectdb\0\0");
+    s.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    s.write_all(&startup).unwrap();
+
+    let read_msg = |s: &mut TcpStream| -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 5];
+        s.read_exact(&mut hdr).expect("read pg hdr");
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len.saturating_sub(4)];
+        s.read_exact(&mut body).expect("read pg body");
+        (hdr[0], body)
+    };
+    loop {
+        match read_msg(&mut s) {
+            (b'E', body) => return Err(String::from_utf8_lossy(&body).into_owned()),
+            (b'Z', _) => break,
+            _ => {}
+        }
+    }
+
+    // Simple Query ('Q')
+    let mut payload = sql.as_bytes().to_vec();
+    payload.push(0);
+    s.write_all(b"Q").unwrap();
+    s.write_all(&((payload.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    s.write_all(&payload).unwrap();
+    s.flush().unwrap();
+
+    let mut rows = Vec::new();
+    let mut err_msg: Option<String> = None;
+    loop {
+        match read_msg(&mut s) {
+            (b'D', body) => {
+                let ncols = u16::from_be_bytes([body[0], body[1]]) as usize;
+                let mut pos = 2usize;
+                let mut row = Vec::with_capacity(ncols);
+                for _ in 0..ncols {
+                    let flen = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+                    pos += 4;
+                    if flen < 0 {
+                        row.push(None);
+                    } else {
+                        let end = pos + flen as usize;
+                        row.push(Some(String::from_utf8_lossy(&body[pos..end]).into_owned()));
+                        pos = end;
+                    }
+                }
+                rows.push(row);
+            }
+            (b'E', body) => {
+                err_msg = Some(String::from_utf8_lossy(&body).into_owned());
+            }
+            (b'Z', _) => break,
+            _ => {}
+        }
+    }
+    match err_msg {
+        Some(e) => Err(e),
+        None => Ok(rows),
+    }
+}
+
+#[test]
+fn coord_clock_folding_and_non_key_projections_match_single_node() {
+    let base = temp_dir("3shard");
+    let gt_db = TrajectDb::open(DbConfig::new(base.join("single"))).unwrap();
+
+    let mut shard_dbs = Vec::new();
+    let mut shard_srvs = Vec::new();
+    let mut spec_parts = Vec::new();
+    for sid in 0..3u32 {
+        let db = TrajectDb::open(DbConfig::new(base.join(format!("s{sid}")))).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        spec_parts.push(format!("{sid}=http://{}", srv.addr));
+        shard_dbs.push(db);
+        shard_srvs.push(srv);
+    }
+    let spec = spec_parts.join(",");
+    let ring = parse_shard_spec(&spec).unwrap();
+    let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+    cfg.enable_query_cache = true;
+    let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+    let coord_addr = coord.addr.clone();
+
+    // Place one m1 span and one m2 span on EVERY shard with past start_ns (2024-06-01 UTC).
+    let base_ts: u64 = 1_717_200_000_000_000_000;
+    let mut seed_counter = 1u128;
+    let mut span_num = 1u8;
+    for target_shard in 0..3u32 {
+        for (mi, model) in ["m1", "m2"].iter().enumerate() {
+            let trace_hex = loop {
+                let cand = format!("{:032x}", 0x7c00_0000_0000_0000_0000_0000_0000_0000u128 + seed_counter);
+                seed_counter += 1;
+                let routed = ring.route(&canonical_shard_key(&cand)).unwrap().shard_id;
+                if routed == target_shard {
+                    break cand;
+                }
+            };
+            let sp = seed_span(
+                &trace_hex,
+                span_num,
+                model,
+                base_ts + u64::from(span_num) * 1_000_000_000,
+                10 + u64::from(target_shard) * 10 + (mi as u64) * 5,
+            );
+            shard_dbs[target_shard as usize]
+                .ingest_spans(vec![sp.clone()])
+                .unwrap();
+            gt_db.ingest_spans(vec![sp]).unwrap();
+            span_num += 1;
+        }
+    }
+
+    let query_ok = |sql: &str| -> (Vec<String>, Vec<Vec<JsonValue>>) {
+        let (st, body) = post_sql_json(&coord_addr, sql);
+        assert_eq!(st, 200, "coordinator HTTP {st} for `{sql}`: {body}");
+        parse_cols_and_rows(&body)
+    };
+
+    // 1. GROUP BY model with now(): 2 rows (full counts = 3 each), single shared timestamp.
+    let (_, r1) = query_ok("SELECT model, count(*) AS n, now() AS ts FROM spans GROUP BY model ORDER BY model");
+    assert_eq!(r1.len(), 2, "q1 expected 2 rows, got {r1:?}");
+    assert_eq!(r1[0][0], JsonValue::String("m1".into()));
+    assert_eq!(r1[0][1], JsonValue::Int(3));
+    assert_eq!(r1[1][0], JsonValue::String("m2".into()));
+    assert_eq!(r1[1][1], JsonValue::Int(3));
+    assert_eq!(r1[0][2], r1[1][2], "q1 both groups must share one folded now()");
+
+    // 2. Scalar avg + now(): 1 row, matching single-node avg.
+    let gt2 = gt_db.query("SELECT avg(latency_ms) AS a, now() AS ts FROM spans").unwrap();
+    let (_, r2) = query_ok("SELECT avg(latency_ms) AS a, now() AS ts FROM spans");
+    assert_eq!(r2.len(), 1, "q2 expected 1 row, got {r2:?}");
+    assert!((r2[0][0].as_f64().unwrap() - gt2.rows[0][0].as_f64().unwrap()).abs() < 1e-6);
+    assert!(r2[0][1].as_i64().unwrap() > base_ts as i64);
+
+    // 3. now() - max(start_ns): positive integer lag (not NULL).
+    let (_, r3) = query_ok("SELECT now() - max(start_ns) AS lag FROM spans");
+    assert_eq!(r3.len(), 1, "q3 expected 1 row, got {r3:?}");
+    let lag = r3[0][0]
+        .as_i64()
+        .unwrap_or_else(|| panic!("q3 expected positive i64 lag, got {:?}", r3[0][0]));
+    assert!(lag > 0, "q3 lag must be positive, got {lag}");
+
+    // 4. if(now() - max(start_ns) > 0, 'stale', 'ok'): 'stale' matching single node.
+    let gt4 = gt_db
+        .query("SELECT if(now() - max(start_ns) > 0, 'stale', 'ok') AS s FROM spans")
+        .unwrap();
+    let (_, r4) = query_ok("SELECT if(now() - max(start_ns) > 0, 'stale', 'ok') AS s FROM spans");
+    assert_eq!(r4, gt4.rows, "q4 must return 'stale'");
+    assert_eq!(r4[0][0], JsonValue::String("stale".into()));
+
+    // 5. max(start_ns) - toDateTime('2024-01-01 00:00:00'): exact match with single node (not NULL).
+    let gt5 = gt_db
+        .query("SELECT max(start_ns) - toDateTime('2024-01-01 00:00:00') AS d FROM spans")
+        .unwrap();
+    let (_, r5) = query_ok("SELECT max(start_ns) - toDateTime('2024-01-01 00:00:00') AS d FROM spans");
+    assert_eq!(r5, gt5.rows, "q5 max(start_ns) - toDateTime(...) must match single node");
+
+    // 6. Qualified column in PostExpr under bare GROUP BY: exact match with single node (not NULL).
+    let gt6 = gt_db
+        .query("SELECT concat(s.model, toString(count(*))) AS t FROM spans s GROUP BY model ORDER BY t")
+        .unwrap();
+    let (_, r6) = query_ok("SELECT concat(s.model, toString(count(*))) AS t FROM spans s GROUP BY model ORDER BY t");
+    assert_eq!(r6, gt6.rows, "q6 concat(s.model, toString(count(*))) must match single node");
+
+    // 7. generateUUIDv4() beside GROUP BY model: 2 rows (full counts = 3), not 6 split rows.
+    let (_, r7) = query_ok("SELECT model, generateUUIDv4() AS id, count(*) AS n FROM spans GROUP BY model ORDER BY model");
+    assert_eq!(r7.len(), 2, "q7 expected 2 rows, got {r7:?}");
+    assert_eq!(r7[0][2], JsonValue::Int(3));
+    assert_eq!(r7[1][2], JsonValue::Int(3));
+    assert!(r7[0][1].as_str().is_some_and(|u| u.len() == 36));
+
+    // 8. count(*) + now() without GROUP BY: HTTP 200, 1 row with n = 6 (not 400).
+    let (_, r8) = query_ok("SELECT count(*) AS n, now() AS ts FROM spans");
+    assert_eq!(r8.len(), 1, "q8 expected 1 row, got {r8:?}");
+    assert_eq!(r8[0][0], JsonValue::Int(6));
+    assert!(r8[0][1].as_i64().unwrap() > base_ts as i64);
+
+    // 9. SELECT DISTINCT now() AS ts: 1 row (not 3).
+    let (_, r9) = query_ok("SELECT DISTINCT now() AS ts FROM spans");
+    assert_eq!(r9.len(), 1, "q9 expected 1 row, got {r9:?}");
+
+    // 10. HAVING max(start_ns) < now(): HTTP 200, 2 rows (not 400).
+    let (_, r10) = query_ok("SELECT model FROM spans GROUP BY model HAVING max(start_ns) < now() ORDER BY model");
+    assert_eq!(
+        r10,
+        vec![
+            vec![JsonValue::String("m1".into())],
+            vec![JsonValue::String("m2".into())],
+        ],
+        "q10 HAVING max(start_ns) < now()"
+    );
+
+    // 11. SELECT now(), now64(), avg(latency_ms): 1 row and three distinct headers.
+    let (c11, r11) = query_ok("SELECT now(), now64(), avg(latency_ms) FROM spans");
+    assert_eq!(r11.len(), 1, "q11 expected 1 row, got {r11:?}");
+    let uniq_headers: HashSet<&String> = c11.iter().collect();
+    assert_eq!(
+        uniq_headers.len(),
+        3,
+        "q11 must restore three distinct headers, got {c11:?}"
+    );
+    assert!(
+        !c11[0].to_ascii_uppercase().starts_with("CAST(")
+            && !c11[1].to_ascii_uppercase().starts_with("CAST("),
+        "q11 headers must not expose synthetic CAST text: {c11:?}"
+    );
+
+    // Derived table SELECT * header restoration + SetOp header restoration & single clock.
+    let (c_der, r_der) = query_ok("SELECT * FROM (SELECT now(), now64() FROM spans LIMIT 1) AS sub");
+    assert_eq!(r_der.len(), 1);
+    assert_eq!(c_der.len(), 2);
+    assert_ne!(c_der[0], c_der[1], "derived SELECT * must keep distinct headers: {c_der:?}");
+
+    let (c_set, r_set) = query_ok("SELECT now() FROM spans WHERE name = 'op-1' UNION ALL SELECT now64() FROM spans WHERE name = 'op-5'");
+    assert_eq!(r_set.len(), 2);
+    assert_eq!(r_set[0][0], r_set[1][0], "UNION ALL branches must observe one clock");
+    assert!(
+        !c_set[0].to_ascii_uppercase().starts_with("CAST("),
+        "SetOp header must be restored: {c_set:?}"
+    );
+
+    // Controls: non-aggregate queries keep every row (never collapsed to 1 row).
+    let (_, r_ctrl1) = query_ok("SELECT span_id, name FROM spans");
+    assert_eq!(r_ctrl1.len(), 6, "control 1 must keep all 6 spans");
+    let (_, r_ctrl2) = query_ok("SELECT span_id, generateUUIDv4() AS id FROM spans");
+    assert_eq!(r_ctrl2.len(), 6, "control 2 must keep all 6 spans");
+    let uuids: HashSet<String> = r_ctrl2
+        .iter()
+        .filter_map(|row| row[1].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(uuids.len(), 6, "control 2 must keep distinct per-row UUIDs");
+
+    // Arrow pure scan: SELECT span_id, now() AS ts FROM spans -> 6 rows, 1 distinct ts across 3 shards.
+    let (fst, fbytes) = post_raw(
+        &coord_addr,
+        "/api/v1/flight/query",
+        br#"{"query":"SELECT span_id, now() AS ts FROM spans"}"#,
+        "application/json",
+    );
+    assert_eq!(
+        fst,
+        200,
+        "Arrow flight pure scan failed ({fst}): {}",
+        String::from_utf8_lossy(&fbytes)
+    );
+    let (_fcols, frows) = decode_arrow_ipc_to_rows(&fbytes).expect("decode Arrow IPC");
+    assert_eq!(frows.len(), 6, "Arrow pure scan must return all 6 rows");
+    let arrow_ts: HashSet<i64> = frows.iter().filter_map(|r| r[1].as_i64()).collect();
+    assert_eq!(
+        arrow_ts.len(),
+        1,
+        "Arrow pure scan must freeze now() across all 3 shards, got {arrow_ts:?}"
+    );
+
+    // ClickHouse HTTP wire: q1 and q3.
+    let (ch_st1, ch_b1) = post_raw(
+        &coord_addr,
+        "/",
+        b"SELECT model, count(*) AS n, now() AS ts FROM spans GROUP BY model ORDER BY model FORMAT TabSeparated",
+        "text/plain",
+    );
+    let ch_s1 = String::from_utf8_lossy(&ch_b1);
+    assert_eq!(ch_st1, 200, "CH HTTP q1 failed: {ch_s1}");
+    let ch_lines1: Vec<&str> = ch_s1.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(ch_lines1.len(), 2, "CH HTTP q1 expected 2 lines: {ch_s1}");
+
+    let (ch_st3, ch_b3) = post_raw(
+        &coord_addr,
+        "/",
+        b"SELECT now() - max(start_ns) AS lag FROM spans FORMAT TabSeparated",
+        "text/plain",
+    );
+    let ch_s3 = String::from_utf8_lossy(&ch_b3);
+    assert_eq!(ch_st3, 200, "CH HTTP q3 failed: {ch_s3}");
+    let ch_lag: i64 = ch_s3
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("CH HTTP q3 expected positive i64, got `{ch_s3}` ({e})"));
+    assert!(ch_lag > 0);
+
+    // ClickHouse Native TCP handler on coordinator: q1 and q3.
+    let tcp_handler = CoordinatorClickHouseHandler::new(coord.state().clone());
+    let principal = tcp_handler.authenticate(None).expect("open auth");
+    let tcp_r1 = tcp_handler
+        .execute_query(
+            "SELECT model, count(*) AS n, now() AS ts FROM spans GROUP BY model ORDER BY model",
+            &principal,
+        )
+        .expect("CH TCP q1");
+    assert_eq!(tcp_r1.rows.len(), 2, "CH TCP q1 expected 2 rows: {:?}", tcp_r1.rows);
+    assert_eq!(tcp_r1.rows[0][1], JsonValue::Int(3));
+    assert_eq!(tcp_r1.rows[1][1], JsonValue::Int(3));
+    assert_eq!(tcp_r1.rows[0][2], tcp_r1.rows[1][2]);
+
+    let tcp_r3 = tcp_handler
+        .execute_query("SELECT now() - max(start_ns) AS lag FROM spans", &principal)
+        .expect("CH TCP q3");
+    assert_eq!(tcp_r3.rows.len(), 1);
+    assert!(
+        tcp_r3.rows[0][0].as_i64().is_some_and(|v| v > 0),
+        "CH TCP q3 expected positive lag, got {:?}",
+        tcp_r3.rows
+    );
+
+    coord.stop();
+    for srv in shard_srvs {
+        srv.stop();
+    }
+    drop(shard_dbs);
+    drop(gt_db);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn coord_clock_folding_over_pgwire_matches_single_node() {
+    let dir = make_temp_dir("coord_clock_pgwire");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_s2, a2) = spawn_shard(&dir, "s2");
+    let pg_addr = format!("127.0.0.1:{}", free_port());
+    let (_coord, coord_addr) =
+        spawn_coordinator(&[a0.clone(), a1.clone(), a2.clone()], &["--pg-bind", &pg_addr]);
+
+    let ring = parse_shard_spec(&format!("0=http://{a0},1=http://{a1},2=http://{a2}")).unwrap();
+    let base_ts: u64 = 1_717_200_000_000_000_000;
+    let mut spans_json = Vec::new();
+    let mut seed_counter = 1u128;
+    let mut span_num = 1u8;
+    for target_shard in 0..3u32 {
+        for model in ["m1", "m2"] {
+            let trace_hex = loop {
+                let cand = format!(
+                    "{:032x}",
+                    0x7d00_0000_0000_0000_0000_0000_0000_0000u128 + seed_counter
+                );
+                seed_counter += 1;
+                if ring.route(&canonical_shard_key(&cand)).unwrap().shard_id == target_shard {
+                    break cand;
+                }
+            };
+            let start_ns = base_ts + u64::from(span_num) * 1_000_000_000;
+            let end_ns = start_ns + 25_000_000;
+            spans_json.push(format!(
+                r#"{{"trace_id":"{trace_hex}","span_id":"{span_num:016x}","name":"op-{span_num}","model":"{model}","start_ns":{start_ns},"end_ns":{end_ns}}}"#
+            ));
+            span_num += 1;
+        }
+    }
+    let ingest_body = format!(r#"{{"spans":[{}]}}"#, spans_json.join(","));
+    let (st, resp) = http_request(&coord_addr, "POST", "/api/v1/spans", &ingest_body);
+    assert!((200..300).contains(&st), "ingest spans via coordinator: {st} {resp}");
+
+    // PGwire q1: GROUP BY model with now() -> 2 rows, count = 3 each, single ts.
+    let pg_r1 = pg_simple_query(
+        &pg_addr,
+        "SELECT model, count(*) AS n, now() AS ts FROM spans GROUP BY model ORDER BY model",
+    )
+    .expect("PGwire q1");
+    assert_eq!(pg_r1.len(), 2, "PGwire q1 expected 2 rows: {pg_r1:?}");
+    assert_eq!(pg_r1[0][0].as_deref(), Some("m1"));
+    assert_eq!(pg_r1[0][1].as_deref(), Some("3"));
+    assert_eq!(pg_r1[1][0].as_deref(), Some("m2"));
+    assert_eq!(pg_r1[1][1].as_deref(), Some("3"));
+    assert_eq!(pg_r1[0][2], pg_r1[1][2]);
+
+    // PGwire q3: now() - max(start_ns) -> positive integer lag.
+    let pg_r3 = pg_simple_query(
+        &pg_addr,
+        "SELECT now() - max(start_ns) AS lag FROM spans",
+    )
+    .expect("PGwire q3");
+    assert_eq!(pg_r3.len(), 1, "PGwire q3 expected 1 row: {pg_r3:?}");
+    let pg_lag: i64 = pg_r3[0][0]
+        .as_deref()
+        .expect("PGwire q3 lag must not be NULL")
+        .parse()
+        .expect("PGwire q3 lag must be i64");
+    assert!(pg_lag > 0, "PGwire q3 lag must be positive, got {pg_lag}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
