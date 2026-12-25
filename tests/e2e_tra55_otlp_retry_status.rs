@@ -424,7 +424,7 @@ fn tra55_coordinator_failing_shard_500_maps_to_retryable_503_and_dual_write_only
                 if head.starts_with("GET /health") {
                     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
                 } else if head.starts_with("GET /api/v1/internal/shard/rebalance_inventory") {
-                    let inv = r#"{"auth_required":false,"geo_policies":{},"oidc_configured":false,"oidc_fingerprint":null,"policies":{},"roles":{}}"#;
+                    let inv = r#"{"auth_required":false,"geo_enforced":false,"geo_policies":{},"oidc_configured":false,"oidc_fingerprint":null,"policies":{},"roles":{}}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{inv}",
                         inv.len()

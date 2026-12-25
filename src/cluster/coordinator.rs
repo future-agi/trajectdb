@@ -2115,6 +2115,19 @@ impl CoordinatorState {
             .is_some_and(|g| g.as_ref().is_some_and(|m| m.phase.is_in_flight()))
     }
 
+    fn has_pre_cutover_migration_in_flight(&self) -> bool {
+        self.active_migration.read().ok().is_some_and(|g| {
+            g.as_ref().is_some_and(|m| {
+                matches!(
+                    m.phase,
+                    RebalancePhase::Preparing
+                        | RebalancePhase::Backfilling
+                        | RebalancePhase::Verifying
+                )
+            })
+        })
+    }
+
     fn check_coord_admin_auth(&self, req: &HttpRequest) -> bool {
         self.check_coord_admin_auth_with(req, self.oidc_active())
     }
@@ -7863,7 +7876,7 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                 Ok(s) => s,
                 Err(e) => return HttpResponse::error_json(500, &e),
             };
-            if dual_write_target.is_some() || state.has_active_migration_in_flight() {
+            if dual_write_target.is_some() || state.has_pre_cutover_migration_in_flight() {
                 let err = DbError::unavailable(
                     "rebalance_in_progress",
                     5_000,
@@ -42228,6 +42241,7 @@ fn handle_cluster_rebalance(
             &norm_eps,
             new_shard_id,
             &internal_hdrs,
+            0,
         ) {
             eprintln!("[trajectdb-coord] rebalance preflight refused: {}", err.detail);
             return HttpResponse::error_json(err.status, &err.detail);
@@ -42434,6 +42448,7 @@ fn handle_cluster_rebalance(
         &norm_eps,
         new_shard_id,
         &internal_hdrs,
+        0,
     ) {
         return abort_migration_with_status(err.neutral, err.detail, err.status);
     }
@@ -42511,14 +42526,16 @@ fn handle_cluster_rebalance(
         }
     }
 
-    // Post-flush access inventory check before cutover so any policy or role broadcast that failed
-    // on the target shard during backfill aborts cleanly before the ring swap.
+    // Post-flush access inventory check before cutover: retry transient differences or 5xx up to
+    // 3 times so a concurrent CREATE ROLE/POLICY broadcast or busy shard does not discard a
+    // completed backfill; 401/403/404 still refuse immediately.
     if let Err(err) = rebalance_gate::check_rebalance_inventory_for_cluster(
         state,
         &source_shards,
         &norm_eps,
         new_shard_id,
         &internal_hdrs,
+        3,
     ) {
         return abort_migration_with_status(err.neutral, err.detail, err.status);
     }

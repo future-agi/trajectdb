@@ -407,7 +407,11 @@ impl AutomaticSplit {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| split.tick(&state)));
                     match outcome {
                         Ok(Ok(Some(report))) => {
-                            consecutive_failures = 0;
+                            if matches!(report.phase, RebalancePhase::Aborted(_)) {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                            } else {
+                                consecutive_failures = 0;
+                            }
                             eprintln!(
                                 "[trajectdb-coord] automatic split {} {}",
                                 report.migration_id,
@@ -426,7 +430,13 @@ impl AutomaticSplit {
                             eprintln!("[trajectdb-coord] automatic split worker panicked");
                         }
                     }
-                    let wait = automatic_split_backoff(interval, consecutive_failures);
+                    // Never back off while an in-flight split has paused cluster traffic.
+                    let wait = if split.controller.in_flight_record().is_some() {
+                        consecutive_failures = 0;
+                        interval
+                    } else {
+                        automatic_split_backoff(interval, consecutive_failures)
+                    };
                     thread::park_timeout(wait);
                 }
             })?;

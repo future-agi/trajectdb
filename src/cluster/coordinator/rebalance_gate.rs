@@ -1,16 +1,78 @@
 //! Pre-cutover access inventory verification for manual and automatic shard rebalances.
 //!
 //! Compares authentication mode, effective OIDC settings, roles, row-level security policies,
-//! and geo-residency policies between every source shard and every target endpoint so a ring swap
-//! never runs with missing or mismatched access rules.
+//! geo-residency policies, and `--region-id` geo enforcement between every source shard and every
+//! target endpoint so a ring swap never runs with missing or mismatched access rules.
 use super::*;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RoleFingerprint {
+    pub(super) flags: String,
+    pub(super) tables: String,
+    pub(super) writes: String,
+    pub(super) key: String,
+}
+
+impl RoleFingerprint {
+    fn from_json(v: &JsonValue) -> Option<Self> {
+        if let Some(obj) = v.as_object() {
+            Some(Self {
+                flags: obj
+                    .get("flags")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                tables: obj
+                    .get("tables")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                writes: obj
+                    .get("writes")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                key: obj
+                    .get("key")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            })
+        } else {
+            v.as_str().map(|s| Self {
+                flags: s.to_string(),
+                tables: String::new(),
+                writes: String::new(),
+                key: String::new(),
+            })
+        }
+    }
+
+    fn diff_parts(&self, other: &Self) -> Vec<&'static str> {
+        let mut parts = Vec::new();
+        if self.flags != other.flags {
+            parts.push("flags");
+        }
+        if self.tables != other.tables {
+            parts.push("tables");
+        }
+        if self.writes != other.writes {
+            parts.push("writes");
+        }
+        if self.key != other.key {
+            parts.push("key");
+        }
+        parts
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct RebalanceInventory {
     pub(super) auth_required: bool,
     pub(super) oidc_configured: bool,
     pub(super) oidc_fingerprint: Option<String>,
-    pub(super) roles: BTreeMap<String, String>,
+    pub(super) geo_enforced: bool,
+    pub(super) roles: BTreeMap<String, RoleFingerprint>,
     pub(super) policies: BTreeMap<String, String>,
     pub(super) geo_policies: BTreeMap<String, String>,
 }
@@ -34,6 +96,17 @@ impl RebalanceInventory {
                 })
                 .unwrap_or_default()
         };
+        let roles = root
+            .get("roles")
+            .and_then(JsonValue::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, val)| {
+                        RoleFingerprint::from_json(val).map(|fp| (k.to_ascii_lowercase(), fp))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let oidc_fingerprint = root
             .get("oidc_fingerprint")
             .and_then(JsonValue::as_str)
@@ -50,7 +123,11 @@ impl RebalanceInventory {
                 .unwrap_or(false),
             oidc_configured,
             oidc_fingerprint,
-            roles: str_map("roles"),
+            geo_enforced: root
+                .get("geo_enforced")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            roles,
             policies: str_map("policies"),
             geo_policies: str_map("geo_policies"),
         })
@@ -70,18 +147,34 @@ pub(super) struct InventoryCheckError {
     /// Neutral summary stored in `RebalancePhase::Aborted` so non-admin status readers never see
     /// policy, role, or tenant names.
     pub(super) neutral: String,
+    /// True when a shard returned HTTP 404 (requires upgrade, never retried).
+    pub(super) upgrade_required: bool,
+}
+
+impl InventoryCheckError {
+    fn is_transient_retryable(&self) -> bool {
+        if self.upgrade_required || self.status == 401 || self.status == 403 {
+            return false;
+        }
+        self.status == 409 || (500..=599).contains(&self.status)
+    }
 }
 
 fn evaluate_inventory_refusal(
     sources: &[(u32, RebalanceInventory)],
     targets: &[(String, RebalanceInventory)],
+    new_shard_id: u32,
 ) -> Vec<String> {
     let mut reasons: Vec<String> = Vec::new();
     if sources.is_empty() || targets.is_empty() {
         return reasons;
     }
 
-    // 1. Access configuration parity (auth_required, OIDC enabled & effective settings fingerprint).
+    let any_geo_policies = sources.iter().any(|(_, s)| !s.geo_policies.is_empty())
+        || targets.iter().any(|(_, t)| !t.geo_policies.is_empty());
+
+    // 1. Access configuration parity (auth_required, OIDC settings fingerprint, and --region-id
+    //    geo-residency enforcement when any geo policy exists).
     if let Some((first_sid, first_src)) = sources.first() {
         for (other_sid, other_src) in sources.iter().skip(1) {
             if first_src.auth_required != other_src.auth_required {
@@ -97,50 +190,89 @@ fn evaluate_inventory_refusal(
                     "source shard {other_sid} OIDC settings differ from source shard {first_sid}"
                 ));
             }
+            if any_geo_policies && first_src.geo_enforced != other_src.geo_enforced {
+                reasons.push(format!(
+                    "source shard {other_sid} geo-residency enforcement (--region-id set: {}) differs from source shard {first_sid} ({})",
+                    other_src.geo_enforced, first_src.geo_enforced
+                ));
+            }
         }
     }
     for (src_sid, src) in sources {
         for (t_ep, tgt) in targets {
             if src.auth_required != tgt.auth_required {
                 reasons.push(format!(
-                    "target {t_ep} auth_required ({}) differs from source shard {src_sid} ({})",
+                    "target shard {new_shard_id} ({t_ep}) auth_required ({}) differs from source shard {src_sid} ({})",
                     tgt.auth_required, src.auth_required
                 ));
             }
             if src.oidc_configured != tgt.oidc_configured {
                 reasons.push(format!(
-                    "target {t_ep} oidc_configured ({}) differs from source shard {src_sid} ({})",
+                    "target shard {new_shard_id} ({t_ep}) oidc_configured ({}) differs from source shard {src_sid} ({})",
                     tgt.oidc_configured, src.oidc_configured
                 ));
             } else if src.oidc_fingerprint != tgt.oidc_fingerprint {
                 reasons.push(format!(
-                    "target {t_ep} OIDC settings differ from source shard {src_sid}"
+                    "target shard {new_shard_id} ({t_ep}) OIDC settings differ from source shard {src_sid}"
+                ));
+            }
+            if any_geo_policies && src.geo_enforced != tgt.geo_enforced {
+                reasons.push(format!(
+                    "target shard {new_shard_id} ({t_ep}) geo-residency enforcement (--region-id set: {}) differs from source shard {src_sid} ({})",
+                    tgt.geo_enforced, src.geo_enforced
                 ));
             }
         }
     }
 
-    // 2. Roles parity (missing, different, source divergence, or extra role on target).
-    let mut source_roles: BTreeMap<&str, (BTreeSet<&str>, usize)> = BTreeMap::new();
+    // 2. Roles parity (missing shard named, differing parts named: flags/tables/writes/key,
+    //    source divergence, or extra role on target).
+    let mut role_names: BTreeSet<&str> = BTreeSet::new();
     for (_, src) in sources {
-        for (name, fp) in &src.roles {
-            let entry = source_roles.entry(name.as_str()).or_default();
-            entry.0.insert(fp.as_str());
-            entry.1 += 1;
+        for name in src.roles.keys() {
+            role_names.insert(name.as_str());
         }
     }
-    for (role_name, (src_fps, src_count)) in &source_roles {
-        if src_fps.len() != 1 || *src_count != sources.len() {
-            reasons.push(format!(
-                "source shards disagree on role {role_name} definition"
-            ));
+    for role_name in &role_names {
+        let Some((ref_sid, ref_fp)) = sources
+            .iter()
+            .find_map(|(sid, s)| s.roles.get(*role_name).map(|fp| (*sid, fp)))
+        else {
+            continue;
+        };
+        let mut sources_agree = true;
+        for (sid, src) in sources {
+            match src.roles.get(*role_name) {
+                None => {
+                    sources_agree = false;
+                    reasons.push(format!(
+                        "source shard {sid} is missing role '{role_name}' (present on source shard {ref_sid})"
+                    ));
+                }
+                Some(fp) if fp != ref_fp => {
+                    sources_agree = false;
+                    let parts = ref_fp.diff_parts(fp).join(", ");
+                    reasons.push(format!(
+                        "source shard {sid} role '{role_name}' differs from source shard {ref_sid} ({parts})"
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         for (t_ep, tgt) in targets {
             match tgt.roles.get(*role_name) {
-                None => reasons.push(format!("target {t_ep} is missing role {role_name}")),
-                Some(tfp) if !(src_fps.len() == 1 && src_fps.contains(tfp.as_str())) => {
+                None => reasons.push(format!(
+                    "target shard {new_shard_id} ({t_ep}) is missing role '{role_name}'"
+                )),
+                Some(tfp) if tfp != ref_fp => {
+                    let parts = ref_fp.diff_parts(tfp).join(", ");
                     reasons.push(format!(
-                        "target {t_ep} role {role_name} definition differs from source shards"
+                        "target shard {new_shard_id} ({t_ep}) role '{role_name}' differs from source shard {ref_sid} ({parts})"
+                    ));
+                }
+                Some(_) if !sources_agree => {
+                    reasons.push(format!(
+                        "target shard {new_shard_id} ({t_ep}) role '{role_name}' cannot match diverging source shards"
                     ));
                 }
                 Some(_) => {}
@@ -149,85 +281,123 @@ fn evaluate_inventory_refusal(
     }
     for (t_ep, tgt) in targets {
         for role_name in tgt.roles.keys() {
-            if !source_roles.contains_key(role_name.as_str()) {
+            if !role_names.contains(role_name.as_str()) {
                 reasons.push(format!(
-                    "target {t_ep} defines extra role {role_name} absent from source shards"
+                    "target shard {new_shard_id} ({t_ep}) defines extra role '{role_name}' absent from source shards"
                 ));
             }
         }
     }
 
-    // 3. RLS policy parity (missing, different, source divergence, or extra policy on target).
-    let mut source_policies: BTreeMap<&str, (BTreeSet<&str>, usize)> = BTreeMap::new();
+    // 3. RLS policy parity (missing shard named, differing definition, source divergence, or extra).
+    let mut pol_names: BTreeSet<&str> = BTreeSet::new();
     for (_, src) in sources {
-        for (name, fp) in &src.policies {
-            let entry = source_policies.entry(name.as_str()).or_default();
-            entry.0.insert(fp.as_str());
-            entry.1 += 1;
+        for name in src.policies.keys() {
+            pol_names.insert(name.as_str());
         }
     }
-    for (pol_name, (src_fps, src_count)) in &source_policies {
-        if src_fps.len() != 1 || *src_count != sources.len() {
-            reasons.push(format!(
-                "source shards disagree on policy {pol_name} definition"
-            ));
+    for pol_name in &pol_names {
+        let Some((ref_sid, ref_fp)) = sources
+            .iter()
+            .find_map(|(sid, s)| s.policies.get(*pol_name).map(|fp| (*sid, fp)))
+        else {
+            continue;
+        };
+        let mut sources_agree = true;
+        for (sid, src) in sources {
+            match src.policies.get(*pol_name) {
+                None => {
+                    sources_agree = false;
+                    reasons.push(format!(
+                        "source shard {sid} is missing policy '{pol_name}' (present on source shard {ref_sid})"
+                    ));
+                }
+                Some(fp) if fp != ref_fp => {
+                    sources_agree = false;
+                    reasons.push(format!(
+                        "source shard {sid} policy '{pol_name}' definition differs from source shard {ref_sid}"
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         for (t_ep, tgt) in targets {
             match tgt.policies.get(*pol_name) {
-                None => reasons.push(format!("target {t_ep} is missing policy {pol_name}")),
-                Some(tfp) if !(src_fps.len() == 1 && src_fps.contains(tfp.as_str())) => {
-                    reasons.push(format!(
-                        "target {t_ep} policy {pol_name} definition differs from source shards"
-                    ));
-                }
+                None => reasons.push(format!(
+                    "target shard {new_shard_id} ({t_ep}) is missing policy '{pol_name}'"
+                )),
+                Some(tfp) if tfp != ref_fp => reasons.push(format!(
+                    "target shard {new_shard_id} ({t_ep}) policy '{pol_name}' definition differs from source shard {ref_sid}"
+                )),
+                Some(_) if !sources_agree => reasons.push(format!(
+                    "target shard {new_shard_id} ({t_ep}) policy '{pol_name}' cannot match diverging source shards"
+                )),
                 Some(_) => {}
             }
         }
     }
     for (t_ep, tgt) in targets {
         for pol_name in tgt.policies.keys() {
-            if !source_policies.contains_key(pol_name.as_str()) {
+            if !pol_names.contains(pol_name.as_str()) {
                 reasons.push(format!(
-                    "target {t_ep} defines extra policy {pol_name} absent from source shards"
+                    "target shard {new_shard_id} ({t_ep}) defines extra policy '{pol_name}' absent from source shards"
                 ));
             }
         }
     }
 
-    // 4. Geo-residency policy parity (missing, different, source divergence, or extra on target).
-    let mut source_geo: BTreeMap<&str, (BTreeSet<&str>, usize)> = BTreeMap::new();
+    // 4. Geo-residency policy parity (missing shard named, differing definition, source divergence, or extra).
+    let mut geo_tenants: BTreeSet<&str> = BTreeSet::new();
     for (_, src) in sources {
-        for (tenant, fp) in &src.geo_policies {
-            let entry = source_geo.entry(tenant.as_str()).or_default();
-            entry.0.insert(fp.as_str());
-            entry.1 += 1;
+        for tenant in src.geo_policies.keys() {
+            geo_tenants.insert(tenant.as_str());
         }
     }
-    for (tenant, (src_fps, src_count)) in &source_geo {
-        if src_fps.len() != 1 || *src_count != sources.len() {
-            reasons.push(format!(
-                "source shards disagree on geo-residency policy for {tenant}"
-            ));
+    for tenant in &geo_tenants {
+        let Some((ref_sid, ref_fp)) = sources
+            .iter()
+            .find_map(|(sid, s)| s.geo_policies.get(*tenant).map(|fp| (*sid, fp)))
+        else {
+            continue;
+        };
+        let mut sources_agree = true;
+        for (sid, src) in sources {
+            match src.geo_policies.get(*tenant) {
+                None => {
+                    sources_agree = false;
+                    reasons.push(format!(
+                        "source shard {sid} is missing geo-residency policy for '{tenant}' (present on source shard {ref_sid})"
+                    ));
+                }
+                Some(fp) if fp != ref_fp => {
+                    sources_agree = false;
+                    reasons.push(format!(
+                        "source shard {sid} geo-residency policy for '{tenant}' differs from source shard {ref_sid}"
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         for (t_ep, tgt) in targets {
             match tgt.geo_policies.get(*tenant) {
                 None => reasons.push(format!(
-                    "target {t_ep} is missing geo-residency policy for {tenant}"
+                    "target shard {new_shard_id} ({t_ep}) is missing geo-residency policy for '{tenant}'"
                 )),
-                Some(tfp) if !(src_fps.len() == 1 && src_fps.contains(tfp.as_str())) => {
-                    reasons.push(format!(
-                        "target {t_ep} geo-residency policy for {tenant} differs from source shards"
-                    ));
-                }
+                Some(tfp) if tfp != ref_fp => reasons.push(format!(
+                    "target shard {new_shard_id} ({t_ep}) geo-residency policy for '{tenant}' differs from source shard {ref_sid}"
+                )),
+                Some(_) if !sources_agree => reasons.push(format!(
+                    "target shard {new_shard_id} ({t_ep}) geo-residency policy for '{tenant}' cannot match diverging source shards"
+                )),
                 Some(_) => {}
             }
         }
     }
     for (t_ep, tgt) in targets {
         for tenant in tgt.geo_policies.keys() {
-            if !source_geo.contains_key(tenant.as_str()) {
+            if !geo_tenants.contains(tenant.as_str()) {
                 reasons.push(format!(
-                    "target {t_ep} defines extra geo-residency policy for {tenant} absent from source shards"
+                    "target shard {new_shard_id} ({t_ep}) defines extra geo-residency policy for '{tenant}' absent from source shards"
                 ));
             }
         }
@@ -241,7 +411,7 @@ pub(super) fn rebalance_inventory_refusal(
     sources: &[(u32, RebalanceInventory)],
     targets: &[(String, RebalanceInventory)],
 ) -> Option<String> {
-    let reasons = evaluate_inventory_refusal(sources, targets);
+    let reasons = evaluate_inventory_refusal(sources, targets, 3);
     if reasons.is_empty() {
         None
     } else {
@@ -252,11 +422,8 @@ pub(super) fn rebalance_inventory_refusal(
     }
 }
 
-/// Fetch access inventories from all source shards and every target endpoint.
-/// If any shard returns HTTP 404 on `/api/v1/internal/shard/rebalance_inventory`, refuse
-/// immediately with HTTP 409 `"upgrade shard N first"` rather than falling back to partial checks.
-pub(super) fn fetch_and_check_rebalance_inventory<F>(
-    mut fetch: F,
+fn fetch_and_check_rebalance_inventory_once<F>(
+    fetch: &mut F,
     sources: &[(u32, Vec<String>)],
     target_endpoints: &[String],
     ctx: &RebalanceCheckContext,
@@ -274,16 +441,19 @@ where
                     status: 502,
                     detail: format!("source shard {sid} inventory invalid UTF-8: {e}"),
                     neutral: "inventory check failed".into(),
+                    upgrade_required: false,
                 })?;
                 let v = json::parse(txt).map_err(|e| InventoryCheckError {
                     status: 502,
                     detail: format!("source shard {sid} inventory invalid JSON: {e}"),
                     neutral: "inventory check failed".into(),
+                    upgrade_required: false,
                 })?;
                 let inv = RebalanceInventory::from_json(&v).map_err(|e| InventoryCheckError {
                     status: 502,
                     detail: format!("source shard {sid} inventory parse error: {e}"),
                     neutral: "inventory check failed".into(),
+                    upgrade_required: false,
                 })?;
                 source_invs.push((*sid, inv));
             }
@@ -294,6 +464,7 @@ where
                         "upgrade shard {sid} first (shard {sid} does not support {PATH})"
                     ),
                     neutral: "inventory check refused: shard upgrade required".into(),
+                    upgrade_required: true,
                 });
             }
             Ok((code @ (401 | 403), b)) => {
@@ -304,6 +475,7 @@ where
                         String::from_utf8_lossy(&b)
                     ),
                     neutral: "inventory check failed: unauthorized".into(),
+                    upgrade_required: false,
                 });
             }
             Ok((code, b)) => {
@@ -314,6 +486,7 @@ where
                         String::from_utf8_lossy(&b)
                     ),
                     neutral: "inventory check failed".into(),
+                    upgrade_required: false,
                 });
             }
             Err(e) => {
@@ -321,6 +494,7 @@ where
                     status: 502,
                     detail: format!("source shard {sid} rebalance inventory unreachable: {e}"),
                     neutral: "inventory check failed".into(),
+                    upgrade_required: false,
                 });
             }
         }
@@ -336,16 +510,19 @@ where
                     status: 502,
                     detail: format!("target {ep} inventory invalid UTF-8: {e}"),
                     neutral: "inventory check failed".into(),
+                    upgrade_required: false,
                 })?;
                 let v = json::parse(txt).map_err(|e| InventoryCheckError {
                     status: 502,
                     detail: format!("target {ep} inventory invalid JSON: {e}"),
                     neutral: "inventory check failed".into(),
+                    upgrade_required: false,
                 })?;
                 let inv = RebalanceInventory::from_json(&v).map_err(|e| InventoryCheckError {
                     status: 502,
                     detail: format!("target {ep} inventory parse error: {e}"),
                     neutral: "inventory check failed".into(),
+                    upgrade_required: false,
                 })?;
                 target_invs.push((ep.clone(), inv));
             }
@@ -357,6 +534,7 @@ where
                         ctx.new_shard_id
                     ),
                     neutral: "inventory check refused: shard upgrade required".into(),
+                    upgrade_required: true,
                 });
             }
             Ok((code @ (401 | 403), b)) => {
@@ -367,6 +545,7 @@ where
                         String::from_utf8_lossy(&b)
                     ),
                     neutral: "inventory check failed: unauthorized".into(),
+                    upgrade_required: false,
                 });
             }
             Ok((code, b)) => {
@@ -377,6 +556,7 @@ where
                         String::from_utf8_lossy(&b)
                     ),
                     neutral: "inventory check failed".into(),
+                    upgrade_required: false,
                 });
             }
             Err(e) => {
@@ -384,12 +564,13 @@ where
                     status: 502,
                     detail: format!("target {ep} rebalance inventory unreachable: {e}"),
                     neutral: "inventory check failed".into(),
+                    upgrade_required: false,
                 });
             }
         }
     }
 
-    let reasons = evaluate_inventory_refusal(&source_invs, &target_invs);
+    let reasons = evaluate_inventory_refusal(&source_invs, &target_invs, ctx.new_shard_id);
     if reasons.is_empty() {
         return Ok(());
     }
@@ -411,7 +592,59 @@ where
         status: 409,
         detail,
         neutral,
+        upgrade_required: false,
     })
+}
+
+/// Fetch access inventories from all source shards and every target endpoint, optionally retrying
+/// transient differences or 5xx responses up to `max_retries` times (never retrying 401, 403, or
+/// 404 upgrade refusals).
+pub(super) fn fetch_and_check_rebalance_inventory_with_retries<F>(
+    mut fetch: F,
+    sources: &[(u32, Vec<String>)],
+    target_endpoints: &[String],
+    ctx: &RebalanceCheckContext,
+    max_retries: u8,
+    retry_pause: Duration,
+) -> std::result::Result<(), InventoryCheckError>
+where
+    F: FnMut(&[String], &str, &str, &[u8]) -> Result<(u16, Vec<u8>)>,
+{
+    let mut attempt = 0u8;
+    loop {
+        match fetch_and_check_rebalance_inventory_once(&mut fetch, sources, target_endpoints, ctx) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if attempt < max_retries && err.is_transient_retryable() {
+                    attempt += 1;
+                    if !retry_pause.is_zero() {
+                        thread::sleep(retry_pause);
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+pub(super) fn fetch_and_check_rebalance_inventory<F>(
+    fetch: F,
+    sources: &[(u32, Vec<String>)],
+    target_endpoints: &[String],
+    ctx: &RebalanceCheckContext,
+) -> std::result::Result<(), InventoryCheckError>
+where
+    F: FnMut(&[String], &str, &str, &[u8]) -> Result<(u16, Vec<u8>)>,
+{
+    fetch_and_check_rebalance_inventory_with_retries(
+        fetch,
+        sources,
+        target_endpoints,
+        ctx,
+        0,
+        Duration::ZERO,
+    )
 }
 
 pub(super) fn check_rebalance_inventory_for_cluster(
@@ -420,6 +653,7 @@ pub(super) fn check_rebalance_inventory_for_cluster(
     target_endpoints: &[String],
     new_shard_id: u32,
     internal_hdrs: &[(String, String)],
+    max_retries: u8,
 ) -> std::result::Result<(), InventoryCheckError> {
     let leader_sources: Vec<(u32, Vec<String>)> = sources
         .iter()
@@ -429,7 +663,7 @@ pub(super) fn check_rebalance_inventory_for_cluster(
         new_shard_id,
         is_multi_raft: state.multi_raft_router.is_some(),
     };
-    fetch_and_check_rebalance_inventory(
+    fetch_and_check_rebalance_inventory_with_retries(
         |eps, method, path, body| {
             send_with_safe_failover(
                 state,
@@ -445,12 +679,15 @@ pub(super) fn check_rebalance_inventory_for_cluster(
         &leader_sources,
         target_endpoints,
         &ctx,
+        max_retries,
+        Duration::from_millis(100),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId, ResidencyMode};
     use crate::engine::{DbConfig, TrajectDb};
     use crate::model::ids::now_unix_nanos;
     use crate::security::{RlsPolicy, RoleDef};
@@ -467,8 +704,17 @@ mod tests {
         dir
     }
 
+    fn rfp(flags: &str, tables: &str, writes: &str, key: &str) -> RoleFingerprint {
+        RoleFingerprint {
+            flags: flags.into(),
+            tables: tables.into(),
+            writes: writes.into(),
+            key: key.into(),
+        }
+    }
+
     #[test]
-    fn rebalance_inventory_ignores_created_ns_and_non_right_role_flags() {
+    fn rebalance_inventory_ignores_created_ns_non_right_flags_and_superuser_tables() {
         let dir_src = temp_db_dir("created_ns_src");
         let dir_dst = temp_db_dir("created_ns_dst");
 
@@ -484,6 +730,17 @@ mod tests {
                 created_ns: 1_000,
             })
             .expect("create src role");
+        db_src
+            .create_role_cli_managed_or_replace(RoleDef {
+                role_name: "ops_su".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some("secret-su".into()),
+                created_ns: 1_000,
+            })
+            .expect("create src su");
         db_src
             .create_policy(RlsPolicy {
                 policy_name: "p_acme".into(),
@@ -509,6 +766,19 @@ mod tests {
                 created_ns: 9_999_999_999,
             })
             .expect("create dst role");
+        // Superuser on dst has different allowed_tables, yet must match because superusers compare
+        // only name, flags, and key.
+        db_dst
+            .create_role_cli_managed_or_replace(RoleDef {
+                role_name: "ops_su".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["spans".to_string()]),
+                api_key: Some("secret-su".into()),
+                created_ns: 9_999_999_999,
+            })
+            .expect("create dst su");
         db_dst
             .create_policy(RlsPolicy {
                 policy_name: "p_acme".into(),
@@ -609,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn rebalance_inventory_refuses_extra_role_extra_policy_oidc_diff_and_source_divergence() {
+    fn rebalance_inventory_refuses_extra_role_extra_policy_oidc_diff_and_role_parts() {
         let mut src0 = RebalanceInventory::default();
         let mut src1 = RebalanceInventory::default();
         let mut dst = RebalanceInventory::default();
@@ -622,17 +892,21 @@ mod tests {
         dst.oidc_fingerprint = Some("oidc_fp_b".into());
 
         // Target-only role and target-only policy
-        dst.roles.insert("revoked_key_role".into(), "fp_rev".into());
+        dst.roles
+            .insert("revoked_key_role".into(), rfp("f", "t", "w", "k"));
         dst.policies
             .insert("extra_target_policy".into(), "fp1".into());
 
-        // Source-vs-source divergence on role, policy, geo policy while target matches shard 0
-        src0.roles.insert("r_app".into(), "fp_r0".into());
-        src1.roles.insert("r_app".into(), "fp_r1".into());
-        dst.roles.insert("r_app".into(), "fp_r0".into());
+        // Role differing in writes across source shards and in key on target
+        src0.roles
+            .insert("r_app".into(), rfp("f0", "t0", "w0", "k0"));
+        src1.roles
+            .insert("r_app".into(), rfp("f0", "t0", "w1", "k0"));
+        dst.roles
+            .insert("r_app".into(), rfp("f0", "t0", "w0", "k_diff"));
 
+        // Policy missing on source shard 1
         src0.policies.insert("p_tenant".into(), "fp_p0".into());
-        src1.policies.insert("p_tenant".into(), "fp_p1".into());
         dst.policies.insert("p_tenant".into(), "fp_p0".into());
 
         src0.geo_policies.insert("acme".into(), "fp_g0".into());
@@ -645,11 +919,88 @@ mod tests {
         )
         .expect("must refuse");
         assert!(msg.contains("OIDC settings differ"), "{msg}");
-        assert!(msg.contains("extra role revoked_key_role"), "{msg}");
-        assert!(msg.contains("extra policy extra_target_policy"), "{msg}");
-        assert!(msg.contains("r_app"), "{msg}");
-        assert!(msg.contains("p_tenant"), "{msg}");
+        assert!(msg.contains("extra role 'revoked_key_role'"), "{msg}");
+        assert!(msg.contains("extra policy 'extra_target_policy'"), "{msg}");
+        assert!(
+            msg.contains("source shard 1 role 'r_app' differs from source shard 0 (writes)"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("target shard 3 (http://dst) role 'r_app' differs from source shard 0 (key)"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("source shard 1 is missing policy 'p_tenant'"),
+            "{msg}"
+        );
         assert!(msg.contains("acme"), "{msg}");
+    }
+
+    #[test]
+    fn rebalance_inventory_refuses_geo_enforced_mismatch_when_geo_policy_exists() {
+        let dir_src = temp_db_dir("geo_enf_src");
+        let dir_dst = temp_db_dir("geo_enf_dst");
+
+        let cfg_src = DbConfig::new(&dir_src).with_region_id("eu-west-1");
+        let db_src = TrajectDb::open(cfg_src).expect("open src with region_id");
+        let db_dst = TrajectDb::open(DbConfig::new(&dir_dst)).expect("open dst without region_id");
+
+        // Without any geo policies, differing --region-id alone must NOT refuse.
+        let inv_src_empty = RebalanceInventory::from_json(
+            &db_src.rebalance_inventory().expect("src inv empty"),
+        )
+        .unwrap();
+        let inv_dst_empty = RebalanceInventory::from_json(
+            &db_dst.rebalance_inventory().expect("dst inv empty"),
+        )
+        .unwrap();
+        assert!(inv_src_empty.geo_enforced);
+        assert!(!inv_dst_empty.geo_enforced);
+        assert_eq!(
+            rebalance_inventory_refusal(
+                &[(0, inv_src_empty)],
+                &[("http://dst".into(), inv_dst_empty)]
+            ),
+            None
+        );
+
+        // Once a geo policy exists on both shards, missing --region-id on dst MUST refuse with 409
+        // naming --region-id!
+        let eu = RegionId::new("eu-west-1").expect("valid region");
+        let gp = GeoResidencyPolicy {
+            tenant_id: "acme".into(),
+            mode: ResidencyMode::StrictPinned {
+                home_region: eu.clone(),
+                allowed_regions: vec![eu],
+            },
+            compliance_tags: vec!["gdpr".into()],
+            require_tls: true,
+            policy_version: 1,
+            created_ns: 1,
+            updated_ns: 1,
+        };
+        db_src.set_geo_residency_policy(gp.clone()).expect("src geo");
+        db_dst.set_geo_residency_policy(gp).expect("dst geo");
+
+        let inv_src = RebalanceInventory::from_json(
+            &db_src.rebalance_inventory().expect("src inv"),
+        )
+        .unwrap();
+        let inv_dst = RebalanceInventory::from_json(
+            &db_dst.rebalance_inventory().expect("dst inv"),
+        )
+        .unwrap();
+        let refusal = rebalance_inventory_refusal(
+            &[(0, inv_src)],
+            &[("http://dst".into(), inv_dst)],
+        )
+        .expect("geo enforcement mismatch with geo policy must refuse");
+        assert!(refusal.contains("--region-id"), "{refusal}");
+
+        drop(db_src);
+        drop(db_dst);
+        let _ = std::fs::remove_dir_all(&dir_src);
+        let _ = std::fs::remove_dir_all(&dir_dst);
     }
 
     #[test]
@@ -661,20 +1012,27 @@ mod tests {
         let sources = vec![(0u32, vec!["http://src0".to_string()])];
         let targets = vec!["http://dst3".to_string()];
 
-        // Source shard returns 404 -> refuse immediately with 409 "upgrade shard 0 first"
-        let err_src = fetch_and_check_rebalance_inventory(
-            |_eps, _method, _path, _body| Ok((404, br#"{"error":"route not found"}"#.to_vec())),
+        // Source shard returns 404 -> refuse immediately (zero retries) with 409 "upgrade shard 0 first"
+        let mut calls = 0u32;
+        let err_src = fetch_and_check_rebalance_inventory_with_retries(
+            |_eps, _method, _path, _body| {
+                calls += 1;
+                Ok((404, br#"{"error":"route not found"}"#.to_vec()))
+            },
             &sources,
             &targets,
             &ctx,
+            3,
+            Duration::ZERO,
         )
         .expect_err("legacy source shard must refuse");
         assert_eq!(err_src.status, 409);
+        assert_eq!(calls, 1, "404 upgrade refusal must never retry");
         assert!(err_src.detail.contains("upgrade shard 0 first"), "{}", err_src.detail);
         assert!(err_src.neutral.contains("upgrade required"), "{}", err_src.neutral);
 
         // Target shard returns 404 -> refuse immediately with 409 "upgrade shard 3 first"
-        let empty_inv = br#"{"auth_required":false,"oidc_configured":false,"oidc_fingerprint":null,"roles":{},"policies":{},"geo_policies":{}}"#.to_vec();
+        let empty_inv = br#"{"auth_required":false,"geo_enforced":false,"oidc_configured":false,"oidc_fingerprint":null,"policies":{},"roles":{},"geo_policies":{}}"#.to_vec();
         let err_tgt = fetch_and_check_rebalance_inventory(
             |eps, _method, _path, _body| {
                 if eps[0] == "http://src0" {
@@ -693,6 +1051,62 @@ mod tests {
     }
 
     #[test]
+    fn rebalance_inventory_post_flush_retries_transient_diff_and_5xx_not_auth() {
+        let ctx = RebalanceCheckContext {
+            new_shard_id: 3,
+            is_multi_raft: false,
+        };
+        let sources = vec![(0u32, vec!["http://src0".to_string()])];
+        let targets = vec!["http://dst3".to_string()];
+        let inv_with_role = br#"{"auth_required":true,"geo_enforced":false,"oidc_configured":false,"oidc_fingerprint":null,"roles":{"r1":{"flags":"f","tables":"t","writes":"w","key":"k"}},"policies":{},"geo_policies":{}}"#.to_vec();
+        let inv_without_role = br#"{"auth_required":true,"geo_enforced":false,"oidc_configured":false,"oidc_fingerprint":null,"roles":{},"policies":{},"geo_policies":{}}"#.to_vec();
+
+        // 1. Transient difference on attempt 0 and 503 on attempt 1, converged on attempt 2 -> Ok(())
+        let mut round = 0u32;
+        let res = fetch_and_check_rebalance_inventory_with_retries(
+            |eps, _method, _path, _body| {
+                if eps[0] == "http://src0" {
+                    round += 1;
+                    if round == 2 {
+                        return Ok((503, b"busy".to_vec()));
+                    }
+                    Ok((200, inv_with_role.clone()))
+                } else if round == 1 {
+                    Ok((200, inv_without_role.clone()))
+                } else {
+                    Ok((200, inv_with_role.clone()))
+                }
+            },
+            &sources,
+            &targets,
+            &ctx,
+            3,
+            Duration::ZERO,
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(round, 3);
+
+        // 2. 401 and 403 refuse immediately without retrying
+        for code in [401u16, 403u16] {
+            let mut hits = 0u32;
+            let err = fetch_and_check_rebalance_inventory_with_retries(
+                |_eps, _method, _path, _body| {
+                    hits += 1;
+                    Ok((code, b"denied".to_vec()))
+                },
+                &sources,
+                &targets,
+                &ctx,
+                3,
+                Duration::ZERO,
+            )
+            .expect_err("auth error must refuse");
+            assert_eq!(err.status, code);
+            assert_eq!(hits, 1, "HTTP {code} must not retry");
+        }
+    }
+
+    #[test]
     fn rebalance_inventory_neutral_summary_hides_names_and_includes_multiraft_hint() {
         let ctx = RebalanceCheckContext {
             new_shard_id: 1,
@@ -700,8 +1114,8 @@ mod tests {
         };
         let sources = vec![(0u32, vec!["http://src0".to_string()])];
         let targets = vec!["http://dst1".to_string()];
-        let src_inv = br#"{"auth_required":true,"oidc_configured":false,"oidc_fingerprint":null,"roles":{"secret_role":"fp1"},"policies":{"secret_policy":"fp2"},"geo_policies":{}}"#.to_vec();
-        let tgt_inv = br#"{"auth_required":true,"oidc_configured":false,"oidc_fingerprint":null,"roles":{"secret_role":"fp1"},"policies":{},"geo_policies":{}}"#.to_vec();
+        let src_inv = br#"{"auth_required":true,"geo_enforced":false,"oidc_configured":false,"oidc_fingerprint":null,"roles":{"secret_role":{"flags":"f","tables":"t","writes":"w","key":"k"}},"policies":{"secret_policy":"fp2"},"geo_policies":{}}"#.to_vec();
+        let tgt_inv = br#"{"auth_required":true,"geo_enforced":false,"oidc_configured":false,"oidc_fingerprint":null,"roles":{"secret_role":{"flags":"f","tables":"t","writes":"w","key":"k"}},"policies":{},"geo_policies":{}}"#.to_vec();
 
         let err = fetch_and_check_rebalance_inventory(
             |eps, _method, _path, _body| {
@@ -720,7 +1134,7 @@ mod tests {
         assert_eq!(err.neutral, "inventory check refused: 1 difference");
         assert!(!err.neutral.contains("secret_policy"));
         assert!(!err.neutral.contains("secret_role"));
-        assert!(err.detail.contains("policy secret_policy"), "{}", err.detail);
+        assert!(err.detail.contains("policy 'secret_policy'"), "{}", err.detail);
         assert!(
             err.detail.contains("temporary coordinator"),
             "Multi-Raft 409 must guide operator to temporary coordinator: {}",

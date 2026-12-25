@@ -2597,8 +2597,8 @@ fn rebalance_refuses_missing_policy() {
         "rebalance onto shard missing policy `p` must return 409, got {rc}: {rb}"
     );
     assert!(
-        rb.contains("policy p"),
-        "409 refusal must name missing policy p: {rb}"
+        rb.contains("policy 'p'"),
+        "409 refusal must name missing policy 'p': {rb}"
     );
 
     // Create the matching policy directly on shard 3, then retry rebalance -> 200.
@@ -2766,7 +2766,7 @@ fn failed_policy_broadcast_aborts() {
     proxy0.release_held_export.store(true, Ordering::Release);
     let (rc, rb) = rebal_handle.join().expect("rebal thread").expect("rebal http");
     assert_eq!(rc, 409, "rebalance must abort with 409 after failed target policy broadcast, got {rc}: {rb}");
-    assert!(rb.contains("policy p_mid"), "admin 409 refusal must name policy p_mid: {rb}");
+    assert!(rb.contains("policy 'p_mid'"), "admin 409 refusal must name policy 'p_mid': {rb}");
 
     // A non-admin read key reading GET /api/v1/cluster/rebalance/status must see only a neutral
     // difference count and must NEVER see the policy name or role name.
@@ -2954,7 +2954,7 @@ fn rebalance_multi_raft_shard_with_policy() {
     )
     .unwrap();
     assert_eq!(rc, 409, "Multi-Raft rebalance without policy `p` must return 409, got {rc}: {rb}");
-    assert!(rb.contains("policy p"), "409 refusal must name policy p: {rb}");
+    assert!(rb.contains("policy 'p'"), "409 refusal must name policy 'p': {rb}");
     assert!(
         rb.contains("temporary coordinator"),
         "Multi-Raft 409 refusal must explain temporary coordinator workflow: {rb}"
