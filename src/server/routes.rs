@@ -8317,15 +8317,15 @@ const SIMILAR_TO_ALLOW_PARTIAL_PARAM: &str = "similar_to_allow_partial";
 /// Response header that reports how many `SIMILAR_TO` candidates a partial result skipped.
 const PARTIAL_RESULT_HEADER: &str = "X-TrajectDB-Partial-Result";
 
-/// Run a query handler. When the request sets `similar_to_allow_partial=1`, a `SIMILAR_TO`
-/// candidate whose sketch input cannot be read is skipped instead of failing the query, and the
-/// response reports the skipped candidates as `X-TrajectDB-Partial-Result: skipped=<n>`.
 fn request_skips_query_cache(req: &HttpRequest) -> bool {
     req.headers
         .get("x-trajectdb-no-query-cache")
         .is_some_and(|v| matches!(v.trim(), "1" | "true"))
 }
 
+/// Run a query handler. When the request sets `similar_to_allow_partial=1`, a `SIMILAR_TO`
+/// candidate whose sketch input cannot be read is skipped instead of failing the query, and the
+/// response reports the skipped candidates as `X-TrajectDB-Partial-Result: skipped=<n>`.
 fn with_similar_to_partial_results(
     req: &HttpRequest,
     run: impl FnOnce() -> HttpResponse,

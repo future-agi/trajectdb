@@ -766,3 +766,162 @@ fn coord_transitive_agg_aliases_match_single_node_with_skewed_shards() {
     drop(gt_db);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn coord_group_keys_column_name_reuse_trace_id_and_deep_alias_chain_match_single_node() {
+    let base = temp_dir("3shard_rules_and_chain");
+    let gt_db = TrajectDb::open(DbConfig::new(base.join("single"))).unwrap();
+
+    let mut shard_dbs = Vec::new();
+    let mut shard_srvs = Vec::new();
+    let mut spec_parts = Vec::new();
+    for sid in 0..3u32 {
+        let db = TrajectDb::open(DbConfig::new(base.join(format!("s{sid}")))).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        spec_parts.push(format!("{sid}=http://{}", srv.addr));
+        shard_dbs.push(db);
+        shard_srvs.push(srv);
+    }
+    let spec = spec_parts.join(",");
+    let ring = parse_shard_spec(&spec).unwrap();
+    let coord = spawn_coordinator_with_config(ring.clone(), CoordinatorConfig::new("127.0.0.1:0"))
+        .unwrap();
+    let coord_addr = coord.addr.clone();
+
+    // Seed spans across all 3 shards:
+    // - Multiple fast spans (latency_ms = 201..203 <= 1000) whose cross-shard SUM exceeds 1000
+    //   so any post-merge re-evaluation of `CASE WHEN latency_ms > 1000` on `sum(latency_ms)`
+    //   would mislabel the 'fast' bucket as 'slow'!
+    // - Multiple slow spans (latency_ms = 1501..1503 > 1000).
+    // - Multiple distinct hours (base_ts + 0h / +1h / +2h) for `toStartOfHour(start_ns)`.
+    // - Multi-span traces on every shard with 15s..45s span ranges for `dateDiff('second', t0, t1)`.
+    let base_ts: u64 = 1_717_200_000_000_000_000; // exact hour boundary (2024-06-01 00:00:00 UTC)
+    let hour_ns: u64 = 3_600_000_000_000;
+    let sec_ns: u64 = 1_000_000_000;
+
+    let mut seed_counter = 1u128;
+    let mut span_num = 1u8;
+    for target_shard in 0..3u32 {
+        // Two traces per shard: one fast (3 spans, 201/202/203 ms, 20s apart) and one slow
+        // (2 spans, 1501/1502 ms, 35s apart).
+        let mut next_trace = || loop {
+            let cand = format!(
+                "{:032x}",
+                0x7f00_0000_0000_0000_0000_0000_0000_0000u128 + seed_counter
+            );
+            seed_counter += 1;
+            if ring.route(&canonical_shard_key(&cand)).unwrap().shard_id == target_shard {
+                return cand;
+            }
+        };
+
+        let fast_tid = next_trace();
+        for (i, dur_ms) in [201u64, 202, 203].iter().enumerate() {
+            let start_ns = base_ts + u64::from(target_shard) * hour_ns + (i as u64) * 10 * sec_ns;
+            let sp = seed_span(&fast_tid, span_num, "m1", start_ns, *dur_ms);
+            shard_dbs[target_shard as usize]
+                .ingest_spans(vec![sp.clone()])
+                .unwrap();
+            gt_db.ingest_spans(vec![sp]).unwrap();
+            span_num += 1;
+        }
+
+        let slow_tid = next_trace();
+        for (i, dur_ms) in [1501u64, 1502].iter().enumerate() {
+            let start_ns =
+                base_ts + u64::from(target_shard) * hour_ns + (100 + (i as u64) * 35) * sec_ns;
+            let sp = seed_span(&slow_tid, span_num, "m2", start_ns, *dur_ms);
+            shard_dbs[target_shard as usize]
+                .ingest_spans(vec![sp.clone()])
+                .unwrap();
+            gt_db.ingest_spans(vec![sp]).unwrap();
+            span_num += 1;
+        }
+    }
+
+    let assert_matches_gt = |sql: &str| {
+        let gt = gt_db
+            .query(sql)
+            .unwrap_or_else(|e| panic!("single-node failed for `{sql}`: {e}"));
+        let (st, body) = post_sql_json(&coord_addr, sql);
+        assert_eq!(st, 200, "coordinator HTTP {st} for `{sql}`: {body}");
+        let (_, rows) = parse_cols_and_rows(&body);
+        assert_eq!(
+            rows, gt.rows,
+            "coordinator mismatch vs single-node for `{sql}`"
+        );
+        rows
+    };
+
+    // 1. CASE key reusing column name `sum(latency_ms) AS latency_ms` — GROUP BY expr, alias, 1:
+    let r_case_expr = assert_matches_gt(
+        "SELECT CASE WHEN latency_ms > 1000 THEN 'slow' ELSE 'fast' END AS bucket,          sum(latency_ms) AS latency_ms FROM spans          GROUP BY CASE WHEN latency_ms > 1000 THEN 'slow' ELSE 'fast' END ORDER BY bucket",
+    );
+    assert_eq!(r_case_expr.len(), 2, "must keep both fast and slow buckets");
+    assert_eq!(r_case_expr[0][0], JsonValue::String("fast".into()));
+    assert!(
+        r_case_expr[0][1].as_f64().unwrap() > 1000.0,
+        "fast group sum must exceed 1000 to verify base-column evaluation: {r_case_expr:?}"
+    );
+    assert_eq!(r_case_expr[1][0], JsonValue::String("slow".into()));
+
+    assert_matches_gt(
+        "SELECT CASE WHEN latency_ms > 1000 THEN 'slow' ELSE 'fast' END AS bucket,          sum(latency_ms) AS latency_ms FROM spans GROUP BY bucket ORDER BY bucket",
+    );
+    assert_matches_gt(
+        "SELECT CASE WHEN latency_ms > 1000 THEN 'slow' ELSE 'fast' END AS bucket,          sum(latency_ms) AS latency_ms FROM spans GROUP BY 1 ORDER BY bucket",
+    );
+
+    // 2. `latency_ms % 10 AS d` beside `sum(latency_ms) AS latency_ms`:
+    let r_mod = assert_matches_gt(
+        "SELECT latency_ms % 10 AS d, sum(latency_ms) AS latency_ms          FROM spans GROUP BY d ORDER BY d",
+    );
+    assert_eq!(r_mod.len(), 3, "expected 3 modulo buckets (1, 2, 3): {r_mod:?}");
+    assert_matches_gt(
+        "SELECT latency_ms % 10 AS d, sum(latency_ms) AS latency_ms          FROM spans GROUP BY 1 ORDER BY d",
+    );
+
+    // 3. `toStartOfHour(start_ns) AS hour` beside `min(start_ns) AS start_ns`:
+    let r_hour = assert_matches_gt(
+        "SELECT toStartOfHour(start_ns) AS hour, min(start_ns) AS start_ns, count(*) AS n          FROM spans GROUP BY hour ORDER BY hour",
+    );
+    assert_eq!(r_hour.len(), 3, "expected 3 distinct hours: {r_hour:?}");
+
+    // 4. `GROUP BY trace_id` with `dateDiff('second', t0, t1)` — both WITH and WITHOUT LIMIT:
+    let r_tid_lim = assert_matches_gt(
+        "SELECT trace_id, min(start_ns) AS t0, max(end_ns) AS t1,          dateDiff('second', t0, t1) AS secs          FROM spans GROUP BY trace_id ORDER BY t0 DESC LIMIT 20",
+    );
+    assert_eq!(r_tid_lim.len(), 6, "expected 6 traces with LIMIT 20");
+    assert!(
+        r_tid_lim.iter().all(|r| r[3].as_i64().is_some_and(|s| s >= 20)),
+        "each multi-span trace must report >= 20s duration: {r_tid_lim:?}"
+    );
+
+    let r_tid_nolim = assert_matches_gt(
+        "SELECT trace_id, min(start_ns) AS t0, max(end_ns) AS t1,          dateDiff('second', t0, t1) AS secs          FROM spans GROUP BY trace_id ORDER BY t0 DESC",
+    );
+    assert_eq!(r_tid_nolim, r_tid_lim);
+
+    // 5. 25-step transitive aggregate-alias chain (must NOT hit depth limit or return NULL):
+    let mut chain_items = vec!["count(*) AS a0".to_string()];
+    for i in 1..=25 {
+        chain_items.push(format!("a{} + 1 AS a{i}", i - 1));
+    }
+    let q_deep = format!("SELECT {} FROM spans", chain_items.join(", "));
+    let r_deep = assert_matches_gt(&q_deep);
+    assert_eq!(r_deep.len(), 1);
+    assert_eq!(r_deep[0][0], JsonValue::Int(15));
+    assert_eq!(
+        r_deep[0][25],
+        JsonValue::Int(40),
+        "25-step alias chain must evaluate to 15 + 25 = 40 without hitting depth limit"
+    );
+
+    coord.stop();
+    for srv in shard_srvs {
+        srv.stop();
+    }
+    drop(shard_dbs);
+    drop(gt_db);
+    let _ = std::fs::remove_dir_all(&base);
+}

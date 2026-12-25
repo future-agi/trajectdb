@@ -29550,7 +29550,6 @@ impl TrajectDb {
         self.query_stateless_as_role_with_cache(sql, role, true)
     }
 
-    /// Stateless per-request variant of [`Self::query_as_role_with_cache`].
     /// Number of entries currently stored in this node's local query result cache.
     pub fn query_cache_entry_count(&self) -> usize {
         self.inner
@@ -29560,6 +29559,7 @@ impl TrajectDb {
             .unwrap_or(0)
     }
 
+    /// Stateless per-request variant of [`Self::query_as_role_with_cache`].
     pub fn query_stateless_as_role_with_cache(
         &self,
         sql: &str,
