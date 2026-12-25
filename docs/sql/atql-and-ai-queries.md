@@ -137,6 +137,8 @@ TrajectDB integrates **`.tidx` Unicode FST full-text search**, **BM25 inverted i
 | **`HYBRID SEARCH`** | `HYBRID SEARCH '<query>' [LIMIT N];` | BM25 + HNSW RRF (`k=60`) | Admin only. Lexical BM25 combined with a hash-sketch vector of the query text (no language model) returning `(trace_id, span_id, rrf_score, bm25_rank, vec_rank, preview)`. See the [search limits](../guides/vector-and-hybrid-search.md#limits). |
 | **`TRAJECTORY`** | `WHERE TRAJECTORY 'TOOL(bash, ERROR) >> TOOL(bash){>=3}'` | Structural sequence matcher | Matches multi-step agent execution patterns: `->` (immediate next step), `>>` (eventual follower), `{>=k}` / `{==k}` (repeat counts). |
 
+> **SELECT-only predicates.** `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY` are supported in `SELECT` queries only. Using them directly in `DELETE`, `UPDATE`, `ALTER TABLE ... DELETE WHERE / UPDATE`, or `CLUSTER ... WHERE` returns `InvalidArgument`. In DML, wrap `MATCHES` or `TRAJECTORY` in a subquery such as `WHERE (trace_id, span_id) IN (SELECT trace_id, span_id FROM spans WHERE MATCHES '...')` (or pre-fetch literal IDs across multiple shards).
+
 ### `MATCHES` and BM25 query operands
 
 `WHERE MATCHES`, `ORDER BY BM25_SCORE('...')` and `search_fulltext` / `HYBRID SEARCH` split every operand with the same tokenizer that builds the index (letters, digits and `_` form words; snake_case and camelCase identifiers are also indexed as their parts):

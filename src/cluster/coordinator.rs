@@ -7209,6 +7209,9 @@ fn try_route_broadcast_dim_dml(
         | crate::query::ast::Statement::DeleteFrom { table, .. } => table.clone(),
         _ => return None,
     };
+    if let Err(e) = crate::query::executor::pre_check_dml_search_predicates(&parsed_stmt) {
+        return Some(HttpResponse::error_json(400, &e.to_string()));
+    }
     if fwd_hdrs_is_read_only(fwd_hdrs) {
         return Some(HttpResponse::error_json(
             403,
@@ -12904,6 +12907,11 @@ fn broadcast_write_all_shards(
     if shards.is_empty() {
         return HttpResponse::error_json(503, "coordinator has no shards configured");
     }
+    if req.path == "/api/v1/admin/migrations/rollback"
+        && let Some(refused) = check_rollback_search_predicates(&req.body)
+    {
+        return refused;
+    }
     if shards.len() > 1
         && req.path == "/api/v1/admin/migrations/rollback"
         && let Some(refused) =
@@ -18160,6 +18168,19 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     let active_db_pre = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
     let has_rebalance_shard_pre = state.has_active_migration_in_flight()
         || !state.pending_prune_source_shards().is_empty();
+    if let Some(stmt) = parsed_stmt.as_ref() {
+        if let Err(e) = crate::query::executor::pre_check_dml_search_predicates(stmt) {
+            return Err((400, e.to_string()));
+        }
+        if let crate::query::ast::Statement::ClusterFailures {
+            where_clause: Some(wc),
+            ..
+        } = stmt
+            && let Err(e) = crate::query::executor::check_cluster_where_search_predicate(wc)
+        {
+            return Err((400, e.to_string()));
+        }
+    }
     let dml_subquery_refused = parsed_stmt.as_ref().is_some_and(|stmt| {
         dml_subquery_reads_shard_rows(stmt, active_db_pre, has_rebalance_shard_pre)
     });
@@ -20452,6 +20473,103 @@ fn check_rollback_cross_shard_dml_subqueries(
     None
 }
 
+fn check_sql_text_search_predicates(
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+) -> crate::error::Result<()> {
+    let stmts: Vec<crate::query::ast::Statement> =
+        match crate::query::parser::parse_query_with_dialect(sql, dialect) {
+            Ok(stmt) => vec![stmt],
+            Err(_) => crate::storage::migrations::split_migration_sql_at(
+                crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+                sql,
+            )
+            .unwrap_or_else(|_| crate::storage::migrations::split_sql_statements(sql))
+            .into_iter()
+            .filter_map(|piece| crate::query::parser::parse_query_with_dialect(&piece, dialect).ok())
+            .collect(),
+        };
+    crate::query::executor::pre_check_search_predicates_batch(&stmts, dialect, |_| None)
+}
+
+fn check_rollback_search_predicates(body: &[u8]) -> Option<HttpResponse> {
+    let parsed = json::parse(std::str::from_utf8(body).ok()?).ok()?;
+    let inv = parsed.get("inverse_sqls").and_then(|v| v.as_array())?;
+    let stmts: Vec<crate::query::ast::Statement> = inv
+        .iter()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .filter_map(|sql| crate::query::parser::parse_query(sql).ok())
+        .collect();
+    if let Err(e) = crate::query::executor::pre_check_search_predicates_batch(
+        &stmts,
+        crate::query::lexer::SqlDialect::Standard,
+        |_| None,
+    ) {
+        return Some(HttpResponse::error_json(400, &e.to_string()));
+    }
+    None
+}
+
+/// Refuse a `/api/v1/admin/migrations/record` request whose forward statements or reversed `down`
+/// statements contain disallowed DML search predicates before sending the migration to any shard,
+/// skipping the refusal only when every target shard already records `version`.
+fn check_migration_search_predicates(
+    state: &CoordinatorState,
+    endpoints: &[(u32, String)],
+    fwd_hdrs: &[(String, String)],
+    body: &[u8],
+    version: &str,
+    split_apply_level: u32,
+) -> Option<HttpResponse> {
+    let parsed = json::parse(std::str::from_utf8(body).ok()?).ok()?;
+    let sqls: Vec<String> = if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
+        crate::storage::migrations::split_migration_sql_at(split_apply_level, sql).ok()?
+    } else {
+        Vec::new()
+    };
+    let mut stmts: Vec<crate::query::ast::Statement> = sqls
+        .iter()
+        .filter_map(|sql| crate::query::parser::parse_query(sql).ok())
+        .collect();
+    if let Some(down_arr) = parsed.get("down").and_then(|v| v.as_array()) {
+        for item in down_arr.iter().rev() {
+            if let Some(sql) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && let Ok(stmt) = crate::query::parser::parse_query(sql)
+            {
+                stmts.push(stmt);
+            }
+        }
+    }
+    let Err(err) = crate::query::executor::pre_check_search_predicates_batch(
+        &stmts,
+        crate::query::lexer::SqlDialect::Standard,
+        |_| None,
+    ) else {
+        return None;
+    };
+    let recorded_everywhere = !endpoints.is_empty()
+        && endpoints.iter().all(|(_, ep)| {
+            fetch_shard_migration_recorded(state, std::slice::from_ref(ep), fwd_hdrs, version)
+                == Some(true)
+        });
+    if recorded_everywhere {
+        return None;
+    }
+    Some(HttpResponse::error_json(
+        400,
+        &format!(
+            "migration '{version}' was refused by the coordinator before it was sent to any replica: {err}"
+        ),
+    ))
+}
+
 fn is_cluster_schema_ddl(stmt: &crate::query::ast::Statement) -> bool {
     use crate::query::ast::{AlterTableAction, Statement};
     match stmt {
@@ -20546,6 +20664,9 @@ fn broadcast_cluster_ddl(
     // shard leader picking its own. Refuse any volatile function that would still
     // remain before any shard is asked, so one shard's refusal cannot leave other shards applied.
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
+    if let Err(e) = check_sql_text_search_predicates(sql, sql_dialect) {
+        return Err(HttpResponse::error_json(400, &e.to_string()));
+    }
     let materialized_sql =
         crate::cluster::multi_raft::rewrite_volatile_sql_calls_with_dialect(sql, sql_dialect);
     let sql = materialized_sql.as_str();
@@ -25052,6 +25173,16 @@ fn broadcast_admin_all_replicas(
             .collect();
         let mr_has_rebalance = state.has_active_migration_in_flight()
             || !state.pending_prune_source_shards().is_empty();
+        if let Some(refused) = check_migration_search_predicates(
+            state,
+            &mr_endpoints,
+            fwd_hdrs,
+            stamped_body_vec.as_slice(),
+            &mig_version,
+            cluster_apply_level,
+        ) {
+            return refused;
+        }
         if let Some(refused) = check_migration_cross_shard_dml_subqueries(
             state,
             &mr_endpoints,
@@ -26314,6 +26445,16 @@ fn central_migration_value_check(
             crate::query::parser::parse_query(sql).ok().map(|stmt| (idx, stmt))
         })
         .collect();
+    let mut search_batch: Vec<Statement> = stmts.clone();
+    for (_, ds) in down_stmts.iter().rev() {
+        search_batch.push(ds.clone());
+    }
+    let search_err = crate::query::executor::pre_check_search_predicates_batch(
+        &search_batch,
+        crate::query::lexer::SqlDialect::Standard,
+        |_| None,
+    )
+    .err();
     let is_view_or_rollup = |s: &Statement| -> bool {
         let mut cur = s;
         for _ in 0..8 {
@@ -26333,7 +26474,7 @@ fn central_migration_value_check(
     let needs_check = stmts
         .iter()
         .any(|s| is_view_or_rollup(s) || writes_values(s));
-    if !needs_check && !down_has_view {
+    if !needs_check && !down_has_view && search_err.is_none() {
         return None;
     }
     let recorded_everywhere = endpoints.iter().all(|(_, ep)| {
@@ -26342,6 +26483,14 @@ fn central_migration_value_check(
     });
     if recorded_everywhere {
         return None;
+    }
+    if let Some(e) = search_err {
+        return Some(HttpResponse::error_json(
+            400,
+            &format!(
+                "migration '{version}' was refused by the coordinator before it was sent to any replica: {e}"
+            ),
+        ));
     }
     let total = stmts.len();
     let refuse = |idx: usize, e: DbError| {
@@ -53878,6 +54027,199 @@ mod tests {
     /// refused with 400 before any replica receives the migration, also when no replica can
     /// answer a catalog read. A statement that needs a replica's catalog when none answers gets
     /// 503 and is not sent. A valid value in a table the migration creates needs no catalog.
+    #[test]
+    fn coordinator_refuses_dml_search_predicates_before_any_shard() {
+        // 1. Non-Multi-Raft 2-shard coordinator: bad DELETE and DELETE-only migration refused with 400,
+        //    with zero mutation requests reaching any shard.
+        let spawn = || {
+            spawn_scripted_migration_replica(
+                200,
+                r#"{"tables":[]}"#,
+                200,
+                r#"{"status":"applied"}"#,
+            )
+        };
+        let (a, a_seen) = spawn();
+        let (b, b_seen) = spawn();
+        let ring = parse_shard_spec(&format!("0=http://{a},1=http://{b}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        let all_reqs = || -> Vec<String> {
+            let mut out = Vec::new();
+            out.extend(
+                a_seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| !r.starts_with("GET /readyz "))
+                    .cloned(),
+            );
+            out.extend(
+                b_seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| !r.starts_with("GET /readyz "))
+                    .cloned(),
+            );
+            out
+        };
+
+        let del_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body: br#"{"query":"DELETE FROM spans WHERE NOT MATCHES 'billing'"}"#.to_vec(),
+        };
+        let Err(del_resp) = broadcast_cluster_ddl(
+            st,
+            &del_req,
+            "DELETE FROM spans WHERE NOT MATCHES 'billing'",
+            &[],
+        ) else {
+            panic!("non-Multi-Raft broadcast_cluster_ddl must refuse bad DELETE");
+        };
+        assert_eq!(del_resp.status, 400);
+        let del_body = String::from_utf8_lossy(&del_resp.body);
+        assert!(
+            del_body.contains("not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"),
+            "unexpected non-MR DELETE body: {del_body}"
+        );
+        assert!(
+            all_reqs().is_empty(),
+            "bad DELETE must not contact any shard: {:?}",
+            all_reqs()
+        );
+
+        let mig_body = br#"{"version":"m_del_only","statements":["DELETE FROM spans WHERE NOT MATCHES 'billing'"]}"#;
+        let mig_resp = broadcast_admin_all_replicas(
+            st,
+            "/api/v1/admin/migrations/record",
+            mig_body,
+            &[],
+        );
+        assert_eq!(mig_resp.status, 400);
+        let mig_text = String::from_utf8_lossy(&mig_resp.body);
+        assert!(
+            mig_text.contains("not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"),
+            "unexpected non-MR migration body: {mig_text}"
+        );
+        assert!(
+            !all_reqs()
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/admin/migrations/record ")),
+            "DELETE-only migration must not be sent to any shard: {:?}",
+            all_reqs()
+        );
+        drop(coord);
+
+        // 2. Multi-Raft 2-shard coordinator: bad DELETE and DELETE-only migration refused with 400,
+        //    with zero Raft proposals or migration POSTs reaching any shard.
+        let mr_reply = |shard: u32, node: u64| {
+            format!(
+                r#"{{"shard_id":{shard},"node_id":{node},"role":"LEADER","binary_version":"1.13.2","protocol_version":3,"apply_level":2,"supported_ops":["apply_local_http_write","execute_ddl"],"committed":true,"index":1,"term":1,"leader_id":{node},"http_status":200,"http_body_b64":"e30=","migrations":[]}}"#
+            )
+        };
+        let (ma, ma_seen) = spawn_recording_json_http(mr_reply(0, 1));
+        let (mb, mb_seen) = spawn_recording_json_http(mr_reply(1, 2));
+        let mr_ring = parse_shard_spec(&format!("0=http://{ma},1=http://{mb}")).unwrap();
+        let mut mr_cfg = CoordinatorConfig::new("127.0.0.1:0");
+        mr_cfg.shard_connect_timeout_ms = 500;
+        let mut mr_map: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+        mr_map.insert(
+            0,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{ma}"), ma.clone())],
+        );
+        mr_map.insert(
+            1,
+            vec![ShardReplicaEndpoint::new(2, 1, format!("http://{mb}"), mb.clone())],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(mr_map, None, "localhost"));
+        for (sid, addr) in [(0u32, &ma), (1u32, &mb)] {
+            router.tracker().update_replica_supported_ops(
+                sid,
+                addr,
+                vec![
+                    "apply_local_http_write".to_string(),
+                    "execute_ddl".to_string(),
+                ],
+            );
+        }
+        let mr_coord = spawn_coordinator_with_config(
+            mr_ring,
+            mr_cfg.with_multi_raft_router(router),
+        )
+        .unwrap();
+        let mr_st = mr_coord.state();
+        let mr_reqs = || -> Vec<String> {
+            let mut out = Vec::new();
+            out.extend(
+                ma_seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| !r.starts_with("GET /readyz "))
+                    .cloned(),
+            );
+            out.extend(
+                mb_seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| !r.starts_with("GET /readyz "))
+                    .cloned(),
+            );
+            out
+        };
+
+        let Err(mr_del_resp) = broadcast_cluster_ddl(
+            mr_st,
+            &del_req,
+            "DELETE FROM spans WHERE NOT MATCHES 'billing'",
+            &[],
+        ) else {
+            panic!("Multi-Raft broadcast_cluster_ddl must refuse bad DELETE");
+        };
+        assert_eq!(mr_del_resp.status, 400);
+        assert!(
+            String::from_utf8_lossy(&mr_del_resp.body)
+                .contains("not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"),
+            "unexpected MR DELETE body: {}",
+            String::from_utf8_lossy(&mr_del_resp.body)
+        );
+        assert!(
+            mr_reqs().is_empty(),
+            "Multi-Raft bad DELETE must not contact any shard: {:?}",
+            mr_reqs()
+        );
+
+        let mr_mig_resp = broadcast_admin_all_replicas(
+            mr_st,
+            "/api/v1/admin/migrations/record",
+            mig_body,
+            &[],
+        );
+        assert_eq!(mr_mig_resp.status, 400);
+        assert!(
+            String::from_utf8_lossy(&mr_mig_resp.body)
+                .contains("not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"),
+            "unexpected MR migration body: {}",
+            String::from_utf8_lossy(&mr_mig_resp.body)
+        );
+        assert!(
+            !mr_reqs()
+                .iter()
+                .any(|r| r.contains("/propose") || r.starts_with("POST /api/v1/admin/migrations/record ")),
+            "Multi-Raft DELETE-only migration must not propose or post to any shard: {:?}",
+            mr_reqs()
+        );
+        drop(mr_coord);
+    }
+
     #[test]
     fn coordinator_migration_check_follows_created_tables_and_fails_closed_without_a_catalog() {
         let spawn = || {

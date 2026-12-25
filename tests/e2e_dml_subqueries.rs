@@ -1122,3 +1122,346 @@ fn migration_file_correlated_dml_fails_closed() {
         .expect("an uncorrelated migration DELETE applies");
     assert_eq!(col_ints(&db, "SELECT k FROM ev ORDER BY k"), vec![1]);
 }
+
+fn seed_three_billing_spans(db: &TrajectDb, flush: bool) {
+    db.query("DELETE FROM spans").unwrap();
+    let tid1 = TraceId::new_random();
+    let tid2 = TraceId::new_random();
+    let tid3 = TraceId::new_random();
+    let mk = |tid: TraceId, name: &str, out: &str| Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        name: name.into(),
+        start_ns: 1_700_000_000_000_000_000,
+        end_ns: 1_700_000_001_000_000_000,
+        output_text: out.into(),
+        ..Span::default()
+    };
+    db.ingest_spans(vec![
+        mk(tid1, "s1", "billing invoice generated"),
+        mk(tid2, "s2", "billing payment settled"),
+        mk(tid3, "s3", "shipping label printed"),
+    ])
+    .unwrap();
+    if flush {
+        db.flush().unwrap();
+    }
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans WHERE MATCHES 'billing'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(2)
+    );
+}
+
+#[test]
+fn dml_search_predicates_are_refused() {
+    let tmp = TempDirGuard::new("dml_search_pred_refused");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    for flush in [false, true] {
+        for sql in [
+            "DELETE FROM spans WHERE MATCHES 'billing'",
+            "DELETE FROM spans WHERE NOT MATCHES 'billing'",
+            "DELETE FROM spans WHERE NOT SIMILAR_TO 'billing' TOP 1",
+            "DELETE FROM spans WHERE NOT TRAJECTORY 'TOOL(x)'",
+            "DELETE FROM spans WHERE NOT spans.TRAJECTORY 'TOOL(x)'",
+            "DELETE FROM spans WHERE CASE WHEN MATCHES 'billing' THEN 1 ELSE 0 END = 1",
+            "EXPLAIN ANALYZE DELETE FROM spans WHERE NOT MATCHES 'billing'",
+            "ALTER TABLE spans DELETE WHERE MATCHES 'billing'",
+            "ALTER TABLE spans DELETE WHERE NOT MATCHES 'billing'",
+            "ALTER TABLE spans DELETE WHERE NOT SIMILAR_TO 'billing' TOP 1",
+            "ALTER TABLE spans DELETE WHERE NOT TRAJECTORY 'TOOL(x)'",
+            "ALTER TABLE spans DELETE WHERE NOT spans.TRAJECTORY 'TOOL(x)'",
+            "ALTER TABLE spans DELETE WHERE CASE WHEN MATCHES 'billing' THEN 1 ELSE 0 END = 1",
+            "EXPLAIN ANALYZE ALTER TABLE spans DELETE WHERE NOT MATCHES 'billing'",
+        ] {
+            seed_three_billing_spans(&db, flush);
+            let err = db
+                .query(sql)
+                .expect_err(&format!("must refuse `{sql}` (flush={flush})"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("not supported directly in DELETE, UPDATE, or ALTER TABLE"),
+                "unexpected error for `{sql}`: {msg}"
+            );
+            assert!(
+                !msg.to_ascii_lowercase().contains("apply level"),
+                "error must not mention apply level: {msg}"
+            );
+            if sql.contains("SIMILAR_TO") {
+                assert!(
+                    !msg.contains("IN (SELECT"),
+                    "SIMILAR_TO refusal must not suggest IN (SELECT ...): {msg}"
+                );
+            } else {
+                assert!(
+                    msg.contains("(trace_id, span_id) IN (SELECT trace_id, span_id FROM spans WHERE"),
+                    "MATCHES/TRAJECTORY refusal must include subquery hint: {msg}"
+                );
+            }
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(3),
+                "refused `{sql}` (flush={flush}) must leave all 3 spans intact"
+            );
+        }
+
+        // PREPARE / EXECUTE path must also refuse on EXECUTE.
+        seed_three_billing_spans(&db, flush);
+        db.query("PREPARE p_bad_del AS DELETE FROM spans WHERE NOT MATCHES 'billing'")
+            .unwrap();
+        let err = db
+            .query("EXECUTE p_bad_del")
+            .expect_err("EXECUTE of bad DELETE must be refused");
+        assert!(
+            err.to_string()
+                .contains("not supported directly in DELETE, UPDATE, or ALTER TABLE"),
+            "unexpected EXECUTE error: {err}"
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(3),
+            "refused EXECUTE must leave all 3 spans intact"
+        );
+        db.query("DEALLOCATE p_bad_del").unwrap();
+    }
+}
+
+#[test]
+fn search_subquery_delete_works() {
+    let tmp = TempDirGuard::new("search_subquery_delete");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    for flush in [false, true] {
+        seed_three_billing_spans(&db, flush);
+        db.query(
+            "DELETE FROM spans WHERE (trace_id, span_id) NOT IN (SELECT trace_id, span_id FROM spans WHERE MATCHES 'billing')",
+        )
+        .unwrap();
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(2),
+            "NOT IN (SELECT ... WHERE MATCHES 'billing') must delete only the 1 non-billing span (flush={flush})"
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans WHERE MATCHES 'billing'")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(2),
+            "both billing spans must survive (flush={flush})"
+        );
+
+        // Positive IN hint form must delete only the 2 billing spans and keep the 1 non-billing span.
+        seed_three_billing_spans(&db, flush);
+        db.query(
+            "DELETE FROM spans WHERE (trace_id, span_id) IN (SELECT trace_id, span_id FROM spans WHERE MATCHES 'billing')",
+        )
+        .unwrap();
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(1),
+            "IN (SELECT ... WHERE MATCHES 'billing') must delete the 2 billing spans (flush={flush})"
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans WHERE MATCHES 'billing'")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(0),
+            "no billing spans must remain after IN subquery delete (flush={flush})"
+        );
+    }
+}
+
+#[test]
+fn multi_action_alter_refused_first() {
+    let tmp = TempDirGuard::new("multi_action_alter_search_refusal");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    // Custom MergeTree table: multi-action ALTER, UPDATE WHERE, and UPDATE assignment.
+    db.query("CREATE TABLE t (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t (id, label) VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+        .unwrap();
+
+    for sql in [
+        "ALTER TABLE t DELETE WHERE id = 1, DELETE WHERE NOT MATCHES 'x'",
+        "ALTER TABLE t UPDATE label = 'changed' WHERE id = 1, UPDATE label = 'bad' WHERE NOT MATCHES 'x'",
+        "ALTER TABLE t UPDATE label = CASE WHEN MATCHES 'x' THEN 'a' ELSE 'b' END WHERE id = 1",
+        "UPDATE t SET label = 'z' WHERE NOT MATCHES 'x'",
+        "UPDATE t SET label = CASE WHEN MATCHES 'x' THEN 'a' ELSE 'b' END WHERE id = 1",
+        "DELETE FROM t WHERE NOT SIMILAR_TO 'x' TOP 1",
+    ] {
+        let err = db.query(sql).expect_err(&format!("must refuse `{sql}`"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"),
+            "unexpected error for `{sql}`: {msg}"
+        );
+        assert_eq!(
+            db.query("SELECT id, label FROM t ORDER BY id").unwrap().rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::String("one".into())],
+                vec![JsonValue::Int(2), JsonValue::String("two".into())],
+                vec![JsonValue::Int(3), JsonValue::String("three".into())],
+            ],
+            "refused `{sql}` must leave custom table rows completely unchanged"
+        );
+    }
+
+    // Relational table: DELETE and UPDATE (WHERE and SET assignment) must also be refused.
+    db.query("CREATE TABLE rel_t (id INT PRIMARY KEY, label TEXT)")
+        .unwrap();
+    db.query("INSERT INTO rel_t (id, label) VALUES (1, 'r1'), (2, 'r2')")
+        .unwrap();
+    for sql in [
+        "DELETE FROM rel_t WHERE NOT MATCHES 'x'",
+        "UPDATE rel_t SET label = 'z' WHERE NOT MATCHES 'x'",
+        "UPDATE rel_t SET label = CASE WHEN MATCHES 'x' THEN 'a' ELSE 'b' END WHERE id = 1",
+    ] {
+        let err = db.query(sql).expect_err(&format!("must refuse `{sql}`"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"),
+            "unexpected error for `{sql}`: {msg}"
+        );
+        assert_eq!(
+            db.query("SELECT id, label FROM rel_t ORDER BY id").unwrap().rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::String("r1".into())],
+                vec![JsonValue::Int(2), JsonValue::String("r2".into())],
+            ],
+            "refused `{sql}` must leave relational table rows unchanged"
+        );
+    }
+}
+
+#[test]
+fn migration_file_refuses_dml_search_predicates_and_resumes_past_it() {
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+    use trajectdb::storage::migrations::{MigrationProgressStep, statement_hash};
+
+    let tmp = TempDirGuard::new("mig_file_dml_search");
+    let db_dir = tmp.0.join("db");
+    let mig_dir = tmp.0.join("migrations");
+    std::fs::create_dir_all(&mig_dir).unwrap();
+
+    let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+    db.query("CREATE TABLE mig_t (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    seed_three_billing_spans(&db, false);
+
+    let s1 = "INSERT INTO mig_t (id) VALUES (1)";
+    let s2 = "DELETE FROM spans WHERE NOT MATCHES 'billing'";
+    let s3 = "INSERT INTO mig_t (id) VALUES (2)";
+    let mig_sql = format!("{s1};\n{s2};\n{s3};\n");
+    std::fs::write(mig_dir.join("0001_bad_search_delete.sql"), &mig_sql).unwrap();
+
+    // 1. Fresh run: refused BEFORE statement 1 runs; neither INSERT nor DELETE executes.
+    let err = db
+        .apply_migrations_dir(&mig_dir, None)
+        .expect_err("migration file containing bad DELETE must be refused upfront");
+    assert!(
+        err.to_string()
+            .contains("not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"),
+        "unexpected migration file error: {err}"
+    );
+    assert_eq!(
+        db.query("SELECT count(*) FROM mig_t").unwrap().rows[0][0].as_i64(),
+        Some(0),
+        "statement 1 INSERT must not run when statement 2 is refused upfront"
+    );
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(3),
+        "all 3 spans must remain intact"
+    );
+
+    // 2. With resume progress already past the bad DELETE, remaining statements complete cleanly.
+    db.migrations()
+        .set_progress(
+            "0001_bad_search_delete",
+            vec![
+                MigrationProgressStep {
+                    hash: statement_hash(s1),
+                    irreversible: true,
+                },
+                MigrationProgressStep {
+                    hash: statement_hash(s2),
+                    irreversible: true,
+                },
+            ],
+        )
+        .unwrap();
+    let applied = db
+        .apply_migrations_dir(&mig_dir, None)
+        .expect("resuming past already-applied bad DELETE must complete");
+    assert_eq!(applied.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), vec!["0001_bad_search_delete"]);
+    assert_eq!(
+        db.query("SELECT id FROM mig_t ORDER BY id").unwrap().rows,
+        vec![vec![JsonValue::Int(2)]]
+    );
+
+    // 3. Direct HTTP /api/v1/admin/migrations/record (forward + down) and /rollback must refuse upfront.
+    let post = |path: &str, body: &str| {
+        handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                headers: std::collections::HashMap::from([("content-type".into(), "application/json".into())]),
+                body: body.as_bytes().to_vec(),
+            },
+        )
+    };
+    let r_fwd = post(
+        "/api/v1/admin/migrations/record",
+        r#"{"version":"0002_http_fwd","statements":["INSERT INTO mig_t (id) VALUES (99)","DELETE FROM spans WHERE NOT MATCHES 'billing'"]}"#,
+    );
+    assert_eq!(r_fwd.status, 400);
+    assert!(
+        String::from_utf8_lossy(&r_fwd.body)
+            .contains("not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"),
+        "unexpected HTTP record error: {}",
+        String::from_utf8_lossy(&r_fwd.body)
+    );
+    assert_eq!(
+        db.query("SELECT id FROM mig_t ORDER BY id").unwrap().rows,
+        vec![vec![JsonValue::Int(2)]],
+        "forward HTTP migration must not run INSERT before refusing bad DELETE"
+    );
+
+    let r_down = post(
+        "/api/v1/admin/migrations/record",
+        r#"{"version":"0003_http_down","statements":["INSERT INTO mig_t (id) VALUES (100)"],"down":["DELETE FROM spans WHERE NOT MATCHES 'billing'"]}"#,
+    );
+    assert_eq!(r_down.status, 400);
+    assert!(
+        String::from_utf8_lossy(&r_down.body)
+            .contains("not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"),
+        "unexpected HTTP down error: {}",
+        String::from_utf8_lossy(&r_down.body)
+    );
+    assert_eq!(
+        db.query("SELECT id FROM mig_t ORDER BY id").unwrap().rows,
+        vec![vec![JsonValue::Int(2)]],
+        "bad down statement must refuse HTTP migration before INSERT runs"
+    );
+
+    let r_rb = post(
+        "/api/v1/admin/migrations/rollback",
+        r#"{"version":"0001_bad_search_delete","inverse_sqls":["DELETE FROM spans WHERE NOT MATCHES 'billing'"]}"#,
+    );
+    assert_eq!(r_rb.status, 400);
+    assert!(
+        String::from_utf8_lossy(&r_rb.body)
+            .contains("not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"),
+        "unexpected HTTP rollback error: {}",
+        String::from_utf8_lossy(&r_rb.body)
+    );
+}

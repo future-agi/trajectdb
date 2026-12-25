@@ -14558,6 +14558,19 @@ impl ShardRaftGroup {
                             principal.resolved_role.as_deref(),
                             dialect,
                         )?;
+                        crate::query::executor::pre_check_search_predicates_batch(
+                            std::slice::from_ref(&stmt),
+                            dialect,
+                            |name| {
+                                self.db
+                                    .get_prepared_statement_with_dialect(
+                                        principal.resolved_role.as_deref(),
+                                        name,
+                                    )
+                                    .ok()
+                                    .flatten()
+                            },
+                        )?;
                     }
                 }
             } else if tool == Some("manage_rollup_view")
@@ -16167,6 +16180,16 @@ impl ShardRaftGroup {
                     &stmt,
                     dml_role.as_deref(),
                 )?;
+                crate::query::executor::pre_check_search_predicates_batch(
+                    std::slice::from_ref(&stmt),
+                    crate::query::lexer::SqlDialect::Standard,
+                    |name| {
+                        self.db
+                            .get_prepared_statement_with_dialect(caller_role.as_deref(), name)
+                            .ok()
+                            .flatten()
+                    },
+                )?;
                 let mut ddl_branch_ops = Vec::new();
                 let mut ddl_sim_prepared = HashMap::new();
                 if let Err(e) = self.db.extract_branch_ops_from_statement(
@@ -16726,6 +16749,12 @@ impl ShardRaftGroup {
                         &self.db,
                         &auth_req,
                         dml_role.as_deref(),
+                        effective_level,
+                    )?;
+                    pre_check_http_write_search_predicates(
+                        &self.db,
+                        &auth_req,
+                        verified.resolved_role.as_deref(),
                         effective_level,
                     )?;
                     let peers_materialized_insert_support = {
@@ -18080,6 +18109,12 @@ impl ShardRaftGroup {
             &self.db,
             auth_req,
             dml_role.as_deref(),
+            apply_level,
+        )?;
+        pre_check_http_write_search_predicates(
+            &self.db,
+            auth_req,
+            resolved_role,
             apply_level,
         )?;
         let mut compaction_stmt: Option<bool> = None;
@@ -28361,6 +28396,53 @@ fn pre_check_http_write_dml_correlation(
         }
     }
     Ok(())
+}
+
+/// Pre-check a replicated HTTP write (`/api/v1/query`, ClickHouse `/`, migration record, or
+/// migration rollback) for disallowed `MATCHES`, `SIMILAR_TO`, or `TRAJECTORY` predicates in DML
+/// (including via in-batch `PREPARE`/`EXECUTE` or stored prepared templates looked up by
+/// `resolved_role`) before the entry is appended to the Raft log.
+fn pre_check_http_write_search_predicates(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    resolved_role: Option<&str>,
+    apply_level: u32,
+) -> Result<()> {
+    if crate::engine::in_replicated_apply() || current_raft_apply_entry().is_some() {
+        return Ok(());
+    }
+    let (texts, dialect) = replicated_http_write_sql_texts(db, req, apply_level)?;
+    let may_have_dml_or_exec = |t: &String| {
+        let b = t.as_bytes();
+        b.windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"delete") || w.eq_ignore_ascii_case(b"update"))
+            || b.windows(7).any(|w| w.eq_ignore_ascii_case(b"execute"))
+    };
+    if !texts.iter().any(may_have_dml_or_exec) {
+        return Ok(());
+    }
+    let mut batch_stmts = Vec::new();
+    for text in &texts {
+        match crate::query::parser::parse_query_with_dialect(text, dialect) {
+            Ok(stmt) => batch_stmts.push(stmt),
+            Err(_) => {
+                let pieces = crate::storage::migrations::split_migration_sql_at(apply_level, text)
+                    .unwrap_or_else(|_| crate::storage::migrations::split_sql_statements(text));
+                for piece in pieces {
+                    if let Ok(stmt) =
+                        crate::query::parser::parse_query_with_dialect(&piece, dialect)
+                    {
+                        batch_stmts.push(stmt);
+                    }
+                }
+            }
+        }
+    }
+    crate::query::executor::pre_check_search_predicates_batch(&batch_stmts, dialect, |name| {
+        db.get_prepared_statement_with_dialect(resolved_role, name)
+            .ok()
+            .flatten()
+    })
 }
 
 /// `Some(true)` when ClickHouse SQL `text` gives a different statement under the current
@@ -45015,6 +45097,337 @@ mod tests {
     /// JSON path before the entry enters the log: on `ExecuteDdl`, on a replayed
     /// `POST /api/v1/query` or ClickHouse `POST /`, and on a recorded migration or rollback. The
     /// uncorrelated twin is appended, and the check does nothing while an entry is applied.
+    #[test]
+    fn replicated_dml_search_by_level() {
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_repl_dml_search_level_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        let seed_three = |db: &TrajectDb| {
+            let tid = TraceId::new_random();
+            let spans: Vec<Span> = ["billing alpha", "billing beta", "shipping gamma"]
+                .iter()
+                .enumerate()
+                .map(|(i, text)| Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: format!("lvl_sp_{i}"),
+                    output_text: (*text).into(),
+                    start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000,
+                    end_ns: 1_700_000_000_000_000_500 + (i as u64) * 1_000,
+                    ..Span::default()
+                })
+                .collect();
+            db.ingest_spans(spans).unwrap();
+        };
+
+        for apply_level in [1u32, 2, 3] {
+            for (kind, cmd) in [
+                (
+                    "http_query",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 1,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            br#"{"query":"DELETE FROM spans WHERE NOT MATCHES 'billing'"}"#,
+                        ),
+                        headers: BTreeMap::new(),
+                        auth_token: None,
+                        principal: Some(admin_rp.clone()),
+                    },
+                ),
+                (
+                    "execute_ddl",
+                    MultiRaftCmd::execute_ddl(
+                        1,
+                        "DELETE FROM spans WHERE NOT MATCHES 'billing'".into(),
+                        None,
+                    ),
+                ),
+            ] {
+                let db = Arc::new(
+                    TrajectDb::open(DbConfig::new(root.join(format!("db_{kind}_l{apply_level}"))))
+                        .unwrap(),
+                );
+                seed_three(&db);
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19995".to_string())]),
+                    root.join(format!("raft_{kind}_l{apply_level}")),
+                    db.clone(),
+                );
+                cfg.apply_level_max_override = Some(3);
+                let group = ShardRaftGroup::open(cfg).unwrap();
+                let entry = RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes(apply_level),
+                };
+                let outcome = group.apply_single_entry(&entry, false).unwrap();
+                let remaining = db
+                    .query("SELECT count(*) FROM spans")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64();
+                if apply_level < 3 {
+                    assert_eq!(
+                        remaining,
+                        Some(0),
+                        "{kind} level {apply_level}: must preserve legacy delete-all behavior"
+                    );
+                    assert!(
+                        outcome.apply_error.is_none(),
+                        "{kind} level {apply_level}: unexpected apply error {:?}",
+                        outcome.apply_error
+                    );
+                } else {
+                    assert_eq!(
+                        remaining,
+                        Some(3),
+                        "{kind} level 3: must refuse bad DELETE and preserve all 3 spans"
+                    );
+                    if kind == "http_query" {
+                        let (st, body) = outcome
+                            .http_response
+                            .expect("level 3 HTTP write must return error response");
+                        assert_eq!(st, 400);
+                        let body_s = String::from_utf8_lossy(&body);
+                        assert!(
+                            body_s.contains(
+                                "not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"
+                            ),
+                            "level 3 HTTP response mismatch: {body_s}"
+                        );
+                    } else {
+                        let err_msg = format!(
+                            "{:?}",
+                            outcome
+                                .apply_error
+                                .expect("level 3 ExecuteDdl must record apply_error without halting")
+                        );
+                        assert!(
+                            err_msg.contains(
+                                "not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"
+                            ),
+                            "level 3 ExecuteDdl error mismatch: {err_msg}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leader_refuses_dml_search() {
+        fn expect_search_refusal<T: std::fmt::Debug>(res: Result<T>, what: &str) {
+            match res {
+                Err(DbError::InvalidArgument(m))
+                    if m.contains(
+                        "not supported directly in DELETE, UPDATE, or ALTER TABLE predicates",
+                    ) => {}
+                other => panic!("{what} must be refused for DML search predicate: {other:?}"),
+            }
+        }
+
+        let token = "dml-search-leader-token";
+        let (dir, db, leader) = elected_leader_with_admin_key("leader_refuses_dml_search", token);
+        db.query("CREATE TABLE t (x Int64) ENGINE = MergeTree ORDER BY x")
+            .unwrap();
+        let log_idx = || leader.runtime.lock().unwrap().node.last_log_index();
+
+        // Store a ClickHouse-dialect prepared template (using ClickHouse backslash string escape `\'`
+        // that only parses under SqlDialect::ClickHouse) under static admin (None) and under a named
+        // admin role (`ops_admin`, proving resolved_role lookup works when `dml_role` would be None).
+        let ch_template = r"DELETE FROM spans WHERE name != 'a\'b' AND NOT MATCHES 'billing'";
+        assert!(
+            crate::query::parser::parse_query_with_dialect(
+                ch_template,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .is_err(),
+            "ClickHouse backslash-escaped template must not parse as Standard SQL"
+        );
+        assert!(
+            crate::query::parser::parse_query_with_dialect(
+                ch_template,
+                crate::query::lexer::SqlDialect::ClickHouse,
+            )
+            .is_ok(),
+            "ClickHouse backslash-escaped template must parse under SqlDialect::ClickHouse"
+        );
+        db.prepare_statement_as_role_with_dialect(
+            "p_ch_bad",
+            ch_template,
+            None,
+            crate::query::lexer::SqlDialect::ClickHouse,
+            false,
+        )
+        .unwrap();
+        db.prepare_statement_as_role_with_dialect(
+            "p_ch_ops",
+            ch_template,
+            Some("ops_admin"),
+            crate::query::lexer::SqlDialect::ClickHouse,
+            false,
+        )
+        .unwrap();
+
+        let bad_del = "DELETE FROM spans WHERE NOT MATCHES 'billing'";
+        let bad_upd = "UPDATE t SET x = 1 WHERE NOT MATCHES 'billing'";
+        let good_subq = "DELETE FROM spans WHERE (trace_id, span_id) NOT IN (SELECT trace_id, span_id FROM spans WHERE MATCHES 'billing')";
+
+        let before = log_idx();
+
+        // 1. ExecuteDdl
+        expect_search_refusal(
+            leader.propose_cmd_local(MultiRaftCmd::execute_ddl(0, bad_del.into(), None), None),
+            "ExecuteDdl bad DELETE",
+        );
+
+        // 2. /mcp trajectdb_query_sql
+        let mcp_body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"{bad_del}"}}}}}}"#
+        );
+        expect_search_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/mcp", &mcp_body), None),
+            "MCP trajectdb_query_sql bad DELETE",
+        );
+
+        // 3. POST /api/v1/query (DELETE, UPDATE, ALTER TABLE, EXECUTE stored ClickHouse template)
+        for (label, sql) in [
+            ("query DELETE", bad_del),
+            ("query UPDATE", bad_upd),
+            ("query ALTER DELETE", "ALTER TABLE spans DELETE WHERE NOT MATCHES 'billing'"),
+            ("query EXECUTE stored CH template", "EXECUTE p_ch_bad"),
+        ] {
+            let body = format!(r#"{{"query":"{sql}"}}"#);
+            expect_search_refusal(
+                leader.propose_cmd_local(admin_http_post(token, "/api/v1/query", &body), None),
+                label,
+            );
+        }
+
+        // 4. ClickHouse HTTP POST /
+        expect_search_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/", bad_del), None),
+            "ClickHouse POST / bad DELETE",
+        );
+
+        // 5. Migrations: statements, sql, bad down, DELETE after CREATE, ["EXECUTE p_ch_bad"], PREPARE + EXECUTE, rollback
+        let mig_cases = [
+            (
+                "mig statements",
+                "/api/v1/admin/migrations/record",
+                format!(r#"{{"version":"m1","statements":["{bad_del}"]}}"#),
+            ),
+            (
+                "mig sql after CREATE",
+                "/api/v1/admin/migrations/record",
+                format!(
+                    r#"{{"version":"m2","sql":"CREATE TABLE m2_t (id Int64) ENGINE = MergeTree ORDER BY id; {bad_del}"}}"#
+                ),
+            ),
+
+            (
+                "mig EXECUTE stored CH template",
+                "/api/v1/admin/migrations/record",
+                r#"{"version":"m4","statements":["EXECUTE p_ch_bad"]}"#.to_string(),
+            ),
+            (
+                "mig in-batch PREPARE + EXECUTE",
+                "/api/v1/admin/migrations/record",
+                format!(
+                    r#"{{"version":"m5","statements":["PREPARE p_inline AS {bad_del}","EXECUTE p_inline"]}}"#
+                ),
+            ),
+            (
+                "mig rollback",
+                "/api/v1/admin/migrations/rollback",
+                format!(r#"{{"version":"m1","inverse_sqls":["{bad_del}"]}}"#),
+            ),
+        ];
+        for (label, path, body) in mig_cases {
+            expect_search_refusal(
+                leader.propose_cmd_local(admin_http_post(token, path, &body), None),
+                label,
+            );
+        }
+
+        // Direct pre-check of a migration with a bad `down` entry must refuse it too
+        // (matching `tra181_leader_refuses_correlated_dml_before_the_log`, since `propose_cmd_local`
+        // rejects `down` on Multi-Raft shards earlier).
+        let down_mig_req = post_req(
+            "/api/v1/admin/migrations/record",
+            "",
+            &[],
+            &format!(
+                r#"{{"version":"m3","statements":["CREATE TABLE m3_t (id Int64) ENGINE = MergeTree ORDER BY id"],"down":["{bad_del}"]}}"#
+            ),
+        );
+        expect_search_refusal(
+            pre_check_http_write_search_predicates(&db, &down_mig_req, None, 2),
+            "mig bad down",
+        );
+
+        // Direct pre-check with named admin resolved_role must look up `p_ch_ops` and refuse.
+        let ops_mig_req = post_req(
+            "/api/v1/admin/migrations/record",
+            "",
+            &[],
+            r#"{"version":"m_ops","statements":["EXECUTE p_ch_ops"]}"#,
+        );
+        expect_search_refusal(
+            pre_check_http_write_search_predicates(&db, &ops_mig_req, Some("ops_admin"), 2),
+            "named admin resolved_role EXECUTE p_ch_ops",
+        );
+
+        // Log index MUST NOT have advanced for any refused request!
+        assert_eq!(
+            log_idx(),
+            before,
+            "refused writes must never append to the Raft log"
+        );
+
+        // Control: subquery form IS appended cleanly to the Raft log.
+        leader
+            .propose_cmd_local(
+                admin_http_post(
+                    token,
+                    "/api/v1/query",
+                    &format!(r#"{{"query":"{good_subq}"}}"#),
+                ),
+                None,
+            )
+            .expect("subquery form must be accepted by leader")
+            .expect("subquery form must commit to local log");
+        assert!(
+            log_idx() > before,
+            "subquery form must advance the Raft log index"
+        );
+
+        drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn tra181_leader_refuses_correlated_dml_before_the_log() {
         fn expect_correlated<T: std::fmt::Debug>(res: Result<T>, what: &str) {

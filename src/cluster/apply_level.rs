@@ -42,6 +42,7 @@
 //! - [`LEVEL_CUSTOM_UINT_MINMAX_FOLD`]: folding flushed segment zone maps together with memtable rows in the custom-table unsigned (`UInt8`/`UInt16`/`UInt32`/`UInt64`) `MIN`/`MAX` metadata fast path for results up to `i64::MAX`.
 //! - [`LEVEL_DECIMAL_STRING_ROW_FALLBACK`]: row-path fallback for string-encoded `Decimal` column blocks.
 //! - [`LEVEL_DERIVED_JSON_NO_MERGE`]: refusing derived-subquery merges when outer clauses carry unrewritable JSON path or dotted derived references.
+//! - [`LEVEL_DML_SEARCH_PREDICATE_REFUSAL`]: refusing `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY` predicates directly in `DELETE`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE / UPDATE`.
 //! - [`LEVEL_EXPR_TO_SQL_LIKE_REGEX`]: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql` for stored view and column definitions.
 //! - [`LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`]: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}`.
 //! - [`LEVEL_ICEBERG_GZIP_METADATA`]: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
@@ -954,6 +955,13 @@ pub const LEVEL_POSITION_NEEDLE_DEPTH: u32 = 3;
 /// clock speed cannot halt followers. Below this level (levels 1 and 2), replicated apply keeps
 /// the v1.13.2 index lookup and query time limit behaviour.
 pub const LEVEL_VECTOR_RANK_READS_ROWS: u32 = 3;
+
+/// First level at which Multi-Raft apply refuses `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY`
+/// predicates directly in `DELETE`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE / UPDATE`
+/// (returning deterministic `InvalidArgument`). Below this level (levels 1 and 2), replicated
+/// apply preserves the v1.13.2 hit-less DML evaluation so committed entries from older leaders
+/// apply identically across every replica.
+pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";

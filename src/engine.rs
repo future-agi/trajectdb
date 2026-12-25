@@ -10411,6 +10411,17 @@ impl TrajectDb {
             };
             let resume_from =
                 crate::storage::migrations::resume_point(&mig.version, &steps, &stmts)?;
+            if track_progress {
+                let pending_stmts: Vec<crate::query::ast::Statement> = stmts[resume_from..]
+                    .iter()
+                    .filter_map(|stmt_sql| crate::query::parser::parse_query(stmt_sql).ok())
+                    .collect();
+                crate::query::executor::pre_check_search_predicates_batch(
+                    &pending_stmts,
+                    crate::query::lexer::SqlDialect::Standard,
+                    |name| self.get_prepared_statement_with_dialect(role, name).ok().flatten(),
+                )?;
+            }
             // Number of leading statements the progress file records for this version.
             let mut saved_len = resume_from;
             let mut open_tx_from: Option<usize> = None;
@@ -24687,6 +24698,13 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
+        if let Some(wc) = where_clause
+            && crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DML_SEARCH_PREDICATE_REFUSAL,
+            )
+        {
+            crate::query::executor::check_dml_where_search_predicate(wc)?;
+        }
         self.sync_secondary_indexes();
         let _s3_pub = self
             .s3_publish_lock
@@ -34792,6 +34810,9 @@ impl TrajectDb {
             ..Default::default()
         };
         if let Some(wc) = where_clause {
+            if !crate::cluster::apply_level::is_in_replicated_apply_scope() {
+                crate::query::executor::check_cluster_where_search_predicate(wc)?;
+            }
             crate::query::executor::validate_constant_regexes_in_expr_pub(wc)?;
         }
         let raw_spans = self.scan_spans_bounded(&filter)?;

@@ -73,6 +73,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_CUSTOM_UINT_MINMAX_FOLD`: folding flushed segment zone maps together with memtable rows in the custom-table unsigned (`UInt8`/`UInt16`/`UInt32`/`UInt64`) `MIN`/`MAX` metadata fast path for results up to `i64::MAX`.
 - `LEVEL_DECIMAL_STRING_ROW_FALLBACK`: row-path fallback for string-encoded `Decimal` `.ctseg` blocks.
 - `LEVEL_DERIVED_JSON_NO_MERGE`: derived-subquery merge refusal on unrewritable outer JSON/dotted paths.
+- `LEVEL_DML_SEARCH_PREDICATE_REFUSAL`: refusing `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY` predicates directly in `DELETE`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE / UPDATE`.
 - `LEVEL_EXPR_TO_SQL_LIKE_REGEX`: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql`.
 - `LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}` (keeping main-store and branch-overlay decisions separate).
 - `LEVEL_ICEBERG_GZIP_METADATA`: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
