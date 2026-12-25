@@ -9090,33 +9090,48 @@ impl TrajectDb {
                 }
             }
 
-            // Detect legacy bare `signal_id` entries reused across distinct traces (only for rows
-            // without exact `lsm_key -> tenant` ownership). Resolve their first span tenant into a
-            // separate local map used ONLY for training-store attribution, never writing it into
-            // `initial_trace_tenants`.
-            let mut legacy_sig_id_traces: HashMap<&str, HashSet<TraceId>> = HashMap::new();
+            // Detect legacy bare `signal_id` entries reused across distinct traces or tenants,
+            // considering ALL recovered signals for each `signal_id` (both exact `lsm_key`-owned
+            // rows and legacy rows). Resolve first span tenants into a separate local map used
+            // ONLY for training-store attribution, never writing it into `initial_trace_tenants`.
+            struct SigIdOpenInfo<'a> {
+                exact_owners: HashSet<&'a str>,
+                legacy_tids: HashSet<TraceId>,
+                all_tids: HashSet<TraceId>,
+            }
+            let mut sig_id_info: HashMap<&str, SigIdOpenInfo<'_>> = HashMap::new();
             for sig in &recovered_signals {
                 if sig.signal_id.is_empty() {
                     continue;
                 }
                 let lsm_key = sig.lsm_key();
-                if initial_rl_signal_tenants.get_lsm_key(&lsm_key).is_some() {
-                    continue;
-                }
-                if initial_rl_signal_tenants
+                let entry = sig_id_info
+                    .entry(sig.signal_id.as_str())
+                    .or_insert_with(|| SigIdOpenInfo {
+                        exact_owners: HashSet::new(),
+                        legacy_tids: HashSet::new(),
+                        all_tids: HashSet::new(),
+                    });
+                entry.all_tids.insert(sig.trace_id);
+                if let Some(owner) = initial_rl_signal_tenants.get_lsm_key(&lsm_key) {
+                    entry.exact_owners.insert(owner);
+                } else if initial_rl_signal_tenants
                     .get_legacy_raw(&sig.signal_id)
                     .is_some()
+                    || initial_rl_signal_tenants.is_multi_tenant_legacy(&sig.signal_id)
                 {
-                    legacy_sig_id_traces
-                        .entry(sig.signal_id.as_str())
-                        .or_default()
-                        .insert(sig.trace_id);
+                    entry.legacy_tids.insert(sig.trace_id);
                 }
             }
-            let shared_legacy_tids: HashSet<TraceId> = legacy_sig_id_traces
-                .values()
-                .filter(|tids| tids.len() > 1)
-                .flat_map(|tids| tids.iter().copied())
+            let shared_legacy_tids: HashSet<TraceId> = sig_id_info
+                .iter()
+                .filter(|(sid, info)| {
+                    !info.legacy_tids.is_empty()
+                        && (info.all_tids.len() > 1
+                            || !info.exact_owners.is_empty()
+                            || initial_rl_signal_tenants.is_multi_tenant_legacy(sid))
+                })
+                .flat_map(|(_, info)| info.legacy_tids.iter().copied())
                 .collect();
             let mut shared_trace_tenants = resolved_trace_tenants.clone();
             if !shared_legacy_tids.is_empty() {
@@ -9126,36 +9141,68 @@ impl TrajectDb {
                     &mut shared_trace_tenants,
                 );
             }
-            // Prefer the posted tenant unless there is proof that two different tenants reused the
-            // same legacy bare `signal_id` (traces sharing it carry spans of different tenants or
-            // contested spans).
-            let mut multi_tenant_legacy_ids: HashSet<String> = HashSet::new();
-            for (sid, tids) in legacy_sig_id_traces {
-                if tids.len() <= 1 {
+            // Prefer the posted tenant unless there is proof that two different tenants used the
+            // same bare `signal_id` (already recorded as collided, >=2 exact owners, exact owner
+            // disagreeing with legacy owner or legacy trace span tenant, or legacy traces carrying
+            // spans of different or contested tenants).
+            let mut multi_tenant_legacy_ids: HashSet<String> = initial_rl_signal_tenants
+                .multi_tenant_legacy_signal_ids
+                .clone();
+            for (sid, info) in sig_id_info {
+                if multi_tenant_legacy_ids.contains(sid) {
                     continue;
                 }
-                let mut distinct_span_tenant: Option<&str> = None;
-                let mut is_multi_tenant = false;
-                for tid in tids {
-                    match shared_trace_tenants.get(&tid) {
-                        Some(Some(t)) => match distinct_span_tenant {
-                            None => distinct_span_tenant = Some(t.as_str()),
-                            Some(prev) if prev != t.as_str() => {
-                                is_multi_tenant = true;
-                                break;
+                let mut is_multi_tenant = info.exact_owners.len() > 1;
+                if !is_multi_tenant
+                    && let Some(legacy_owner) = initial_rl_signal_tenants.get_legacy_raw(sid)
+                    && info.exact_owners.iter().any(|&e| e != legacy_owner)
+                {
+                    is_multi_tenant = true;
+                }
+                if !is_multi_tenant && !info.legacy_tids.is_empty() {
+                    if !info.exact_owners.is_empty() {
+                        for &tid in &info.legacy_tids {
+                            match shared_trace_tenants.get(&tid) {
+                                Some(Some(t))
+                                    if info.exact_owners.iter().any(|&e| e != t.as_str()) =>
+                                {
+                                    is_multi_tenant = true;
+                                    break;
+                                }
+                                Some(None) => {
+                                    is_multi_tenant = true;
+                                    break;
+                                }
+                                _ => {}
                             }
-                            Some(_) => {}
-                        },
-                        Some(None) => {
-                            is_multi_tenant = true;
-                            break;
                         }
-                        None => {}
+                    } else if info.legacy_tids.len() > 1 {
+                        let mut distinct_span_tenant: Option<&str> = None;
+                        for &tid in &info.legacy_tids {
+                            match shared_trace_tenants.get(&tid) {
+                                Some(Some(t)) => match distinct_span_tenant {
+                                    None => distinct_span_tenant = Some(t.as_str()),
+                                    Some(prev) if prev != t.as_str() => {
+                                        is_multi_tenant = true;
+                                        break;
+                                    }
+                                    Some(_) => {}
+                                },
+                                Some(None) => {
+                                    is_multi_tenant = true;
+                                    break;
+                                }
+                                None => {}
+                            }
+                        }
                     }
                 }
                 if is_multi_tenant {
                     multi_tenant_legacy_ids.insert(sid.to_string());
                 }
+            }
+            for sid in &multi_tenant_legacy_ids {
+                initial_rl_signal_tenants.legacy_by_signal_id.remove(sid);
             }
             initial_rl_signal_tenants
                 .multi_tenant_legacy_signal_ids
@@ -51640,7 +51687,9 @@ struct RlSignalTenantsMap {
 
 impl RlSignalTenantsMap {
     fn is_empty(&self) -> bool {
-        self.by_lsm_key.is_empty() && self.legacy_by_signal_id.is_empty()
+        self.by_lsm_key.is_empty()
+            && self.legacy_by_signal_id.is_empty()
+            && self.multi_tenant_legacy_signal_ids.is_empty()
     }
 
     fn insert_signal_owner(&mut self, lsm_key: String, signal_id: &str, tenant: String) {
@@ -51654,21 +51703,48 @@ impl RlSignalTenantsMap {
         }
         self.by_lsm_key.insert(lsm_key, tenant.clone());
         if !signal_id.is_empty() {
-            if self.legacy_by_signal_id.len() >= MAX_PERSISTED_RL_SIGNAL_TENANTS
-                && !self.legacy_by_signal_id.contains_key(signal_id)
-            {
-                let drop_keys: Vec<String> = self
-                    .legacy_by_signal_id
-                    .keys()
-                    .take(4_096)
-                    .cloned()
-                    .collect();
-                for dk in drop_keys {
-                    self.legacy_by_signal_id.remove(&dk);
+            if self.multi_tenant_legacy_signal_ids.contains(signal_id) {
+                self.legacy_by_signal_id.remove(signal_id);
+            } else {
+                match self.legacy_by_signal_id.get(signal_id) {
+                    Some(existing) if existing != &tenant => {
+                        // Never overwrite an existing bare signal_id owner with another tenant;
+                        // quarantine the bare signal_id from legacy fallback instead.
+                        self.legacy_by_signal_id.remove(signal_id);
+                        if self.multi_tenant_legacy_signal_ids.len()
+                            >= MAX_PERSISTED_RL_SIGNAL_TENANTS
+                        {
+                            let drop_ids: Vec<String> = self
+                                .multi_tenant_legacy_signal_ids
+                                .iter()
+                                .take(4_096)
+                                .cloned()
+                                .collect();
+                            for id in drop_ids {
+                                self.multi_tenant_legacy_signal_ids.remove(&id);
+                            }
+                        }
+                        self.multi_tenant_legacy_signal_ids
+                            .insert(signal_id.to_string());
+                    }
+                    Some(_) => {}
+                    None => {
+                        if self.legacy_by_signal_id.len() >= MAX_PERSISTED_RL_SIGNAL_TENANTS {
+                            let drop_keys: Vec<String> = self
+                                .legacy_by_signal_id
+                                .keys()
+                                .take(4_096)
+                                .cloned()
+                                .collect();
+                            for dk in drop_keys {
+                                self.legacy_by_signal_id.remove(&dk);
+                            }
+                        }
+                        self.legacy_by_signal_id
+                            .insert(signal_id.to_string(), tenant);
+                    }
                 }
             }
-            self.legacy_by_signal_id
-                .insert(signal_id.to_string(), tenant);
         }
     }
 
@@ -53847,10 +53923,16 @@ fn persist_rl_signal_tenants_file(
     for (lsm_key, tenant) in &map.by_lsm_key {
         lsm_entries.insert(lsm_key.clone(), JsonValue::String(tenant.clone()));
     }
+    let mut collided: Vec<String> = map.multi_tenant_legacy_signal_ids.iter().cloned().collect();
+    collided.sort();
+    let collided_json: Vec<JsonValue> = collided.into_iter().map(JsonValue::String).collect();
     let mut root = BTreeMap::new();
     root.insert("version".into(), JsonValue::Int(1));
     root.insert("signals".into(), JsonValue::Object(legacy_entries));
     root.insert("lsm_keys".into(), JsonValue::Object(lsm_entries));
+    if !collided_json.is_empty() {
+        root.insert("collided_signals".into(), JsonValue::Array(collided_json));
+    }
     let plain = JsonValue::Object(root).to_canonical_string().into_bytes();
     let out = seal_or_plain_bytes(RL_SIGNAL_TENANTS_AAD, key_ring, tde_required, &plain)?;
     atomic_write_kms_file(&dir, &dst, &out)
@@ -53885,11 +53967,22 @@ fn load_rl_signal_tenants_file(
             }
         }
     }
+    if let Some(JsonValue::Array(arr)) = val.get("collided_signals") {
+        for v in arr {
+            if let Some(sig_id) = v.as_str()
+                && !sig_id.is_empty()
+            {
+                out.multi_tenant_legacy_signal_ids
+                    .insert(sig_id.to_string());
+            }
+        }
+    }
     if let Some(JsonValue::Object(map)) = val.get("signals") {
         for (sig_id, tv) in map {
             if let Some(tenant) = tv.as_str()
                 && !sig_id.is_empty()
                 && !tenant.is_empty()
+                && !out.multi_tenant_legacy_signal_ids.contains(sig_id)
             {
                 out.legacy_by_signal_id
                     .insert(sig_id.clone(), tenant.to_string());
@@ -79149,6 +79242,167 @@ mod tests {
         );
 
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_grpo_v1_upgrade_reused_signal_id_by_second_tenant_stays_isolated() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_live_grpo_v1_upgrade_reused_sig_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let tid_a1 = TraceId([0x81; 16]);
+        let tid_a2 = TraceId([0x82; 16]);
+        let tid_b1 = TraceId([0x83; 16]);
+        let tid_b2 = TraceId([0x84; 16]);
+        let sig_b1_lsm_key: String;
+        let sig_b2_lsm_key: String;
+
+        // 1. Seed a v1.13.2-style database: tenant_a writes step1 on tid_a1 (with tenant_a spans)
+        //    and a_only on tid_a2, persisted with only the v1 bare `signals` map (no `lsm_keys`).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).expect("open v1 seed");
+            let now = now_unix_nanos();
+            for tid in [tid_a1, tid_a2] {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("tenant_id".into(), JsonValue::String("tenant_a".into()));
+                db.ingest_spans(vec![Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: "a_step".into(),
+                    kind: SpanKind::Llm,
+                    status: SpanStatus::Ok,
+                    start_ns: now,
+                    end_ns: now + 1_000,
+                    attributes: attrs,
+                    ..Span::default()
+                }])
+                .unwrap();
+            }
+            db.put_rl_signal_for_tenant(
+                "tenant_a",
+                RlSignal {
+                    signal_id: "step1".into(),
+                    trace_id: tid_a1,
+                    rollout_group_id: "g_a".into(),
+                    step_index: 1,
+                    token_ids: vec![101],
+                    loss_mask: vec![1],
+                    outcome_reward: Some(1.0),
+                    ..RlSignal::default()
+                },
+            )
+            .unwrap();
+            db.put_rl_signal_for_tenant(
+                "tenant_a",
+                RlSignal {
+                    signal_id: "a_only".into(),
+                    trace_id: tid_a2,
+                    rollout_group_id: "g_a".into(),
+                    step_index: 1,
+                    token_ids: vec![102],
+                    loss_mask: vec![1],
+                    outcome_reward: Some(0.0),
+                    ..RlSignal::default()
+                },
+            )
+            .unwrap();
+            drop(db);
+            let v1_json = r#"{"signals":{"a_only":"tenant_a","step1":"tenant_a"},"version":1}"#;
+            fs::write(
+                dir.join("training_per").join(RL_SIGNAL_TENANTS_FILE),
+                v1_json.as_bytes(),
+            )
+            .expect("write v1 owner map");
+        }
+
+        let assert_isolated = |db: &TrajectDb, stage: &str| {
+            let (batches_a, _) = db
+                .stream_grpo_batches("tenant_a", 0, 1, 1, 0, 7, 2, 0, true, None)
+                .expect("stream tenant_a");
+            assert_eq!(batches_a.len(), 1, "{stage}: tenant_a must retain its 2 traces");
+            let toks_a = batches_a[0].packed.token_ids.as_i64_slice().unwrap();
+            assert!(
+                toks_a.contains(&101) && toks_a.contains(&102),
+                "{stage}: tenant_a missing own tokens: {toks_a:?}"
+            );
+            assert!(
+                !toks_a.contains(&201) && !toks_a.contains(&202),
+                "{stage}: tenant_a must not receive tenant_b tokens: {toks_a:?}"
+            );
+
+            let (batches_b, _) = db
+                .stream_grpo_batches("tenant_b", 0, 1, 1, 0, 7, 2, 0, true, None)
+                .expect("stream tenant_b");
+            assert_eq!(batches_b.len(), 1, "{stage}: tenant_b must have its 2 traces");
+            let toks_b = batches_b[0].packed.token_ids.as_i64_slice().unwrap();
+            assert!(
+                toks_b.contains(&201) && toks_b.contains(&202),
+                "{stage}: tenant_b missing own tokens: {toks_b:?}"
+            );
+            assert!(
+                !toks_b.contains(&101) && !toks_b.contains(&102),
+                "{stage}: tenant_b must not receive tenant_a tokens: {toks_b:?}"
+            );
+        };
+
+        // 2. Reopen after upgrade: tenant_b writes the same bare signal_id "step1" on tid_b1.
+        //    Both tenants must stay isolated immediately live before any restart.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen upgraded");
+            let sig_b1 = RlSignal {
+                signal_id: "step1".into(),
+                trace_id: tid_b1,
+                rollout_group_id: "g_b".into(),
+                step_index: 1,
+                token_ids: vec![201],
+                loss_mask: vec![1],
+                outcome_reward: Some(0.25),
+                ..RlSignal::default()
+            };
+            sig_b1_lsm_key = sig_b1.lsm_key();
+            db.put_rl_signal_for_tenant("tenant_b", sig_b1).unwrap();
+            let sig_b2 = RlSignal {
+                signal_id: "b_only".into(),
+                trace_id: tid_b2,
+                rollout_group_id: "g_b".into(),
+                step_index: 1,
+                token_ids: vec![202],
+                loss_mask: vec![1],
+                outcome_reward: Some(0.75),
+                ..RlSignal::default()
+            };
+            sig_b2_lsm_key = sig_b2.lsm_key();
+            db.put_rl_signal_for_tenant("tenant_b", sig_b2).unwrap();
+
+            assert_isolated(&db, "live_before_second_restart");
+        }
+
+        // 3. Reopen a second time: tenant_a still retains tid_a1 and tenant_b never receives tid_a1.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen second time");
+            assert_isolated(&db, "after_second_restart");
+        }
+
+        // 4. Even if an older upgraded file had `signals.step1 = tenant_b` alongside `lsm_keys`
+        //    (without `collided_signals`), open() must still detect the conflict against tenant_a's
+        //    spans and keep both tenants isolated.
+        {
+            let hybrid_json = format!(
+                r#"{{"lsm_keys":{{"{sig_b1_lsm_key}":"tenant_b","{sig_b2_lsm_key}":"tenant_b"}},"signals":{{"a_only":"tenant_a","b_only":"tenant_b","step1":"tenant_b"}},"version":1}}"#
+            );
+            fs::write(
+                dir.join("training_per").join(RL_SIGNAL_TENANTS_FILE),
+                hybrid_json.as_bytes(),
+            )
+            .expect("write hybrid map");
+            let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen hybrid");
+            assert_isolated(&db, "after_hybrid_reopen");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
