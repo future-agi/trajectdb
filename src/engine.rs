@@ -24551,7 +24551,7 @@ impl TrajectDb {
                                         !is_visible_unique && sel.hidden_unique_ids.contains(id);
                                     if is_visible_unique || is_hidden_unique {
                                         plan.add_row(*id, row);
-                                        if wan_feed_on && is_visible_unique {
+                                        if wan_feed_on {
                                             let sp = Span::decode_bin(row)?;
                                             if let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
                                                 &sp,
@@ -24579,22 +24579,24 @@ impl TrajectDb {
                                     let hidden_multi = (!is_visible_multi)
                                         .then(|| sel.hidden_multi_keys.get(&key).copied())
                                         .flatten()
-                                        .filter(|&(tv, _)| span_lww_version(&sp) <= tv);
+                                        .filter(|&(tv, _)| {
+                                            !span_is_deleted(&sp) && span_lww_version(&sp) <= tv
+                                        });
                                     if !is_visible_multi && hidden_multi.is_none() {
                                         if cold {
                                             kept.push(sp);
                                         }
                                         return Ok(());
                                     }
-                                    if let Some((_, visible_survives)) = hidden_multi
-                                        && visible_survives
-                                    {
+                                    let visible_survives =
+                                        hidden_multi.is_some_and(|(_, survives)| survives);
+                                    if visible_survives {
                                         plan.add_hidden_row(*id, row);
                                     } else {
                                         plan.add_row(*id, row);
                                     }
                                     if wan_feed_on
-                                        && is_visible_multi
+                                        && !visible_survives
                                         && let Some(t) = WanSpanDeleteTarget::from_span_with_oidc(
                                             &sp,
                                             wan_oidc_col.as_deref(),
@@ -77690,8 +77692,12 @@ mod tests {
             ));
             db.ingest_spans(vec![b_tomb]).unwrap();
 
-            // LSN 5: Predicate DELETE removes ONLY Tenant A Part 2, promoting Tenant A Part 1 (LSN 1).
-            db.query("DELETE FROM spans WHERE status = 'OK'").unwrap();
+            // LSN 5: Predicate DELETE at replicated apply level 2 removes ONLY Tenant A Part 2,
+            // promoting Tenant A Part 1 (LSN 1) during WAL replay.
+            {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+                db.query("DELETE FROM spans WHERE status = 'OK'").unwrap();
+            }
         }
 
         // Restore durable tombstone manifest at floor LSN 2 to simulate crash before checkpoint.

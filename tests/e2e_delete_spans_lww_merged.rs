@@ -1148,3 +1148,124 @@ fn delete_spans_lww_is_deleted_vacuum_reinsert_before_and_after_second_vacuum() 
         assert_eq!(live_after.rows[0][2].as_str(), Some("ERROR"));
     }
 }
+
+
+#[test]
+fn e2e_delete_spans_lww_merged_hidden_cleanup_preserves_delete_mark_for_follower() {
+    let leader_dir = TempDirGuard::new("hidden_mark_leader");
+    let follower_dir = TempDirGuard::new("hidden_mark_follower");
+    let tid = "91919191919191919191919191919191";
+    let sid = "9191919191919191";
+
+    let query = format!(
+        "SELECT name, model, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+    );
+
+    {
+        let leader = TrajectDb::open(test_cfg(leader_dir.path())).unwrap();
+        let follower = TrajectDb::open(test_cfg(follower_dir.path())).unwrap();
+
+        // Span in two parts, flushed separately on the first server.
+        let part1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"x","status":"OK","start_ns":1700000001000000000}}"#
+        ));
+        let part2 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","model":"old_model","start_ns":1700000001050000000}}"#
+        ));
+        leader.ingest_spans(vec![part1]).unwrap();
+        leader.flush().unwrap();
+        leader.ingest_spans(vec![part2]).unwrap();
+        leader.flush().unwrap();
+
+        // Replicate both parts to follower and flush follower without running VACUUM on follower.
+        let entries_1 = leader.wal_entries_since(0, 10_000).unwrap();
+        let lsn_1 = entries_1.last().map_or(0, |e| e.lsn);
+        follower.apply_replicated_wal_entries(entries_1).unwrap();
+        follower.flush().unwrap();
+
+        // VACUUM ONLY on the first server so leader compacts part1 + part2 into one combined row
+        // whose row hash does not match the two separate parts retained on follower.
+        leader.query("VACUUM").unwrap();
+
+        // Ingest `is_deleted` with version 2 and a new part with version 3 without a `name`.
+        let del_v2 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true}}"#
+        ));
+        let part_v3 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"v3_out","status":"ERROR","start_ns":1700000001200000000,"_version":3}}"#
+        ));
+        leader.ingest_spans(vec![del_v2]).unwrap();
+        leader.flush().unwrap();
+        leader.ingest_spans(vec![part_v3]).unwrap();
+        leader.flush().unwrap();
+
+        let entries_2 = leader.wal_entries_since(lsn_1, 10_000).unwrap();
+        let lsn_2 = entries_2.last().map_or(lsn_1, |e| e.lsn);
+        follower.apply_replicated_wal_entries(entries_2).unwrap();
+        follower.flush().unwrap();
+
+        // Hidden-row cleanup on `name = 'x'` must remove the compacted older row on leader while
+        // preserving the v2 delete mark itself so the follower keeps part1/part2 hidden.
+        let deleted = exec_delete(&leader, "DELETE FROM spans WHERE name = 'x'", None);
+        assert_eq!(deleted, 0);
+
+        let entries_3 = leader.wal_entries_since(lsn_2, 10_000).unwrap();
+        follower.apply_replicated_wal_entries(entries_3).unwrap();
+
+        for (label, db) in [("leader", &leader), ("follower_live", &follower)] {
+            let rows = db.query(&query).unwrap().rows;
+            assert_eq!(rows.len(), 1, "{label} must keep v3 visible");
+            assert_eq!(
+                rows[0][0].as_str(),
+                Some(""),
+                "{label} must keep v3 without deleted name 'x': {:?}",
+                rows[0]
+            );
+            assert_eq!(
+                rows[0][1].as_str(),
+                Some(""),
+                "{label} must keep older model hidden: {:?}",
+                rows[0]
+            );
+            assert_eq!(rows[0][2].as_str(), Some("v3_out"));
+            assert_eq!(rows[0][3].as_str(), Some("ERROR"));
+        }
+    }
+
+    // Reopening the follower from disk (and after VACUUM) must continue showing v3 without a name.
+    {
+        let reopened_follower = TrajectDb::open(test_cfg(follower_dir.path())).unwrap();
+        let rows = reopened_follower.query(&query).unwrap().rows;
+        assert_eq!(rows.len(), 1, "reopened follower must keep v3 visible");
+        assert_eq!(
+            rows[0][0].as_str(),
+            Some(""),
+            "reopened follower must keep v3 without deleted name 'x': {:?}",
+            rows[0]
+        );
+        assert_eq!(
+            rows[0][1].as_str(),
+            Some(""),
+            "reopened follower must keep older model hidden: {:?}",
+            rows[0]
+        );
+        assert_eq!(rows[0][2].as_str(), Some("v3_out"));
+        assert_eq!(rows[0][3].as_str(), Some("ERROR"));
+
+        reopened_follower.query("VACUUM").unwrap();
+        let after_vac = reopened_follower.query(&query).unwrap().rows;
+        assert_eq!(after_vac.len(), 1);
+        assert_eq!(after_vac[0][0].as_str(), Some(""));
+        assert_eq!(after_vac[0][1].as_str(), Some(""));
+        assert_eq!(after_vac[0][2].as_str(), Some("v3_out"));
+        assert_eq!(after_vac[0][3].as_str(), Some("ERROR"));
+    }
+
+    // When the visible span itself matches (`status = 'ERROR'`), all its rows go including the mark.
+    {
+        let leader = TrajectDb::open(test_cfg(leader_dir.path())).unwrap();
+        let deleted = exec_delete(&leader, "DELETE FROM spans WHERE status = 'ERROR'", None);
+        assert_eq!(deleted, 1);
+        assert_eq!(count_spans(&leader, None), 0);
+    }
+}

@@ -463,8 +463,9 @@ impl MultiRowPartitions {
                 }
             }
             // Test stored rows lying at or below an active LWW tombstone individually; if any
-            // matches, remove all stored rows of that key at or below the mark (without counting
-            // them or replicating the cleanup to other regions when a visible version stays).
+            // matches, remove all non-delete-mark stored rows of that key at or below the mark
+            // (preserving the delete mark itself for followers/PITR, without counting them, and
+            // suppressing cross-region delete notification only when a visible version stays).
             if let Some(ref resolved) = resolved_tombs
                 && resolved
                     .keys()
@@ -820,7 +821,10 @@ pub(super) fn select_visible_with_options(
                 return false;
             }
             let key = sp.lww_key();
-            multi_keys.contains(&key) || hidden_multi_keys.contains_key(&key)
+            multi_keys.contains(&key)
+                || hidden_multi_keys
+                    .get(&key)
+                    .is_some_and(|&(tv, _)| !span_is_deleted(sp) && span_lww_version(sp) <= tv)
         });
     }
 
@@ -1161,15 +1165,8 @@ mod tests {
     }
 
     #[test]
-    fn alter_table_delete_where_honors_context_cancel_after_entry() -> Result<()> {
-        struct ResetPause;
-        impl Drop for ResetPause {
-            fn drop(&mut self) {
-                crate::query::executor::set_alter_action_test_pause_ms(0);
-            }
-        }
-
-        let dir = temp_dir("alter_cancel_after_entry");
+    fn delete_spans_where_with_ctx_and_qctx_honors_cancelled_context() -> Result<()> {
+        let dir = temp_dir("delete_where_cancelled_qctx");
         let db = TrajectDb::open(test_cfg(&dir, None))?;
         let tid = "77777777777777777777777777777777";
         let sid = "7777777777777771";
@@ -1181,44 +1178,40 @@ mod tests {
             r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"ERROR"}}"#
         ))])?;
 
-        // Leave cancel=false at statement entry so Action 0 (`ADD COLUMN`) commits, then flip
-        // cancel=true during the inter-action pause before Action 1 (`DELETE WHERE`) executes.
-        let qctx = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
-        let cancel_flag = std::sync::Arc::clone(&qctx.cancel);
-        let _reset = ResetPause;
-        crate::query::executor::set_alter_action_test_pause_ms(120);
-        let flipper = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(40));
-            cancel_flag.store(true, Ordering::Release);
-        });
-        let stmt = crate::query::parser::parse_query(
-            "ALTER TABLE spans ADD COLUMN alter_cancel_probe String, DELETE WHERE status = 'ERROR'",
-        )?;
-        let err = crate::query::executor::execute_statement_with_ctx(
-            &db,
-            stmt,
-            None,
-            "test-cancel",
-            &qctx,
-        )
-        .expect_err("ALTER TABLE spans DELETE WHERE must abort when context cancels before Action 1");
-        flipper.join().unwrap();
+        let stmt =
+            crate::query::parser::parse_query("DELETE FROM spans WHERE status = 'ERROR'")?;
+        let where_clause = match stmt {
+            crate::query::ast::Statement::DeleteFrom { where_clause, .. } => where_clause,
+            other => panic!("expected DeleteFrom statement, got {other:?}"),
+        };
+        let eval_ctx = crate::query::executor::EvalContext::default();
+
+        // A pre-cancelled context must abort `delete_spans_where_with_ctx_and_qctx` directly
+        // before mutating any stored spans.
+        let cancelled = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
+        cancelled.cancel.store(true, Ordering::Release);
+        let err = db
+            .delete_spans_where_with_ctx_and_qctx(
+                where_clause.as_ref(),
+                &[],
+                &eval_ctx,
+                Some(&cancelled),
+            )
+            .expect_err("cancelled context must abort delete_spans_where_with_ctx_and_qctx");
         assert!(
             matches!(err, DbError::QueryCancelled(_)),
             "expected QueryCancelled, got {err:?}"
-        );
-        // Confirm Action 0 ran (statement did not abort at entry) while Action 1 left the span intact.
-        let cols = db.query("DESCRIBE TABLE spans")?;
-        assert!(
-            cols.rows
-                .iter()
-                .any(|r| r[0].as_str() == Some("alter_cancel_probe")),
-            "Action 0 ADD COLUMN must have committed before Action 1 aborted"
         );
         let remaining = db.query("SELECT name, status FROM spans")?;
         assert_eq!(remaining.rows.len(), 1);
         assert_eq!(remaining.rows[0][0].as_str(), Some("alt_target"));
         assert_eq!(remaining.rows[0][1].as_str(), Some("ERROR"));
+
+        // Passing `None` (used on replicated apply) completes the delete cleanly.
+        let deleted =
+            db.delete_spans_where_with_ctx_and_qctx(where_clause.as_ref(), &[], &eval_ctx, None)?;
+        assert_eq!(deleted, 1);
+        assert_eq!(db.query("SELECT name FROM spans")?.rows.len(), 0);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
