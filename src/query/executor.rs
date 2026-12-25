@@ -354,7 +354,7 @@ pub struct QueryExecutionContext {
     pub live_view_cache: Arc<std::sync::Mutex<HashMap<String, Arc<QueryResult>>>>,
     /// Per-query execution statistics shared by every clone of this context (`TRA-84`, `TRA-8`).
     pub exec_stats: Arc<QueryExecStats>,
-    /// Shared collector for unmatched vector query widths when serving a coordinator `TDBR` read.
+    /// Shared collector for shard vector query width observations when serving a coordinator `TDBR` read.
     pub vector_width_report: Option<Arc<std::sync::Mutex<VectorWidthReport>>>,
 }
 
@@ -148580,14 +148580,16 @@ mod tests {
         cfg.auto_sketch_embeddings = false;
         let db = crate::engine::TrajectDb::open(cfg).unwrap();
 
-        let mut sp = Span::default();
-        sp.trace_id = TraceId::new_random();
-        sp.span_id = SpanId::new_random();
-        sp.name = "present_span".to_string();
-        sp.kind = crate::model::span::SpanKind::Llm;
-        sp.start_ns = 1_700_000_000_000_000_000;
-        sp.end_ns = 1_700_000_000_000_001_000;
-        sp.embedding = Some(vec![1.0, 0.0, 0.0, 0.0]);
+        let sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "present_span".to_string(),
+            kind: crate::model::span::SpanKind::Llm,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            ..Default::default()
+        };
         db.ingest_span(sp).unwrap();
 
         let sql = "SELECT name FROM spans WHERE name = nonexistent_span ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 5";

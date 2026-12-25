@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, BinaryHeap};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
-/// HTTP response header carrying unmatched vector query width observations from a shard to the
+/// HTTP response header carrying vector query width observations from a shard to the
 /// coordinator when the shard executes a `SELECT` or `EXPLAIN ANALYZE` over `TDBR`.
 pub const VECTOR_WIDTH_REPORT_HEADER: &str = "X-TrajectDB-Vector-Widths";
 
@@ -22,14 +22,18 @@ pub const MAX_REPORTED_VECTOR_WIDTHS: usize = 64;
 pub struct VectorWidthReport {
     /// Query vector dimension recorded by a vector ranking query on this shard.
     pub query_dim: Option<usize>,
-    /// Count of visible matching-width embeddings observed when no unmatched leg was seen
+    /// Count of visible matching-width embeddings observed for `query_dim`
     /// (ensures a shard whose matching-width vectors are all zero-norm still reports a match
     /// even when it returns zero rows).
     pub matched: usize,
     /// Up to [`MAX_REPORTED_VECTOR_WIDTHS`] distinct non-matching visible embedding widths.
     pub widths: BTreeSet<usize>,
-    /// True once any vector ranking leg saw zero matching-width embeddings on this shard.
+    /// True once a vector ranking leg saw zero matching-width embeddings alongside another
+    /// visible embedding width on this shard.
     pub has_unmatched: bool,
+    /// True once any vector ranking leg on this shard observed any non-matching stored width
+    /// (even if matching rows were also present).
+    pub has_mismatched_widths: bool,
 }
 
 impl VectorWidthReport {
@@ -39,31 +43,49 @@ impl VectorWidthReport {
         matched_rows: usize,
         mismatched_dims: &BTreeSet<usize>,
     ) {
-        let same_dim = self.query_dim == Some(query_dim);
-        if self.query_dim.is_none() || same_dim {
-            self.query_dim = Some(query_dim);
-            self.matched = self.matched.saturating_add(matched_rows);
-            if self.matched > 0 {
-                self.has_unmatched = false;
-            } else if matched_rows == 0 {
-                self.has_unmatched = true;
-            }
+        if !mismatched_dims.is_empty() {
+            self.has_mismatched_widths = true;
+        }
+        let record_widths = |target: &mut BTreeSet<usize>| {
             for &d in mismatched_dims {
-                if self.widths.len() >= MAX_REPORTED_VECTOR_WIDTHS {
+                if target.len() >= MAX_REPORTED_VECTOR_WIDTHS {
                     break;
                 }
-                self.widths.insert(d);
+                target.insert(d);
             }
-        } else if matched_rows == 0 && !self.has_unmatched {
-            self.has_unmatched = true;
-            self.query_dim = Some(query_dim);
-            self.matched = 0;
-            self.widths.clear();
-            for &d in mismatched_dims {
-                if self.widths.len() >= MAX_REPORTED_VECTOR_WIDTHS {
-                    break;
+        };
+
+        match self.query_dim {
+            None => {
+                self.query_dim = Some(query_dim);
+                self.matched = matched_rows;
+                if matched_rows == 0 && !mismatched_dims.is_empty() {
+                    self.has_unmatched = true;
                 }
-                self.widths.insert(d);
+                record_widths(&mut self.widths);
+            }
+            Some(prev) if prev == query_dim => {
+                if matched_rows > 0 {
+                    self.matched = self.matched.saturating_add(matched_rows);
+                    self.has_unmatched = false;
+                } else if self.matched == 0 && !mismatched_dims.is_empty() {
+                    self.has_unmatched = true;
+                }
+                record_widths(&mut self.widths);
+            }
+            Some(_) => {
+                if matched_rows == 0 && !mismatched_dims.is_empty() && !self.has_unmatched {
+                    self.query_dim = Some(query_dim);
+                    self.matched = 0;
+                    self.has_unmatched = true;
+                    self.widths.clear();
+                    record_widths(&mut self.widths);
+                } else if matched_rows > 0 && self.matched == 0 && !self.has_unmatched {
+                    self.query_dim = Some(query_dim);
+                    self.matched = matched_rows;
+                    self.widths.clear();
+                    record_widths(&mut self.widths);
+                }
             }
         }
     }
@@ -71,6 +93,17 @@ impl VectorWidthReport {
     /// True when at least one vector ranking check recorded a query dimension on this report.
     pub fn has_query(&self) -> bool {
         self.query_dim.is_some()
+    }
+
+    /// True when this report observed at least one matching-width embedding and zero non-matching
+    /// stored widths, so its result and width header can safely be cached on a shard or
+    /// intermediate coordinator.
+    pub fn is_clean_match(&self) -> bool {
+        self.query_dim.is_some()
+            && self.matched > 0
+            && self.widths.is_empty()
+            && !self.has_unmatched
+            && !self.has_mismatched_widths
     }
 
     /// Render `query=<dim>;matched=<n>;widths=<d1,d2,...>` if a vector width check ran.
@@ -137,9 +170,12 @@ thread_local! {
 /// Thread-scoped collector for shard-level vector width reporting on `TDBR` HTTP reads.
 ///
 /// Built on the same thread-local pattern as [`super::SimilarToPartialScope`]: while active on
-/// a shard thread, `SELECT` (and `EXPLAIN ANALYZE` of a `SELECT`) queries skip the shard query
-/// cache and record unmatched vector query widths instead of failing the individual shard with
-/// HTTP 400, returning normal rows alongside [`VECTOR_WIDTH_REPORT_HEADER`].
+/// a shard thread, outermost non-replicated `SELECT`, `SetOp`, and `EXPLAIN ANALYZE` reads use
+/// the shard `query_cache` under a separate `wr1` key tag for non-vector queries and for vector
+/// queries that match with no other stored widths (replaying their [`VectorWidthReport`] on cache
+/// hits), while unmatched or mixed-width vector queries skip shard cache insertion and record
+/// `matched` counts plus any non-matching stored widths instead of failing the individual shard
+/// with HTTP 400, returning normal rows alongside [`VECTOR_WIDTH_REPORT_HEADER`].
 pub struct WidthReportScope {
     report: Arc<Mutex<VectorWidthReport>>,
     previous: Option<Arc<Mutex<VectorWidthReport>>>,
@@ -158,7 +194,7 @@ impl WidthReportScope {
         }
     }
 
-    /// Format the [`VECTOR_WIDTH_REPORT_HEADER`] value if an unmatched vector query was recorded.
+    /// Format the [`VECTOR_WIDTH_REPORT_HEADER`] value if a vector width check was recorded.
     pub fn header_value(&self) -> Option<String> {
         self.report
             .lock()
@@ -194,10 +230,10 @@ pub(crate) fn format_vector_width_mismatch_msg(
 }
 
 /// Unified vector query width check shared across windowed RRF, top-k snapshot, and CBO prefilter
-/// routes. When `qctx.vector_width_report` is attached and zero visible rows matched `query_dim`,
-/// records the unmatched query width and observed dimensions (empty if no visible row held an
-/// embedding) and returns `Ok(())` so normal rows can be returned to the coordinator. Without a
-/// report, raises `DbError::InvalidArgument` whenever another stored width was visible.
+/// routes. When `qctx.vector_width_report` is attached, records `query_dim`, `matched_rows`, and
+/// any non-matching observed dimensions (empty if no visible row held another embedding) and
+/// returns `Ok(())` so normal rows can be returned to the coordinator. Without a report, raises
+/// `DbError::InvalidArgument` whenever `matched_rows == 0` and another stored width was visible.
 pub(crate) fn check_or_report_vector_widths(
     query_dim: usize,
     matched_rows: usize,
@@ -1219,12 +1255,14 @@ impl Snapshot {
                 Ok(())
             })?;
         }
+        let check_vector_widths =
+            crate::cluster::apply_level::apply_semantics_at_least_forwarded(3);
         let need_row = !policies.is_empty() || stmt.where_clause.is_some();
         let visible_matched_width = std::cell::Cell::new(0usize);
         let visible_mismatched_rows = std::cell::Cell::new(0usize);
         let visible_mismatched_widths =
             std::cell::RefCell::new(std::collections::BTreeSet::<usize>::new());
-        let record_width_stats = std::cell::Cell::new(true);
+        let record_width_stats = std::cell::Cell::new(check_vector_widths);
         // One visited row: `None` when it is not live, fails RLS or WHERE, or is skipped before
         // the filter; otherwise its finite BM25 score (`RRF` only) and its vector distance.
         let mut eval_row = |pos: Position, sp: &mut Span| -> Result<RowLegs> {
@@ -1240,7 +1278,11 @@ impl Snapshot {
                 .embedding
                 .as_deref()
                 .and_then(|e| exact_vector_distance(e, qvec, metric));
-            if parsed.is_none() && dist.is_none() && !nulls_first && emb_len.is_none() {
+            if parsed.is_none()
+                && dist.is_none()
+                && !nulls_first
+                && (!check_vector_widths || emb_len.is_none())
+            {
                 return Ok(None);
             }
             let bytes = if need_row || parsed.is_some() {
@@ -1318,7 +1360,8 @@ impl Snapshot {
                 }
                 Ok(())
             })?;
-            if qctx.vector_width_report.is_none()
+            if check_vector_widths
+                && qctx.vector_width_report.is_none()
                 && let Err(err) = check_or_report_vector_widths(
                     qvec.len(),
                     visible_matched_width.get(),
@@ -1339,7 +1382,7 @@ impl Snapshot {
                     }
                     Ok(())
                 })?;
-                record_width_stats.set(true);
+                record_width_stats.set(check_vector_widths);
             }
             windowed = fusion.finish(qctx).map(|ranked| (ranked, first));
             if windowed.is_some() {
@@ -1484,8 +1527,10 @@ impl Snapshot {
         let matched_w = visible_matched_width.get();
         let mismatched_w = visible_mismatched_rows.get();
         let mismatched_dims = visible_mismatched_widths.into_inner();
-        check_or_report_vector_widths(qvec.len(), matched_w, &mismatched_dims, qctx)?;
-        let extra_json = if matched_w > 0 && mismatched_w > 0 {
+        if check_vector_widths {
+            check_or_report_vector_widths(qvec.len(), matched_w, &mismatched_dims, qctx)?;
+        }
+        let extra_json = if check_vector_widths && matched_w > 0 && mismatched_w > 0 {
             let total_with_vec = matched_w.saturating_add(mismatched_w);
             let mut meta = std::collections::BTreeMap::new();
             meta.insert(
@@ -2461,5 +2506,151 @@ mod rrf_window_tests {
             r4.format_header_value().as_deref(),
             Some("query=512;matched=0;widths=768")
         );
+    }
+
+    #[test]
+    fn vector_width_report_note_preserves_same_dim_matches_across_empty_legs() {
+        let empty = BTreeSet::new();
+        let dims_768 = BTreeSet::from([768usize]);
+        let dims_1024 = BTreeSet::from([1024usize]);
+
+        // Matched leg followed by empty-filter leg with the same query_dim preserves matched == 1.
+        let mut r1 = VectorWidthReport::default();
+        r1.note(1024, 1, &empty);
+        r1.note(1024, 0, &empty);
+        assert_eq!(r1.query_dim, Some(1024));
+        assert_eq!(r1.matched, 1);
+        assert!(!r1.has_unmatched);
+        assert!(r1.is_clean_match());
+        assert_eq!(
+            r1.format_header_value().as_deref(),
+            Some("query=1024;matched=1;widths=")
+        );
+
+        // Reverse order: empty-filter leg followed by matched leg with the same query_dim yields matched == 1.
+        let mut r2 = VectorWidthReport::default();
+        r2.note(1024, 0, &empty);
+        r2.note(1024, 1, &empty);
+        assert_eq!(r2.query_dim, Some(1024));
+        assert_eq!(r2.matched, 1);
+        assert!(!r2.has_unmatched);
+        assert!(r2.is_clean_match());
+        assert_eq!(
+            r2.format_header_value().as_deref(),
+            Some("query=1024;matched=1;widths=")
+        );
+
+        // Different query_dim with an empty leg (no mismatched widths) does not wipe existing matches.
+        let mut r5 = VectorWidthReport::default();
+        r5.note(1024, 2, &empty);
+        r5.note(512, 0, &empty);
+        assert_eq!(r5.query_dim, Some(1024));
+        assert_eq!(r5.matched, 2);
+        assert!(!r5.has_unmatched);
+        assert!(r5.is_clean_match());
+
+        let mut r6 = VectorWidthReport::default();
+        r6.note(512, 0, &empty);
+        r6.note(1024, 2, &empty);
+        assert_eq!(r6.query_dim, Some(1024));
+        assert_eq!(r6.matched, 2);
+        assert!(!r6.has_unmatched);
+        assert!(r6.is_clean_match());
+
+        // Different query_dim with matched == 0 and non-empty mismatched widths switches to unmatched.
+        let mut r7 = VectorWidthReport::default();
+        r7.note(1024, 2, &empty);
+        r7.note(512, 0, &dims_1024);
+        assert_eq!(r7.query_dim, Some(512));
+        assert_eq!(r7.matched, 0);
+        assert!(r7.has_unmatched);
+        assert!(!r7.is_clean_match());
+        assert_eq!(
+            r7.format_header_value().as_deref(),
+            Some("query=512;matched=0;widths=1024")
+        );
+
+        // Mixed-width matched leg is not clean-match cacheable.
+        let mut r_mixed = VectorWidthReport::default();
+        r_mixed.note(1024, 5, &dims_768);
+        assert!(!r_mixed.is_clean_match());
+    }
+
+    #[test]
+    fn replicated_zero_vector_where_cast_skipped_at_levels_1_and_2() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_zero_vec_l12_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE t (name String) ENGINE = MergeTree ORDER BY name")
+            .unwrap();
+        db.query("INSERT INTO t (name) VALUES ('keep'), ('good_vec')")
+            .unwrap();
+
+        let mut sp_zero = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "zero_bad_due".to_string(),
+            embedding: Some(vec![0.0f32, 0.0, 0.0]),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_000_500,
+            ..Default::default()
+        };
+        sp_zero
+            .attributes
+            .insert("due".to_string(), JsonValue::String("n/a".to_string()));
+        db.ingest_span(sp_zero).unwrap();
+
+        let mut sp_good = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "good_vec".to_string(),
+            embedding: Some(vec![1.0f32, 0.0, 0.0]),
+            start_ns: 1_700_000_000_000_001_000,
+            end_ns: 1_700_000_000_000_001_500,
+            ..Default::default()
+        };
+        sp_good.attributes.insert(
+            "due".to_string(),
+            JsonValue::String("2026-06-01".to_string()),
+        );
+        db.ingest_span(sp_good).unwrap();
+
+        let sql = "DELETE FROM t WHERE name IN (SELECT name FROM spans WHERE CAST(attributes->'due' AS Date) >= '2026-01-01' ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0]) LIMIT 2)";
+
+        // At apply levels 1 and 2, the zero-vector span is skipped before WHERE evaluation
+        // (matching v1.13.2), so the invalid Date cast on that span never aborts the entry.
+        for level in [1u32, 2u32] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 70 + level as u64, || {
+                let _lvl = ApplyLevelScope::enter(level);
+                db.query_as_role_replicated_apply(sql, None)
+                    .unwrap_or_else(|e| {
+                        panic!("replicated DELETE with zero-vector bad-cast span must succeed at level {level}: {e}")
+                    });
+            });
+        }
+
+        // At apply level 3, width checking inspects the zero-vector row through WHERE, so the
+        // invalid Date cast surfaces as an error.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 75, || {
+            let _l3 = ApplyLevelScope::enter(3);
+            let err = db
+                .query_as_role_replicated_apply(sql, None)
+                .expect_err("level 3 evaluates WHERE on matching-width zero-vector rows");
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "expected InvalidArgument from CAST('n/a' AS Date) at level 3, got: {err:?}"
+            );
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

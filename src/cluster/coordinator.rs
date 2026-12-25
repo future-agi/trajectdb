@@ -14314,44 +14314,109 @@ fn stmt_is_limit_zero(stmt: Option<&crate::query::ast::Statement>) -> bool {
     }
 }
 
-/// Evaluate shard vector width reports after fan-out. Returns HTTP 400 with all observed widths
-/// only when at least one shard listed a non-matching width, every shard without the width header
-/// returned zero rows, and the query is not `LIMIT 0`.
-fn check_distributed_vector_width_reports<'a>(
+/// Evaluate shard vector width reports after fan-out.
+///
+/// - When `defer_errors` is `false` (topmost coordinator answering a client), returns HTTP 400
+///   when at least one shard listed a non-matching width, total `matched` across reported shards
+///   is zero, every shard without the width header returned zero rows, and the query is not
+///   `LIMIT 0`.
+/// - When `defer_errors` is `true` (intermediate coordinator answering an upstream coordinator
+///   over `TDBR`), never refuses on width mismatch; instead returns the merged
+///   [`crate::query::executor::VectorWidthReport`] so the intermediate coordinator forwards it in
+///   [`crate::query::executor::VECTOR_WIDTH_REPORT_HEADER`] and lets the topmost coordinator
+///   decide.
+fn evaluate_distributed_vector_width_reports<'a>(
     payloads: impl Iterator<Item = &'a ShardQueryPayload>,
     is_limit_zero: bool,
-) -> std::result::Result<(), (u16, String)> {
+    defer_errors: bool,
+) -> std::result::Result<Option<crate::query::executor::VectorWidthReport>, (u16, String)> {
     if is_limit_zero {
-        return Ok(());
+        return Ok(None);
     }
-    let mut query_dim: Option<usize> = None;
     let mut total_matched: usize = 0;
-    let mut observed_widths = std::collections::BTreeSet::<usize>::new();
+    let mut by_qdim: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>> =
+        std::collections::BTreeMap::new();
+    let mut all_observed_widths = std::collections::BTreeSet::<usize>::new();
     let mut any_unreported_with_rows = false;
+    let mut unreported_rows: usize = 0;
+    let mut first_matched_qdim: Option<usize> = None;
     for p in payloads {
         if let Some((qdim, matched, ref widths)) = p.vector_width_report {
-            if query_dim.is_none() {
-                query_dim = Some(qdim);
+            if matched > 0 && first_matched_qdim.is_none() {
+                first_matched_qdim = Some(qdim);
             }
             total_matched = total_matched.saturating_add(matched);
+            let entry = by_qdim.entry(qdim).or_default();
             for &w in widths {
-                observed_widths.insert(w);
+                if w != qdim {
+                    entry.insert(w);
+                }
+                all_observed_widths.insert(w);
             }
         } else if p.rows.len() > 0 {
             any_unreported_with_rows = true;
+            unreported_rows = unreported_rows.saturating_add(p.rows.len());
         }
     }
-    if let Some(qdim) = query_dim
-        && !observed_widths.is_empty()
-        && total_matched == 0
-        && !any_unreported_with_rows
-    {
-        return Err((
-            400,
-            crate::query::executor::format_vector_width_mismatch_msg(qdim, &observed_widths),
-        ));
+    if by_qdim.is_empty() {
+        return Ok(None);
     }
-    Ok(())
+    if total_matched > 0 || any_unreported_with_rows {
+        let qdim = first_matched_qdim
+            .or_else(|| by_qdim.keys().next().copied())
+            .unwrap();
+        let matched = if total_matched > 0 {
+            total_matched
+        } else {
+            unreported_rows.max(1)
+        };
+        return Ok(Some(crate::query::executor::VectorWidthReport {
+            query_dim: Some(qdim),
+            matched,
+            widths: std::collections::BTreeSet::new(),
+            has_unmatched: false,
+            has_mismatched_widths: !all_observed_widths.is_empty(),
+        }));
+    }
+    // Prefer a reported query dimension absent from every shard's observed widths so the error
+    // lists all cluster-wide widths without self-contradicting.
+    let chosen: Option<(usize, std::collections::BTreeSet<usize>)> = by_qdim
+        .iter()
+        .find(|(qdim, widths)| !widths.is_empty() && !all_observed_widths.contains(*qdim))
+        .map(|(&qdim, _)| (qdim, all_observed_widths.clone()))
+        .or_else(|| {
+            // Otherwise (e.g. a multi-width UNION where each shard lacked a different branch's
+            // width), report only the non-matching widths recorded for that specific query
+            // dimension so the error never lists `qdim` among its own available dimensions.
+            by_qdim
+                .iter()
+                .find(|(_, widths)| !widths.is_empty())
+                .map(|(&qdim, widths)| (qdim, widths.clone()))
+        });
+    if let Some((qdim, widths)) = chosen {
+        if !defer_errors {
+            return Err((
+                400,
+                crate::query::executor::format_vector_width_mismatch_msg(qdim, &widths),
+            ));
+        }
+        return Ok(Some(crate::query::executor::VectorWidthReport {
+            query_dim: Some(qdim),
+            matched: 0,
+            widths,
+            has_unmatched: true,
+            has_mismatched_widths: true,
+        }));
+    }
+    // Every reported shard had matched == 0 and empty widths (e.g. empty shards under this mixer).
+    let qdim = *by_qdim.keys().next().unwrap();
+    Ok(Some(crate::query::executor::VectorWidthReport {
+        query_dim: Some(qdim),
+        matched: 0,
+        widths: std::collections::BTreeSet::new(),
+        has_unmatched: false,
+        has_mismatched_widths: false,
+    }))
 }
 
 /// Encode tabular query results directly into TrajectDB's compact internal binary frame (`TDBR`).
@@ -15070,6 +15135,7 @@ struct MergedQueryResult {
     segments_pruned: i64,
     elapsed_ms: f64,
     no_cache: bool,
+    vector_width_report: Option<crate::query::executor::VectorWidthReport>,
 }
 
 impl MergedQueryResult {
@@ -17178,7 +17244,31 @@ fn execute_scatter_gather_sql(
     extra_req_obj: Option<JsonValue>,
     fwd_hdrs: &[(String, String)],
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
-    execute_scatter_gather_sql_cancellable(state, sql_text, extra_req_obj, fwd_hdrs, None)
+    execute_scatter_gather_sql_cancellable_ex(
+        state,
+        sql_text,
+        extra_req_obj,
+        fwd_hdrs,
+        None,
+        false,
+    )
+}
+
+fn execute_scatter_gather_sql_with_width_defer(
+    state: &CoordinatorState,
+    sql_text: &str,
+    extra_req_obj: Option<JsonValue>,
+    fwd_hdrs: &[(String, String)],
+    defer_vector_width_errors: bool,
+) -> std::result::Result<MergedQueryResult, (u16, String)> {
+    execute_scatter_gather_sql_cancellable_ex(
+        state,
+        sql_text,
+        extra_req_obj,
+        fwd_hdrs,
+        None,
+        defer_vector_width_errors,
+    )
 }
 
 fn execute_scatter_gather_sql_cancellable(
@@ -17187,6 +17277,24 @@ fn execute_scatter_gather_sql_cancellable(
     extra_req_obj: Option<JsonValue>,
     fwd_hdrs: &[(String, String)],
     cancelled: Option<&AtomicBool>,
+) -> std::result::Result<MergedQueryResult, (u16, String)> {
+    execute_scatter_gather_sql_cancellable_ex(
+        state,
+        sql_text,
+        extra_req_obj,
+        fwd_hdrs,
+        cancelled,
+        false,
+    )
+}
+
+fn execute_scatter_gather_sql_cancellable_ex(
+    state: &CoordinatorState,
+    sql_text: &str,
+    extra_req_obj: Option<JsonValue>,
+    fwd_hdrs: &[(String, String)],
+    cancelled: Option<&AtomicBool>,
+    defer_vector_width_errors: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err((499, "Query was cancelled".into()));
@@ -17223,14 +17331,16 @@ fn execute_scatter_gather_sql_cancellable(
             return Ok(out);
         }
     }
-    let res = execute_scatter_gather_sql_depth_cancellable(
+    let res = execute_scatter_gather_sql_depth_cancellable_ex(
         state,
         sql_text,
         extra_req_obj,
         fwd_hdrs,
         0,
         false,
+        true,
         cancelled,
+        defer_vector_width_errors,
     )?;
     if !res.no_cache
         && let Some(ck) = cache_key
@@ -17262,15 +17372,18 @@ fn execute_scatter_gather_sql_depth(
     fwd_hdrs: &[(String, String)],
     subquery_depth: usize,
     allow_mv_state: bool,
+    defer_vector_width_errors: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
-    execute_scatter_gather_sql_depth_cancellable(
+    execute_scatter_gather_sql_depth_cancellable_ex(
         state,
         sql_text,
         extra_req_obj,
         fwd_hdrs,
         subquery_depth,
         allow_mv_state,
+        true,
         None,
+        defer_vector_width_errors,
     )
 }
 
@@ -17296,27 +17409,6 @@ fn is_definite_legacy_dremel_route_error(code: u16, msg: &str) -> bool {
             || low.contains("route not found"))
 }
 
-fn execute_scatter_gather_sql_depth_cancellable(
-    state: &CoordinatorState,
-    sql_text: &str,
-    extra_req_obj: Option<JsonValue>,
-    fwd_hdrs: &[(String, String)],
-    subquery_depth: usize,
-    allow_mv_state: bool,
-    cancelled: Option<&AtomicBool>,
-) -> std::result::Result<MergedQueryResult, (u16, String)> {
-    execute_scatter_gather_sql_depth_cancellable_ex(
-        state,
-        sql_text,
-        extra_req_obj,
-        fwd_hdrs,
-        subquery_depth,
-        allow_mv_state,
-        true,
-        cancelled,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn execute_scatter_gather_sql_depth_cancellable_ex(
     state: &CoordinatorState,
@@ -17327,6 +17419,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     allow_mv_state: bool,
     allow_internal_mv_state_merge: bool,
     cancelled: Option<&AtomicBool>,
+    defer_vector_width_errors: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     const MAX_DERIVED_SUBQUERY_DEPTH: usize = 8;
     let start = Instant::now();
@@ -17570,6 +17663,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 start,
                 subquery_depth,
                 allow_mv_state,
+                defer_vector_width_errors,
             );
         }
         if let Some(ref mut sel) = parsed_select {
@@ -17600,6 +17694,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                     start,
                     subquery_depth,
                     allow_mv_state,
+                    defer_vector_width_errors,
                 );
             }
             // Distributed Arrow IPC Shuffle Exchange:
@@ -17770,6 +17865,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                     segments_pruned: qr.segments_pruned as i64,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                     no_cache: can_shuffle_join,
+                    vector_width_report: None,
                 });
             }
             if select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state) {
@@ -18459,6 +18555,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 allow_mv_state,
                 false,
                 cancelled,
+                defer_vector_width_errors,
             );
         }
         if results.iter().any(|(_, _, r)| {
@@ -18491,9 +18588,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             total_pruned += p.segments_pruned;
             shard_vals.push((shard_id, p));
         }
-        check_distributed_vector_width_reports(
+        let explain_width_report = evaluate_distributed_vector_width_reports(
             shard_vals.iter().map(|(_, p)| p),
             is_limit_zero,
+            defer_vector_width_errors,
         )?;
 
         if emode == ExplainMode::Estimate {
@@ -18542,6 +18640,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 segments_pruned: total_pruned,
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 no_cache: true,
+                vector_width_report: explain_width_report,
             });
         }
 
@@ -18592,6 +18691,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             segments_pruned: total_pruned,
             elapsed_ms,
             no_cache: true,
+            vector_width_report: explain_width_report,
         });
     }
 
@@ -18613,7 +18713,17 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         any_no_cache |= p.no_cache;
         payloads.push(p);
     }
-    check_distributed_vector_width_reports(payloads.iter(), is_limit_zero)?;
+    let merged_width_report = evaluate_distributed_vector_width_reports(
+        payloads.iter(),
+        is_limit_zero,
+        defer_vector_width_errors,
+    )?;
+    if merged_width_report
+        .as_ref()
+        .is_some_and(|r| !r.is_clean_match())
+    {
+        any_no_cache = true;
+    }
 
     // Two-phase / N-tier Dremel distributed re-aggregation:
     // Fast Path A: Zero-Copy Direct-from-TDBR Streaming Reducer (C4, C7, C8 — ZERO per-row heap allocs!).
@@ -18855,6 +18965,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 segments_pruned: total_pruned,
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 no_cache: any_no_cache,
+                vector_width_report: merged_width_report,
             });
         }
         rows_acc
@@ -19060,6 +19171,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         segments_pruned: total_pruned,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         no_cache: any_no_cache,
+        vector_width_report: merged_width_report,
     })
 }
 
@@ -20125,11 +20237,22 @@ fn scatter_gather_query(
     {
         return resp;
     }
-    let merged = match execute_scatter_gather_sql(state, &sql_text, parsed_req_obj, fwd_hdrs) {
+    let want_tdbr = accepts_tdbr(&req.headers);
+    let merged = match execute_scatter_gather_sql_with_width_defer(
+        state,
+        &sql_text,
+        parsed_req_obj,
+        fwd_hdrs,
+        want_tdbr,
+    ) {
         Ok(m) => m,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
     };
-    if accepts_tdbr(&req.headers) {
+    if want_tdbr {
+        let width_hdr = merged
+            .vector_width_report
+            .as_ref()
+            .and_then(|r| r.format_header_value());
         let rows_pos = MergedQueryResult::take_positional_rows(&merged.columns, merged.rows);
         if let Ok(frame) = encode_tdbr(
             &merged.columns,
@@ -20138,7 +20261,11 @@ fn scatter_gather_query(
             merged.segments_scanned.max(0) as u64,
             merged.segments_pruned.max(0) as u64,
         ) {
-            return HttpResponse::bytes(200, TDBR_MEDIA_TYPE, frame);
+            let mut resp = HttpResponse::bytes(200, TDBR_MEDIA_TYPE, frame);
+            if let Some(hdr) = width_hdr {
+                resp = resp.with_header(crate::query::executor::VECTOR_WIDTH_REPORT_HEADER, hdr);
+            }
+            return resp;
         }
         let row_count = rows_pos.len() as i64;
         let obj_rows = MergedQueryResult::take_object_rows(
@@ -20165,7 +20292,11 @@ fn scatter_gather_query(
             JsonValue::Int(merged.segments_pruned),
         );
         out.insert("elapsed_ms".into(), JsonValue::Float(merged.elapsed_ms));
-        return HttpResponse::json(200, JsonValue::Object(out).to_canonical_string());
+        let mut resp = HttpResponse::json(200, JsonValue::Object(out).to_canonical_string());
+        if let Some(hdr) = width_hdr {
+            resp = resp.with_header(crate::query::executor::VECTOR_WIDTH_REPORT_HEADER, hdr);
+        }
+        return resp;
     }
     let row_count = merged.rows.len() as i64;
     let has_dup_cols = merged.columns.len() > 1
@@ -29861,7 +29992,7 @@ fn format_expr_with_mode(
             Literal::Int(i) => i.to_string(),
             Literal::UInt(u) => u.to_string(),
             Literal::Float(f) => {
-                if f.is_finite() {
+                if mode == ExprFormatMode::Sql && f.is_finite() {
                     let s = format!("{f}");
                     if s.contains('.') || s.contains('e') || s.contains('E') {
                         s
@@ -37516,6 +37647,7 @@ struct SetOpTrailing<'a> {
 /// Split a top-level `UNION [ALL|DISTINCT] | INTERSECT | EXCEPT` query into `(op, branch_sql)`
 /// segments ignoring quoted strings and parenthesized subqueries, then execute each branch via
 /// full Coordinator scatter-gather and combine rows with exact SQL set semantics!
+#[allow(clippy::too_many_arguments)]
 fn execute_distributed_set_op(
     state: &CoordinatorState,
     sql_text: &str,
@@ -37524,6 +37656,7 @@ fn execute_distributed_set_op(
     start: Instant,
     subquery_depth: usize,
     allow_mv_state: bool,
+    defer_vector_width_errors: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     use crate::query::ast::SetOpKind;
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
@@ -37713,6 +37846,7 @@ fn execute_distributed_set_op(
     let mut total_pruned = 0i64;
     let mut any_no_cache = false;
 
+    let mut merged_width_report: Option<crate::query::executor::VectorWidthReport> = None;
     let mut evaluated: Vec<(Option<SetOpKind>, Vec<JsonValue>)> = Vec::with_capacity(parts.len());
     for (idx, (op_opt, branch_sql)) in parts.into_iter().enumerate() {
         let b_res = execute_scatter_gather_sql_depth(
@@ -37722,15 +37856,31 @@ fn execute_distributed_set_op(
             fwd_hdrs,
             subquery_depth + 1,
             allow_mv_state,
+            defer_vector_width_errors,
         )?;
         total_shards = total_shards.max(b_res.shards_queried);
         total_scanned += b_res.segments_scanned;
         total_pruned += b_res.segments_pruned;
         any_no_cache |= b_res.no_cache;
+        if let Some(rep) = b_res.vector_width_report
+            && let Some(qdim) = rep.query_dim
+        {
+            let target = merged_width_report.get_or_insert_with(Default::default);
+            target.note(qdim, rep.matched, &rep.widths);
+            if rep.has_mismatched_widths {
+                target.has_mismatched_widths = true;
+            }
+        }
         if idx == 0 {
             columns = b_res.columns;
         }
         evaluated.push((op_opt, b_res.rows));
+    }
+    if merged_width_report
+        .as_ref()
+        .is_some_and(|r| !r.is_clean_match())
+    {
+        any_no_cache = true;
     }
 
     let apply_set_op = |mut left_rows: Vec<JsonValue>,
@@ -37879,6 +38029,7 @@ fn execute_distributed_set_op(
         segments_pruned: total_pruned,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         no_cache: any_no_cache,
+        vector_width_report: merged_width_report,
     })
 }
 
@@ -40654,6 +40805,7 @@ fn eval_select_over_derived_table_with_dialect(
     Ok((out_cols, out_rows))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_derived_subquery_select(
     state: &CoordinatorState,
     sql_text: &str,
@@ -40662,6 +40814,7 @@ fn execute_derived_subquery_select(
     start: Instant,
     subquery_depth: usize,
     allow_mv_state: bool,
+    defer_vector_width_errors: bool,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     if select_contains_internal_dremel_agg(outer_sel) {
         return Err((400, "unknown SQL function __MV_STATE_MERGE__".into()));
@@ -40688,6 +40841,7 @@ fn execute_derived_subquery_select(
         fwd_hdrs,
         subquery_depth + 1,
         true,
+        defer_vector_width_errors,
     )?;
     let inner_rows_pos =
         MergedQueryResult::take_positional_rows(&inner_res.columns, inner_res.rows);
@@ -40705,6 +40859,7 @@ fn execute_derived_subquery_select(
         segments_pruned: inner_res.segments_pruned,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         no_cache: inner_res.no_cache,
+        vector_width_report: inner_res.vector_width_report,
     })
 }
 
@@ -55882,6 +56037,90 @@ mod route_fence_cutover_tests {
         // Tableless subqueries are always allowed.
         let tableless = parse("DELETE FROM events WHERE user_id IN (SELECT 'u1')");
         assert!(!dml_subquery_reads_shard_rows(&tableless, "default", true));
+    }
+
+    #[test]
+    fn distributed_vector_width_reports_never_self_contradict() {
+        let make_payload = |report: Option<(usize, usize, Vec<usize>)>, n_rows: usize| {
+            let rows = (0..n_rows).map(|i| vec![JsonValue::Int(i as i64)]).collect();
+            ShardQueryPayload {
+                columns: vec!["x".to_string()],
+                rows: ShardRows::Json(rows),
+                elapsed_ms: 0.0,
+                segments_scanned: 0,
+                segments_pruned: 0,
+                text_output: None,
+                no_cache: false,
+                vector_width_report: report,
+            }
+        };
+
+        // 1. Multi-width shards where shard 0 lacked 1024 (saw 768) and shard 1 lacked 768 (saw 1024):
+        //    must return HTTP 400 without listing the reported query dimension among available dimensions.
+        let p_s0 = make_payload(Some((1024, 0, vec![768])), 0);
+        let p_s1 = make_payload(Some((768, 0, vec![1024])), 0);
+        for order in [[&p_s0, &p_s1], [&p_s1, &p_s0]] {
+            let (code, msg) =
+                evaluate_distributed_vector_width_reports(order.into_iter(), false, false)
+                    .expect_err("mutually unmatched multi-width reports must return 400");
+            assert_eq!(code, 400);
+            assert_eq!(
+                msg,
+                "vector query dimension 768 does not match any visible stored embedding (available dimensions: [1024])",
+                "error message must not self-contradict: {msg}"
+            );
+        }
+
+        // 2. Multi-width shards where one query dimension (512) is absent across every shard:
+        //    prefer 512 and list all cluster-wide observed widths [768, 1024].
+        let p_q1024 = make_payload(Some((1024, 0, vec![768])), 0);
+        let p_q512 = make_payload(Some((512, 0, vec![1024])), 0);
+        let (code, msg) =
+            evaluate_distributed_vector_width_reports([&p_q1024, &p_q512].into_iter(), false, false)
+                .expect_err("cluster-wide unmatched 512D report must return 400");
+        assert_eq!(code, 400);
+        assert_eq!(
+            msg,
+            "vector query dimension 512 does not match any visible stored embedding (available dimensions: [768, 1024])"
+        );
+
+        // 2b. With defer_errors=true (intermediate coordinator answering TDBR), returns Ok(Some(report))
+        //     instead of 400 so the upstream coordinator decides.
+        let deferred =
+            evaluate_distributed_vector_width_reports([&p_q1024, &p_q512].into_iter(), false, true)
+                .expect("intermediate coordinator must defer width mismatch error")
+                .expect("deferred report must be present");
+        assert_eq!(
+            deferred.format_header_value().as_deref(),
+            Some("query=512;matched=0;widths=768,1024")
+        );
+        assert!(!deferred.is_clean_match());
+
+        // 3. Any positive matched count suppresses HTTP 400.
+        let p_matched = make_payload(Some((1024, 1, vec![])), 0);
+        let merged_ok =
+            evaluate_distributed_vector_width_reports([&p_s0, &p_matched].into_iter(), false, true)
+                .expect("matched shard must suppress 400")
+                .expect("matched report must be forwarded");
+        assert_eq!(
+            merged_ok.format_header_value().as_deref(),
+            Some("query=1024;matched=1;widths=")
+        );
+
+        // 4. LIMIT 0 and unreported shards returning rows both suppress HTTP 400.
+        assert!(
+            evaluate_distributed_vector_width_reports([&p_s0, &p_s1].into_iter(), true, false)
+                .is_ok()
+        );
+        let p_unreported = make_payload(None, 1);
+        let unrep_ok = evaluate_distributed_vector_width_reports(
+            [&p_s0, &p_unreported].into_iter(),
+            false,
+            true,
+        )
+        .expect("unreported shard with rows must suppress 400")
+        .expect("deferred report must mark positive match");
+        assert!(unrep_ok.matched >= 1);
     }
 
 }
