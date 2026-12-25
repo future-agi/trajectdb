@@ -2811,3 +2811,161 @@ fn coordinator_dictionary_functions_refused_in_derived_and_shuffle() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn forest_refused() {
+    use trajectdb::codec::json::JsonValue;
+
+    let dir = make_temp_dir("coord_forest_refused");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+    // Seed 8 traces in prompt_group 'g' across both shards (reward 0 on one shard, 1 on the other).
+    for i in 1..=8u64 {
+        let tid = format!("{:032x}", u128::from(i) * 0x9e37_79b9_7f4a_7c15_u128);
+        let sid = format!("{:016x}", i);
+        let sp = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"turn","kind":"LLM","start_ns":1000,"end_ns":2000,"input_messages":[{{"role":"user","content":"Q"}}],"output_text":"ans_{i}"}}]"#
+        );
+        let (st, b) = http_request(&coord, "POST", "/api/v1/spans/batch", &sp);
+        assert!((200..=299).contains(&st), "seed span {i} failed ({st}): {b}");
+    }
+    let mut on_s0 = 0usize;
+    let mut on_s1 = 0usize;
+    for i in 1..=8u64 {
+        let tid = format!("{:032x}", u128::from(i) * 0x9e37_79b9_7f4a_7c15_u128);
+        let c0 = count_rows(&a0, &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'"));
+        let reward = if c0 > 0 {
+            on_s0 += 1;
+            0.0
+        } else {
+            on_s1 += 1;
+            1.0
+        };
+        let sig = format!(
+            r#"{{"signal_id":"sig_{i}","trace_id":"{tid}","rollout_group_id":"g","outcome_reward":{reward}}}"#
+        );
+        let (st, b) = http_request(&coord, "POST", "/api/v1/rl/signals", &sig);
+        assert!((200..=299).contains(&st), "seed rl signal {i} failed ({st}): {b}");
+    }
+    assert!(on_s0 > 0 && on_s1 > 0, "traces must span both shards: s0={on_s0} s1={on_s1}");
+
+    let q_forest = r#"{"query":"SELECT * FROM ROLLOUT_FOREST(prompt_group = 'g')"}"#;
+    let (st_q, body_q) = http_request(&coord, "POST", "/api/v1/query", q_forest);
+    assert_eq!(
+        st_q, 400,
+        "SQL ROLLOUT_FOREST(prompt_group='g') through coordinator must return 400, got {st_q}: {body_q}"
+    );
+    assert!(
+        body_q.contains("prompt group"),
+        "ROLLOUT_FOREST refusal should include the route reason: {body_q}"
+    );
+
+    let (st_fl, body_fl) = http_request(&coord, "POST", "/api/v1/flight/query", q_forest);
+    assert_eq!(
+        st_fl, 400,
+        "Arrow SQL ROLLOUT_FOREST(prompt_group='g') must return 400, got {st_fl}: {body_fl}"
+    );
+
+    let q_join = r#"{"query":"SELECT f.node_hash, s.name FROM ROLLOUT_FOREST(prompt_group = 'g') f JOIN spans s ON f.trace_id = s.trace_id"}"#;
+    let (st_jn, body_jn) = http_request(&coord, "POST", "/api/v1/query", q_join);
+    assert_eq!(
+        st_jn, 400,
+        "JOIN with ROLLOUT_FOREST(prompt_group='g') must return 400, got {st_jn}: {body_jn}"
+    );
+
+    // Bare ROLLOUT_FOREST() and bare rollout_forest also return 400 when no custom table of that name exists.
+    for bare_q in [
+        r#"{"query":"SELECT * FROM ROLLOUT_FOREST()"}"#,
+        r#"{"query":"SELECT * FROM rollout_forest"}"#,
+    ] {
+        let (st_b, body_b) = http_request(&coord, "POST", "/api/v1/query", bare_q);
+        assert_eq!(
+            st_b, 400,
+            "bare ROLLOUT_FOREST without a custom table must return 400 for {bare_q}, got {st_b}: {body_b}"
+        );
+        assert!(
+            body_b.contains("prompt group"),
+            "bare ROLLOUT_FOREST refusal should include the route reason: {body_b}"
+        );
+    }
+
+    // Positive control: a custom table literally named `rollout_forest` queried without arguments still works.
+    let (st_ct, body_ct) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/query",
+        r#"{"query":"CREATE TABLE rollout_forest (trace_id String, id Int64) ENGINE = MergeTree() ORDER BY id"}"#,
+    );
+    assert_eq!(st_ct, 200, "create custom table rollout_forest: {body_ct}");
+    let (st_in, body_in) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/query",
+        r#"{"query":"INSERT INTO rollout_forest VALUES ('00000000000000000000000000000001', 1), ('00000000000000000000000000000002', 2)"}"#,
+    );
+    assert_eq!(st_in, 200, "insert into custom rollout_forest: {body_in}");
+    let (st_rd, body_rd) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/query",
+        r#"{"query":"SELECT id FROM rollout_forest ORDER BY id"}"#,
+    );
+    assert_eq!(st_rd, 200, "select from custom rollout_forest: {body_rd}");
+    let parsed = json::parse(&body_rd).unwrap();
+    let rows = parsed.get("rows").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(rows.len(), 2, "custom table rollout_forest must return both rows: {body_rd}");
+
+    // Caller permission check runs before the multi-shard 400 refusal: an ungranted role gets 403.
+    let query_with_key = |addr: &str, key: &str, sql: &str| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.into()).to_canonical_string()
+        );
+        let (st, _, b) = http_raw(
+            addr,
+            "POST",
+            "/api/v1/query",
+            &[("X-API-Key", key)],
+            body.as_bytes(),
+        );
+        (st, String::from_utf8_lossy(&b).into_owned())
+    };
+    for sa in [&a0, &a1] {
+        let (st, b) = http_request(
+            sa,
+            "POST",
+            "/api/v1/query",
+            r#"{"query":"CREATE ROLE owner_su SUPERUSER API_KEY 'sk-su'"}"#,
+        );
+        assert_eq!(st, 200, "create superuser on {sa} failed ({st}): {b}");
+        let (st, b) = query_with_key(sa, "sk-su", "CREATE ROLE no_spans_reader API_KEY 'sk-denied'");
+        assert_eq!(st, 200, "create ungranted role on {sa} failed ({st}): {b}");
+    }
+    let (st_unauth, body_unauth) = http_request(&coord, "POST", "/api/v1/query", q_forest);
+    assert_eq!(
+        st_unauth, 401,
+        "unauthenticated query on ROLLOUT_FOREST(...) must get 401, got {st_unauth}: {body_unauth}"
+    );
+    let (st_dn, body_dn) = query_with_key(
+        &coord,
+        "sk-denied",
+        "SELECT * FROM ROLLOUT_FOREST(prompt_group = 'g')",
+    );
+    assert_eq!(
+        st_dn, 403,
+        "ungranted role querying ROLLOUT_FOREST(...) must get 403, got {st_dn}: {body_dn}"
+    );
+    let (st_su, body_su) = query_with_key(
+        &coord,
+        "sk-su",
+        "SELECT * FROM ROLLOUT_FOREST(prompt_group = 'g')",
+    );
+    assert_eq!(
+        st_su, 400,
+        "authorized role querying ROLLOUT_FOREST(...) must still get 400, got {st_su}: {body_su}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

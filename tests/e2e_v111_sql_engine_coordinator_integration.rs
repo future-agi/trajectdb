@@ -1160,3 +1160,215 @@ fn test_v111_e2e_05_streaming_admin_sql_and_coordinator_spill_skew_integration()
     coord.stop();
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn rollup_refused() {
+    use super::cluster_http_common::*;
+    use trajectdb::codec::json;
+
+    let dir = make_temp_dir("coord_rollup_refused");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+    for name in ["v", "a", "b"] {
+        let create_body = format!(
+            r#"{{"name":"{name}","bucket_secs":60,"group_by":["model"],"metrics":["COUNT"]}}"#
+        );
+        let (st_cr, body_cr) =
+            http_request(&coord, "POST", "/api/v1/streaming/rollups", &create_body);
+        assert!(
+            st_cr == 200 || st_cr == 201,
+            "create streaming rollup '{name}' failed ({st_cr}): {body_cr}"
+        );
+    }
+
+    // Ingest same-minute spans of model 'm1' across both shards so each shard holds a partial bucket.
+    let now_ns = now_unix_nanos();
+    let bucket_ns = (now_ns / 60_000_000_000) * 60_000_000_000 + 1_000_000_000;
+    let spans: Vec<String> = (1..=24u64)
+        .map(|i| {
+            format!(
+                r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"r_{i}","model":"m1","start_ns":{bucket_ns},"end_ns":{}}}"#,
+                u128::from(i) * 0x9e37_79b9_7f4a_7c15_u128,
+                i,
+                bucket_ns + 1_000
+            )
+        })
+        .collect();
+    let batch = format!("[{}]", spans.join(","));
+    let (st_ing, body_ing) = http_request(&coord, "POST", "/api/v1/spans/batch", &batch);
+    assert!(
+        (200..=299).contains(&st_ing),
+        "ingest spans failed ({st_ing}): {body_ing}"
+    );
+
+    let query = |addr: &str, sql: &str| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.into()).to_canonical_string()
+        );
+        http_request(addr, "POST", "/api/v1/query", &body)
+    };
+
+    // Confirm both shards have partial rows in rollup('v').
+    for (idx, sa) in [&a0, &a1].iter().enumerate() {
+        let (st, b) = query(sa, "SELECT * FROM rollup('v')");
+        assert_eq!(st, 200, "shard {idx} rollup failed: {b}");
+        let v = json::parse(&b).unwrap();
+        let rows = v.get("rows").and_then(JsonValue::as_array).unwrap();
+        assert!(!rows.is_empty(), "shard {idx} must have partial rollup rows: {b}");
+    }
+
+    // Raw SELECT * FROM rollup('v') through coordinator must return 400.
+    let (st_raw, body_raw) = query(&coord, "SELECT * FROM rollup('v')");
+    assert_eq!(
+        st_raw, 400,
+        "SELECT * FROM rollup('v') through coordinator must return 400, got {st_raw}: {body_raw}"
+    );
+
+    // JOIN with rollup('v') through coordinator must return 400.
+    let (st_join, body_join) = query(
+        &coord,
+        "SELECT r.model, s.name FROM rollup('v') r JOIN spans s ON r.model = s.model",
+    );
+    assert_eq!(
+        st_join, 400,
+        "JOIN with rollup('v') through coordinator must return 400, got {st_join}: {body_join}"
+    );
+
+    // Window function without GROUP BY/aggregate over rollup('v') must return 400.
+    let (st_win, body_win) = query(
+        &coord,
+        "SELECT model, SUM(count) OVER () FROM rollup('v')",
+    );
+    assert_eq!(
+        st_win, 400,
+        "window over rollup('v') through coordinator must return 400, got {st_win}: {body_win}"
+    );
+
+    // Re-aggregating additive counts (direct and via derived table) remains supported and exact (24).
+    for sql in [
+        "SELECT model, SUM(count) AS total FROM rollup('v') GROUP BY model",
+        "SELECT model, SUM(count) AS total FROM (SELECT * FROM rollup('v')) t GROUP BY model",
+    ] {
+        let (st_ok, body_ok) = query(&coord, sql);
+        assert_eq!(st_ok, 200, "summed rollup `{sql}` failed ({st_ok}): {body_ok}");
+        let v = json::parse(&body_ok).unwrap();
+        let rows = v.get("rows").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(rows.len(), 1, "expected 1 merged model row for `{sql}`: {body_ok}");
+        let total = rows[0]
+            .get("total")
+            .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)));
+        assert_eq!(total, Some(24), "expected summed count 24 for `{sql}`: {body_ok}");
+    }
+
+    // HAVING on an alias over rollup('v') stays allowed (200), matching v1.13.2.
+    let (st_hav, body_hav) = query(
+        &coord,
+        "SELECT model, SUM(count) AS n FROM rollup('v') GROUP BY model HAVING n > 100",
+    );
+    assert_eq!(
+        st_hav, 200,
+        "rollup GROUP BY ... HAVING n > 100 must return 200, got {st_hav}: {body_hav}"
+    );
+    let hav_v = json::parse(&body_hav).unwrap();
+    let hav_rows = hav_v.get("rows").and_then(JsonValue::as_array).unwrap();
+    assert!(
+        hav_rows.is_empty(),
+        "expected 0 rows for HAVING n > 100 when total is 24: {body_hav}"
+    );
+    let (st_hav23, body_hav23) = query(
+        &coord,
+        "SELECT model, SUM(count) AS n FROM rollup('v') GROUP BY model HAVING n > 23",
+    );
+    assert_eq!(
+        st_hav23, 200,
+        "rollup GROUP BY ... HAVING n > 23 must return 200, got {st_hav23}: {body_hav23}"
+    );
+    let hav23_v = json::parse(&body_hav23).unwrap();
+    let hav23_rows = hav23_v.get("rows").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(
+        hav23_rows.len(),
+        1,
+        "expected 1 row for HAVING n > 23 when total is 24: {body_hav23}"
+    );
+    let hav23_n = hav23_rows[0]
+        .get("n")
+        .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)));
+    assert_eq!(hav23_n, Some(24), "expected n=24 for HAVING n > 23: {body_hav23}");
+
+    // Aggregating over a UNION ALL of rollups stays allowed (200) with exact total (24 + 24 = 48),
+    // while a raw UNION ALL of rollups without an outer aggregate returns 400.
+    let (st_ua_ok, body_ua_ok) = query(
+        &coord,
+        "SELECT model, SUM(count) AS n FROM (SELECT model, count FROM rollup('a') UNION ALL SELECT model, count FROM rollup('b')) t GROUP BY model",
+    );
+    assert_eq!(
+        st_ua_ok, 200,
+        "aggregated UNION ALL of rollups must return 200, got {st_ua_ok}: {body_ua_ok}"
+    );
+    let ua_v = json::parse(&body_ua_ok).unwrap();
+    let ua_rows = ua_v.get("rows").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(
+        ua_rows.len(),
+        1,
+        "expected 1 merged model row for aggregated UNION ALL of rollups: {body_ua_ok}"
+    );
+    let ua_total = ua_rows[0]
+        .get("n")
+        .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)));
+    assert_eq!(
+        ua_total,
+        Some(48),
+        "expected summed count 48 across rollup('a') UNION ALL rollup('b'): {body_ua_ok}"
+    );
+    let (st_ua_bad, body_ua_bad) = query(
+        &coord,
+        "SELECT * FROM rollup('a') UNION ALL SELECT * FROM rollup('b')",
+    );
+    assert_eq!(
+        st_ua_bad, 400,
+        "raw UNION ALL of rollups must return 400, got {st_ua_bad}: {body_ua_bad}"
+    );
+
+    // Caller permission check runs before the multi-shard 400 refusal: an ungranted role gets 403.
+    let query_with_key = |addr: &str, key: &str, sql: &str| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.into()).to_canonical_string()
+        );
+        let (st, _, b) = http_raw(
+            addr,
+            "POST",
+            "/api/v1/query",
+            &[("X-API-Key", key)],
+            body.as_bytes(),
+        );
+        (st, String::from_utf8_lossy(&b).into_owned())
+    };
+    for sa in [&a0, &a1] {
+        let (st, b) = query(sa, "CREATE ROLE owner_su SUPERUSER API_KEY 'sk-su'");
+        assert_eq!(st, 200, "create superuser on {sa} failed ({st}): {b}");
+        let (st, b) = query_with_key(sa, "sk-su", "CREATE ROLE no_spans_reader API_KEY 'sk-denied'");
+        assert_eq!(st, 200, "create ungranted role on {sa} failed ({st}): {b}");
+    }
+    let (st_unauth, body_unauth) = query(&coord, "SELECT * FROM rollup('v')");
+    assert_eq!(
+        st_unauth, 401,
+        "unauthenticated query on raw rollup('v') must get 401, got {st_unauth}: {body_unauth}"
+    );
+    let (st_dn, body_dn) = query_with_key(&coord, "sk-denied", "SELECT * FROM rollup('v')");
+    assert_eq!(
+        st_dn, 403,
+        "ungranted role querying raw rollup('v') must get 403, got {st_dn}: {body_dn}"
+    );
+    let (st_su, body_su) = query_with_key(&coord, "sk-su", "SELECT * FROM rollup('v')");
+    assert_eq!(
+        st_su, 400,
+        "authorized role querying raw rollup('v') must still get 400, got {st_su}: {body_su}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
