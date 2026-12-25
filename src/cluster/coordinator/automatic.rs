@@ -262,6 +262,43 @@ impl AutomaticSplit {
         Ok(())
     }
 
+    fn check_spare_inventory(&self) -> Result<()> {
+        let active_ring = self.controller.active_ring();
+        let sources: Vec<(u32, Vec<String>)> = active_ring
+            .all_shards()
+            .into_iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect();
+        let min_existing_shard_id = sources.iter().map(|(sid, _)| *sid).min();
+        let mut target_ring = active_ring;
+        target_ring.add_shard(self.target_id, vec![self.target.clone()]);
+        let empty_bcast = HashSet::new();
+        let ctx = super::rebalance_gate::RebalanceCheckContext {
+            new_shard_id: self.target_id,
+            min_existing_shard_id,
+            prune_source: true,
+            broadcast_dimension_tables: &empty_bcast,
+            check_data: true,
+        };
+        let target_eps = vec![self.target.clone()];
+        super::rebalance_gate::fetch_and_check_rebalance_inventory(
+            |eps, method, path, body| {
+                self.controller
+                    .transport()
+                    .request_any_endpoint(eps, method, path, body, true, method == "GET")
+            },
+            &sources,
+            &target_eps,
+            &target_ring,
+            &ctx,
+        )
+        .map_err(|(code, msg)| match code {
+            401 | 403 => DbError::PermissionDenied(msg),
+            409 => DbError::Conflict(msg),
+            _ => DbError::Http(msg),
+        })
+    }
+
     /// Body of [`Self::run`] while every coordinator operation is fenced.
     fn split_fenced(&self, manual: bool) -> Result<Option<MigrationReport>> {
         if self.controller.in_flight_record().is_some() {
@@ -269,6 +306,7 @@ impl AutomaticSplit {
         }
         let samples = self.samples()?;
         self.require_empty_spare()?;
+        self.check_spare_inventory()?;
         let endpoints = vec![self.target.clone()];
         if manual {
             self.controller
@@ -318,6 +356,7 @@ impl AutomaticSplit {
                 return Ok(None);
             }
             self.require_empty_spare()?;
+            self.check_spare_inventory()?;
         }
         self.run(state, false)
     }

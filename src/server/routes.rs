@@ -1651,6 +1651,33 @@ fn dispatch_http_route(
                 Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
             }
         }
+        ("GET", "/api/v1/internal/shard/rebalance_inventory") => {
+            if !is_admin {
+                return HttpResponse::error_json(403, "forbidden: admin role required");
+            }
+            match principal_is_unscoped_admin(db, principal) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return HttpResponse::error_json(
+                        403,
+                        "forbidden: shard rebalance inventory is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
+                    );
+                }
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+            }
+            let Some(filter) = parse_query_param(&req.query, "target_ring_filter")
+                .and_then(|raw| crate::query::executor::RebalanceExcludeFilter::parse_header(&raw))
+            else {
+                return HttpResponse::error_json(
+                    400,
+                    "missing or invalid 'target_ring_filter' query parameter",
+                );
+            };
+            match db.rebalance_inventory(&filter) {
+                Ok(inv) => HttpResponse::json(200, inv.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+            }
+        }
         ("POST", "/api/v1/internal/shard/prune_traces") => {
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required");
