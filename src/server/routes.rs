@@ -1589,18 +1589,19 @@ fn dispatch_http_route(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(500)
                 .clamp(1, 2_000);
-            let export_id = parse_query_param(&req.query, "export_id");
+            // Missing/blank `export_id` serves `offset=0` unpinned and returns HTTP 400 for
+            // `offset > 0`; a missing/evicted pin for `offset > 0` returns HTTP 409 so callers
+            // restart from offset 0.
+            let export_id = parse_query_param(&req.query, "export_id")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
             let is_modes_probe = db.is_stateless_s3()
                 && limit == 1
-                && export_id.as_deref().map(str::trim) != Some("rebalance-preflight");
+                && export_id.as_str() != "rebalance-preflight";
             let spans_res = if is_modes_probe {
                 Ok(Vec::new())
-            } else if let Some(ref eid) = export_id
-                && !eid.trim().is_empty()
-            {
-                db.export_rebalanced_spans_page_for_key(eid, offset, limit)
             } else {
-                db.export_rebalanced_spans_page(offset, limit)
+                db.export_rebalanced_spans_page_for_key(&export_id, offset, limit)
             };
             match spans_res {
                 Ok(spans) => {
@@ -10749,7 +10750,7 @@ fn parse_ident_or_quoted_bytes(b: &[u8], i: usize) -> Option<(String, usize)> {
 /// Qualify an unqualified `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] <tbl>` with `active_db`
 /// so custom tables created under `?database=<db>` / `X-ClickHouse-Database: <db>` are registered
 /// in `system.tables` under that database!
-fn qualify_create_table_with_database(sql: &str, active_db: &str) -> String {
+pub(crate) fn qualify_create_table_with_database(sql: &str, active_db: &str) -> String {
     if active_db.is_empty() || active_db.eq_ignore_ascii_case("default") {
         return sql.to_string();
     }
@@ -10800,7 +10801,11 @@ fn qualify_create_table_with_database(sql: &str, active_db: &str) -> String {
 
 /// Replace unquoted `currentDatabase()` / `database()` function calls outside SQL strings and
 /// comments with the active HTTP database literal when `active_db != "default"`.
-fn replace_current_database_calls(sql: &str, active_db: &str, clickhouse_dialect: bool) -> String {
+pub(crate) fn replace_current_database_calls(
+    sql: &str,
+    active_db: &str,
+    clickhouse_dialect: bool,
+) -> String {
     if active_db.is_empty() || active_db.eq_ignore_ascii_case("default") {
         return sql.to_string();
     }
@@ -14991,6 +14996,7 @@ fn handle_clickhouse_http(
         &req.query,
         &trailing_settings,
     );
+    let native_wire = crate::server::ch_http_format::HttpNativeWire::from_query(&req.query);
     let stream_large = crate::server::ch_http_format::should_stream_rows(&res.rows);
     let resp = if matches!(canon_fmt, "JSONEachRow" | "JSONStringsEachRow")
         || (stream_large
@@ -15004,6 +15010,7 @@ fn handle_clickhouse_http(
             ch_col_types,
             quote_64bit_ints,
             &csv_null_repr,
+            native_wire,
         )
         .unwrap_or_else(|| HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new()))
     } else if stream_large && matches!(canon_fmt, "JSON" | "JSONCompact") {
@@ -15104,14 +15111,11 @@ fn handle_clickhouse_http(
                     }
                 }
             }
-            let native_rev = parse_query_param(&req.query, "client_protocol_version")
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
             let mut native_bytes = match crate::server::clickhouse_tcp::try_encode_http_native_block_rows_with_hints_and_rev(
                 &cols,
                 &row_vecs,
                 &ch_col_types,
-                native_rev,
+                native_wire.rev,
             ) {
                 Ok(b) => b,
                 Err(e) => {
@@ -15121,16 +15125,11 @@ fn handle_clickhouse_http(
                     );
                 }
             };
-            let ch_compress = parse_query_param(&req.query, "compress")
-                .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
-            if ch_compress {
-                let method = parse_query_param(&req.query, "network_compression_method")
-                    .or_else(|| parse_query_param(&req.query, "compression"))
-                    .unwrap_or_else(|| "lz4".into());
+            if let Some(method) = native_wire.compression.as_deref() {
                 native_bytes =
                     crate::server::clickhouse_tcp::encode_http_native_compressed_frames(
                         &native_bytes,
-                        &method,
+                        method,
                     );
             }
             HttpResponse::bytes(200, "application/octet-stream", native_bytes)
