@@ -151,12 +151,44 @@ pub(super) struct InventoryCheckError {
     pub(super) upgrade_required: bool,
 }
 
-impl InventoryCheckError {
-    fn is_transient_retryable(&self) -> bool {
-        if self.upgrade_required || self.status == 401 || self.status == 403 {
-            return false;
+#[derive(Debug, Clone, Copy)]
+pub(super) struct InventoryRetryPolicy {
+    pub(super) diff_retries: u8,
+    pub(super) diff_pause: Duration,
+    pub(super) transient_5xx_timeout: Duration,
+    pub(super) transient_5xx_pause: Duration,
+}
+
+impl InventoryRetryPolicy {
+    pub(super) const fn none() -> Self {
+        Self {
+            diff_retries: 0,
+            diff_pause: Duration::ZERO,
+            transient_5xx_timeout: Duration::ZERO,
+            transient_5xx_pause: Duration::ZERO,
         }
-        self.status == 409 || (500..=599).contains(&self.status)
+    }
+
+    /// Post-flush pre-cutover retry policy: retry real parity differences briefly (3x, 100ms)
+    /// and retry unreachable/5xx shards for ~30 seconds so a restarting shard does not discard a
+    /// completed backfill. HTTP 401, 403, and 404 still refuse immediately.
+    pub(super) const fn pre_cutover() -> Self {
+        Self {
+            diff_retries: 3,
+            diff_pause: Duration::from_millis(100),
+            transient_5xx_timeout: Duration::from_secs(30),
+            transient_5xx_pause: Duration::from_millis(250),
+        }
+    }
+}
+
+impl InventoryCheckError {
+    fn is_parity_diff(&self) -> bool {
+        self.status == 409 && !self.upgrade_required
+    }
+
+    fn is_server_or_transport_error(&self) -> bool {
+        (500..=599).contains(&self.status)
     }
 }
 
@@ -596,29 +628,41 @@ where
     })
 }
 
-/// Fetch access inventories from all source shards and every target endpoint, optionally retrying
-/// transient differences or 5xx responses up to `max_retries` times (never retrying 401, 403, or
-/// 404 upgrade refusals).
-pub(super) fn fetch_and_check_rebalance_inventory_with_retries<F>(
+/// Fetch access inventories from all source shards and every target endpoint, applying `policy`
+/// for transient parity differences and server/transport errors (never retrying 401, 403, or 404).
+pub(super) fn fetch_and_check_rebalance_inventory_with_policy<F>(
     mut fetch: F,
     sources: &[(u32, Vec<String>)],
     target_endpoints: &[String],
     ctx: &RebalanceCheckContext,
-    max_retries: u8,
-    retry_pause: Duration,
+    policy: InventoryRetryPolicy,
 ) -> std::result::Result<(), InventoryCheckError>
 where
     F: FnMut(&[String], &str, &str, &[u8]) -> Result<(u16, Vec<u8>)>,
 {
-    let mut attempt = 0u8;
+    let started = Instant::now();
+    let mut diff_attempts = 0u8;
     loop {
         match fetch_and_check_rebalance_inventory_once(&mut fetch, sources, target_endpoints, ctx) {
             Ok(()) => return Ok(()),
             Err(err) => {
-                if attempt < max_retries && err.is_transient_retryable() {
-                    attempt += 1;
-                    if !retry_pause.is_zero() {
-                        thread::sleep(retry_pause);
+                if err.is_parity_diff() && diff_attempts < policy.diff_retries {
+                    diff_attempts += 1;
+                    if !policy.diff_pause.is_zero() {
+                        thread::sleep(policy.diff_pause);
+                    }
+                    continue;
+                }
+                if err.is_server_or_transport_error()
+                    && !policy.transient_5xx_timeout.is_zero()
+                    && started.elapsed() < policy.transient_5xx_timeout
+                {
+                    let remaining = policy
+                        .transient_5xx_timeout
+                        .saturating_sub(started.elapsed());
+                    let sleep_for = policy.transient_5xx_pause.min(remaining);
+                    if !sleep_for.is_zero() {
+                        thread::sleep(sleep_for);
                     }
                     continue;
                 }
@@ -637,13 +681,12 @@ pub(super) fn fetch_and_check_rebalance_inventory<F>(
 where
     F: FnMut(&[String], &str, &str, &[u8]) -> Result<(u16, Vec<u8>)>,
 {
-    fetch_and_check_rebalance_inventory_with_retries(
+    fetch_and_check_rebalance_inventory_with_policy(
         fetch,
         sources,
         target_endpoints,
         ctx,
-        0,
-        Duration::ZERO,
+        InventoryRetryPolicy::none(),
     )
 }
 
@@ -653,7 +696,7 @@ pub(super) fn check_rebalance_inventory_for_cluster(
     target_endpoints: &[String],
     new_shard_id: u32,
     internal_hdrs: &[(String, String)],
-    max_retries: u8,
+    policy: InventoryRetryPolicy,
 ) -> std::result::Result<(), InventoryCheckError> {
     let leader_sources: Vec<(u32, Vec<String>)> = sources
         .iter()
@@ -663,7 +706,7 @@ pub(super) fn check_rebalance_inventory_for_cluster(
         new_shard_id,
         is_multi_raft: state.multi_raft_router.is_some(),
     };
-    fetch_and_check_rebalance_inventory_with_retries(
+    fetch_and_check_rebalance_inventory_with_policy(
         |eps, method, path, body| {
             send_with_safe_failover(
                 state,
@@ -679,8 +722,7 @@ pub(super) fn check_rebalance_inventory_for_cluster(
         &leader_sources,
         target_endpoints,
         &ctx,
-        max_retries,
-        Duration::from_millis(100),
+        policy,
     )
 }
 
@@ -1014,7 +1056,13 @@ mod tests {
 
         // Source shard returns 404 -> refuse immediately (zero retries) with 409 "upgrade shard 0 first"
         let mut calls = 0u32;
-        let err_src = fetch_and_check_rebalance_inventory_with_retries(
+        let fast_policy = InventoryRetryPolicy {
+            diff_retries: 3,
+            diff_pause: Duration::ZERO,
+            transient_5xx_timeout: Duration::from_secs(2),
+            transient_5xx_pause: Duration::from_millis(5),
+        };
+        let err_src = fetch_and_check_rebalance_inventory_with_policy(
             |_eps, _method, _path, _body| {
                 calls += 1;
                 Ok((404, br#"{"error":"route not found"}"#.to_vec()))
@@ -1022,8 +1070,7 @@ mod tests {
             &sources,
             &targets,
             &ctx,
-            3,
-            Duration::ZERO,
+            fast_policy,
         )
         .expect_err("legacy source shard must refuse");
         assert_eq!(err_src.status, 409);
@@ -1061,14 +1108,22 @@ mod tests {
         let inv_with_role = br#"{"auth_required":true,"geo_enforced":false,"oidc_configured":false,"oidc_fingerprint":null,"roles":{"r1":{"flags":"f","tables":"t","writes":"w","key":"k"}},"policies":{},"geo_policies":{}}"#.to_vec();
         let inv_without_role = br#"{"auth_required":true,"geo_enforced":false,"oidc_configured":false,"oidc_fingerprint":null,"roles":{},"policies":{},"geo_policies":{}}"#.to_vec();
 
-        // 1. Transient difference on attempt 0 and 503 on attempt 1, converged on attempt 2 -> Ok(())
+        let fast_policy = InventoryRetryPolicy {
+            diff_retries: 3,
+            diff_pause: Duration::ZERO,
+            transient_5xx_timeout: Duration::from_secs(2),
+            transient_5xx_pause: Duration::from_millis(5),
+        };
+
+        // 1. Transient difference + 5 consecutive connection-refused/503 retries (beyond diff_retries=3)
+        //    succeed once the restarting shard returns 200 within transient_5xx_timeout.
         let mut round = 0u32;
-        let res = fetch_and_check_rebalance_inventory_with_retries(
+        let res = fetch_and_check_rebalance_inventory_with_policy(
             |eps, _method, _path, _body| {
                 if eps[0] == "http://src0" {
                     round += 1;
-                    if round == 2 {
-                        return Ok((503, b"busy".to_vec()));
+                    if (2..=6).contains(&round) {
+                        return Err(DbError::Http("connection refused".into()));
                     }
                     Ok((200, inv_with_role.clone()))
                 } else if round == 1 {
@@ -1080,16 +1135,35 @@ mod tests {
             &sources,
             &targets,
             &ctx,
-            3,
-            Duration::ZERO,
+            fast_policy,
         );
         assert_eq!(res, Ok(()));
-        assert_eq!(round, 3);
+        assert_eq!(round, 7);
 
-        // 2. 401 and 403 refuse immediately without retrying
+        // 2. Persistent real parity diff stops after 1 initial + 3 retries (4 reads total).
+        let mut diff_rounds = 0u32;
+        let err_diff = fetch_and_check_rebalance_inventory_with_policy(
+            |eps, _method, _path, _body| {
+                if eps[0] == "http://src0" {
+                    diff_rounds += 1;
+                    Ok((200, inv_with_role.clone()))
+                } else {
+                    Ok((200, inv_without_role.clone()))
+                }
+            },
+            &sources,
+            &targets,
+            &ctx,
+            fast_policy,
+        )
+        .expect_err("persistent diff must refuse");
+        assert_eq!(err_diff.status, 409);
+        assert_eq!(diff_rounds, 4);
+
+        // 3. 401 and 403 refuse immediately without retrying
         for code in [401u16, 403u16] {
             let mut hits = 0u32;
-            let err = fetch_and_check_rebalance_inventory_with_retries(
+            let err = fetch_and_check_rebalance_inventory_with_policy(
                 |_eps, _method, _path, _body| {
                     hits += 1;
                     Ok((code, b"denied".to_vec()))
@@ -1097,8 +1171,7 @@ mod tests {
                 &sources,
                 &targets,
                 &ctx,
-                3,
-                Duration::ZERO,
+                fast_policy,
             )
             .expect_err("auth error must refuse");
             assert_eq!(err.status, code);

@@ -42241,7 +42241,7 @@ fn handle_cluster_rebalance(
             &norm_eps,
             new_shard_id,
             &internal_hdrs,
-            0,
+            rebalance_gate::InventoryRetryPolicy::none(),
         ) {
             eprintln!("[trajectdb-coord] rebalance preflight refused: {}", err.detail);
             return HttpResponse::error_json(err.status, &err.detail);
@@ -42448,7 +42448,7 @@ fn handle_cluster_rebalance(
         &norm_eps,
         new_shard_id,
         &internal_hdrs,
-        0,
+        rebalance_gate::InventoryRetryPolicy::none(),
     ) {
         return abort_migration_with_status(err.neutral, err.detail, err.status);
     }
@@ -42526,16 +42526,17 @@ fn handle_cluster_rebalance(
         }
     }
 
-    // Post-flush access inventory check before cutover: retry transient differences or 5xx up to
-    // 3 times so a concurrent CREATE ROLE/POLICY broadcast or busy shard does not discard a
-    // completed backfill; 401/403/404 still refuse immediately.
+    // Post-flush access inventory check before cutover: retry parity differences briefly (3x) and
+    // retry connection-refused/5xx shards for ~30 seconds so a restarting shard or concurrent
+    // CREATE ROLE/POLICY broadcast does not discard a completed backfill; 401/403/404 still refuse
+    // immediately.
     if let Err(err) = rebalance_gate::check_rebalance_inventory_for_cluster(
         state,
         &source_shards,
         &norm_eps,
         new_shard_id,
         &internal_hdrs,
-        3,
+        rebalance_gate::InventoryRetryPolicy::pre_cutover(),
     ) {
         return abort_migration_with_status(err.neutral, err.detail, err.status);
     }

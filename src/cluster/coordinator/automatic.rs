@@ -366,6 +366,14 @@ impl AutomaticSplit {
                 "automatic split mode accepts only the configured spare shard with prune_source enabled",
             );
         }
+        if !self.complete() && self.controller.in_flight_record().is_none() {
+            if let Err(e) = self.require_empty_spare() {
+                return HttpResponse::error_json(e.http_status(), &e.to_string());
+            }
+            if let Err(e) = self.check_spare_inventory() {
+                return HttpResponse::error_json(e.http_status(), &e.to_string());
+            }
+        }
         match self.run(state, true) {
             Ok(Some(report)) => {
                 let status = if report.phase == RebalancePhase::Committed {
@@ -399,10 +407,22 @@ impl AutomaticSplit {
             .name("trajectdb-auto-split".into())
             .spawn(move || {
                 let mut consecutive_failures: u32 = 0;
+                let mut next_new_split_at: Option<Instant> = None;
                 while !shutdown.load(Ordering::Acquire)
                     && !state.draining.load(Ordering::Acquire)
                     && !split.complete()
                 {
+                    // Never sleep longer than `interval`: check the new-split backoff timestamp
+                    // only when nothing is in flight so a manually triggered in-flight split is
+                    // resumed immediately on the next plain probe interval.
+                    let in_flight = split.controller.in_flight_record().is_some();
+                    if !in_flight
+                        && let Some(until) = next_new_split_at
+                        && Instant::now() < until
+                    {
+                        thread::park_timeout(interval);
+                        continue;
+                    }
                     let outcome =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| split.tick(&state)));
                     match outcome {
@@ -430,14 +450,16 @@ impl AutomaticSplit {
                             eprintln!("[trajectdb-coord] automatic split worker panicked");
                         }
                     }
-                    // Never back off while an in-flight split has paused cluster traffic.
-                    let wait = if split.controller.in_flight_record().is_some() {
+                    if split.controller.in_flight_record().is_some() {
                         consecutive_failures = 0;
-                        interval
+                        next_new_split_at = None;
+                    } else if consecutive_failures > 0 {
+                        next_new_split_at =
+                            Some(Instant::now() + automatic_split_backoff(interval, consecutive_failures));
                     } else {
-                        automatic_split_backoff(interval, consecutive_failures)
-                    };
-                    thread::park_timeout(wait);
+                        next_new_split_at = None;
+                    }
+                    thread::park_timeout(interval);
                 }
             })?;
         Ok(Some(handle))

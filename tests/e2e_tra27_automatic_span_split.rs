@@ -544,7 +544,7 @@ fn test_tra27_automatic_split_in_flight_prune_retry_ignores_prior_backoff() {
                     return;
                 }
                 let is_prune = req_line.contains("/api/v1/internal/shard/prune_traces");
-                if is_prune && pi.fetch_add(1, Ordering::AcqRel) == 0 {
+                if is_prune && pi.fetch_add(1, Ordering::AcqRel) < 3 {
                     let err_b = br#"{"error":"injected one-shot prune failure"}"#;
                     let resp = format!(
                         "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -599,24 +599,43 @@ fn test_tra27_automatic_split_in_flight_prune_retry_ignores_prior_backoff() {
         .expect("configure split");
     let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
 
-    // Wait long enough for several consecutive refusals to build up backoff.
-    thread::sleep(Duration::from_millis(950));
+    // Wait long enough for several consecutive refusals to push new-split backoff well beyond
+    // 1.5s (at 150ms base interval, 4 refusals => 2.4s backoff).
+    thread::sleep(Duration::from_millis(1800));
     assert_eq!(topology_shards(&coord.addr), 3);
 
-    // Provision policy on the spare; once the split runs, shard 0 fails its first prune once.
+    // Confirm manual POST before repairing the spare refuses with 409 without pausing traffic.
+    let manual_body = format!(r#"{{"shard_id":3,"endpoints":["{spare}"],"prune_source":true}}"#);
+    let (pre_st, pre_body) = http(&coord.addr, "POST", "/api/v1/cluster/rebalance", &manual_body);
+    assert_eq!(
+        pre_st, 409,
+        "manual POST before spare parity must refuse with 409, got {pre_st}: {pre_body}"
+    );
+    assert_eq!(
+        coordinator_count(&coord.addr),
+        Some(SPANS),
+        "failed manual preflight must not leave traffic paused"
+    );
+
+    // Repair the spare and start the split manually via POST while the background worker's
+    // new-split backoff is still active. Shard 0 fails prune 3 times, exhausting the manual call's
+    // internal retries and leaving the split IN FLIGHT with traffic paused.
     dbs[3]
         .create_policy(policy)
         .expect("create policy on spare");
-    let prune_deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < prune_deadline && prune_injected.load(Ordering::Acquire) == 0 {
-        thread::sleep(Duration::from_millis(25));
-    }
+    let (m_st, m_body) = http(&coord.addr, "POST", "/api/v1/cluster/rebalance", &manual_body);
+    assert_ne!(
+        m_st, 200,
+        "manual split with 3 injected prune failures should return error while leaving split in flight: {m_body}"
+    );
     assert!(
-        prune_injected.load(Ordering::Acquire) >= 1,
-        "expected first prune on shard 0 to fail once"
+        prune_injected.load(Ordering::Acquire) >= 3,
+        "expected prune on shard 0 to fail 3 times, got {}",
+        prune_injected.load(Ordering::Acquire)
     );
 
-    // Traffic must resume within a few plain 150ms intervals (never waiting on exponential backoff).
+    // Because the worker never sleeps longer than `interval` (150ms) and ignores new-split backoff
+    // whenever `in_flight_record().is_some()`, traffic must resume within a few plain intervals!
     let after_prune_fail = Instant::now();
     let resume_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < resume_deadline {
@@ -629,12 +648,12 @@ fn test_tra27_automatic_split_in_flight_prune_retry_ignores_prior_backoff() {
     assert_eq!(
         coordinator_count(&coord.addr),
         Some(SPANS),
-        "traffic must resume after one-shot prune failure"
+        "traffic must resume after 3-shot prune failure"
     );
     assert_eq!(topology_shards(&coord.addr), 4);
     assert!(
-        recovery < Duration::from_millis(1500),
-        "in-flight prune retry took {recovery:?}; prior refusal backoff must not stall an in-flight split"
+        recovery < Duration::from_millis(1200),
+        "in-flight prune retry took {recovery:?}; prior refusal backoff must not stall a manually started split"
     );
 
     stop_proxy.store(true, Ordering::Release);
