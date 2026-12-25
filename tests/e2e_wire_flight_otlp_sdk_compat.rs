@@ -4084,7 +4084,7 @@ fn quantified_regex_delete_aborts_on_cancel_and_deadline_without_mutating_rows()
 }
 
 #[test]
-fn test_clickhouse_native_tcp_uint64_minmax_above_int64_max() {
+fn test_clickhouse_native_tcp_uint64_minmax_segments_and_memtable() {
     let dir = TempDir::new("ch_tcp_u64_minmax");
     let mut cfg = DbConfig::new(&dir.0);
     cfg.enable_query_cache = false;
@@ -4098,7 +4098,7 @@ fn test_clickhouse_native_tcp_uint64_minmax_above_int64_max() {
     db.query(&format!("INSERT INTO t_u64_tcp VALUES {}", vals.join(", ")))
         .unwrap();
     db.custom_tables().flush_table("t_u64_tcp").unwrap();
-    db.query("INSERT INTO t_u64_tcp VALUES (999, 18446744073709551615)")
+    db.query("INSERT INTO t_u64_tcp VALUES (999, 9223372036854775807)")
         .unwrap();
 
     let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
@@ -4111,8 +4111,8 @@ fn test_clickhouse_native_tcp_uint64_minmax_above_int64_max() {
     );
     assert_eq!(
         got_mem,
-        vec![(1000, u64::MAX)],
-        "Native TCP min/max(UInt64) with segments + memtable u64::MAX"
+        vec![(1000, i64::MAX as u64)],
+        "Native TCP min/max(UInt64) with segments + memtable i64::MAX"
     );
 
     db.custom_tables().flush_table("t_u64_tcp").unwrap();
@@ -4123,7 +4123,7 @@ fn test_clickhouse_native_tcp_uint64_minmax_above_int64_max() {
     );
     assert_eq!(
         got_flushed,
-        vec![(1000, u64::MAX)],
+        vec![(1000, i64::MAX as u64)],
         "Native TCP min/max(UInt64) after flush"
     );
 

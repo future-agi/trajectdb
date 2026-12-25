@@ -149022,7 +149022,7 @@ mod tests {
                 "{label}: CREATE MATERIALIZED VIEW"
             );
 
-            // Verify pool workers inherit the exact same gate via `dict_replicated_apply_below`.
+            // Verify pool workers inherit the exact same gate via `dict_effective_apply_level`.
             let helper_ran = AtomicBool::new(false);
             let barrier = Barrier::new(2);
             crate::query::morsel::run_scoped_limited(2, 2, |_| {
@@ -149055,10 +149055,11 @@ mod tests {
             check_mode("level2", 1500, "l2", "mv_ulvl_l2");
         });
 
-        // Bare ReplicatedApplyGuard (no ApplyLevelScope, e.g. standalone migration): keeps 1500.
+        // Bare ReplicatedApplyGuard (no ApplyLevelScope, e.g. standalone single-server migration):
+        // uses the current folding rule -> 5000.
         {
             let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
-            check_mode("bare_guard", 1500, "bare", "mv_ulvl_bare");
+            check_mode("bare_guard", 5000, "bare", "mv_ulvl_bare");
         }
 
         // Level 3: folds segments + memtable -> 5000.

@@ -764,8 +764,8 @@ pub const LEVEL_COMPACTION_ID_CAP_512: u32 = 3;
 
 /// First level at which Multi-Raft apply folds flushed segment zone maps together with memtable
 /// rows in the custom-table unsigned (`UInt8`/`UInt16`/`UInt32`/`UInt64`) `MIN`/`MAX` metadata
-/// fast path and returns exact `UInt64` winners above `i64::MAX`. Below this level (levels 1 and
-/// 2), replicated apply keeps the v1.13.2 metadata fast-path behaviour.
+/// fast path for results up to `i64::MAX`. Below this level (levels 1 and 2), replicated apply
+/// keeps the v1.13.2 metadata fast-path behaviour.
 pub const LEVEL_CUSTOM_UINT_MINMAX_FOLD: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
@@ -1858,10 +1858,11 @@ pub(crate) fn dict_replicated_apply_below(level: u32) -> bool {
 }
 
 /// `true` while the custom-table unsigned `MIN`/`MAX` metadata fast path must keep the pre-level-3
-/// behaviour (inside Multi-Raft entries stamped below [`LEVEL_CUSTOM_UINT_MINMAX_FOLD`], bare
-/// [`crate::engine::ReplicatedApplyGuard`] scopes, and scoped pool workers spawned from either).
+/// behaviour (inside Multi-Raft entries stamped below [`LEVEL_CUSTOM_UINT_MINMAX_FOLD`] and scoped
+/// pool workers spawned from them; standalone migrations without an apply-level scope use the
+/// current folding rule).
 pub(crate) fn legacy_custom_uint_minmax_active() -> bool {
-    dict_replicated_apply_below(LEVEL_CUSTOM_UINT_MINMAX_FOLD)
+    dict_effective_apply_level().is_some_and(|l| l < LEVEL_CUSTOM_UINT_MINMAX_FOLD)
 }
 
 /// `true` while a statement must keep the behaviour from before the feature that `level`

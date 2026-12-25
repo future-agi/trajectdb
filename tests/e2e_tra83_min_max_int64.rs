@@ -373,15 +373,16 @@ fn unsigned_min_max_covers_segments_and_memtable() {
 }
 
 #[test]
-fn uint64_above_int64_max() {
-    let dir = make_temp_dir("u64_above_i64");
+fn uint64_int64_max_boundary_and_above_int64_max_fallback() {
+    let dir = make_temp_dir("u64_i64_boundary");
     let mut cfg = DbConfig::new(&dir);
     cfg.enable_query_cache = false;
     let db = TrajectDb::open(cfg).unwrap();
 
+    // Up to i64::MAX (9_223_372_036_854_775_807): segments + memtable fold into exact Int64.
     for (tbl, sink, lit) in [
-        ("t_u64_unq", "sink_unq", "18446744073709551615"),
-        ("t_u64_q", "sink_q", "'18446744073709551615'"),
+        ("t_u64_unq", "sink_unq", "9223372036854775807"),
+        ("t_u64_q", "sink_q", "'9223372036854775807'"),
     ] {
         db.query(&format!(
             "CREATE TABLE {tbl} (id Int64, d UInt64) ENGINE = MergeTree ORDER BY id"
@@ -403,18 +404,15 @@ fn uint64_above_int64_max() {
         db.query(&format!("INSERT INTO {tbl} VALUES (999, {lit})"))
             .unwrap();
 
-        // Flushed 1000..=5000 + memtable u64::MAX.
         let res_mem = db
             .query(&format!("SELECT min(d), max(d) FROM {tbl}"))
             .unwrap();
         assert_eq!(
             res_mem.rows,
-            vec![vec![JsonValue::Int(1000), JsonValue::UInt(u64::MAX)]],
-            "{tbl}: segments + memtable u64::MAX"
+            vec![vec![JsonValue::Int(1000), JsonValue::Int(i64::MAX)]],
+            "{tbl}: segments + memtable i64::MAX"
         );
 
-        // Writing max(d) into a UInt64 column via DML subquery (UPDATE and ALTER TABLE UPDATE)
-        // must store the exact UInt64 value (a Float64 above i64::MAX would be rejected).
         db.query(&format!(
             "UPDATE {sink} SET v = (SELECT max(d) FROM {tbl}) WHERE id = 1"
         ))
@@ -429,36 +427,63 @@ fn uint64_above_int64_max() {
         assert_eq!(
             sink_res.rows,
             vec![
-                vec![JsonValue::Int(1), JsonValue::UInt(u64::MAX)],
-                vec![JsonValue::Int(2), JsonValue::UInt(u64::MAX)],
+                vec![JsonValue::Int(1), JsonValue::Int(i64::MAX)],
+                vec![JsonValue::Int(2), JsonValue::Int(i64::MAX)],
             ],
-            "{tbl}: DML subquery max(d) into UInt64 sink"
+            "{tbl}: DML subquery max(d) at i64::MAX into UInt64 sink"
         );
 
-        // After flush: must still return exact UInt(u64::MAX), not Float64.
         db.custom_tables().flush_table(tbl).unwrap();
         let res_flushed = db
             .query(&format!("SELECT min(d), max(d) FROM {tbl}"))
             .unwrap();
         assert_eq!(
             res_flushed.rows,
-            vec![vec![JsonValue::Int(1000), JsonValue::UInt(u64::MAX)]],
-            "{tbl}: flushed u64::MAX must stay exact UInt"
+            vec![vec![JsonValue::Int(1000), JsonValue::Int(i64::MAX)]],
+            "{tbl}: flushed i64::MAX must stay exact Int"
         );
     }
 
-    // Memtable-only (>= 128 rows: 1..=199 plus u64::MAX).
+    // Memtable-only (>= 128 rows: 1..=199 plus i64::MAX).
     db.query("CREATE TABLE t_u64_mem (id Int64, d UInt64) ENGINE = MergeTree ORDER BY id")
         .unwrap();
     let mut vals: Vec<String> = (1..=199i64).map(|id| format!("({id}, {id})")).collect();
-    vals.push("(200, 18446744073709551615)".to_string());
+    vals.push("(200, 9223372036854775807)".to_string());
     db.query(&format!("INSERT INTO t_u64_mem VALUES {}", vals.join(", ")))
         .unwrap();
     let res_only_mem = db.query("SELECT min(d), max(d) FROM t_u64_mem").unwrap();
     assert_eq!(
         res_only_mem.rows,
-        vec![vec![JsonValue::Int(1), JsonValue::UInt(u64::MAX)]],
-        "memtable-only u64::MAX must return exact UInt"
+        vec![vec![JsonValue::Int(1), JsonValue::Int(i64::MAX)]],
+        "memtable-only i64::MAX must return exact Int"
+    );
+
+    // Above i64::MAX: flushed 200-row table with u64::MAX falls back to the legacy Float64 arm
+    // so toFloat64(max(d)) and casts keep returning 1.8446744073709552e19 instead of NULL.
+    db.query("CREATE TABLE t_u64_over (id Int64, d UInt64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    let mut over_vals: Vec<String> = (1..=199i64)
+        .map(|id| format!("({id}, {})", 1000 + 20 * id))
+        .collect();
+    over_vals.push("(200, 18446744073709551615)".to_string());
+    db.query(&format!(
+        "INSERT INTO t_u64_over VALUES {}",
+        over_vals.join(", ")
+    ))
+    .unwrap();
+    db.custom_tables().flush_table("t_u64_over").unwrap();
+    let expected_f64 = u64::MAX as f64;
+    let res_over = db
+        .query("SELECT min(d), max(d), toFloat64(max(d)) FROM t_u64_over")
+        .unwrap();
+    assert_eq!(
+        res_over.rows,
+        vec![vec![
+            JsonValue::Int(1020),
+            JsonValue::Float(expected_f64),
+            JsonValue::Float(expected_f64),
+        ]],
+        "flushed u64::MAX must fall back to legacy Float64 representation"
     );
 
     drop(db);

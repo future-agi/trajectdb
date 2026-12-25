@@ -27493,15 +27493,11 @@ impl CustomTableStore {
                             let cid = cdef.col_id;
                             if !legacy_uint_minmax
                                 && matches!(cdef.col_type.zone_map_kind(), Some(ZoneMapKind::UInt))
-                            {
-                                if let Some(val) =
+                                && let Some(val) =
                                     exact_uint_minmax_from_meta(state, cid, &cdef.name, false)
-                                {
-                                    vals.push(val);
-                                    continue;
-                                }
-                                meta_ok = false;
-                                break;
+                            {
+                                vals.push(val);
+                                continue;
                             }
                             let mut min_i64: Option<i64> = None;
                             let mut min_u64: Option<u64> = None;
@@ -27590,15 +27586,11 @@ impl CustomTableStore {
                             let cid = cdef.col_id;
                             if !legacy_uint_minmax
                                 && matches!(cdef.col_type.zone_map_kind(), Some(ZoneMapKind::UInt))
-                            {
-                                if let Some(val) =
+                                && let Some(val) =
                                     exact_uint_minmax_from_meta(state, cid, &cdef.name, true)
-                                {
-                                    vals.push(val);
-                                    continue;
-                                }
-                                meta_ok = false;
-                                break;
+                            {
+                                vals.push(val);
+                                continue;
                             }
                             let mut max_i64: Option<i64> = None;
                             let mut max_u64: Option<u64> = None;
@@ -43083,7 +43075,8 @@ fn try_parse_ctseg_pgm_bytes(
 
 /// Fold flushed `ZoneMapRange::UInt` bounds and memtable cells for an unsigned custom-table column
 /// into a single `i128` accumulator so the `MIN`/`MAX` metadata fast path is independent of flush
-/// boundaries and preserves exact `UInt64` winners above `i64::MAX`.
+/// boundaries for results up to `i64::MAX`. Returns `None` when the result exceeds `i64::MAX` (or
+/// on unexpected cell/zone-map shapes) so the legacy metadata arm handles it.
 fn exact_uint_minmax_from_meta(
     state: &TableState,
     cid: u32,
@@ -43139,10 +43132,11 @@ fn exact_uint_minmax_from_meta(
             _ => return None,
         }
     }
-    Some(match best {
-        None => JsonValue::Null,
-        Some(v) => JsonValue::from_u64(v as u64),
-    })
+    match best {
+        None => Some(JsonValue::Null),
+        Some(v) if v <= i128::from(i64::MAX) => Some(JsonValue::Int(v as i64)),
+        Some(_) => None,
+    }
 }
 
 fn check_state_healthy(state: &TableState) -> Result<()> {

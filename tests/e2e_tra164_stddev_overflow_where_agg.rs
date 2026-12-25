@@ -1158,8 +1158,8 @@ fn coordinator_unsigned_min_max() {
 
     // Shard 0: 1000..=5000 flushed, 1500 in memtable.
     let db0 = open_shard("shard0", 1000, 1500, "1500");
-    // Shard 1: 2000..=6000 flushed, 2500 (tokens) and u64::MAX (d) in memtable.
-    let db1 = open_shard("shard1", 2000, 2500, "18446744073709551615");
+    // Shard 1: 2000..=6000 flushed, 2500 (tokens) and i64::MAX (d) in memtable.
+    let db1 = open_shard("shard1", 2000, 2500, "9223372036854775807");
 
     let srv0 =
         spawn_server_with_config(db0.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
@@ -1180,7 +1180,7 @@ fn coordinator_unsigned_min_max() {
     assert_eq!(row_cell(&got[0], "dmn", 2), &JsonValue::Int(1000), "{got:?}");
     assert_eq!(
         row_cell(&got[0], "dmx", 3),
-        &JsonValue::UInt(u64::MAX),
+        &JsonValue::Int(i64::MAX),
         "{got:?}"
     );
 }
