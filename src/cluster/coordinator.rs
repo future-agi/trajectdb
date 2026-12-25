@@ -6,7 +6,7 @@
 //! - **Real HTTP/1.1 Response Framing** (`Content-Length` + `Transfer-Encoding: chunked` + bounded fan-in cap -> HTTP 413)
 //! - **Fast Connect Timeouts** (`TcpStream::connect_timeout`) + **Background Shard Health Prober & Outlier-Ejection Circuit Breaker**
 //! - **Background Raft Control-Plane Watcher** (lease-cached reads + fail-closed quorum-enforced writes)
-//! - **Full Cluster Route Parity:** SQL `/api/v1/query`, **Arrow IPC** `/api/v1/flight/query` & `/api/v1/flight/rl`
+//! - **Full Cluster Route Parity:** SQL `/api/v1/query`, **Arrow IPC** `/api/v1/flight/query` & `/api/v1/flight/rl` (`SFT` across shards; group-scored `GRPO`/`DPO` on a single shard)
 //!   (and `/api/v1/arrow/*`), **Zstd Parquet v2** `/api/v1/export/parquet`, and **ClickHouse HTTP** `GET/POST /` (JSON/NDJSON/CSV/TSV/Pretty)
 //! - **Top-K Pushdown** (`LIMIT offset + limit` pushed to shards for non-grouped `ORDER BY ... LIMIT`) + two-phase distributed re-aggregation
 //! - **Coordinator Auth** on `/api/v1/cluster/topology` & `/metrics` + dedicated plaintext `--health-bind` probe port + graceful drain & worker join!
@@ -8503,6 +8503,25 @@ fn refuse_or_forward_to_single_shard(
     )
 }
 
+/// Refuse routes whose per-shard RL group scoring cannot be combined into the single-node answer
+/// when the coordinator serves more than one shard. Uses the shard list already held by the caller
+/// so the check cannot disagree with the routing snapshot.
+fn refuse_per_shard_scoring(req: &HttpRequest, shard_count: usize) -> Option<HttpResponse> {
+    if shard_count <= 1 {
+        return None;
+    }
+    let reason = crate::cluster::route_classes::per_shard_scoring_refusal(
+        &req.method,
+        &req.path,
+        &req.body,
+    )?;
+    Some(HttpResponse::bytes(
+        501,
+        "application/json; charset=utf-8",
+        crate::cluster::route_classes::refused_body(&req.method, &req.path, reason).into_bytes(),
+    ))
+}
+
 /// A route keyed by a body field: the shard that owns the key answers a read, and a write goes
 /// to that shard alone (through its group's log with `--multi-raft-shards`).
 fn route_keyed_by_body_field(
@@ -10394,6 +10413,9 @@ fn node_local_admin_fanout(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    if let Some(resp) = refuse_per_shard_scoring(req, shards.len()) {
+        return resp;
+    }
     let path = full_target_path(req);
     let mut results = Vec::with_capacity(shards.len());
     for (sid, configured) in &shards {
@@ -12457,6 +12479,9 @@ fn forward_write_to_first_shard(
     };
     let mut shards = ring.all_shards();
     shards.sort_by_key(|s| s.shard_id);
+    if let Some(resp) = refuse_per_shard_scoring(req, shards.len()) {
+        return resp;
+    }
     let Some(sg) = shards.into_iter().next() else {
         return HttpResponse::error_json(503, "coordinator has no shards configured");
     };
@@ -20343,7 +20368,8 @@ fn scatter_gather_flight_query(
 }
 
 /// Distributed RL Arrow IPC stream (`POST /api/v1/flight/rl` & `/api/v1/arrow/rl`):
-/// Fans out across all shards in parallel and streams merged Arrow IPC RecordBatches!
+/// Fans out per-trace `SFT` exports across all shards in parallel and streams merged Arrow IPC
+/// RecordBatches; refuses group-scored modes (`GRPO`, `DPO`) with `501` above one shard.
 fn scatter_gather_flight_rl(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -20356,6 +20382,9 @@ fn scatter_gather_flight_rl(
     };
     if shards.is_empty() {
         return HttpResponse::error_json(503, "coordinator has no shards configured");
+    }
+    if let Some(resp) = refuse_per_shard_scoring(req, shards.len()) {
+        return resp;
     }
     let max_fanin = state.max_fanin_bytes as u64;
     let total_bytes = AtomicU64::new(0);
@@ -41021,7 +41050,7 @@ const COORDINATOR_MCP_TOOL_NAMES: &[&str] = &[
     "trajectdb_mine_rl",
 ];
 
-fn coordinator_mcp_tools_manifest_json() -> JsonValue {
+fn coordinator_mcp_tools_manifest_json(shard_count: usize) -> JsonValue {
     let full = crate::server::routes::mcp_tools_manifest_json();
     let filtered = full
         .get("tools")
@@ -41029,9 +41058,10 @@ fn coordinator_mcp_tools_manifest_json() -> JsonValue {
         .map(|arr| {
             arr.iter()
                 .filter(|t| {
-                    t.get("name")
-                        .and_then(|n| n.as_str())
-                        .is_some_and(|name| COORDINATOR_MCP_TOOL_NAMES.contains(&name))
+                    t.get("name").and_then(|n| n.as_str()).is_some_and(|name| {
+                        COORDINATOR_MCP_TOOL_NAMES.contains(&name)
+                            && (shard_count <= 1 || name != "trajectdb_mine_rl")
+                    })
                 })
                 .cloned()
                 .collect::<Vec<_>>()
@@ -41062,7 +41092,13 @@ fn handle_coordinator_mcp(
         "initialize" => coord_mcp_ok(id, crate::server::routes::mcp_initialize_result_json()),
         "notifications/initialized" => HttpResponse::json(202, r#"{"ok":true}"#.into()),
         "ping" => coord_mcp_ok(id, JsonValue::Object(BTreeMap::new())),
-        "tools/list" => coord_mcp_ok(id, coordinator_mcp_tools_manifest_json()),
+        "tools/list" => {
+            let shard_count = match state.ring.read() {
+                Ok(ring) => ring.all_shards().len(),
+                Err(_) => return coord_mcp_err(id, -32603, "shard ring lock poisoned"),
+            };
+            coord_mcp_ok(id, coordinator_mcp_tools_manifest_json(shard_count))
+        }
         "tools/call" => {
             let params = val.get("params").cloned().unwrap_or(JsonValue::Null);
             let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -41189,6 +41225,17 @@ fn handle_coordinator_mcp(
                             Ok(v) => v,
                             Err((_, msg)) => return coord_mcp_tool_text(id, msg, true),
                         };
+                    if shards.len() > 1 {
+                        return coord_mcp_tool_text(
+                            id,
+                            crate::cluster::route_classes::refused_body(
+                                "MCP tool",
+                                "trajectdb_mine_rl",
+                                crate::cluster::route_classes::RL_GROUP_SCORING_REASON,
+                            ),
+                            true,
+                        );
+                    }
                     let mut combined = Vec::new();
                     for (sid, eps) in &shards {
                         let mut sh_hdrs = fwd_hdrs.to_vec();
@@ -46375,6 +46422,173 @@ mod lww_scope_tests {
         drop(s1_srv);
         drop(s0_dbs);
         drop(s1_db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_raft_two_shards_refuses_rl_mine_without_proposing_to_raft_log() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_mr_two_shards_rl_refuse_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let open_group = |sid: u32, node_id: u64| {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("s{sid}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            let srv = crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap();
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                node_id,
+                "127.0.0.1:0",
+                dir.join(format!("raft_s{sid}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 180;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            node.add_shard(sid, HashMap::new(), db.clone(), None).unwrap();
+            wait_until("shard leader", || {
+                node.shard_status(sid)
+                    .is_ok_and(|s| s.role == crate::cluster::raft::RaftRole::Leader)
+            });
+            (db, srv, node)
+        };
+
+        let (db0, srv0, node0) = open_group(0, 1);
+        let (db1, srv1, node1) = open_group(1, 2);
+        let ep0 = format!("http://{}", srv0.addr);
+        let ep1 = format!("http://{}", srv1.addr);
+
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([
+                (
+                    0u32,
+                    vec![ShardReplicaEndpoint::new(1, 0, ep0.clone(), node0.addr().to_string())],
+                ),
+                (
+                    1u32,
+                    vec![ShardReplicaEndpoint::new(2, 1, ep1.clone(), node1.addr().to_string())],
+                ),
+            ]),
+            None,
+            "localhost",
+        ));
+
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![ep0.clone()]);
+        ring.add_shard(1, vec![ep1.clone()]);
+
+        let coord = spawn_coordinator_with_config(
+            ring.clone(),
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+        let st = coord.state();
+
+        // Commit one span on shard 0 so shard 0's raft_log.bin exists and is readable.
+        let tid0 = (0u64..10_000)
+            .map(|_| TraceId::new_random())
+            .find(|t| ring.route(&canonical_shard_key(&t.to_hex())).map(|s| s.shard_id) == Some(0))
+            .expect("must find trace_id on shard 0");
+        let seed_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans/batch".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"seed","attributes":{{"tenant_id":"lab"}}}}]"#,
+                tid0.to_hex(),
+                SpanId::new_random().to_hex()
+            )
+            .into_bytes(),
+        };
+        let seed_resp = dispatch_coordinator(st, &seed_req);
+        assert_eq!(
+            seed_resp.status,
+            201,
+            "seed span failed: {}",
+            String::from_utf8_lossy(&seed_resp.body)
+        );
+
+        for (path, body) in [
+            ("/api/v1/rl/mine/grpo", r#"{}"#),
+            ("/api/v1/rl/mine/dpo", r#"{}"#),
+            (
+                "/api/v1/training/dlpack/export",
+                r#"{"tenant":"lab","ring_path":"mr_ring.shm","batch_size":1}"#,
+            ),
+        ] {
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: body.as_bytes().to_vec(),
+            };
+            let resp = dispatch_coordinator(st, &req);
+            let txt = String::from_utf8_lossy(&resp.body);
+            assert_eq!(resp.status, 501, "{path} must be refused with 501 on 2 Multi-Raft shards: {txt}");
+            let doc = json::parse(&txt).unwrap();
+            assert_eq!(
+                doc.get("route_class").and_then(|v| v.as_str()),
+                Some("refused"),
+                "{path} missing route_class=refused: {txt}"
+            );
+        }
+
+        let log0_path = dir
+            .join("raft_s0")
+            .join("multi_raft")
+            .join("shard_0")
+            .join("raft_log.bin");
+        let log0_bytes = std::fs::read(&log0_path).expect("shard 0 raft_log.bin must exist");
+        let log0_txt = String::from_utf8_lossy(&log0_bytes);
+        for path in [
+            "/api/v1/rl/mine/grpo",
+            "/api/v1/rl/mine/dpo",
+            "/api/v1/training/dlpack/export",
+        ] {
+            assert!(
+                !log0_txt.contains(path),
+                "refused {path} must not appear in shard 0 raft_log.bin"
+            );
+        }
+        let log1_path = dir
+            .join("raft_s1")
+            .join("multi_raft")
+            .join("shard_1")
+            .join("raft_log.bin");
+        if let Ok(log1_bytes) = std::fs::read(&log1_path) {
+            let log1_txt = String::from_utf8_lossy(&log1_bytes);
+            for path in [
+                "/api/v1/rl/mine/grpo",
+                "/api/v1/rl/mine/dpo",
+                "/api/v1/training/dlpack/export",
+            ] {
+                assert!(
+                    !log1_txt.contains(path),
+                    "refused {path} must not appear in shard 1 raft_log.bin"
+                );
+            }
+        }
+
+        drop(coord);
+        node0.stop();
+        node1.stop();
+        drop(srv0);
+        drop(srv1);
+        drop(db0);
+        drop(db1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

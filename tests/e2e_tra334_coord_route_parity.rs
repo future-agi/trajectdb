@@ -2065,3 +2065,368 @@ fn media_track_appends_by_a_writer_reach_the_owning_shard_through_any_coordinato
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn rl_flight_rows(
+    addr: &str,
+    path: &str,
+    body: &str,
+) -> (u16, Vec<String>, Vec<Vec<json::JsonValue>>) {
+    let (st, _, bytes) = http_raw(addr, "POST", path, &[], body.as_bytes());
+    if st != 200 {
+        return (st, Vec::new(), Vec::new());
+    }
+    let (cols, rows) = trajectdb::cluster::shuffle::decode_arrow_ipc_to_rows(&bytes)
+        .unwrap_or_else(|e| panic!("decode Arrow IPC from {addr} {path}: {e}"));
+    (st, cols, rows)
+}
+
+fn assert_refused_501(addr: &str, method: &str, path: &str, body: &str) {
+    let (st, resp) = http_request(addr, method, path, body);
+    assert_eq!(st, 501, "{method} {path} expected 501, got {st}: {resp}");
+    let doc = json::parse(&resp)
+        .unwrap_or_else(|e| panic!("{method} {path} 501 body not JSON ({e}): {resp}"));
+    assert_eq!(
+        doc.get("route_class").and_then(|v| v.as_str()),
+        Some("refused"),
+        "{method} {path} missing route_class=refused: {resp}"
+    );
+    let err = doc.get("error").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        err.contains("is not served by a coordinator with more than one shard"),
+        "{method} {path} unexpected refusal message: {resp}"
+    );
+}
+
+fn has_any_file(dir: &std::path::Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_file() || (path.is_dir() && has_any_file(&path)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn seed_rl_signal(
+    addr: &str,
+    trace_id: &str,
+    group_id: &str,
+    outcome_reward: f64,
+    idx: usize,
+) {
+    let body = format!(
+        r#"{{"signal_id":"sig_{group_id}_{idx}","trace_id":"{trace_id}","rollout_group_id":"{group_id}","generation_id":"g1","policy_version":1,"outcome_reward":{outcome_reward},"token_ids":[1,2,3]}}"#
+    );
+    let (st, resp) = http_request(addr, "POST", "/api/v1/rl/signals", &body);
+    assert!(
+        (200..300).contains(&st),
+        "seed rl signal on {addr} for {trace_id}: {st} {resp}"
+    );
+}
+
+#[test]
+fn rl_group_scoring_is_refused_on_two_shards() {
+    use std::collections::BTreeSet;
+
+    let dir = make_temp_dir("rl_group_scoring_two_shards");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_coord, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+    let (_single, single) = spawn_shard(&dir, "single");
+
+    let mut on_s0: Vec<(String, String)> = Vec::new();
+    let mut on_s1: Vec<(String, String)> = Vec::new();
+    for i in 1..=64u128 {
+        let tid = format!("{:032x}", i * 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef_u128);
+        let sid = format!("{:016x}", 0x6600 + i);
+        let body = format!(
+            r#"{{"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"step","kind":"llm","output_text":"ans_{i}","attributes":{{"tenant_id":"lab"}}}}]}}"#
+        );
+        let (st, resp) = http_request(&coord, "POST", "/api/v1/spans/batch", &body);
+        assert!((200..300).contains(&st), "ingest span {i}: {st} {resp}");
+        let (st0, _) = http_request(&a0, "GET", &format!("/api/v1/traces/{tid}"), "");
+        let (st1, _) = http_request(&a1, "GET", &format!("/api/v1/traces/{tid}"), "");
+        if st0 == 200 && st1 == 404 && on_s0.len() < 3 {
+            on_s0.push((tid, sid));
+        } else if st1 == 200 && st0 == 404 && on_s1.len() < 3 {
+            on_s1.push((tid, sid));
+        }
+        if on_s0.len() == 3 && on_s1.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(on_s0.len(), 3, "fixture must place 3 traces on shard 0");
+    assert_eq!(on_s1.len(), 3, "fixture must place 3 traces on shard 1");
+
+    // Mirror the exact 6 traces onto the single-node oracle.
+    for (idx, (tid, sid)) in on_s0.iter().chain(on_s1.iter()).enumerate() {
+        let body = format!(
+            r#"{{"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"step","kind":"llm","output_text":"ans_{idx}","attributes":{{"tenant_id":"lab"}}}}]}}"#
+        );
+        let (st, resp) = http_request(&single, "POST", "/api/v1/spans/batch", &body);
+        assert!((200..300).contains(&st), "seed single span {idx}: {st} {resp}");
+    }
+
+    // Group p: {1, 0} on shard 0, {1, 1} on shard 1. Group q: 1 on shard 0, 0 on shard 1.
+    let signals: [(&str, &str, f64); 6] = [
+        (on_s0[0].0.as_str(), "p", 1.0),
+        (on_s0[1].0.as_str(), "p", 0.0),
+        (on_s1[0].0.as_str(), "p", 1.0),
+        (on_s1[1].0.as_str(), "p", 1.0),
+        (on_s0[2].0.as_str(), "q", 1.0),
+        (on_s1[2].0.as_str(), "q", 0.0),
+    ];
+    for (idx, (tid, gid, rew)) in signals.iter().enumerate() {
+        seed_rl_signal(&coord, tid, gid, *rew, idx);
+        seed_rl_signal(&single, tid, gid, *rew, idx);
+    }
+
+    // Single-node oracle: 6 GRPO rows (p: three +0.577, one -1.732; q: +1, -1) and 2 DPO pairs.
+    let (st, gcols, grows) = rl_flight_rows(&single, "/api/v1/flight/rl", r#"{"mode":"GRPO"}"#);
+    assert_eq!(st, 200);
+    assert_eq!(grows.len(), 6, "single node must produce 6 GRPO rows: {grows:?}");
+    let gid_col = gcols.iter().position(|c| c == "group_id").unwrap();
+    let adv_col = gcols.iter().position(|c| c == "advantage").unwrap();
+    let mut p_pos = 0usize;
+    let mut p_neg = 0usize;
+    let mut q_cnt = 0usize;
+    for row in &grows {
+        let gid = row[gid_col].as_str().unwrap();
+        let adv = row[adv_col].as_f64().unwrap();
+        match gid {
+            "p" if (adv - 0.577_350_269).abs() < 1e-3 => p_pos += 1,
+            "p" if (adv + 1.732_050_808).abs() < 1e-3 => p_neg += 1,
+            "q" => q_cnt += 1,
+            other => panic!("unexpected single-node GRPO row group={other} adv={adv}"),
+        }
+    }
+    assert_eq!((p_pos, p_neg, q_cnt), (3, 1, 2));
+
+    let (st, _, drows) = rl_flight_rows(&single, "/api/v1/flight/rl", r#"{"mode":"DPO"}"#);
+    assert_eq!(st, 200);
+    assert_eq!(drows.len(), 2, "single node must produce 2 DPO pairs: {drows:?}");
+
+    let (st, scols, srows) = rl_flight_rows(&single, "/api/v1/flight/rl", r#"{"mode":"SFT"}"#);
+    assert_eq!(st, 200);
+    let tid_col = scols.iter().position(|c| c == "trace_id").unwrap();
+    let single_sft_ids: BTreeSet<String> = srows
+        .iter()
+        .map(|r| r[tid_col].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(single_sft_ids.len(), 4, "expected 4 high-reward SFT traces");
+
+    // Two-shard coordinator: all five per-shard-scored routes return 501 with route_class=refused.
+    assert_refused_501(&coord, "POST", "/api/v1/flight/rl", r#"{"mode":"GRPO"}"#);
+    assert_refused_501(&coord, "POST", "/api/v1/flight/rl", r#"{"mode":"DPO"}"#);
+    assert_refused_501(&coord, "POST", "/api/v1/flight/rl", r#"{}"#);
+    assert_refused_501(&coord, "POST", "/api/v1/arrow/rl", r#"{"mode":"GRPO"}"#);
+    assert_refused_501(&coord, "POST", "/api/v1/rl/mine/grpo", r#"{}"#);
+    assert_refused_501(&coord, "POST", "/api/v1/rl/mine/grpo", "");
+    assert_refused_501(&coord, "POST", "/api/v1/rl/mine/dpo", r#"{}"#);
+    assert_refused_501(&coord, "POST", "/api/v1/rl/mine/dpo", "");
+    assert_refused_501(
+        &coord,
+        "POST",
+        "/api/v1/training/dlpack/export",
+        r#"{"tenant":"lab","ring_path":"ring.shm","batch_size":1}"#,
+    );
+    assert!(
+        !has_any_file(&dir.join("s0").join("dlpack")),
+        "refused DLPack export must not write files under shard 0 dlpack dir"
+    );
+    assert!(
+        !has_any_file(&dir.join("s1").join("dlpack")),
+        "refused DLPack export must not write files under shard 1 dlpack dir"
+    );
+
+    // MCP tools/call for trajectdb_mine_rl returns isError: true with refused_body for grpo and dpo.
+    for mode in ["grpo", "dpo"] {
+        let req_body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_mine_rl","arguments":{{"mode":"{mode}"}}}}}}"#
+        );
+        let (st, resp) = http_request(&coord, "POST", "/mcp", &req_body);
+        assert_eq!(st, 200, "MCP mine {mode}: {resp}");
+        let doc = json::parse(&resp).unwrap();
+        assert!(doc.get("error").is_none(), "MCP mine {mode} JSON-RPC error: {resp}");
+        let res = doc.get("result").expect("MCP result");
+        assert_eq!(
+            res.get("isError").and_then(|v| v.as_bool()),
+            Some(true),
+            "MCP mine {mode} must return isError=true on two shards: {resp}"
+        );
+        let text = res
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|o| o.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        let inner = json::parse(text)
+            .unwrap_or_else(|e| panic!("MCP refusal text not JSON ({e}): {text}"));
+        assert_eq!(
+            inner.get("route_class").and_then(|v| v.as_str()),
+            Some("refused"),
+            "MCP mine {mode} refusal body missing route_class=refused: {text}"
+        );
+    }
+
+    // Flight SFT is scored per trace and still returns the single node's trace-id set.
+    for (path, body) in [
+        ("/api/v1/flight/rl", r#"{"mode":"SFT"}"#),
+        ("/api/v1/arrow/rl", r#"{"mode":" sft "}"#),
+    ] {
+        let (st, cols, rows) = rl_flight_rows(&coord, path, body);
+        assert_eq!(st, 200, "{path} {body} must remain served on two shards");
+        let idx = cols.iter().position(|c| c == "trace_id").unwrap();
+        let got: BTreeSet<String> = rows
+            .iter()
+            .map(|r| r[idx].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(got, single_sft_ids, "{path} SFT trace-id set mismatch");
+    }
+
+    // Invalid JSON on flight/rl still goes to the shard and answers 400.
+    let (st, resp) = http_request(&coord, "POST", "/api/v1/flight/rl", "not json");
+    assert_eq!(st, 400, "invalid JSON on flight/rl must return 400: {resp}");
+
+    // SQL MINE GRPO GROUPS through /api/v1/query still answers 400.
+    let (st, resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/query",
+        r#"{"query":"MINE GRPO GROUPS"}"#,
+    );
+    assert_eq!(st, 400, "SQL MINE GRPO GROUPS on two shards must return 400: {resp}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rl_group_scoring_works_on_one_shard_coordinator() {
+    let dir = make_temp_dir("rl_group_scoring_one_shard");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_coord, coord) = spawn_coordinator(std::slice::from_ref(&a0), &[]);
+
+    // Distinct dyadic rewards keep tie-breaking and float sums deterministic across requests.
+    let group_rewards: [(&str, f64); 6] = [
+        ("p", 1.0),
+        ("p", 0.0),
+        ("p", 0.8125),
+        ("p", 0.75),
+        ("q", 0.9375),
+        ("q", 0.0),
+    ];
+    for (i, (gid, rew)) in group_rewards.iter().enumerate() {
+        let tid = format!("{:032x}", (i as u128 + 1) * 0x1111_2222_3333_4444_u128);
+        let sid = format!("{:016x}", 0x7700 + i as u64);
+        let body = format!(
+            r#"{{"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"step","kind":"llm","output_text":"ans_{i}","attributes":{{"tenant_id":"lab"}}}}]}}"#
+        );
+        let (st, resp) = http_request(&coord, "POST", "/api/v1/spans/batch", &body);
+        assert!((200..300).contains(&st), "ingest span {i}: {st} {resp}");
+        seed_rl_signal(&coord, &tid, gid, *rew, i);
+    }
+
+    // Compare decoded rows (not raw Arrow bytes) with the single shard's answer.
+    let canonical_rows = |rows: &[Vec<json::JsonValue>]| -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| r.iter().map(|v| v.to_canonical_string()).collect())
+            .collect();
+        out.sort();
+        out
+    };
+    for (path, body, expected_rows) in [
+        ("/api/v1/flight/rl", r#"{"mode":"GRPO"}"#, 6usize),
+        ("/api/v1/flight/rl", r#"{"mode":"DPO"}"#, 2usize),
+        ("/api/v1/flight/rl", r#"{"mode":"SFT"}"#, 4usize),
+        ("/api/v1/arrow/rl", r#"{"mode":"GRPO"}"#, 6usize),
+    ] {
+        let (st_c, cols_c, rows_c) = rl_flight_rows(&coord, path, body);
+        let (st_s, cols_s, rows_s) = rl_flight_rows(&a0, path, body);
+        assert_eq!(st_c, 200, "1-shard coord {path} {body}");
+        assert_eq!(st_s, 200, "direct shard {path} {body}");
+        assert_eq!(cols_c, cols_s, "columns mismatch for {path} {body}");
+        assert_eq!(
+            canonical_rows(&rows_c),
+            canonical_rows(&rows_s),
+            "decoded rows mismatch for {path} {body}"
+        );
+        assert_eq!(rows_c.len(), expected_rows, "row count for {path} {body}");
+    }
+
+    for path in ["/api/v1/rl/mine/grpo", "/api/v1/rl/mine/dpo"] {
+        let (st_c, body_c) = http_request(&coord, "POST", path, r#"{}"#);
+        let (st_s, body_s) = http_request(&a0, "POST", path, r#"{}"#);
+        assert_eq!(st_c, 200, "1-shard coord {path}: {body_c}");
+        assert_eq!(st_s, 200, "direct shard {path}: {body_s}");
+        assert_eq!(
+            json::parse(&body_c).unwrap(),
+            json::parse(&body_s).unwrap(),
+            "JSON mismatch for {path}"
+        );
+    }
+
+    // MCP lists and serves trajectdb_mine_rl on a one-shard coordinator.
+    let (st, list_resp) = http_request(
+        &coord,
+        "POST",
+        "/mcp",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+    );
+    assert_eq!(st, 200, "1-shard MCP tools/list: {list_resp}");
+    let list_doc = json::parse(&list_resp).unwrap();
+    let names: Vec<&str> = list_doc
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(|t| t.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+        .collect();
+    assert!(
+        names.contains(&"trajectdb_mine_rl"),
+        "1-shard MCP tools/list must include trajectdb_mine_rl: {names:?}"
+    );
+    for mode in ["grpo", "dpo"] {
+        let req_body = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"trajectdb_mine_rl","arguments":{{"mode":"{mode}"}}}}}}"#
+        );
+        let (st, resp) = http_request(&coord, "POST", "/mcp", &req_body);
+        assert_eq!(st, 200, "1-shard MCP mine {mode}: {resp}");
+        let doc = json::parse(&resp).unwrap();
+        assert_eq!(
+            doc.get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(|v| v.as_bool()),
+            Some(false),
+            "1-shard MCP mine {mode} must succeed: {resp}"
+        );
+    }
+
+    // DLPack export on a one-shard coordinator keeps its node_local_admin wrapper.
+    let (st, dl_resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/training/dlpack/export",
+        r#"{"tenant":"lab","ring_path":"one_shard.shm","batch_size":1}"#,
+    );
+    assert_eq!(st, 200, "1-shard DLPack export failed: {dl_resp}");
+    let dl_doc = json::parse(&dl_resp).unwrap();
+    assert_eq!(
+        dl_doc.get("route_class").and_then(|v| v.as_str()),
+        Some("node_local_admin"),
+        "1-shard DLPack export must keep node_local_admin wrapper: {dl_resp}"
+    );
+    assert_eq!(dl_doc.get("shards_ok").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(dl_doc.get("total_shards").and_then(|v| v.as_i64()), Some(1));
+    assert!(
+        has_any_file(&dir.join("s0").join("dlpack")),
+        "1-shard DLPack export must write ring file under shard 0 dlpack dir"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
