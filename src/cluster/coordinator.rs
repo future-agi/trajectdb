@@ -32741,9 +32741,13 @@ fn build_dremel_plan_with_dialect_full(
             })
         }
     });
+    let mut numeric_sources = crate::query::executor::ComparisonSources::for_select(sel);
+    if sel.having.is_some() {
+        numeric_sources.bind_span_attr_aliases(&sel.projections);
+    }
     Some(DremelPlan {
         numeric: NumericComparisons {
-            sources: crate::query::executor::ComparisonSources::for_select(sel),
+            sources: numeric_sources,
             ..Default::default()
         },
         mem_budget: DremelMemBudget::new(256 * 1024 * 1024),
@@ -37067,7 +37071,8 @@ fn predicate_cmp(
     a: &JsonValue,
     b: &JsonValue,
     numeric: &NumericComparisons,
-    equality: Option<(&crate::query::ast::Expr, &crate::query::ast::Expr)>,
+    operands: (&crate::query::ast::Expr, &crate::query::ast::Expr),
+    is_equality: bool,
     already_ns: (bool, bool),
 ) -> Option<std::cmp::Ordering> {
     let needs_temporal_str_cmp = (already_ns.0 || already_ns.1)
@@ -37080,22 +37085,20 @@ fn predicate_cmp(
         )
     {
         if crate::cluster::apply_level::bool_number_compare_active()
-            && !equality.is_some_and(|(left, right)| {
-                crate::query::executor::is_span_attr_num_vs_bool_lit(
-                    a,
-                    b,
-                    left,
-                    right,
-                    &numeric.sources,
-                )
-            })
+            && !crate::query::executor::is_span_attr_num_vs_bool_lit(
+                a,
+                b,
+                operands.0,
+                operands.1,
+                &numeric.sources,
+            )
             && let Some((na, nb)) = crate::codec::json::bool_as_number(a, b)
         {
             return Some(crate::query::spill::cmp_json_total(&na, &nb));
         }
         return Some(cell_sort_cmp(a, b));
     }
-    let equality = equality.map(|(left, right)| (left, right, &numeric.sources));
+    let equality = is_equality.then_some((operands.0, operands.1, &numeric.sources));
     let ord = crate::query::executor::compare_predicate_values_with_ns_flags(
         a,
         b,
@@ -37225,7 +37228,8 @@ fn eval_having_val_guarded(
                                 &ov,
                                 &wv,
                                 numeric,
-                                Some((op, when_expr)),
+                                (op, when_expr),
+                                true,
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
                             ) == Some(std::cmp::Ordering::Equal)
                         {
@@ -37282,8 +37286,22 @@ fn eval_having_val_guarded(
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
-            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
+            let lower = predicate_cmp(
+                &v,
+                &lo,
+                numeric,
+                (expr, low),
+                false,
+                (expr_ns, expr_is_unix_ns_active(low)),
+            );
+            let upper = predicate_cmp(
+                &v,
+                &hi,
+                numeric,
+                (expr, high),
+                false,
+                (expr_ns, expr_is_unix_ns_active(high)),
+            );
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
@@ -37295,15 +37313,16 @@ fn eval_having_val_guarded(
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
+                let lit_expr = Expr::Literal(lit.clone());
                 let lv = eval_having_val_guarded(
-                    &Expr::Literal(lit.clone()),
+                    &lit_expr,
                     acc,
                     plan,
                     active_specs,
                     depth + 1,
                 );
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(found)
@@ -37315,15 +37334,16 @@ fn eval_having_val_guarded(
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
+                let lit_expr = Expr::Literal(lit.clone());
                 let lv = eval_having_val_guarded(
-                    &Expr::Literal(lit.clone()),
+                    &lit_expr,
                     acc,
                     plan,
                     active_specs,
                     depth + 1,
                 );
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(!found)
@@ -37362,9 +37382,8 @@ fn eval_having_val_guarded(
                     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                         return JsonValue::Null;
                     }
-                    let equality = matches!(op, BinOp::Eq | BinOp::Neq)
-                        .then_some((left.as_ref(), right.as_ref()));
-                    if equality.is_none()
+                    let is_equality = matches!(op, BinOp::Eq | BinOp::Neq);
+                    if !is_equality
                         && (outside_attribute_range(left, &lv, right, &numeric.sources)
                             || outside_attribute_range(right, &rv, left, &numeric.sources))
                     {
@@ -37374,7 +37393,8 @@ fn eval_having_val_guarded(
                         &lv,
                         &rv,
                         numeric,
-                        equality,
+                        (left.as_ref(), right.as_ref()),
+                        is_equality,
                         (expr_is_unix_ns_active(left), expr_is_unix_ns_active(right)),
                     ) else {
                         return JsonValue::Null;
@@ -38161,12 +38181,13 @@ fn eval_derived_binop(
             if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                 return JsonValue::Null;
             }
-            let equality = matches!(op, BinOp::Eq | BinOp::Neq).then_some(operands);
+            let is_equality = matches!(op, BinOp::Eq | BinOp::Neq);
             let Some(ord) = predicate_cmp(
                 &lv,
                 &rv,
                 numeric,
-                equality,
+                operands,
+                is_equality,
                 (
                     expr_is_unix_ns_active(operands.0),
                     expr_is_unix_ns_active(operands.1),
@@ -38634,7 +38655,8 @@ fn eval_derived_row_expr_guarded(
                                 &ov,
                                 &wv,
                                 numeric,
-                                Some((op, when_expr)),
+                                (op, when_expr),
+                                true,
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
                             ) == Some(std::cmp::Ordering::Equal)
                         {
@@ -38739,8 +38761,22 @@ fn eval_derived_row_expr_guarded(
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
-            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
+            let lower = predicate_cmp(
+                &v,
+                &lo,
+                numeric,
+                (expr, low),
+                false,
+                (expr_ns, expr_is_unix_ns_active(low)),
+            );
+            let upper = predicate_cmp(
+                &v,
+                &hi,
+                numeric,
+                (expr, high),
+                false,
+                (expr_ns, expr_is_unix_ns_active(high)),
+            );
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
@@ -38760,9 +38796,10 @@ fn eval_derived_row_expr_guarded(
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
+                let lit_expr = Expr::Literal(lit.clone());
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(found)
@@ -38782,9 +38819,10 @@ fn eval_derived_row_expr_guarded(
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
+                let lit_expr = Expr::Literal(lit.clone());
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(!found)
@@ -40133,7 +40171,8 @@ fn eval_derived_group_expr(
                                 &ov,
                                 &wv,
                                 numeric,
-                                Some((op, when_expr)),
+                                (op, when_expr),
+                                true,
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
                             ) == Some(std::cmp::Ordering::Equal)
                         {
@@ -40186,8 +40225,22 @@ fn eval_derived_group_expr(
                 return Ok(JsonValue::Null);
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
-            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
+            let lower = predicate_cmp(
+                &v,
+                &lo,
+                numeric,
+                (expr, low),
+                false,
+                (expr_ns, expr_is_unix_ns_active(low)),
+            );
+            let upper = predicate_cmp(
+                &v,
+                &hi,
+                numeric,
+                (expr, high),
+                false,
+                (expr_ns, expr_is_unix_ns_active(high)),
+            );
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             Ok(JsonValue::Bool(if *negated { !inside } else { inside }))
@@ -40199,9 +40252,10 @@ fn eval_derived_group_expr(
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
+                let lit_expr = Expr::Literal(lit.clone());
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             Ok(JsonValue::Bool(found))
@@ -40213,9 +40267,10 @@ fn eval_derived_group_expr(
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
+                let lit_expr = Expr::Literal(lit.clone());
                 let lv = eval_literal_json(lit);
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             Ok(JsonValue::Bool(!found))

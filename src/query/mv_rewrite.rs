@@ -52,6 +52,13 @@ enum CanonKey {
     Attr(String),
 }
 
+fn is_attr_canon_key(ck: &CanonKey) -> bool {
+    match ck {
+        CanonKey::Attr(_) => true,
+        CanonKey::Col(name) => crate::query::executor::is_promoted_span_attr(name),
+    }
+}
+
 fn canonical_col_name(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let stripped = lower
@@ -419,7 +426,7 @@ fn match_where_for_mv(
                     preds.push(MvWherePred::Eq {
                         mv_key_name: mv_k.clone(),
                         val: literal_to_json(lit),
-                        is_attr: matches!(ck, CanonKey::Attr(_)),
+                        is_attr: is_attr_canon_key(&ck),
                     });
                     continue;
                 }
@@ -436,7 +443,7 @@ fn match_where_for_mv(
                         .filter(|l| !matches!(l, Literal::Null))
                         .map(literal_to_json)
                         .collect(),
-                    is_attr: matches!(ck, CanonKey::Attr(_)),
+                    is_attr: is_attr_canon_key(&ck),
                 });
             }
             Expr::Binary { left, op, right }

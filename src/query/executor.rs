@@ -19504,7 +19504,18 @@ fn tuple_trace_id_positions(lhs: &Expr, ctx: &EvalContext) -> Vec<bool> {
 }
 
 #[inline]
-fn to_tuple_group_key(v: &JsonValue, normalize_trace_id: bool) -> TypedGroupKey {
+fn to_tuple_group_key(
+    v: &JsonValue,
+    normalize_trace_id: bool,
+    normalize_bool_num: bool,
+) -> TypedGroupKey {
+    if normalize_bool_num {
+        match v {
+            JsonValue::Bool(b) => return TypedGroupKey::Int(i64::from(*b)),
+            JsonValue::UInt(u) if *u <= i64::MAX as u64 => return TypedGroupKey::Int(*u as i64),
+            _ => {}
+        }
+    }
     if normalize_trace_id
         && let JsonValue::String(s) = v
         && let Ok(tid) = TraceId::from_hex(s)
@@ -19528,6 +19539,9 @@ struct TupleSubquerySet {
     /// Per-column flag indicating which positions in `non_null_set` were normalized with OTel
     /// `TraceId::from_hex` -> canonical lowercase hex so `(trace_id, span_id)` stays O(1).
     trace_id_positions: Vec<bool>,
+    /// Whether `non_null_set` normalized `Bool` (and `UInt <= i64::MAX`) to `TypedGroupKey::Int`
+    /// so `(a, ok) IN (SELECT ...)` with Bool on one side and a number on the other stays O(1).
+    bool_num_normalized: bool,
     is_empty: bool,
 }
 
@@ -19537,6 +19551,7 @@ impl TupleSubquerySet {
         expected_arity: Option<usize>,
         trace_id_positions: Vec<bool>,
     ) -> Self {
+        let bool_num_normalized = crate::cluster::apply_level::bool_number_compare_active();
         if rows.is_empty() {
             return Self {
                 non_null_set: HashSet::new(),
@@ -19544,10 +19559,12 @@ impl TupleSubquerySet {
                 null_rows: Vec::new(),
                 non_null_col_types: Vec::new(),
                 trace_id_positions,
+                bool_num_normalized,
                 is_empty: true,
             };
         }
         let mut non_null_set: HashSet<Vec<TypedGroupKey>> = HashSet::new();
+        let mut non_null_raw_seen: HashSet<Vec<TypedGroupKey>> = HashSet::new();
         let mut non_null_rows: Vec<Vec<JsonValue>> = Vec::new();
         let mut null_seen: HashSet<Vec<TypedGroupKey>> = HashSet::new();
         let mut null_rows: Vec<Vec<JsonValue>> = Vec::new();
@@ -19568,25 +19585,45 @@ impl TupleSubquerySet {
             } else {
                 raw_row
             };
-            let keys: Vec<TypedGroupKey> = r
+            let raw_keys: Vec<TypedGroupKey> = r
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
-                    to_tuple_group_key(v, trace_id_positions.get(i).copied().unwrap_or(false))
+                    to_tuple_group_key(v, trace_id_positions.get(i).copied().unwrap_or(false), false)
                 })
                 .collect();
             if r.iter().any(|v| matches!(v, JsonValue::Null)) {
-                if null_seen.insert(keys) {
+                if null_seen.insert(raw_keys) {
                     null_rows.push(r);
                 }
-            } else if non_null_set.insert(keys) {
-                if non_null_col_types.len() < r.len() {
-                    non_null_col_types.resize(r.len(), 0);
+            } else {
+                let norm_keys = if bool_num_normalized
+                    && r.iter()
+                        .any(|v| matches!(v, JsonValue::Bool(_) | JsonValue::UInt(_)))
+                {
+                    r.iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            to_tuple_group_key(
+                                v,
+                                trace_id_positions.get(i).copied().unwrap_or(false),
+                                true,
+                            )
+                        })
+                        .collect()
+                } else {
+                    raw_keys.clone()
+                };
+                non_null_set.insert(norm_keys);
+                if non_null_raw_seen.insert(raw_keys) {
+                    if non_null_col_types.len() < r.len() {
+                        non_null_col_types.resize(r.len(), 0);
+                    }
+                    for (i, v) in r.iter().enumerate() {
+                        non_null_col_types[i] |= tuple_val_type_bit(v);
+                    }
+                    non_null_rows.push(r);
                 }
-                for (i, v) in r.iter().enumerate() {
-                    non_null_col_types[i] |= tuple_val_type_bit(v);
-                }
-                non_null_rows.push(r);
             }
         }
         Self {
@@ -19595,6 +19632,7 @@ impl TupleSubquerySet {
             null_rows,
             non_null_col_types,
             trace_id_positions,
+            bool_num_normalized,
             is_empty: false,
         }
     }
@@ -19602,7 +19640,8 @@ impl TupleSubquerySet {
     /// Returns `true` only when a miss in `non_null_set` could still match a row in
     /// `non_null_rows` via SQL cross-type coercion, unnormalized `trace_id` mismatch, timestamp
     /// normalization, or nested container comparison. Pure same-type lookups (including
-    /// String-vs-String, Int-vs-Int, and OTel-normalized `trace_id`) return `false` and stay O(1).
+    /// String-vs-String, Int-vs-Int, Bool-vs-number when active, and OTel-normalized `trace_id`)
+    /// return `false` and stay O(1).
     fn needs_coercible_non_null_scan(
         &self,
         la: &[JsonValue],
@@ -19623,6 +19662,7 @@ impl TupleSubquerySet {
             _ => None,
         };
         let bool_num = crate::cluster::apply_level::bool_number_compare_active();
+        let bool_num_mismatch = self.bool_num_normalized != bool_num;
         let fallback_null = Expr::Literal(Literal::Null);
         for (i, (l_el, &rhs_mask)) in la.iter().zip(self.non_null_col_types.iter()).enumerate() {
             if (rhs_mask & TUPLE_COL_OTHER) != 0 {
@@ -19632,7 +19672,7 @@ impl TupleSubquerySet {
             let pos_needs = match l_el {
                 JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => {
                     (rhs_mask & TUPLE_COL_STR) != 0
-                        || (bool_num && (rhs_mask & TUPLE_COL_BOOL) != 0)
+                        || (bool_num_mismatch && bool_num && (rhs_mask & TUPLE_COL_BOOL) != 0)
                 }
                 JsonValue::String(_) => {
                     let tid_normalized_in_hash =
@@ -19647,7 +19687,7 @@ impl TupleSubquerySet {
                 }
                 JsonValue::Bool(_) => {
                     ((rhs_mask & TUPLE_COL_STR) != 0 && extract_attr_key(l_e).is_some())
-                        || (bool_num && (rhs_mask & TUPLE_COL_NUM) != 0)
+                        || (bool_num_mismatch && bool_num && (rhs_mask & TUPLE_COL_NUM) != 0)
                 }
                 JsonValue::Array(_) | JsonValue::Object(_) => true,
                 JsonValue::Null => false,
@@ -20333,6 +20373,10 @@ pub(crate) struct ComparisonSources {
     /// Precomputed `ScalarSubquery` keys whose projection is already Unix nanoseconds (so they
     /// stay `OperandScale::AlreadyUnixNs` and are not flattened into bare ambiguous integers).
     already_ns_scalar_subqueries: HashSet<String>,
+    /// Synthetic post-aggregation `__grp_<idx>` columns originating from a span attribute
+    /// (`attributes->'k'`, `attributes.k`, or a promoted span attribute column) so HAVING /
+    /// post-agg evaluation keeps span-attribute comparison rules across fast-path and spill.
+    span_attr_synth_cols: HashSet<String>,
 }
 
 impl ComparisonSources {
@@ -20610,6 +20654,34 @@ impl ComparisonSources {
         } else {
             self.span_names.iter().any(|s| s.eq_ignore_ascii_case(prefix))
         }
+    }
+
+    fn bind_span_attr_synth_cols(&mut self, resolved_gb: &[Expr]) {
+        for (gi, ge) in resolved_gb.iter().enumerate() {
+            if is_span_attr_operand(ge, self) {
+                self.span_attr_synth_cols.insert(format!("__grp_{gi}"));
+            }
+        }
+    }
+
+    pub(crate) fn bind_span_attr_aliases(&mut self, projections: &[SelectItem]) {
+        for p in projections {
+            if let SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            } = p
+                && is_span_attr_operand(expr, self)
+            {
+                self.span_attr_synth_cols.insert(alias.to_ascii_lowercase());
+            }
+        }
+    }
+
+    #[inline]
+    fn is_span_attr_synth(&self, name: &str) -> bool {
+        !self.span_attr_synth_cols.is_empty()
+            && (self.span_attr_synth_cols.contains(name)
+                || self.span_attr_synth_cols.contains(&name.to_ascii_lowercase()))
     }
 
     fn extra(&self, name: &str) -> bool {
@@ -27233,7 +27305,7 @@ fn is_heavy_span_col(col: &str) -> bool {
 
 /// Canonical multi-tenant / prompt / gateway attribute keys promoted to first-class virtual SQL columns
 /// on BOTH the fast columnar path (`ShreddedAttrBlock`) AND the full-row path (`span_to_row`)!
-fn is_promoted_span_attr(col: &str) -> bool {
+pub(crate) fn is_promoted_span_attr(col: &str) -> bool {
     let bare = col.rsplit('.').next().unwrap_or(col);
     matches!(
         bare.to_ascii_lowercase().as_str(),
@@ -52714,8 +52786,30 @@ fn compare_sql_pred_exprs(
 #[inline]
 fn is_span_attr_operand(expr: &Expr, sources: &ComparisonSources) -> bool {
     match expr {
-        Expr::Column(name) => sources.promoted(name) || extract_dotted_attr_col(name).is_some(),
+        Expr::Column(name) => {
+            sources.promoted(name)
+                || sources.is_span_attr_synth(name)
+                || extract_dotted_attr_col(name).is_some()
+        }
         Expr::JsonExtract { column, .. } => is_attr_map_col(column),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_const_bool_lit_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Bool(_)) => true,
+        Expr::Not(inner) => is_const_bool_lit_expr(inner),
+        Expr::Cast { .. } => {
+            expr_is_pure_vec_const(expr)
+                && matches!(
+                    crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(
+                        expr.clone()
+                    )),
+                    Expr::Literal(Literal::Bool(_))
+                )
+        }
         _ => false,
     }
 }
@@ -52734,11 +52828,11 @@ pub(crate) fn is_span_attr_num_vs_bool_lit(
     (is_num(lv)
         && is_span_attr_operand(left, sources)
         && matches!(rv, JsonValue::Bool(_))
-        && matches!(right, Expr::Literal(Literal::Bool(_))))
+        && is_const_bool_lit_expr(right))
         || (is_num(rv)
             && is_span_attr_operand(right, sources)
             && matches!(lv, JsonValue::Bool(_))
-            && matches!(left, Expr::Literal(Literal::Bool(_))))
+            && is_const_bool_lit_expr(left))
 }
 
 #[inline]
@@ -53813,12 +53907,19 @@ fn eval_tuple_in_subquery(
     let fallback_null = Expr::Literal(Literal::Null);
     if !lhs_has_null {
         let lhs_tid_pos = tuple_trace_id_positions(lhs_expr, ctx);
-        if !lhs_has_nested_array && tset.trace_id_positions == lhs_tid_pos {
+        if !lhs_has_nested_array
+            && tset.trace_id_positions == lhs_tid_pos
+            && tset.bool_num_normalized == crate::cluster::apply_level::bool_number_compare_active()
+        {
             let lkey: Vec<TypedGroupKey> = la
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
-                    to_tuple_group_key(v, lhs_tid_pos.get(i).copied().unwrap_or(false))
+                    to_tuple_group_key(
+                        v,
+                        lhs_tid_pos.get(i).copied().unwrap_or(false),
+                        tset.bool_num_normalized,
+                    )
                 })
                 .collect();
             if tset.non_null_set.contains(&lkey) {
@@ -54073,14 +54174,8 @@ pub(crate) fn outside_attribute_range(
     {
         return false;
     }
-    let attribute = match operand {
-        Expr::Column(name) => {
-            sources.promoted(name) || extract_dotted_attr_col(name).is_some()
-        }
-        Expr::JsonExtract { column, .. } => is_attr_map_col(column),
-        _ => false,
-    };
-    attribute && value.as_str().is_none_or(|s| parse_comparison_number(s).is_none())
+    is_span_attr_operand(operand, sources)
+        && value.as_str().is_none_or(|s| parse_comparison_number(s).is_none())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -69256,26 +69351,38 @@ fn execute_aggregation(
     let having_ctx_owned;
     let having_ctx: &EvalContext = if stmt.having.is_some() {
         let mut alias_ns = HashSet::new();
+        let mut has_span_attr_alias = false;
         for p in &stmt.projections {
             if let SelectItem::Expr {
                 expr,
                 alias: Some(alias),
             } = p
-                && ctx.comparison_sources.already_unix_ns_expr(expr)
             {
-                let al_low = alias.to_ascii_lowercase();
-                if !ctx.comparison_sources.temporal(&al_low) {
-                    alias_ns.insert(al_low);
+                if ctx.comparison_sources.already_unix_ns_expr(expr) {
+                    let al_low = alias.to_ascii_lowercase();
+                    if !ctx.comparison_sources.temporal(&al_low) {
+                        alias_ns.insert(al_low);
+                    }
+                }
+                if is_span_attr_operand(expr, &ctx.comparison_sources) {
+                    has_span_attr_alias = true;
                 }
             }
         }
-        if alias_ns.is_empty() {
+        if alias_ns.is_empty() && !has_span_attr_alias {
             ctx
         } else {
             let mut cloned = ctx.clone();
-            cloned
-                .comparison_sources
-                .bind_already_unix_ns_set("", alias_ns);
+            if !alias_ns.is_empty() {
+                cloned
+                    .comparison_sources
+                    .bind_already_unix_ns_set("", alias_ns);
+            }
+            if has_span_attr_alias {
+                cloned
+                    .comparison_sources
+                    .bind_span_attr_aliases(&stmt.projections);
+            }
             having_ctx_owned = cloned;
             &having_ctx_owned
         }
@@ -70146,6 +70253,18 @@ fn try_execute_spilled_aggregation(
         agg.merge_group(gkey, row_accs)?;
     }
 
+    let synth_ctx_owned;
+    let synth_ctx = if resolved_gb
+        .iter()
+        .any(|ge| is_span_attr_operand(ge, &ctx.comparison_sources))
+    {
+        let mut c = ctx.clone();
+        c.comparison_sources.bind_span_attr_synth_cols(resolved_gb);
+        synth_ctx_owned = c;
+        &synth_ctx_owned
+    } else {
+        ctx
+    };
     let mut out_rows: Vec<(Vec<JsonValue>, RowMap, RowMap)> = Vec::new();
     let mut finalized_cnt = 0usize;
     agg.finalize_each(|skey, saccs| {
@@ -70266,8 +70385,8 @@ fn try_execute_spilled_aggregation(
         }
 
         if let Some(ref hav) = having_rewrite {
-            let keep = eval_bool(hav, &synth, ctx);
-            agg_finish_eval_error(ctx)?;
+            let keep = eval_bool(hav, &synth, synth_ctx);
+            agg_finish_eval_error(synth_ctx)?;
             if !keep {
                 return Ok(());
             }
@@ -70276,11 +70395,11 @@ fn try_execute_spilled_aggregation(
         let mut vals = Vec::with_capacity(proj_rewrites.len());
         let mut out = BTreeMap::new();
         for (cname, rw) in &proj_rewrites {
-            let v = eval_expr_temp(rw, &synth, ctx);
+            let v = eval_expr_temp(rw, &synth, synth_ctx);
             vals.push(v.clone());
             out.entry(cname.clone()).or_insert(v);
         }
-        agg_finish_eval_error(ctx)?;
+        agg_finish_eval_error(synth_ctx)?;
         let mut sort_env = out.clone();
         for (gi, g) in stmt.group_by.iter().enumerate() {
             if let Some(gv) = skey.get(gi) {
@@ -70292,9 +70411,9 @@ fn try_execute_spilled_aggregation(
         for (cname, rw) in &extra_order_rewrites {
             sort_env
                 .entry(cname.clone())
-                .or_insert_with(|| eval_expr_temp(rw, &synth, ctx));
+                .or_insert_with(|| eval_expr_temp(rw, &synth, synth_ctx));
         }
-        agg_finish_eval_error(ctx)?;
+        agg_finish_eval_error(synth_ctx)?;
         out_rows.push((vals, out, sort_env));
         Ok(())
     })?;
@@ -114093,6 +114212,19 @@ fn try_vectorized_span_aggregation(
         &mut accs[master]
     }
 
+    let synth_ctx_owned;
+    let synth_ctx = if resolved_gb
+        .iter()
+        .any(|ge| is_span_attr_operand(ge, &ctx.comparison_sources))
+    {
+        let mut c = ctx.clone();
+        c.comparison_sources.bind_span_attr_synth_cols(&resolved_gb);
+        synth_ctx_owned = c;
+        &synth_ctx_owned
+    } else {
+        ctx
+    };
+
     // Out-of-core spilled GROUP BY streaming finalization:
     // Streams finalized partitions one-at-a-time from `ExternalHashAggregator` directly into
     // `ExternalMergeSorter` (when `ORDER BY` is present) or directly into OFFSET/LIMIT output!
@@ -114227,8 +114359,8 @@ fn try_vectorized_span_aggregation(
                 synth.insert(format!("__agg_{ai}"), v);
             }
             if let Some(ref hav) = having_rewrite {
-                let keep = eval_bool(hav, &synth, ctx);
-                agg_finish_eval_error(ctx)?;
+                let keep = eval_bool(hav, &synth, synth_ctx);
+                agg_finish_eval_error(synth_ctx)?;
                 if !keep {
                     return Ok(());
                 }
@@ -114236,11 +114368,11 @@ fn try_vectorized_span_aggregation(
             let mut rm = BTreeMap::new();
             let mut row = Vec::with_capacity(proj_rewrites.len());
             for (cname, rw_expr) in &proj_rewrites {
-                let v = eval_expr_temp(rw_expr, &synth, ctx);
+                let v = eval_expr_temp(rw_expr, &synth, synth_ctx);
                 rm.insert(cname.clone(), v.clone());
                 row.push(v);
             }
-            agg_finish_eval_error(ctx)?;
+            agg_finish_eval_error(synth_ctx)?;
             if let Some(ref mut sorter) = sorter_opt {
                 let skeys: Vec<JsonValue> = order_rewrites
                     .iter()
@@ -114248,10 +114380,12 @@ fn try_vectorized_span_aggregation(
                         OrderKeyRewrite::ProjectedCol(cname) => {
                             rm.get(cname).cloned().unwrap_or(JsonValue::Null)
                         }
-                        OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr_temp(rw_expr, &synth, ctx),
+                        OrderKeyRewrite::SynthExpr(rw_expr) => {
+                            eval_expr_temp(rw_expr, &synth, synth_ctx)
+                        }
                     })
                     .collect();
-                agg_finish_eval_error(ctx)?;
+                agg_finish_eval_error(synth_ctx)?;
                 sorter.push(skeys, row)?;
             } else {
                 if skipped < stmt.offset {
@@ -114712,14 +114846,14 @@ fn try_vectorized_span_aggregation(
         }
 
         if let Some(ref hav) = having_rewrite
-            && !eval_bool(hav, &synth, ctx)
+            && !eval_bool(hav, &synth, synth_ctx)
         {
             continue;
         }
 
         let mut rm = BTreeMap::new();
         for (cname, rw_expr) in &proj_rewrites {
-            let val = eval_expr(rw_expr, &synth, ctx);
+            let val = eval_expr(rw_expr, &synth, synth_ctx);
             rm.insert(cname.clone(), val);
         }
         out_maps.push((rm, synth, deferred_locs));
@@ -114750,7 +114884,7 @@ fn try_vectorized_span_aggregation(
                     OrderKeyRewrite::ProjectedCol(cname) => {
                         pa.get(cname).cloned().unwrap_or(JsonValue::Null)
                     }
-                    OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &sa, ctx),
+                    OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &sa, synth_ctx),
                 })
                 .collect();
             let row: Vec<JsonValue> = columns
@@ -114782,7 +114916,9 @@ fn try_vectorized_span_aggregation(
                         OrderKeyRewrite::ProjectedCol(cname) => {
                             entry.0.get(cname).cloned().unwrap_or(JsonValue::Null)
                         }
-                        OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &entry.1, ctx),
+                        OrderKeyRewrite::SynthExpr(rw_expr) => {
+                            eval_expr(rw_expr, &entry.1, synth_ctx)
+                        }
                     })
                     .collect();
                 (skeys, entry)
@@ -114861,7 +114997,7 @@ fn try_vectorized_span_aggregation(
                 }
                 for (cname, rw_expr) in &proj_rewrites {
                     if payload_proj_names.contains(&cname.to_ascii_lowercase()) {
-                        let val = eval_expr(rw_expr, synth, ctx);
+                        let val = eval_expr(rw_expr, synth, synth_ctx);
                         rm.insert(cname.clone(), val);
                     }
                 }
@@ -136625,6 +136761,148 @@ mod tests {
                 &lhs_str_expr,
                 &JsonValue::Array(mixed_lhs),
                 &int_set,
+                false,
+                &ctx
+            ),
+            JsonValue::Bool(true)
+        );
+
+        // `(a, ok) IN (SELECT ...)` with Bool on one side and Int/UInt/Float on the other
+        // normalizes Bool -> 0/1 in the hash set so misses stay O(1) with zero fallback scan.
+        let bool_rhs_set = TupleSubquerySet::from_rows_with_arity(
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Bool(true)],
+                vec![JsonValue::String("b".into()), JsonValue::Bool(false)],
+                vec![JsonValue::String("c".into()), JsonValue::Null],
+            ],
+            Some(2),
+            Vec::new(),
+        );
+        let lhs_int_miss = vec![JsonValue::String("z".into()), JsonValue::Int(1)];
+        assert!(
+            !bool_rhs_set.needs_coercible_non_null_scan(&lhs_int_miss, &lhs_str_expr, &ctx),
+            "Int-vs-Bool tuple lookup must stay on the O(1) hash path"
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(vec![JsonValue::String("a".into()), JsonValue::Int(1)]),
+                &bool_rhs_set,
+                false,
+                &ctx
+            ),
+            JsonValue::Bool(true)
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(vec![JsonValue::String("a".into()), JsonValue::UInt(1)]),
+                &bool_rhs_set,
+                false,
+                &ctx
+            ),
+            JsonValue::Bool(true)
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(vec![JsonValue::String("b".into()), JsonValue::Float(0.0)]),
+                &bool_rhs_set,
+                false,
+                &ctx
+            ),
+            JsonValue::Bool(true)
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(lhs_int_miss),
+                &bool_rhs_set,
+                false,
+                &ctx
+            ),
+            JsonValue::Bool(false)
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(vec![JsonValue::String("c".into()), JsonValue::Int(1)]),
+                &bool_rhs_set,
+                true,
+                &ctx
+            ),
+            JsonValue::Null
+        );
+
+        let num_rhs_set = TupleSubquerySet::from_rows_with_arity(
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("b".into()), JsonValue::UInt(0)],
+                vec![JsonValue::String("c".into()), JsonValue::Float(1.0)],
+            ],
+            Some(2),
+            Vec::new(),
+        );
+        let lhs_bool_miss = vec![JsonValue::String("z".into()), JsonValue::Bool(true)];
+        assert!(
+            !num_rhs_set.needs_coercible_non_null_scan(&lhs_bool_miss, &lhs_str_expr, &ctx),
+            "Bool-vs-number tuple lookup must stay on the O(1) hash path"
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(vec![JsonValue::String("a".into()), JsonValue::Bool(true)]),
+                &num_rhs_set,
+                false,
+                &ctx
+            ),
+            JsonValue::Bool(true)
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(vec![JsonValue::String("b".into()), JsonValue::Bool(false)]),
+                &num_rhs_set,
+                false,
+                &ctx
+            ),
+            JsonValue::Bool(true)
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(vec![JsonValue::String("c".into()), JsonValue::Bool(true)]),
+                &num_rhs_set,
+                false,
+                &ctx
+            ),
+            JsonValue::Bool(true)
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(lhs_bool_miss),
+                &num_rhs_set,
+                false,
+                &ctx
+            ),
+            JsonValue::Bool(false)
+        );
+
+        // If RHS contains both `('a', true)` and `('a', 1)`, String `'1'` coercion still matches.
+        let both_rhs_set = TupleSubquerySet::from_rows_with_arity(
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Bool(true)],
+                vec![JsonValue::String("a".into()), JsonValue::Int(1)],
+            ],
+            Some(2),
+            Vec::new(),
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(vec![JsonValue::String("a".into()), JsonValue::String("1".into())]),
+                &both_rhs_set,
                 false,
                 &ctx
             ),
