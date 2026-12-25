@@ -1774,20 +1774,44 @@ fn map_otlp_to_agent_span(
             "llm.token_count.completion",
         ],
     );
-    let cache_read_tokens = get_attr_u64(
-        &attrs,
-        &[
-            "gen_ai.usage.cache_read.input_tokens",
-            "llm.token_count.prompt_details.cache_read",
-        ],
-    );
-    let cache_write_tokens = get_attr_u64(
-        &attrs,
-        &[
-            "gen_ai.usage.cache_creation.input_tokens",
-            "llm.token_count.prompt_details.cache_write",
-        ],
-    );
+    let openllmetry_cache_aliases =
+        !crate::cluster::apply_level::legacy_otlp_openllmetry_cache_aliases_active();
+    let cache_read_tokens = if openllmetry_cache_aliases {
+        get_attr_u64(
+            &attrs,
+            &[
+                "gen_ai.usage.cache_read.input_tokens",
+                "llm.token_count.prompt_details.cache_read",
+                "gen_ai.usage.cache_read_input_tokens",
+            ],
+        )
+    } else {
+        get_attr_u64(
+            &attrs,
+            &[
+                "gen_ai.usage.cache_read.input_tokens",
+                "llm.token_count.prompt_details.cache_read",
+            ],
+        )
+    };
+    let cache_write_tokens = if openllmetry_cache_aliases {
+        get_attr_u64(
+            &attrs,
+            &[
+                "gen_ai.usage.cache_creation.input_tokens",
+                "llm.token_count.prompt_details.cache_write",
+                "gen_ai.usage.cache_creation_input_tokens",
+            ],
+        )
+    } else {
+        get_attr_u64(
+            &attrs,
+            &[
+                "gen_ai.usage.cache_creation.input_tokens",
+                "llm.token_count.prompt_details.cache_write",
+            ],
+        )
+    };
     let reasoning_tokens = get_attr_u64(
         &attrs,
         &[

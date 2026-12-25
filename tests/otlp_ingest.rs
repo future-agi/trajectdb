@@ -2676,3 +2676,262 @@ fn stateless_proof_binds_inline_prompt_with_identical_versions_and_span_ids() {
     drop(db);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn otlp_openllmetry_underscore_cache_tokens_and_auto_cost() {
+    use std::collections::HashMap;
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_otlp_openllmetry_cache_{}_{}",
+        std::process::id(),
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(trajectdb::DbConfig::new(&dir)).unwrap();
+
+    // Span 1: OpenLLMetry underscore cache_read_input_tokens (claude-sonnet-4-5:
+    // 10k uncached @ $3/M = $0.030, 90k cache_read @ $0.30/M = $0.027 -> $0.057).
+    // Span 2: Positive control using dotted OTel GenAI gen_ai.usage.cache_read.input_tokens.
+    // Span 3: OpenLLMetry underscore cache_creation_input_tokens (20k uncached @ $3/M = $0.060,
+    // 80k cache_write @ $3.75/M = $0.300 -> $0.360).
+    let payload = r#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [
+            {
+              "traceId": "11111111111111111111111111111111",
+              "spanId": "1111111111111111",
+              "name": "ol_cache_read",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_read_input_tokens", "value": {"intValue": "90000"}}
+              ]
+            },
+            {
+              "traceId": "22222222222222222222222222222222",
+              "spanId": "2222222222222222",
+              "name": "otel_cache_read",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_read.input_tokens", "value": {"intValue": "90000"}}
+              ]
+            },
+            {
+              "traceId": "33333333333333333333333333333333",
+              "spanId": "3333333333333333",
+              "name": "ol_cache_write",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_creation_input_tokens", "value": {"intValue": "80000"}}
+              ]
+            }
+          ]
+        }]
+      }]
+    }"#;
+
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/json".into());
+    let resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: headers.clone(),
+            body: payload.as_bytes().to_vec(),
+        },
+    );
+    assert_eq!(resp.status, 200, "OTLP ingest failed: {}", String::from_utf8_lossy(&resp.body));
+
+    let res = db
+        .query("SELECT name, cache_read_tokens, cache_write_tokens, cost_usd FROM spans ORDER BY name")
+        .unwrap();
+    assert_eq!(res.rows.len(), 3);
+
+    // Positive control: otel_cache_read (row 2)
+    assert_eq!(res.rows[2][0].as_str(), Some("otel_cache_read"));
+    assert_eq!(res.rows[2][1].as_i64(), Some(90_000));
+    let otel_cost = res.rows[2][3].as_f64().unwrap();
+    assert!((otel_cost - 0.057).abs() < 1e-6, "otel control cost={otel_cost}");
+
+    // OpenLLMetry underscore cache_read_input_tokens (row 0)
+    assert_eq!(res.rows[0][0].as_str(), Some("ol_cache_read"));
+    assert_eq!(
+        res.rows[0][1].as_i64(),
+        Some(90_000),
+        "gen_ai.usage.cache_read_input_tokens must map to cache_read_tokens"
+    );
+    let ol_read_cost = res.rows[0][3].as_f64().unwrap();
+    assert!(
+        (ol_read_cost - 0.057).abs() < 1e-6,
+        "ol_cache_read cost must be $0.057, got {ol_read_cost}"
+    );
+
+    // OpenLLMetry underscore cache_creation_input_tokens (row 1)
+    assert_eq!(res.rows[1][0].as_str(), Some("ol_cache_write"));
+    assert_eq!(
+        res.rows[1][2].as_i64(),
+        Some(80_000),
+        "gen_ai.usage.cache_creation_input_tokens must map to cache_write_tokens"
+    );
+    let ol_write_cost = res.rows[1][3].as_f64().unwrap();
+    assert!(
+        (ol_write_cost - 0.360).abs() < 1e-6,
+        "ol_cache_write cost must be $0.360, got {ol_write_cost}"
+    );
+
+    // Rolling-upgrade parity: under apply level 2, underscore aliases stay ignored (0 tokens, $0.30);
+    // under apply level 3, they map to cache_read_tokens = 90_000 and $0.057.
+    let l2_payload = r#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [
+            {
+              "traceId": "44444444444444444444444444444444",
+              "spanId": "4444444444444444",
+              "name": "ol_l2_compat",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_read_input_tokens", "value": {"intValue": "90000"}}
+              ]
+            }
+          ]
+        }]
+      }]
+    }"#;
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let r2 = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/v1/traces".into(),
+                query: String::new(),
+                headers: headers.clone(),
+                body: l2_payload.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(r2.status, 200);
+    }
+    let l3_payload = l2_payload
+        .replace("44444444444444444444444444444444", "55555555555555555555555555555555")
+        .replace("4444444444444444", "5555555555555555")
+        .replace("ol_l2_compat", "ol_l3_active");
+    {
+        let _lvl3 = ApplyLevelScope::enter(3);
+        let r3 = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/v1/traces".into(),
+                query: String::new(),
+                headers,
+                body: l3_payload.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(r3.status, 200);
+    }
+    let qr_l2 = db
+        .query("SELECT cache_read_tokens, cost_usd FROM spans WHERE name = 'ol_l2_compat'")
+        .unwrap();
+    assert_eq!(qr_l2.rows[0][0].as_i64(), Some(0));
+    assert!((qr_l2.rows[0][1].as_f64().unwrap() - 0.30).abs() < 1e-6);
+    let qr_l3 = db
+        .query("SELECT cache_read_tokens, cost_usd FROM spans WHERE name = 'ol_l3_active'")
+        .unwrap();
+    assert_eq!(qr_l3.rows[0][0].as_i64(), Some(90_000));
+    assert!((qr_l3.rows[0][1].as_f64().unwrap() - 0.057).abs() < 1e-6);
+
+    // Synthetic OpenLLMetry-shaped Anthropic fixture (matching opentelemetry-instrumentation-anthropic 0.64.2
+    // __init__.py lines 229-237 & 296-309 where gen_ai.usage.input_tokens = uncached + cache_read + cache_write):
+    // 10k uncached @ $3/M ($0.030) + 80k cache_read @ $0.30/M ($0.024) + 10k cache_write @ $3.75/M ($0.0375) = $0.0915.
+    // Also verify dotted OTel GenAI takes precedence over underscore alias when both are present.
+    let anthropic_and_precedence = r#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [
+            {
+              "traceId": "66666666666666666666666666666666",
+              "spanId": "6666666666666666",
+              "name": "ol_anthropic_combined",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.system", "value": {"stringValue": "Anthropic"}},
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_read_input_tokens", "value": {"intValue": "80000"}},
+                {"key": "gen_ai.usage.cache_creation_input_tokens", "value": {"intValue": "10000"}}
+              ]
+            },
+            {
+              "traceId": "77777777777777777777777777777777",
+              "spanId": "7777777777777777",
+              "name": "ol_dotted_precedence",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_read.input_tokens", "value": {"intValue": "60000"}},
+                {"key": "gen_ai.usage.cache_read_input_tokens", "value": {"intValue": "90000"}}
+              ]
+            }
+          ]
+        }]
+      }]
+    }"#;
+    let mut h2 = HashMap::new();
+    h2.insert("content-type".into(), "application/json".into());
+    let r_comb = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: h2,
+            body: anthropic_and_precedence.as_bytes().to_vec(),
+        },
+    );
+    assert_eq!(r_comb.status, 200);
+    let qr_comb = db
+        .query("SELECT cache_read_tokens, cache_write_tokens, cost_usd FROM spans WHERE name = 'ol_anthropic_combined'")
+        .unwrap();
+    assert_eq!(qr_comb.rows[0][0].as_i64(), Some(80_000));
+    assert_eq!(qr_comb.rows[0][1].as_i64(), Some(10_000));
+    assert!((qr_comb.rows[0][2].as_f64().unwrap() - 0.0915).abs() < 1e-6);
+
+    let qr_prec = db
+        .query("SELECT cache_read_tokens FROM spans WHERE name = 'ol_dotted_precedence'")
+        .unwrap();
+    assert_eq!(
+        qr_prec.rows[0][0].as_i64(),
+        Some(60_000),
+        "dotted OTel GenAI cache attribute must take precedence over underscore alias"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}

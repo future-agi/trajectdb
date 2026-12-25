@@ -9593,8 +9593,9 @@ impl ShardRaftGroup {
     /// reported support for a higher level (up to this replica's highest supported level) in the
     /// current term (with the leader's current-term no-op applied and no unconfirmed peer RPC
     /// failure), append a replicated [`MultiRaftCmd::AdoptApplyLevel`] entry for the highest
-    /// mutually supported level (preceded by a routed-replication barrier if this term has not
-    /// written one yet). Returns `Ok(true)` when an adoption entry was appended.
+    /// mutually supported level (stepping `1 -> 2 -> 3` across mixed-version rolling upgrades,
+    /// preceded by a routed-replication barrier if this term has not written one yet). Returns
+    /// `Ok(true)` when an adoption entry was appended.
     pub fn maybe_propose_apply_level_adoption(&self) -> Result<bool> {
         if self.preserve_downgrade || self.shutdown.load(Ordering::Acquire) {
             return Ok(false);
@@ -29263,9 +29264,11 @@ fn rebuild_owned_keys_from_snapshot_and_log(
         if e.index > persisted_applied {
             continue;
         }
-        let Ok(cmd) = MultiRaftCmd::from_bytes(&e.command) else {
+        let Ok((cmd, _, entry_apply_level)) = MultiRaftCmd::from_log_bytes(&e.command) else {
             continue;
         };
+        let _apply_scope =
+            crate::cluster::apply_level::ApplyLevelScope::enter(entry_apply_level);
         match cmd {
             MultiRaftCmd::IngestScoreBatch {
                 scores_json,
@@ -68291,6 +68294,223 @@ mod tests {
         assert!(err.to_string().contains("apply level"), "{err}");
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Stepped voter-gated adoption (`1 -> 2 -> 3`): when a level-1 shard has mixed level-2 and
+    /// level-3 voters, the leader steps `1 -> 2` first (keeping level-3 semantics off at level 2)
+    /// and later advances `2 -> 3` once every voting peer advertises level 3 in the current term.
+    #[test]
+    fn apply_level_stepped_1_to_2_to_3_adoption() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, legacy_otlp_openllmetry_cache_aliases_active,
+            ApplyLevelScope, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
+        };
+        const { assert!(APPLY_LEVEL_MAX >= 3, "test requires APPLY_LEVEL_MAX >= 3"); }
+        let dir = temp_dir("apply_level_stepped_1_2_3");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19982".to_string());
+        peers.insert(3u64, "127.0.0.1:19983".to_string());
+        let open_leader = |db_arc: Arc<TrajectDb>, max_override: Option<u32>| -> Result<Arc<ShardRaftGroup>> {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:19981",
+                peers.clone(),
+                dir.join("raft"),
+                db_arc,
+            );
+            cfg.apply_level_max_override = max_override;
+            ShardRaftGroup::open(cfg)
+        };
+        let leader = open_leader(Arc::clone(&db), None)?;
+        let rv = leader.trigger_election()?.expect("3-voter RequestVote");
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = rt.leader_noop_index;
+            rt.peer_apply_levels.clear();
+        }
+        leader.apply_committed()?;
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
+
+        let caps = |min: u32, max: u32| PeerCaps {
+            ops: Some(advertised_capabilities()),
+            apply_level_min: min,
+            apply_level_max: max,
+            apply_halted_index: None,
+        };
+
+        // Step 1 -> 2: peer 2 runs level 3, peer 3 runs level 2 (e.g. v1.13.2).
+        leader.record_peer_supported_ops(2, caps(APPLY_LEVEL_MIN, 3));
+        leader.record_peer_supported_ops(3, caps(APPLY_LEVEL_MIN, 2));
+        assert!(
+            leader.maybe_propose_apply_level_adoption()?,
+            "mixed 2/3 voters on a level-1 shard must step up 1 -> 2"
+        );
+        // Must not propose a duplicate level-2 adoption or jump to level 3 while peer 3 is at 2.
+        assert!(!leader.maybe_propose_apply_level_adoption()?);
+
+        let (span_l2_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::from_spans(0, &[apply_level_test_span("stepped_l2")]),
+                None,
+            )?
+            .expect("leader");
+        {
+            let rt = leader.runtime.lock().unwrap();
+            let adopt_levels: Vec<u32> = rt
+                .node
+                .log
+                .iter()
+                .filter_map(|e| match MultiRaftCmd::from_log_bytes(&e.command).ok() {
+                    Some((MultiRaftCmd::AdoptApplyLevel { level }, _, _)) => Some(level),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(adopt_levels, vec![2], "first step must adopt level 2 only");
+            let span_entry = rt
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == span_l2_idx)
+                .expect("l2 span entry");
+            let parsed = parse_json_bytes(&span_entry.command)?;
+            assert_eq!(
+                parsed.get("apply_level").and_then(JsonValue::as_u64),
+                Some(2),
+                "post-step-2 entry must be stamped at apply level 2"
+            );
+        }
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = span_l2_idx;
+        }
+        leader.apply_committed()?;
+        assert_eq!(leader.apply_level(), 2);
+        assert_eq!(
+            fs::read_to_string(leader.persist_dir.join(APPLY_LEVEL_STATE_FILE))?,
+            encode_apply_level_state(2)
+        );
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            assert!(
+                legacy_otlp_openllmetry_cache_aliases_active(),
+                "level 2 must keep OpenLLMetry underscore cache aliases inactive"
+            );
+        }
+
+        // Step 2 -> 3: peer 3 upgrades and reports level 3 in the current term.
+        leader.record_peer_supported_ops(3, caps(APPLY_LEVEL_MIN, 3));
+        assert!(
+            leader.maybe_propose_apply_level_adoption()?,
+            "once all voters report level 3, leader must step up 2 -> 3"
+        );
+        assert!(!leader.maybe_propose_apply_level_adoption()?);
+
+        let (span_l3_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::from_spans(0, &[apply_level_test_span("stepped_l3")]),
+                None,
+            )?
+            .expect("leader");
+        {
+            let rt = leader.runtime.lock().unwrap();
+            let adopt_levels: Vec<u32> = rt
+                .node
+                .log
+                .iter()
+                .filter_map(|e| match MultiRaftCmd::from_log_bytes(&e.command).ok() {
+                    Some((MultiRaftCmd::AdoptApplyLevel { level }, _, _)) => Some(level),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(adopt_levels, vec![2, 3], "log must record stepped 2 then 3 adoptions");
+            let span_entry = rt
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == span_l3_idx)
+                .expect("l3 span entry");
+            let parsed = parse_json_bytes(&span_entry.command)?;
+            assert_eq!(
+                parsed.get("apply_level").and_then(JsonValue::as_u64),
+                Some(3),
+                "post-step-3 entry must be stamped at apply level 3"
+            );
+        }
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = span_l3_idx;
+        }
+        leader.apply_committed()?;
+        assert_eq!(leader.apply_level(), 3);
+        assert_eq!(
+            fs::read_to_string(leader.persist_dir.join(APPLY_LEVEL_STATE_FILE))?,
+            encode_apply_level_state(3)
+        );
+        {
+            let _l3 = ApplyLevelScope::enter(3);
+            assert!(
+                !legacy_otlp_openllmetry_cache_aliases_active(),
+                "level 3 must activate OpenLLMetry underscore cache aliases"
+            );
+        }
+
+        // A level-2 binary must refuse to open a shard directory persisted at level 3.
+        drop(leader);
+        let l2_err = open_leader(Arc::clone(&db), Some(2))
+            .err()
+            .expect("level-2 build must refuse level-3 shard directory");
+        assert!(l2_err.to_string().contains("apply level"), "{l2_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Rebuilding owned keys from the Raft log must decode each entry under its own recorded
+    /// apply level so a level-2 sensor frame with a 6-element `ee_pose` is preserved instead of
+    /// being rejected under level-3 strict 7-element validation.
+    #[test]
+    fn apply_level_owned_keys_rebuild_preserves_level2_short_sensor_pose() -> Result<()> {
+        use crate::storage::eval_lsm::{EvalLsmStore, LsmNamespace};
+        let mut node = RaftNode::new(1, vec![], None)?;
+        let body = br#"{"frame_id":"l2_short_pose","episode_id":"ep_rebuild","step_index":0,"ee_pose":[0.1,0.2,0.3,0.4,0.5,0.6]}"#;
+        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/robotics/frames".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        let entry_bytes = cmd.to_log_bytes(2);
+        node.log.push(crate::cluster::raft::RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: entry_bytes,
+        });
+        let rebuilt = rebuild_owned_keys_from_snapshot_and_log(0, None, &node, 1);
+        let expected_key = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let frame = crate::robotics::SensorFrame::from_json(
+                &json::parse(std::str::from_utf8(body).unwrap()).unwrap(),
+            )?;
+            EvalLsmStore::composite_key(LsmNamespace::SensorFrame, &frame.lsm_key())
+        };
+        assert!(
+            rebuilt.contains(&expected_key),
+            "owned-key rebuild must preserve level-2 sensor frame key {expected_key}; got {rebuilt:?}"
+        );
         Ok(())
     }
 

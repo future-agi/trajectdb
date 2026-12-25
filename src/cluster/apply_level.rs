@@ -49,6 +49,8 @@
 //! - [`LEVEL_MINMAX_SKIP_NAN`]: skipping `Float64` `NaN` in `MIN`/`MAX`/`argMin`/`argMax` accumulators.
 //! - [`LEVEL_MV_FILTER_OPERAND_CHECKS`]: incremental materialized view `WHERE` and aggregate `-If` filter operand checks during apply.
 //! - [`LEVEL_MV_MAP_CUSTOM_ROW_ACCESS`]: custom-row `Map` column subscript access and case-insensitive custom-row field lookup in incremental materialized views.
+//! - [`LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ`]: treating omitted or `null` `ee_pose` and `control_hz` on robotics `SensorFrame` payloads as absent with 7-element validation and `"optional_pose_hz": true` storage tagging.
+//! - [`LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES`]: recognizing OpenLLMetry underscore prompt-cache token aliases (`gen_ai.usage.cache_read_input_tokens` and `gen_ai.usage.cache_creation_input_tokens`) in OTLP span decoding and automatic span cost estimation.
 //! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
 //! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
 //! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
@@ -104,6 +106,20 @@ pub const APPLY_LEVEL_MIN: u32 = 1;
 /// Highest apply level this build applies. An entry, snapshot or shard directory above it is
 /// refused.
 pub const APPLY_LEVEL_MAX: u32 = 3;
+
+/// First level at which OTLP span decoding recognizes OpenLLMetry underscore prompt-cache token
+/// aliases (`gen_ai.usage.cache_read_input_tokens` and `gen_ai.usage.cache_creation_input_tokens`)
+/// and feeds them into automatic span cost estimation. Below level 3 (including rolling upgrades
+/// with level-2 replicas), replicated OTLP apply keeps the dotted/OpenInference alias set only.
+pub const LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES: u32 = 3;
+
+/// First level at which robotics `SensorFrame` decoding treats omitted or `null` `ee_pose` and
+/// `control_hz` as absent (non-finite sentinels, returning `NULL` for `control_hz` in SQL and
+/// omitting absent `fps` / `observation.ee_pose` in LeRobot exports), requires 7 elements when
+/// `ee_pose` is supplied, and tags stored WAL/LSM frames with `"optional_pose_hz": true`.
+/// Below level 3 (including rolling upgrades with level-2 replicas), replicated apply keeps
+/// `v1.13.2` default `[0; 7]` / `50.0 Hz` semantics.
+pub const LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ: u32 = 3;
 
 /// Level of a log entry or snapshot that carries no `apply_level` key, i.e. one written by a
 /// build that predates apply levels.
@@ -958,6 +974,8 @@ std::thread_local! {
     static WORKER_LEGACY_MINMAX_SKIP_NAN: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_SPAN_POLICY_BEFORE_PREFILTER: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_RLS_ON_COLUMN_ALIASES: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_OTLP_OPENLLMETRY_CACHE_ALIASES: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -1063,6 +1081,8 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_minmax_skip_nan: bool,
     legacy_span_policy_before_prefilter: bool,
     legacy_rls_on_column_aliases: bool,
+    legacy_otlp_openllmetry_cache_aliases: bool,
+    legacy_optional_sensor_frame_pose_hz: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -1106,6 +1126,8 @@ impl ApplyContextSnapshot {
             || self.legacy_minmax_skip_nan
             || self.legacy_span_policy_before_prefilter
             || self.legacy_rls_on_column_aliases
+            || self.legacy_otlp_openllmetry_cache_aliases
+            || self.legacy_optional_sensor_frame_pose_hz
     }
 }
 
@@ -1486,6 +1508,17 @@ pub(crate) fn legacy_span_policy_before_prefilter_active() -> bool {
 pub(crate) fn legacy_rls_on_column_aliases_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_RLS_BEFORE_COLUMN_ALIASES)
         || WORKER_LEGACY_RLS_ON_COLUMN_ALIASES.with(Cell::get)
+
+#[inline]
+pub(crate) fn legacy_otlp_openllmetry_cache_aliases_active() -> bool {
+    !apply_semantics_at_least_forwarded(LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES)
+        || WORKER_LEGACY_OTLP_OPENLLMETRY_CACHE_ALIASES.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn legacy_optional_sensor_frame_pose_hz_active() -> bool {
+    !apply_semantics_at_least_forwarded(LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ)
+        || WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ.with(Cell::get)
 }
 
 /// Run `f` with this thread's [`legacy_relational_type_coercion_active`] worker flag set to
@@ -1547,6 +1580,8 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_minmax_skip_nan: legacy_minmax_skip_nan_active(),
         legacy_span_policy_before_prefilter: legacy_span_policy_before_prefilter_active(),
         legacy_rls_on_column_aliases: legacy_rls_on_column_aliases_active(),
+        legacy_otlp_openllmetry_cache_aliases: legacy_otlp_openllmetry_cache_aliases_active(),
+        legacy_optional_sensor_frame_pose_hz: legacy_optional_sensor_frame_pose_hz_active(),
     }
 }
 
@@ -1592,6 +1627,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_minmax_skip_nan: bool,
         prev_span_policy_before_prefilter: bool,
         prev_rls_on_column_aliases: bool,
+        prev_otlp_cache_aliases: bool,
+        prev_optional_sensor_frame_pose_hz: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1645,6 +1682,10 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_SPAN_POLICY_BEFORE_PREFILTER
                 .with(|c| c.set(self.prev_span_policy_before_prefilter));
             WORKER_LEGACY_RLS_ON_COLUMN_ALIASES.with(|c| c.set(self.prev_rls_on_column_aliases));
+            WORKER_LEGACY_OTLP_OPENLLMETRY_CACHE_ALIASES
+                .with(|c| c.set(self.prev_otlp_cache_aliases));
+            WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ
+                .with(|c| c.set(self.prev_optional_sensor_frame_pose_hz));
         }
     }
     let _restore = Restore {
@@ -1721,6 +1762,10 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_span_policy_before_prefilter)),
         prev_rls_on_column_aliases: WORKER_LEGACY_RLS_ON_COLUMN_ALIASES
             .with(|c| c.replace(ctx.legacy_rls_on_column_aliases)),
+        prev_otlp_cache_aliases: WORKER_LEGACY_OTLP_OPENLLMETRY_CACHE_ALIASES
+            .with(|c| c.replace(ctx.legacy_otlp_openllmetry_cache_aliases)),
+        prev_optional_sensor_frame_pose_hz: WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ
+            .with(|c| c.replace(ctx.legacy_optional_sensor_frame_pose_hz)),
     };
     f()
 }
