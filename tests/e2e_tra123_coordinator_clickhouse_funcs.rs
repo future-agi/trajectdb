@@ -521,18 +521,21 @@ fn coordinator_not_uint8_totypename_order_by_tuple_and_interval_parity() {
         assert!(!rows.is_empty(), "`{sql}` should return rows");
     }
 
-    // 3. Unknown dateAdd unit (bare or string) and fractional calendar INTERVAL return 400.
+    // 3. Unknown dateAdd unit (bare or string) and fractional calendar INTERVAL return 400
+    //    across both derived-table and Dremel aggregate/HAVING paths.
     for bad_sql in [
         "SELECT dateAdd(fortnight, 1, ts) FROM (SELECT ts FROM flags)",
         "SELECT dateAdd('fortnight', 1, ts) FROM (SELECT ts FROM flags)",
         "SELECT ts + INTERVAL 1.5 MONTH FROM (SELECT ts FROM flags)",
-        "SELECT ts + INTERVAL (1 + 0.5) MONTH FROM (SELECT ts FROM flags)",
+        "SELECT ts + INTERVAL(1 + 0.5, 'MONTH') FROM (SELECT ts FROM flags)",
+        "SELECT max(ts) + INTERVAL(1 + 0.5, 'MONTH') FROM flags",
+        "SELECT grp FROM flags GROUP BY grp HAVING max(ts) + INTERVAL(1 + 0.5, 'MONTH') > 0",
     ] {
         let (st, resp) = run_sql(bad_sql);
         assert_eq!(st, 400, "expected 400 for `{bad_sql}`, got {st}: {resp}");
     }
 
-    // 4. User-facing 400 errors do not leak internal parser placeholder names like __IN_EXPR_LIST__.
+    // 4. User-facing 400 errors do not expose internal parser placeholder names like __IN_EXPR_LIST__.
     for bad_sql in [
         "SELECT id IN (id + 1, id + 2) FROM (SELECT id FROM flags)",
         "SELECT id NOT IN (id + 1, id + 2) FROM (SELECT id FROM flags)",
@@ -541,7 +544,7 @@ fn coordinator_not_uint8_totypename_order_by_tuple_and_interval_parity() {
         assert_eq!(st, 400, "expected 400 for `{bad_sql}`, got {st}: {resp}");
         assert!(
             !resp.contains("__"),
-            "400 error for `{bad_sql}` must not leak internal names: {resp}"
+            "400 error for `{bad_sql}` must not include internal names: {resp}"
         );
     }
 

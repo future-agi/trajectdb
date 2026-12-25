@@ -19200,6 +19200,12 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         if plan.numeric.invalid.load(Ordering::Relaxed) {
             return Err((400, crate::query::executor::invalid_numeric_comparison().to_string()));
         }
+        if plan.interval_err.load(Ordering::Relaxed) {
+            return Err((
+                400,
+                "multi-shard coordinator cannot evaluate that INTERVAL".into(),
+            ));
+        }
         if let Some(err) = plan.mem_budget.error_message() {
             return Err((429, err.to_string()));
         }
@@ -30228,6 +30234,7 @@ struct NumericComparisons {
 
 struct DremelPlan {
     numeric: NumericComparisons,
+    interval_err: AtomicBool,
     mem_budget: DremelMemBudget,
     merge_error: std::sync::OnceLock<String>,
     uses_internal_mv_state_merge: bool,
@@ -33320,6 +33327,7 @@ fn build_dremel_plan_with_dialect_full(
             sources: crate::query::executor::ComparisonSources::for_select(sel),
             ..Default::default()
         },
+        interval_err: AtomicBool::new(false),
         mem_budget: DremelMemBudget::new(256 * 1024 * 1024),
         merge_error: std::sync::OnceLock::new(),
         uses_internal_mv_state_merge,
@@ -37911,9 +37919,15 @@ fn eval_having_val_guarded(
             // `max(d) + INTERVAL 1 MONTH` shifts the merged date on the calendar (`TRA-87`). The
             // interval has no standalone value here, so the ordinary path would give NULL.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
-                return shift
-                    .eval(|arg| eval_having_val_guarded(arg, acc, plan, active_specs, depth + 1))
-                    .unwrap_or(JsonValue::Null);
+                return match shift.eval_checked(|arg| {
+                    eval_having_val_guarded(arg, acc, plan, active_specs, depth + 1)
+                }) {
+                    Ok(v) => v.unwrap_or(JsonValue::Null),
+                    Err(_) => {
+                        plan.interval_err.store(true, Ordering::Relaxed);
+                        JsonValue::Null
+                    }
+                };
             }
             let lv = eval_having_val_guarded(left, acc, plan, active_specs, depth + 1);
             let rv = eval_having_val_guarded(right, acc, plan, active_specs, depth + 1);
@@ -56836,7 +56850,7 @@ mod route_fence_cutover_tests {
 
         // Dynamic fractional calendar interval also fails with 400 instead of silent NULL.
         let dyn_iv_sel = parse_sel(
-            "SELECT ts + INTERVAL (1 + 0.5) MONTH FROM (SELECT start_time AS ts FROM spans)",
+            "SELECT ts + INTERVAL(1 + 0.5, 'MONTH') FROM (SELECT start_time AS ts FROM spans)",
         );
         let dyn_iv_err = eval_select_over_derived_table(&dyn_iv_sel, &cols, &sample_rows)
             .expect_err("dynamic fractional MONTH interval must return 400");
@@ -57043,6 +57057,11 @@ mod route_fence_cutover_tests {
             out_fixed_iv,
             vec![vec![JsonValue::Int(1_731_844_800_000_000_000 + 129_600_000_000_000)]]
         );
+        let sel_null_iv =
+            parse_sel("SELECT ts + INTERVAL(NULL, 'MONTH') FROM (SELECT ts FROM spans)");
+        let (_, out_null_iv) = eval_select_over_derived_table(&sel_null_iv, &cols, &rows)
+            .expect("INTERVAL(NULL, 'MONTH') must succeed with NULL");
+        assert_eq!(out_null_iv, vec![vec![JsonValue::Null]]);
 
         // `NOT` over non-boolean numeric values (e.g. UInt8 0/1) treats 0 as false, non-zero as
         // true, and keeps NULL as NULL in WHERE, projections, and HAVING.

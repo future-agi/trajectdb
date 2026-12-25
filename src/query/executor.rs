@@ -59802,15 +59802,9 @@ impl<'a> IntervalShift<'a> {
         interval_operand_statically_valid(self.interval)
     }
 
-    /// Resolve the interval and then the date with `eval` and apply the exact shift. `None`
-    /// when the interval has no exact value or the date value cannot be shifted.
-    pub(crate) fn eval(&self, mut eval: impl FnMut(&Expr) -> JsonValue) -> Option<JsonValue> {
-        let iv = self.interval(&mut eval)?;
-        apply_calendar_interval(iv, &eval(self.date))
-    }
-
-    /// Like [`Self::eval`], but distinguishes SQL NULL operands (`Ok(Some(Null))`) from an
-    /// invalid non-NULL interval count/unit such as `INTERVAL 1.5 MONTH` (`Err(...)`).
+    /// Resolve the interval and then the date with `eval` and apply the exact shift,
+    /// distinguishing SQL NULL operands (`Ok(Some(Null))`) from an invalid non-NULL interval
+    /// count/unit such as `INTERVAL 1.5 MONTH` (`Err(...)`).
     pub(crate) fn eval_checked(
         &self,
         mut eval: impl FnMut(&Expr) -> JsonValue,
