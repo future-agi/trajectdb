@@ -380,6 +380,22 @@ class _KeepAlivePool:
                 pass
 
 
+def _copy_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _copy_json(v) for k, v in list(value.items())}
+    if isinstance(value, (list, tuple)):
+        return [_copy_json(item) for item in list(value)]
+    return value
+
+
+def _snapshot(value: Any) -> Any:
+    try:
+        return _copy_json(value)
+    except Exception as exc:
+        logger.warning("TrajectDB failed to snapshot span value: %s", exc)
+        return value
+
+
 class BatchSpanProcessor:
     """Asynchronous background span batcher (OTel BatchSpanProcessor semantics).
 
@@ -414,6 +430,7 @@ class BatchSpanProcessor:
         self._flush_req = threading.Event()
         self._flush_done = threading.Event()
         self._shutdown_deadline: Optional[float] = None
+        self._state_lock = threading.Lock()
         self._conn_lock = threading.Lock()
         self._active_conn: Optional[http.client.HTTPConnection] = None
         self.dropped_spans = 0
@@ -471,17 +488,27 @@ class BatchSpanProcessor:
             self._force_close_conn(conn)
 
     def enqueue(self, span: Dict[str, Any]) -> bool:
-        if self._stop.is_set():
-            self.dropped_spans += 1
+        if self._stop.is_set() or self._queue.full():
+            with self._state_lock:
+                self.dropped_spans += 1
             self._notify_drop(span)
             return False
-        try:
-            self._queue.put_nowait(span)
-            return True
-        except queue.Full:
-            self.dropped_spans += 1
+        snapshot = _snapshot(span)
+        dropped = False
+        with self._state_lock:
+            if self._stop.is_set():
+                self.dropped_spans += 1
+                dropped = True
+            else:
+                try:
+                    self._queue.put_nowait(snapshot)
+                except queue.Full:
+                    self.dropped_spans += 1
+                    dropped = True
+        if dropped:
             self._notify_drop(span)
             return False
+        return True
 
     def flush(self, timeout: float = 10.0) -> None:
         if self._stop.is_set():
@@ -497,8 +524,9 @@ class BatchSpanProcessor:
     def shutdown(self, timeout: float = 10.0) -> None:
         total_timeout = max(0.0, float(timeout))
         deadline = time.monotonic() + total_timeout
-        self._shutdown_deadline = deadline
-        self._stop.set()
+        with self._state_lock:
+            self._shutdown_deadline = deadline
+            self._stop.set()
         self._flush_req.set()
 
         if total_timeout > 0.0:
@@ -672,9 +700,10 @@ class TrajectClient:
         return proc.dropped_spans if proc is not None else 0
 
     def close(self, timeout: float = 10.0) -> None:
-        if self.batch_processor is not None:
-            self._closed_batch_processor = self.batch_processor
-            self.batch_processor.close(timeout=timeout)
+        proc = self.batch_processor
+        if proc is not None:
+            self._closed_batch_processor = proc
+            proc.close(timeout=timeout)
             self.batch_processor = None
         self._pool.close_all()
 
@@ -2624,6 +2653,15 @@ class TrajectClient:
         input_messages: Optional[List[Dict[str, Any]]] = None,
         attributes: Optional[Dict[str, Any]] = None,
     ):
+        """Record a span and export it when the ``with`` block exits.
+
+        ``input_messages`` is copied when the ``with`` block starts (in both
+        sync and batch modes), so mutating or appending to the caller's list
+        inside or after the block does not alter the recorded prompt. Store the
+        model answer in ``sp["output_text"]``, and assign
+        ``sp["input_messages"] = ...`` inside the block to replace the prompt.
+        """
+        messages = _snapshot(input_messages) if input_messages else None
         existing_tid = _current_trace_id.get()
         is_root_trace = not existing_tid
         tid = existing_tid or new_trace_id()
@@ -2655,8 +2693,8 @@ class TrajectClient:
         }
         if parent:
             rec["parent_span_id"] = parent
-        if input_messages:
-            rec["input_messages"] = input_messages
+        if messages is not None:
+            rec["input_messages"] = messages
         if attributes:
             rec["attributes"] = dict(attributes)
 
@@ -2669,8 +2707,9 @@ class TrajectClient:
         finally:
             rec["end_ns"] = time.time_ns()
             try:
-                if self.batch_processor is not None:
-                    enqueued = self.batch_processor.enqueue(rec)
+                proc = self.batch_processor
+                if proc is not None:
+                    enqueued = proc.enqueue(rec)
                     if not enqueued:
                         logger.warning(
                             "TrajectDB span '%s' dropped (batch queue full or processor closed)",
