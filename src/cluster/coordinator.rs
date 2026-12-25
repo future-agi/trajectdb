@@ -5195,10 +5195,25 @@ fn fetch_registered_lake_external_tables(
     out
 }
 
+fn split_table_db_and_bare(raw: &str, active_db: &str) -> (bool, String) {
+    let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
+    let (db, bare) = crate::query::namespace::split_name(trimmed, active_db);
+    let is_default = db
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"')
+        .eq_ignore_ascii_case("default");
+    let bare_low = bare
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"')
+        .to_ascii_lowercase();
+    (is_default, bare_low)
+}
+
 fn select_reads_only_reference_sources(
     sel: &crate::query::ast::SelectStmt,
     broadcast_dims: &HashSet<String>,
     external_lake_tables: &HashSet<String>,
+    active_db: &str,
     outer_ctes: &HashSet<String>,
     depth: usize,
 ) -> bool {
@@ -5212,6 +5227,7 @@ fn select_reads_only_reference_sources(
             &cte.query,
             broadcast_dims,
             external_lake_tables,
+            active_db,
             &ctes,
             depth + 1,
         ) {
@@ -5220,51 +5236,43 @@ fn select_reads_only_reference_sources(
         ctes.insert(cte.name.to_ascii_lowercase());
     }
     let is_ref_source = |tref: &TableRef, raw_name: Option<&str>| -> bool {
-        let bare_raw = raw_name.map(|raw| {
-            raw.rsplit('.')
-                .next()
-                .unwrap_or(raw)
-                .trim_matches(|c| c == '`' || c == '"')
-                .trim()
-                .to_ascii_lowercase()
-        });
+        let resolved_raw = raw_name.map(|raw| split_table_db_and_bare(raw, active_db));
+        let raw_is_default_db = resolved_raw
+            .as_ref()
+            .map_or_else(|| active_db.trim().eq_ignore_ascii_case("default"), |(d, _)| *d);
+        let bare_raw = resolved_raw.as_ref().map(|(_, b)| b.as_str());
         match tref {
-            TableRef::Experiments
-            | TableRef::ExperimentNamed { .. }
-            | TableRef::Generations
-            | TableRef::ExternalParquet { .. }
-            | TableRef::ExternalIceberg { .. } => true,
+            TableRef::ExternalParquet { .. } | TableRef::ExternalIceberg { .. } => true,
+            TableRef::Experiments | TableRef::Generations => {
+                raw_is_default_db || bare_raw.is_some_and(|b| broadcast_dims.contains(b))
+            }
             TableRef::Subquery(sub) => select_reads_only_reference_sources(
                 sub,
                 broadcast_dims,
                 external_lake_tables,
+                active_db,
                 &ctes,
                 depth + 1,
             ),
             TableRef::MaterializedView(n) => {
-                let bare = n
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(n)
-                    .trim_matches(|c| c == '`' || c == '"')
-                    .trim()
-                    .to_ascii_lowercase();
+                let (n_is_default, bare) = split_table_db_and_bare(n, active_db);
                 // Do NOT treat `__dual__` or `system.*` as reference tables here; tableless and
                 // `system.*` queries (including CTEs over `system.*`) are governed exclusively by
                 // `is_single_shard_metadata_sql` and the node-metadata refusal guard.
                 if bare == "__dual__" || n.to_ascii_lowercase().starts_with("system.") {
                     return false;
                 }
-                ctes.contains(&bare)
+                let is_cte = raw_name.map_or(!n.contains('.'), |r| !r.contains('.'))
+                    && ctes.contains(&bare);
+                let is_default = resolved_raw.as_ref().map_or(n_is_default, |(d, _)| *d);
+                is_cte
                     || broadcast_dims.contains(&bare)
-                    || external_lake_tables.contains(&bare)
-                    || bare_raw
-                        .as_deref()
-                        .is_some_and(|b| broadcast_dims.contains(b) || external_lake_tables.contains(b))
+                    || bare_raw.is_some_and(|b| broadcast_dims.contains(b))
+                    || (is_default
+                        && (external_lake_tables.contains(&bare)
+                            || bare_raw.is_some_and(|b| external_lake_tables.contains(b))))
             }
-            _ => bare_raw
-                .as_deref()
-                .is_some_and(|b| broadcast_dims.contains(b)),
+            _ => bare_raw.is_some_and(|b| broadcast_dims.contains(b)),
         }
     };
     if !is_ref_source(&sel.from, sel.from_raw_name.as_deref()) {
@@ -5280,6 +5288,7 @@ fn select_reads_only_reference_sources(
             rhs,
             broadcast_dims,
             external_lake_tables,
+            active_db,
             &ctes,
             depth + 1,
         ) {
@@ -7173,9 +7182,10 @@ fn try_route_broadcast_dim_dml(
         return None;
     }
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
-    let table_name = match crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect).ok()? {
+    let parsed_stmt = crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect).ok()?;
+    let table_name = match &parsed_stmt {
         crate::query::ast::Statement::UpdateTable { table, .. }
-        | crate::query::ast::Statement::DeleteFrom { table, .. } => table,
+        | crate::query::ast::Statement::DeleteFrom { table, .. } => table.clone(),
         _ => return None,
     };
     if fwd_hdrs_is_read_only(fwd_hdrs) {
@@ -7202,12 +7212,15 @@ fn try_route_broadcast_dim_dml(
         .into_iter()
         .map(|s| (s.shard_id, s.endpoints.clone()))
         .collect();
-    if let Some((new_sid, new_eps, _)) = dual_write_target
-        && !shards.iter().any(|(sid, _)| *sid == new_sid)
-    {
-        shards.push((new_sid, new_eps));
+    let mut has_rebalance_shard = false;
+    if let Some((new_sid, new_eps, _)) = dual_write_target {
+        has_rebalance_shard = true;
+        if !shards.iter().any(|(sid, _)| *sid == new_sid) {
+            shards.push((new_sid, new_eps));
+        }
     }
     for (psid, peps) in state.pending_prune_source_shards() {
+        has_rebalance_shard = true;
         if !shards.iter().any(|(sid, _)| *sid == psid) {
             shards.push((psid, peps));
         }
@@ -7218,6 +7231,12 @@ fn try_route_broadcast_dim_dml(
             503,
             "no shards configured in coordinator",
         ));
+    }
+    let active_db = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+    if shards.len() > 1
+        && dml_subquery_reads_shard_rows(&parsed_stmt, active_db, has_rebalance_shard)
+    {
+        return Some(HttpResponse::error_json(400, CROSS_SHARD_DML_SUBQUERY_ERR));
     }
     let _mut_lock = if state.has_active_migration_in_flight() {
         state.migration_delete_seq.fetch_add(1, Ordering::AcqRel);
@@ -12538,12 +12557,15 @@ fn broadcast_write_all_shards(
         .into_iter()
         .map(|s| (s.shard_id, s.endpoints.clone()))
         .collect();
-    if let Some((new_sid, new_eps, _)) = dual_write_target
-        && !shards.iter().any(|(sid, _)| *sid == new_sid)
-    {
-        shards.push((new_sid, new_eps));
+    let mut has_rebalance_shard = false;
+    if let Some((new_sid, new_eps, _)) = dual_write_target {
+        has_rebalance_shard = true;
+        if !shards.iter().any(|(sid, _)| *sid == new_sid) {
+            shards.push((new_sid, new_eps));
+        }
     }
     for (psid, peps) in state.pending_prune_source_shards() {
+        has_rebalance_shard = true;
         if !shards.iter().any(|(sid, _)| *sid == psid) {
             shards.push((psid, peps));
         }
@@ -12551,6 +12573,13 @@ fn broadcast_write_all_shards(
     shards.sort_by_key(|(sid, _)| *sid);
     if shards.is_empty() {
         return HttpResponse::error_json(503, "coordinator has no shards configured");
+    }
+    if shards.len() > 1
+        && req.path == "/api/v1/admin/migrations/rollback"
+        && let Some(refused) =
+            check_rollback_cross_shard_dml_subqueries(&req.body, has_rebalance_shard)
+    {
+        return refused;
     }
     let path = full_target_path(req);
     // For Iceberg REST `create_table`, mint one table UUID for the entire cross-shard broadcast
@@ -15171,7 +15200,7 @@ fn extract_pinned_trace_id_from_select(sel: &crate::query::ast::SelectStmt) -> O
         return extract_pinned_id_col_from_expr(sel.where_clause.as_ref()?, false);
     }
     let allow_id_col = match &sel.from {
-        TableRef::Spans | TableRef::Scores => false,
+        TableRef::Spans | TableRef::Scores | TableRef::ExperimentNamed { .. } => false,
         TableRef::Traces => true,
         TableRef::MaterializedView(n) => {
             let low = n.to_ascii_lowercase();
@@ -17356,6 +17385,12 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         }) => Some((order_by.clone(), *limit, *offset)),
         _ => None,
     };
+    let active_db_pre = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+    let has_rebalance_shard_pre = state.has_active_migration_in_flight()
+        || !state.pending_prune_source_shards().is_empty();
+    let dml_subquery_refused = parsed_stmt.as_ref().is_some_and(|stmt| {
+        dml_subquery_reads_shard_rows(stmt, active_db_pre, has_rebalance_shard_pre)
+    });
     let mut parsed_select = match parsed_stmt {
         Some(crate::query::ast::Statement::Select(sel)) => Some(sel),
         _ => None,
@@ -17387,10 +17422,18 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         })
         .unwrap_or_else(|| "all".to_string());
 
-    let (_read_guard, mut shards, exclude_by_shard) =
-        state.enter_read_ring_and_exclusions(ast_pinned_tid.as_deref())?;
+    let (_read_guard, mut shards, exclude_by_shard) = state.enter_read_ring_and_exclusions(
+        if dml_subquery_refused {
+            None
+        } else {
+            ast_pinned_tid.as_deref()
+        },
+    )?;
     if shards.is_empty() {
         return Err((503, "coordinator has no shards configured".into()));
+    }
+    if dml_subquery_refused && (shards.len() > 1 || has_rebalance_shard_pre) {
+        return Err((400, CROSS_SHARD_DML_SUBQUERY_ERR.to_string()));
     }
     let (use_readers, allow_writer_fallback) =
         resolve_read_split_mode(state, is_read_only_select, fwd_hdrs);
@@ -17424,8 +17467,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         HashSet::new()
     };
 
+    let active_db = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+
     // Single-shard read when every table referenced by the SELECT is held in full on every shard:
-    // broadcast dimension tables, built-in reference tables (`experiments`, `generations`),
+    // broadcast dimension tables, default-db built-in reference tables (`experiments`, `generations`),
     // external lake table functions (`parquet()`, `iceberg()`), and registered lake external tables.
     let is_reference_single_read = parsed_select.as_ref().is_some_and(|sel| {
         !select_is_tableless_source(sel)
@@ -17434,6 +17479,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 sel,
                 &state.broadcast_dimension_tables,
                 &external_lake_tables,
+                active_db,
                 &HashSet::new(),
                 0,
             )
@@ -17549,15 +17595,14 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                                 .min(state.max_fanin_bytes)
                                 .max(16 * 1024)
                         });
-                let mut shuffle_broadcast_dims = state.broadcast_dimension_tables.clone();
-                shuffle_broadcast_dims.extend(external_lake_tables.iter().cloned());
                 let exchange = ShuffleExchange::new(shard_eps)
                     .with_mtls_client(state.effective_client_tls().cloned())
                     .with_max_fanin_bytes(state.max_fanin_bytes)
                     .with_spill_dir(Some(spill_dir))
                     .with_spill_budget_bytes(spill_budget)
                     .with_spill_key_ring(state.spill_key_ring.clone())
-                    .with_broadcast_dimension_tables(shuffle_broadcast_dims)
+                    .with_broadcast_dimension_tables(state.broadcast_dimension_tables.clone())
+                    .with_external_lake_tables(external_lake_tables.clone())
                     .with_per_shard_exclude_headers(per_shard_exclude)
                     .with_fwd_headers(fwd_hdrs.to_vec());
                 let shuffle_fetcher = |shard_idx: usize,
@@ -19211,6 +19256,374 @@ fn migration_body_has_spans_clear_column(
 /// `true` for a schema statement: `CREATE`, `ALTER`, `DROP` or `RENAME` of a table, view,
 /// materialized view, dictionary or database. An `ALTER TABLE` that deletes, updates or clears
 /// rows (`DELETE`, `UPDATE`, `CLEAR COLUMN`) is a row change, not a schema change.
+const CROSS_SHARD_DML_SUBQUERY_ERR: &str =
+    "DELETE/UPDATE with a subquery over sharded rows is not run across shards: each shard would answer it from its own rows. Run the subquery first and pass its result as literals.";
+
+/// True when `e` contains any subquery whose `SELECT` reads sharded table rows (fails
+/// [`select_is_tableless_in_scope`]). The match is exhaustive so new `Expr` variants must be
+/// classified before compilation.
+fn expr_has_sharded_subquery(e: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    let empty_ctes = HashSet::new();
+    match e {
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            expr_has_sharded_subquery(expr)
+                || !select_is_tableless_in_scope(subquery, &empty_ctes, 0)
+        }
+        Expr::Exists(sub) | Expr::ScalarSubquery(sub) => {
+            !select_is_tableless_in_scope(sub, &empty_ctes, 0)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_has_sharded_subquery(left) || expr_has_sharded_subquery(right)
+        }
+        Expr::Not(x)
+        | Expr::UnaryNeg(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. }
+        | Expr::CountDistinct(x)
+        | Expr::Lambda { body: x, .. } => expr_has_sharded_subquery(x),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_sharded_subquery(expr)
+                || expr_has_sharded_subquery(low)
+                || expr_has_sharded_subquery(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_sharded_subquery)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_has_sharded_subquery(c) || expr_has_sharded_subquery(v))
+                || else_expr.as_deref().is_some_and(expr_has_sharded_subquery)
+        }
+        Expr::Function { args, .. } => args.iter().any(expr_has_sharded_subquery),
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_has_sharded_subquery)
+                || partition_by_exprs.iter().any(expr_has_sharded_subquery)
+                || order_by
+                    .iter()
+                    .any(|ob| ob.expr.as_ref().is_some_and(expr_has_sharded_subquery))
+        }
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+    }
+}
+
+/// Narrow allowlist for the co-located `spans`/`scores` trace-id pattern that evaluates cleanly
+/// per shard when no rebalance shard is present:
+/// `trace_id IN (SELECT [DISTINCT] trace_id FROM spans|scores [WHERE <tableless expr>])`
+/// using bare names in the `default` database with no other `SELECT` clauses.
+fn is_safe_colocated_spans_trace_in(
+    lhs: &crate::query::ast::Expr,
+    subquery: &crate::query::ast::SelectStmt,
+    active_db: &str,
+) -> bool {
+    use crate::query::ast::{Expr, SelectItem, SelectStmt, TableRef};
+    if !active_db.eq_ignore_ascii_case("default") {
+        return false;
+    }
+    if !matches!(lhs, Expr::Column(col) if col.eq_ignore_ascii_case("trace_id")) {
+        return false;
+    }
+    let SelectStmt {
+        ctes,
+        distinct: _,
+        projections,
+        from,
+        from_raw_name,
+        final_modifier,
+        from_alias,
+        from_column_aliases,
+        time_travel,
+        branch,
+        joins,
+        array_joins,
+        sample,
+        where_clause,
+        group_by,
+        group_by_exprs,
+        with_rollup,
+        having,
+        order_by,
+        limit_by,
+        limit,
+        offset,
+        set_ops,
+    } = subquery;
+    if !matches!(from, TableRef::Spans | TableRef::Scores) {
+        return false;
+    }
+    let bare_from_ok = from_raw_name.as_deref().is_some_and(|raw| {
+        raw.eq_ignore_ascii_case("spans") || raw.eq_ignore_ascii_case("scores")
+    });
+    if !bare_from_ok {
+        return false;
+    }
+    if !ctes.is_empty()
+        || from_alias.is_some()
+        || !from_column_aliases.is_empty()
+        || *final_modifier
+        || time_travel.is_some()
+        || branch.is_some()
+        || !joins.is_empty()
+        || !array_joins.is_empty()
+        || sample.is_some()
+        || !group_by.is_empty()
+        || !group_by_exprs.is_empty()
+        || *with_rollup
+        || having.is_some()
+        || !order_by.is_empty()
+        || limit_by.is_some()
+        || limit.is_some()
+        || *offset != 0
+        || !set_ops.is_empty()
+    {
+        return false;
+    }
+    let proj_ok = matches!(
+        projections.as_slice(),
+        [SelectItem::Expr {
+            expr: Expr::Column(col),
+            alias: None
+        }] if col.eq_ignore_ascii_case("trace_id")
+    );
+    if !proj_ok {
+        return false;
+    }
+    let empty_ctes = HashSet::new();
+    where_clause
+        .as_ref()
+        .is_none_or(|w| expr_is_tableless_in_scope(w, &empty_ctes, 0))
+}
+
+fn dml_where_reads_shard_rows(
+    e: &crate::query::ast::Expr,
+    allow_spans_trace_in: bool,
+    active_db: &str,
+) -> bool {
+    use crate::query::ast::{BinOp, Expr};
+    if allow_spans_trace_in {
+        match e {
+            Expr::Binary {
+                left,
+                op: BinOp::And | BinOp::Or,
+                right,
+            } => {
+                return dml_where_reads_shard_rows(left, true, active_db)
+                    || dml_where_reads_shard_rows(right, true, active_db);
+            }
+            Expr::InSubquery { expr, subquery }
+                if is_safe_colocated_spans_trace_in(expr, subquery, active_db) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    expr_has_sharded_subquery(e)
+}
+
+fn is_bare_default_spans_target(
+    database: Option<&str>,
+    table: &str,
+    active_db: &str,
+) -> bool {
+    database.is_none()
+        && active_db.eq_ignore_ascii_case("default")
+        && table.eq_ignore_ascii_case("spans")
+}
+
+/// True when `stmt` is a mutating `DELETE`, `UPDATE`, or `ALTER TABLE ... DELETE/UPDATE`
+/// (including wrapped in `EXPLAIN ANALYZE` or `PREPARE`) whose `WHERE` or `SET` expressions
+/// contain a subquery reading sharded rows. Preserves only the co-located
+/// `trace_id IN (SELECT [DISTINCT] trace_id FROM spans|scores [WHERE ...])` shape on bare
+/// `spans` in `default` when no rebalance shard is active.
+fn dml_subquery_reads_shard_rows(
+    stmt: &crate::query::ast::Statement,
+    active_db: &str,
+    has_rebalance_shard: bool,
+) -> bool {
+    dml_subquery_reads_shard_rows_depth(stmt, active_db, has_rebalance_shard, 0)
+}
+
+fn dml_subquery_reads_shard_rows_depth(
+    stmt: &crate::query::ast::Statement,
+    active_db: &str,
+    has_rebalance_shard: bool,
+    depth: usize,
+) -> bool {
+    use crate::query::ast::{AlterTableAction, Statement};
+    if depth >= 4 {
+        return false;
+    }
+    match stmt {
+        Statement::ExplainAnalyze(inner) => {
+            dml_subquery_reads_shard_rows_depth(inner, active_db, has_rebalance_shard, depth + 1)
+        }
+        Statement::PrepareStmt { sql_template, .. } => {
+            crate::query::executor::parse_prepared_template_probe(sql_template).is_ok_and(|inner| {
+                dml_subquery_reads_shard_rows_depth(
+                    &inner,
+                    active_db,
+                    has_rebalance_shard,
+                    depth + 1,
+                )
+            })
+        }
+        Statement::DeleteFrom {
+            database,
+            table,
+            where_clause,
+        } => {
+            let allow_spans_trace_in = !has_rebalance_shard
+                && is_bare_default_spans_target(database.as_deref(), table, active_db);
+            where_clause
+                .as_ref()
+                .is_some_and(|w| dml_where_reads_shard_rows(w, allow_spans_trace_in, active_db))
+        }
+        Statement::UpdateTable {
+            database,
+            table,
+            assignments,
+            where_clause,
+        } => {
+            let allow_spans_trace_in = !has_rebalance_shard
+                && is_bare_default_spans_target(database.as_deref(), table, active_db);
+            assignments.iter().any(|(_, e)| expr_has_sharded_subquery(e))
+                || where_clause.as_ref().is_some_and(|w| {
+                    dml_where_reads_shard_rows(w, allow_spans_trace_in, active_db)
+                })
+        }
+        Statement::AlterTable {
+            database,
+            table,
+            actions,
+        } => {
+            let allow_spans_trace_in = !has_rebalance_shard
+                && is_bare_default_spans_target(database.as_deref(), table, active_db);
+            actions.iter().any(|action| match action {
+                AlterTableAction::DeleteWhere { where_clause } => {
+                    dml_where_reads_shard_rows(where_clause, allow_spans_trace_in, active_db)
+                }
+                AlterTableAction::Update {
+                    assignments,
+                    where_clause,
+                } => {
+                    assignments.iter().any(|(_, e)| expr_has_sharded_subquery(e))
+                        || dml_where_reads_shard_rows(where_clause, allow_spans_trace_in, active_db)
+                }
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Refuse a multi-shard `/api/v1/admin/migrations/record` request whose forward statements or
+/// `down` statements contain a cross-shard DML subquery (including inside `PREPARE` templates),
+/// unless every replica endpoint already records `version`.
+fn check_migration_cross_shard_dml_subqueries(
+    state: &CoordinatorState,
+    endpoints: &[(u32, String)],
+    fwd_hdrs: &[(String, String)],
+    body: &[u8],
+    version: &str,
+    split_apply_level: u32,
+    has_rebalance_shard: bool,
+) -> Option<HttpResponse> {
+    let distinct_shards: HashSet<u32> = endpoints.iter().map(|(sid, _)| *sid).collect();
+    if distinct_shards.len() <= 1 {
+        return None;
+    }
+    let parsed = json::parse(std::str::from_utf8(body).ok()?).ok()?;
+    let sqls: Vec<String> = if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
+        crate::storage::migrations::split_migration_sql_at(split_apply_level, sql).ok()?
+    } else {
+        Vec::new()
+    };
+    let mut has_disallowed = false;
+    for sql in &sqls {
+        if crate::query::parser::parse_query(sql)
+            .is_ok_and(|stmt| dml_subquery_reads_shard_rows(&stmt, "default", has_rebalance_shard))
+        {
+            has_disallowed = true;
+            break;
+        }
+    }
+    if !has_disallowed
+        && let Some(down_arr) = parsed.get("down").and_then(|v| v.as_array())
+    {
+        for item in down_arr {
+            let Some(sql) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if crate::query::parser::parse_query(sql).is_ok_and(|stmt| {
+                dml_subquery_reads_shard_rows(&stmt, "default", has_rebalance_shard)
+            }) {
+                has_disallowed = true;
+                break;
+            }
+        }
+    }
+    if !has_disallowed {
+        return None;
+    }
+    let recorded_everywhere = !endpoints.is_empty()
+        && endpoints.iter().all(|(_, ep)| {
+            fetch_shard_migration_recorded(state, std::slice::from_ref(ep), fwd_hdrs, version)
+                == Some(true)
+        });
+    if recorded_everywhere {
+        return None;
+    }
+    Some(HttpResponse::error_json(400, CROSS_SHARD_DML_SUBQUERY_ERR))
+}
+
+/// Refuse a multi-shard `/api/v1/admin/migrations/rollback` request whose `inverse_sqls` contain
+/// a cross-shard DML subquery before contacting any shard.
+fn check_rollback_cross_shard_dml_subqueries(
+    body: &[u8],
+    has_rebalance_shard: bool,
+) -> Option<HttpResponse> {
+    let parsed = json::parse(std::str::from_utf8(body).ok()?).ok()?;
+    let arr = parsed.get("inverse_sqls").and_then(|v| v.as_array())?;
+    for item in arr {
+        let Some(sql) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if crate::query::parser::parse_query(sql)
+            .is_ok_and(|stmt| dml_subquery_reads_shard_rows(&stmt, "default", has_rebalance_shard))
+        {
+            return Some(HttpResponse::error_json(400, CROSS_SHARD_DML_SUBQUERY_ERR));
+        }
+    }
+    None
+}
+
 fn is_cluster_schema_ddl(stmt: &crate::query::ast::Statement) -> bool {
     use crate::query::ast::{AlterTableAction, Statement};
     match stmt {
@@ -19347,18 +19760,28 @@ fn broadcast_cluster_ddl(
         .collect();
     // Forward ALL cluster DDL/DML (`DELETE FROM`, `DELETE USER`, `PURGE`, `UPDATE`, `TRUNCATE`,
     // `CREATE TABLE`, etc.) to `dual_write_target` AND any `pending_prune_sources` too (`TRA-18`)!
-    if let Some((new_sid, new_eps, _)) = dual_write_target
-        && !shards.iter().any(|(sid, _)| *sid == new_sid)
-    {
-        shards.push((new_sid, new_eps));
+    let mut has_rebalance_shard = false;
+    if let Some((new_sid, new_eps, _)) = dual_write_target {
+        has_rebalance_shard = true;
+        if !shards.iter().any(|(sid, _)| *sid == new_sid) {
+            shards.push((new_sid, new_eps));
+        }
     }
     for (psid, peps) in state.pending_prune_source_shards() {
+        has_rebalance_shard = true;
         if !shards.iter().any(|(sid, _)| *sid == psid) {
             shards.push((psid, peps));
         }
     }
     if shards.is_empty() {
         return Err(HttpResponse::error_json(503, "coordinator has no shards configured"));
+    }
+    let active_db = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+    if shards.len() > 1
+        && crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
+            .is_ok_and(|stmt| dml_subquery_reads_shard_rows(&stmt, active_db, has_rebalance_shard))
+    {
+        return Err(HttpResponse::error_json(400, CROSS_SHARD_DML_SUBQUERY_ERR));
     }
     // Every Multi-Raft replica applies replicated schema DDL with its own binary, and a statement
     // that fails on one build can succeed on another. Refuse a schema statement while the
@@ -23772,6 +24195,23 @@ fn broadcast_admin_all_replicas(
             Ok(v) => v,
             Err(resp) => return resp,
         };
+        let mr_endpoints: Vec<(u32, String)> = shards
+            .iter()
+            .flat_map(|(sid, _, eps)| eps.iter().cloned().map(move |ep| (*sid, ep)))
+            .collect();
+        let mr_has_rebalance = state.has_active_migration_in_flight()
+            || !state.pending_prune_source_shards().is_empty();
+        if let Some(refused) = check_migration_cross_shard_dml_subqueries(
+            state,
+            &mr_endpoints,
+            fwd_hdrs,
+            stamped_body_vec.as_slice(),
+            &mig_version,
+            cluster_apply_level,
+            mr_has_rebalance,
+        ) {
+            return refused;
+        }
         let qualified_inverse_rewrites =
             migration_qualified_inverse_rewrites_at(body, cluster_apply_level);
         let stamped_body = stamped_body_vec.as_slice();
@@ -24047,6 +24487,19 @@ fn broadcast_admin_all_replicas(
     };
     if endpoints.is_empty() {
         return HttpResponse::error_json(503, "no shards registered");
+    }
+    let has_rebalance_shard = state.has_active_migration_in_flight()
+        || !state.pending_prune_source_shards().is_empty();
+    if let Some(refused) = check_migration_cross_shard_dml_subqueries(
+        state,
+        &endpoints,
+        fwd_hdrs,
+        stamped_body,
+        &mig_version,
+        crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+        has_rebalance_shard,
+    ) {
+        return refused;
     }
     // Without Multi-Raft each replica runs the migration under its own build's checks, so a
     // replica on an earlier build could store what this build refuses. Check the migration here
@@ -27066,7 +27519,9 @@ fn projection_output_name(p: &crate::query::ast::SelectItem) -> Option<String> {
 fn is_trace_partitioned_table(table: &crate::query::ast::TableRef, raw_name: Option<&str>) -> bool {
     use crate::query::ast::TableRef;
     match table {
-        TableRef::Spans | TableRef::Scores | TableRef::Traces => true,
+        TableRef::Spans | TableRef::Scores | TableRef::Traces | TableRef::ExperimentNamed { .. } => {
+            true
+        }
         TableRef::MaterializedView(n) => matches!(
             n.to_ascii_lowercase().as_str(),
             "traces" | "tracer_eval_logger" | "tracer_eval_logger_v2"
@@ -54376,6 +54831,37 @@ mod route_fence_cutover_tests {
         );
         assert_eq!(read_uuid_of(&db1, "idem_t"), ui0);
 
+        // Create with a 70 KiB field default succeeds through coordinator and stores on both shards.
+        let big_default = "c".repeat(70 * 1024);
+        let big_body = format!(
+            r#"{{"name":"big_def_t","schema":{{"type":"struct","fields":[{{"id":1,"name":"v","type":"string","initial-default":"{big_default}"}}]}}}}"#
+        );
+        let (st_big, body_big) = send("POST", "/v1/namespaces/acme/tables", None, &big_body);
+        assert_eq!(
+            st_big, 200,
+            "coordinator create with 70 KiB default must succeed: {body_big}"
+        );
+        for (label, db) in [("shard0", &db0), ("shard1", &db1)] {
+            let (st, val) = db.iceberg_catalog().load_table("acme", "big_def_t");
+            assert_eq!(st, 200, "{label} missing big_def_t: {val:?}");
+            assert_eq!(
+                val.get("metadata")
+                    .unwrap()
+                    .get("schemas")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[0]
+                    .get("fields")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[0]
+                    .get("initial-default")
+                    .unwrap(),
+                &JsonValue::String(big_default.clone()),
+                "{label} must store exact 70 KiB initial-default"
+            );
+        }
+
         drop(coord);
         srv0.stop();
         srv1.stop();
@@ -55309,6 +55795,58 @@ mod route_fence_cutover_tests {
     }
 
     #[test]
+    fn dml_subquery_reads_shard_rows_enforces_exact_spans_trace_in_exception() {
+        let parse = |sql: &str| {
+            crate::query::parser::parse_query_with_dialect(
+                sql,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .expect(sql)
+        };
+        let safe_sql =
+            "DELETE FROM spans WHERE trace_id IN (SELECT DISTINCT trace_id FROM scores WHERE score < 0.5)";
+        let safe_and_sql =
+            "DELETE FROM spans WHERE user_id = 'u1' AND (trace_id IN (SELECT trace_id FROM spans WHERE status = 'error') OR trace_id IN (SELECT DISTINCT trace_id FROM scores WHERE score < 0.2))";
+        let safe_stmt = parse(safe_sql);
+        let safe_and_stmt = parse(safe_and_sql);
+
+        // Allowed in default db when no rebalance shard is active.
+        assert!(!dml_subquery_reads_shard_rows(&safe_stmt, "default", false));
+        assert!(!dml_subquery_reads_shard_rows(&safe_and_stmt, "default", false));
+
+        // Refused when a rebalance shard is present or when active database is not `default`.
+        assert!(dml_subquery_reads_shard_rows(&safe_stmt, "default", true));
+        assert!(dml_subquery_reads_shard_rows(&safe_stmt, "analytics", false));
+
+        // Refused shapes: NOT IN, NOT (IN), qualified names, aliases, LIMIT/GROUP BY/JOIN, SET subquery,
+        // non-spans outer table, EXPLAIN ANALYZE, PREPARE template.
+        for bad in [
+            "DELETE FROM spans WHERE trace_id NOT IN (SELECT DISTINCT trace_id FROM scores WHERE score < 0.5)",
+            "DELETE FROM spans WHERE NOT (trace_id IN (SELECT trace_id FROM scores WHERE score < 0.5))",
+            "DELETE FROM default.spans WHERE trace_id IN (SELECT trace_id FROM scores WHERE score < 0.5)",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM default.scores WHERE score < 0.5)",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM eval_results WHERE score < 0.5)",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM scores LIMIT 10)",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM scores GROUP BY trace_id)",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM scores WHERE user_id IN (SELECT user_id FROM keep_users))",
+            "UPDATE spans SET output_text = (SELECT max(name) FROM scores) WHERE trace_id = 't1'",
+            "DELETE FROM events WHERE trace_id IN (SELECT trace_id FROM scores)",
+            "EXPLAIN ANALYZE DELETE FROM events WHERE user_id NOT IN (SELECT user_id FROM keep_users)",
+            "PREPARE p_del AS DELETE FROM events WHERE user_id NOT IN (SELECT user_id FROM keep_users WHERE user_id != $1)",
+        ] {
+            let stmt = parse(bad);
+            assert!(
+                dml_subquery_reads_shard_rows(&stmt, "default", false),
+                "expected refusal for: {bad}"
+            );
+        }
+
+        // Tableless subqueries are always allowed.
+        let tableless = parse("DELETE FROM events WHERE user_id IN (SELECT 'u1')");
+        assert!(!dml_subquery_reads_shard_rows(&tableless, "default", true));
+    }
+
+    #[test]
     fn test_coordinator_mv_state_merge_rejects_mismatched_combinator() {
         use crate::storage::materialized_views::{
             AggregateScalar, AggregateState, MinState, SumState,
@@ -55370,4 +55908,5 @@ mod route_fence_cutover_tests {
             "coordinator maxMerge(min_state) must fail with 400, got {bad_max:?}"
         );
     }
+
 }
