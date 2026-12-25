@@ -77,6 +77,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}` (keeping main-store and branch-overlay decisions separate).
 - `LEVEL_ICEBERG_GZIP_METADATA`: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
 - `LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT`: recursive `LowCardinality(Nullable(...))` nullability detection in the custom-table `LEFT JOIN` `COUNT(right.col)` fast path.
+- `LEVEL_MERGE_COMBINATOR_CHECK`: `*Merge` combinator state-kind validation on stored materialized view and inline `__ch_state__` partial states during replicated SQL DML.
 - `LEVEL_MINMAX_SKIP_NAN`: skipping `Float64` `NaN` in `MIN`/`MAX`/`argMin`/`argMax` accumulators.
 - `LEVEL_MV_FILTER_OPERAND_CHECKS`: incremental MV `WHERE`/`-If` filter operand checks during apply.
 - `LEVEL_MV_MAP_CUSTOM_ROW_ACCESS`: custom-row `Map` column access, missing-key defaults, bracket-subscript `RENAME COLUMN` checks, and unsupported-MV rewrite exclusion.

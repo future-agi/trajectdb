@@ -29073,6 +29073,41 @@ impl MvStateAcc {
         }
     }
 
+    fn validate_for_merge(&self, merge_fn: &str) -> std::result::Result<(), String> {
+        match self {
+            MvStateAcc::Mv(st) => st
+                .validate_merge_combinator(merge_fn)
+                .map_err(|e| e.to_string()),
+            MvStateAcc::ChAvg { .. } => {
+                crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                    "avg", merge_fn,
+                )
+                .map_err(|e| e.to_string())
+            }
+            MvStateAcc::ChUniq { .. } => {
+                crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                    "uniqSet", merge_fn,
+                )
+                .map_err(|e| e.to_string())
+            }
+            MvStateAcc::ChArgExtreme { want_max, .. } => {
+                let kind = if *want_max { "argMax" } else { "argMin" };
+                crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                    kind, merge_fn,
+                )
+                .map_err(|e| e.to_string())
+            }
+            MvStateAcc::ChQuantileVals(_) => {
+                crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                    "quantileVals",
+                    merge_fn,
+                )
+                .map_err(|e| e.to_string())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn from_json(v: &JsonValue) -> Self {
         if matches!(v, JsonValue::Null) {
             return MvStateAcc::Empty;
@@ -37134,6 +37169,9 @@ fn eval_final_spec_guarded(
                 if let Some(err) = ms.error_message() {
                     let _ = plan.merge_error.set(err.to_string());
                     JsonValue::Null
+                } else if let Err(err) = ms.validate_for_merge(merge_fn) {
+                    let _ = plan.merge_error.set(err);
+                    JsonValue::Null
                 } else {
                     ms.finalize_for_merge(merge_fn, q_params)
                 }
@@ -39970,6 +40008,9 @@ fn eval_derived_leaf_agg(
             }
             if let Some(err) = acc.error_message() {
                 return Err((400, err.to_string()));
+            }
+            if let Err(err) = acc.validate_for_merge(&upper) {
+                return Err((400, err));
             }
             return Ok(acc.finalize_for_merge(&upper, &q_params));
         }
@@ -57712,6 +57753,69 @@ mod route_fence_cutover_tests {
         drop(srvs);
         drop(dbs);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_coordinator_mv_state_merge_rejects_mismatched_combinator() {
+        use crate::storage::materialized_views::{
+            AggregateScalar, AggregateState, MinState, SumState,
+        };
+        let mut sum_st = SumState::default();
+        sum_st.add(10.0);
+        sum_st.add(20.0);
+        let sum_wire = JsonValue::Object(BTreeMap::from([(
+            "__tdb_mv_state__".into(),
+            AggregateState::Sum(sum_st).to_json(),
+        )]));
+
+        let mut min_st = MinState::default();
+        min_st.add(AggregateScalar::Float(7.5));
+        let min_wire = JsonValue::Object(BTreeMap::from([(
+            "__tdb_mv_state__".into(),
+            AggregateState::Min(min_st).to_json(),
+        )]));
+
+        let in_cols = vec!["spend".to_string(), "min_lat".to_string()];
+        let rows = [vec![sum_wire.clone(), min_wire.clone()]];
+        let row_refs: Vec<&[JsonValue]> = rows.iter().map(Vec::as_slice).collect();
+        let ctx = DerivedEvalCtx {
+            numeric: NumericComparisons::default(),
+            in_cols: &in_cols,
+            from_alias: None,
+            outer_projs: &[],
+            like_escape: Some('\\'),
+        };
+
+        let ok_sum = eval_derived_leaf_agg(
+            "sumMerge",
+            &[crate::query::ast::Expr::Column("spend".into())],
+            &row_refs,
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(ok_sum.as_f64(), Some(30.0));
+
+        let bad_avg = eval_derived_leaf_agg(
+            "avgMerge",
+            &[crate::query::ast::Expr::Column("spend".into())],
+            &row_refs,
+            &ctx,
+        );
+        assert!(
+            matches!(bad_avg, Err((400, _))),
+            "coordinator avgMerge(sum_state) must fail with 400, got {bad_avg:?}"
+        );
+
+        let bad_max = eval_derived_leaf_agg(
+            "maxMerge",
+            &[crate::query::ast::Expr::Column("min_lat".into())],
+            &row_refs,
+            &ctx,
+        );
+        assert!(
+            matches!(bad_max, Err((400, _))),
+            "coordinator maxMerge(min_state) must fail with 400, got {bad_max:?}"
+        );
     }
 
 }

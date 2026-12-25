@@ -74508,6 +74508,9 @@ fn eval_agg_expr(
                     }
                     if !states.is_empty() {
                         let merged = merge_states(&states)?;
+                        if !crate::cluster::apply_level::legacy_merge_combinator_check_active() {
+                            merged.validate_merge_combinator(&merge_fn)?;
+                        }
                         let mut m = BTreeMap::new();
                         m.insert("__tdb_mv_state__".into(), merged.to_json());
                         return Ok(JsonValue::Object(m));
@@ -74519,6 +74522,22 @@ fn eval_agg_expr(
                 if cell_vals.iter().any(|v| {
                     matches!(v, JsonValue::Object(m) if m.contains_key("__ch_state__"))
                 }) {
+                    if !crate::cluster::apply_level::legacy_merge_combinator_check_active() {
+                        for v in &cell_vals {
+                            if let JsonValue::Object(m) = v
+                                && let Some(kind_v) = m.get("__ch_state__")
+                            {
+                                let Some(kind) = kind_v.as_str() else {
+                                    return Err(DbError::InvalidArgument(
+                                        "invalid inline aggregate state kind".into(),
+                                    ));
+                                };
+                                crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                                    kind, &merge_fn,
+                                )?;
+                            }
+                        }
+                    }
                     match merge_fn.as_str() {
                         "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE"
                         | "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" => {
@@ -74795,6 +74814,9 @@ fn eval_agg_expr(
                     }
                     if !states.is_empty() {
                         let merged = merge_states(&states)?;
+                        if !crate::cluster::apply_level::legacy_merge_combinator_check_active() {
+                            merged.validate_merge_combinator(name)?;
+                        }
                         if is_quantile_merge
                             && eff_args.len() >= 2
                             && let AggregateState::Quantile(ref qs) = merged
@@ -74852,6 +74874,22 @@ fn eval_agg_expr(
                     if cell_vals.iter().any(|v| {
                         matches!(v, JsonValue::Object(m) if m.contains_key("__ch_state__"))
                     }) {
+                        if !crate::cluster::apply_level::legacy_merge_combinator_check_active() {
+                            for v in &cell_vals {
+                                if let JsonValue::Object(m) = v
+                                    && let Some(kind_v) = m.get("__ch_state__")
+                                {
+                                    let Some(kind) = kind_v.as_str() else {
+                                        return Err(DbError::InvalidArgument(
+                                            "invalid inline aggregate state kind".into(),
+                                        ));
+                                    };
+                                    crate::storage::materialized_views::validate_ch_state_merge_combinator(
+                                        kind, name,
+                                    )?;
+                                }
+                            }
+                        }
                         match name.as_str() {
                             "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE"
                             | "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" => {
@@ -152474,6 +152512,140 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn test_mv_merge_combinator_rejects_mismatched_state_kind() {
+        let dir = test_temp_dir("mv_merge_kind_check");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.ingest_spans(vec![
+            Span {
+                trace_id: TraceId([0x61; 16]),
+                span_id: SpanId([0x62; 8]),
+                model: "gpt-4".into(),
+                user_id: "u1".into(),
+                cost_usd: 10.0,
+                start_ns: 1_000_000,
+                end_ns: 11_000_000,
+                ..Default::default()
+            },
+            Span {
+                trace_id: TraceId([0x63; 16]),
+                span_id: SpanId([0x64; 8]),
+                model: "gpt-4".into(),
+                user_id: "u2".into(),
+                cost_usd: 20.0,
+                start_ns: 2_000_000,
+                end_ns: 22_000_000,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_model_metrics ENGINE = AggregatingMergeTree() ORDER BY model POPULATE AS \
+             SELECT model, sumState(cost_usd) AS spend, uniqState(user_id) AS users, minState(duration_ms) AS min_lat \
+             FROM spans GROUP BY model",
+        )
+        .unwrap();
+
+        let ok_res = db
+            .query("SELECT sumMerge(spend), uniqMerge(users), minMerge(min_lat) FROM mv_model_metrics")
+            .unwrap();
+        assert_eq!(ok_res.rows.len(), 1);
+        assert_eq!(ok_res.rows[0][0].as_f64(), Some(30.0));
+        assert_eq!(ok_res.rows[0][1].as_i64(), Some(2));
+        assert_eq!(ok_res.rows[0][2].as_f64(), Some(10.0));
+
+        for bad_sql in [
+            "SELECT avgMerge(spend) FROM mv_model_metrics",
+            "SELECT sumMerge(users) FROM mv_model_metrics",
+            "SELECT maxMerge(min_lat) FROM mv_model_metrics",
+            "SELECT countMerge(spend) FROM mv_model_metrics",
+        ] {
+            let res = db.query(bad_sql);
+            assert!(
+                matches!(res, Err(DbError::InvalidArgument(_))),
+                "expected InvalidArgument for `{bad_sql}`, got {res:?}"
+            );
+        }
+
+        with_internal_dremel_aggs_allowed(true, || {
+            let ok_partial = db
+                .query("SELECT __MV_STATE_MERGE__('SUMMERGE', spend) FROM mv_model_metrics")
+                .unwrap();
+            assert_eq!(ok_partial.rows.len(), 1);
+            for bad_sql in [
+                "SELECT __MV_STATE_MERGE__('AVGMERGE', spend) FROM mv_model_metrics",
+                "SELECT __MV_STATE_MERGE__('MAXMERGE', min_lat) FROM mv_model_metrics",
+            ] {
+                let res = db.query(bad_sql);
+                assert!(
+                    matches!(res, Err(DbError::InvalidArgument(_))),
+                    "expected InvalidArgument for `{bad_sql}`, got {res:?}"
+                );
+            }
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_inline_ch_state_merge_combinator_validation_and_apply_level_gate() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_MERGE_COMBINATOR_CHECK};
+
+        let dir = test_temp_dir("inline_ch_state_merge_check");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE sm (grp String, k Int64, v Float64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query("INSERT INTO sm VALUES ('g', 1, 10.0), ('g', 2, 30.0)")
+            .unwrap();
+
+        for bad_sql in [
+            "SELECT grp, sumMerge(st) FROM (SELECT grp, avgState(v) AS st FROM sm GROUP BY grp) GROUP BY grp",
+            "SELECT grp, uniqMerge(st) FROM (SELECT grp, avgState(v) AS st FROM sm GROUP BY grp) GROUP BY grp",
+            "SELECT grp, avgMerge(st) FROM (SELECT grp, uniqState(k) AS st FROM sm GROUP BY grp) GROUP BY grp",
+            "SELECT grp, argMaxMerge(st) FROM (SELECT grp, argMinState(v, k) AS st FROM sm GROUP BY grp) GROUP BY grp",
+            "SELECT grp, avgMerge(st) FROM (SELECT grp, quantileState(0.5)(v) AS st FROM sm GROUP BY grp) GROUP BY grp",
+        ] {
+            let err = db
+                .query(bad_sql)
+                .expect_err(&format!("direct query must reject mismatched inline state: {bad_sql}"));
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "expected InvalidArgument for `{bad_sql}`, got {err:?}"
+            );
+        }
+
+        let ok = db
+            .query("SELECT grp, avgMerge(st) FROM (SELECT grp, avgState(v) AS st FROM sm GROUP BY grp) GROUP BY grp")
+            .unwrap();
+        assert_eq!(ok.rows.len(), 1);
+        assert_eq!(ok.rows[0][1].as_f64(), Some(20.0));
+
+        let mismatch_sql = "SELECT grp, sumMerge(st) FROM (SELECT grp, avgState(v) AS st FROM sm GROUP BY grp) GROUP BY grp";
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_MERGE_COMBINATOR_CHECK - 1);
+            let res = db.query_as_role_replicated_apply(mismatch_sql, None);
+            assert!(
+                res.is_ok(),
+                "level-2 replicated apply must preserve pre-level-3 inline *Merge behavior, got {res:?}"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_MERGE_COMBINATOR_CHECK);
+            let res = db.query_as_role_replicated_apply(mismatch_sql, None);
+            assert!(
+                matches!(res, Err(DbError::InvalidArgument(_))),
+                "level-3 replicated apply must reject mismatched inline *Merge, got {res:?}"
+            );
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn left_join_int_literal_replicated_apply() {

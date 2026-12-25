@@ -46,6 +46,7 @@
 //! - [`LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`]: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}`.
 //! - [`LEVEL_ICEBERG_GZIP_METADATA`]: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
 //! - [`LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT`]: recursive `LowCardinality(Nullable(...))` nullability detection in the custom-table `LEFT JOIN` `COUNT(right.col)` fast path.
+//! - [`LEVEL_MERGE_COMBINATOR_CHECK`]: `*Merge` combinator state-kind validation on stored materialized view and inline `__ch_state__` partial states during replicated SQL DML.
 //! - [`LEVEL_MINMAX_SKIP_NAN`]: skipping `Float64` `NaN` in `MIN`/`MAX`/`argMin`/`argMax` accumulators.
 //! - [`LEVEL_MV_FILTER_OPERAND_CHECKS`]: incremental materialized view `WHERE` and aggregate `-If` filter operand checks during apply.
 //! - [`LEVEL_MV_MAP_CUSTOM_ROW_ACCESS`]: custom-row `Map` column subscript access and case-insensitive custom-row field lookup in incremental materialized views.
@@ -753,6 +754,11 @@ pub const LEVEL_ICEBERG_GZIP_METADATA: u32 = 3;
 /// running `v1.13.2`), replicated apply keeps `v1.13.2` `ANALYZE TABLE` parsing, admin-only gate,
 /// and unscoped scan/stats behavior so rolling upgrades never diverge or halt.
 pub const LEVEL_ANALYZE_TABLE_SCOPED_ROLE: u32 = 3;
+/// First level at which Multi-Raft apply validates `*Merge` aggregate combinators against both
+/// stored materialized-view `AggregateState`s and inline `__ch_state__` partial states during
+/// replicated SQL DML. Below it, replicated SQL DML preserves `v1.13.2` (level-2) apply semantics,
+/// while direct and coordinator queries always validate combinators.
+pub const LEVEL_MERGE_COMBINATOR_CHECK: u32 = 3;
 
 /// First level at which Multi-Raft apply stores missing or unrecognized voice telemetry fields as
 /// `UNKNOWN` / `NULL` (with strict monotonic latency derivation) instead of `v1.13.2` fabricated
@@ -976,6 +982,7 @@ std::thread_local! {
     static WORKER_LEGACY_RLS_ON_COLUMN_ALIASES: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_OTLP_OPENLLMETRY_CACHE_ALIASES: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_MERGE_COMBINATOR_CHECK: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -1083,6 +1090,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_rls_on_column_aliases: bool,
     legacy_otlp_openllmetry_cache_aliases: bool,
     legacy_optional_sensor_frame_pose_hz: bool,
+    legacy_merge_combinator_check: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -1128,6 +1136,7 @@ impl ApplyContextSnapshot {
             || self.legacy_rls_on_column_aliases
             || self.legacy_otlp_openllmetry_cache_aliases
             || self.legacy_optional_sensor_frame_pose_hz
+            || self.legacy_merge_combinator_check
     }
 }
 
@@ -1537,6 +1546,15 @@ pub(crate) fn with_worker_legacy_relational_type_coercion<R>(
     f()
 }
 
+/// Returns `true` when `*Merge` combinator state-kind validation must be skipped for pre-level-3
+/// replicated SQL DML parity on this thread or on a scoped worker executing on its behalf.
+/// Direct queries, coordinator merges, and level-3+ replicated apply always return `false`.
+#[inline]
+pub(crate) fn legacy_merge_combinator_check_active() -> bool {
+    replicated_apply_below(LEVEL_MERGE_COMBINATOR_CHECK)
+        || WORKER_LEGACY_MERGE_COMBINATOR_CHECK.with(Cell::get)
+}
+
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
 /// replicated-apply state) so unrelated worker-side gates remain unchanged at level 1.
 #[inline]
@@ -1582,6 +1600,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_rls_on_column_aliases: legacy_rls_on_column_aliases_active(),
         legacy_otlp_openllmetry_cache_aliases: legacy_otlp_openllmetry_cache_aliases_active(),
         legacy_optional_sensor_frame_pose_hz: legacy_optional_sensor_frame_pose_hz_active(),
+        legacy_merge_combinator_check: legacy_merge_combinator_check_active(),
     }
 }
 
@@ -1629,6 +1648,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_rls_on_column_aliases: bool,
         prev_otlp_cache_aliases: bool,
         prev_optional_sensor_frame_pose_hz: bool,
+        prev_merge_combinator: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1686,6 +1706,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
                 .with(|c| c.set(self.prev_otlp_cache_aliases));
             WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ
                 .with(|c| c.set(self.prev_optional_sensor_frame_pose_hz));
+            WORKER_LEGACY_MERGE_COMBINATOR_CHECK.with(|c| c.set(self.prev_merge_combinator));
         }
     }
     let _restore = Restore {
@@ -1766,6 +1787,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_otlp_openllmetry_cache_aliases)),
         prev_optional_sensor_frame_pose_hz: WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ
             .with(|c| c.replace(ctx.legacy_optional_sensor_frame_pose_hz)),
+        prev_merge_combinator: WORKER_LEGACY_MERGE_COMBINATOR_CHECK
+            .with(|c| c.replace(ctx.legacy_merge_combinator_check)),
     };
     f()
 }
@@ -3657,5 +3680,46 @@ mod tests {
             });
         }
         assert!(helper_checked_mig.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn worker_pool_forwards_level3_merge_combinator_gate() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+
+        assert!(!legacy_merge_combinator_check_active());
+
+        let helper_checked_l2 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 33, || {
+            let _level = ApplyLevelScope::enter(2);
+            assert!(legacy_merge_combinator_check_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(legacy_merge_combinator_check_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l2.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(helper_checked_l2.load(Ordering::SeqCst));
+
+        let helper_checked_l3 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 34, || {
+            let _level = ApplyLevelScope::enter(3);
+            assert!(!legacy_merge_combinator_check_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_merge_combinator_check_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
     }
 }
