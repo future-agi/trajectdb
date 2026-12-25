@@ -183,3 +183,57 @@ fn test_tra338_stateless_s3_matches_tokens_negation_reader_pod_and_lww_tombstone
         vec![vec![JsonValue::Int(5)]]
     );
 }
+
+#[test]
+fn stateless_s3_delete_not_matches_refused_and_keeps_spans() {
+    let tmp = TempDir::new("stateless_del_not_matches");
+    let bucket_dir = tmp.0.join("bucket");
+    fs::create_dir_all(&bucket_dir).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
+    let s3_cfg = StatelessS3Config {
+        prefix: "stateless-del-not-matches".into(),
+        durability: StatelessDurability::Sync,
+        flush_interval_ms: 60_000,
+        ..StatelessS3Config::default()
+    };
+    let mut cfg = DbConfig::new(tmp.0.join("db"));
+    cfg.stateless_s3 = Some((store, s3_cfg));
+    cfg.auto_sketch_embeddings = false;
+
+    let db = TrajectDb::open(cfg).unwrap();
+    let tid = TraceId::new_random();
+    let spans: Vec<Span> = ["billing timeout A", "billing timeout B", "unrelated C"]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: format!("s3_span_{i}"),
+            output_text: (*text).into(),
+            start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000,
+            end_ns: 1_700_000_000_000_000_500 + (i as u64) * 1_000,
+            ..Span::default()
+        })
+        .collect();
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+
+    for sql in [
+        "DELETE FROM spans WHERE NOT MATCHES 'billing'",
+        "ALTER TABLE spans DELETE WHERE NOT MATCHES 'billing'",
+    ] {
+        let err = db
+            .query(sql)
+            .expect_err(&format!("stateless S3 must refuse `{sql}`"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"),
+            "unexpected stateless S3 refusal for `{sql}`: {msg}"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(3)]],
+            "stateless S3 spans must remain intact after refused `{sql}`"
+        );
+    }
+}

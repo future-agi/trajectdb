@@ -248,6 +248,8 @@ Delete rows conditionally from built-in `spans`, custom `.ctseg` tables, or rela
 
 For a conditional deletion, use `DELETE FROM table WHERE predicate`. Omitting the predicate can remove every row. The alternative `ALTER TABLE ... DELETE WHERE` targets custom tables and spans.
 
+**Search predicates in DML.** `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY` are not supported directly in the `WHERE` clause or assignments of `DELETE`, `UPDATE`, or `ALTER TABLE ... DELETE WHERE / UPDATE` and are refused with an `InvalidArgument` error. For `MATCHES` or `TRAJECTORY` on a single node (or a single-shard coordinator), filter through a subquery instead—for example `DELETE FROM spans WHERE (trace_id, span_id) IN (SELECT trace_id, span_id FROM spans WHERE MATCHES 'billing')` (across multiple shards, run the `SELECT` first and pass its literal IDs).
+
 ### Syntax
 
 <!-- illustrative -->

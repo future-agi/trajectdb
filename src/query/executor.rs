@@ -9920,6 +9920,11 @@ fn execute_statement_inner_body(
     ensure_tx_not_read_only_if_mutating(db, session_id, &stmt)?;
     validate_statement_functions(&stmt)?;
     enforce_statement_privileges(db, &stmt, active_role)?;
+    if crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DML_SEARCH_PREDICATE_REFUSAL,
+    ) {
+        pre_check_dml_search_predicates(&stmt)?;
+    }
     ensure_set_role_supported(session_id, qctx, &stmt)?;
     let active_db = qctx.active_database.as_deref().unwrap_or("default");
     if !matches!(binding, BindMode::Bound)
@@ -30411,6 +30416,252 @@ pub(crate) fn dml_statement_has_subquery(stmt: &Statement) -> bool {
 /// grants are checked first, as execution checks them, so the check never reads the schema of a
 /// table the role may not read. It reads the current schema, and it does nothing while a
 /// replicated entry is being applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchPredicateKind {
+    Matches,
+    SimilarTo,
+    Trajectory,
+}
+
+impl SearchPredicateKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Matches => "MATCHES",
+            Self::SimilarTo => "SIMILAR_TO",
+            Self::Trajectory => "TRAJECTORY",
+        }
+    }
+
+    fn dml_error(self) -> DbError {
+        let msg = match self {
+            Self::Matches => concat!(
+                "MATCHES is not supported directly in DELETE, UPDATE, or ALTER TABLE predicates; ",
+                "use a subquery such as WHERE (trace_id, span_id) IN ",
+                "(SELECT trace_id, span_id FROM spans WHERE MATCHES '...')"
+            ),
+            Self::Trajectory => concat!(
+                "TRAJECTORY is not supported directly in DELETE, UPDATE, or ALTER TABLE predicates; ",
+                "use a subquery such as WHERE (trace_id, span_id) IN ",
+                "(SELECT trace_id, span_id FROM spans WHERE TRAJECTORY '...')"
+            ),
+            Self::SimilarTo => {
+                "SIMILAR_TO is not supported directly in DELETE, UPDATE, or ALTER TABLE predicates"
+            }
+        };
+        DbError::InvalidArgument(msg.to_string())
+    }
+
+    fn cluster_error(self) -> DbError {
+        DbError::InvalidArgument(format!(
+            "{} is not supported in CLUSTER WHERE predicates",
+            self.label()
+        ))
+    }
+}
+
+/// Find the first top-level (non-subquery) search predicate (`MATCHES`, `SIMILAR_TO`, or
+/// `TRAJECTORY`) evaluated directly inside `expr`. Never descends into subquery `SELECT` bodies,
+/// where search predicates evaluate against precomputed hit sets normally.
+fn find_search_predicate_in_expr(expr: &Expr) -> Option<SearchPredicateKind> {
+    match expr {
+        Expr::Matches(_) => Some(SearchPredicateKind::Matches),
+        Expr::SimilarTo { .. } => Some(SearchPredicateKind::SimilarTo),
+        Expr::Trajectory(_) | Expr::QualifiedTrajectory(_) => Some(SearchPredicateKind::Trajectory),
+        Expr::Binary { left, right, .. } => {
+            find_search_predicate_in_expr(left).or_else(|| find_search_predicate_in_expr(right))
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::Lambda { body: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => find_search_predicate_in_expr(e),
+        Expr::InList { expr: e, .. } | Expr::NotInList { expr: e, .. } => {
+            find_search_predicate_in_expr(e)
+        }
+        Expr::Function { args, .. } => args.iter().find_map(find_search_predicate_in_expr),
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => args
+            .iter()
+            .find_map(find_search_predicate_in_expr)
+            .or_else(|| partition_by_exprs.iter().find_map(find_search_predicate_in_expr))
+            .or_else(|| {
+                order_by
+                    .iter()
+                    .filter_map(|o| o.expr.as_ref())
+                    .find_map(find_search_predicate_in_expr)
+            }),
+        Expr::Between {
+            expr, low, high, ..
+        } => find_search_predicate_in_expr(expr)
+            .or_else(|| find_search_predicate_in_expr(low))
+            .or_else(|| find_search_predicate_in_expr(high)),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => operand
+            .as_deref()
+            .and_then(find_search_predicate_in_expr)
+            .or_else(|| {
+                branches.iter().find_map(|(c, v)| {
+                    find_search_predicate_in_expr(c).or_else(|| find_search_predicate_in_expr(v))
+                })
+            })
+            .or_else(|| else_expr.as_deref().and_then(find_search_predicate_in_expr)),
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => None,
+    }
+}
+
+/// Return `true` when `expr` evaluates `MATCHES`, `SIMILAR_TO`, or `TRAJECTORY` outside a subquery.
+pub(crate) fn expr_has_search_predicate(expr: &Expr) -> bool {
+    find_search_predicate_in_expr(expr).is_some()
+}
+
+pub(crate) fn check_dml_where_search_predicate(expr: &Expr) -> Result<()> {
+    if !expr_has_search_predicate(expr) {
+        return Ok(());
+    }
+    if let Some(kind) = find_search_predicate_in_expr(expr) {
+        return Err(kind.dml_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_cluster_where_search_predicate(expr: &Expr) -> Result<()> {
+    if let Some(kind) = find_search_predicate_in_expr(expr) {
+        return Err(kind.cluster_error());
+    }
+    Ok(())
+}
+
+/// Refuse `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY` evaluated directly in the `WHERE` predicate or
+/// assignment expressions of `DELETE`, `UPDATE`, or `ALTER TABLE ... DELETE WHERE / UPDATE`
+/// (unwrapping `EXPLAIN ANALYZE`). Search predicates inside subqueries remain permitted.
+pub(crate) fn pre_check_dml_search_predicates(stmt: &Statement) -> Result<()> {
+    let mut cur = stmt;
+    while let Statement::ExplainAnalyze(inner) = cur {
+        cur = inner;
+    }
+    match cur {
+        Statement::DeleteFrom {
+            where_clause: Some(wc),
+            ..
+        } => {
+            check_dml_where_search_predicate(wc)?;
+        }
+        Statement::UpdateTable {
+            assignments,
+            where_clause,
+            ..
+        } => {
+            for (_, expr) in assignments {
+                check_dml_where_search_predicate(expr)?;
+            }
+            if let Some(wc) = where_clause {
+                check_dml_where_search_predicate(wc)?;
+            }
+        }
+        Statement::AlterTable { actions, .. } => {
+            for action in actions {
+                match action {
+                    AlterTableAction::DeleteWhere { where_clause } => {
+                        check_dml_where_search_predicate(where_clause)?;
+                    }
+                    AlterTableAction::Update {
+                        assignments,
+                        where_clause,
+                    } => {
+                        for (_, expr) in assignments {
+                            check_dml_where_search_predicate(expr)?;
+                        }
+                        check_dml_where_search_predicate(where_clause)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Check a batch of statements for disallowed DML search predicates, tracking in-batch `PREPARE`
+/// and `DEALLOCATE` statements and resolving `EXECUTE` against either in-batch templates or
+/// `lookup`. Bound prepared SQL is parsed under both `SqlDialect::Standard` and the stored dialect
+/// (and `batch_dialect` when distinct); a disallowed predicate under any of those parses is refused.
+pub(crate) fn pre_check_search_predicates_batch<F>(
+    stmts: &[Statement],
+    batch_dialect: super::lexer::SqlDialect,
+    mut lookup: F,
+) -> Result<()>
+where
+    F: FnMut(&str) -> Option<(String, super::lexer::SqlDialect)>,
+{
+    let mut pending_prepared: HashMap<String, Option<(String, super::lexer::SqlDialect)>> =
+        HashMap::new();
+    for stmt in stmts {
+        let mut cur = stmt;
+        while let Statement::ExplainAnalyze(inner) = cur {
+            cur = inner;
+        }
+        match cur {
+            Statement::PrepareStmt { name, sql_template } => {
+                pending_prepared.insert(
+                    name.trim().to_ascii_lowercase(),
+                    Some((sql_template.clone(), batch_dialect)),
+                );
+            }
+            Statement::DeallocatePrepared { name } => {
+                pending_prepared.insert(name.trim().to_ascii_lowercase(), None);
+            }
+            Statement::ExecutePrepared { name, params } => {
+                let key = name.trim().to_ascii_lowercase();
+                let resolved = match pending_prepared.get(&key) {
+                    Some(entry) => entry.clone(),
+                    None => lookup(name),
+                };
+                if let Some((sql_template, stored_dialect)) = resolved {
+                    let bound = crate::security::bind_prepared_params(&sql_template, params)
+                        .unwrap_or(sql_template);
+                    if let Ok(parsed) = super::parser::parse_query_with_dialect(
+                        &bound,
+                        super::lexer::SqlDialect::Standard,
+                    ) {
+                        pre_check_dml_search_predicates(&parsed)?;
+                    }
+                    if stored_dialect != super::lexer::SqlDialect::Standard
+                        && let Ok(parsed) =
+                            super::parser::parse_query_with_dialect(&bound, stored_dialect)
+                    {
+                        pre_check_dml_search_predicates(&parsed)?;
+                    }
+                    if batch_dialect != super::lexer::SqlDialect::Standard
+                        && batch_dialect != stored_dialect
+                        && let Ok(parsed) =
+                            super::parser::parse_query_with_dialect(&bound, batch_dialect)
+                    {
+                        pre_check_dml_search_predicates(&parsed)?;
+                    }
+                }
+            }
+            _ => pre_check_dml_search_predicates(cur)?,
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn pre_check_dml_correlation(
     db: &TrajectDb,
     stmt: &Statement,

@@ -18531,6 +18531,35 @@ fn handle_admin_record_migration(
                 Ok(n) => n,
                 Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
             };
+        if !replicated {
+            let mut batch: Vec<crate::query::ast::Statement> =
+                parsed_stmts[resume_from..].to_vec();
+            if let Some(ref down) = down_stmts {
+                for down_sql in down.iter().skip(resume_from).rev() {
+                    if !down_sql.is_empty()
+                        && let Ok(parsed_down) = crate::query::parser::parse_query(down_sql)
+                    {
+                        batch.push(parsed_down);
+                    }
+                }
+            }
+            if let Err(e) = crate::query::executor::pre_check_search_predicates_batch(
+                &batch,
+                crate::query::lexer::SqlDialect::Standard,
+                |name| db.get_prepared_statement_with_dialect(role, name).ok().flatten(),
+            ) {
+                let err_msg = format!("migration '{version}' refused: {e}");
+                let _ = db.audit_logger().log_event(
+                    role.unwrap_or("admin"),
+                    role.unwrap_or("admin"),
+                    "*",
+                    "migration.failed",
+                    err_msg.clone(),
+                    "error",
+                );
+                return HttpResponse::error_json(e.http_status(), &err_msg);
+            }
+        }
         if prior_steps.iter().any(|s| s.irreversible) {
             has_irreversible = true;
         }
@@ -19495,6 +19524,13 @@ fn handle_admin_rollback_migration(
             role,
             dict_mode,
             crate::query::lexer::SqlDialect::Standard,
+        ) {
+            return HttpResponse::error_json(e.http_status(), &e.to_string());
+        }
+        if let Err(e) = crate::query::executor::pre_check_search_predicates_batch(
+            &parsed_inverses,
+            crate::query::lexer::SqlDialect::Standard,
+            |name| db.get_prepared_statement_with_dialect(role, name).ok().flatten(),
         ) {
             return HttpResponse::error_json(e.http_status(), &e.to_string());
         }
