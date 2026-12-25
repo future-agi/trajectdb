@@ -99,6 +99,7 @@ pub fn decompress_bounded(input: &[u8], max_decompressed: usize) -> Result<Vec<u
 /// Decompress a single-block legacy `.thnsw` (`THNS`/`THN3`) graph payload up to the
 /// 32-bit frame length field limit (`u32::MAX`). Restricted to vector graph loading so
 /// all other callers stay bounded by `MAX_DECOMPRESSED_SIZE`.
+#[cfg(feature = "full")]
 pub(crate) fn decompress_vector_graph_legacy(input: &[u8]) -> Result<Vec<u8>> {
     decompress_with_cap(input, u32::MAX as usize)
 }

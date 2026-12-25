@@ -899,16 +899,37 @@ impl HnswIndex {
     fn compact_tombstones(&self) -> Self {
         let mut compacted = HnswIndex::new(self.dim, self.metric);
         compacted.set_compression_profile(self.compression_profile);
+        let mut no_exact_count = 0usize;
+        let mut saw_exact = false;
         for (idx, node) in self.nodes.iter().enumerate() {
             if self.deleted_nodes.contains(&(idx as u32)) {
                 continue;
             }
             if let Some(exact) = self.get_exact_vector(idx as u32) {
+                saw_exact = true;
                 compacted.insert(node.trace_id, node.span_id, exact);
             } else {
+                debug_assert!(
+                    !saw_exact,
+                    "nodes without exact vectors must precede nodes with exact vectors"
+                );
+                if !saw_exact {
+                    no_exact_count += 1;
+                }
                 let approx = node.vector.decode();
                 compacted.insert(node.trace_id, node.span_id, &approx);
             }
+        }
+        if no_exact_count > 0 {
+            let drop_elems = no_exact_count.saturating_mul(self.dim);
+            if drop_elems >= compacted.exact_vectors.len() {
+                compacted.exact_vectors.clear();
+                compacted.exact_start_node = compacted.nodes.len();
+            } else {
+                compacted.exact_vectors.drain(..drop_elems);
+                compacted.exact_start_node = no_exact_count;
+            }
+            compacted.exact_stats_cache.set(0, 0);
         }
         compacted
     }
@@ -1120,7 +1141,7 @@ impl HnswIndex {
         Ok(())
     }
 
-    fn to_bytes_thn3(&self, raw_graph_len: usize) -> Result<Vec<u8>> {
+    fn write_thn3_to_vec(&self, raw_graph_len: usize, out: &mut Vec<u8>) -> Result<()> {
         let mut raw = Vec::with_capacity(raw_graph_len);
         self.encode_graph_header(&mut raw);
         for node in &self.nodes {
@@ -1145,7 +1166,8 @@ impl HnswIndex {
         };
 
         let extra_cap = tv01_block.as_ref().map_or(0, |b| 8 + 4 + b.len() + 4);
-        let mut out = Vec::with_capacity(4 + 4 + comp.len() + 1 + extra_cap + 4);
+        let start = out.len();
+        out.reserve(4 + 4 + comp.len() + 1 + extra_cap + 4 + 16);
         out.extend_from_slice(THNSW_V3_MAGIC);
         out.extend_from_slice(&comp_len.to_le_bytes());
         out.extend_from_slice(&comp);
@@ -1160,8 +1182,14 @@ impl HnswIndex {
         } else {
             out.push(0u8);
         }
-        let crc = crc32c(&out);
+        let crc = crc32c(&out[start..]);
         out.extend_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
+    fn to_bytes_thn3(&self, raw_graph_len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.write_thn3_to_vec(raw_graph_len, &mut out)?;
         Ok(out)
     }
 
@@ -1261,14 +1289,16 @@ impl HnswIndex {
         cw.finish()
     }
 
-    fn to_bytes_with_limits(
+    fn write_to_vec_with_limits(
         &self,
+        out: &mut Vec<u8>,
         v3_max_raw: usize,
         graph_frame_max_raw: usize,
         exact_frame_max_elems: usize,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<()> {
         if !self.deleted_nodes.is_empty() {
-            return self.compact_tombstones().to_bytes_with_limits(
+            return self.compact_tombstones().write_to_vec_with_limits(
+                out,
                 v3_max_raw,
                 graph_frame_max_raw,
                 exact_frame_max_elems,
@@ -1276,21 +1306,72 @@ impl HnswIndex {
         }
         let raw_graph_len = self.raw_graph_encoded_len();
         if raw_graph_len <= v3_max_raw {
-            self.to_bytes_thn3(raw_graph_len)
+            self.write_thn3_to_vec(raw_graph_len, out)
         } else {
-            self.write_thn4_to_writer(Vec::new(), graph_frame_max_raw, exact_frame_max_elems)
+            let expected_exact_elems = self
+                .nodes
+                .len()
+                .checked_sub(self.exact_start_node)
+                .and_then(|c| c.checked_mul(self.dim));
+            let exact_bytes = if !self.exact_vectors.is_empty()
+                && self.exact_start_node < self.nodes.len()
+                && expected_exact_elems == Some(self.exact_vectors.len())
+            {
+                let max_vecs_per_frame = (exact_frame_max_elems / self.dim).max(1);
+                let chunk_elems = max_vecs_per_frame * self.dim;
+                let exact_frames = self.exact_vectors.len().div_ceil(chunk_elems);
+                self.exact_vectors
+                    .len()
+                    .saturating_mul(4)
+                    .saturating_add(exact_frames.saturating_mul(32))
+            } else {
+                0
+            };
+            let reserve_bytes = raw_graph_len
+                .saturating_add(raw_graph_len / 16)
+                .saturating_add(exact_bytes)
+                .saturating_add(1024);
+            out.reserve(reserve_bytes);
+            let _ = self.write_thn4_to_writer(out, graph_frame_max_raw, exact_frame_max_elems)?;
+            Ok(())
         }
+    }
+
+    #[cfg(test)]
+    fn to_bytes_with_limits(
+        &self,
+        v3_max_raw: usize,
+        graph_frame_max_raw: usize,
+        exact_frame_max_elems: usize,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.write_to_vec_with_limits(
+            &mut out,
+            v3_max_raw,
+            graph_frame_max_raw,
+            exact_frame_max_elems,
+        )?;
+        Ok(out)
+    }
+
+    /// Append serialized `.thnsw` bytes directly into `out` (`THN3` up to 256 MiB raw graph
+    /// size, framed `THN4` above 256 MiB), enabling single-buffer in-place encryption.
+    pub(crate) fn write_to_vec(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.write_to_vec_with_limits(
+            out,
+            lz4::MAX_DECOMPRESSED_SIZE,
+            THNSW_V4_GRAPH_FRAME_MAX_RAW,
+            THNSW_V4_EXACT_FRAME_MAX_ELEMS,
+        )
     }
 
     /// Serialize HNSW graph to `.thnsw` bytes in RAM: writes `THN3` up to 256 MiB raw graph
     /// size (unchanged) and framed `THN4` above 256 MiB with bounded LZ4 graph frames and
     /// bounded bit-exact `TV01` frames, protected by CRC32C.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        self.to_bytes_with_limits(
-            lz4::MAX_DECOMPRESSED_SIZE,
-            THNSW_V4_GRAPH_FRAME_MAX_RAW,
-            THNSW_V4_EXACT_FRAME_MAX_ELEMS,
-        )
+        let mut out = Vec::new();
+        self.write_to_vec(&mut out)?;
+        Ok(out)
     }
 
     fn from_bytes_thn4_with_limits(
@@ -2030,6 +2111,95 @@ mod tests {
             hits.iter().any(|h| h.trace_id == pairs_b[30].0 && h.span_id == pairs_b[30].1),
             "search must find reloaded THN4 node"
         );
+
+        // Case C: exact_start_node > 0 AND tombstones (both before and at/after exact_start_node).
+        // Compacting tombstones must NOT promote rounded SQ8 vectors into exact_vectors!
+        {
+            let mut idx_c = HnswIndex::new(dim, DistanceMetric::L2);
+            let mut pairs_c = Vec::with_capacity(50);
+            for i in 0..50usize {
+                let t = TraceId([(i as u8).wrapping_add(150); 16]);
+                let s = SpanId([(i as u8).wrapping_add(210); 8]);
+                let v = make_vec(i + 100);
+                idx_c.insert(t, s, &v);
+                pairs_c.push((t, s, v));
+            }
+            let orig_start = 15usize;
+            idx_c.exact_start_node = orig_start;
+            idx_c.exact_vectors = idx_c.exact_vectors[orig_start * dim..].to_vec();
+
+            let deleted_c = [0usize, 7, 15, 30, 49];
+            for &di in &deleted_c {
+                assert!(idx_c.remove(pairs_c[di].0, pairs_c[di].1));
+            }
+
+            let bytes_c = idx_c
+                .to_bytes_with_limits(v3_limit, graph_frame_limit, exact_frame_limit)
+                .unwrap();
+            assert_eq!(&bytes_c[..4], THNSW_V4_MAGIC);
+
+            let save_path_c = std::env::temp_dir().join(format!(
+                "thn4_case_c_{}.thnsw",
+                SpanId::new_random().to_hex()
+            ));
+            idx_c
+                .save_with_limits(&save_path_c, v3_limit, graph_frame_limit, exact_frame_limit)
+                .unwrap();
+            let disk_c = fs::read(&save_path_c).unwrap();
+            let _ = fs::remove_file(&save_path_c);
+            assert_eq!(bytes_c, disk_c);
+
+            let loaded_c = HnswIndex::from_bytes(&bytes_c).unwrap();
+            assert_eq!(loaded_c.len(), 50 - deleted_c.len());
+            assert_eq!(
+                loaded_c.exact_start_node,
+                orig_start - 2,
+                "exact_start_node must equal surviving front nodes without exact vectors"
+            );
+            for (i, (t, s, orig)) in pairs_c.iter().enumerate() {
+                if deleted_c.contains(&i) || i < orig_start {
+                    assert!(
+                        loaded_c.get_exact_vector_for_span(*t, *s).is_none(),
+                        "node {i} must not expose an exact vector after tombstone compaction"
+                    );
+                } else {
+                    let got = loaded_c
+                        .get_exact_vector_for_span(*t, *s)
+                        .expect("surviving exact node must retain exact vector");
+                    let got_bits: Vec<u32> = got.iter().map(|f| f.to_bits()).collect();
+                    let orig_bits: Vec<u32> = orig.iter().map(|f| f.to_bits()).collect();
+                    assert_eq!(got_bits, orig_bits, "bit-exact match for Case C node {i}");
+                }
+            }
+        }
+
+        // Case D: Legacy-like index with NO exact vectors + a tombstone must stay without exact vectors.
+        {
+            let mut idx_d = HnswIndex::new(dim, DistanceMetric::Cosine);
+            let mut pairs_d = Vec::with_capacity(50);
+            for i in 0..50usize {
+                let t = TraceId([(i as u8).wrapping_add(180); 16]);
+                let s = SpanId([(i as u8).wrapping_add(230); 8]);
+                let v = make_vec(i + 200);
+                idx_d.insert(t, s, &v);
+                pairs_d.push((t, s, v));
+            }
+            idx_d.exact_start_node = 50;
+            idx_d.exact_vectors.clear();
+            assert!(idx_d.remove(pairs_d[3].0, pairs_d[3].1));
+
+            let bytes_d = idx_d
+                .to_bytes_with_limits(v3_limit, graph_frame_limit, exact_frame_limit)
+                .unwrap();
+            assert_eq!(&bytes_d[..4], THNSW_V4_MAGIC);
+            let loaded_d = HnswIndex::from_bytes(&bytes_d).unwrap();
+            assert_eq!(loaded_d.len(), 49);
+            assert!(loaded_d.exact_vectors.is_empty());
+            assert_eq!(loaded_d.exact_start_node, 49);
+            for (t, s, _) in &pairs_d {
+                assert!(loaded_d.get_exact_vector_for_span(*t, *s).is_none());
+            }
+        }
 
         let seal_crc = |payload_without_crc: &[u8]| -> Vec<u8> {
             let mut out = payload_without_crc.to_vec();

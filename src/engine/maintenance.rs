@@ -515,6 +515,7 @@ impl TrajectDb {
                     ivf_delta_dirty: false,
                     dirty: true,
                     has_unpersisted_erasure: false,
+                    suppress_secondary_index_persist: false,
                 },
             );
             db.data_generation.fetch_add(1, Ordering::Release);

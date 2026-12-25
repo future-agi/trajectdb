@@ -104,7 +104,7 @@ Vector databases typically force a lossy tradeoff (PQ / SQ8 / binary quantizatio
 
 ### `.thnsw` v3/v4 (`THN3` / `THN4`) Exact Lossless Vector Persistence
 
-TrajectDB's `HnswIndex` (`src/storage/vector.rs`) stores full-precision `f32` vectors losslessly alongside 1-bit RaBitQ + SQ8 search codes and persists them in **`.thnsw` v3 (`THN3`)** up to 256 MiB raw graph size (via an optional **`TV01` exact-vector trailer** with outer CRC32C + inner `TV01` CRC32C) and switches automatically to framed **`.thnsw` v4 (`THN4`)** above 256 MiB raw:
+TrajectDB's `HnswIndex` (`src/storage/vector.rs`) stores full-precision `f32` vectors losslessly alongside 1-bit RaBitQ + SQ8 search codes and persists them in **`.thnsw` v3 (`THN3`)** up to 256 MiB raw graph size — keeping the optional **`TV01` exact-vector trailer** (outer CRC32C + inner `TV01` CRC32C) up to 64 million `f32` values (`MAX_TENSOR_ELEMS = 64 * 1024 * 1024`, ~43,690 vectors at 1536 dims) and dropping exact vectors above 64 million numbers — and switches automatically to framed **`.thnsw` v4 (`THN4`)** above 256 MiB raw:
 
 - **Bounded Framed `THN4` Above 256 MiB:** Splits the HNSW graph into whole-node LZ4 frames of at most 64 MiB raw each and stores full-precision vectors in whole-vector raw `TV01` frames of at most 16 Mi `f32` elements each, streamed with incremental CRC32C (`crc32c_append`) so large indexes save and reload cleanly without hitting the 256 MiB single-block LZ4 limit.
 - **100% Backwards-Compatible:** Legacy `THNS` v1/v2 and single-block `THN3` index files (including oversized legacy blocks up to 4 GiB raw) load cleanly; `THNS` files load with `exact_vectors` empty.

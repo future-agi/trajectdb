@@ -1511,6 +1511,130 @@ fn oversized_old_vector_file_opens() {
             "node 0 must be found on keyless read-only open, got {hits:?}"
         );
     }
+
+    // 3. Keyless writable open on an oversized legacy THN3 file: must rebuild and rewrite ONCE
+    //    as THN4 with bit-exact vectors, and must NOT rewrite on the next open!
+    {
+        use trajectdb::storage::vector::HnswIndex;
+
+        let kw_dir = tmp.path().join("keyless_writable_thn3");
+        let dim = 65_536usize;
+        let n = 4_100usize;
+        let t_exact = TraceId::new_random();
+        let s_exact = SpanId::new_random();
+        let mut v_exact = vec![0.0f32; dim];
+        v_exact[0] = -0.0f32;
+        v_exact[1] = 0.6f32;
+        v_exact[2] = 0.8f32;
+
+        {
+            let mut cfg = DbConfig::new(&kw_dir);
+            cfg.async_secondary_indexing = false;
+            cfg.auto_cost_estimation = false;
+            cfg.auto_sketch_embeddings = false;
+            cfg.disable_inmem_secondary_indexes = true;
+            cfg.span_memtable_flush_rows = 5_000;
+            cfg.span_memtable_flush_bytes = 2 * 1024 * 1024 * 1024;
+            let db = TrajectDb::open(cfg).expect("create keyless writable seed store");
+            let mut batch = Vec::with_capacity(500);
+            for i in 0..n {
+                let (tid, sid, emb) = if i == 0 {
+                    (t_exact, s_exact, v_exact.clone())
+                } else {
+                    let mut v = vec![0.0f32; dim];
+                    v[3] = 1.0f32;
+                    (TraceId::new_random(), SpanId::new_random(), v)
+                };
+                batch.push(Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: "oversized_65536".into(),
+                    kind: SpanKind::Llm,
+                    status: SpanStatus::Ok,
+                    start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000,
+                    end_ns: 1_700_000_000_000_000_500 + (i as u64) * 1_000,
+                    embedding: Some(emb),
+                    ..Span::default()
+                });
+                if batch.len() == 500 || i + 1 == n {
+                    db.ingest_spans(std::mem::take(&mut batch)).unwrap();
+                }
+            }
+            db.flush().unwrap();
+        }
+
+        let part_path = kw_dir.join("indexes").join("vectors_d65536.thnsw");
+        fs::create_dir_all(kw_dir.join("indexes")).unwrap();
+        fs::write(&part_path, &thn3_bytes).unwrap();
+        assert_eq!(&fs::read(&part_path).unwrap()[..4], b"THN3");
+
+        // First keyless writable open: rewrites once as THN4 with exact vectors persisted!
+        {
+            let mut cfg = DbConfig::new(&kw_dir);
+            cfg.async_secondary_indexing = false;
+            cfg.auto_cost_estimation = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg)
+                .expect("keyless writable open on oversized THN3 must succeed");
+            let hits = db.search_vector_raw(&v_exact, 5).expect("search rebuilt THN4");
+            assert!(
+                hits.iter().any(|h| h.trace_id == t_exact && h.span_id == s_exact),
+                "rebuilt THN4 must find exact span, got {hits:?}"
+            );
+        }
+
+        let after_first = fs::read(&part_path).expect("read rewritten vectors_d65536.thnsw");
+        assert_eq!(
+            &after_first[..4],
+            b"THN4",
+            "keyless writable open must rewrite oversized legacy THN3 as THN4"
+        );
+        let decoded = HnswIndex::from_bytes(&after_first).expect("decode rewritten THN4");
+        assert_eq!(decoded.len(), n);
+        let got_exact = decoded
+            .get_exact_vector_for_span(t_exact, s_exact)
+            .expect("rewritten THN4 must include exact vectors");
+        assert_eq!(got_exact[0].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(got_exact[1].to_bits(), 0.6f32.to_bits());
+        assert_eq!(got_exact[2].to_bits(), 0.8f32.to_bits());
+        drop(decoded);
+        drop(after_first);
+
+        let meta_before = fs::metadata(&part_path).unwrap();
+        let mtime_before = meta_before.modified().unwrap();
+        #[cfg(unix)]
+        let ino_before = std::os::unix::fs::MetadataExt::ino(&meta_before);
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Second keyless writable open: must NOT rewrite `vectors_d65536.thnsw` again!
+        {
+            let mut cfg = DbConfig::new(&kw_dir);
+            cfg.async_secondary_indexing = false;
+            cfg.auto_cost_estimation = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg)
+                .expect("second keyless writable open on THN4 must succeed");
+            let hits = db.search_vector_raw(&v_exact, 5).expect("search reloaded THN4");
+            assert!(
+                hits.iter().any(|h| h.trace_id == t_exact && h.span_id == s_exact),
+                "reloaded THN4 must still find exact span, got {hits:?}"
+            );
+        }
+
+        let meta_after = fs::metadata(&part_path).unwrap();
+        assert_eq!(
+            meta_after.modified().unwrap(),
+            mtime_before,
+            "second keyless writable open must NOT rewrite THN4 file (mtime changed)"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::ino(&meta_after),
+            ino_before,
+            "second keyless writable open must NOT replace THN4 file (inode changed)"
+        );
+    }
 }
 
 #[test]

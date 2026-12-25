@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
 use sha2::{Sha256, Sha512};
@@ -644,20 +644,21 @@ pub fn encrypt_aead_with_suite(
             full_aad.extend_from_slice(&nonce_bytes);
             full_aad.extend_from_slice(aad);
 
-            let ct_and_tag = cipher
-                .encrypt(
-                    Nonce::from_slice(&nonce_bytes),
-                    Payload {
-                        msg: plaintext,
-                        aad: &full_aad,
-                    },
-                )
-                .map_err(|_| DbError::Corruption("TAE3 AES-256-GCM encryption failed".into()))?;
-
-            let mut out = Vec::with_capacity(header_len + ct_and_tag.len());
+            let mut out = Vec::with_capacity(header_len + plaintext.len() + 16);
             out.extend_from_slice(&prefix);
             out.extend_from_slice(&nonce_bytes);
-            out.extend_from_slice(&ct_and_tag);
+            out.extend_from_slice(plaintext);
+            let tag = cipher
+                .encrypt_in_place_detached(
+                    Nonce::from_slice(&nonce_bytes),
+                    &full_aad,
+                    &mut out[header_len..],
+                )
+                .map_err(|_| {
+                    zeroize_bytes(&mut out);
+                    DbError::Corruption("TAE3 AES-256-GCM encryption failed".into())
+                })?;
+            out.extend_from_slice(&tag);
             Ok(out)
         }
         CipherSuite::XChaCha20Poly1305 => {
@@ -1418,21 +1419,18 @@ pub fn encrypt_aead_with_kid(
     full_aad.extend_from_slice(&kid.to_le_bytes());
     full_aad.extend_from_slice(aad);
 
-    let ct_and_tag = cipher
-        .encrypt(
-            nonce,
-            Payload {
-                msg: plaintext,
-                aad: &full_aad,
-            },
-        )
-        .map_err(|_| DbError::Corruption("AES-256-GCM encryption failed".into()))?;
-
-    let mut out = Vec::with_capacity(TAE2_HEADER_LEN + ct_and_tag.len());
+    let mut out = Vec::with_capacity(TAE2_HEADER_LEN + plaintext.len() + 16);
     out.extend_from_slice(AEAD_MAGIC_V2);
     out.extend_from_slice(&kid.to_le_bytes());
     out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&ct_and_tag);
+    out.extend_from_slice(plaintext);
+    let tag = cipher
+        .encrypt_in_place_detached(nonce, &full_aad, &mut out[TAE2_HEADER_LEN..])
+        .map_err(|_| {
+            zeroize_bytes(&mut out);
+            DbError::Corruption("AES-256-GCM encryption failed".into())
+        })?;
+    out.extend_from_slice(&tag);
     Ok(out)
 }
 
@@ -2376,6 +2374,106 @@ impl KeyRing {
         res
     }
 
+    /// Write the AEAD envelope header first, serialize plaintext directly after it, and encrypt
+    /// in-place in the same buffer for the default `TAE2` AES-256-GCM suite (eliminating extra
+    /// full-payload copies for large secondary indexes). Falls back cleanly for `TAE3` suites.
+    pub fn encrypt_with_writer<F>(&self, aad: &[u8], write_plaintext: F) -> Result<Vec<u8>>
+    where
+        F: FnOnce(&mut Vec<u8>) -> Result<()>,
+    {
+        let (kid, suite, mut key, cached_kp) = {
+            let g = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let k = *g
+                .keys
+                .get(&g.active_kid)
+                .ok_or_else(|| DbError::Corruption("active KMS key missing or locked".into()))?;
+            let cached = if g.cipher_suite == CipherSuite::PqHybridMlKem768XChaCha20 {
+                g.pq_cache.get(&g.active_kid).cloned()
+            } else {
+                None
+            };
+            (g.active_kid, g.cipher_suite, k, cached)
+        };
+        let res = if suite == CipherSuite::Aes256Gcm {
+            let nonce_bytes = match csprng_96bit_nonce() {
+                Ok(n) => n,
+                Err(e) => {
+                    zeroize_bytes(&mut key);
+                    return Err(e);
+                }
+            };
+            let mut dek = hkdf_derive_256(&key, &nonce_bytes, b"trajectdb-tae2-aes256gcm");
+            let cipher_res = Aes256Gcm::new_from_slice(&dek);
+            zeroize_bytes(&mut dek);
+            let cipher = match cipher_res {
+                Ok(c) => c,
+                Err(e) => {
+                    zeroize_bytes(&mut key);
+                    return Err(DbError::Corruption(format!("AES-256-GCM init failed: {e}")));
+                }
+            };
+            let mut full_aad = Vec::with_capacity(8 + aad.len());
+            full_aad.extend_from_slice(AEAD_MAGIC_V2);
+            full_aad.extend_from_slice(&kid.to_le_bytes());
+            full_aad.extend_from_slice(aad);
+
+            let mut buf = Vec::with_capacity(TAE2_HEADER_LEN);
+            buf.extend_from_slice(AEAD_MAGIC_V2);
+            buf.extend_from_slice(&kid.to_le_bytes());
+            buf.extend_from_slice(&nonce_bytes);
+            if let Err(e) = write_plaintext(&mut buf) {
+                zeroize_bytes(&mut buf);
+                zeroize_bytes(&mut key);
+                return Err(e);
+            }
+            let nonce = Nonce::from_slice(&nonce_bytes);
+            let tag = match cipher.encrypt_in_place_detached(
+                nonce,
+                &full_aad,
+                &mut buf[TAE2_HEADER_LEN..],
+            ) {
+                Ok(t) => t,
+                Err(_) => {
+                    zeroize_bytes(&mut buf);
+                    zeroize_bytes(&mut key);
+                    return Err(DbError::Corruption("AES-256-GCM encryption failed".into()));
+                }
+            };
+            buf.extend_from_slice(&tag);
+            Ok(buf)
+        } else {
+            let mut plain = Vec::new();
+            if let Err(e) = write_plaintext(&mut plain) {
+                zeroize_bytes(&mut plain);
+                zeroize_bytes(&mut key);
+                return Err(e);
+            }
+            let r = if suite == CipherSuite::PqHybridMlKem768XChaCha20 {
+                let kp = match cached_kp {
+                    Some(kp) => kp,
+                    None => match self.get_or_cache_master_pq_keypair(kid, &key) {
+                        Ok(kp) => kp,
+                        Err(e) => {
+                            zeroize_bytes(&mut plain);
+                            zeroize_bytes(&mut key);
+                            return Err(e);
+                        }
+                    },
+                };
+                encrypt_aead_pq_hybrid_with_keypair(kid, &kp, aad, &plain)
+            } else {
+                encrypt_aead_with_suite(kid, suite, &key, aad, &plain)
+            };
+            zeroize_bytes(&mut plain);
+            r
+        };
+        zeroize_bytes(&mut key);
+        res
+    }
+
     /// Wrap an optional static 32-byte key into a `KeyRing` with `kid = 1`.
     pub fn from_optional_key(key: Option<[u8; 32]>) -> Option<Self> {
         key.map(|k| Self::new(1, k))
@@ -2522,6 +2620,69 @@ impl KeyRing {
             decrypt_aead(&key, aad, sealed)
         };
         zeroize_bytes(&mut key);
+        res
+    }
+
+    /// Decrypt an owned AEAD envelope, decrypting `TAE2` in-place to avoid holding both
+    /// ciphertext and plaintext simultaneously and freeing `sealed` immediately for all other suites.
+    pub fn decrypt_owned(&self, aad: &[u8], mut sealed: Vec<u8>) -> Result<Vec<u8>> {
+        if sealed.len() >= TAE2_MIN_LEN && &sealed[0..4] == AEAD_MAGIC_V2 {
+            let kid = u32::from_le_bytes(sealed[4..8].try_into().unwrap());
+            if kid == 0 {
+                zeroize_bytes(&mut sealed);
+                return Err(DbError::Corruption(
+                    "TAE2 envelope requires kid >= 1 (kid 0 is reserved for legacy TAE1)".into(),
+                ));
+            }
+            let mut key = {
+                let g = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                *g.keys.get(&kid).ok_or_else(|| {
+                    DbError::Corruption(format!("KMS key_id {kid} not found in KeyRing (or locked)"))
+                })?
+            };
+            let nonce_bytes: [u8; 12] = sealed[8..20].try_into().unwrap();
+            let mut dek = hkdf_derive_256(&key, &nonce_bytes, b"trajectdb-tae2-aes256gcm");
+            zeroize_bytes(&mut key);
+            let cipher_res = Aes256Gcm::new_from_slice(&dek);
+            zeroize_bytes(&mut dek);
+            let cipher = cipher_res
+                .map_err(|e| DbError::Corruption(format!("AES-256-GCM init failed: {e}")))?;
+
+            let mut full_aad = Vec::with_capacity(8 + aad.len());
+            full_aad.extend_from_slice(AEAD_MAGIC_V2);
+            full_aad.extend_from_slice(&kid.to_le_bytes());
+            full_aad.extend_from_slice(aad);
+
+            let ct_end = sealed.len() - 16;
+            let tag_bytes: [u8; 16] = sealed[ct_end..].try_into().unwrap();
+            let tag = aes_gcm::Tag::from_slice(&tag_bytes);
+            if cipher
+                .decrypt_in_place_detached(
+                    Nonce::from_slice(&nonce_bytes),
+                    &full_aad,
+                    &mut sealed[TAE2_HEADER_LEN..ct_end],
+                    tag,
+                )
+                .is_err()
+            {
+                zeroize_bytes(&mut sealed);
+                return Err(DbError::Corruption(
+                    "AES-256-GCM authentication tag mismatch (tampering, wrong AAD, or wrong key)"
+                        .into(),
+                ));
+            }
+            let plain_len = ct_end - TAE2_HEADER_LEN;
+            sealed.copy_within(TAE2_HEADER_LEN..ct_end, 0);
+            let total_len = sealed.len();
+            zeroize_bytes(&mut sealed[plain_len..total_len]);
+            sealed.truncate(plain_len);
+            return Ok(sealed);
+        }
+        let res = self.decrypt(aad, &sealed);
+        drop(sealed);
         res
     }
 
@@ -2807,5 +2968,42 @@ mod tests {
             kr.unwrap_dek(&wrapped, b"file:seg_000001.tseg").unwrap(),
             file_dek
         );
+    }
+
+    #[test]
+    fn test_keyring_encrypt_with_writer_and_decrypt_owned() {
+        let key = generate_random_key().unwrap();
+        let kr = KeyRing::new(1, key);
+        let payload = b"in-place THN4 vector payload with exact bytes";
+        let aad = b"trajectdb:idx:hnsw";
+
+        let sealed = kr
+            .encrypt_with_writer(aad, |buf| {
+                buf.extend_from_slice(payload);
+                Ok(())
+            })
+            .unwrap();
+        assert!(is_aead_envelope(&sealed));
+        assert_eq!(kr.decrypt(aad, &sealed).unwrap(), payload);
+        assert_eq!(kr.decrypt_owned(aad, sealed.clone()).unwrap(), payload);
+
+        let mut tampered = sealed.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0x01;
+        assert!(kr.decrypt_owned(aad, tampered).is_err());
+        assert!(kr.decrypt_owned(b"wrong-aad", sealed).is_err());
+
+        let sealed2 = kr.encrypt(aad, payload).unwrap();
+        assert_eq!(kr.decrypt_owned(aad, sealed2).unwrap(), payload);
+
+        let kr_xc = KeyRing::new(1, key).with_cipher_suite(CipherSuite::XChaCha20Poly1305);
+        let sealed_xc = kr_xc
+            .encrypt_with_writer(aad, |buf| {
+                buf.extend_from_slice(payload);
+                Ok(())
+            })
+            .unwrap();
+        assert!(is_aead_envelope(&sealed_xc));
+        assert_eq!(kr_xc.decrypt_owned(aad, sealed_xc).unwrap(), payload);
     }
 }

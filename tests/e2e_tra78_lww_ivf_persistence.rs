@@ -2731,16 +2731,6 @@ fn rebuild_keeps_old_embeddings_past_caps() {
                 ..Span::default()
             });
         }
-        emb_spans.push(Span {
-            trace_id: t_purge,
-            span_id: s_purge,
-            name: "sacrificial_purge_target".into(),
-            kind: SpanKind::Llm,
-            status: SpanStatus::Ok,
-            start_ns: 1_700_000_000_001_000_000,
-            end_ns: 1_700_000_000_001_001_000,
-            ..Span::default()
-        });
         db.ingest_spans(emb_spans).unwrap();
         db.flush().unwrap();
 
@@ -2768,6 +2758,19 @@ fn rebuild_keeps_old_embeddings_past_caps() {
                 db.flush().unwrap();
             }
         }
+        // Place the sacrificial purge target in the newest segment so WAL purge replay only touches
+        // the newest segment while the oldest segment (past caps) stays unreadable in Part C.
+        db.ingest_span(Span {
+            trace_id: t_purge,
+            span_id: s_purge,
+            name: "sacrificial_purge_target".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_002_000_000_000,
+            end_ns: 1_700_000_002_000_001_000,
+            ..Span::default()
+        })
+        .unwrap();
         db.flush().unwrap();
     }
 
@@ -2803,43 +2806,532 @@ fn rebuild_keeps_old_embeddings_past_caps() {
         assert_eq!(reloaded.len(), 100);
     }
 
-    // Part B: Repeat with an intact `vectors_d3.thnsw` and a purge replayed from a crash copy.
+    // Helper: parse the `.tseg` footer directory of the oldest segment and flip 1 byte inside its
+    // row-data section (`rg_0` or `rows`) so `open_footer_only` succeeds while `read_all_spans()`
+    // fails per-section CRC32C verification.
+    let corrupt_oldest_segment_rows = |dir: &std::path::Path| {
+        use trajectdb::codec::varint;
+        let mut segs: Vec<std::path::PathBuf> = fs::read_dir(dir.join("segments"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tseg"))
+            .collect();
+        segs.sort();
+        let oldest = segs.first().expect("must have oldest .tseg segment");
+        let mut data = fs::read(oldest).unwrap();
+        let footer_offset =
+            u64::from_le_bytes(data[data.len() - 20..data.len() - 12].try_into().unwrap()) as usize;
+        let footer_len =
+            u32::from_le_bytes(data[data.len() - 12..data.len() - 8].try_into().unwrap()) as usize;
+        let fslice = &data[footer_offset..footer_offset + footer_len];
+        let mut pos = 0usize;
+        let count = varint::decode_u64(fslice, &mut pos).unwrap() as usize;
+        let mut target: Option<(usize, usize)> = None;
+        for _ in 0..count {
+            let nlen = varint::decode_u64(fslice, &mut pos).unwrap() as usize;
+            let name = std::str::from_utf8(&fslice[pos..pos + nlen]).unwrap();
+            pos += nlen;
+            let off = u64::from_le_bytes(fslice[pos..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            let len = u32::from_le_bytes(fslice[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if name == "rg_0" || name == "rows" || name.starts_with("rg_") {
+                target = Some((off, len));
+                break;
+            }
+        }
+        let (off, len) = target.expect("oldest .tseg must have a row-data section");
+        data[off + len / 2] ^= 0xFF;
+        fs::write(oldest, &data).unwrap();
+        let opened = trajectdb::storage::columnar_seg::ColumnarSegment::open_footer_only(oldest)
+            .expect("segment metadata/footer must still open");
+        assert!(
+            opened.read_all_spans().is_err(),
+            "corrupted oldest segment row payload must fail read_all_spans()"
+        );
+    };
+
+    // Part B: Unreadable oldest segment past caps during a corrupt-vector rebuild -> store opens cleanly!
     {
-        let crash_dir = tmp.0.join("crash_purge_replay");
+        let bad_seg_rebuild_dir = tmp.0.join("unreadable_oldest_rebuild");
+        copy_dir_recursive_for_hnsw_test(&base_dir, &bad_seg_rebuild_dir);
+        corrupt_oldest_segment_rows(&bad_seg_rebuild_dir);
+        fs::write(
+            bad_seg_rebuild_dir.join("indexes").join("vectors_d3.thnsw"),
+            b"THN3corrupt_lz4_body_here",
+        )
+        .unwrap();
+
+        let mut cfg = DbConfig::new(&bad_seg_rebuild_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        let db = TrajectDb::open(cfg)
+            .expect("store must still open when oldest segment past caps is unreadable during rebuild");
+        let cnt = db
+            .query("SELECT COUNT(*) FROM spans WHERE name = 'text_llm'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64();
+        assert_eq!(cnt, Some(260_000));
+    }
+
+    // Part C: Unreadable oldest segment past caps with an intact `.thnsw` and a replayed purge ->
+    // stops at caps without reading oldest segment, opens cleanly, and applies purge!
+    {
+        let crash_dir = tmp.0.join("unreadable_oldest_purge_replay");
         copy_dir_recursive_for_hnsw_test(&base_dir, &crash_dir);
         {
             let mut cfg = DbConfig::new(&crash_dir);
             cfg.async_secondary_indexing = false;
             cfg.auto_cost_estimation = false;
             let db = TrajectDb::open(cfg).unwrap();
-            // Purge sacrificial trace without calling flush() -> WAL holds PurgeTrace at lsn > flushed_lsn.
             db.purge_trace(&t_purge).unwrap();
             // Simulate crash before index rewrite by dropping without flush().
         }
-        // Confirm `vectors_d3.thnsw` is still intact on disk before the crash-recovery open.
-        assert_eq!(
-            HnswIndex::load(crash_dir.join("indexes").join("vectors_d3.thnsw"))
-                .unwrap()
-                .len(),
-            100,
-            "vectors_d3.thnsw must be intact prior to purge-replay open"
-        );
+        corrupt_oldest_segment_rows(&crash_dir);
 
         let mut cfg = DbConfig::new(&crash_dir);
         cfg.async_secondary_indexing = false;
         cfg.auto_cost_estimation = false;
-        let db = TrajectDb::open(cfg).expect("purge-replay open must succeed");
-        let hits = db.search_vector_raw(&[1.0f32, 0.0, 0.0], 5).unwrap();
+        let db = TrajectDb::open(cfg)
+            .expect("purge-replay open must stop at caps and open even when oldest segment is unreadable");
+        assert!(db.get_trace_spans(&t_purge).unwrap().is_empty());
+    }
+
+    // Part D: Decoded oversized legacy THN3 file when rebuild skips an unreadable segment past caps ->
+    // keeps the decoded oversized graph instead of discarding it for the partial rebuild!
+    {
+        use trajectdb::codec::{lz4, varint};
+        use trajectdb::crypto::crc32c::crc32c;
+
+        let fallback_dir = tmp.0.join("oversized_v3_fallback_on_skip");
+        copy_dir_recursive_for_hnsw_test(&base_dir, &fallback_dir);
+        corrupt_oldest_segment_rows(&fallback_dir);
+
+        let t_v3 = TraceId::new_random();
+        let s_v3 = SpanId::new_random();
+        let dim = 65_536usize;
+        let n = 4_100usize;
+        let mut raw = Vec::with_capacity(n * (dim + 36));
+        varint::encode_u64(dim as u64, &mut raw);
+        raw.push(0u8);
+        varint::encode_u64(0, &mut raw);
+        raw.push(1u8);
+        varint::encode_u64(0, &mut raw);
+        varint::encode_u64(n as u64, &mut raw);
+        let mut codes0 = vec![0u8; dim];
+        codes0[..dim / 2].fill(255u8);
+        let codes_other = vec![128u8; dim];
+        for i in 0..n {
+            if i == 0 {
+                raw.extend_from_slice(&t_v3.0);
+                raw.extend_from_slice(&s_v3.0);
+                raw.extend_from_slice(&0.0f32.to_le_bytes());
+                raw.extend_from_slice(&(1.0f32 / 255.0).to_le_bytes());
+                raw.extend_from_slice(&codes0);
+            } else {
+                let mut tid = [0u8; 16];
+                tid[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let mut sid = [0u8; 8];
+                sid.copy_from_slice(&(i as u64).to_le_bytes());
+                raw.extend_from_slice(&tid);
+                raw.extend_from_slice(&sid);
+                raw.extend_from_slice(&0.0f32.to_le_bytes());
+                raw.extend_from_slice(&(1.0f32 / 255.0).to_le_bytes());
+                raw.extend_from_slice(&codes_other);
+            }
+            varint::encode_u64(1, &mut raw);
+            varint::encode_u64(0, &mut raw);
+        }
+        let comp = lz4::compress(&raw);
+        let mut thn3 = Vec::with_capacity(4 + 4 + comp.len() + 1 + 4);
+        thn3.extend_from_slice(b"THN3");
+        thn3.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        thn3.extend_from_slice(&comp);
+        thn3.push(0u8);
+        let crc = crc32c(&thn3);
+        thn3.extend_from_slice(&crc.to_le_bytes());
+        fs::write(
+            fallback_dir.join("indexes").join("vectors_d65536.thnsw"),
+            &thn3,
+        )
+        .unwrap();
+
+        let mut cfg = DbConfig::new(&fallback_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        let db = TrajectDb::open(cfg)
+            .expect("keyless open on oversized THN3 with unreadable old segment must succeed");
+        let mut q0 = vec![0.0f32; dim];
+        q0[..dim / 2].fill(1.0f32);
+        let hits = db.search_vector_raw(&q0, 5).unwrap();
         assert!(
-            hits.iter().any(|h| h.trace_id == t_oldest && h.span_id == s_oldest),
-            "oldest 3-dim embedding must survive purge-replay rebuild past 260k text spans, got {hits:?}"
+            hits.iter().any(|h| h.trace_id == t_v3 && h.span_id == s_v3),
+            "decoded oversized THN3 graph must be kept when rebuild skips an unreadable segment, got {hits:?}"
         );
-        let purged_cnt = db
-            .query("SELECT COUNT(*) FROM spans WHERE name = 'sacrificial_purge_target'")
-            .unwrap()
-            .rows[0][0]
-            .as_i64();
-        assert_eq!(purged_cnt, Some(0), "replayed purge must remove sacrificial trace");
+    }
+}
+
+/// Rebuilding a corrupt `.thnsw` file past the 250k full-text / 25k auto-sketch caps must skip
+/// cold-remote segments without reading their data from the object store.
+#[test]
+fn rebuild_past_caps_skips_cold_remote_segment() {
+    use std::sync::Mutex;
+    use trajectdb::model::span::{ChatMessage, SpanKind, SpanStatus};
+    use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    struct CountingColdStore {
+        inner: InMemoryObjectStore,
+        cold_tseg_reads: Mutex<Vec<String>>,
+    }
+
+    impl ObjectStore for CountingColdStore {
+        fn put(&self, key: &str, data: &[u8]) -> trajectdb::error::Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> trajectdb::error::Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> trajectdb::error::Result<Vec<u8>> {
+            if key.starts_with("cold/") && key.ends_with(".tseg") {
+                self.cold_tseg_reads.lock().unwrap().push(format!("get:{key}"));
+            }
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> trajectdb::error::Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> trajectdb::error::Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_bounded(&self, key: &str, max_bytes: u64) -> trajectdb::error::Result<Vec<u8>> {
+            if key.starts_with("cold/") && key.ends_with(".tseg") {
+                self.cold_tseg_reads
+                    .lock()
+                    .unwrap()
+                    .push(format!("get_bounded:{key}:{max_bytes}"));
+            }
+            self.inner.get_bounded(key, max_bytes)
+        }
+        fn get_range(
+            &self,
+            key: &str,
+            start: u64,
+            end_inclusive: u64,
+        ) -> trajectdb::error::Result<Vec<u8>> {
+            if key.starts_with("cold/") && key.ends_with(".tseg") {
+                self.cold_tseg_reads
+                    .lock()
+                    .unwrap()
+                    .push(format!("get_range:{key}:{start}..={end_inclusive}"));
+            }
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> trajectdb::error::Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> trajectdb::error::Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> trajectdb::error::Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let tmp = TempDirGuard::new("rebuild_past_caps_skips_cold");
+    let data_dir = tmp.0.join("db");
+    let store = Arc::new(CountingColdStore {
+        inner: InMemoryObjectStore::new(),
+        cold_tseg_reads: Mutex::new(Vec::new()),
+    });
+    let obj: Arc<dyn ObjectStore> = store.clone();
+    let old_base_ns: u64 = 1_700_000_000_000_000_000;
+
+    {
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = true;
+        cfg.span_memtable_flush_rows = 100_000;
+        cfg.cold_store = Some(obj.clone());
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // Segment 1 (oldest): 50 spans with 3-dim embeddings, then tier it cold!
+        let mut emb_spans = Vec::with_capacity(50);
+        for i in 0..50usize {
+            emb_spans.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("cold_emb_{i}"),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: old_base_ns + (i as u64) * 1_000,
+                end_ns: old_base_ns + (i as u64) * 1_000 + 500,
+                embedding: Some(vec![1.0f32, (i as f32) * 0.01, 0.0]),
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(emb_spans).unwrap();
+        db.flush().unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "cold-oldest".into(),
+            warm_after_secs: Some(1),
+            cold_after_secs: Some(2),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            ..RetentionPolicy::default()
+        })
+        .unwrap();
+        let rep = db
+            .apply_retention(None, None, Some(old_base_ns + 60 * 1_000_000_000))
+            .unwrap();
+        assert_eq!(
+            rep.get("moved_cold").and_then(|v| v.as_i64()),
+            Some(1),
+            "oldest segment must move to cold object store: {rep:?}"
+        );
+
+        // Ingest 260,000 newer local LLM text spans (past 250k fulltext & 25k auto-sketch caps).
+        let batch_size = 10_000usize;
+        let total_text = 260_000usize;
+        for batch_start in (0..total_text).step_by(batch_size) {
+            let mut batch = Vec::with_capacity(batch_size);
+            for j in 0..batch_size {
+                let idx = batch_start + j;
+                batch.push(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: "hot_text_llm".into(),
+                    kind: SpanKind::Llm,
+                    status: SpanStatus::Ok,
+                    input_messages: vec![ChatMessage::new(
+                        "user",
+                        format!("hot prompt tok_{idx} topic_{}", idx % 89),
+                    )],
+                    start_ns: old_base_ns + 1_000_000_000_000 + (idx as u64) * 1_000,
+                    end_ns: old_base_ns + 1_000_000_000_000 + (idx as u64) * 1_000 + 500,
+                    ..Span::default()
+                });
+            }
+            db.ingest_spans(batch).unwrap();
+            if (batch_start + batch_size).is_multiple_of(50_000) {
+                db.flush().unwrap();
+            }
+        }
+        db.flush().unwrap();
+    }
+
+    // Measure cold `.tseg` reads during a normal open (metadata only).
+    store.cold_tseg_reads.lock().unwrap().clear();
+    {
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        cfg.cold_store = Some(obj.clone());
+        let _db = TrajectDb::open(cfg).expect("normal open with cold segment must succeed");
+    }
+    let normal_reads = store.cold_tseg_reads.lock().unwrap().clone();
+
+    // Corrupt `vectors_d3.thnsw` so open runs a vector-index rebuild past the caps.
+    fs::write(
+        data_dir.join("indexes").join("vectors_d3.thnsw"),
+        b"THN3corrupt_lz4_body_here",
+    )
+    .unwrap();
+    store.cold_tseg_reads.lock().unwrap().clear();
+    {
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        cfg.cold_store = Some(obj.clone());
+        let _db = TrajectDb::open(cfg)
+            .expect("rebuild past caps must succeed without downloading cold remote segments");
+    }
+    let rebuild_reads = store.cold_tseg_reads.lock().unwrap().clone();
+    assert_eq!(
+        rebuild_reads, normal_reads,
+        "vector rebuild past caps must perform zero extra reads of cold segment data
+         normal_reads={normal_reads:?}
+rebuild_reads={rebuild_reads:?}"
+    );
+}
+
+/// Opening with `disable_inmem_secondary_indexes = true` (as `trajectdb compact --tenant-partition`
+/// does) after an auto-flush + hard stop must preserve the saved vector graphs (both primary and
+/// partition dims) rather than overwriting them with an almost-empty graph; and when a saved vector
+/// file cannot be decoded, compaction must leave `.thnsw` files, stamps, and `watermark.lsn`
+/// untouched so the next normal open rebuilds cleanly.
+#[test]
+fn disabled_inmem_compaction_after_auto_flush_preserves_oldest_vectors() {
+    use trajectdb::model::span::{SpanKind, SpanStatus};
+
+    let tmp = TempDirGuard::new("disabled_inmem_compact_preserves_oldest");
+    let base_dir = tmp.0.join("base");
+    let t_old_primary = TraceId::new_random();
+    let s_old_primary = SpanId::new_random();
+    let t_old_part = TraceId::new_random();
+    let s_old_part = SpanId::new_random();
+    let mut emb_old_primary = vec![0.0f32; 128];
+    emb_old_primary[0] = 1.0f32;
+    let emb_old_part = vec![1.0f32, 0.0f32, 0.0f32];
+
+    // 1. Save initial vector indexes (primary 128d + partition 3d) via explicit flush().
+    {
+        let mut cfg = DbConfig::new(&base_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.ingest_spans(vec![
+            Span {
+                trace_id: t_old_primary,
+                span_id: s_old_primary,
+                name: "oldest_primary".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_000_001_000,
+                embedding: Some(emb_old_primary.clone()),
+                ..Span::default()
+            },
+            Span {
+                trace_id: t_old_part,
+                span_id: s_old_part,
+                name: "oldest_part".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_700_000_000_000_002_000,
+                end_ns: 1_700_000_000_000_003_000,
+                embedding: Some(emb_old_part.clone()),
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    // 2. Add newer spans triggering an AUTOMATIC flush only (`include_secondary_indexes = false`),
+    //    then simulate a hard stop (drop without explicit flush()).
+    {
+        let mut cfg = DbConfig::new(&base_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.span_memtable_flush_rows = 8;
+        let db = TrajectDb::open(cfg).unwrap();
+        let mut newer = Vec::with_capacity(16);
+        for i in 0..16usize {
+            let mut ep = vec![0.0f32; 128];
+            ep[(i % 120) + 1] = 1.0f32;
+            newer.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("auto_flushed_{i}"),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_700_000_001_000_000_000 + (i as u64) * 1_000,
+                end_ns: 1_700_000_001_000_000_500 + (i as u64) * 1_000,
+                embedding: Some(ep),
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(newer).unwrap();
+        // Hard stop: drop without explicit flush() -> watermark.lsn lags behind auto-flushed segments.
+    }
+
+    // Case A: Good saved indexes -> open with `disable_inmem_secondary_indexes = true`, run
+    // tenant-partitioned compaction, reopen normally, and search for the oldest vectors.
+    {
+        let good_dir = tmp.0.join("good_index_compact");
+        copy_dir_recursive_for_hnsw_test(&base_dir, &good_dir);
+        {
+            let mut cfg = DbConfig::new(&good_dir);
+            cfg.disable_inmem_secondary_indexes = true;
+            cfg.async_secondary_indexing = false;
+            cfg.auto_cost_estimation = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let _ = db.compact_tenant_partitioned(10_000).unwrap();
+        }
+        let mut cfg = DbConfig::new(&good_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let hits_p = db.search_vector_raw(&emb_old_primary, 5).unwrap();
+        assert!(
+            hits_p
+                .iter()
+                .any(|h| h.trace_id == t_old_primary && h.span_id == s_old_primary),
+            "oldest 128-dim primary vector must remain searchable after disabled-inmem compaction, got {hits_p:?}"
+        );
+        let hits_3 = db.search_vector_raw(&emb_old_part, 5).unwrap();
+        assert!(
+            hits_3
+                .iter()
+                .any(|h| h.trace_id == t_old_part && h.span_id == s_old_part),
+            "oldest 3-dim partition vector must remain searchable after disabled-inmem compaction, got {hits_3:?}"
+        );
+    }
+
+    // Case B: Undecodable saved `vectors.thnsw` -> open with `disable_inmem_secondary_indexes = true`,
+    // run compaction -> neither `vectors.thnsw`, `vectors_d3.thnsw`, stamps, nor `watermark.lsn`
+    // are overwritten; subsequent normal open rebuilds cleanly and finds the oldest vectors!
+    {
+        let broken_dir = tmp.0.join("broken_index_compact");
+        copy_dir_recursive_for_hnsw_test(&base_dir, &broken_dir);
+        let idx_dir = broken_dir.join("indexes");
+        let broken_bytes = b"THN3broken_payload_for_disabled_compact".to_vec();
+        fs::write(idx_dir.join("vectors.thnsw"), &broken_bytes).unwrap();
+        let wm_before = fs::read(idx_dir.join("watermark.lsn")).unwrap();
+        let d3_before = fs::read(idx_dir.join("vectors_d3.thnsw")).unwrap();
+
+        {
+            let mut cfg = DbConfig::new(&broken_dir);
+            cfg.disable_inmem_secondary_indexes = true;
+            cfg.async_secondary_indexing = false;
+            cfg.auto_cost_estimation = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let _ = db.compact_tenant_partitioned(10_000).unwrap();
+        }
+        assert_eq!(
+            fs::read(idx_dir.join("vectors.thnsw")).unwrap(),
+            broken_bytes,
+            "disabled-inmem fallback must not overwrite vectors.thnsw"
+        );
+        assert_eq!(
+            fs::read(idx_dir.join("vectors_d3.thnsw")).unwrap(),
+            d3_before,
+            "disabled-inmem fallback must not overwrite vectors_d3.thnsw"
+        );
+        assert_eq!(
+            fs::read(idx_dir.join("watermark.lsn")).unwrap(),
+            wm_before,
+            "disabled-inmem fallback must not advance watermark.lsn"
+        );
+
+        let mut cfg = DbConfig::new(&broken_dir);
+        cfg.async_secondary_indexing = false;
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let hits_p = db.search_vector_raw(&emb_old_primary, 5).unwrap();
+        assert!(
+            hits_p
+                .iter()
+                .any(|h| h.trace_id == t_old_primary && h.span_id == s_old_primary),
+            "normal reopen after disabled-inmem compaction must rebuild and find oldest primary vector, got {hits_p:?}"
+        );
+        let hits_3 = db.search_vector_raw(&emb_old_part, 5).unwrap();
+        assert!(
+            hits_3
+                .iter()
+                .any(|h| h.trace_id == t_old_part && h.span_id == s_old_part),
+            "normal reopen after disabled-inmem compaction must rebuild and find oldest partition vector, got {hits_3:?}"
+        );
     }
 }
 

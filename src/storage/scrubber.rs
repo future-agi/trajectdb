@@ -1283,7 +1283,7 @@ where
             format!("{label}: AEAD-encrypted index cannot be verified without KMS KeyRing")
         })?;
         let mut plain = kr
-            .decrypt(aad, &raw)
+            .decrypt_owned(aad, raw)
             .map_err(|e| format!("{label}: AEAD decrypt/auth failed: {e}"))?;
         let res = loader(&plain)
             .map(|_| ())
