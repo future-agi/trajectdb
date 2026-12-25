@@ -14300,7 +14300,7 @@ struct ShardQueryPayload {
     segments_pruned: i64,
     text_output: Option<String>,
     no_cache: bool,
-    vector_width_report: Option<(usize, Vec<usize>)>,
+    vector_width_report: Option<(usize, usize, Vec<usize>)>,
 }
 
 fn stmt_is_limit_zero(stmt: Option<&crate::query::ast::Statement>) -> bool {
@@ -14325,13 +14325,15 @@ fn check_distributed_vector_width_reports<'a>(
         return Ok(());
     }
     let mut query_dim: Option<usize> = None;
+    let mut total_matched: usize = 0;
     let mut observed_widths = std::collections::BTreeSet::<usize>::new();
     let mut any_unreported_with_rows = false;
     for p in payloads {
-        if let Some((qdim, ref widths)) = p.vector_width_report {
+        if let Some((qdim, matched, ref widths)) = p.vector_width_report {
             if query_dim.is_none() {
                 query_dim = Some(qdim);
             }
+            total_matched = total_matched.saturating_add(matched);
             for &w in widths {
                 observed_widths.insert(w);
             }
@@ -14341,6 +14343,7 @@ fn check_distributed_vector_width_reports<'a>(
     }
     if let Some(qdim) = query_dim
         && !observed_widths.is_empty()
+        && total_matched == 0
         && !any_unreported_with_rows
     {
         return Err((
@@ -29857,7 +29860,18 @@ fn format_expr_with_mode(
             Literal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
             Literal::Int(i) => i.to_string(),
             Literal::UInt(u) => u.to_string(),
-            Literal::Float(f) => format!("{f}"),
+            Literal::Float(f) => {
+                if f.is_finite() {
+                    let s = format!("{f}");
+                    if s.contains('.') || s.contains('e') || s.contains('E') {
+                        s
+                    } else {
+                        format!("{s}.0")
+                    }
+                } else {
+                    format!("{f}")
+                }
+            }
             Literal::Str(s) => sql_quote_string_literal_for_dialect(s, dialect),
         }),
         Expr::JsonExtract {

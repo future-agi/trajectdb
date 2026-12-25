@@ -68,8 +68,7 @@ pub use vector_topk::{
     parse_vector_width_report_header,
 };
 pub(crate) use vector_topk::{
-    check_or_report_vector_widths, current_width_report, format_vector_width_mismatch_msg,
-    vector_width_report_scope_active,
+    check_or_report_vector_widths, format_vector_width_mismatch_msg, take_width_report,
 };
 #[cfg(test)]
 pub(crate) use similarity::note_partial_skip_for_test as note_similar_to_partial_skip_for_test;
@@ -131312,6 +131311,16 @@ fn try_execute_cbo_hybrid_search(
                               bm25_out: &mut HashMap<(String, String), f64>|
      -> Result<(Vec<RowMap>, Option<JsonValue>)> {
         if allowed_map.is_empty() {
+            if let Some(ref qvec) = spec.query_vector
+                && !qvec.is_empty()
+            {
+                check_or_report_vector_widths(
+                    qvec.len(),
+                    0,
+                    &std::collections::BTreeSet::new(),
+                    qctx,
+                )?;
+            }
             return Ok((Vec::new(), None));
         }
         let allowed_ids_bytes = allowed_map.len().saturating_mul(64);

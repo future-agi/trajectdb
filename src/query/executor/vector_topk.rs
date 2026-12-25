@@ -17,30 +17,58 @@ pub const VECTOR_WIDTH_REPORT_HEADER: &str = "X-TrajectDB-Vector-Widths";
 /// Maximum number of distinct stored embedding widths listed in [`VECTOR_WIDTH_REPORT_HEADER`].
 pub const MAX_REPORTED_VECTOR_WIDTHS: usize = 64;
 
-/// Per-query record of unmatched vector query width observations on a single shard.
+/// Per-query record of vector width observations on a single shard.
 #[derive(Debug, Default, Clone)]
 pub struct VectorWidthReport {
-    /// Query vector dimension when a vector ranking query saw zero matching-width visible
-    /// embeddings on this shard (even if no visible row held an embedding at all).
+    /// Query vector dimension recorded by a vector ranking query on this shard.
     pub query_dim: Option<usize>,
+    /// Count of visible matching-width embeddings observed when no unmatched leg was seen
+    /// (ensures a shard whose matching-width vectors are all zero-norm still reports a match
+    /// even when it returns zero rows).
+    pub matched: usize,
     /// Up to [`MAX_REPORTED_VECTOR_WIDTHS`] distinct non-matching visible embedding widths.
     pub widths: BTreeSet<usize>,
+    /// True once any vector ranking leg saw zero matching-width embeddings on this shard.
+    pub has_unmatched: bool,
 }
 
 impl VectorWidthReport {
-    pub(crate) fn note_unmatched(&mut self, query_dim: usize, mismatched_dims: &BTreeSet<usize>) {
-        if self.query_dim.is_none() {
-            self.query_dim = Some(query_dim);
-        }
-        for &d in mismatched_dims {
-            if self.widths.len() >= MAX_REPORTED_VECTOR_WIDTHS {
-                break;
+    pub(crate) fn note(
+        &mut self,
+        query_dim: usize,
+        matched_rows: usize,
+        mismatched_dims: &BTreeSet<usize>,
+    ) {
+        if matched_rows == 0 {
+            if !self.has_unmatched {
+                self.has_unmatched = true;
+                self.query_dim = Some(query_dim);
+                self.matched = 0;
+            } else if self.query_dim.is_none() {
+                self.query_dim = Some(query_dim);
             }
-            self.widths.insert(d);
+            for &d in mismatched_dims {
+                if self.widths.len() >= MAX_REPORTED_VECTOR_WIDTHS {
+                    break;
+                }
+                self.widths.insert(d);
+            }
+        } else if !self.has_unmatched {
+            if self.query_dim.is_none() {
+                self.query_dim = Some(query_dim);
+            }
+            if self.query_dim == Some(query_dim) {
+                self.matched = self.matched.saturating_add(matched_rows);
+            }
         }
     }
 
-    /// Render `query=<dim>;widths=<d1,d2,...>` if an unmatched query was recorded.
+    /// True when at least one vector ranking check recorded a query dimension on this report.
+    pub fn has_query(&self) -> bool {
+        self.query_dim.is_some()
+    }
+
+    /// Render `query=<dim>;matched=<n>;widths=<d1,d2,...>` if a vector width check ran.
     pub fn format_header_value(&self) -> Option<String> {
         let qdim = self.query_dim?;
         let widths: Vec<String> = self
@@ -49,13 +77,18 @@ impl VectorWidthReport {
             .take(MAX_REPORTED_VECTOR_WIDTHS)
             .map(usize::to_string)
             .collect();
-        Some(format!("query={qdim};widths={}", widths.join(",")))
+        Some(format!(
+            "query={qdim};matched={};widths={}",
+            self.matched,
+            widths.join(",")
+        ))
     }
 }
 
-/// Parse `query=<dim>;widths=<d1,d2,...>` from [`VECTOR_WIDTH_REPORT_HEADER`].
-pub fn parse_vector_width_report_header(raw: &str) -> Option<(usize, Vec<usize>)> {
+/// Parse `query=<dim>[;matched=<n>];widths=<d1,d2,...>` from [`VECTOR_WIDTH_REPORT_HEADER`].
+pub fn parse_vector_width_report_header(raw: &str) -> Option<(usize, usize, Vec<usize>)> {
     let mut query_dim: Option<usize> = None;
+    let mut matched: usize = 0;
     let mut widths: Vec<usize> = Vec::new();
     let mut saw_widths = false;
     for part in raw.trim().split(';') {
@@ -66,6 +99,8 @@ pub fn parse_vector_width_report_header(raw: &str) -> Option<(usize, Vec<usize>)
                 return None;
             }
             query_dim = Some(parsed);
+        } else if let Some(m) = part.strip_prefix("matched=") {
+            matched = m.trim().parse::<usize>().ok()?;
         } else if let Some(w) = part.strip_prefix("widths=") {
             saw_widths = true;
             let trimmed = w.trim();
@@ -83,7 +118,7 @@ pub fn parse_vector_width_report_header(raw: &str) -> Option<(usize, Vec<usize>)
         }
     }
     if saw_widths {
-        query_dim.map(|q| (q, widths))
+        query_dim.map(|q| (q, matched, widths))
     } else {
         None
     }
@@ -134,14 +169,11 @@ impl Drop for WidthReportScope {
     }
 }
 
-/// `true` while a [`WidthReportScope`] is active on this thread.
-pub(crate) fn vector_width_report_scope_active() -> bool {
-    WIDTH_REPORT_SCOPE.with(|s| s.borrow().is_some())
-}
-
-/// Clone the innermost [`WidthReportScope`] report handle on this thread, if active.
-pub(crate) fn current_width_report() -> Option<Arc<Mutex<VectorWidthReport>>> {
-    WIDTH_REPORT_SCOPE.with(|s| s.borrow().as_ref().map(Arc::clone))
+/// Take the active thread-local [`VectorWidthReport`] handle out of TLS so only the
+/// outermost statement execution consumes it and nested statements (`EXECUTE`, view builds)
+/// never inherit it.
+pub(crate) fn take_width_report() -> Option<Arc<Mutex<VectorWidthReport>>> {
+    WIDTH_REPORT_SCOPE.with(|s| s.borrow_mut().take())
 }
 
 /// Format the standard vector query dimension mismatch error message.
@@ -167,16 +199,13 @@ pub(crate) fn check_or_report_vector_widths(
     mismatched_dims: &BTreeSet<usize>,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
-    if matched_rows > 0 {
-        return Ok(());
-    }
     if let Some(ref report_arc) = qctx.vector_width_report {
         if let Ok(mut report) = report_arc.lock() {
-            report.note_unmatched(query_dim, mismatched_dims);
+            report.note(query_dim, matched_rows, mismatched_dims);
         }
         return Ok(());
     }
-    if !mismatched_dims.is_empty() {
+    if matched_rows == 0 && !mismatched_dims.is_empty() {
         return Err(DbError::InvalidArgument(format_vector_width_mismatch_msg(
             query_dim,
             mismatched_dims,
@@ -1202,12 +1231,11 @@ impl Snapshot {
                 .as_deref()
                 .filter(|e| !e.is_empty())
                 .map(<[f32]>::len);
-            let width_mismatch = emb_len.is_some_and(|len| len != qvec.len());
             let dist = sp
                 .embedding
                 .as_deref()
                 .and_then(|e| exact_vector_distance(e, qvec, metric));
-            if parsed.is_none() && dist.is_none() && !nulls_first && !width_mismatch {
+            if parsed.is_none() && dist.is_none() && !nulls_first && emb_len.is_none() {
                 return Ok(None);
             }
             let bytes = if need_row || parsed.is_some() {
@@ -2286,6 +2314,93 @@ mod rrf_window_tests {
             Some("vector leg covered 20 of 40 rows"),
             "mixed-width RRF query must populate vector_leg_coverage, got {:?}",
             mixed_rrf.extra_json
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windowed_rrf_reports_unmatched_widths_under_scope_and_errors_without_scope() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_vtopk_win_rrf_report_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = crate::engine::DbConfig::new(&dir);
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        for i in 0..200usize {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("win_rrf_{i:03}");
+            sp.kind = crate::model::span::SpanKind::Llm;
+            sp.output_text = format!("windowed_rrf_needle doc_{i:03}");
+            sp.start_ns = 1_700_000_000_000_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            let mut emb = vec![0.0f32; 8];
+            emb[i % 8] = 1.0;
+            sp.embedding = Some(emb);
+            db.ingest_span(sp).unwrap();
+        }
+        db.flush().unwrap();
+
+        let sql = "SELECT name FROM spans ORDER BY RRF(BM25('windowed_rrf_needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0])) DESC LIMIT 5";
+        let crate::query::ast::Statement::Select(stmt) =
+            crate::query::parser::parse_query(sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        let spec = plan(&stmt).expect("RRF query must plan on vector_topk");
+
+        // 1. Without a width report attached: windowed RRF rejects with InvalidArgument naming 4 and 8.
+        let qctx_err = QueryExecutionContext::new(None, 32 * 1024, None);
+        let snap_err = {
+            let guard = db.inner.read().unwrap();
+            Snapshot::capture(&guard, &spec, &qctx_err).unwrap()
+        };
+        assert!(
+            full_legs_may_exceed_budget(snap_err.stored_rows(), &qctx_err),
+            "test must exercise the windowed RRF branch"
+        );
+        let mut eval_ctx = EvalContext::default();
+        let err = snap_err
+            .query(&stmt, &spec, &mut eval_ctx, &[], &[], &qctx_err, Instant::now())
+            .expect_err("windowed RRF without width report must fail with width mismatch");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("4") && msg.contains("8"),
+            "expected mismatch message naming 4 and 8, got: {msg}"
+        );
+        assert_eq!(qctx_err.exec_stats.rrf_window_answers(), 0);
+
+        // 2. With a width report attached: windowed RRF completes, returns lexical top-5 rows,
+        //    increments rrf_window_answers, and records query=4;matched=0;widths=8.
+        let report = Arc::new(Mutex::new(VectorWidthReport::default()));
+        let mut qctx_rep = QueryExecutionContext::new(None, 32 * 1024, None);
+        qctx_rep.vector_width_report = Some(Arc::clone(&report));
+        let snap_rep = {
+            let guard = db.inner.read().unwrap();
+            Snapshot::capture(&guard, &spec, &qctx_rep).unwrap()
+        };
+        assert!(full_legs_may_exceed_budget(snap_rep.stored_rows(), &qctx_rep));
+        let mut eval_ctx2 = EvalContext::default();
+        let res = snap_rep
+            .query(&stmt, &spec, &mut eval_ctx2, &[], &[], &qctx_rep, Instant::now())
+            .expect("windowed RRF with width report must return lexical rows");
+        assert_eq!(res.rows.len(), 5, "windowed RRF must return top-5 lexical rows");
+        assert_eq!(
+            qctx_rep.exec_stats.rrf_window_answers(),
+            1,
+            "expected windowed RRF branch (RrfWindows) to answer"
+        );
+        let hdr = report.lock().unwrap().format_header_value();
+        assert_eq!(
+            hdr.as_deref(),
+            Some("query=4;matched=0;widths=8"),
+            "windowed RRF must record unmatched width report"
         );
 
         drop(db);

@@ -34965,6 +34965,9 @@ impl TrajectDb {
                 // A replicated apply (a Multi-Raft entry, or a migration statement under
                 // `ReplicatedApplyGuard`) neither reads nor fills it: some SELECT semantics, such
                 // as span-named map subscripts on custom tables, differ there.
+                // Outermost `query_inner_full` consumes the thread-local width report scope once so
+                // nested statements (`EXECUTE`, view creation/refresh, `COPY TO`) never inherit it.
+                let taken_width_report = crate::query::executor::take_width_report();
                 let is_cacheable_select = use_query_cache
                     && eff_branch.is_none()
                     && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
@@ -34973,7 +34976,6 @@ impl TrajectDb {
                         >= crate::cluster::apply_level::APPLY_LEVEL_MAX
                     && !crate::cluster::apply_level::capture_apply_context().is_active()
                     && !crate::query::executor::similar_to_partial_scope_active()
-                    && !crate::query::executor::vector_width_report_scope_active()
                     && exclude_migrated_ring.is_none()
                     && cache_enabled
                     && start_quiescent
@@ -34994,7 +34996,12 @@ impl TrajectDb {
                         (false, crate::query::lexer::SqlDialect::Standard) => "std",
                     };
                     let level_tag = crate::cluster::apply_level::current_apply_level();
-                    Some(format!("{role_tag}\0{db_tag}\0{actor_tag}\0{dialect_tag}\0{level_tag}\0{trimmed}"))
+                    let width_report_tag = if taken_width_report.is_some() {
+                        "wr1"
+                    } else {
+                        "wr0"
+                    };
+                    Some(format!("{role_tag}\0{db_tag}\0{actor_tag}\0{dialect_tag}\0{level_tag}\0{width_report_tag}\0{trimmed}"))
                 } else {
                     None
                 };
@@ -35091,7 +35098,7 @@ impl TrajectDb {
                 if let Some(flag) = lww_scan_used {
                     qctx = qctx.with_lww_scan_used(flag);
                 }
-                let can_report_vector_widths = matches!(
+                let can_report_vector_widths = (matches!(
                     &stmt,
                     crate::query::ast::Statement::Select(_)
                         | crate::query::ast::Statement::SetOp { .. }
@@ -35103,9 +35110,11 @@ impl TrajectDb {
                             crate::query::ast::Statement::Select(_)
                                 | crate::query::ast::Statement::SetOp { .. }
                         )
-                );
+                )) && !in_replicated_apply()
+                    && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+                    && !crate::cluster::apply_level::in_scoped_apply_level();
                 if can_report_vector_widths
-                    && let Some(report) = crate::query::executor::current_width_report()
+                    && let Some(report) = taken_width_report
                 {
                     qctx.vector_width_report = Some(report);
                 }
@@ -35189,8 +35198,13 @@ impl TrajectDb {
                     )));
                 }
 
+                let skip_cache_for_width_report = qctx
+                    .vector_width_report
+                    .as_ref()
+                    .is_some_and(|r| r.lock().is_ok_and(|g| g.has_query()));
                 if let Ok(db) = self.inner.read() {
                     if let Some(ck) = cache_key
+                        && !skip_cache_for_width_report
                         && cache_cap > 0
                         && self.span_memtable.in_flight_inserts() == 0
                         && db.data_generation.load(Ordering::SeqCst) == gen_now
