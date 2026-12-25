@@ -7108,6 +7108,28 @@ fn direct_source_col_of_expr(
     }
 }
 
+const REPLICATED_POLICY_REFUSAL_MSG: &str =
+    "a row policy does not allow this statement to read one of its tables";
+
+/// Return `outside` outside a Multi-Raft entry or at apply levels 1 and 2; inside a Multi-Raft
+/// apply entry at [`LEVEL_SECOND_NAME_POLICIES`] or higher, return a deterministic
+/// `InvalidArgument` with a fixed message (without table/role names or `"permission denied"`) so
+/// every replica records the same refusal and advances without halting.
+fn policy_refusal(outside: DbError) -> DbError {
+    let in_entry = crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        || (crate::engine::in_replicated_apply()
+            && crate::cluster::apply_level::in_scoped_apply_level());
+    if in_entry
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES,
+        )
+    {
+        DbError::InvalidArgument(REPLICATED_POLICY_REFUSAL_MSG.to_string())
+    } else {
+        outside
+    }
+}
+
 /// Enforce source-table row-level security policies on a non-superuser reader of a snapshot
 /// materialized view, filtering materialized rows when every applicable policy column is directly
 /// projected from a single source table and failing closed otherwise.
@@ -7124,9 +7146,9 @@ fn enforce_snapshot_mv_rls(
     }
     let (mv_name, mv_query_sql, mv_columns) = mv_meta;
     let deny = |source_table: &str, col: &str| -> DbError {
-        DbError::PermissionDenied(format!(
+        policy_refusal(DbError::PermissionDenied(format!(
             "permission denied: materialized view '{mv_name}' reads '{source_table}' without exposing row-level security column '{col}'"
-        ))
+        )))
     };
     let fallback_policy = span_rls_policies.first().or_else(|| role_policies.first());
     let (parsed_stmt, _) = match parse_view_sql_with_dialect(mv_query_sql) {
@@ -7135,9 +7157,9 @@ fn enforce_snapshot_mv_rls(
             if let Some(pol) = fallback_policy {
                 return Err(deny(&pol.table_name, &pol.filter_column));
             }
-            return Err(DbError::PermissionDenied(format!(
+            return Err(policy_refusal(DbError::PermissionDenied(format!(
                 "permission denied: materialized view '{mv_name}' cannot be verified against row-level security policies"
-            )));
+            ))));
         }
     };
 
@@ -7157,9 +7179,9 @@ fn enforce_snapshot_mv_rls(
         if let Some(pol) = fallback_policy {
             return Err(deny(&pol.table_name, &pol.filter_column));
         }
-        return Err(DbError::PermissionDenied(format!(
+        return Err(policy_refusal(DbError::PermissionDenied(format!(
             "permission denied: materialized view '{mv_name}' cannot be verified against row-level security policies"
-        )));
+        ))));
     }
 
     let mut applicable: Vec<(String, &RlsPolicy)> = Vec::new();
@@ -31765,423 +31787,6 @@ pub(crate) fn refresh_runs_as_masked_owner(db: &TrajectDb, stmt: &Statement) -> 
 /// read the stored `media_tracks` storage statistics that this caller, or the owner of the view a
 /// `REFRESH MATERIALIZED VIEW` runs as, otherwise reads as NULL. Such statements are refused
 /// before they enter the log; committed entries apply unchanged.
-fn collect_second_name_ref(
-    t: &TableRef,
-    raw_name: Option<&str>,
-    ctes: &HashSet<String>,
-    out: &mut BTreeSet<String>,
-) {
-    match t {
-        TableRef::Subquery(sub) => collect_second_name_select_tables(sub, ctes, out),
-        // `dataset('x')` is allowed under spans RLS (matching `execute_select`), so do not treat
-        // it as a catalog `datasets` read.
-        TableRef::DatasetNamed { .. } => {}
-        TableRef::Datasets => {
-            out.insert("datasets".to_string());
-        }
-        TableRef::Generations => {
-            out.insert("generations".to_string());
-        }
-        TableRef::MaterializedView(name) => {
-            if (raw_name.is_none() && name == "__dual__")
-                || crate::query::namespace::references_cte(raw_name, ctes)
-            {
-                return;
-            }
-            let raw = raw_name.unwrap_or(name.as_str());
-            let bare = match raw.split_once('.') {
-                Some((db_part, obj)) if db_part.eq_ignore_ascii_case("default") => obj,
-                _ => raw,
-            };
-            let trimmed = bare.trim();
-            if !trimmed.is_empty() {
-                out.insert(trimmed.to_string());
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_second_name_expr_tables(
-    expr: &Expr,
-    ctes: &HashSet<String>,
-    out: &mut BTreeSet<String>,
-) {
-    match expr {
-        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
-            collect_second_name_expr_tables(expr, ctes, out);
-            collect_second_name_select_tables(subquery, ctes, out);
-        }
-        Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
-            collect_second_name_select_tables(subquery, ctes, out);
-        }
-        Expr::Function { args, .. } => {
-            for a in args {
-                collect_second_name_expr_tables(a, ctes, out);
-            }
-        }
-        Expr::Lambda { body, .. }
-        | Expr::CountDistinct(body)
-        | Expr::UnaryNeg(body)
-        | Expr::Not(body)
-        | Expr::Cast { expr: body, .. }
-        | Expr::InList { expr: body, .. }
-        | Expr::NotInList { expr: body, .. }
-        | Expr::IsNull { expr: body, .. } => {
-            collect_second_name_expr_tables(body, ctes, out);
-        }
-        Expr::Window {
-            args,
-            partition_by_exprs,
-            order_by,
-            ..
-        } => {
-            for a in args {
-                collect_second_name_expr_tables(a, ctes, out);
-            }
-            for p in partition_by_exprs {
-                collect_second_name_expr_tables(p, ctes, out);
-            }
-            for ob in order_by {
-                if let Some(ref e) = ob.expr {
-                    collect_second_name_expr_tables(e, ctes, out);
-                }
-            }
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_second_name_expr_tables(left, ctes, out);
-            collect_second_name_expr_tables(right, ctes, out);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_second_name_expr_tables(expr, ctes, out);
-            collect_second_name_expr_tables(low, ctes, out);
-            collect_second_name_expr_tables(high, ctes, out);
-        }
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                collect_second_name_expr_tables(op, ctes, out);
-            }
-            for (c, t) in branches {
-                collect_second_name_expr_tables(c, ctes, out);
-                collect_second_name_expr_tables(t, ctes, out);
-            }
-            if let Some(e) = else_expr {
-                collect_second_name_expr_tables(e, ctes, out);
-            }
-        }
-        Expr::Literal(_)
-        | Expr::Ordinal(_)
-        | Expr::Column(_)
-        | Expr::JsonExtract { .. }
-        | Expr::Matches(_)
-        | Expr::SimilarTo { .. }
-        | Expr::Trajectory(_)
-        | Expr::QualifiedTrajectory(_) => {}
-    }
-}
-
-fn collect_second_name_select_tables(
-    sel: &SelectStmt,
-    outer_ctes: &HashSet<String>,
-    out: &mut BTreeSet<String>,
-) {
-    let mut ctes = outer_ctes.clone();
-    for cte in &sel.ctes {
-        collect_second_name_select_tables(&cte.query, &ctes, out);
-        ctes.insert(cte.name.to_ascii_lowercase());
-    }
-    collect_second_name_ref(&sel.from, sel.from_raw_name.as_deref(), &ctes, out);
-    for jc in &sel.joins {
-        collect_second_name_ref(&jc.table, jc.table_raw_name.as_deref(), &ctes, out);
-        if let Some(ref on) = jc.on {
-            collect_second_name_expr_tables(on, &ctes, out);
-        }
-    }
-    for aj in &sel.array_joins {
-        collect_second_name_expr_tables(&aj.expr, &ctes, out);
-    }
-    for item in &sel.projections {
-        if let SelectItem::Expr { expr, .. } = item {
-            collect_second_name_expr_tables(expr, &ctes, out);
-        }
-    }
-    if let Some(ref w) = sel.where_clause {
-        collect_second_name_expr_tables(w, &ctes, out);
-    }
-    for ge in &sel.group_by_exprs {
-        collect_second_name_expr_tables(ge, &ctes, out);
-    }
-    if let Some(ref h) = sel.having {
-        collect_second_name_expr_tables(h, &ctes, out);
-    }
-    for ob in &sel.order_by {
-        if let Some(ref e) = ob.expr {
-            collect_second_name_expr_tables(e, &ctes, out);
-        }
-    }
-    if let Some((_, ref lb_exprs)) = sel.limit_by {
-        for e in lb_exprs {
-            collect_second_name_expr_tables(e, &ctes, out);
-        }
-    }
-    for (_, sub_sel) in &sel.set_ops {
-        collect_second_name_select_tables(sub_sel, &ctes, out);
-    }
-}
-
-fn collect_second_name_view_sql_tables(query_sql: &str, out: &mut BTreeSet<String>) {
-    if let Ok((parsed, _)) = parse_view_sql_with_dialect(query_sql) {
-        collect_second_name_stmt_tables(&parsed, out);
-    }
-}
-
-fn collect_second_name_stmt_tables(stmt: &Statement, out: &mut BTreeSet<String>) {
-    let no_ctes = HashSet::new();
-    match stmt {
-        Statement::Select(sel) => collect_second_name_select_tables(sel, &no_ctes, out),
-        Statement::SetOp {
-            left,
-            right,
-            order_by,
-            ..
-        } => {
-            collect_second_name_stmt_tables(left, out);
-            collect_second_name_stmt_tables(right, out);
-            for ob in order_by {
-                if let Some(ref e) = ob.expr {
-                    collect_second_name_expr_tables(e, &no_ctes, out);
-                }
-            }
-        }
-        Statement::Explain(inner)
-        | Statement::ExplainAnalyze(inner)
-        | Statement::ExplainEstimate(inner) => collect_second_name_stmt_tables(inner, out),
-        Statement::DeleteFrom { where_clause, .. }
-        | Statement::PromoteDataset { where_clause, .. } => {
-            if let Some(w) = where_clause {
-                collect_second_name_expr_tables(w, &no_ctes, out);
-            }
-        }
-        Statement::UpdateTable {
-            assignments,
-            where_clause,
-            ..
-        } => {
-            for (_, e) in assignments {
-                collect_second_name_expr_tables(e, &no_ctes, out);
-            }
-            if let Some(w) = where_clause {
-                collect_second_name_expr_tables(w, &no_ctes, out);
-            }
-        }
-        Statement::InsertInto { values, .. } => {
-            for e in values.iter().flatten() {
-                collect_second_name_expr_tables(e, &no_ctes, out);
-            }
-        }
-        Statement::CreateClickHouseMv { select, .. } => {
-            collect_second_name_select_tables(select, &no_ctes, out);
-        }
-        Statement::CreateMaterializedView { query_sql, .. } => {
-            collect_second_name_view_sql_tables(query_sql, out);
-        }
-        Statement::AlterTable { actions, .. } => {
-            for action in actions {
-                match action {
-                    AlterTableAction::Update {
-                        assignments,
-                        where_clause,
-                    } => {
-                        for (_, e) in assignments {
-                            collect_second_name_expr_tables(e, &no_ctes, out);
-                        }
-                        collect_second_name_expr_tables(where_clause, &no_ctes, out);
-                    }
-                    AlterTableAction::DeleteWhere { where_clause } => {
-                        collect_second_name_expr_tables(where_clause, &no_ctes, out);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Pre-check a replicated statement before it enters the Multi-Raft log when the caller (or, for
-/// `REFRESH MATERIALIZED VIEW`, the view owner) is a non-superuser holding at least one policy
-/// stored under a built-in table's second name.
-///
-/// Returns `Ok(true)` whenever such a role is covered (including below
-/// [`LEVEL_SECOND_NAME_POLICIES`], where this check is a no-op on refusals so the leader still
-/// pins `pre_check_apply_level` against a level-adoption race). At [`LEVEL_SECOND_NAME_POLICIES`]
-/// and above, refuses reads that apply would newly refuse:
-/// - `datasets` / `generations` without an explicit grant (while allowing `dataset('x')`), and
-/// - stored snapshot or incremental materialized views hiding a required policy column.
-pub(crate) fn pre_check_second_name_reads(
-    db: &TrajectDb,
-    stmt: &Statement,
-    caller_role: Option<&str>,
-    dialect: crate::query::lexer::SqlDialect,
-) -> Result<bool> {
-    pre_check_second_name_reads_inner(db, stmt, caller_role, dialect, 0)
-}
-
-fn pre_check_second_name_reads_inner(
-    db: &TrajectDb,
-    stmt: &Statement,
-    caller_role: Option<&str>,
-    dialect: crate::query::lexer::SqlDialect,
-    depth: usize,
-) -> Result<bool> {
-    if depth >= MAX_LIVE_VIEW_DEPTH {
-        return Ok(false);
-    }
-    if let Statement::ExecutePrepared { name, params } = stmt
-        && let Ok(Some(template)) = db.get_prepared_statement(caller_role, name)
-        && let Ok(bound_sql) = crate::security::bind_prepared_params(&template, params)
-        && let Ok(bound_stmt) = crate::query::parser::parse_query_with_dialect(&bound_sql, dialect)
-    {
-        return pre_check_second_name_reads_inner(db, &bound_stmt, caller_role, dialect, depth + 1);
-    }
-
-    let (effective_role_owned, refresh_query_sql): (Option<String>, Option<String>) =
-        if let Statement::RefreshMaterializedView { name } = stmt {
-            match refreshed_view_query_and_owner(db, name) {
-                Some((qsql, owner)) => (owner, Some(qsql)),
-                None => (caller_role.map(str::to_string), None),
-            }
-        } else {
-            (caller_role.map(str::to_string), None)
-        };
-
-    let Some(rn) = effective_role_owned.as_deref() else {
-        return Ok(false);
-    };
-    let (role, raw_policies) = {
-        let guard = db
-            .inner
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let Some(role) = guard.get_role_effective(rn)? else {
-            return Ok(false);
-        };
-        if role.is_superuser {
-            return Ok(false);
-        }
-        let raw = guard.policies_for_role_effective(rn)?;
-        (role, raw)
-    };
-    let has_second_name_policy = raw_policies
-        .iter()
-        .any(|p| crate::engine::own_table_name(&p.table_name.to_ascii_lowercase()).is_some());
-    if !has_second_name_policy {
-        return Ok(false);
-    }
-    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
-        crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES,
-    ) {
-        return Ok(true);
-    }
-
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    if let Some(qsql) = refresh_query_sql.as_deref() {
-        collect_second_name_view_sql_tables(qsql, &mut names);
-    } else {
-        collect_second_name_stmt_tables(stmt, &mut names);
-    }
-
-    let mut pending: Vec<(String, usize)> = names.into_iter().map(|n| (n, 0)).collect();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut reads_datasets = false;
-    let mut reads_generations = false;
-    let mut views_to_check: Vec<String> = Vec::new();
-    while let Some((name, vdepth)) = pending.pop() {
-        let bare = match name.split_once('.') {
-            Some((db_part, obj)) if db_part.eq_ignore_ascii_case("default") => obj,
-            _ => name.as_str(),
-        };
-        let low = bare.to_ascii_lowercase();
-        let mapped = crate::engine::own_table_name(&low).unwrap_or(low.as_str());
-        if mapped == "datasets" {
-            reads_datasets = true;
-            continue;
-        }
-        if mapped == "generations" {
-            reads_generations = true;
-            continue;
-        }
-        if vdepth >= MAX_LIVE_VIEW_DEPTH || !seen.insert(low.clone()) {
-            continue;
-        }
-        if let Some(mv_def) = db
-            .mv_catalog()
-            .get_mv(bare)?
-            .or_else(|| db.mv_catalog().get_mv(&low).ok().flatten())
-        {
-            views_to_check.push(mv_def.name);
-            continue;
-        }
-        let stored_mv = {
-            let guard = db
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            guard.eval_lsm.get_materialized_view(&low)?
-        };
-        if let Some(mv) = stored_mv {
-            if let Some(raw_sql) = mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX) {
-                let mut inner_names: BTreeSet<String> = BTreeSet::new();
-                collect_second_name_view_sql_tables(raw_sql, &mut inner_names);
-                pending.extend(inner_names.into_iter().map(|n| (n, vdepth + 1)));
-            } else {
-                views_to_check.push(mv.name);
-            }
-        }
-    }
-
-    let expanded = crate::engine::with_own_names(raw_policies);
-    let has_span_rls = expanded
-        .iter()
-        .any(|p| p.table_name == "spans" || p.table_name == "*");
-    if !role.can_admin && has_span_rls {
-        for (tbl, is_read) in [("datasets", reads_datasets), ("generations", reads_generations)] {
-            if is_read
-                && expanded.iter().all(|p| p.table_name != tbl)
-                && !role.allowed_tables.contains(tbl)
-            {
-                return Err(DbError::InvalidArgument(format!(
-                    "permission denied for role '{}' on table '{}' while tenant spans RLS is active",
-                    role.role_name, tbl
-                )));
-            }
-        }
-    }
-
-    for view_name in views_to_check {
-        let escaped = view_name.replace('"', "\"\"");
-        let probe_sql = format!("SELECT * FROM \"{escaped}\" LIMIT 0");
-        let probe_stmt = crate::query::parser::parse_query_with_dialect(&probe_sql, dialect)?;
-        let qctx = db.default_query_ctx(None);
-        execute_statement_inner(
-            db,
-            probe_stmt,
-            Some(rn),
-            DEFAULT_TX_SESSION,
-            &qctx,
-            BindMode::Sql,
-        )?;
-    }
-
-    Ok(true)
-}
-
 pub(crate) fn replicated_write_reads_masked_media_track_stats(
     db: &TrajectDb,
     stmt: &Statement,
@@ -42299,10 +41904,10 @@ fn execute_select_leaf_inner(
             && matches!(stmt.from, TableRef::Datasets | TableRef::Generations)
             && !role.allowed_tables.contains(&table_name_lower)
         {
-            return Err(DbError::InvalidArgument(format!(
+            return Err(policy_refusal(DbError::InvalidArgument(format!(
                 "permission denied for role '{}' on table '{}' while tenant spans RLS is active",
                 role.role_name, table_name_lower
-            )));
+            ))));
         }
     }
 
@@ -47549,12 +47154,12 @@ fn execute_select_leaf_inner(
                                 .is_some_and(|src| src.eq_ignore_ascii_case(&pol.filter_column))
                         });
                         let Some(gk) = matched_gk else {
-                            return Err(DbError::PermissionDenied(format!(
+                            return Err(policy_refusal(DbError::PermissionDenied(format!(
                                 "permission denied: materialized view '{}' reads '{}' without exposing row-level security column '{}'",
                                 mv_def.name,
                                 mv_def.source_table.as_str(),
                                 pol.filter_column
-                            )));
+                            ))));
                         };
                         mv_policy_filters.push((gk.output_name().to_string(), pol));
                     }

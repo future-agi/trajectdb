@@ -15505,7 +15505,7 @@ impl ShardRaftGroup {
                 // Apply reads the stored `media_tracks` storage statistics so every replica and
                 // binary version writes the same rows. Refuse here, before the log, a statement
                 // that would expose them to a caller who reads them as NULL.
-                let level_sensitive = crate::cluster::apply_level::with_forwarded_apply_level(
+                if crate::cluster::apply_level::with_forwarded_apply_level(
                     Some(kms_level),
                     || {
                         if crate::query::executor::replicated_write_reads_masked_media_track_stats(
@@ -15517,14 +15517,7 @@ impl ShardRaftGroup {
                                 crate::query::executor::REPLICATED_MEDIA_TRACK_STATS_MSG.into(),
                             ));
                         }
-                        let second_name_covered =
-                            crate::query::executor::pre_check_second_name_reads(
-                                &self.db,
-                                &stmt,
-                                caller_role.as_deref(),
-                                crate::query::lexer::SqlDialect::Standard,
-                            )?;
-                        let analyze_checked = self.pre_check_leader_sql_objects_at_level(
+                        self.pre_check_leader_sql_objects_at_level(
                             &stmt,
                             caller_role.as_deref(),
                             None,
@@ -15532,11 +15525,9 @@ impl ShardRaftGroup {
                             None,
                             crate::query::lexer::SqlDialect::Standard,
                             kms_level,
-                        )?;
-                        Ok::<bool, DbError>(second_name_covered || analyze_checked)
+                        )
                     },
-                )?;
-                if level_sensitive {
+                )? {
                     pre_check_apply_level = Some(kms_level);
                 }
                 // TRA-308: refuse undecodable Array/Tuple/Map string literals before proposing.
@@ -15984,7 +15975,7 @@ impl ShardRaftGroup {
                 if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/admin/migrations/record"
                 {
-                    let (mig_erasure, mig_unverified, mig_compaction, mig_second_name) =
+                    let (mig_erasure, mig_unverified, mig_compaction) =
                         self.pre_check_replicated_migration_http_write(
                             &auth_req,
                             verified.resolved_role.as_deref(),
@@ -15994,9 +15985,6 @@ impl ShardRaftGroup {
                     erasure = mig_erasure;
                     unverified_vector = mig_unverified;
                     compaction_stmt = mig_compaction;
-                    if mig_second_name {
-                        pre_check_apply_level = Some(effective_level);
-                    }
                     migration_precheck = Some((
                         effective_level,
                         auth_req.clone(),
@@ -16304,134 +16292,47 @@ impl ShardRaftGroup {
                     // statistics, for replayed SQL, which every replica runs as a replicated
                     // apply.
                     if method.eq_ignore_ascii_case("POST") && path == "/api/v1/query" {
-                        let parsed_opt = replicated_query_body_sql(&auth_req).and_then(
-                            |(sql, dialect)| {
-                                crate::query::parser::parse_query_with_dialect(&sql, dialect)
-                                    .ok()
-                                    .map(|stmt| (stmt, dialect))
-                            },
-                        );
-                        if let Some((stmt, dialect)) = parsed_opt {
-                            let covered = crate::cluster::apply_level::with_forwarded_apply_level(
+                        let stmts: Vec<crate::query::ast::Statement> =
+                            replicated_query_body_sql(&auth_req)
+                                .and_then(|(sql, dialect)| {
+                                    crate::query::parser::parse_query_with_dialect(&sql, dialect)
+                                        .ok()
+                                })
+                                .into_iter()
+                                .collect();
+                        if stmts.iter().any(|s| {
+                            crate::query::executor::statement_reads_media_tracks(&self.db, s)
+                        }) {
+                            crate::cluster::apply_level::with_forwarded_apply_level(
                                 Some(effective_level),
-                                || {
-                                    if crate::query::executor::statement_reads_media_tracks(
-                                        &self.db, &stmt,
-                                    ) {
-                                        let mut masked = match verified.resolved_role.as_deref() {
-                                            Some(role) => {
-                                                crate::query::executor::caller_masks_media_track_stats(
-                                                    &self.db,
-                                                    Some(role),
-                                                )?
-                                            }
-                                            None => !verified.is_admin,
-                                        };
-                                        // A refresh runs the view's query as the view's owner, whoever asks.
+                                || -> Result<()> {
+                                    let mut masked = match verified.resolved_role.as_deref() {
+                                        Some(role) => {
+                                            crate::query::executor::caller_masks_media_track_stats(
+                                                &self.db,
+                                                Some(role),
+                                            )?
+                                        }
+                                        None => !verified.is_admin,
+                                    };
+                                    // A refresh runs the view's query as the view's owner, whoever asks.
+                                    for s in &stmts {
                                         if !masked {
                                             masked =
                                                 crate::query::executor::refresh_runs_as_masked_owner(
-                                                    &self.db, &stmt,
+                                                    &self.db, s,
                                                 )?;
                                         }
-                                        if masked {
-                                            return Err(DbError::PermissionDenied(
-                                                crate::query::executor::REPLICATED_MEDIA_TRACK_STATS_MSG
-                                                    .into(),
-                                            ));
-                                        }
                                     }
-                                    crate::query::executor::pre_check_second_name_reads(
-                                        &self.db,
-                                        &stmt,
-                                        verified.resolved_role.as_deref(),
-                                        dialect,
-                                    )
-                                },
-                            )?;
-                            if covered {
-                                pre_check_apply_level = Some(effective_level);
-                            }
-                        }
-                    } else if method.eq_ignore_ascii_case("POST") && path == "/" {
-                        if let Some(ch_sql) =
-                            crate::server::routes::check_clickhouse_http_readonly_and_extract_sql(
-                                &self.db,
-                                &auth_req,
-                                &verified,
-                            )?
-                            && let Ok(stmt) = crate::query::parser::parse_query_with_dialect(
-                                &ch_sql,
-                                crate::query::lexer::SqlDialect::ClickHouse,
-                            )
-                        {
-                            let covered = crate::cluster::apply_level::with_forwarded_apply_level(
-                                Some(effective_level),
-                                || {
-                                    crate::query::executor::pre_check_second_name_reads(
-                                        &self.db,
-                                        &stmt,
-                                        verified.resolved_role.as_deref(),
-                                        crate::query::lexer::SqlDialect::ClickHouse,
-                                    )
-                                },
-                            )?;
-                            if covered {
-                                pre_check_apply_level = Some(effective_level);
-                            }
-                        }
-                    } else if let Some((mcp_sql, mcp_dialect)) = extract_mcp_query_sql(&auth_req) {
-                        if let Ok(stmt) =
-                            crate::query::parser::parse_query_with_dialect(&mcp_sql, mcp_dialect)
-                        {
-                            let covered = crate::cluster::apply_level::with_forwarded_apply_level(
-                                Some(effective_level),
-                                || {
-                                    crate::query::executor::pre_check_second_name_reads(
-                                        &self.db,
-                                        &stmt,
-                                        verified.resolved_role.as_deref(),
-                                        mcp_dialect,
-                                    )
-                                },
-                            )?;
-                            if covered {
-                                pre_check_apply_level = Some(effective_level);
-                            }
-                        }
-                    } else if method.eq_ignore_ascii_case("POST")
-                        && path == "/api/v1/admin/migrations/rollback"
-                        && let Ok(body_text) = std::str::from_utf8(&auth_req.body)
-                        && let Ok(body_json) = json::parse(body_text)
-                        && let Some(inv_arr) =
-                            body_json.get("inverse_sqls").and_then(|v| v.as_array())
-                    {
-                        let mut covered = false;
-                        crate::cluster::apply_level::with_forwarded_apply_level(
-                            Some(effective_level),
-                            || -> Result<()> {
-                                for item in inv_arr {
-                                    if let Some(s) = item.as_str() {
-                                        let trimmed = s.trim();
-                                        if !trimmed.is_empty()
-                                            && let Ok(stmt) =
-                                                crate::query::parser::parse_query(trimmed)
-                                            && crate::query::executor::pre_check_second_name_reads(
-                                                &self.db,
-                                                &stmt,
-                                                verified.resolved_role.as_deref(),
-                                                crate::query::lexer::SqlDialect::Standard,
-                                            )?
-                                        {
-                                            covered = true;
-                                        }
+                                    if masked {
+                                        return Err(DbError::PermissionDenied(
+                                            crate::query::executor::REPLICATED_MEDIA_TRACK_STATS_MSG
+                                                .into(),
+                                        ));
                                     }
-                                }
-                                Ok(())
-                            },
-                        )?;
-                        if covered {
-                            pre_check_apply_level = Some(effective_level);
+                                    Ok(())
+                                },
+                            )?;
                         }
                     }
                 }
@@ -16769,7 +16670,7 @@ impl ShardRaftGroup {
                 )? {
                     pre_check_apply_level = Some(stamp_level);
                 }
-                let (new_erasure, new_unverified, new_compaction, new_second_name) = self
+                let (new_erasure, new_unverified, new_compaction) = self
                     .pre_check_replicated_migration_http_write(
                         &req_copy,
                         role_copy.as_deref(),
@@ -16779,9 +16680,6 @@ impl ShardRaftGroup {
                 erasure = new_erasure;
                 unverified_vector = new_unverified;
                 compaction_stmt = new_compaction;
-                if new_second_name {
-                    pre_check_apply_level = Some(stamp_level);
-                }
                 *checked_level = stamp_level;
                 continue;
             }
@@ -17444,7 +17342,7 @@ impl ShardRaftGroup {
         resolved_role: Option<&str>,
         is_admin: bool,
         apply_level: u32,
-    ) -> Result<(bool, Option<String>, Option<bool>, bool)> {
+    ) -> Result<(bool, Option<String>, Option<bool>)> {
         let erasure = replicated_request_is_erasure(auth_req, apply_level);
         pre_check_http_write_container_text(
             &self.db,
@@ -17486,13 +17384,13 @@ impl ShardRaftGroup {
             }
         }
         let stmts = replicated_migration_body_statements(auth_req, apply_level)?;
-        let second_name_covered = crate::cluster::apply_level::with_forwarded_apply_level(
-            Some(apply_level),
-            || -> Result<bool> {
-                if stmts
-                    .iter()
-                    .any(|s| crate::query::executor::statement_reads_media_tracks(&self.db, s))
-                {
+        if stmts
+            .iter()
+            .any(|s| crate::query::executor::statement_reads_media_tracks(&self.db, s))
+        {
+            crate::cluster::apply_level::with_forwarded_apply_level(
+                Some(apply_level),
+                || -> Result<()> {
                     let mut masked = match resolved_role {
                         Some(role) => {
                             crate::query::executor::caller_masks_media_track_stats(
@@ -17515,22 +17413,11 @@ impl ShardRaftGroup {
                             crate::query::executor::REPLICATED_MEDIA_TRACK_STATS_MSG.into(),
                         ));
                     }
-                }
-                let mut covered = false;
-                for s in &stmts {
-                    if crate::query::executor::pre_check_second_name_reads(
-                        &self.db,
-                        s,
-                        resolved_role,
-                        crate::query::lexer::SqlDialect::Standard,
-                    )? {
-                        covered = true;
-                    }
-                }
-                Ok(covered)
-            },
-        )?;
-        Ok((erasure, unverified_vector, compaction_stmt, second_name_covered))
+                    Ok(())
+                },
+            )?;
+        }
+        Ok((erasure, unverified_vector, compaction_stmt))
     }
 
     /// Check whether any unapplied Raft log entry (`IngestSpanBatch` or `ApplyLocalHttpWrite`)
@@ -82978,135 +82865,475 @@ mod routed_replication_tests {
     }
 
     #[test]
-    fn leader_refuses_second_name_reads() {
+    fn second_name_policy_refusals_recorded_across_all_paths() {
+        use crate::cluster::apply_level::ApplyLevelScope;
         use crate::model::eval::{DatasetItem, DatasetSnapshot};
 
-        let dir = temp_dir("leader_refuses_second_name_reads");
-        let mut cfg = DbConfig::new(dir.join("db"));
-        cfg.auto_sketch_embeddings = false;
-        cfg.async_secondary_indexing = false;
-        cfg.api_keys = vec!["k-admin-sn".into()];
-        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        const FIXED_MSG: &str =
+            "a row policy does not allow this statement to read one of its tables";
 
-        let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", dir.join("node"));
-        ncfg.heartbeat_ms = 50;
-        ncfg.election_timeout_ms = 300;
-        let node = MultiRaftClusterNode::spawn(ncfg).unwrap();
-        let group = node
-            .add_shard(0, HashMap::new(), db.clone(), None)
-            .unwrap();
-        let groups = vec![group.clone()];
-        let _ = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(10));
+        let dir = temp_dir("second_name_policy_refusals_recorded");
+        let export_dir = dir.join("exports");
+        fs::create_dir_all(&export_dir).unwrap();
 
-        // Wait until the single-node shard adopts apply level 3.
-        let lvl_deadline = Instant::now() + Duration::from_secs(10);
-        while group.apply_level() < crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES {
-            assert!(
-                Instant::now() < lvl_deadline,
-                "shard did not adopt level 3 (at {})",
-                group.apply_level()
-            );
+        let mut dbs = Vec::new();
+        for nid in 1..=3u64 {
+            let mut cfg = DbConfig::new(dir.join(format!("db_{nid}")));
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.api_keys = vec!["k-admin-sn".into()];
+            cfg.copy_allowed_dir = Some(export_dir.clone());
+            dbs.push(Arc::new(TrajectDb::open(cfg).unwrap()));
+        }
+        let mut nodes = Vec::new();
+        for nid in 1..=3u64 {
+            let mut ncfg =
+                MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("node_{nid}")));
+            ncfg.heartbeat_ms = 80;
+            ncfg.election_timeout_ms = 600;
+            nodes.push(MultiRaftClusterNode::spawn(ncfg).unwrap());
+        }
+        let mut groups = Vec::new();
+        for (n, db) in nodes.iter().zip(&dbs) {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|p| p.node_id() != n.node_id())
+                .map(|p| (p.node_id(), p.addr().to_string()))
+                .collect();
+            groups.push(n.add_shard(0, peers, db.clone(), None).unwrap());
+        }
+        let _ = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
+        let lvl_dl = Instant::now() + Duration::from_secs(15);
+        while groups
+            .iter()
+            .any(|g| g.apply_level() < crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES)
+        {
+            assert!(Instant::now() < lvl_dl, "3-node shard did not reach level 3");
             thread::sleep(Duration::from_millis(25));
         }
 
-        let commit = |cmd: MultiRaftCmd| -> u64 {
-            let idx = super::tests::commit_resolving(&groups, cmd, None, Duration::from_secs(10));
-            let dl = Instant::now() + Duration::from_secs(10);
-            while group.status().unwrap().last_applied < idx {
-                assert!(Instant::now() < dl, "entry {idx} did not apply");
-                thread::sleep(Duration::from_millis(10));
+        let commit_all = |cmd: MultiRaftCmd| -> u64 {
+            let idx = super::tests::commit_resolving(&groups, cmd, None, Duration::from_secs(15));
+            let dl = Instant::now() + Duration::from_secs(15);
+            while groups
+                .iter()
+                .any(|g| g.status().unwrap().last_applied < idx)
+            {
+                assert!(Instant::now() < dl, "followers did not apply index {idx}");
+                thread::sleep(Duration::from_millis(20));
+            }
+            idx
+        };
+        let propose_and_apply_all = |cmd: MultiRaftCmd| -> u64 {
+            let l = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
+            let (idx, _term, _spans) = groups[l]
+                .propose_cmd_local(cmd, None)
+                .expect("propose_cmd_local must log refusal entry")
+                .expect("leader must accept proposal");
+            let dl = Instant::now() + Duration::from_secs(15);
+            while groups
+                .iter()
+                .any(|g| g.status().unwrap().last_applied < idx)
+            {
+                assert!(
+                    Instant::now() < dl,
+                    "replicas did not apply index {idx}: {:?}",
+                    groups
+                        .iter()
+                        .map(|g| {
+                            let st = g.status().unwrap();
+                            (st.last_applied, st.last_apply_error)
+                        })
+                        .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(20));
             }
             idx
         };
 
         let now = crate::model::ids::now_unix_nanos();
-        for proj in ["a", "b"] {
-            let mut attrs = BTreeMap::new();
-            attrs.insert("project_id".into(), JsonValue::String(proj.into()));
-            db.ingest_spans(vec![Span {
-                trace_id: TraceId::new_random(),
-                span_id: SpanId::new_random(),
-                name: format!("sp_{proj}"),
-                start_ns: now,
-                end_ns: now + 10,
-                attributes: attrs,
-                ..Span::default()
-            }])
+        for (proj, name) in [("a", "sp_a"), ("b", "sp_b")] {
+            let span_body = format!(
+                r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"{name}","start_ns":{now},"end_ns":{},"attributes":{{"project_id":"{proj}"}}}}]}}"#,
+                TraceId::new_random().to_hex(),
+                SpanId::new_random().to_hex(),
+                now + 10
+            );
+            commit_all(MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(span_body.as_bytes()),
+                headers: BTreeMap::from([
+                    ("content-type".to_string(), "application/json".to_string()),
+                    ("x-api-key".to_string(), "k-admin-sn".to_string()),
+                ]),
+                auth_token: Some("k-admin-sn".into()),
+                principal: None,
+            });
+        }
+        for db in &dbs {
+            db.put_dataset(DatasetSnapshot {
+                name: "ds1".into(),
+                version: 0,
+                parent_version: None,
+                description: "dataset one".into(),
+                created_ns: now,
+                items: vec![DatasetItem {
+                    item_id: "item1".into(),
+                    source_trace_id: None,
+                    source_span_id: None,
+                    input: Some(JsonValue::String("in".into())),
+                    expected: None,
+                    tags: Vec::new(),
+                    metadata: BTreeMap::new(),
+                }],
+            })
             .unwrap();
         }
-        db.put_dataset(DatasetSnapshot {
-            name: "ds1".into(),
-            version: 0,
-            parent_version: None,
-            description: "dataset one".into(),
-            created_ns: now,
-            items: vec![DatasetItem {
-                item_id: "item1".into(),
-                source_trace_id: None,
-                source_span_id: None,
-                input: Some(JsonValue::String("in".into())),
-                expected: None,
-                tags: Vec::new(),
-                metadata: BTreeMap::new(),
-            }],
-        })
-        .unwrap();
 
+        for db in &dbs {
+            db.create_role(crate::security::RoleDef {
+                role_name: "r_adm".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::new(),
+                api_key: Some("k-adm-sn".into()),
+                created_ns: now,
+            })
+            .unwrap();
+        }
         for sql in [
             "CREATE ROLE r_sn WRITE API_KEY 'k-role-sn'",
             "GRANT ALL ON own TO r_sn",
+            "GRANT ALL ON own_adm TO r_adm",
             "GRANT SELECT ON * TO r_sn",
+            "GRANT SELECT ON * TO r_adm",
             "GRANT SELECT ON datasets TO r_sn",
             "CREATE MATERIALIZED VIEW mv_hide_proj AS SELECT name FROM spans",
-            "CREATE MATERIALIZED VIEW inc_hide_proj ENGINE = SummingMergeTree ORDER BY (name) AS SELECT name, count() AS cnt FROM spans GROUP BY name",
+            "CREATE VIEW v_ch_hide AS SELECT name, toString(1) AS tag FROM mv_hide_proj",
+            "CREATE MATERIALIZED VIEW sessions ENGINE = SummingMergeTree ORDER BY (name) AS SELECT name, count() AS cnt FROM spans GROUP BY name",
+            "CREATE MATERIALIZED VIEW calls ENGINE = SummingMergeTree ORDER BY (name) AS SELECT name, count() AS cnt FROM spans GROUP BY name",
             "GRANT SELECT ON mv_hide_proj TO r_sn",
-            "GRANT SELECT ON inc_hide_proj TO r_sn",
+            "GRANT SELECT ON mv_hide_proj TO r_adm",
+            "GRANT SELECT ON v_ch_hide TO r_sn",
+            "GRANT SELECT ON v_ch_hide TO r_adm",
+            "GRANT SELECT ON sessions TO r_sn",
+            "GRANT SELECT ON sessions TO r_adm",
+            "GRANT SELECT ON calls TO r_sn",
+            "GRANT SELECT ON calls TO r_adm",
         ] {
-            commit(MultiRaftCmd::ExecuteDdl {
+            commit_all(MultiRaftCmd::ExecuteDdl {
                 fencing_term: 0,
                 sql: sql.into(),
                 caller_role: None,
             });
         }
-        // Create `own` as `r_sn` so `r_sn` owns the table and can run DELETE against it.
+        for (role, tbl) in [("r_sn", "own"), ("r_adm", "own_adm")] {
+            for sql in [
+                format!("CREATE TABLE {tbl} (id String) ENGINE = MergeTree() ORDER BY id"),
+                format!("INSERT INTO {tbl} VALUES ('ds1'), ('sp_a')"),
+            ] {
+                commit_all(MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql,
+                    caller_role: Some(role.into()),
+                });
+            }
+        }
+        // Snapshot views owned by `r_sn` (created before the policy & grant revoke) so superuser
+        // migrations running `REFRESH MATERIALIZED VIEW` execute the view body as `r_sn`.
         for sql in [
-            "CREATE TABLE own (id String) ENGINE = MergeTree() ORDER BY id",
-            "INSERT INTO own VALUES ('ds1'), ('item1'), ('sp_a')",
+            "CREATE MATERIALIZED VIEW r_ds_mv AS SELECT name FROM datasets",
+            "CREATE MATERIALIZED VIEW r_ch_mv AS SELECT name FROM v_ch_hide",
+            "CREATE MATERIALIZED VIEW r_sess_mv AS SELECT name FROM sessions",
+            "CREATE MATERIALIZED VIEW r_calls_mv AS SELECT name FROM calls",
         ] {
-            commit(MultiRaftCmd::ExecuteDdl {
+            commit_all(MultiRaftCmd::ExecuteDdl {
                 fencing_term: 0,
                 sql: sql.into(),
                 caller_role: Some("r_sn".into()),
             });
         }
-        // Create r_sn's view over `datasets` while it has the grant, then revoke the explicit grant
-        // and add a second-name policy on `observations`.
-        commit(MultiRaftCmd::ExecuteDdl {
-            fencing_term: 0,
-            sql: "CREATE MATERIALIZED VIEW r_ds_mv AS SELECT name FROM datasets".into(),
-            caller_role: Some("r_sn".into()),
-        });
+        // Prepare statements in ClickHouse dialect via POST / so ClickHouse-dialect prepared
+        // statements are exercised at apply level 3.
+        for (key, prep_sql) in [
+            (
+                "k-role-sn",
+                "PREPARE p_ch_hide AS DELETE FROM own WHERE id IN (SELECT name FROM mv_hide_proj)",
+            ),
+            (
+                "k-admin-sn",
+                "PREPARE p_mig_refresh AS REFRESH MATERIALIZED VIEW r_ch_mv",
+            ),
+        ] {
+            commit_all(MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(prep_sql.as_bytes()),
+                headers: BTreeMap::from([("x-api-key".to_string(), key.to_string())]),
+                auth_token: Some(key.into()),
+                principal: None,
+            });
+        }
         for sql in [
             "REVOKE SELECT ON datasets FROM r_sn",
             "CREATE POLICY p_sn ON observations FOR r_sn USING (project_id = 'a')",
+            "CREATE POLICY p_adm ON observations FOR r_adm USING (project_id = 'a')",
         ] {
-            commit(MultiRaftCmd::ExecuteDdl {
+            commit_all(MultiRaftCmd::ExecuteDdl {
                 fencing_term: 0,
                 sql: sql.into(),
                 caller_role: None,
             });
         }
 
-        let mk_http_query = |sql: &str, key: &str| {
+        // Verify outside-entry and levels 1 & 2 preserve the exact pre-level-3 error messages.
+        let direct_ds_err = dbs[0]
+            .query_as_role("SELECT name FROM datasets", Some("r_sn"))
+            .expect_err("direct datasets read without grant must be refused");
+        assert!(
+            direct_ds_err
+                .to_string()
+                .contains("permission denied for role 'r_sn' on table 'datasets'"),
+            "direct datasets error must stay unchanged: {direct_ds_err}"
+        );
+        let direct_mv_err = dbs[0]
+            .query_as_role("SELECT name FROM mv_hide_proj", Some("r_sn"))
+            .expect_err("direct hidden-column snapshot MV read must be refused");
+        assert!(
+            direct_mv_err
+                .to_string()
+                .contains("without exposing row-level security column 'project_id'"),
+            "direct snapshot MV error must stay unchanged: {direct_mv_err}"
+        );
+        let direct_inc_err = dbs[0]
+            .query_as_role("SELECT name FROM sessions", Some("r_sn"))
+            .expect_err("direct hidden-column incremental MV read must be refused");
+        assert!(
+            direct_inc_err
+                .to_string()
+                .contains("without exposing row-level security column 'project_id'"),
+            "direct incremental MV error must stay unchanged: {direct_inc_err}"
+        );
+        // At apply levels 1 and 2 with an own-name policy, refusals inside an entry keep the old error.
+        commit_all(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "CREATE ROLE r_own_l2 WRITE API_KEY 'k-own-l2'".into(),
+            caller_role: None,
+        });
+        commit_all(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "GRANT SELECT ON mv_hide_proj TO r_own_l2".into(),
+            caller_role: None,
+        });
+        commit_all(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "CREATE POLICY p_own_l2 ON spans FOR r_own_l2 USING (project_id = 'a')".into(),
+            caller_role: None,
+        });
+        for lvl in [1u32, 2u32] {
+            let ds_err = with_raft_apply_entry_for_test(0, 999, || {
+                let _scope = ApplyLevelScope::enter(lvl);
+                dbs[0]
+                    .query_as_role("SELECT name FROM datasets", Some("r_own_l2"))
+                    .expect_err("level 1/2 datasets refusal must still fail")
+            });
+            assert!(
+                ds_err
+                    .to_string()
+                    .contains("permission denied for role 'r_own_l2' on table 'datasets'"),
+                "level {lvl} inside entry must keep pre-level-3 datasets error, got: {ds_err}"
+            );
+        }
+        let l2_mv_err = with_raft_apply_entry_for_test(0, 999, || {
+            let _scope = ApplyLevelScope::enter(2);
+            dbs[0]
+                .query_as_role("SELECT name FROM mv_hide_proj", Some("r_own_l2"))
+                .expect_err("level 2 own-name snapshot MV refusal must still fail")
+        });
+        assert!(
+            l2_mv_err
+                .to_string()
+                .contains("without exposing row-level security column 'project_id'"),
+            "level 2 inside entry must keep pre-level-3 MV error, got: {l2_mv_err}"
+        );
+
+        // Verify X-TrajectDB-Error-Class: deterministic_client header directly at level 3 across
+        // /api/v1/query, POST / (ClickHouse), migration record & rollback, and /mcp.
+        {
+            let r_sn_principal = ReplicatedPrincipal {
+                actor: "r_sn".into(),
+                resolved_role: Some("r_sn".into()),
+                is_admin: false,
+                is_superuser: false,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: false,
+                auth_method: "api_key".into(),
+            }
+            .into_principal();
+            let su_principal = ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: false,
+                auth_method: "api_key".into(),
+            }
+            .into_principal();
+            let check_http_class = |label: &str,
+                                    req: HttpRequest,
+                                    principal: &crate::engine::AuthenticatedPrincipal,
+                                    expected_status: u16| {
+                let resp = with_raft_apply_entry_for_test(0, 1000, || {
+                    let _scope = ApplyLevelScope::enter(
+                        crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES,
+                    );
+                    crate::server::routes::handle_request_with_principal(
+                        &dbs[0],
+                        &req,
+                        principal.clone(),
+                    )
+                });
+                let body = String::from_utf8_lossy(&resp.body);
+                let err_cls = resp.extra_headers.iter().find_map(|(k, v)| {
+                    k.eq_ignore_ascii_case("x-trajectdb-error-class")
+                        .then(|| v.trim().to_ascii_lowercase())
+                });
+                assert_eq!(resp.status, expected_status, "{label}: body={body}");
+                assert_eq!(
+                    err_cls.as_deref(),
+                    Some("deterministic_client"),
+                    "{label}: must carry deterministic_client error class, body={body}"
+                );
+                assert!(
+                    body.contains(FIXED_MSG),
+                    "{label}: expected fixed refusal text, got {body}"
+                );
+                assert!(
+                    !body.to_ascii_lowercase().contains("permission denied"),
+                    "{label}: must not contain 'permission denied', got {body}"
+                );
+            };
+            check_http_class(
+                "/api/v1/query",
+                HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: br#"{"query":"DELETE FROM own WHERE id IN (SELECT name FROM datasets)"}"#
+                        .to_vec(),
+                },
+                &r_sn_principal,
+                400,
+            );
+            check_http_class(
+                "POST / ClickHouse",
+                HttpRequest {
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: b"DELETE FROM own WHERE id IN (SELECT name FROM v_ch_hide)".to_vec(),
+                },
+                &r_sn_principal,
+                400,
+            );
+            check_http_class(
+                "migration record",
+                HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: br#"{"version":"m_hdr_rec","statements":["REFRESH MATERIALIZED VIEW r_sess_mv"]}"#.to_vec(),
+                },
+                &su_principal,
+                400,
+            );
+            check_http_class(
+                "migration rollback",
+                HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/rollback".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: br#"{"version":"m_hdr_rb","inverse_sqls":["REFRESH MATERIALIZED VIEW r_calls_mv"]}"#.to_vec(),
+                },
+                &su_principal,
+                500,
+            );
+            check_http_class(
+                "/mcp trajectdb_query_sql",
+                HttpRequest {
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"DELETE FROM own WHERE id IN (SELECT name FROM datasets)"}}}"#.to_vec(),
+                },
+                &r_sn_principal,
+                200,
+            );
+        }
+
+        let copy_mv_path = export_dir.join("mv_out.csv");
+        let copy_sess_path = export_dir.join("sess_out.csv");
+        let copy_mv_sql = format!("COPY mv_hide_proj TO '{}' FORMAT CSV", copy_mv_path.display());
+        let copy_sess_sql = format!("COPY sessions TO '{}' FORMAT CSV", copy_sess_path.display());
+
+        let mk_http_query = |sql: &str, key: &str, ch_dialect: bool| {
             let body = JsonValue::Object(BTreeMap::from([(
                 "query".to_string(),
                 JsonValue::String(sql.to_string()),
             )]))
             .to_canonical_string();
+            let mut headers = BTreeMap::from([("x-api-key".to_string(), key.to_string())]);
+            if ch_dialect {
+                headers.insert("x-trajectdb-sql-dialect".to_string(), "clickhouse".into());
+            }
             MultiRaftCmd::ApplyLocalHttpWrite {
                 fencing_term: 0,
                 method: "POST".into(),
                 path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(key.to_string()),
+                principal: None,
+            }
+        };
+        let mk_ch_query = |sql: &str, key: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(sql.as_bytes()),
+            headers: BTreeMap::from([("x-api-key".to_string(), key.to_string())]),
+            auth_token: Some(key.to_string()),
+            principal: None,
+        };
+        let mk_mig_record = |version: &str, sql: &str, key: &str| {
+            let body = JsonValue::Object(BTreeMap::from([
+                ("version".to_string(), JsonValue::String(version.to_string())),
+                (
+                    "statements".to_string(),
+                    JsonValue::Array(vec![JsonValue::String(sql.to_string())]),
+                ),
+            ]))
+            .to_canonical_string();
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
                 query: String::new(),
                 body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
                 headers: BTreeMap::from([("x-api-key".to_string(), key.to_string())]),
@@ -83149,86 +83376,331 @@ mod routed_replication_tests {
             }
         };
 
-        let cases: &[(&str, Option<&str>, &str, &str)] = &[
+        let mut span_seq = 0usize;
+        let assert_recorded_and_follow_span = |label: &str, idx: u64, is_ddl: bool, seq: &mut usize| {
+            for (i, (g, db)) in groups.iter().zip(&dbs).enumerate() {
+                let st = g.status().unwrap();
+                assert!(
+                    st.last_applied >= idx,
+                    "{label}: node {i} did not apply index {idx} (at {})",
+                    st.last_applied
+                );
+                assert!(
+                    st.last_apply_error.is_none(),
+                    "{label}: node {i} halted: {:?}",
+                    st.last_apply_error
+                );
+                assert!(
+                    !db.is_multi_raft_apply_halted(),
+                    "{label}: node {i} db reported apply halted"
+                );
+                assert!(
+                    !g.runtime.lock().unwrap().apply_halted,
+                    "{label}: node {i} runtime reported apply_halted"
+                );
+            }
+            let counts: Vec<u64> = groups
+                .iter()
+                .map(|g| g.status().unwrap().apply_error_count)
+                .collect();
+            assert_eq!(counts[0], counts[1], "{label}: apply_error_count node 0 vs 1");
+            assert_eq!(counts[0], counts[2], "{label}: apply_error_count node 0 vs 2");
+            if is_ddl {
+                let recorded: Vec<String> = groups
+                    .iter()
+                    .map(|g| {
+                        let rt = g.runtime.lock().unwrap();
+                        let err = rt.applied_errors.get(&idx).unwrap_or_else(|| {
+                            panic!("{label}: missing applied_errors entry at {idx}")
+                        });
+                        assert!(
+                            matches!(err, AppliedEntryError::InvalidArgument(_)),
+                            "{label}: expected InvalidArgument, got {err:?}"
+                        );
+                        err.clone().into_db_error().to_string()
+                    })
+                    .collect();
+                assert_eq!(recorded[0], recorded[1], "{label}: node 0 vs 1 error mismatch");
+                assert_eq!(recorded[0], recorded[2], "{label}: node 0 vs 2 error mismatch");
+                assert!(
+                    recorded[0].contains(FIXED_MSG),
+                    "{label}: unexpected ExecuteDdl error: {}",
+                    recorded[0]
+                );
+                assert!(
+                    !recorded[0].to_ascii_lowercase().contains("permission denied"),
+                    "{label}: ExecuteDdl error must not contain permission denied: {}",
+                    recorded[0]
+                );
+            } else {
+                let recorded: Vec<(u16, String)> = groups
+                    .iter()
+                    .map(|g| {
+                        let rt = g.runtime.lock().unwrap();
+                        let (status, body) =
+                            rt.applied_http_responses.get(&idx).unwrap_or_else(|| {
+                                panic!("{label}: missing applied_http_responses entry at {idx}")
+                            });
+                        (*status, String::from_utf8_lossy(body).into_owned())
+                    })
+                    .collect();
+                assert_eq!(recorded[0], recorded[1], "{label}: node 0 vs 1 HTTP reply mismatch");
+                assert_eq!(recorded[0], recorded[2], "{label}: node 0 vs 2 HTTP reply mismatch");
+                assert!(
+                    recorded[0].1.contains(FIXED_MSG),
+                    "{label}: unexpected HTTP error body (status {}): {}",
+                    recorded[0].0,
+                    recorded[0].1
+                );
+                assert!(
+                    !recorded[0].1.to_ascii_lowercase().contains("permission denied"),
+                    "{label}: HTTP error body must not contain permission denied: {}",
+                    recorded[0].1
+                );
+            }
+
+            // Follow-up span write replicates to all 3 servers.
+            *seq += 1;
+            let follow_name = format!("follow_ok_{}", *seq);
+            let span_body = format!(
+                r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"{follow_name}","start_ns":{now},"end_ns":{},"attributes":{{"project_id":"a"}}}}]}}"#,
+                TraceId::new_random().to_hex(),
+                SpanId::new_random().to_hex(),
+                now + 20 + (*seq as u64)
+            );
+            let _f_idx = commit_all(MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(span_body.as_bytes()),
+                headers: BTreeMap::from([
+                    ("content-type".to_string(), "application/json".to_string()),
+                    ("x-api-key".to_string(), "k-admin-sn".to_string()),
+                ]),
+                auth_token: Some("k-admin-sn".into()),
+                principal: None,
+            });
+            for (i, db) in dbs.iter().enumerate() {
+                let q = db
+                    .query(&format!(
+                        "SELECT count(*) FROM spans WHERE name = '{follow_name}'"
+                    ))
+                    .unwrap();
+                assert_eq!(
+                    q.rows[0][0],
+                    JsonValue::Int(1),
+                    "{label}: follow-up span '{follow_name}' missing on node {i}"
+                );
+            }
+        };
+
+        // All 4 cases that previously halted followers, exercised across all 5 paths:
+        // (1) ClickHouse-dialect view & prepared statement
+        // (2) incremental views named `sessions` and `calls`
+        // (3) `COPY ... TO`
+        // (4) `datasets` without grant
+        let cases: &[(&str, &str, &str, &str, &str, bool)] = &[
             (
-                "dataset subquery",
-                Some("r_sn"),
+                "ch_view",
+                "DELETE FROM own WHERE id IN (SELECT name FROM v_ch_hide)",
+                "REFRESH MATERIALIZED VIEW r_ch_mv",
+                "r_sn",
                 "k-role-sn",
-                "DELETE FROM own WHERE id IN (SELECT name FROM dataset)",
+                true,
             ),
             (
-                "stored snapshot view hiding project_id",
-                Some("r_sn"),
+                "prepared_stmt",
+                "EXECUTE p_ch_hide",
+                "EXECUTE p_mig_refresh",
+                "r_sn",
                 "k-role-sn",
-                "DELETE FROM own WHERE id IN (SELECT name FROM mv_hide_proj)",
+                true,
             ),
             (
-                "incremental view hiding project_id",
-                Some("r_sn"),
+                "inc_mv_sessions",
+                "DELETE FROM own WHERE id IN (SELECT name FROM sessions)",
+                "REFRESH MATERIALIZED VIEW r_sess_mv",
+                "r_sn",
                 "k-role-sn",
-                "DELETE FROM own WHERE id IN (SELECT name FROM inc_hide_proj)",
+                false,
             ),
             (
-                "admin REFRESH of role view over datasets",
-                None,
-                "k-admin-sn",
+                "inc_mv_calls",
+                "CREATE MATERIALIZED VIEW tmp_calls_mv AS SELECT name FROM calls",
+                "REFRESH MATERIALIZED VIEW r_calls_mv",
+                "r_sn",
+                "k-role-sn",
+                false,
+            ),
+            (
+                "copy_to_mv",
+                copy_mv_sql.as_str(),
+                "REFRESH MATERIALIZED VIEW r_ch_mv",
+                "r_adm",
+                "k-adm-sn",
+                false,
+            ),
+            (
+                "copy_to_sessions",
+                copy_sess_sql.as_str(),
+                "REFRESH MATERIALIZED VIEW r_sess_mv",
+                "r_adm",
+                "k-adm-sn",
+                false,
+            ),
+            (
+                "datasets_no_grant",
+                "DELETE FROM own WHERE id IN (SELECT name FROM datasets)",
                 "REFRESH MATERIALIZED VIEW r_ds_mv",
+                "r_sn",
+                "k-role-sn",
+                false,
             ),
         ];
 
-        for (label, role, key, sql) in cases {
-            let before = group.status().unwrap().log_len;
-            let r_ddl = group.propose_cmd_local(
-                MultiRaftCmd::ExecuteDdl {
-                    fencing_term: 0,
-                    sql: (*sql).to_string(),
-                    caller_role: role.map(str::to_string),
-                },
-                None,
-            );
-            assert!(
-                r_ddl.is_err(),
-                "ExecuteDdl ({label}) must be refused on leader, got {r_ddl:?}"
-            );
-            assert_eq!(
-                group.status().unwrap().log_len,
-                before,
-                "ExecuteDdl ({label}) must not advance Raft log"
-            );
+        for (i, (name, sql, mig_sql, role, key, ch_dialect)) in cases.iter().enumerate() {
+            // Path 1: ExecuteDdl
+            let idx_ddl = propose_and_apply_all(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: (*sql).to_string(),
+                caller_role: Some((*role).to_string()),
+            });
+            assert_recorded_and_follow_span(&format!("{name}/ExecuteDdl"), idx_ddl, true, &mut span_seq);
 
-            let r_http = group.propose_cmd_local(mk_http_query(sql, key), None);
-            assert!(
-                r_http.is_err(),
-                "HTTP /api/v1/query ({label}) must be refused on leader, got {r_http:?}"
-            );
-            assert_eq!(
-                group.status().unwrap().log_len,
-                before,
-                "HTTP /api/v1/query ({label}) must not advance Raft log"
-            );
+            // Path 2: POST /api/v1/query
+            let idx_q = propose_and_apply_all(mk_http_query(sql, key, *ch_dialect));
+            assert_recorded_and_follow_span(&format!("{name}//api/v1/query"), idx_q, false, &mut span_seq);
 
-            let r_mcp = group.propose_cmd_local(mk_mcp_query(sql, key), None);
-            assert!(
-                r_mcp.is_err(),
-                "POST /mcp ({label}) must be refused on leader, got {r_mcp:?}"
-            );
-            assert_eq!(
-                group.status().unwrap().log_len,
-                before,
-                "POST /mcp ({label}) must not advance Raft log"
-            );
+            // Path 3: POST / (ClickHouse HTTP)
+            let idx_ch = propose_and_apply_all(mk_ch_query(sql, key));
+            assert_recorded_and_follow_span(&format!("{name}/POST_CH"), idx_ch, false, &mut span_seq);
+
+            // Path 4: Migration (/api/v1/admin/migrations/record)
+            let idx_mig = propose_and_apply_all(mk_mig_record(&format!("mig_{name}_{i}"), mig_sql, "k-admin-sn"));
+            assert_recorded_and_follow_span(&format!("{name}/migration"), idx_mig, false, &mut span_seq);
+
+            // Path 5: POST /mcp
+            let idx_mcp = propose_and_apply_all(mk_mcp_query(sql, key));
+            assert_recorded_and_follow_span(&format!("{name}//mcp"), idx_mcp, false, &mut span_seq);
         }
 
-        // Named `dataset('ds1')` remains allowed under spans RLS.
-        let before_named = group.status().unwrap().last_applied;
-        let named_idx = commit(MultiRaftCmd::ExecuteDdl {
-            fencing_term: 0,
-            sql: "DELETE FROM own WHERE id IN (SELECT item_id FROM dataset('ds1'))".into(),
-            caller_role: Some("r_sn".into()),
-        });
-        assert!(named_idx > before_named, "dataset('ds1') subquery must be accepted");
+        // Verify the 3 statements previously refused by mistake now apply cleanly on all 3 servers:
+        // (1) CTEs named `dataset`, `datasets`, `generations`
+        // (2) Customer custom tables named `dataset`, `datasets`, `generations`
+        // (3) A large view (250 rows) with `project_id` exposed
+        for (cte_name, row_val) in [
+            ("dataset", "cte_dataset_ok"),
+            ("datasets", "cte_datasets_ok"),
+            ("generations", "cte_generations_ok"),
+        ] {
+            commit_all(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: format!(
+                    "CREATE MATERIALIZED VIEW mv_cte_{cte_name} AS WITH {cte_name} AS (SELECT '{row_val}' AS id) SELECT id FROM {cte_name}"
+                ),
+                caller_role: Some("r_sn".into()),
+            });
+        }
 
-        node.stop();
+        for (tbl_name, row_val) in [
+            ("dataset", "cust_dataset_ok"),
+            ("datasets", "cust_datasets_ok"),
+            ("generations", "cust_generations_ok"),
+        ] {
+            commit_all(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: format!(
+                    "CREATE TABLE {tbl_name} (id String) ENGINE = MergeTree() ORDER BY id"
+                ),
+                caller_role: Some("r_sn".into()),
+            });
+            commit_all(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: format!("INSERT INTO {tbl_name} VALUES ('{row_val}')"),
+                caller_role: Some("r_sn".into()),
+            });
+            commit_all(mk_http_query(
+                &format!("CREATE MATERIALIZED VIEW mv_cust_{tbl_name} AS SELECT id FROM {tbl_name}"),
+                "k-role-sn",
+                false,
+            ));
+        }
+
+        // Large view over 250 spans with `project_id` exposed.
+        {
+            let mut spans_json_items = Vec::with_capacity(250);
+            for k in 0..250u64 {
+                spans_json_items.push(format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"large_{k}","start_ns":{},"end_ns":{},"attributes":{{"project_id":"a"}}}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                    now + 1000 + k,
+                    now + 1010 + k
+                ));
+            }
+            let batch_body = format!(r#"{{"spans":[{}]}}"#, spans_json_items.join(","));
+            commit_all(MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(batch_body.as_bytes()),
+                headers: BTreeMap::from([
+                    ("content-type".to_string(), "application/json".to_string()),
+                    ("x-api-key".to_string(), "k-admin-sn".to_string()),
+                ]),
+                auth_token: Some("k-admin-sn".into()),
+                principal: None,
+            });
+            commit_all(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: "CREATE VIEW v_large_spans AS SELECT name, project_id FROM spans".into(),
+                caller_role: None,
+            });
+            commit_all(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: "GRANT SELECT ON v_large_spans TO r_sn".into(),
+                caller_role: None,
+            });
+            commit_all(mk_ch_query(
+                "CREATE MATERIALIZED VIEW mv_large_ok AS SELECT name FROM v_large_spans WHERE name = 'large_249'",
+                "k-role-sn",
+            ));
+        }
+
+        for (i, (g, db)) in groups.iter().zip(&dbs).enumerate() {
+            let st = g.status().unwrap();
+            assert!(
+                st.last_apply_error.is_none(),
+                "node {i} halted after allowed statements: {:?}",
+                st.last_apply_error
+            );
+            assert!(
+                !g.runtime.lock().unwrap().apply_halted,
+                "node {i} halted after allowed statements"
+            );
+            for (mv, col, expected) in [
+                ("mv_cte_dataset", "id", "cte_dataset_ok"),
+                ("mv_cte_datasets", "id", "cte_datasets_ok"),
+                ("mv_cte_generations", "id", "cte_generations_ok"),
+                ("mv_cust_dataset", "id", "cust_dataset_ok"),
+                ("mv_cust_datasets", "id", "cust_datasets_ok"),
+                ("mv_cust_generations", "id", "cust_generations_ok"),
+                ("mv_large_ok", "name", "large_249"),
+            ] {
+                let q = db.query(&format!("SELECT {col} FROM {mv}")).unwrap();
+                assert_eq!(
+                    q.rows,
+                    vec![vec![JsonValue::String(expected.into())]],
+                    "node {i} view {mv} mismatch"
+                );
+            }
+        }
+
+        for n in &nodes {
+            n.stop();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

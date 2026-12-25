@@ -17226,7 +17226,13 @@ fn handle_mcp_rpc(
                             {
                                 mcp_jsonrpc_err(id, -32003, &msg)
                             } else {
-                                mcp_tool_result(id, msg, true)
+                                let (_, err_class) = db_error_http_class(&e);
+                                let resp = mcp_tool_result(id, msg, true);
+                                if err_class == "deterministic_client" {
+                                    resp.with_header("X-TrajectDB-Error-Class", err_class)
+                                } else {
+                                    resp
+                                }
                             }
                         }
                     }
