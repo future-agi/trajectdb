@@ -1446,6 +1446,24 @@ pub(crate) fn with_worker_legacy_relational_type_coercion<R>(
     f()
 }
 
+/// Run `f` with this thread's [`legacy_strict_temporal_timezone_arg_active`] flag set to
+/// `legacy`, restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_legacy_strict_temporal_timezone_arg<R>(
+    legacy: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_STRICT_TEMPORAL_TIMEZONE_ARG.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(
+        WORKER_LEGACY_STRICT_TEMPORAL_TIMEZONE_ARG.with(|c| c.replace(legacy)),
+    );
+    f()
+}
+
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
 /// replicated-apply state) so unrelated worker-side gates remain unchanged at level 1.
 #[inline]

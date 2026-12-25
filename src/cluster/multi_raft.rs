@@ -16802,13 +16802,21 @@ impl ShardRaftGroup {
                                 {
                                     qctx.branch = Some(br);
                                 }
+                                let mat_level = self.effective_apply_level_snapshot();
+                                let legacy_tz = mat_level
+                                    < crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG;
                                 if let Some(mat) =
-                                    crate::query::executor::materialize_builtin_insert_for_replication(
-                                        &self.db,
-                                        &stmt,
-                                        &active_db,
-                                        verified.resolved_role.as_deref(),
-                                        &qctx,
+                                    crate::cluster::apply_level::with_worker_legacy_strict_temporal_timezone_arg(
+                                        legacy_tz,
+                                        || {
+                                            crate::query::executor::materialize_builtin_insert_for_replication(
+                                                &self.db,
+                                                &stmt,
+                                                &active_db,
+                                                verified.resolved_role.as_deref(),
+                                                &qctx,
+                                            )
+                                        },
                                     )?
                                 {
                                     let mut env = BTreeMap::new();
@@ -48524,7 +48532,7 @@ mod tests {
                         "%H",
                         "America/New_York",
                     )
-                    .is_err(),
+                    .is_ok(),
                     json_truthy_for_test(&JsonValue::UInt(u64::MAX)),
                     json_truthy_for_test(&JsonValue::UInt(0)),
                 )
@@ -48536,12 +48544,12 @@ mod tests {
             );
             assert!(
                 helper_rows.iter().all(
-                    |&(_, strict_tz, tz_err, uint_max_truthy, uint_zero_truthy)| strict_tz
-                        && tz_err
+                    |&(_, strict_tz, tz_ok, uint_max_truthy, uint_zero_truthy)| strict_tz
+                        && tz_ok
                         && uint_max_truthy
                         && !uint_zero_truthy
                 ),
-                "all level-3 helper threads must enforce non-UTC timezone refusal and UInt64 truthiness: {helper_rows:?}"
+                "all level-3 helper threads must forward level-3 semantics, accept per-row zones inside apply, and enforce UInt64 truthiness: {helper_rows:?}"
             );
         });
 
@@ -87981,6 +87989,275 @@ mod routed_replication_tests {
             }
             drop(group);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temporal_timezone_constant_prescan_mem_vs_disk_insert_defaults_and_v1132_parity() {
+        let dir = temp_dir("tz_prescan_parity");
+
+        // 1. View with calculated constant timezone `concat('America/', 'New_York')` AND
+        //    a date predicate that prunes the old span on disk: in-memory vs flushed-to-files
+        //    must produce identical results at levels 1, 2, and 3.
+        // 2025-09-03 09:00:00 UTC (before 2026-12-01 so segment zone-map pruning skips it on disk).
+        let old_ts_ns: u64 = 1_756_890_000_000_000_000;
+        let view_sql = "CREATE MATERIALIZED VIEW ny_calc_mv AS             SELECT span_id FROM spans             WHERE formatDateTime(start_time, '%H', concat('America/', 'New_York')) = '09'               AND start_time >= '2026-12-01'";
+
+        for (apply_level, expect_view_created) in [(1u32, true), (2u32, true), (3u32, false)] {
+            for flushed in [false, true] {
+                let label = format!("calc_mv_l{apply_level}_{}", if flushed { "disk" } else { "mem" });
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(&label))).unwrap());
+                db.ingest_span(Span {
+                    trace_id: TraceId([1; 16]),
+                    span_id: SpanId([1; 8]),
+                    name: "old_span".into(),
+                    start_ns: old_ts_ns,
+                    end_ns: old_ts_ns + 1_000,
+                    ..Default::default()
+                })
+                .unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19997".to_string())]),
+                    dir.join(format!("{label}_raft")),
+                    db.clone(),
+                );
+                cfg.apply_level_max_override = Some(apply_level);
+                let group = ShardRaftGroup::open(cfg).unwrap();
+
+                let entry = RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, view_sql.into(), None)
+                        .to_log_bytes(apply_level),
+                };
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![entry],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply);
+                group.apply_committed().unwrap();
+                assert!(!db.is_multi_raft_apply_halted());
+
+                let query_mv = db.query("SELECT span_id FROM ny_calc_mv");
+                if expect_view_created {
+                    let rows = query_mv
+                        .unwrap_or_else(|e| panic!("{label}: expected MV to exist: {e}"))
+                        .rows;
+                    assert!(rows.is_empty(), "{label}: old span before 2026-12-01 should be filtered");
+                } else {
+                    assert!(
+                        query_mv.is_err(),
+                        "{label}: level-3 MV with calculated non-UTC timezone must be refused"
+                    );
+                }
+                drop(group);
+            }
+        }
+
+        // 2. INSERT ... VALUES and CREATE TABLE ... DEFAULT with a zone in an entry at level 3
+        //    and directly on one server.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("l3_ins_def"))).unwrap());
+            db.query("CREATE TABLE tz_ins (id Int64, ts DateTime) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+
+            // Direct CREATE TABLE with non-UTC string DEFAULT must return an error (not silently NULL).
+            assert!(
+                db.query(
+                    "CREATE TABLE bad_def (id Int64, d Nullable(DateTime) DEFAULT toDateTime('2026-01-01 00:00:00', 'America/New_York')) ENGINE = MergeTree ORDER BY id"
+                )
+                .is_err(),
+                "CREATE TABLE with non-UTC string toDateTime DEFAULT must fail"
+            );
+            assert!(
+                db.query(
+                    "CREATE TABLE bad_def_calc (id Int64, d Nullable(DateTime) DEFAULT toDateTime('2026-01-01 00:00:00', concat('America/', 'New_York'))) ENGINE = MergeTree ORDER BY id"
+                )
+                .is_err(),
+                "CREATE TABLE with calculated non-UTC toDateTime DEFAULT must fail"
+            );
+
+            // Direct CREATE TABLE with numeric toDateTime DEFAULT succeeds and stores non-NULL timestamp.
+            db.query(
+                "CREATE TABLE num_def (id Int64, d Nullable(DateTime) DEFAULT toDateTime(1767225600, 'America/New_York')) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO num_def (id) VALUES (1)").unwrap();
+            let def_rows = db.query("SELECT d FROM num_def WHERE id = 1").unwrap().rows;
+            assert_eq!(
+                def_rows,
+                vec![vec![JsonValue::Int(1_767_225_600_000_000_000)]],
+                "numeric toDateTime DEFAULT must store the epoch timestamp, not NULL"
+            );
+
+            // Replicated level-3 INSERT ... VALUES with literal and calculated non-UTC zones: refused.
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                dir.join("l3_ins_def_raft"),
+                db.clone(),
+            ))
+            .unwrap();
+            let e1 = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(
+                    1,
+                    "INSERT INTO tz_ins VALUES (1, toDateTime('2026-01-01 00:00:00', 'America/New_York'))".into(),
+                    None,
+                )
+                .to_log_bytes(3),
+            };
+            let e2 = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(
+                    1,
+                    "INSERT INTO tz_ins VALUES (2, toDateTime('2026-01-01 00:00:00', concat('America/', 'New_York')))".into(),
+                    None,
+                )
+                .to_log_bytes(3),
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![e1, e2],
+                leader_commit: 2,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            group.apply_committed().unwrap();
+            assert!(!db.is_multi_raft_apply_halted());
+            let ins_rows = db.query("SELECT id FROM tz_ins").unwrap().rows;
+            assert!(
+                ins_rows.is_empty(),
+                "level-3 INSERT ... VALUES with non-UTC timezone must be refused: {ins_rows:?}"
+            );
+            drop(group);
+        }
+
+        // 3. Restored v1.13.2 queries: UTC aliases (Etc/UCT, Zulu, Universal, Greenwich, GMT+0/-0)
+        //    and numeric first argument in toDateTime / toDateTime64.
+        {
+            let db = TrajectDb::open(DbConfig::new(dir.join("v1132_queries"))).unwrap();
+            db.query("CREATE TABLE ts_q (id Int64, ts DateTime) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO ts_q VALUES (1, '2026-01-01 09:00:00')")
+                .unwrap();
+            for alias in [
+                "Etc/UCT",
+                "UCT",
+                "Zulu",
+                "Etc/Zulu",
+                "Universal",
+                "Etc/Universal",
+                "Greenwich",
+                "Etc/Greenwich",
+                "GMT+0",
+                "Etc/GMT+0",
+                "GMT-0",
+                "Etc/GMT-0",
+            ] {
+                let rows = db
+                    .query(&format!("SELECT toHour(ts, '{alias}') FROM ts_q"))
+                    .unwrap_or_else(|e| panic!("UTC alias {alias} must be accepted: {e}"))
+                    .rows;
+                assert_eq!(rows, vec![vec![JsonValue::Int(9)]], "alias {alias}");
+            }
+            let num_dt = db
+                .query("SELECT toDateTime(1767225600, 'America/New_York'), toDateTime64(1767225600, 3, 'America/New_York')")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                num_dt,
+                vec![vec![
+                    JsonValue::Int(1_767_225_600_000_000_000),
+                    JsonValue::Int(1_767_225_600_000_000_000),
+                ]]
+            );
+            // Constant timezone expression whose evaluation fails must be refused up front.
+            assert!(
+                db.query("SELECT toHour(ts, replaceRegexpAll('x', '(', 'y')) FROM ts_q WHERE 1 = 0")
+                    .is_err(),
+                "constant timezone expression that fails evaluation must be refused even on 0 rows"
+            );
+            // Server/session function in timezone arg is NOT evaluated statically on 0 rows,
+            // but IS checked per row on a direct query when a row is evaluated.
+            let zero_rows = db
+                .query("SELECT toHour(ts, currentUser()) FROM ts_q WHERE 1 = 0")
+                .unwrap()
+                .rows;
+            assert!(zero_rows.is_empty());
+            assert!(
+                db.query("SELECT toHour(ts, currentUser()) FROM ts_q")
+                    .is_err(),
+                "direct query with non-UTC currentUser() timezone must still fail per row"
+            );
+        }
+
+        // 4. Level 1 & 2 HTTP INSERT INTO spans ... toDateTime64(..., 'America/New_York') is accepted
+        //    on a new leader while the shard is at level 1 or 2, and refused once the shard is at level 3.
+        for (max_level, expect_ok) in [(1u32, true), (2u32, true), (3u32, false)] {
+            let label = format!("http_spans_ins_l{max_level}");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(&label))).unwrap());
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join(format!("{label}_raft")),
+                db.clone(),
+            );
+            cfg.apply_level_max_override = Some(max_level);
+            let leader = ShardRaftGroup::open(cfg).unwrap();
+            let _ = leader.trigger_election().unwrap();
+            leader.apply_committed().unwrap();
+            let _ = leader.maybe_propose_apply_level_adoption().unwrap();
+            leader.apply_committed().unwrap();
+            assert_eq!(leader.apply_level(), max_level);
+
+            let body = br#"{"query":"INSERT INTO spans (name, start_time) VALUES ('s1', toDateTime64('2026-12-18 12:34:56.789', 3, 'America/New_York'))"}"#;
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64_encode(body),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            };
+            let res = leader.propose_cmd_local(cmd, None);
+            if expect_ok {
+                let _ = res.unwrap_or_else(|e| panic!("{label}: HTTP spans insert at level {max_level} must succeed: {e}"));
+                leader.apply_committed().unwrap();
+                let cnt = db.query("SELECT count(*) FROM spans").unwrap().rows;
+                assert_eq!(cnt, vec![vec![JsonValue::Int(1)]], "{label}: expected 1 span");
+            } else {
+                assert!(
+                    res.is_err(),
+                    "{label}: HTTP spans insert with non-UTC zone at level 3 must be refused"
+                );
+            }
+            drop(leader);
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 
