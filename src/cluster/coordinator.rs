@@ -5130,20 +5130,31 @@ fn is_legacy_missing_resolve_tables_route(status: u16, msg: &str) -> bool {
             || low.contains("route not found"))
 }
 
+/// Short timeout for metadata-only `POST /api/v1/internal/resolve-tables` routing probes so a
+/// stalled or unreachable shard fails over promptly to a healthy writer instead of blocking for
+/// the full 60-second `SHARD_RPC_TIMEOUT`.
+const RESOLVE_TABLES_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Ask one healthy shard writer (via [`leader_first_read_endpoints`], never stateless readers)
 /// at `POST /api/v1/internal/resolve-tables` (with the caller's exact auth headers, zero row
 /// loading) how each exact-cased `default`-database table spelling resolves.
 ///
-/// Returns `(single_shard_tables, shadowed_builtin_tables)` with exact query spellings preserved:
-/// - `single_shard_tables`: spellings that resolve to an unshadowed `default`-db built-in reference
-///   table or a caller-visible registered external lake table.
-/// - `shadowed_builtin_tables`: `default`-db built-in reference spellings (`generations`,
-///   `Generations`, `dataset_runs`, `experiment`, `experiments`) that resolve to a sharded customer
-///   table/view/MV.
+/// Shards with at least one non-ejected writer endpoint are probed first with a short timeout
+/// ([`RESOLVE_TABLES_PROBE_TIMEOUT`]).
+///
+/// Returns `(single_shard_tables, customer_tables)` with exact query spellings preserved:
+/// - `single_shard_tables`: spellings that explicitly answered `"single_shard"` (unshadowed
+///   `default`-db built-in reference table or caller-visible registered external lake/SQL table).
+///   Only names in this set are read from a single shard; everything else (including `"customer"`
+///   and `"not_found"`) reads across all shards so each shard enforces its own access checks.
+/// - `customer_tables`: spellings that explicitly answered `"customer"` (sharded customer table,
+///   incremental MV, view, or relational table), used by shuffle joins to send the written name
+///   when it shadows a built-in table spelling.
 ///
 /// During rolling upgrades from `v1.13.2`, shards lacking `/api/v1/internal/resolve-tables` answer
 /// 404 (`route not found`) or legacy non-admin/read-only 403; the coordinator tries the next shard
-/// and, if no shard supports the route, falls back conservatively to scattering across all shards.
+/// and, if no shard supports the route, returns empty sets so all probed tables scatter across
+/// all shards while built-in aliases keep sending their canonical shuffle names.
 /// Real `401` and `403` errors are passed through directly; network/5xx failures return `503`.
 fn probe_shard_table_routing(
     state: &CoordinatorState,
@@ -5182,11 +5193,24 @@ fn probe_shard_table_routing(
         .collect();
     probe_hdrs.push(("Content-Type".into(), "application/json".into()));
 
-    let mut last_err: Option<(u16, String)> = None;
-    let mut saw_legacy_route = false;
+    // Try shards with at least one healthy (non-ejected) writer endpoint before any shard whose
+    // writers are currently ejected, preserving shard order within each group.
+    let mut healthy_shards: Vec<(u32, Vec<String>)> = Vec::with_capacity(shards.len());
+    let mut ejected_shards: Vec<(u32, Vec<String>)> = Vec::new();
     for (shard_id, shard_eps) in shards {
         let writer_eps = leader_first_read_endpoints(state, *shard_id, shard_eps);
-        match send_with_safe_failover(
+        if writer_eps.iter().any(|ep| !state.health.is_ejected(ep)) {
+            healthy_shards.push((*shard_id, writer_eps));
+        } else {
+            ejected_shards.push((*shard_id, writer_eps));
+        }
+    }
+    healthy_shards.extend(ejected_shards);
+
+    let mut last_err: Option<(u16, String)> = None;
+    let mut saw_legacy_route = false;
+    for (shard_id, writer_eps) in healthy_shards {
+        match send_with_safe_failover_with_timeout(
             state,
             &writer_eps,
             "POST",
@@ -5195,6 +5219,7 @@ fn probe_shard_table_routing(
             &probe_hdrs,
             true,
             256 * 1024,
+            RESOLVE_TABLES_PROBE_TIMEOUT,
         ) {
             Ok((200, resp_bytes)) => {
                 if let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
@@ -5202,7 +5227,7 @@ fn probe_shard_table_routing(
                     && let Some(tbl_obj) = v.get("tables").and_then(|t| t.as_object())
                 {
                     let mut single_shard = HashSet::new();
-                    let mut shadowed_builtins = HashSet::new();
+                    let mut customer_tables = HashSet::new();
                     let mut all_valid = true;
                     for name in &sorted_names {
                         match tbl_obj.get(name).and_then(|k| k.as_str()) {
@@ -5210,12 +5235,7 @@ fn probe_shard_table_routing(
                                 single_shard.insert(name.clone());
                             }
                             Some("customer") => {
-                                if matches!(
-                                    name.to_ascii_lowercase().as_str(),
-                                    "experiments" | "generations" | "dataset_runs" | "experiment"
-                                ) {
-                                    shadowed_builtins.insert(name.clone());
-                                }
+                                customer_tables.insert(name.clone());
                             }
                             Some("not_found") => {}
                             _ => {
@@ -5225,7 +5245,7 @@ fn probe_shard_table_routing(
                         }
                     }
                     if all_valid {
-                        return Ok((single_shard, shadowed_builtins));
+                        return Ok((single_shard, customer_tables));
                     }
                 }
                 last_err = Some((
@@ -5268,17 +5288,9 @@ fn probe_shard_table_routing(
     }
     if saw_legacy_route {
         // Every reachable shard runs a build without `/api/v1/internal/resolve-tables`:
-        // fall back conservatively by treating probed names as customer tables and scattering.
-        let shadowed_builtins: HashSet<String> = sorted_names
-            .into_iter()
-            .filter(|name| {
-                matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "experiments" | "generations" | "dataset_runs" | "experiment"
-                )
-            })
-            .collect();
-        return Ok((HashSet::new(), shadowed_builtins));
+        // scatter across all shards (`single_shard_tables` empty) and keep canonical names for
+        // built-in aliases (`customer_tables` empty) so legacy shards recognize them.
+        return Ok((HashSet::new(), HashSet::new()));
     }
     Err((
         503,
@@ -15491,7 +15503,7 @@ fn expr_is_tableless_in_scope(
 ) -> bool {
     use crate::query::ast::Expr;
     match e {
-        Expr::Literal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => true,
+        Expr::Literal(_) | Expr::Ordinal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => true,
         Expr::Function { args, .. } => args
             .iter()
             .all(|a| expr_is_tableless_in_scope(a, ctes, depth)),
@@ -17512,7 +17524,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     // Ask one healthy shard (metadata-only, caller-scoped, zero row loading) what each referenced
     // `default`-database table resolves to. On probe failure, return a retryable 503 error rather
     // than guessing.
-    let (single_shard_tables, shadowed_builtin_tables) = if shards.len() > 1 && !single_shard_meta {
+    let (single_shard_tables, customer_tables) = if shards.len() > 1 && !single_shard_meta {
         let mut default_probe_tables = HashSet::new();
         if let Some(ref sel) = parsed_select {
             collect_default_db_probe_tables(
@@ -17662,7 +17674,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                     .with_spill_key_ring(state.spill_key_ring.clone())
                     .with_broadcast_dimension_tables(state.broadcast_dimension_tables.clone())
                     .with_external_lake_tables(single_shard_tables.clone())
-                    .with_shadowed_builtin_tables(shadowed_builtin_tables.clone())
+                    .with_customer_tables(customer_tables.clone())
                     .with_per_shard_exclude_headers(per_shard_exclude)
                     .with_fwd_headers(fwd_hdrs.to_vec());
                 let shuffle_fetcher = |shard_idx: usize,
@@ -25244,6 +25256,33 @@ fn send_with_safe_failover(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn send_with_safe_failover_with_timeout(
+    state: &CoordinatorState,
+    endpoints: &[String],
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    allow_in_flight_retry: bool,
+    max_resp_bytes: usize,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>)> {
+    let (status, _hdrs, rbody) = send_with_safe_failover_budgeted_with_headers_timeout(
+        state,
+        endpoints,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        allow_in_flight_retry,
+        max_resp_bytes,
+        None,
+        timeout,
+    )?;
+    Ok((status, rbody))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn send_with_safe_failover_budgeted(
     state: &CoordinatorState,
     endpoints: &[String],
@@ -25281,6 +25320,33 @@ fn send_with_safe_failover_budgeted_with_headers(
     max_resp_bytes: usize,
     shared_fanin: Option<(&AtomicU64, u64)>,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
+    send_with_safe_failover_budgeted_with_headers_timeout(
+        state,
+        endpoints,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        allow_in_flight_retry,
+        max_resp_bytes,
+        shared_fanin,
+        SHARD_RPC_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_with_safe_failover_budgeted_with_headers_timeout(
+    state: &CoordinatorState,
+    endpoints: &[String],
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    allow_in_flight_retry: bool,
+    max_resp_bytes: usize,
+    shared_fanin: Option<(&AtomicU64, u64)>,
+    timeout: Duration,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
     let has_idemp_key = fwd_hdrs.iter().any(|(k, v)| {
         let t = v.trim();
         k.eq_ignore_ascii_case("idempotency-key") && !t.is_empty() && t.len() <= 256
@@ -25299,7 +25365,7 @@ fn send_with_safe_failover_budgeted_with_headers(
     let mut overload_retry_used = false;
 
     for (ep_idx, ep) in ordered.iter().enumerate() {
-        match http_call_pooled_with_headers(
+        match http_call_pooled_with_headers_timeout(
             state,
             ep,
             method,
@@ -25310,6 +25376,7 @@ fn send_with_safe_failover_budgeted_with_headers(
             shared_fanin,
             is_read_idempotent || has_idemp_key,
             state.effective_client_tls(),
+            timeout,
         ) {
             Ok((503, resp_hdrs, rbody)) if is_overload_503(&resp_hdrs) => {
                 // The replica is busy and refused the request before running it. It is not
@@ -25368,7 +25435,7 @@ fn send_with_safe_failover_budgeted_with_headers(
                 // Retry a keyed write once at the same endpoint. Only that process
                 // may have its receipt, and even there a restart or eviction loses it.
                 if !is_read_idempotent && has_idemp_key
-                    && let Ok((st, hdrs, rbody)) = http_call_pooled_with_headers(
+                    && let Ok((st, hdrs, rbody)) = http_call_pooled_with_headers_timeout(
                         state,
                         ep,
                         method,
@@ -25379,6 +25446,7 @@ fn send_with_safe_failover_budgeted_with_headers(
                         shared_fanin,
                         true,
                         state.effective_client_tls(),
+                        timeout,
                     ) {
                         state.health.record_success(ep);
                         if primary.is_some_and(|p| p != ep.as_str()) {
@@ -25569,6 +25637,35 @@ fn http_call_pooled_with_headers(
     allow_stale_read_retry: bool,
     tls_override: Option<&TlsClientConfig>,
 ) -> std::result::Result<ShardHttpResponse, ShardCallError> {
+    http_call_pooled_with_headers_timeout(
+        state,
+        endpoint,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        max_resp_bytes,
+        shared_fanin,
+        allow_stale_read_retry,
+        tls_override,
+        SHARD_RPC_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_call_pooled_with_headers_timeout(
+    state: &CoordinatorState,
+    endpoint: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    max_resp_bytes: usize,
+    shared_fanin: Option<(&AtomicU64, u64)>,
+    allow_stale_read_retry: bool,
+    tls_override: Option<&TlsClientConfig>,
+    timeout: Duration,
+) -> std::result::Result<ShardHttpResponse, ShardCallError> {
     if path.bytes().any(|b| b == b'\r' || b == b'\n') {
         return Err(ShardCallError::ConnectFailed(DbError::InvalidArgument(
             "request path contains control characters".into(),
@@ -25607,17 +25704,26 @@ fn http_call_pooled_with_headers(
     // Attempt 1: try pooled Keep-Alive connection if available; NEVER resend non-idempotent writes
     // if EOF occurs AFTER request bytes were already written (`allow_stale_read_retry == false`)!
     if let Some(mut pooled) = state.pool.take_idle(endpoint) {
-        match send_and_read_on_stream(
+        if timeout != SHARD_RPC_TIMEOUT {
+            let _ = pooled.set_read_timeout(Some(timeout));
+            let _ = pooled.set_write_timeout(Some(timeout));
+        }
+        match send_and_read_on_stream_with_timeout(
             &mut pooled,
             req_head.as_bytes(),
             body,
             max_resp_bytes,
             shared_fanin,
             allow_stale_read_retry,
+            timeout,
         ) {
             Ok((status, resp_hdrs, resp_body, can_reuse)) => {
                 state.pooled_reuses.fetch_add(1, Ordering::Relaxed);
                 if can_reuse {
+                    if timeout != SHARD_RPC_TIMEOUT {
+                        let _ = pooled.set_read_timeout(Some(SHARD_RPC_TIMEOUT));
+                        let _ = pooled.set_write_timeout(Some(SHARD_RPC_TIMEOUT));
+                    }
                     state.pool.return_idle(endpoint, pooled);
                 }
                 return Ok((status, resp_hdrs, resp_body));
@@ -25636,19 +25742,36 @@ fn http_call_pooled_with_headers(
     }
 
     // Attempt 2: fresh TCP (+ TLS with preserved headless DNS SNI!) connection with strict connect_timeout!
-    let (mut stream, _) = state
-        .pool
-        .connect_fresh(endpoint, tls_override, None, sni_override.as_deref())?;
-    match send_and_read_on_stream(
+    let connect_override = if timeout != SHARD_RPC_TIMEOUT {
+        Some(timeout.min(state.pool.connect_timeout))
+    } else {
+        None
+    };
+    let (mut stream, _) = state.pool.connect_fresh(
+        endpoint,
+        tls_override,
+        connect_override,
+        sni_override.as_deref(),
+    )?;
+    if timeout != SHARD_RPC_TIMEOUT {
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+    }
+    match send_and_read_on_stream_with_timeout(
         &mut stream,
         req_head.as_bytes(),
         body,
         max_resp_bytes,
         shared_fanin,
         false,
+        timeout,
     ) {
         Ok((status, resp_hdrs, resp_body, can_reuse)) => {
             if can_reuse {
+                if timeout != SHARD_RPC_TIMEOUT {
+                    let _ = stream.set_read_timeout(Some(SHARD_RPC_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(SHARD_RPC_TIMEOUT));
+                }
                 state.pool.return_idle(endpoint, stream);
             }
             Ok((status, resp_hdrs, resp_body))
@@ -25887,15 +26010,16 @@ fn read_exact_resilient(
 
 type HttpStreamResponse = (u16, HashMap<String, String>, Vec<u8>, bool);
 
-fn send_and_read_on_stream(
+fn send_and_read_on_stream_with_timeout(
     stream: &mut MaybeTlsStream,
     req_head: &[u8],
     body: &[u8],
     max_resp_bytes: usize,
     shared_fanin: Option<(&AtomicU64, u64)>,
     allow_stale_read_retry: bool,
+    timeout: Duration,
 ) -> std::result::Result<HttpStreamResponse, StreamIoErr> {
-    let write_deadline = Instant::now() + SHARD_RPC_TIMEOUT;
+    let write_deadline = Instant::now() + timeout;
     if body.is_empty() {
         write_all_resilient(stream, req_head, write_deadline, true)?;
     } else if body.len() <= 512 * 1024 {
@@ -25926,7 +26050,7 @@ fn send_and_read_on_stream(
     read_http_response_from_stream_budgeted(
         stream,
         max_resp_bytes,
-        SHARD_RPC_TIMEOUT,
+        timeout,
         shared_fanin,
         allow_stale_read_retry,
     )
@@ -55403,5 +55527,129 @@ mod route_fence_cutover_tests {
             vec![Expr::Literal(Literal::Int(1))],
             "shard re-parse of Dremel map_sql must preserve constant literal instead of ordinal"
         );
+    }
+
+    #[test]
+    fn coordinator_tableless_allows_order_by_and_group_by_ordinals() {
+        let cte_sql = "WITH c AS (SELECT 1 AS x) SELECT x FROM c ORDER BY 1";
+        let crate::query::ast::Statement::Select(cte_sel) =
+            crate::query::parser::parse_query(cte_sql).unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        assert!(
+            select_is_tableless_in_scope(&cte_sel, &HashSet::new(), 0),
+            "CTE over constants with ORDER BY 1 must be recognized as tableless"
+        );
+
+        let sub_sql = "SELECT x FROM (SELECT 1 AS x) s GROUP BY 1 ORDER BY 1";
+        let crate::query::ast::Statement::Select(sub_sel) =
+            crate::query::parser::parse_query(sub_sql).unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        assert!(
+            select_is_tableless_in_scope(&sub_sel, &HashSet::new(), 0),
+            "subquery over constants with GROUP BY 1 ORDER BY 1 must be recognized as tableless"
+        );
+    }
+
+    #[test]
+    fn coordinator_resolve_tables_probe_prefers_healthy_writer_and_uses_short_timeout() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let ok_hits = Arc::new(AtomicUsize::new(0));
+        let ok_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap().to_string();
+        let ok_hits_bg = Arc::clone(&ok_hits);
+        thread::spawn(move || {
+            for mut stream in ok_listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.starts_with("POST /api/v1/internal/resolve-tables ") {
+                    ok_hits_bg.fetch_add(1, Ordering::Relaxed);
+                }
+                let body = r#"{"tables":{"events":"single_shard"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let ejected_hits = Arc::new(AtomicUsize::new(0));
+        let ejected_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ejected_addr = ejected_listener.local_addr().unwrap().to_string();
+        let ejected_hits_bg = Arc::clone(&ejected_hits);
+        thread::spawn(move || {
+            for mut stream in ejected_listener.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.starts_with("POST /api/v1/internal/resolve-tables ") {
+                    ejected_hits_bg.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let tarpit_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tarpit_addr = tarpit_listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for stream in tarpit_listener.incoming().flatten() {
+                thread::spawn(move || {
+                    let _hold = stream;
+                    thread::sleep(Duration::from_secs(12));
+                });
+            }
+        });
+
+        let mut ring = ConsistentHashRing::new(16);
+        let s0_ep = format!("http://{ejected_addr}");
+        let s1_ep = format!("http://{ok_addr}");
+        ring.add_shard(0, vec![s0_ep.clone()]);
+        ring.add_shard(1, vec![s1_ep.clone()]);
+        let cfg = CoordinatorConfig::new("127.0.0.1:0");
+        let handle = spawn_coordinator_with_config(ring, cfg).unwrap();
+
+        // Mark shard 0 as known-down (ejected): probe MUST start with healthy shard 1 and never
+        // touch shard 0.
+        handle.state.health.record_failure(&s0_ep, true);
+        let shards_ejected = vec![(0u32, vec![s0_ep]), (1u32, vec![s1_ep.clone()])];
+        let names = HashSet::from(["events".to_string()]);
+        let (single, cust) =
+            probe_shard_table_routing(&handle.state, &shards_ejected, &names, &[]).unwrap();
+        assert!(single.contains("events"), "{single:?}");
+        assert!(cust.is_empty(), "{cust:?}");
+        assert_eq!(
+            ejected_hits.load(Ordering::Relaxed),
+            0,
+            "probe must not start with a shard already known to be down"
+        );
+        assert_eq!(ok_hits.load(Ordering::Relaxed), 1);
+
+        // Stalled shard 0 (accepts TCP and hangs for 12s): probe MUST fail over via short
+        // `RESOLVE_TABLES_PROBE_TIMEOUT` (~2s, not 60s) to healthy shard 1.
+        let tarpit_ep = format!("http://{tarpit_addr}");
+        let shards_tarpit = vec![(0u32, vec![tarpit_ep]), (1u32, vec![s1_ep])];
+        let t0 = Instant::now();
+        let (single2, _) =
+            probe_shard_table_routing(&handle.state, &shards_tarpit, &names, &[]).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(single2.contains("events"), "{single2:?}");
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "probe against stalled shard must time out quickly via RESOLVE_TABLES_PROBE_TIMEOUT, took {elapsed:?}"
+        );
+        assert_eq!(ok_hits.load(Ordering::Relaxed), 2);
+
+        handle.stop();
     }
 }

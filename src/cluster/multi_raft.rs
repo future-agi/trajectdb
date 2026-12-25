@@ -55807,6 +55807,7 @@ mod tests {
             "/api/v1/arrow/query",
             "/api/v1/internal/shuffle",
             "/api/v1/internal/dremel/query",
+            "/api/v1/internal/resolve-tables",
         ];
 
         let dir = temp_dir("router_write_route_grants");

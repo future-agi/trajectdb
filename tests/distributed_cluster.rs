@@ -1370,7 +1370,7 @@ fn test_coordinator_lake_name_collision_and_non_default_db_scatters() {
     let tenant_a = [("X-API-Key", "key_tenant_a")];
     let tenant_b = [("X-API-Key", "key_tenant_b")];
 
-    let pq_uri = format!("file://{}", pq_path.display());
+    let pq_uri = trajectdb::storage::iceberg::local_file_uri(&pq_path);
     for (tbl, tenant) in [
         ("events", "tenant_a"),
         ("metrics_ext", "default"),
@@ -1654,7 +1654,7 @@ fn test_coordinator_probe_default_customer_builtins_lake_only_role_300_views_and
     let admin = [("X-API-Key", "key_probe_admin")];
     let lake_only = [("X-API-Key", "key_lake_only")];
 
-    let pq_uri = format!("file://{}", pq_path.display());
+    let pq_uri = trajectdb::storage::iceberg::local_file_uri(&pq_path);
     for (tbl, tenant) in [
         ("lake_only_tbl", "tenant_lake_only"),
         ("v_bulk_299", "default"),
@@ -2179,9 +2179,9 @@ fn test_coordinator_probe_mixed_case_prefer_readers_dataset_runs_and_legacy_v113
     };
 
     // Register lake table `events` (2 rows) on all 3 writer shards (NOT on stateless reader).
+    let pq_uri = trajectdb::storage::iceberg::local_file_uri(&pq_path);
     let reg = format!(
-        r#"{{"name":"events","format":"parquet","location":"file://{}","tenant_id":"default"}}"#,
-        pq_path.display()
+        r#"{{"name":"events","format":"parquet","location":"{pq_uri}","tenant_id":"default"}}"#
     );
     let (st, body) = http_req_headers(
         &coord_addr,
@@ -2432,6 +2432,521 @@ fn test_coordinator_probe_mixed_case_prefer_readers_dataset_runs_and_legacy_v113
     coord_pref.stop();
     coord.stop();
     reader_srv.stop();
+    for h in shard_handles {
+        h.stop();
+    }
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+/// End-to-end 3-shard cluster regression test covering:
+/// 1. Cross-shard non-aggregate JOINs over built-in table aliases (`spans JOIN annotations`,
+///    `observations JOIN scores`, `spans JOIN dataset_runs`), including against a fake v1.13.2
+///    shard proxy that lacks `/api/v1/internal/resolve-tables` and refuses unknown shuffle table
+///    names (`dataset_runs`, `annotations`, `observations`, `eval_results`, `experiment`).
+/// 2. Customer tables named `generations`, `dataset_runs`, and `experiment` queried by a role
+///    whose RLS policy is ONLY on `spans` (reading all 3 shards via `resolve_caller_identity` and
+///    never falling back to single-shard routing).
+/// 3. Case-insensitive left-table qualification in cross-shard JOINs
+///    (`FROM Spans JOIN memories m ON spans.user_id = m.user_id`).
+/// 4. Tableless / CTE queries with ordinal `ORDER BY 1` and `GROUP BY 1` on a multi-shard cluster.
+/// 5. Fast probe failover skipping a known-down shard writer and succeeding promptly via a healthy
+///    shard writer.
+#[test]
+fn test_coordinator_alias_joins_spans_rls_case_left_ordinals_and_fast_probe() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use trajectdb::memory::{MemoryRecord, MemoryTier};
+    use trajectdb::model::eval::{EvalScore, Experiment, ScoreSource};
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "tdb_cluster_r4_all_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir).unwrap();
+
+    // Pick 9 trace IDs (3 per shard) deterministically via a temporary 3-shard ring.
+    let mut tmp_ring = ConsistentHashRing::new(128);
+    for sid in 0..3u32 {
+        tmp_ring.add_shard(sid, vec![format!("http://127.0.0.1:{}", 18000 + sid)]);
+    }
+    let tids = pick_trace_ids_per_shard(&tmp_ring, 3, 3); // [s0..s0, s1..s1, s2..s2]
+    assert_eq!(tids.len(), 9);
+
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for sid in 0..3usize {
+        let sdir = base_dir.join(format!("shard_{sid}"));
+        let db = TrajectDb::open(DbConfig::new(&sdir)).expect("open shard db");
+        db.create_role(RoleDef {
+            role_name: "admin_super".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_admin".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_role(RoleDef {
+            role_name: "role_owner_a".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_owner_a".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_owner_a".into(),
+            table_name: "*".into(),
+            role_name: "role_owner_a".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        // Role with RLS policy ONLY on `spans` (NOT `*` and NOT `generations`/`dataset_runs`/`experiment`).
+        db.create_role(RoleDef {
+            role_name: "role_spans_rls".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_spans_rls".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_spans_only_a".into(),
+            table_name: "spans".into(),
+            role_name: "role_spans_rls".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        // Other-tenant role with RLS policy ONLY on `spans` for tenant_b.
+        db.create_role(RoleDef {
+            role_name: "role_spans_rls_b".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_spans_rls_b".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_spans_only_b".into(),
+            table_name: "spans".into(),
+            role_name: "role_spans_rls_b".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_b".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Broadcast built-in experiment row present identically on all 3 shards.
+        db.put_experiment(Experiment {
+            experiment_id: "exp_alias_1".into(),
+            name: "run_alpha".into(),
+            dataset_name: "ds_eval".into(),
+            dataset_version: 1,
+            agent_name: "agent_x".into(),
+            agent_version: "1.0".into(),
+            model: "gpt-join-model".into(),
+            prompt_hash: String::new(),
+            config: std::collections::BTreeMap::new(),
+            created_ns: 1_000,
+        })
+        .unwrap();
+
+        // Seed 1 span, 1 score, and 1 memory directly on each shard such that JOIN keys
+        // cross shards (`shard sid`'s span matches `shard (sid + 1) % 3`'s score & memory!).
+        let tid = tids[sid * 3];
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("tenant_id".into(), JsonValue::String("tenant_a".into()));
+        let sp = Span {
+            trace_id: tid,
+            span_id: SpanId([0, 0, 0, 0, 0, 0, 0, (sid as u8) + 1]),
+            name: format!("join_key_{sid}"),
+            user_id: format!("user_{sid}"),
+            model: "gpt-join-model".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            attributes: attrs,
+            start_ns: 1_000 + sid as u64,
+            end_ns: 2_000 + sid as u64,
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp]).unwrap();
+
+        // Score lives on shard `sid` under a trace owned by shard `sid`, but its `name` matches
+        // the span on shard `(sid + 2) % 3` so `ON spans.name = annotations.name` MUST shuffle!
+        let matched_span_shard = (sid + 2) % 3;
+        let sc = EvalScore {
+            score_id: format!("sc_s{sid}"),
+            trace_id: tids[sid * 3 + 1],
+            span_id: None,
+            name: format!("join_key_{matched_span_shard}"),
+            value_num: Some((sid as f64) + 1.0),
+            value_bool: None,
+            value_cat: Some(format!("lbl_{matched_span_shard}")),
+            source: ScoreSource::Human,
+            evaluator_version: "1.0".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 3_000 + sid as u64,
+            version_ns: 3_000 + sid as u64,
+        };
+        db.put_score(sc).unwrap();
+
+        // Memory on shard `sid` matches `user_{(sid + 1) % 3}` (cross-shard user_id join!).
+        let matched_user_shard = (sid + 1) % 3;
+        let mem = MemoryRecord {
+            memory_id: format!("mem_s{sid}"),
+            tier: MemoryTier::Semantic,
+            agent_name: "agent_x".into(),
+            user_id: format!("user_{matched_user_shard}"),
+            conversation_id: String::new(),
+            content: format!("fact_for_u{matched_user_shard}"),
+            edges: Vec::new(),
+            confidence: 0.9,
+            salience: 0.8,
+            valid_from_ns: 4_000 + sid as u64,
+            valid_until_ns: None,
+            recorded_ns: 4_000 + sid as u64,
+            superseded_by: None,
+            source_trace_id: Some(tids[sid * 3 + 2]),
+            source_span_id: None,
+            tags: Vec::new(),
+            attributes: std::collections::BTreeMap::new(),
+        };
+        db.put_memory(mem).unwrap();
+
+        let h = spawn_server(db, "127.0.0.1:0", 4).expect("spawn shard http");
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+    }
+
+    let mut ring = ConsistentHashRing::new(128);
+    for (sid, addr) in shard_addrs.iter().enumerate() {
+        ring.add_shard(sid as u32, vec![format!("http://{addr}")]);
+    }
+    let coord = spawn_coordinator(ring.clone(), "127.0.0.1:0").expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+
+    let admin = [("X-API-Key", "key_admin")];
+    let spans_rls_a = [("X-API-Key", "key_spans_rls")];
+    let spans_rls_b = [("X-API-Key", "key_spans_rls_b")];
+
+    let query_hdrs = |addr: &str, sql: &str, hdrs: &[(&str, &str)]| -> JsonValue {
+        let payload = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.to_string()).to_canonical_string()
+        );
+        let (st, body) = http_req_headers(addr, "POST", "/api/v1/query", hdrs, payload.as_bytes());
+        assert_eq!(st, 200, "SQL `{sql}` failed ({st}): {body}");
+        json::parse(&body).expect("parse query json")
+    };
+    let rows_of = |v: &JsonValue| -> Vec<Vec<JsonValue>> {
+        v.get("rows")
+            .and_then(|r| r.as_array())
+            .map(|a| a.to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.as_array().map(|a| a.to_vec()).unwrap_or_default())
+            .collect()
+    };
+    let first_int_val = |v: &JsonValue| -> i64 {
+        v.get("rows")
+            .and_then(|r| r.as_array())
+            .and_then(|a| a.first())
+            .and_then(|r| r.as_array())
+            .and_then(|r| r.first())
+            .and_then(|c| c.as_i64())
+            .unwrap_or(-1)
+    };
+
+    // --- 1. Cross-shard non-aggregate JOINs over built-in aliases on modern 3-shard cluster ---
+    let r_spans_ann = rows_of(&query_hdrs(
+        &coord_addr,
+        "SELECT s.name, a.value_cat FROM spans s JOIN annotations a ON s.name = a.name ORDER BY s.name",
+        &admin,
+    ));
+    assert_eq!(
+        r_spans_ann.len(),
+        3,
+        "spans JOIN annotations across 3 shards must return 3 rows: {r_spans_ann:?}"
+    );
+
+    let r_obs_scores = rows_of(&query_hdrs(
+        &coord_addr,
+        "SELECT o.name, sc.value_cat FROM observations o JOIN scores sc ON o.name = sc.name ORDER BY o.name",
+        &admin,
+    ));
+    assert_eq!(
+        r_obs_scores.len(),
+        3,
+        "observations JOIN scores across 3 shards must return 3 rows: {r_obs_scores:?}"
+    );
+
+    let r_spans_dsr = rows_of(&query_hdrs(
+        &coord_addr,
+        "SELECT s.name, d.name FROM spans s JOIN dataset_runs d ON s.model = d.model ORDER BY s.name",
+        &admin,
+    ));
+    assert_eq!(
+        r_spans_dsr.len(),
+        3,
+        "spans JOIN dataset_runs across 3 shards must return 3 rows (not 9): {r_spans_dsr:?}"
+    );
+
+    // --- 1b. Fake v1.13.2 proxy refusing `/api/v1/internal/resolve-tables` AND unknown shuffle names ---
+    let rejected_unknown_tables = Arc::new(AtomicUsize::new(0));
+    let spawn_strict_v1132_proxy = |backend: String, rejected: Arc<AtomicUsize>| -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind v1132 proxy");
+        let proxy_addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let backend = backend.clone();
+                let rejected = Arc::clone(&rejected);
+                std::thread::spawn(move || {
+                    let mut client = stream;
+                    let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = client.read(&mut tmp) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr_str = String::from_utf8_lossy(&req_buf[..header_end]).to_string();
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while req_buf.len() < header_end + content_len {
+                        let Ok(n) = client.read(&mut tmp) else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let first_line = hdr_str.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST /api/v1/internal/resolve-tables ") {
+                        let body = r#"{"error":"route not found: POST /api/v1/internal/resolve-tables"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = client.write_all(resp.as_bytes());
+                        return;
+                    }
+                    if first_line.starts_with("POST /api/v1/internal/shuffle ")
+                        && let Ok(body_s) = std::str::from_utf8(&req_buf[header_end..])
+                        && let Ok(v) = json::parse(body_s)
+                        && let Some(tbl) = v.get("table").and_then(|x| x.as_str())
+                        && matches!(
+                            tbl.to_ascii_lowercase().as_str(),
+                            "dataset_runs"
+                                | "annotations"
+                                | "observations"
+                                | "eval_results"
+                                | "tracer_observation_span"
+                                | "tracer_observation_span_v2"
+                                | "experiment"
+                        )
+                    {
+                        rejected.fetch_add(1, Ordering::Relaxed);
+                        let body = format!(r#"{{"error":"unknown table or materialized view '{tbl}'"}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = client.write_all(resp.as_bytes());
+                        return;
+                    }
+                    if let Ok(mut upstream) = TcpStream::connect(&backend) {
+                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = upstream.write_all(&req_buf);
+                        let mut resp_bytes = Vec::new();
+                        let _ = upstream.read_to_end(&mut resp_bytes);
+                        let _ = client.write_all(&resp_bytes);
+                    }
+                });
+            }
+        });
+        proxy_addr
+    };
+
+    let mut legacy_ring = ConsistentHashRing::new(128);
+    for (sid, saddr) in shard_addrs.iter().enumerate() {
+        let paddr = spawn_strict_v1132_proxy(saddr.clone(), Arc::clone(&rejected_unknown_tables));
+        legacy_ring.add_shard(sid as u32, vec![format!("http://{paddr}")]);
+    }
+    let legacy_coord = spawn_coordinator(legacy_ring, "127.0.0.1:0").expect("spawn legacy coord");
+
+    let r_legacy_dsr = rows_of(&query_hdrs(
+        &legacy_coord.addr,
+        "SELECT s.name, d.name FROM spans s JOIN dataset_runs d ON s.model = d.model ORDER BY s.name",
+        &admin,
+    ));
+    assert_eq!(
+        r_legacy_dsr.len(),
+        3,
+        "spans JOIN dataset_runs against fake v1.13.2 shards must send canonical `experiments` and deduplicate to 3 rows: {r_legacy_dsr:?}"
+    );
+    let r_legacy_ann = rows_of(&query_hdrs(
+        &legacy_coord.addr,
+        "SELECT s.name, a.value_cat FROM spans s JOIN annotations a ON s.name = a.name ORDER BY s.name",
+        &admin,
+    ));
+    assert_eq!(r_legacy_ann.len(), 3, "{r_legacy_ann:?}");
+    let r_legacy_obs = rows_of(&query_hdrs(
+        &legacy_coord.addr,
+        "SELECT o.name, sc.value_cat FROM observations o JOIN scores sc ON o.name = sc.name ORDER BY o.name",
+        &admin,
+    ));
+    assert_eq!(r_legacy_obs.len(), 3, "{r_legacy_obs:?}");
+    assert_eq!(
+        rejected_unknown_tables.load(Ordering::Relaxed),
+        0,
+        "coordinator must never send non-canonical built-in aliases to v1.13.2 shuffle"
+    );
+    legacy_coord.stop();
+
+    // --- 2. Case-insensitive left table name in cross-shard JOIN ---
+    let r_case_left = rows_of(&query_hdrs(
+        &coord_addr,
+        "SELECT spans.name, m.content FROM Spans JOIN memories m ON spans.user_id = m.user_id ORDER BY spans.name",
+        &admin,
+    ));
+    assert_eq!(
+        r_case_left.len(),
+        3,
+        "FROM Spans JOIN memories m ON spans.user_id = m.user_id must return 3 joined rows across 3 shards: {r_case_left:?}"
+    );
+
+    // --- 3. Tableless / CTE queries with `ORDER BY 1` and `GROUP BY 1` on cluster ---
+    let r_cte_ord = rows_of(&query_hdrs(
+        &coord_addr,
+        "WITH c AS (SELECT 1 AS x) SELECT x FROM c ORDER BY 1",
+        &admin,
+    ));
+    assert_eq!(
+        r_cte_ord,
+        vec![vec![JsonValue::Int(1)]],
+        "WITH c AS (SELECT 1 AS x) SELECT x FROM c ORDER BY 1 must succeed on cluster"
+    );
+    let r_sub_gb_ord = rows_of(&query_hdrs(
+        &coord_addr,
+        "SELECT x FROM (SELECT 1 AS x) s GROUP BY 1 ORDER BY 1",
+        &admin,
+    ));
+    assert_eq!(
+        r_sub_gb_ord,
+        vec![vec![JsonValue::Int(1)]],
+        "SELECT x FROM (SELECT 1 AS x) s GROUP BY 1 ORDER BY 1 must return [[1]] (not NULL)"
+    );
+
+    // --- 4. Customer tables `generations`, `dataset_runs`, `experiment` with spans-only RLS ---
+    let cust_vals: Vec<String> = tids
+        .iter()
+        .enumerate()
+        .map(|(i, tid)| format!("('{}', 'tenant_a', 'tag_{i}')", tid.to_hex()))
+        .collect();
+    for tbl in ["generations", "dataset_runs", "experiment"] {
+        query_hdrs(
+            &coord_addr,
+            &format!(
+                "CREATE TABLE {tbl} (trace_id String, tenant_id String, tag String) ENGINE = MergeTree ORDER BY trace_id"
+            ),
+            &spans_rls_a,
+        );
+        query_hdrs(
+            &coord_addr,
+            &format!(
+                "INSERT INTO {tbl} (trace_id, tenant_id, tag) VALUES {}",
+                cust_vals.join(", ")
+            ),
+            &spans_rls_a,
+        );
+        assert_eq!(
+            first_int_val(&query_hdrs(
+                &coord_addr,
+                &format!("SELECT count(*) FROM {tbl}"),
+                &spans_rls_a,
+            )),
+            9,
+            "role with spans-only RLS must read customer table `{tbl}` across all 3 shards (9 rows)"
+        );
+        let j_rows = rows_of(&query_hdrs(
+            &coord_addr,
+            &format!(
+                "SELECT s.name, c.tag FROM spans s JOIN {tbl} c ON s.trace_id = c.trace_id ORDER BY s.name"
+            ),
+            &spans_rls_a,
+        ));
+        assert_eq!(
+            j_rows.len(),
+            3,
+            "role with spans-only RLS must join spans with customer table `{tbl}` across all 3 shards: {j_rows:?}"
+        );
+        // Other-tenant role must NOT silently read built-in single-shard data.
+        let payload = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(format!("SELECT count(*) FROM {tbl}")).to_canonical_string()
+        );
+        let (other_st, other_body) =
+            http_req_headers(&coord_addr, "POST", "/api/v1/query", &spans_rls_b, payload.as_bytes());
+        assert_eq!(
+            other_st, 403,
+            "other-tenant role querying customer `{tbl}` must be refused (403), got {other_st}: {other_body}"
+        );
+    }
+
+    // --- 5. End-to-end probe failover when shard 0 primary endpoint is dead ---
+    let dead_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut partial_ring = ConsistentHashRing::new(128);
+    partial_ring.add_shard(
+        0,
+        vec![format!("http://127.0.0.1:{dead_port}"), format!("http://{}", shard_addrs[0])],
+    );
+    partial_ring.add_shard(1, vec![format!("http://{}", shard_addrs[1])]);
+    partial_ring.add_shard(2, vec![format!("http://{}", shard_addrs[2])]);
+    let partial_coord = spawn_coordinator(partial_ring, "127.0.0.1:0").expect("spawn partial coord");
+    assert_eq!(
+        first_int_val(&query_hdrs(
+            &partial_coord.addr,
+            "SELECT count(*) FROM experiments",
+            &admin,
+        )),
+        1,
+        "single-shard built-in experiments must fail over cleanly past dead primary writer"
+    );
+
+    partial_coord.stop();
+    coord.stop();
     for h in shard_handles {
         h.stop();
     }

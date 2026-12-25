@@ -17964,10 +17964,6 @@ fn build_autocomplete_json(
     Ok(JsonValue::Object(root))
 }
 
-/// Internal Distributed Arrow IPC Shuffle Streaming endpoint (`POST /api/v1/internal/shuffle`).
-/// Streams Arrow IPC batches for cross-shard JOINs (`table_scan`), cross-shard `users` /
-/// `conversations` entity rollups (`entity_accumulators`), and orphan-score trace lookups
-/// (`trace_entity_lookup`), strictly enforcing RBAC, tenant RLS, and `.tdv` live-row masking!
 /// Metadata-only coordinator-to-shard table routing probe (`POST /api/v1/internal/resolve-tables`).
 /// Classifies each requested table name in the active database using the caller's exact
 /// authenticated principal (`"customer"`, `"single_shard"`, or `"not_found"`) without loading rows
@@ -18021,6 +18017,10 @@ fn handle_internal_resolve_tables(
     }
 }
 
+/// Internal Distributed Arrow IPC Shuffle Streaming endpoint (`POST /api/v1/internal/shuffle`).
+/// Streams Arrow IPC batches for cross-shard JOINs (`table_scan`), cross-shard `users` /
+/// `conversations` entity rollups (`entity_accumulators`), and orphan-score trace lookups
+/// (`trace_entity_lookup`), strictly enforcing RBAC, tenant RLS, and `.tdv` live-row masking!
 fn handle_internal_shuffle(
     db: &TrajectDb,
     req: &HttpRequest,

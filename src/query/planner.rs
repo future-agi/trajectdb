@@ -1550,9 +1550,12 @@ fn resolve_expr_aliases<'a>(
         }
         Expr::Ordinal(ord) if *ord >= 1 => {
             let idx = *ord - 1;
-            let has_preceding_wildcard = projections
-                .get(..=idx)
-                .is_none_or(|prefix| prefix.iter().any(select_item_expands_wildcard));
+            let legacy_ordinals =
+                crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
+            let has_preceding_wildcard = !legacy_ordinals
+                && projections
+                    .get(..=idx)
+                    .is_none_or(|prefix| prefix.iter().any(select_item_expands_wildcard));
             if !has_preceding_wildcard
                 && let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx)
             {
@@ -1568,9 +1571,6 @@ fn resolve_expr_aliases<'a>(
                 && crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active() =>
         {
             if let Ok(idx) = usize::try_from(*ord - 1)
-                && projections
-                    .get(..=idx)
-                    .is_some_and(|prefix| !prefix.iter().any(select_item_expands_wildcard))
                 && let Some(SelectItem::Expr { expr: proj_expr, alias }) = projections.get(idx)
             {
                 let (resolved, nested_alias) =

@@ -31686,8 +31686,9 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
                 ob.column = c.clone();
             } else if !legacy_ordinals && !matches!(oe, Expr::Ordinal(_)) {
                 // Clear `ob.column` for any non-column expression at level >= 3 so
-                // `build_sort_env`, spilled aggregation, and `eval_order_key` key by the unique
-                // `__agg_ord_{expr:?}` rather than colliding `default_expr_name` strings (e.g.
+                // `build_sort_env`, spilled aggregation, and `eval_order_key` key by the short
+                // per-item internal key (`AGG_ORD_INTERNAL_PREFIX` + `ORDER BY` index) rather than
+                // colliding `default_expr_name` strings (e.g.
                 // `"expr"` for `IN (...)` or unparenthesized binary expressions).
                 ob.column.clear();
             }
@@ -49960,16 +49961,19 @@ fn vector_distance_order(stmt: &SelectStmt) -> bool {
             }
             e if order_or_group_ordinal_index(e).is_some() => {
                 let idx = order_or_group_ordinal_index(e).unwrap();
-                let has_preceding_wildcard = stmt.projections.get(..=idx).is_none_or(|prefix| {
-                    prefix.iter().any(|item| match item {
-                        SelectItem::Wildcard => true,
-                        SelectItem::Expr { expr, .. } => match expr {
-                            Expr::Column(c) => c.trim().ends_with(".*"),
-                            Expr::Function { name, .. } => name == "__WILDCARD_EXCEPT__",
-                            _ => false,
-                        },
-                    })
-                });
+                let legacy_ordinals =
+                    crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
+                let has_preceding_wildcard = !legacy_ordinals
+                    && stmt.projections.get(..=idx).is_none_or(|prefix| {
+                        prefix.iter().any(|item| match item {
+                            SelectItem::Wildcard => true,
+                            SelectItem::Expr { expr, .. } => match expr {
+                                Expr::Column(c) => c.trim().ends_with(".*"),
+                                Expr::Function { name, .. } => name == "__WILDCARD_EXCEPT__",
+                                _ => false,
+                            },
+                        })
+                    });
                 if has_preceding_wildcard {
                     return false;
                 }
@@ -50162,9 +50166,11 @@ fn execute_stateless_span_page(
             let keys: Vec<_> = stmt
                 .order_by
                 .iter()
-                .map(|ob| {
+                .enumerate()
+                .map(|(ob_idx, ob)| {
                     eval_order_key(
                         ob,
+                        Some(ob_idx),
                         &values,
                         &projection,
                         &source,
@@ -50535,7 +50541,7 @@ fn finish_select_with_scratch(
             // undefined distances last (below), so no row disappears.
             result_rows.retain(|(vals, projected, source)| {
                 !matches!(
-                    eval_order_key(&stmt.order_by[0], vals, projected, source, &columns, &stmt.projections, ctx),
+                    eval_order_key(&stmt.order_by[0], Some(0), vals, projected, source, &columns, &stmt.projections, ctx),
                     JsonValue::Null
                 )
             });
@@ -50583,7 +50589,7 @@ fn finish_select_with_scratch(
                             nulls_first: None,
                         };
                         let val =
-                            eval_order_key(&ob, &vals, &pa, &sa, &columns, &stmt.projections, ctx);
+                            eval_order_key(&ob, None, &vals, &pa, &sa, &columns, &stmt.projections, ctx);
                         to_group_key(&val)
                     })
                     .collect();
@@ -67528,7 +67534,10 @@ fn sort_projected_rows(
         let (vals, projected, source) = &row;
         let keys: Vec<JsonValue> = order_by
             .iter()
-            .map(|ob| eval_order_key(ob, vals, projected, source, columns, projections, ctx))
+            .enumerate()
+            .map(|(ob_idx, ob)| {
+                eval_order_key(ob, Some(ob_idx), vals, projected, source, columns, projections, ctx)
+            })
             .collect();
         let key_bytes = keys
             .iter()
@@ -68065,7 +68074,7 @@ fn execute_aggregation(
         }
         let legacy_ordinals =
             crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
-        for ob in &stmt.order_by {
+        for (ob_idx, ob) in stmt.order_by.iter().enumerate() {
             let skip_ord_or_lit = match ob.expr.as_ref() {
                 Some(Expr::Ordinal(_)) | Some(Expr::Literal(Literal::Int(_))) => true,
                 Some(Expr::Literal(_)) if !legacy_ordinals => true,
@@ -68079,10 +68088,8 @@ fn execute_aggregation(
             }
             let (ob_key, is_internal_key) = if !ob.column.is_empty() {
                 (ob.column.clone(), false)
-            } else if !legacy_ordinals
-                && let Some(ref oe) = ob.expr
-            {
-                (format!("{AGG_ORD_INTERNAL_PREFIX}{oe:?}"), true)
+            } else if !legacy_ordinals && ob.expr.is_some() {
+                (format!("{AGG_ORD_INTERNAL_PREFIX}{ob_idx}"), true)
             } else if legacy_ordinals {
                 (ob.column.clone(), false)
             } else {
@@ -68829,7 +68836,7 @@ fn try_execute_spilled_aggregation(
     let legacy_ordinals =
         crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
     let mut extra_order_rewrites: Vec<(String, Expr)> = Vec::new();
-    for ob in &stmt.order_by {
+    for (ob_idx, ob) in stmt.order_by.iter().enumerate() {
         let skip_ord_or_lit = match ob.expr.as_ref() {
             Some(Expr::Ordinal(_)) | Some(Expr::Literal(Literal::Int(_))) => true,
             Some(Expr::Literal(_)) if !legacy_ordinals => true,
@@ -68840,10 +68847,8 @@ fn try_execute_spilled_aggregation(
         }
         let (ob_key, is_internal_key) = if !ob.column.is_empty() {
             (ob.column.clone(), false)
-        } else if !legacy_ordinals
-            && let Some(ref oe) = ob.expr
-        {
-            (format!("{AGG_ORD_INTERNAL_PREFIX}{oe:?}"), true)
+        } else if !legacy_ordinals && ob.expr.is_some() {
+            (format!("{AGG_ORD_INTERNAL_PREFIX}{ob_idx}"), true)
         } else if legacy_ordinals {
             (ob.column.clone(), false)
         } else {
@@ -72459,17 +72464,15 @@ fn eval_agg_expr(
     }
 }
 
-/// Evaluate an `ORDER BY` key supporting aliases, 1-based ordinals (`ORDER BY 1 DESC`),
-/// expressions (`ORDER BY DATE_TRUNC('hour', start_ns)`), projected columns, and source columns.
+/// Control-byte-prefixed sort-environment key for unprojected / rewritten derived `ORDER BY`
+/// expressions in aggregation so user columns and quoted aliases cannot collide with or hijack it.
+const AGG_ORD_INTERNAL_PREFIX: &str = "\x1f__agg_ord_";
+
 /// Resolve a 1-based positional index from an `ORDER BY` / `GROUP BY` / `LIMIT BY` expression.
 /// At apply level >= `LEVEL_SQL_ORDINAL_AND_ALIAS_RULES` (and on direct queries / standalone
 /// migrations), only written `Expr::Ordinal` nodes act as positions; below level 3 during
 /// replicated apply, positive integer `Expr::Literal(Literal::Int(_))` nodes keep `v1.13.2`
 /// positional behavior.
-/// Control-byte-prefixed sort-environment key for unprojected / rewritten derived `ORDER BY`
-/// expressions in aggregation so user columns and quoted aliases cannot collide with or hijack it.
-const AGG_ORD_INTERNAL_PREFIX: &str = "\x1f__agg_ord_";
-
 #[inline]
 fn order_or_group_ordinal_index(expr: &Expr) -> Option<usize> {
     match expr {
@@ -72484,8 +72487,12 @@ fn order_or_group_ordinal_index(expr: &Expr) -> Option<usize> {
     }
 }
 
+/// Evaluate an `ORDER BY` key supporting aliases, 1-based ordinals (`ORDER BY 1 DESC`),
+/// expressions (`ORDER BY DATE_TRUNC('hour', start_ns)`), projected columns, and source columns.
+#[allow(clippy::too_many_arguments)]
 fn eval_order_key(
     ob: &OrderByItem,
+    ob_idx: Option<usize>,
     projected_vals: &[JsonValue],
     projected: &RowMap,
     source: &RowMap,
@@ -72527,7 +72534,8 @@ fn eval_order_key(
         }
         if !legacy_ordinals
             && ob.column.is_empty()
-            && let Some(v) = source.get(&format!("{AGG_ORD_INTERNAL_PREFIX}{e:?}"))
+            && let Some(idx) = ob_idx
+            && let Some(v) = source.get(&format!("{AGG_ORD_INTERNAL_PREFIX}{idx}"))
         {
             return v.clone();
         }
@@ -124970,6 +124978,21 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
     } else {
         principal.resolved_role.as_deref()
     };
+    let caller = match resolve_caller_identity(db, active_role) {
+        Ok(id) => id,
+        Err(DbError::PermissionDenied(_)) => {
+            // Unknown role fails closed for every probed table name.
+            let mut denied = BTreeMap::new();
+            for raw in tables {
+                let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
+                if !trimmed.is_empty() {
+                    denied.insert(trimmed.to_string(), "not_found");
+                }
+            }
+            return Ok(denied);
+        }
+        Err(e) => return Err(e),
+    };
     let guard = db
         .inner
         .read()
@@ -124977,7 +125000,6 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
     let role_opt = match active_role {
         Some(role_name) => {
             let Some(role) = guard.get_role_effective(role_name)? else {
-                // Unknown role fails closed for every probed table name.
                 let mut denied = BTreeMap::new();
                 for raw in tables {
                     let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
@@ -124991,23 +125013,8 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
         }
         None => None,
     };
-    let is_admin = role_opt
-        .as_ref()
-        .is_none_or(|r| r.is_superuser || r.can_admin);
-    let role_policies: Vec<RlsPolicy> = match role_opt.as_ref() {
-        Some(r) => guard.policies_for_role_effective(&r.role_name)?,
-        None => Vec::new(),
-    };
-    let caller_tenant_for = |eff_low: &str, bare_low: &str, is_default_db: bool| -> Option<&str> {
-        role_policies
-            .iter()
-            .find(|p| {
-                p.table_name == "*"
-                    || p.table_name.eq_ignore_ascii_case(eff_low)
-                    || (is_default_db && p.table_name.eq_ignore_ascii_case(bare_low))
-            })
-            .map(|p| p.filter_value.as_str())
-    };
+    let is_admin = caller.is_admin;
+    let caller_tenant = caller.tenant_scope.as_deref();
 
     let lake_cat = db.external_lake_catalog()?;
     let mut out = BTreeMap::new();
@@ -125055,7 +125062,7 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
                         .check_owner_access(
                             Some(role.role_name.as_str()),
                             is_admin,
-                            caller_tenant_for(&eff_low, &bare_low, is_default_db),
+                            caller_tenant,
                         )
                         .is_ok()
                 } else {
@@ -125079,7 +125086,7 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
                         tenant_scope.as_deref(),
                         Some(role.role_name.as_str()),
                         is_admin,
-                        caller_tenant_for(&eff_low, &bare_low, is_default_db),
+                        caller_tenant,
                     )
                     .is_ok()
                 } else {
@@ -125114,19 +125121,24 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
         // 3. Live views, snapshot materialized views, and relational user tables.
         //    If present on disk but unauthorized, return `"not_found"` immediately without
         //    falling through to external lake tables.
-        if guard.eval_lsm.materialized_view_exists(&eff_low)? {
+        let need_view_owner = role_opt.as_ref().is_some_and(|role| {
+            role_allows_object
+                && !is_admin
+                && !role.allowed_tables.contains(&eff_low)
+                && !(is_default_db && role.allowed_tables.contains(&bare_low))
+        });
+        if let Some(view_owner) = guard
+            .eval_lsm
+            .materialized_view_header_if_exists(&eff_low, need_view_owner)?
+        {
             let authorized = if let Some(ref role) = role_opt {
                 if !role_allows_object {
                     false
-                } else if is_admin
-                    || role.allowed_tables.contains(&eff_low)
-                    || (is_default_db && role.allowed_tables.contains(&bare_low))
-                {
+                } else if !need_view_owner {
                     true
                 } else {
-                    guard
-                        .eval_lsm
-                        .materialized_view_owner_role(&eff_low)?
+                    view_owner
+                        .as_deref()
                         .is_some_and(|owner| owner.eq_ignore_ascii_case(&role.role_name))
                 }
             } else {
@@ -148585,10 +148597,10 @@ mod tests {
         .unwrap();
         // Admin creates a relational table (`priv_rel`) and a SQL external table (`ext_sql_tbl`),
         // neither granted to role_b, plus registers lake table `shared_shadow_lake` for tenant_b.
+        let pq_uri = crate::storage::iceberg::local_file_uri(&pq_path);
         db.query("CREATE TABLE priv_rel (id INT, label TEXT)").unwrap();
         db.query(&format!(
-            "CREATE EXTERNAL TABLE ext_sql_tbl (id String, tenant_id String) ENGINE = Parquet LOCATION '{}'",
-            pq_path.display()
+            "CREATE EXTERNAL TABLE ext_sql_tbl (id String, tenant_id String) ENGINE = Parquet LOCATION '{pq_uri}'"
         ))
         .unwrap();
         let lake_policy = ExternalAccessPolicy::with_local_root(&lake_root);
@@ -148598,7 +148610,7 @@ mod tests {
                 "tenant_b",
                 "shared_shadow_lake",
                 crate::storage::external_lake::ExternalTableFormat::Parquet,
-                &format!("file://{}", pq_path.display()),
+                &pq_uri,
                 &lake_policy,
                 BTreeMap::new(),
             )
@@ -148696,6 +148708,70 @@ mod tests {
                 "wildcard other-tenant role must receive not_found for `{name}`: {bw_res:?}"
             );
         }
+
+        // Role whose RLS policy is ONLY on `spans` (not `*`, not `dataset_runs`/`experiment`):
+        // `resolve_caller_identity` derives `tenant_a` from the `spans` policy at both CREATE and
+        // probe time, so its own customer tables `dataset_runs` and `experiment` MUST resolve as
+        // `"customer"` (never `"not_found"`), while `role_a`'s private `generations` stays
+        // `"not_found"`.
+        db.create_role(RoleDef {
+            role_name: "role_a_spans_rls".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("k_a_spans".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_a_spans_only".into(),
+            table_name: "spans".into(),
+            role_name: "role_a_spans_rls".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.query_as_role(
+            "CREATE TABLE dataset_runs (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
+            Some("role_a_spans_rls"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE TABLE experiment (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
+            Some("role_a_spans_rls"),
+        )
+        .unwrap();
+        let a_spans_p = mk_principal(
+            "role_a_spans_rls",
+            Some("role_a_spans_rls"),
+            false,
+            vec!["tenant_a".into()],
+        );
+        let shadow_names: Vec<String> = vec![
+            "generations".into(),
+            "dataset_runs".into(),
+            "experiment".into(),
+        ];
+        let a_spans_res =
+            resolve_table_routing_kinds_for_principal(&db, &a_spans_p, "default", &shadow_names)
+                .unwrap();
+        assert_eq!(
+            a_spans_res.get("dataset_runs").copied(),
+            Some("customer"),
+            "role with spans-only RLS must resolve its own `dataset_runs` as customer: {a_spans_res:?}"
+        );
+        assert_eq!(
+            a_spans_res.get("experiment").copied(),
+            Some("customer"),
+            "role with spans-only RLS must resolve its own `experiment` as customer: {a_spans_res:?}"
+        );
+        assert_eq!(
+            a_spans_res.get("generations").copied(),
+            Some("not_found"),
+            "role_a's private `generations` must stay not_found for another role: {a_spans_res:?}"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -148847,6 +148923,160 @@ mod tests {
         });
         check_level3("direct/standalone");
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_delete_select_star_vector_distance_ordinal_apply_level_parity() {
+        // Replicated DELETE over `SELECT *, COSINE_DISTANCE(...) AS d FROM spans ORDER BY 2 LIMIT 1`
+        // and `ORDER BY (2) LIMIT 1`:
+        // - Levels 1 & 2 keep v1.13.2 behavior: `resolve_expr_aliases` and `vector_distance_order`
+        //   resolve ordinal 2 / (2) to `projections.get(1)` (`COSINE_DISTANCE(...)`) even after `*`,
+        //   so the nearest span (`span_near`) is selected and deleted.
+        // - Level 3 & direct respect `*` expansion (column 2 is `span_id`, and `(2)` is constant),
+        //   so the smallest `span_id` (`span_far`) is selected and deleted.
+        let sql_ord = "DELETE FROM victims WHERE v IN (SELECT span_id FROM (SELECT *, COSINE_DISTANCE(embedding, [1.0, 0.0]) AS d FROM spans ORDER BY 2 LIMIT 1) sub)";
+        let sql_paren = "DELETE FROM victims WHERE v IN (SELECT span_id FROM (SELECT *, COSINE_DISTANCE(embedding, [1.0, 0.0]) AS d FROM spans ORDER BY (2) LIMIT 1) sub)";
+        let span_far_id = SpanId([0, 0, 0, 0, 0, 0, 0, 1]);
+        let span_near_id = SpanId([0, 0, 0, 0, 0, 0, 0, 9]);
+        let far_hex = span_far_id.to_hex();
+        let near_hex = span_near_id.to_hex();
+
+        let run_case = |query_sql: &str, mode: Option<u32>| -> Vec<String> {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_star_vec_ord_{:?}_{}",
+                mode,
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            let mut s_far = Span {
+                trace_id: tid,
+                span_id: span_far_id,
+                name: "far".into(),
+                start_ns: 1_000,
+                end_ns: 2_000,
+                ..Span::default()
+            };
+            s_far.embedding = Some(vec![0.0, 1.0]);
+            let mut s_near = Span {
+                trace_id: tid,
+                span_id: span_near_id,
+                name: "near".into(),
+                start_ns: 3_000,
+                end_ns: 4_000,
+                ..Span::default()
+            };
+            s_near.embedding = Some(vec![1.0, 0.0]);
+            db.ingest_spans(vec![s_far, s_near]).unwrap();
+
+            db.query("CREATE TABLE victims (v String) ENGINE = MergeTree ORDER BY v")
+                .unwrap();
+            db.query(&format!(
+                "INSERT INTO victims (v) VALUES ('{far_hex}'), ('{near_hex}')"
+            ))
+            .unwrap();
+
+            match mode {
+                None => {
+                    db.query(query_sql).unwrap();
+                }
+                Some(level) => {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        400 + u64::from(level),
+                        || {
+                            let _guard = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                            db.query(query_sql).unwrap();
+                        },
+                    );
+                }
+            }
+            let remaining = db.query("SELECT v FROM victims ORDER BY v").unwrap();
+            let out: Vec<String> = remaining
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+            out
+        };
+
+        // Also directly assert planner & vector_distance_order level gating for both `2` and `(2)`.
+        let Statement::Select(sel_ord) =
+            crate::query::parser::parse_query("SELECT *, COSINE_DISTANCE(embedding, [1.0, 0.0]) AS d FROM spans ORDER BY 2 LIMIT 1").unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        let Statement::Select(sel_paren) =
+            crate::query::parser::parse_query("SELECT *, COSINE_DISTANCE(embedding, [1.0, 0.0]) AS d FROM spans ORDER BY (2) LIMIT 1").unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        for lvl in [1u32, 2u32] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 410 + u64::from(lvl), || {
+                let _g = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+                assert!(vector_distance_order(&sel_ord), "level {lvl} ORDER BY 2 must match v1.13.2");
+                assert!(vector_distance_order(&sel_paren), "level {lvl} ORDER BY (2) must match v1.13.2");
+                assert!(
+                    crate::query::planner::extract_hybrid_order_spec(&sel_ord).is_some(),
+                    "level {lvl} planner ORDER BY 2 must match v1.13.2"
+                );
+                assert!(
+                    crate::query::planner::extract_hybrid_order_spec(&sel_paren).is_some(),
+                    "level {lvl} planner ORDER BY (2) must match v1.13.2"
+                );
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 413, || {
+            let _g = crate::cluster::apply_level::ApplyLevelScope::enter(3);
+            assert!(!vector_distance_order(&sel_ord), "level 3 ORDER BY 2 after `*` must not match distance");
+            assert!(!vector_distance_order(&sel_paren), "level 3 ORDER BY (2) must not match distance");
+            assert!(crate::query::planner::extract_hybrid_order_spec(&sel_ord).is_none());
+            assert!(crate::query::planner::extract_hybrid_order_spec(&sel_paren).is_none());
+        });
+
+        // End-to-end real-entry replicated DELETE at levels 1, 2, 3, and direct:
+        // Levels 1 & 2 delete `near_hex` (leaving `[far_hex]`); level 3 & direct delete `far_hex`
+        // (leaving `[near_hex]`).
+        assert_eq!(run_case(sql_ord, Some(1)), vec![far_hex.clone()], "level 1 ORDER BY 2");
+        assert_eq!(run_case(sql_ord, Some(2)), vec![far_hex.clone()], "level 2 ORDER BY 2");
+        assert_eq!(run_case(sql_ord, Some(3)), vec![near_hex.clone()], "level 3 ORDER BY 2");
+        assert_eq!(run_case(sql_ord, None), vec![near_hex.clone()], "direct ORDER BY 2");
+
+        assert_eq!(run_case(sql_paren, Some(1)), vec![far_hex.clone()], "level 1 ORDER BY (2)");
+        assert_eq!(run_case(sql_paren, Some(2)), vec![far_hex.clone()], "level 2 ORDER BY (2)");
+        assert_eq!(run_case(sql_paren, Some(3)), vec![near_hex.clone()], "level 3 ORDER BY (2)");
+        assert_eq!(run_case(sql_paren, None), vec![near_hex.clone()], "direct ORDER BY (2)");
+    }
+
+    #[test]
+    fn test_group_by_derived_order_by_short_internal_sort_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_short_agg_ord_key_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE jobs (team String, status String, prio Int64) ENGINE = MergeTree ORDER BY team")
+            .unwrap();
+        db.query(
+            "INSERT INTO jobs (team, status, prio) VALUES ('a', 'QUEUED', 2), ('b', 'OK', 1), ('c', 'ERR_99', 3)",
+        )
+        .unwrap();
+        let long_in: String = (0..120)
+            .map(|i| format!("'ERR_{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT team FROM (SELECT team, status IN ({long_in}) AS bad, status IN ('QUEUED') AS waiting FROM jobs) s GROUP BY team, bad, waiting ORDER BY bad ASC, waiting ASC"
+        );
+        let res = db.query(&sql).unwrap();
+        let teams: Vec<&str> = res.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+        assert_eq!(teams, vec!["b", "a", "c"]);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
