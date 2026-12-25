@@ -1635,6 +1635,154 @@ fn test_v110_http_grpo_stream_routes_never_pool_policy_checkpoints() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_v110_http_grpo_live_multistep_stream_get_post_flight_and_sql_stats() {
+    let dir = temp_dir("grpo_live_multistep_surfaces");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec!["key_super".into()];
+    let db = TrajectDb::open(cfg).unwrap();
+    add_tenant_role(&db, "lab_reader", "key_lab_r", "lab", false);
+
+    let base_ns = now_unix_nanos();
+    let tid1 = TraceId::new_random();
+    let tid2 = TraceId::new_random();
+    db.ingest_spans(vec![
+        make_span(tid1, "lab", "step1", 0, base_ns),
+        make_span(tid2, "lab", "win", 0, base_ns + 1_000_000),
+    ])
+    .unwrap();
+    for step in 1u32..=10 {
+        db.put_rl_signal_for_tenant(
+            "lab",
+            RlSignal {
+                signal_id: format!("s{step}"),
+                trace_id: tid1,
+                rollout_group_id: "p".into(),
+                step_index: step,
+                token_ids: vec![100 + step],
+                loss_mask: vec![1],
+                outcome_reward: if step == 10 { Some(0.0) } else { None },
+                ..RlSignal::default()
+            },
+        )
+        .unwrap();
+    }
+    db.put_rl_signal_for_tenant(
+        "lab",
+        RlSignal {
+            signal_id: "s_win".into(),
+            trace_id: tid2,
+            rollout_group_id: "p".into(),
+            step_index: 1,
+            token_ids: vec![5],
+            loss_mask: vec![1],
+            outcome_reward: Some(1.0),
+            ..RlSignal::default()
+        },
+    )
+    .unwrap();
+
+    let http_srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let grpc_srv = spawn_grpc_server(db, GrpcServerConfig::new("127.0.0.1:0")).unwrap();
+
+    // 1. HTTP GET + POST /api/v1/training/grpo/stream -> 2 rows (-1.0, +1.0)
+    let get = http_json(
+        &http_srv.addr,
+        "GET",
+        "/api/v1/training/grpo/stream?batch_size=1&min_group_size=2&format=json",
+        Some("key_lab_r"),
+        None,
+    );
+    let post = http_json(
+        &http_srv.addr,
+        "POST",
+        "/api/v1/training/grpo/stream",
+        Some("key_lab_r"),
+        Some(r#"{"batch_size":1,"min_group_size":2,"format":"json"}"#),
+    );
+    for (label, (status, _, body)) in [("GET", get), ("POST", post)] {
+        assert_eq!(status, 200, "{label} failed: {body:?}");
+        assert_eq!(body.get("batch_count").and_then(|v| v.as_i64()), Some(1), "{label}: {body:?}");
+        let batches = body.get("batches").and_then(|v| v.as_array()).unwrap();
+        let rewards = batches[0].get("rewards").and_then(|v| v.as_array()).unwrap();
+        let advs = batches[0].get("advantages").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(rewards.len(), 2, "{label}: expected 2 rollout rows, got {rewards:?}");
+        let mut pairs: Vec<(f64, f64)> = rewards
+            .iter()
+            .zip(advs.iter())
+            .map(|(r, a)| (r.as_f64().unwrap(), a.as_f64().unwrap()))
+            .collect();
+        pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
+        assert!((pairs[0].0 - 0.0).abs() < 1e-5 && (pairs[0].1 - (-1.0)).abs() < 1e-3, "{label}: {pairs:?}");
+        assert!((pairs[1].0 - 1.0).abs() < 1e-5 && (pairs[1].1 - 1.0).abs() < 1e-3, "{label}: {pairs:?}");
+    }
+
+    // 2. Arrow Flight DoGet (`TicketRlvrStream` mode = "grpo") -> 2 rows (-1.0, +1.0)
+    let mut pb = ProtoWriter::new();
+    pb.write_string(6, "grpo");
+    pb.write_varint(7, 0); // rank
+    pb.write_varint(8, 1); // world_size
+    pb.write_varint(9, 1); // batch_size
+    pb.write_varint(10, 0); // epoch
+    pb.write_varint(11, 42); // seed
+    pb.write_varint(12, 2); // min_group_size
+    pb.write_varint(13, 0); // min_policy_version
+    pb.write_varint(14, 1); // skip_zero_variance
+    let ticket_any = pb_any(FLIGHT_SQL_TICKET_RLVR_STREAM, &pb.into_bytes());
+    let mut tk = ProtoWriter::new();
+    tk.write_bytes(1, &ticket_any);
+    let (st_dg, msg_dg, dg_msgs) = grpc_call(
+        &grpc_srv.addr,
+        "/arrow.flight.protocol.FlightService/DoGet",
+        &tk.into_bytes(),
+        Some("key_lab_r"),
+    );
+    assert_eq!(st_dg, 0, "Flight DoGet GRPO failed: {msg_dg}");
+    let (_, f_batches, _) = decode_flight_data_stream(&dg_msgs);
+    assert_eq!(f_batches.len(), 1);
+    assert_eq!(f_batches[0].num_rows(), 2, "Flight DoGet must return 2 rollout rows");
+    let f_rew = f_batches[0].column(5).as_any().downcast_ref::<Float32Array>().unwrap();
+    let f_adv = f_batches[0].column(6).as_any().downcast_ref::<Float32Array>().unwrap();
+    let mut f_pairs: Vec<(f32, f32)> = (0..f_batches[0].num_rows())
+        .map(|i| (f_rew.value(i), f_adv.value(i)))
+        .collect();
+    f_pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
+    assert!((f_pairs[0].1 - (-1.0)).abs() < 1e-3 && (f_pairs[1].1 - 1.0).abs() < 1e-3, "Flight: {f_pairs:?}");
+
+    // 3. SQL `SHOW TRAINING STREAM STATS` + REST `/api/v1/training/stream/stats` -> 2 rollouts, 11 PER
+    let (st_sql, _, sql_body) = http_json(
+        &http_srv.addr,
+        "POST",
+        "/api/v1/query",
+        Some("key_lab_r"),
+        Some(r#"{"query":"SHOW TRAINING STREAM STATS"}"#),
+    );
+    assert_eq!(st_sql, 200, "SQL SHOW TRAINING STREAM STATS failed: {sql_body:?}");
+    let sql_row = &sql_body.get("rows").and_then(|v| v.as_array()).unwrap()[0];
+    assert_eq!(sql_row.get("per_len").and_then(|v| v.as_i64()), Some(11), "{sql_row:?}");
+    assert_eq!(sql_row.get("grpo_hot_rollouts").and_then(|v| v.as_i64()), Some(2), "{sql_row:?}");
+    assert_eq!(sql_row.get("grpo_cold_rollouts").and_then(|v| v.as_i64()), Some(0), "{sql_row:?}");
+    assert_eq!(sql_row.get("grpo_total_rollouts").and_then(|v| v.as_i64()), Some(2), "{sql_row:?}");
+
+    let (st_rest, _, rest_stats) = http_json(
+        &http_srv.addr,
+        "GET",
+        "/api/v1/training/stream/stats",
+        Some("key_lab_r"),
+        None,
+    );
+    assert_eq!(st_rest, 200, "REST /api/v1/training/stream/stats failed: {rest_stats:?}");
+    assert_eq!(rest_stats.get("per_len").and_then(|v| v.as_i64()), Some(11), "{rest_stats:?}");
+    assert_eq!(rest_stats.get("grpo_hot_rollouts").and_then(|v| v.as_i64()), Some(2), "{rest_stats:?}");
+    assert_eq!(rest_stats.get("grpo_cold_rollouts").and_then(|v| v.as_i64()), Some(0), "{rest_stats:?}");
+    assert_eq!(rest_stats.get("grpo_total_rollouts").and_then(|v| v.as_i64()), Some(2), "{rest_stats:?}");
+    assert_eq!(rest_stats.get("total_ingested_rollouts").and_then(|v| v.as_i64()), Some(11), "{rest_stats:?}");
+
+    http_srv.stop();
+    grpc_srv.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // =================================================================================================
 // TEST 4: Iceberg v2 Refs REST API (slash-bearing `exp/v2`, RBAC + tenant scope)
 //         + Built-In MCP Tools (`tools/list` + all 5 new v1.10.0 MCP tools + RBAC)

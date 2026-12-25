@@ -5296,3 +5296,123 @@ fn multiraft_level2_edge_sync_manifest_with_memories_is_accepted_while_push_enfo
         "refused push mode edge/sync must not append to Raft log"
     );
 }
+
+#[test]
+fn live_grpo_apply_level_1_and_2_preserve_replies_storage_and_per() {
+    for level in [1u32, 2u32] {
+        let dir = TempDir::new(&format!("live_grpo_apply_lvl_{level}"));
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        let tid1 = TraceId::new_random();
+        let tid2 = TraceId::new_random();
+        let now = now_unix_nanos();
+        for tid in [tid1, tid2] {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("tenant_id".into(), JsonValue::String("lab".into()));
+            db.ingest_spans(vec![Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "step".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                rollout_group_id: "p".into(),
+                start_ns: now,
+                end_ns: now + 1_000,
+                attributes: attrs,
+                ..Span::default()
+            }])
+            .unwrap();
+        }
+
+        let principal = AuthenticatedPrincipal {
+            actor: "trainer".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: vec!["lab".into()],
+            unscoped_single_tenant: false,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+
+        {
+            let _scope = ApplyLevelScope::enter(level);
+            for step in 1u32..=10 {
+                let rew_field = if step == 10 {
+                    r#","outcome_reward":0.0"#
+                } else {
+                    ""
+                };
+                let body = format!(
+                    r#"{{"signal_id":"s{step}","trace_id":"{}","rollout_group_id":"p","step_index":{step},"token_ids":[{}],"loss_mask":[1]{rew_field}}}"#,
+                    tid1.to_hex(),
+                    100 + step
+                );
+                let req = HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/rl/signals".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.into_bytes(),
+                };
+                let resp = handle_request_with_principal(&db, &req, principal.clone());
+                assert_eq!(
+                    resp.status,
+                    201,
+                    "level={level} step={step}: reply must be 201: {}",
+                    String::from_utf8_lossy(&resp.body)
+                );
+            }
+            let win_body = format!(
+                r#"{{"signal_id":"s_win","trace_id":"{}","rollout_group_id":"p","step_index":1,"token_ids":[5],"loss_mask":[1],"outcome_reward":1.0}}"#,
+                tid2.to_hex()
+            );
+            let win_req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/rl/signals".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: win_body.into_bytes(),
+            };
+            let win_resp = handle_request_with_principal(&db, &win_req, principal.clone());
+            assert_eq!(win_resp.status, 201, "level={level}: winner reply must be 201");
+        }
+
+        // Stored rows, PER len, and PER priority sum (10 leaves at 0.01 + 1 leaf at 1.0, alpha=0.6, eps=1e-6) stay unchanged
+        let stored_rows = db
+            .query("SELECT COUNT(*) FROM rl_signals")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(stored_rows, 11, "level={level}: 11 stored rl_signals expected");
+
+        let stats = db.training_stream_stats("lab").unwrap();
+        assert_eq!(stats.get("per_len").and_then(|v| v.as_i64()), Some(11), "level={level}");
+        let total_prio = stats
+            .get("per_total_priority")
+            .and_then(|v| v.as_f64())
+            .unwrap();
+        let expected_prio = 10.0 * (0.01_f64 + 1e-6).powf(0.6) + (1.0_f64 + 1e-6).powf(0.6);
+        assert!(
+            (total_prio - expected_prio).abs() < 1e-6,
+            "level={level}: PER total_priority must remain {expected_prio}, got {total_prio}"
+        );
+        assert_eq!(
+            stats.get("grpo_total_rollouts").and_then(|v| v.as_i64()),
+            Some(2),
+            "level={level}: stats must report 2 per-trace rollouts"
+        );
+
+        let (batches, _) = db
+            .stream_grpo_batches("lab", 0, 1, 1, 0, 42, 2, 0, true, None)
+            .unwrap();
+        assert_eq!(batches.len(), 1, "level={level}");
+        assert_eq!(batches[0].packed.batch_size, 2, "level={level}: live stream must emit 2 rows");
+        let adv = batches[0].packed.advantages.as_f32_slice().unwrap();
+        let rew = batches[0].packed.rewards.as_f32_slice().unwrap();
+        let mut pairs: Vec<(f32, f32)> = rew.iter().copied().zip(adv.iter().copied()).collect();
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!((pairs[0].1 - (-1.0)).abs() < 1e-3 && (pairs[1].1 - 1.0).abs() < 1e-3, "level={level}: {pairs:?}");
+    }
+}
