@@ -255,13 +255,27 @@ impl Binder<'_> {
     }
 
     fn source(&mut self, table: &mut TableRef, raw: &mut Option<String>) -> Result<()> {
+        let _ = self.source_with_db_prefix(table, raw, None)?;
+        Ok(())
+    }
+
+    /// Bind a `FROM`/`JOIN` source and, when the table is unaliased and resolved inside a database,
+    /// return `(db_table_dot, table_dot)` so 3-part `db.table.col` column references in the same
+    /// `SELECT` scope strip their database prefix in lockstep with the bound table name.
+    fn source_with_db_prefix(
+        &mut self,
+        table: &mut TableRef,
+        raw: &mut Option<String>,
+        alias: Option<&str>,
+    ) -> Result<Vec<DbColPrefixRule>> {
         if let TableRef::Subquery(sub) = table {
-            return self.select(sub);
+            self.select(sub)?;
+            return Ok(Vec::new());
         }
         if let Some(name) = raw {
             let low = name.to_ascii_lowercase();
             if low.starts_with("system.") {
-                return Ok(());
+                return Ok(Vec::new());
             }
             if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
                 && let Some((db_pfx, bare_tbl)) = name.split_once('.')
@@ -286,7 +300,7 @@ impl Binder<'_> {
                     let canonical = format!("{}.{bare_low}", db_pfx.to_ascii_lowercase());
                     *name = canonical.clone();
                     *table = TableRef::MaterializedView(canonical);
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
             }
             if !self.ctes.is_empty() && !name.contains('.')
@@ -294,20 +308,82 @@ impl Binder<'_> {
             {
                 name.insert(0, CTE_PREFIX);
                 *table = TableRef::MaterializedView(name.clone());
-                return Ok(());
+                return Ok(Vec::new());
             }
             // A non-default physical `traces` must never route to the default virtual
             // rollup based on its projected columns. The same applies to other aliases.
+            let mut written_schemas: Vec<&str> = Vec::new();
             let (database, bare) = match name.rsplit_once('.') {
                 // Only FROM/JOIN on these two protocols use the advertised, flat
                 // `public` schema. DDL and write targets always require the real DB.
-                Some((schema, bare)) if self.wire_catalog
-                    && (schema.eq_ignore_ascii_case("public")
-                        || schema.eq_ignore_ascii_case("trajectdb.public")) => (None, bare),
-                Some((db, bare)) => (Some(db), bare),
-                None => (Some(self.active), name.as_str()),
+                Some((schema, bare))
+                    if self.wire_catalog
+                        && (schema.eq_ignore_ascii_case("public")
+                            || schema.eq_ignore_ascii_case("trajectdb.public")) =>
+                {
+                    written_schemas.push(schema);
+                    if schema.eq_ignore_ascii_case("trajectdb.public") {
+                        written_schemas.push("public");
+                    }
+                    (None, bare)
+                }
+                Some((db, bare)) => {
+                    written_schemas.push(db);
+                    (Some(db), bare)
+                }
+                None => {
+                    if self.wire_catalog {
+                        written_schemas.push("trajectdb.public");
+                        written_schemas.push("public");
+                    }
+                    written_schemas.push(self.active);
+                    (Some(self.active), name.as_str())
+                }
             };
             let physical = self.db.custom_tables().resolve_sql_source(bare, database)?;
+            let mut db_rewrites: Vec<DbColPrefixRule> = Vec::new();
+            if alias.is_none() && !bare.is_empty() && !written_schemas.is_empty() {
+                let custom_schema = self
+                    .db
+                    .custom_tables()
+                    .sql_table_name(bare)
+                    .and_then(|actual| self.db.custom_tables().describe_table(&actual).ok());
+                let declared_cols: Option<Vec<String>> = custom_schema.as_ref().and_then(|schema| {
+                    if schema.allow_extra_columns {
+                        Some(schema.columns.iter().map(|c| c.name.clone()).collect())
+                    } else {
+                        None
+                    }
+                });
+                let to_prefix = format!("{bare}.");
+                for schema_pfx in written_schemas {
+                    if schema_pfx.is_empty() {
+                        continue;
+                    }
+                    let root_pfx = schema_pfx.split('.').next().unwrap_or(schema_pfx);
+                    let shadows_object_col = custom_schema.as_ref().is_some_and(|schema| {
+                        schema.columns.iter().any(|c| {
+                            c.col_type.can_have_nested_field()
+                                && (c.name.eq_ignore_ascii_case(schema_pfx)
+                                    || c.name.eq_ignore_ascii_case(root_pfx))
+                        })
+                    });
+                    if shadows_object_col {
+                        continue;
+                    }
+                    let from_prefix = format!("{schema_pfx}.{bare}.");
+                    if !db_rewrites
+                        .iter()
+                        .any(|r| r.from_prefix.eq_ignore_ascii_case(&from_prefix))
+                    {
+                        db_rewrites.push(DbColPrefixRule {
+                            from_prefix,
+                            to_prefix: to_prefix.clone(),
+                            declared_cols: declared_cols.clone(),
+                        });
+                    }
+                }
+            }
             let prefix = name.len() - bare.len();
             if prefix != 0 {
                 name.replace_range(..prefix, "");
@@ -315,8 +391,9 @@ impl Binder<'_> {
             if physical && !matches!(table, TableRef::MaterializedView(_)) {
                 *table = TableRef::MaterializedView(name.clone());
             }
+            return Ok(db_rewrites);
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     fn select(&mut self, sel: &mut SelectStmt) -> Result<()> {
@@ -326,9 +403,18 @@ impl Binder<'_> {
             self.ctes.push(cte.name.clone());
             cte.name.insert(0, CTE_PREFIX);
         }
-        self.source(&mut sel.from, &mut sel.from_raw_name)?;
+        let mut db_prefixes: Vec<DbColPrefixRule> = Vec::new();
+        db_prefixes.extend(self.source_with_db_prefix(
+            &mut sel.from,
+            &mut sel.from_raw_name,
+            sel.from_alias.as_deref(),
+        )?);
         for join in &mut sel.joins {
-            self.source(&mut join.table, &mut join.table_raw_name)?;
+            db_prefixes.extend(self.source_with_db_prefix(
+                &mut join.table,
+                &mut join.table_raw_name,
+                join.alias.as_deref(),
+            )?);
             self.filter(&mut join.on)?;
         }
         for join in &mut sel.array_joins { self.expr(&mut join.expr)?; }
@@ -341,6 +427,11 @@ impl Binder<'_> {
         self.order(&mut sel.order_by)?;
         if let Some((_, exprs)) = &mut sel.limit_by {
             for expr in exprs { self.expr(expr)?; }
+        }
+        if !db_prefixes.is_empty()
+            && !crate::cluster::apply_level::legacy_pre_projection_limit_active()
+        {
+            strip_select_db_col_prefixes(sel, &db_prefixes);
         }
         for (_, branch) in &mut sel.set_ops { self.select(branch)?; }
         self.ctes.truncate(scope);
@@ -396,5 +487,228 @@ impl Binder<'_> {
             _ => {}
         }
         Ok(())
+    }
+}
+
+struct DbColPrefixRule {
+    from_prefix: String,
+    to_prefix: String,
+    declared_cols: Option<Vec<String>>,
+}
+
+fn strip_db_prefix_from_col(col: &mut String, prefixes: &[DbColPrefixRule]) {
+    for rule in prefixes {
+        let plen = rule.from_prefix.len();
+        if col.len() > plen
+            && col.is_char_boundary(plen)
+            && col[..plen].eq_ignore_ascii_case(&rule.from_prefix)
+        {
+            if let Some(ref declared) = rule.declared_cols {
+                let rest = &col[plen..];
+                let head = rest.split('.').next().unwrap_or(rest);
+                if head != "*" && !declared.iter().any(|c| c.eq_ignore_ascii_case(head)) {
+                    continue;
+                }
+            }
+            col.replace_range(..plen, &rule.to_prefix);
+            return;
+        }
+    }
+}
+
+fn strip_expr_db_col_prefixes(expr: &mut Expr, prefixes: &[DbColPrefixRule]) {
+    match expr {
+        Expr::Column(c) => strip_db_prefix_from_col(c, prefixes),
+        Expr::JsonExtract { column, .. } => strip_db_prefix_from_col(column, prefixes),
+        Expr::Function { args, .. } => {
+            for arg in args {
+                strip_expr_db_col_prefixes(arg, prefixes);
+            }
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for p in partition_by {
+                strip_db_prefix_from_col(p, prefixes);
+            }
+            for arg in args.iter_mut().chain(partition_by_exprs) {
+                strip_expr_db_col_prefixes(arg, prefixes);
+            }
+            for ob in order_by {
+                strip_db_prefix_from_col(&mut ob.column, prefixes);
+                if let Some(ref mut e) = ob.expr {
+                    strip_expr_db_col_prefixes(e, prefixes);
+                }
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            strip_expr_db_col_prefixes(left, prefixes);
+            strip_expr_db_col_prefixes(right, prefixes);
+        }
+        Expr::Lambda { body: e, .. }
+        | Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::CountDistinct(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. } => strip_expr_db_col_prefixes(e, prefixes),
+        Expr::Between { expr, low, high, .. } => {
+            strip_expr_db_col_prefixes(expr, prefixes);
+            strip_expr_db_col_prefixes(low, prefixes);
+            strip_expr_db_col_prefixes(high, prefixes);
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(e) = operand {
+                strip_expr_db_col_prefixes(e, prefixes);
+            }
+            for (cond, value) in branches {
+                strip_expr_db_col_prefixes(cond, prefixes);
+                strip_expr_db_col_prefixes(value, prefixes);
+            }
+            if let Some(e) = else_expr {
+                strip_expr_db_col_prefixes(e, prefixes);
+            }
+        }
+        // Strip only the outer LHS expression; do not descend into subqueries because they bind
+        // and rewrite their own FROM scope.
+        Expr::InSubquery { expr, .. } | Expr::NotInSubquery { expr, .. } => {
+            strip_expr_db_col_prefixes(expr, prefixes);
+        }
+        Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => {}
+    }
+}
+
+fn strip_select_db_col_prefixes(sel: &mut SelectStmt, prefixes: &[DbColPrefixRule]) {
+    for join in &mut sel.joins {
+        if let Some(ref mut on) = join.on {
+            strip_expr_db_col_prefixes(on, prefixes);
+        }
+    }
+    for aj in &mut sel.array_joins {
+        strip_expr_db_col_prefixes(&mut aj.expr, prefixes);
+    }
+    for item in &mut sel.projections {
+        if let SelectItem::Expr { expr, .. } = item {
+            strip_expr_db_col_prefixes(expr, prefixes);
+        }
+    }
+    if let Some(ref mut w) = sel.where_clause {
+        strip_expr_db_col_prefixes(w, prefixes);
+    }
+    for g in &mut sel.group_by {
+        strip_db_prefix_from_col(g, prefixes);
+    }
+    for ge in &mut sel.group_by_exprs {
+        strip_expr_db_col_prefixes(ge, prefixes);
+    }
+    if let Some(ref mut h) = sel.having {
+        strip_expr_db_col_prefixes(h, prefixes);
+    }
+    for ob in &mut sel.order_by {
+        strip_db_prefix_from_col(&mut ob.column, prefixes);
+        if let Some(ref mut e) = ob.expr {
+            strip_expr_db_col_prefixes(e, prefixes);
+        }
+    }
+    if let Some((_, ref mut exprs)) = sel.limit_by {
+        for e in exprs {
+            strip_expr_db_col_prefixes(e, prefixes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::ast::OrderByItem;
+
+    #[test]
+    fn strip_expr_db_col_prefixes_handles_window_partition_by_and_in_subquery_lhs_only() {
+        let prefixes = vec![DbColPrefixRule { from_prefix: "mydb.events.".to_string(), to_prefix: "events.".to_string(), declared_cols: None }];
+
+        let mut win = Expr::Window {
+            func: "row_number".to_string(),
+            args: vec![Expr::Column("mydb.events.ts".to_string())],
+            partition_by: vec!["mydb.events.tenant".to_string()],
+            partition_by_exprs: vec![Expr::Column("mydb.events.kind".to_string())],
+            order_by: vec![OrderByItem {
+                column: "mydb.events.ts".to_string(),
+                expr: Some(Expr::Column("mydb.events.ts".to_string())),
+                desc: true,
+                nulls_first: None,
+            }],
+            frame: None,
+        };
+        strip_expr_db_col_prefixes(&mut win, &prefixes);
+        match win {
+            Expr::Window {
+                args,
+                partition_by,
+                partition_by_exprs,
+                order_by,
+                ..
+            } => {
+                assert_eq!(args, vec![Expr::Column("events.ts".to_string())]);
+                assert_eq!(partition_by, vec!["events.tenant".to_string()]);
+                assert_eq!(partition_by_exprs, vec![Expr::Column("events.kind".to_string())]);
+                assert_eq!(order_by[0].column, "events.ts");
+                assert_eq!(order_by[0].expr, Some(Expr::Column("events.ts".to_string())));
+            }
+            other => panic!("unexpected expr: {other:?}"),
+        }
+
+        let inner_sel = match crate::query::parser::parse_query(
+            "SELECT mydb.events.ts FROM other_tbl",
+        )
+        .unwrap()
+        {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected Select, got {other:?}"),
+        };
+        for is_not_in in [false, true] {
+            let mut expr = if is_not_in {
+                Expr::NotInSubquery {
+                    expr: Box::new(Expr::Column("mydb.events.ts".to_string())),
+                    subquery: Box::new(inner_sel.clone()),
+                }
+            } else {
+                Expr::InSubquery {
+                    expr: Box::new(Expr::Column("mydb.events.ts".to_string())),
+                    subquery: Box::new(inner_sel.clone()),
+                }
+            };
+            strip_expr_db_col_prefixes(&mut expr, &prefixes);
+            let (lhs, sub) = match expr {
+                Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+                    (expr, subquery)
+                }
+                other => panic!("unexpected expr: {other:?}"),
+            };
+            assert_eq!(*lhs, Expr::Column("events.ts".to_string()));
+            // Inner subquery must remain untouched so it resolves against its own FROM scope.
+            assert_eq!(
+                sub.projections[0],
+                SelectItem::Expr {
+                    expr: Expr::Column("mydb.events.ts".to_string()),
+                    alias: None,
+                }
+            );
+        }
     }
 }

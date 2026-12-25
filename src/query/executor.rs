@@ -48239,6 +48239,13 @@ fn execute_select_leaf_inner(
                         .iter()
                         .map(|c| (c.name.to_ascii_lowercase(), c.name.clone()))
                         .collect();
+                    // When two schema columns differ only in capitalization (e.g. `ID` vs `id`),
+                    // a lowercased lookup map cannot distinguish them; load all columns safely.
+                    if !crate::cluster::apply_level::legacy_pre_projection_limit_active()
+                        && declared_by_low.len() < schema.columns.len()
+                    {
+                        need_all = true;
+                    }
                     let alias_prefix = stmt
                         .from_alias
                         .as_ref()
@@ -48687,7 +48694,97 @@ fn execute_select_leaf_inner(
                     let mut specs: Vec<(String, bool, Option<bool>)> =
                         Vec::with_capacity(stmt.order_by.len());
                     let mut all_ok = true;
+                    let legacy_limit =
+                        crate::cluster::apply_level::legacy_pre_projection_limit_active();
+                    let raw_tbl_name = stmt.from_raw_name.as_deref();
+                    let tbl_alias = stmt.from_alias.as_deref();
+                    let matches_table_name = |name: &str| -> bool {
+                        name.eq_ignore_ascii_case(&actual_name)
+                            || raw_tbl_name.is_some_and(|rn| name.eq_ignore_ascii_case(rn))
+                            || tbl_alias.is_some_and(|ta| name.eq_ignore_ascii_case(ta))
+                    };
+                    let is_self_table_qualifier = |pfx: &str| -> bool {
+                        let root_pfx = pfx.split('.').next().unwrap_or(pfx);
+                        if schema.columns.iter().any(|c| {
+                            c.col_type.can_have_nested_field()
+                                && (c.name.eq_ignore_ascii_case(pfx)
+                                    || c.name.eq_ignore_ascii_case(root_pfx))
+                        }) {
+                            return false;
+                        }
+                        if matches_table_name(pfx) {
+                            return true;
+                        }
+                        pfx.split_once('.').is_some_and(|(db_p, tbl_p)| {
+                            !tbl_p.contains('.')
+                                && db_p.eq_ignore_ascii_case(&schema.database)
+                                && (tbl_p.eq_ignore_ascii_case(&actual_name)
+                                    || raw_tbl_name
+                                        .is_some_and(|rn| tbl_p.eq_ignore_ascii_case(rn)))
+                        })
+                    };
+                    let resolve_schema_col = |name: &str| -> Option<&str> {
+                        if legacy_limit {
+                            schema
+                                .columns
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(name))
+                                .map(|c| c.name.as_str())
+                        } else {
+                            schema
+                                .columns
+                                .iter()
+                                .find(|c| c.name == name)
+                                .or_else(|| {
+                                    schema
+                                        .columns
+                                        .iter()
+                                        .find(|c| c.name.eq_ignore_ascii_case(name))
+                                })
+                                .map(|c| c.name.as_str())
+                        }
+                    };
+                    let is_self_table_col = |raw: &str, col_name: &str| -> Option<&str> {
+                        if !raw.contains('.') {
+                            return resolve_schema_col(raw)
+                                .filter(|resolved| resolved.eq_ignore_ascii_case(col_name));
+                        }
+                        raw.rsplit_once('.').and_then(|(pfx, col)| {
+                            if col.eq_ignore_ascii_case(col_name) && is_self_table_qualifier(pfx) {
+                                resolve_schema_col(col)
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    // Allow `t.*` / `"t".*` / `alias.*` / `db.t.*` (and `EXCEPT`) when the
+                    // qualifier names the single queried table itself; refuse only non-table
+                    // qualifiers (e.g. `meta.*`) that cannot use the table-level top-k path.
+                    if !legacy_limit
+                        && stmt.projections.iter().any(|p| match p {
+                            SelectItem::Expr {
+                                expr: Expr::Column(c),
+                                alias: None,
+                            } if c.ends_with(".*") => {
+                                let pfx = c.strip_suffix(".*").unwrap_or("");
+                                !is_self_table_qualifier(pfx)
+                            }
+                            SelectItem::Expr {
+                                expr: Expr::Function { name, args },
+                                alias: None,
+                            } if name == "__WILDCARD_EXCEPT__" => {
+                                !matches!(args.first(), Some(Expr::Column(c)) if c == "*"
+                                    || c.strip_suffix(".*").is_some_and(is_self_table_qualifier))
+                            }
+                            _ => false,
+                        })
+                    {
+                        all_ok = false;
+                    }
                     for ob in &stmt.order_by {
+                        if !all_ok {
+                            break;
+                        }
                         let simple_ob = ob
                             .expr
                             .as_ref()
@@ -48697,29 +48794,49 @@ fn execute_select_leaf_inner(
                             break;
                         }
                         let bare = ob.column.rsplit('.').next().unwrap_or(&ob.column);
-                        let shadowed_by_alias = stmt.projections.iter().any(|p| match p {
-                            SelectItem::Expr {
-                                expr,
-                                alias: Some(al),
-                            } if al.eq_ignore_ascii_case(bare) => {
-                                !matches!(expr, Expr::Column(ec) if ec.rsplit('.').next().unwrap_or(ec).eq_ignore_ascii_case(bare))
-                            }
-                            _ => false,
-                        });
+                        let matched_col = if legacy_limit {
+                            resolve_schema_col(bare)
+                        } else {
+                            is_self_table_col(&ob.column, bare)
+                        };
+                        let Some(matched_col_name) = matched_col else {
+                            all_ok = false;
+                            break;
+                        };
+                        let shadowed_by_alias = if legacy_limit {
+                            stmt.projections.iter().any(|p| match p {
+                                SelectItem::Expr {
+                                    expr,
+                                    alias: Some(al),
+                                } if al.eq_ignore_ascii_case(bare) => {
+                                    !matches!(expr, Expr::Column(ec) if ec.rsplit('.').next().unwrap_or(ec).eq_ignore_ascii_case(bare))
+                                }
+                                _ => false,
+                            })
+                        } else {
+                            stmt.projections.iter().any(|p| match p {
+                                SelectItem::Expr { expr, alias } => {
+                                    let out_name = alias
+                                        .clone()
+                                        .unwrap_or_else(|| default_expr_name(expr));
+                                    if !out_name.eq_ignore_ascii_case(bare) {
+                                        return false;
+                                    }
+                                    !matches!(
+                                        expr,
+                                        Expr::Column(ec)
+                                            if is_self_table_col(ec, bare)
+                                                == Some(matched_col_name)
+                                    )
+                                }
+                                _ => false,
+                            })
+                        };
                         if shadowed_by_alias {
                             all_ok = false;
                             break;
                         }
-                        if let Some(c) = schema
-                            .columns
-                            .iter()
-                            .find(|c| c.name.eq_ignore_ascii_case(bare))
-                        {
-                            specs.push((c.name.clone(), ob.desc, ob.nulls_first));
-                        } else {
-                            all_ok = false;
-                            break;
-                        }
+                        specs.push((matched_col_name.to_string(), ob.desc, ob.nulls_first));
                     }
                     if all_ok {
                         Some((specs, stmt.offset.saturating_add(lim)))
@@ -51509,6 +51626,54 @@ fn finish_select_with_scratch(
         compute_window_columns(&stmt, &mut filtered, ctx, qctx, false)?;
     }
 
+    let mut pre_sliced_limit = false;
+    let mut pre_ordered = false;
+    let mut wildcard_sample: Option<RowMap> = None;
+    if !crate::cluster::apply_level::legacy_pre_projection_limit_active()
+        && !has_agg
+        && !has_window
+        && !stmt.distinct
+        && stmt.limit_by.is_none()
+        && let Some(limit) = stmt.limit
+    {
+        let has_wildcard = stmt.projections.iter().any(is_select_wildcard_item);
+        let would_empty_nonempty =
+            !filtered.is_empty() && (limit == 0 || stmt.offset >= filtered.len());
+        if stmt.order_by.is_empty() {
+            if has_wildcard && would_empty_nonempty {
+                wildcard_sample = filtered.first().cloned();
+            }
+            if stmt.offset >= filtered.len() || limit == 0 {
+                filtered.clear();
+            } else {
+                filtered = filtered.into_iter().skip(stmt.offset).take(limit).collect();
+            }
+            pre_sliced_limit = true;
+        } else if !vector_distance_order(&stmt)
+            && order_by_uses_only_source_columns(&stmt, &default_cols, &filtered)
+        {
+            if has_wildcard && would_empty_nonempty {
+                wildcard_sample = filtered.first().cloned();
+            }
+            let dummy: Vec<ProjectedRow> = filtered
+                .into_iter()
+                .map(|src| (Vec::new(), RowMap::new(), src))
+                .collect();
+            let sorted = sort_projected_rows(dummy, &stmt.order_by, &[], &[], ctx, qctx)?;
+            if let Some(err) = ctx.take_eval_error() {
+                return Err(err);
+            }
+            filtered = sorted
+                .into_iter()
+                .skip(stmt.offset)
+                .take(limit)
+                .map(|(_, _, src)| src)
+                .collect();
+            pre_ordered = true;
+            pre_sliced_limit = true;
+        }
+    }
+
     let mut proj_scratch = qctx.map(QueryScratch::new_scan);
     let (columns, mut result_rows): (Vec<String>, Vec<ProjectedRow>) =
         if has_agg {
@@ -51641,6 +51806,7 @@ fn finish_select_with_scratch(
                 &stmt,
                 &default_cols,
                 filtered,
+                wildcard_sample.as_ref(),
                 ctx,
                 qctx,
                 source_scratch,
@@ -51707,7 +51873,7 @@ fn finish_select_with_scratch(
 
     // ORDER BY: supports aliases, 1-based ordinals (`ORDER BY 1 DESC`), raw expressions,
     // projected columns, unprojected source columns, and explicit `NULLS FIRST` / `NULLS LAST`!
-    if !stmt.order_by.is_empty() {
+    if !stmt.order_by.is_empty() && !pre_ordered {
         result_rows = sort_projected_rows(
             result_rows,
             &stmt.order_by,
@@ -51769,12 +51935,16 @@ fn finish_select_with_scratch(
         }
     }
 
-    let sliced = result_rows
-        .into_iter()
-        .skip(stmt.offset)
-        .take(stmt.limit.unwrap_or(usize::MAX));
-
-    let rows: Vec<Vec<JsonValue>> = sliced.map(|(vals, _, _)| vals).collect();
+    let rows: Vec<Vec<JsonValue>> = if pre_sliced_limit {
+        result_rows.into_iter().map(|(vals, _, _)| vals).collect()
+    } else {
+        result_rows
+            .into_iter()
+            .skip(stmt.offset)
+            .take(stmt.limit.unwrap_or(usize::MAX))
+            .map(|(vals, _, _)| vals)
+            .collect()
+    };
 
     if let Some(err) = ctx.take_eval_error() {
         return Err(err);
@@ -51798,6 +51968,131 @@ fn finish_select_with_scratch(
         segments_pruned: plan.segments_pruned,
         text_output: None,
         extra_json: None,
+    })
+}
+
+/// Return `true` when every `ORDER BY` item in `stmt` can be evaluated directly against raw
+/// source rows without needing projected select-list aliases, non-self qualified wildcards,
+/// dotted-path extractions, case-variant aliases, or 1-based positional ordinals.
+fn order_by_uses_only_source_columns(
+    stmt: &SelectStmt,
+    default_cols: &[String],
+    rows: &[RowMap],
+) -> bool {
+    // Joins can project right-table columns (via `r.col`, `r.*`, `r.* EXCEPT (...)`, etc.) under
+    // bare output names that shadow the left table's bare keys in raw source rows.
+    if !stmt.joins.is_empty() {
+        return false;
+    }
+    let tbl_lower = table_ref_name_lower(&stmt.from);
+    let is_self_table_qualifier = |pfx: &str| -> bool {
+        if pfx.is_empty() {
+            return false;
+        }
+        stmt.from_alias
+            .as_deref()
+            .is_some_and(|a| pfx.eq_ignore_ascii_case(a))
+            || stmt
+                .from_raw_name
+                .as_deref()
+                .map(implicit_alias)
+                .is_some_and(|rn| pfx.eq_ignore_ascii_case(rn))
+            || (!tbl_lower.is_empty()
+                && tbl_lower != "__dual__"
+                && pfx.eq_ignore_ascii_case(&tbl_lower))
+    };
+    let is_self_table_star = |target: &str| -> bool {
+        if target == "*" {
+            return true;
+        }
+        target
+            .strip_suffix(".*")
+            .is_some_and(is_self_table_qualifier)
+    };
+    let mut non_identity_aliases: HashSet<String> = HashSet::new();
+    for item in &stmt.projections {
+        match item {
+            SelectItem::Wildcard => {}
+            SelectItem::Expr {
+                expr: Expr::Column(c),
+                alias: None,
+            } if is_self_table_star(c) => {}
+            SelectItem::Expr {
+                expr: Expr::Column(c),
+                alias: None,
+            } if c.ends_with(".*") => {
+                // Non-table qualified wildcards (`meta.*`) cannot use the early cut.
+                return false;
+            }
+            SelectItem::Expr {
+                expr: Expr::Function { name, args },
+                alias: None,
+            } if name == "__WILDCARD_EXCEPT__" => {
+                let is_self_star = matches!(
+                    args.first(),
+                    Some(Expr::Column(c)) if is_self_table_star(c)
+                );
+                if !is_self_star {
+                    return false;
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                let out_name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                // Require exact-case equality (`c == &out_name`) so `"ID" AS id` when two columns
+                // differ only in capitalization is treated as an alias and never sorts by the
+                // wrong source column.
+                let is_plain_identity = matches!(
+                    expr,
+                    Expr::Column(c) if !c.contains('.') && c == &out_name
+                );
+                if !is_plain_identity {
+                    non_identity_aliases.insert(out_name.to_ascii_lowercase());
+                    if let Expr::Column(c) = expr {
+                        non_identity_aliases.insert(c.to_ascii_lowercase());
+                        if let Some((_, bare)) = c.rsplit_once('.') {
+                            non_identity_aliases.insert(bare.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let is_plain_source_col = |name: &str| -> bool {
+        if name.is_empty() || name.contains('.') {
+            return false;
+        }
+        let low = name.to_ascii_lowercase();
+        if non_identity_aliases.contains(&low) {
+            return false;
+        }
+        let default_matches = default_cols
+            .iter()
+            .filter(|c| c.eq_ignore_ascii_case(name))
+            .count();
+        if default_matches > 1 {
+            return false;
+        }
+        let row_matches = rows
+            .first()
+            .map(|r| r.keys().filter(|k| k.eq_ignore_ascii_case(name)).count())
+            .unwrap_or(0);
+        if row_matches > 1 {
+            return false;
+        }
+        default_matches == 1 || row_matches == 1
+    };
+    stmt.order_by.iter().all(|ob| {
+        if ob.column.trim().parse::<usize>().is_ok() {
+            return false;
+        }
+        match &ob.expr {
+            None => is_plain_source_col(&ob.column),
+            Some(Expr::Column(c)) => {
+                (ob.column.is_empty() || ob.column.eq_ignore_ascii_case(c))
+                    && is_plain_source_col(c)
+            }
+            Some(_) => false,
+        }
     })
 }
 
@@ -66998,6 +67293,7 @@ fn execute_projection_with_source(
         stmt,
         default_cols,
         rows,
+        None,
         ctx,
         qctx,
         None,
@@ -67170,6 +67466,7 @@ fn execute_projection_with_source_scratch(
     stmt: &SelectStmt,
     default_cols: &[String],
     rows: Vec<RowMap>,
+    wildcard_sample: Option<&RowMap>,
     ctx: &EvalContext,
     qctx: Option<&QueryExecutionContext>,
     mut source_scratch: Option<&mut QueryScratch<'_>>,
@@ -67180,6 +67477,14 @@ fn execute_projection_with_source_scratch(
         Pairs(Vec<(String, String, bool)>),
         Expr(&'a Expr, String, bool, bool),
     }
+
+    let schema_rows: &[RowMap] = if !rows.is_empty() {
+        &rows
+    } else if let Some(sample) = wildcard_sample {
+        std::slice::from_ref(sample)
+    } else {
+        &rows
+    };
 
     let mut columns = Vec::new();
     let mut plan: Vec<ProjPlan<'_>> = Vec::with_capacity(stmt.projections.len());
@@ -67199,7 +67504,7 @@ fn execute_projection_with_source_scratch(
                 expr: Expr::Column(c),
                 alias: None,
             } if c.ends_with(".*") => {
-                let pairs = expand_wildcard_columns(default_cols, &rows, c, &[]);
+                let pairs = expand_wildcard_columns(default_cols, schema_rows, c, &[]);
                 let mut added = Vec::new();
                 for (out_name, lookup_key) in pairs {
                     if !columns.contains(&out_name) {
@@ -67224,7 +67529,7 @@ fn execute_projection_with_source_scratch(
                         _ => None,
                     })
                     .collect();
-                let pairs = expand_wildcard_columns(default_cols, &rows, target, &excluded);
+                let pairs = expand_wildcard_columns(default_cols, schema_rows, target, &excluded);
                 let mut added = Vec::new();
                 for (out_name, lookup_key) in pairs {
                     if !columns.contains(&out_name) {
@@ -148992,6 +149297,579 @@ mod tests {
                 );
             });
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_select_limit_skips_projecting_rows_past_limit_including_unpushable_where_and_rls() {
+        let dir = test_temp_dir("select_limit_proj_cutoff");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.query("CREATE TABLE ev (id Int64, s String, tenant String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO ev VALUES (1, '2026-01-01 00:00:00', 't1'), (2, 'n/a', 't1')")
+            .unwrap();
+        db.query("CREATE ROLE r_lim").unwrap();
+        db.query("GRANT SELECT ON ev TO r_lim").unwrap();
+        db.query("CREATE POLICY p_ev ON ev FOR r_lim USING (tenant = 't1')")
+            .unwrap();
+
+        for phase in ["before_flush", "after_flush"] {
+            if phase == "after_flush" {
+                db.flush().unwrap();
+            }
+            let r_push = db
+                .query("SELECT id, CAST(s AS DateTime) AS d FROM ev WHERE id < 10 LIMIT 1")
+                .unwrap();
+            assert_eq!(r_push.rows.len(), 1, "[{phase}] pushed WHERE LIMIT 1");
+            assert_eq!(r_push.rows[0][0].as_i64(), Some(1));
+
+            let r_unpush = db
+                .query("SELECT id, CAST(s AS DateTime) AS d FROM ev WHERE id + 0 < 10 LIMIT 1")
+                .unwrap_or_else(|e| {
+                    panic!("[{phase}] unpushable WHERE LIMIT 1 must not project row 2: {e:?}")
+                });
+            assert_eq!(r_unpush.rows.len(), 1, "[{phase}] unpushable WHERE LIMIT 1");
+            assert_eq!(r_unpush.rows[0][0].as_i64(), Some(1));
+
+            let r_order = db
+                .query("SELECT id, CAST(s AS DateTime) AS d FROM ev WHERE id + 0 < 10 ORDER BY id LIMIT 1")
+                .unwrap_or_else(|e| {
+                    panic!("[{phase}] ORDER BY source column LIMIT 1 must not project row 2: {e:?}")
+                });
+            assert_eq!(r_order.rows.len(), 1, "[{phase}] ORDER BY LIMIT 1");
+            assert_eq!(r_order.rows[0][0].as_i64(), Some(1));
+
+            let r_rls = db
+                .query_as_role(
+                    "SELECT id, CAST(s AS DateTime) AS d FROM ev WHERE id < 10 LIMIT 1",
+                    Some("r_lim"),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("[{phase}] RLS role LIMIT 1 must not project row 2: {e:?}")
+                });
+            assert_eq!(r_rls.rows.len(), 1, "[{phase}] RLS LIMIT 1");
+            assert_eq!(r_rls.rows[0][0].as_i64(), Some(1));
+
+            let r_two =
+                db.query("SELECT id, CAST(s AS DateTime) AS d FROM ev WHERE id + 0 < 10 LIMIT 2");
+            assert!(
+                r_two.is_err(),
+                "[{phase}] LIMIT 2 must still evaluate row 2 and fail on invalid timestamp"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_join_qualified_column_alias_order_by_and_wildcard_offset_limit() {
+        let dir = test_temp_dir("join_alias_order_and_wildcard_offset");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.query("CREATE TABLE ja (id Int64, val Int64, a_only String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE jb (id Int64, val Int64, b_only String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO ja VALUES (1, 100, 'a1'), (2, 10, 'a2')")
+            .unwrap();
+        db.query("INSERT INTO jb VALUES (1, 5, 'b1'), (2, 50, 'b2')")
+            .unwrap();
+
+        let aliased = db
+            .query("SELECT b.val AS val, a.id FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY val LIMIT 1")
+            .unwrap();
+        assert_eq!(aliased.rows.len(), 1);
+        assert_eq!(aliased.rows[0][0].as_i64(), Some(5));
+        assert_eq!(aliased.rows[0][1].as_i64(), Some(1));
+
+        let unaliased = db
+            .query("SELECT b.val, a.id FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY val LIMIT 1")
+            .unwrap();
+        assert_eq!(unaliased.rows.len(), 1);
+        assert_eq!(unaliased.rows[0][0].as_i64(), Some(5));
+        assert_eq!(unaliased.rows[0][1].as_i64(), Some(1));
+
+        let non_empty = db
+            .query("SELECT b.* FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY a.id LIMIT 1")
+            .unwrap();
+        let past_end = db
+            .query("SELECT b.* FROM ja AS a JOIN jb AS b ON a.id = b.id OFFSET 10 LIMIT 1")
+            .unwrap();
+        let past_end_ord = db
+            .query("SELECT b.* FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY a.id OFFSET 10 LIMIT 1")
+            .unwrap();
+        let zero_lim = db
+            .query("SELECT b.* FROM ja AS a JOIN jb AS b ON a.id = b.id LIMIT 0")
+            .unwrap();
+        assert_eq!(past_end.rows.len(), 0);
+        assert_eq!(past_end_ord.rows.len(), 0);
+        assert_eq!(zero_lim.rows.len(), 0);
+        assert_eq!(past_end.columns, non_empty.columns);
+        assert_eq!(past_end_ord.columns, non_empty.columns);
+        assert_eq!(zero_lim.columns, non_empty.columns);
+        for col in &past_end.columns {
+            assert!(
+                !col.contains('.') && !col.starts_with("__"),
+                "wildcard column discovery must not expose qualified/internal keys: {:?}",
+                past_end.columns
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_order_by_limit_join_qualified_wildcard_and_single_table_dotted_path() {
+        let dir = test_temp_dir("order_by_limit_wildcard_dotted");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.query("CREATE TABLE ja (id Int64, val Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE jb (id Int64, val Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO ja VALUES (1, 100), (2, 10)").unwrap();
+        db.query("INSERT INTO jb VALUES (1, 5), (2, 50)").unwrap();
+
+        let r_star = db
+            .query("SELECT b.* FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY val LIMIT 1")
+            .unwrap();
+        assert_eq!(r_star.rows.len(), 1);
+        assert_eq!(r_star.rows[0][0].as_i64(), Some(1));
+        assert_eq!(r_star.rows[0][1].as_i64(), Some(5));
+
+        let r_except = db
+            .query("SELECT b.* EXCEPT (id) FROM ja AS a JOIN jb AS b ON a.id = b.id ORDER BY val LIMIT 1")
+            .unwrap();
+        assert_eq!(r_except.rows.len(), 1);
+        assert_eq!(r_except.rows[0][0].as_i64(), Some(5));
+
+        db.query("CREATE TABLE td (id Int64, meta String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(r#"INSERT INTO td VALUES (1, '{"id": 100}'), (2, '{"id": 5}')"#)
+            .unwrap();
+        let r_dotted = db
+            .query("SELECT meta.id FROM td ORDER BY id LIMIT 1")
+            .unwrap();
+        assert_eq!(r_dotted.rows.len(), 1);
+        assert_eq!(r_dotted.rows[0][0].as_i64(), Some(5));
+
+        let r_dotted_alias = db
+            .query("SELECT meta.id AS id FROM td ORDER BY id LIMIT 1")
+            .unwrap();
+        assert_eq!(r_dotted_alias.rows.len(), 1);
+        assert_eq!(r_dotted_alias.rows[0][0].as_i64(), Some(5));
+
+        let r_dotted_unpushed = db
+            .query("SELECT meta.id FROM td WHERE id + 0 < 10 ORDER BY id LIMIT 1")
+            .unwrap();
+        assert_eq!(r_dotted_unpushed.rows.len(), 1);
+        assert_eq!(r_dotted_unpushed.rows[0][0].as_i64(), Some(5));
+
+        let r_order_dotted = db
+            .query("SELECT id FROM td ORDER BY meta.id LIMIT 1")
+            .unwrap();
+        assert_eq!(r_order_dotted.rows.len(), 1);
+        assert_eq!(r_order_dotted.rows[0][0].as_i64(), Some(2));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_select_self_qualified_wildcard_order_by_limit_uses_topk_fast_path_under_tight_memory() {
+        let dir = test_temp_dir("self_qual_wildcard_topk_budget");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE big_t (id Int64, pad String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        let payload = "x".repeat(1024);
+        let mut batch = Vec::with_capacity(200);
+        for i in 1..=3_000i64 {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(i));
+            row.insert("pad".into(), JsonValue::String(payload.clone()));
+            batch.push(row);
+            if batch.len() == 200 {
+                db.custom_tables()
+                    .insert_rows("big_t", std::mem::take(&mut batch))
+                    .unwrap();
+            }
+        }
+        db.flush().unwrap();
+        drop(db);
+
+        // Reopen with a tight 512 KiB query memory cap (well below the ~3 MiB full table).
+        let mut cfg = DbConfig::new(&dir);
+        cfg.max_query_memory_bytes = 512 * 1024;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // Positive control: forcing full materialization (`ORDER BY id + 0`) MUST hit the budget.
+        let full_scan = db.query("SELECT big_t.* FROM big_t ORDER BY id + 0 DESC LIMIT 1");
+        assert!(
+            full_scan.is_err(),
+            "positive control without top-k pushdown must exceed 512 KiB budget, got {full_scan:?}"
+        );
+
+        // Fast path MUST stay active for self-table qualified wildcards (`t.*`, `"t".*`,
+        // `t.* EXCEPT (...)`, and `alias.*`).
+        for sql in [
+            "SELECT big_t.* FROM big_t ORDER BY id DESC LIMIT 1",
+            "SELECT `big_t`.* FROM big_t ORDER BY id DESC LIMIT 1",
+            "SELECT big_t.* EXCEPT (pad) FROM big_t ORDER BY id DESC LIMIT 1",
+            "SELECT a.* FROM big_t AS a ORDER BY a.id DESC LIMIT 1",
+        ] {
+            let res = db
+                .query(sql)
+                .unwrap_or_else(|e| panic!("top-k fast path must succeed for `{sql}`: {e:?}"));
+            assert_eq!(res.rows.len(), 1, "{sql}");
+            assert_eq!(res.rows[0][0].as_i64(), Some(3_000), "{sql}");
+        }
+
+        // Also verify `order_by_uses_only_source_columns` preserves early LIMIT for `t.*` / `"t".*`
+        // over unpushable WHERE (skipping failing row 2 when LIMIT 1).
+        drop(db);
+        let dir2 = test_temp_dir("self_qual_wildcard_early_limit");
+        let db2 = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+        db2.query("CREATE TABLE ev_w (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db2.query("INSERT INTO ev_w VALUES (1, '2026-01-01 00:00:00'), (2, 'not_a_ts')")
+            .unwrap();
+        for sql in [
+            "SELECT ev_w.*, CAST(s AS DateTime) AS d FROM ev_w WHERE id + 0 < 10 ORDER BY id LIMIT 1",
+            "SELECT `ev_w`.*, CAST(s AS DateTime) AS d FROM ev_w WHERE id + 0 < 10 ORDER BY id LIMIT 1",
+            "SELECT ev_w.* EXCEPT (s), CAST(s AS DateTime) AS d FROM ev_w WHERE id + 0 < 10 ORDER BY id LIMIT 1",
+            "SELECT a.*, CAST(s AS DateTime) AS d FROM ev_w AS a WHERE id + 0 < 10 ORDER BY id LIMIT 1",
+        ] {
+            let res = db2
+                .query(sql)
+                .unwrap_or_else(|e| panic!("early LIMIT must skip row 2 for `{sql}`: {e:?}"));
+            assert_eq!(res.rows.len(), 1, "{sql}");
+            assert_eq!(res.rows[0][0].as_i64(), Some(1), "{sql}");
+        }
+
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_order_by_database_table_column_desc_limit_returns_sorted_row() {
+        let dir = test_temp_dir("order_by_db_table_col_limit");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE DATABASE mydb").unwrap();
+        db.query("CREATE TABLE mydb.events (ts Int64, v String) ENGINE = MergeTree ORDER BY ts")
+            .unwrap();
+        db.query("INSERT INTO mydb.events VALUES (1, 'first'), (2, 'second'), (3, 'third')")
+            .unwrap();
+
+        for phase in ["before_flush", "after_flush"] {
+            if phase == "after_flush" {
+                db.flush().unwrap();
+            }
+            let r1 = db
+                .query("SELECT ts, v FROM mydb.events ORDER BY mydb.events.ts DESC LIMIT 1")
+                .unwrap();
+            assert_eq!(r1.rows.len(), 1, "[{phase}] LIMIT 1");
+            assert_eq!(r1.rows[0][0].as_i64(), Some(3), "[{phase}] LIMIT 1 ts");
+            assert_eq!(r1.rows[0][1].as_str(), Some("third"), "[{phase}] LIMIT 1 v");
+
+            let r2 = db
+                .query("SELECT ts, v FROM mydb.events ORDER BY mydb.events.ts DESC LIMIT 2")
+                .unwrap();
+            assert_eq!(r2.rows.len(), 2, "[{phase}] LIMIT 2");
+            assert_eq!(r2.rows[0][0].as_i64(), Some(3), "[{phase}] LIMIT 2 row 0");
+            assert_eq!(r2.rows[1][0].as_i64(), Some(2), "[{phase}] LIMIT 2 row 1");
+
+            let r_unpushed = db
+                .query("SELECT ts, v FROM mydb.events WHERE ts + 0 > 0 ORDER BY mydb.events.ts DESC LIMIT 1")
+                .unwrap();
+            assert_eq!(r_unpushed.rows.len(), 1, "[{phase}] unpushed WHERE LIMIT 1");
+            assert_eq!(r_unpushed.rows[0][0].as_i64(), Some(3), "[{phase}] unpushed WHERE ts");
+
+            let r_sel = db
+                .query("SELECT mydb.events.ts, v FROM mydb.events ORDER BY mydb.events.ts DESC LIMIT 1")
+                .unwrap();
+            assert_eq!(r_sel.rows.len(), 1, "[{phase}] 3-part select+order");
+            assert_eq!(r_sel.rows[0][0].as_i64(), Some(3), "[{phase}] 3-part select+order ts");
+
+            // 3-part column reference in outer IN-subquery LHS and window PARTITION BY.
+            let r_in = db
+                .query("SELECT ts FROM mydb.events WHERE mydb.events.ts IN (SELECT ts FROM mydb.events WHERE ts >= 2) ORDER BY mydb.events.ts DESC LIMIT 1")
+                .unwrap();
+            assert_eq!(r_in.rows.len(), 1, "[{phase}] 3-part IN subquery LHS");
+            assert_eq!(r_in.rows[0][0].as_i64(), Some(3), "[{phase}] 3-part IN subquery LHS ts");
+
+            let r_win = db
+                .query("SELECT ts, row_number() OVER (PARTITION BY mydb.events.v ORDER BY mydb.events.ts DESC) AS rn FROM mydb.events ORDER BY mydb.events.ts DESC LIMIT 1")
+                .unwrap();
+            assert_eq!(r_win.rows.len(), 1, "[{phase}] 3-part window PARTITION BY");
+            assert_eq!(r_win.rows[0][0].as_i64(), Some(3), "[{phase}] 3-part window ts");
+            assert_eq!(r_win.rows[0][1].as_i64(), Some(1), "[{phase}] 3-part window rn");
+        }
+
+        // If a table `mydb2.events2` declares a JSON column named `mydb2`, `mydb2.events2.ts`
+        // addresses the nested JSON field rather than the table column `ts`, so `push_topk` must
+        // refuse treating `mydb2.events2` as a self-table qualifier.
+        db.query("CREATE DATABASE mydb2").unwrap();
+        db.query("CREATE TABLE mydb2.events2 (mydb2 JSON, ts Int64, v String) ENGINE = MergeTree ORDER BY ts")
+            .unwrap();
+        db.query(
+            r#"INSERT INTO mydb2.events2 VALUES ('{"events2":{"ts":50}}', 1, 'high_json_low_ts'), ('{"events2":{"ts":5}}', 100, 'low_json_high_ts')"#,
+        )
+        .unwrap();
+        let r_shadow = db
+            .query("SELECT ts, v FROM mydb2.events2 ORDER BY mydb2.events2.ts DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(r_shadow.rows.len(), 1);
+        assert_eq!(
+            r_shadow.rows[0][0].as_i64(),
+            Some(1),
+            "ORDER BY mydb2.events2.ts must sort by JSON column mydb2.events2.ts, not table column ts"
+        );
+        assert_eq!(r_shadow.rows[0][1].as_str(), Some("high_json_low_ts"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_order_by_limit_case_variant_alias_sorts_by_projected_column() {
+        let dir = test_temp_dir("order_by_limit_case_variant");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        // Derived/CTE source with two columns differing only in capitalization: `` `ID` `` vs `` `id` ``.
+        // Row 1: ID=100, id=1; Row 2: ID=5, id=2.
+        // `SELECT `ID` AS id ... ORDER BY id LIMIT 1` MUST sort by projected `ID` (returning 5),
+        // NOT raw source `id` (which would return 100).
+        let r_cte = db
+            .query(
+                "WITH src AS ( \
+                     SELECT 100 AS `ID`, 1 AS `id` \
+                     UNION ALL \
+                     SELECT 5 AS `ID`, 2 AS `id` \
+                 ) \
+                 SELECT `ID` AS id FROM src ORDER BY id LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(r_cte.rows.len(), 1);
+        assert_eq!(r_cte.rows[0][0].as_i64(), Some(5));
+
+        // Same on a physical custom table when two columns differ only in capitalization.
+        db.query("CREATE TABLE ct_case (`ID` Int64, `id` Int64) ENGINE = MergeTree ORDER BY `id`")
+            .unwrap();
+        db.query("INSERT INTO ct_case (`ID`, `id`) VALUES (100, 1), (5, 2)")
+            .unwrap();
+        for sql in [
+            "SELECT `ID` AS id FROM ct_case ORDER BY id LIMIT 1",
+            "SELECT `ID` AS id FROM ct_case WHERE `id` + 0 < 10 ORDER BY id LIMIT 1",
+        ] {
+            let r = db.query(sql).unwrap();
+            assert_eq!(r.rows.len(), 1, "{sql}");
+            assert_eq!(r.rows[0][0].as_i64(), Some(5), "{sql}");
+        }
+        // Unaliased `SELECT `ID` ... ORDER BY id` resolves exact-case source column `id` (1 < 2 -> 100).
+        let r_exact_src = db
+            .query("SELECT `ID` FROM ct_case WHERE `ID` + 0 < 1000 ORDER BY id LIMIT 1")
+            .unwrap();
+        assert_eq!(r_exact_src.rows.len(), 1);
+        assert_eq!(r_exact_src.rows[0][0].as_i64(), Some(100));
+
+        // Case-ambiguous `ORDER BY Id` when only `` `id` `` is projected must sort by projected
+        // `` `id` `` (returning 1 from (100, 1)), not by raw `` `ID` `` (which would return 2).
+        for sql in [
+            "SELECT `id` FROM ct_case ORDER BY Id LIMIT 1",
+            "SELECT `id` FROM ct_case WHERE `id` + 0 < 10 ORDER BY Id LIMIT 1",
+        ] {
+            let r = db.query(sql).unwrap();
+            assert_eq!(r.rows.len(), 1, "{sql}");
+            assert_eq!(r.rows[0][0].as_i64(), Some(1), "{sql}");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_scalar_column_sharing_table_name_keeps_topk_fast_path_under_tight_memory() {
+        let dir = test_temp_dir("metric_self_col_topk");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.max_query_memory_bytes = 512 * 1024;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE TABLE metric (metric Float64, ts Int64, pad String) ENGINE = MergeTree ORDER BY ts")
+            .unwrap();
+        let pad = "p".repeat(12_000);
+        let mut rows = Vec::with_capacity(260);
+        for i in 1..=260i64 {
+            let mut m = BTreeMap::new();
+            m.insert("metric".into(), JsonValue::Float(i as f64 * 1.5));
+            m.insert("ts".into(), JsonValue::Int(i));
+            m.insert("pad".into(), JsonValue::String(pad.clone()));
+            rows.push(m);
+        }
+        db.custom_tables().insert_rows("metric", rows).unwrap();
+
+        // Scalar column `metric Float64` cannot hold nested fields, so `ORDER BY metric.ts DESC LIMIT 20`
+        // must remain on the top-k fast path without reading the whole ~3 MiB table into memory.
+        let r = db
+            .query("SELECT metric, ts FROM metric ORDER BY metric.ts DESC LIMIT 20")
+            .unwrap();
+        assert_eq!(r.rows.len(), 20);
+        assert_eq!(r.rows[0][1].as_i64(), Some(260));
+        assert_eq!(r.rows[19][1].as_i64(), Some(241));
+
+        // Positive control: unpushable ORDER BY hits the 512 KiB budget.
+        let err = db.query("SELECT metric, ts, pad FROM metric ORDER BY ts + 0 DESC LIMIT 20");
+        assert!(
+            err.is_err(),
+            "positive control ORDER BY ts + 0 must exceed 512 KiB budget, got {err:?}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_undeclared_json_column_matching_db_table_name_not_stripped() {
+        let dir = test_temp_dir("undeclared_json_db_tbl");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE DATABASE data").unwrap();
+        db.query("CREATE TABLE data.commit (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let mut row = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(1));
+        let mut commit_obj = BTreeMap::new();
+        commit_obj.insert("x".into(), JsonValue::Int(42));
+        let mut data_obj = BTreeMap::new();
+        data_obj.insert("commit".into(), JsonValue::Object(commit_obj));
+        row.insert("data".into(), JsonValue::Object(data_obj));
+        db.custom_tables().insert_rows("commit", vec![row]).unwrap();
+
+        // `data` is an undeclared extra JSON key and `x` is not a declared column of `data.commit`,
+        // so `SELECT data.commit.x FROM data.commit` must evaluate the JSON path and return 42.
+        let r_json = db.query("SELECT data.commit.x FROM data.commit").unwrap();
+        assert_eq!(r_json.rows.len(), 1);
+        assert_eq!(r_json.rows[0][0].as_i64(), Some(42));
+
+        // Declared column `id` still resolves cleanly via `data.commit.id`.
+        let r_decl = db
+            .query("SELECT data.commit.id FROM data.commit ORDER BY data.commit.id DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(r_decl.rows.len(), 1);
+        assert_eq!(r_decl.rows[0][0].as_i64(), Some(1));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_level2_preserves_legacy_behavior_across_all_four_guarded_paths() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let dir = test_temp_dir("level2_all_four_guards");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        // Setup for Guard 1 (`finish_select_with_scratch` pre-projection LIMIT):
+        db.query("CREATE TABLE l2_ev (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO l2_ev VALUES (1, '2026-01-01 00:00:00'), (2, 'not_a_ts')")
+            .unwrap();
+
+        // Setup for Guard 2 (`declared_by_low` single-table case-variant pruning):
+        db.query("CREATE TABLE l2_case (`ID` Int64, `id` Int64) ENGINE = MergeTree ORDER BY `id`")
+            .unwrap();
+        db.query("INSERT INTO l2_case (`ID`, `id`) VALUES (100, 1), (5, 2)")
+            .unwrap();
+
+        // Setup for Guard 3 (`push_topk` dotted-path shadowing check):
+        db.query("CREATE TABLE l2_td (id Int64, meta JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            r#"INSERT INTO l2_td VALUES (100, '{"id": 5}'), (1, '{"id": 50}')"#,
+        )
+        .unwrap();
+
+        // Setup for Guard 4 (`namespace.rs` db.table.col prefix stripping):
+        db.query("CREATE DATABASE l2db").unwrap();
+        db.query("CREATE TABLE l2db.l2_ns (ts Int64, v String) ENGINE = MergeTree ORDER BY ts")
+            .unwrap();
+        db.query("INSERT INTO l2db.l2_ns VALUES (1, 'a'), (3, 'c')")
+            .unwrap();
+
+        // Level 2 replicated apply MUST preserve v1.13.2 behavior on ALL 4 guarded sites:
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 71, || {
+            let _l2 = ApplyLevelScope::enter(2);
+
+            // Guard 1: post-projection LIMIT projects row 2 and fails on invalid DateTime cast.
+            assert!(
+                db.query("SELECT CAST(s AS DateTime) FROM l2_ev WHERE id + 0 < 10 ORDER BY id LIMIT 1")
+                    .is_err(),
+                "level 2 must project row 2 before LIMIT 1"
+            );
+
+            // Guard 2: lowercased `declared_by_low` prunes `ID` when `id` is last in schema.
+            let r_case_l2 = db
+                .query("SELECT `ID` FROM l2_case WHERE `id` + 0 < 10 ORDER BY `id` LIMIT 1")
+                .unwrap();
+            assert_eq!(
+                r_case_l2.rows[0][0],
+                JsonValue::Int(1),
+                "level 2 must keep legacy lowercased single-table column pruning (reading `id`=1 instead of `ID`=100)"
+            );
+
+            // Guard 3: legacy `push_topk` does not treat unaliased `meta.id` as shadowing `id` (returns 50).
+            let r_td_l2 = db
+                .query("SELECT meta.id FROM l2_td ORDER BY id LIMIT 1")
+                .unwrap();
+            assert_eq!(
+                r_td_l2.rows[0][0].as_i64(),
+                Some(50),
+                "level 2 must keep legacy push_topk behavior on unaliased meta.id"
+            );
+
+            // Guard 4 (`namespace.rs`): level 2 does NOT strip `l2db.l2_ns.ts` -> WHERE matches 0 rows.
+            let r_ns_l2 = db
+                .query("SELECT ts FROM l2db.l2_ns WHERE l2db.l2_ns.ts = 3")
+                .unwrap();
+            assert_eq!(
+                r_ns_l2.rows.len(),
+                0,
+                "level 2 must keep legacy namespace binding without db.table.col stripping"
+            );
+        });
+
+        // Level 3 replicated apply activates ALL 4 improvements identically to direct queries:
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 72, || {
+            let _l3 = ApplyLevelScope::enter(3);
+
+            assert!(
+                db.query("SELECT CAST(s AS DateTime) FROM l2_ev WHERE id + 0 < 10 ORDER BY id LIMIT 1")
+                    .is_ok(),
+                "level 3 must slice LIMIT 1 before projecting row 2"
+            );
+
+            let r_case_l3 = db
+                .query("SELECT `ID` FROM l2_case WHERE `id` + 0 < 10 ORDER BY `id` LIMIT 1")
+                .unwrap();
+            assert_eq!(r_case_l3.rows[0][0].as_i64(), Some(100));
+
+            let r_td_l3 = db
+                .query("SELECT meta.id FROM l2_td ORDER BY id LIMIT 1")
+                .unwrap();
+            assert_eq!(r_td_l3.rows[0][0].as_i64(), Some(5));
+
+            let r_ns_l3 = db
+                .query("SELECT ts FROM l2db.l2_ns WHERE l2db.l2_ns.ts = 3")
+                .unwrap();
+            assert_eq!(r_ns_l3.rows.len(), 1);
+            assert_eq!(r_ns_l3.rows[0][0].as_i64(), Some(3));
+        });
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

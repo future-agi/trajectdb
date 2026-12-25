@@ -18846,3 +18846,160 @@ ORDER BY 1,2"#;
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pgwire_public_and_catalog_qualified_order_by_limit_and_where_match_short_name() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    fn write_msg(stream: &mut TcpStream, tag: u8, payload: &[u8]) {
+        let len = (payload.len() + 4) as u32;
+        stream.write_all(&[tag]).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(payload).unwrap();
+    }
+
+    fn read_msg(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).unwrap();
+        let tag = hdr[0];
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        stream.read_exact(&mut body).unwrap();
+        (tag, body)
+    }
+
+    fn parse_data_row(body: &[u8]) -> Vec<Option<String>> {
+        let n = u16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+        let mut pos = 2usize;
+        let mut row = Vec::with_capacity(n);
+        for _ in 0..n {
+            let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            if len < 0 {
+                row.push(None);
+            } else {
+                let ulen = len as usize;
+                row.push(Some(
+                    String::from_utf8(body[pos..pos + ulen].to_vec()).unwrap(),
+                ));
+                pos += ulen;
+            }
+        }
+        row
+    }
+
+    fn simple_query(stream: &mut TcpStream, sql: &str) -> Vec<Vec<Option<String>>> {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        write_msg(stream, b'Q', &payload);
+        stream.flush().unwrap();
+        let mut rows = Vec::new();
+        loop {
+            let (tag, body) = read_msg(stream);
+            match tag {
+                b'D' => rows.push(parse_data_row(&body)),
+                b'E' => panic!(
+                    "PG simple query error for `{sql}`: {}",
+                    String::from_utf8_lossy(&body)
+                ),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        rows
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pgwire_public_order_by_limit_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+    db.query("CREATE TABLE events (ts Int64, v String) ENGINE = MergeTree ORDER BY ts")
+        .unwrap();
+    db.query("INSERT INTO events VALUES (1, 'first'), (2, 'second'), (3, 'third')")
+        .unwrap();
+
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let mut stream = TcpStream::connect(&pg.addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+
+    // PostgreSQL v3.0 startup handshake
+    let mut startup = Vec::new();
+    startup.extend_from_slice(&196608u32.to_be_bytes());
+    startup.extend_from_slice(b"user\0trajectdb\0\0");
+    let total_len = (startup.len() + 4) as u32;
+    stream.write_all(&total_len.to_be_bytes()).unwrap();
+    stream.write_all(&startup).unwrap();
+    stream.flush().unwrap();
+    loop {
+        let (tag, body) = read_msg(&mut stream);
+        match tag {
+            b'Z' => break,
+            b'E' => panic!("PG startup error: {}", String::from_utf8_lossy(&body)),
+            _ => {}
+        }
+    }
+
+    let expected_top1 = simple_query(
+        &mut stream,
+        "SELECT ts, v FROM events ORDER BY events.ts DESC LIMIT 1",
+    );
+    assert_eq!(
+        expected_top1,
+        vec![vec![Some("3".into()), Some("third".into())]]
+    );
+
+    let expected_star = simple_query(
+        &mut stream,
+        "SELECT * FROM events ORDER BY events.ts DESC LIMIT 1",
+    );
+    assert_eq!(expected_star, expected_top1);
+
+    let expected_where = simple_query(
+        &mut stream,
+        "SELECT ts, v FROM events WHERE events.ts = 3",
+    );
+    assert_eq!(expected_where, expected_top1);
+
+    // Every `public.` and `trajectdb.public.` form (unquoted, double-quoted, SELECT *, WHERE)
+    // must return the exact same rows as the short name.
+    for sql in [
+        "SELECT ts, v FROM public.events ORDER BY public.events.ts DESC LIMIT 1",
+        "SELECT ts, v FROM trajectdb.public.events ORDER BY trajectdb.public.events.ts DESC LIMIT 1",
+        r#"SELECT ts, v FROM "public"."events" ORDER BY public."events"."ts" DESC LIMIT 1"#,
+        r#"SELECT ts, v FROM "trajectdb"."public"."events" ORDER BY trajectdb."public"."events"."ts" DESC LIMIT 1"#,
+        "SELECT `public`.`events`.`ts`, `public`.`events`.`v` FROM `public`.`events` ORDER BY `public`.`events`.`ts` DESC LIMIT 1",
+        "SELECT `trajectdb`.`public`.`events`.`ts`, `trajectdb`.`public`.`events`.`v` FROM `trajectdb`.`public`.`events` ORDER BY `trajectdb`.`public`.`events`.`ts` DESC LIMIT 1",
+        "SELECT * FROM public.events ORDER BY public.events.ts DESC LIMIT 1",
+        "SELECT * FROM trajectdb.public.events ORDER BY trajectdb.public.events.ts DESC LIMIT 1",
+        r#"SELECT * FROM "public"."events" ORDER BY public."events"."ts" DESC LIMIT 1"#,
+        r#"SELECT * FROM "trajectdb"."public"."events" ORDER BY trajectdb."public"."events"."ts" DESC LIMIT 1"#,
+        "SELECT * FROM `public`.`events` ORDER BY `public`.`events`.`ts` DESC LIMIT 1",
+        "SELECT * FROM `trajectdb`.`public`.`events` ORDER BY `trajectdb`.`public`.`events`.`ts` DESC LIMIT 1",
+        "SELECT ts, v FROM public.events WHERE public.events.ts = 3",
+        "SELECT ts, v FROM trajectdb.public.events WHERE trajectdb.public.events.ts = 3",
+        r#"SELECT * FROM "public"."events" WHERE public."events"."ts" = 3"#,
+        r#"SELECT * FROM "trajectdb"."public"."events" WHERE trajectdb."public"."events"."ts" = 3"#,
+        "SELECT * FROM `public`.`events` WHERE `public`.`events`.`ts` = 3",
+        "SELECT * FROM `trajectdb`.`public`.`events` WHERE `trajectdb`.`public`.`events`.`ts` = 3",
+    ] {
+        let got = simple_query(&mut stream, sql);
+        assert_eq!(
+            got, expected_top1,
+            "PGwire query `{sql}` must return the exact same rows as the short name"
+        );
+    }
+
+    drop(stream);
+    drop(pg);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
