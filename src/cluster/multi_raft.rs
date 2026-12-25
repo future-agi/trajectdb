@@ -10637,7 +10637,8 @@ impl ShardRaftGroup {
                         // `applied_index.state`, then clear `install_pending.state` and unhalt
                         // BEFORE releasing `rt` so no observer can see advanced snapshot/applied
                         // indices while `is_multi_raft_apply_halted()` is still true.
-                        self.db.set_multi_raft_apply_level(next_level)?;
+                        self.db
+                            .set_multi_raft_apply_level_with_floor(next_level, true)?;
                         self.db
                             .replace_raft_shard_keys(self.shard_id, &next_owned_keys)?;
                         persist_owned_traces(
@@ -11517,7 +11518,8 @@ impl ShardRaftGroup {
                         &next_tomb_traces,
                         self.key_ring.as_ref(),
                     )?;
-                    self.db.set_multi_raft_apply_level(next_level)?;
+                    self.db
+                        .set_multi_raft_apply_level_with_floor(next_level, true)?;
                     self.db
                         .replace_raft_shard_keys(self.shard_id, &next_owned_keys)?;
                     let owned_keys_path = self.persist_dir.join("owned_keys.state");
@@ -13231,7 +13233,8 @@ impl ShardRaftGroup {
                 .set_shard_apply_level(self.shard_id, rt.active_apply_level);
             rt.active_apply_level
         };
-        self.db.set_multi_raft_apply_level(effective_level)?;
+        self.db
+            .set_multi_raft_apply_level_with_floor(effective_level, true)?;
         Ok(())
     }
 
@@ -82578,6 +82581,7 @@ mod routed_replication_tests {
             .unwrap();
             let tid = format!("d{apply_level}34567890abcdef1234567890abcdef");
             let sid = format!("d{apply_level}11222233334444");
+            let sid_ver = format!("d{apply_level}11222233334445");
 
             let make_db_cfg = || {
                 let mut cfg = DbConfig::new(&db_dir);
@@ -82611,22 +82615,34 @@ mod routed_replication_tests {
             let q = format!(
                 "SELECT name, model, session_id, input_text, output_text, start_ns, end_ns, duration_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
             );
+            let q_ver = format!(
+                "SELECT name, model, session_id, input_text, output_text, start_ns, end_ns, duration_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_ver}'"
+            );
             let q_ft = format!(
-                "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND MATCHES 'zephyr_part1_only'"
+                "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND MATCHES 'zephyraftonly'"
             );
 
             let part1_body = format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"raft_agent_turn","model":"gpt-5","session_id":"sess-raft-{apply_level}","input":"zephyr_part1_only prompt","start_ns":1700000001000000000,"attributes":{{"tier":"gold"}}}}"#
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"raft_agent_turn","model":"gpt-5","session_id":"sess-raft-{apply_level}","input":"zephyraftonly prompt","start_ns":1700000001000000000,"attributes":{{"tier":"gold"}}}}"#
             );
             let part2_body = format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"raft_part2_output","end_ns":1700000005000000000,"status":"OK","attributes":{{"stage":"done"}}}}"#
             );
+            let ver1_body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_ver}","name":"raft_ver_turn","model":"claude-4","session_id":"sess-ver-{apply_level}","input":"borealisverone prompt","start_ns":1700000011000000000,"_version":1,"attributes":{{"tier":"platinum"}}}}"#
+            );
+            let ver2_body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_ver}","output":"raft_ver2_output","end_ns":1700000016000000000,"status":"OK","_version":2,"attributes":{{"stage":"finished"}}}}"#
+            );
 
+            let expect_ver = apply_level >= 2;
+            let expected_commit = if expect_ver { 4u64 } else { 2u64 };
             let live_rows;
+            let mut live_ver_rows = Vec::new();
             {
                 let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
                 let group = open_group(db.clone());
-                let entries = vec![
+                let mut entries = vec![
                     RaftLogEntry {
                         index: 1,
                         term: 1,
@@ -82658,18 +82674,50 @@ mod routed_replication_tests {
                         .to_log_bytes(apply_level),
                     },
                 ];
+                if expect_ver {
+                    entries.push(RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/spans".into(),
+                            query: String::new(),
+                            body_b64: base64_encode(ver1_body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: Some(admin_rp.clone()),
+                        }
+                        .to_log_bytes(apply_level),
+                    });
+                    entries.push(RaftLogEntry {
+                        index: 4,
+                        term: 1,
+                        command: MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/spans".into(),
+                            query: String::new(),
+                            body_b64: base64_encode(ver2_body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: Some(admin_rp.clone()),
+                        }
+                        .to_log_bytes(apply_level),
+                    });
+                }
                 let ae = AppendEntriesReq {
                     term: 1,
                     leader_id: 1,
                     prev_log_index: 0,
                     prev_log_term: 0,
                     entries,
-                    leader_commit: 2,
+                    leader_commit: expected_commit,
                 };
                 let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
                 assert!(resp.success && should_apply, "level {apply_level}: append failed");
                 group.apply_committed().unwrap();
-                assert_eq!(group.last_applied_index(), 2);
+                assert_eq!(group.last_applied_index(), expected_commit);
 
                 live_rows = db.query(&q).unwrap().rows;
                 assert_eq!(live_rows.len(), 1, "level {apply_level}: expected 1 merged span");
@@ -82681,16 +82729,25 @@ mod routed_replication_tests {
                 );
                 assert!(live_rows[0][3]
                     .as_str()
-                    .is_some_and(|s| s.contains("zephyr_part1_only")));
+                    .is_some_and(|s| s.contains("zephyraftonly")));
                 assert_eq!(live_rows[0][4].as_str(), Some("raft_part2_output"));
                 assert_eq!(live_rows[0][5].as_i64(), Some(1_700_000_001_000_000_000));
                 assert_eq!(live_rows[0][6].as_i64(), Some(1_700_000_005_000_000_000));
                 assert_eq!(live_rows[0][7].as_i64(), Some(4_000_000_000));
                 assert_eq!(live_rows[0][8].as_str(), Some("OK"));
+
+                if expect_ver {
+                    live_ver_rows = db.query(&q_ver).unwrap().rows;
+                    assert_eq!(live_ver_rows.len(), 1);
+                    assert_eq!(live_ver_rows[0][0].as_str(), Some("raft_ver_turn"));
+                    assert_eq!(live_ver_rows[0][1].as_str(), Some("claude-4"));
+                    assert_eq!(live_ver_rows[0][4].as_str(), Some("raft_ver2_output"));
+                    assert_eq!(live_ver_rows[0][7].as_i64(), Some(5_000_000_000));
+                }
                 // Drop WITHOUT flushing to simulate restart with both parts only in WAL.
             }
 
-            // 1. Restart before flush -> both parts must survive WAL replay.
+            // 1. First restart before flush -> both same-version and cross-version parts survive.
             let watermark;
             {
                 let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
@@ -82699,16 +82756,43 @@ mod routed_replication_tests {
                 assert_eq!(
                     db.query(&q).unwrap().rows,
                     live_rows,
-                    "level {apply_level}: restarted replica lost part fields before Raft replay"
+                    "level {apply_level}: restart #1 lost same-version part fields"
                 );
                 assert_eq!(
                     db.query(&q_ft).unwrap().rows.len(),
                     1,
-                    "level {apply_level}: Part-1-only token must remain searchable after restart"
+                    "level {apply_level}: Part-1-only token must remain searchable after restart #1"
                 );
+                if expect_ver {
+                    assert_eq!(
+                        db.query(&q_ver).unwrap().rows,
+                        live_ver_rows,
+                        "level {apply_level}: restart #1 lost cross-version (_version 1/2) part fields"
+                    );
+                }
+                // Drop WITHOUT flushing again to exercise a second restart loop!
             }
 
-            // 2. Rewind persisted applied_index to 0, reopen, and replay both Raft entries again.
+            // 1b. Second restart before flush -> cross-version parts MUST still survive (startup
+            //     `set_multi_raft_apply_level` must not advance `tomb_persisted_lsn` over unflushed WAL).
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let _group = open_group(db.clone());
+                assert_eq!(
+                    db.query(&q).unwrap().rows,
+                    live_rows,
+                    "level {apply_level}: restart #2 without flush lost same-version part fields"
+                );
+                if expect_ver {
+                    assert_eq!(
+                        db.query(&q_ver).unwrap().rows,
+                        live_ver_rows,
+                        "level {apply_level}: restart #2 without flush lost cross-version (_version 1/2) part fields"
+                    );
+                }
+            }
+
+            // 2. Rewind persisted applied_index to 0, reopen, and replay all Raft entries again.
             persist_applied_index(&watermark, 0).unwrap();
             {
                 let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
@@ -82717,15 +82801,15 @@ mod routed_replication_tests {
                 let hb = AppendEntriesReq {
                     term: 1,
                     leader_id: 1,
-                    prev_log_index: 2,
+                    prev_log_index: expected_commit,
                     prev_log_term: 1,
                     entries: Vec::new(),
-                    leader_commit: 2,
+                    leader_commit: expected_commit,
                 };
                 let (resp, should_apply) = group.handle_append_entries_deferred(&hb).unwrap();
                 assert!(resp.success && should_apply, "level {apply_level}: replay heartbeat failed");
                 group.apply_committed().unwrap();
-                assert_eq!(group.last_applied_index(), 2);
+                assert_eq!(group.last_applied_index(), expected_commit);
 
                 assert_eq!(
                     db.query(&q).unwrap().rows,
@@ -82737,10 +82821,17 @@ mod routed_replication_tests {
                     1,
                     "level {apply_level}: Part-1-only token must stay searchable after Raft replay"
                 );
+                if expect_ver {
+                    assert_eq!(
+                        db.query(&q_ver).unwrap().rows,
+                        live_ver_rows,
+                        "level {apply_level}: rewound Raft replay must keep cross-version parts intact"
+                    );
+                }
                 db.flush().unwrap();
             }
 
-            // 3. Reopen after flush -> both parts persist on disk.
+            // 3. Reopen after flush -> all parts persist on disk.
             {
                 let db = TrajectDb::open(make_db_cfg()).unwrap();
                 assert_eq!(
@@ -82749,14 +82840,219 @@ mod routed_replication_tests {
                     "level {apply_level}: flushed store must match live merged row"
                 );
                 let hydrated = db.get_trace_spans_hydrated_by_str(&tid).unwrap();
-                assert_eq!(hydrated.len(), 1);
+                let sp_plain = hydrated
+                    .iter()
+                    .find(|s| s.span_id.to_hex() == sid)
+                    .expect("same-version span hydrated");
                 assert_eq!(
-                    hydrated[0].attributes.get("tier").and_then(|v| v.as_str()),
+                    sp_plain.attributes.get("tier").and_then(|v| v.as_str()),
                     Some("gold")
                 );
                 assert_eq!(
-                    hydrated[0].attributes.get("stage").and_then(|v| v.as_str()),
+                    sp_plain.attributes.get("stage").and_then(|v| v.as_str()),
                     Some("done")
+                );
+                if expect_ver {
+                    assert_eq!(
+                        db.query(&q_ver).unwrap().rows,
+                        live_ver_rows,
+                        "level {apply_level}: flushed store must match cross-version merged row"
+                    );
+                    let sp_ver = hydrated
+                        .iter()
+                        .find(|s| s.span_id.to_hex() == sid_ver)
+                        .expect("cross-version span hydrated");
+                    assert_eq!(
+                        sp_ver.attributes.get("tier").and_then(|v| v.as_str()),
+                        Some("platinum")
+                    );
+                    assert_eq!(
+                        sp_ver.attributes.get("stage").and_then(|v| v.as_str()),
+                        Some("finished")
+                    );
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restarted_replica_user_purge_does_not_resurrect_deleted_lower_version() {
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_raft_purge_no_resurrect_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        for apply_level in [2u32, 3] {
+            let db_dir = root.join(format!("lvl{apply_level}_db"));
+            let persist_dir = db_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                crate::cluster::apply_level::encode_apply_level_state(apply_level),
+            )
+            .unwrap();
+            let tid = format!("e{apply_level}34567890abcdef1234567890abcdef");
+            let sid = format!("e{apply_level}11222233334444");
+
+            let make_db_cfg = || {
+                let mut cfg = DbConfig::new(&db_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg.span_memtable_flush_rows = 10_000_000;
+                cfg.span_memtable_flush_bytes = usize::MAX;
+                cfg
+            };
+            let open_group = |db: Arc<TrajectDb>| {
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19997".to_string())]),
+                    &db_dir,
+                    db,
+                );
+                cfg.apply_level_max_override = Some(apply_level);
+                let group = ShardRaftGroup::open(cfg).unwrap();
+                assert_eq!(group.apply_level(), apply_level);
+                group
+            };
+
+            let q = format!(
+                "SELECT span_id, name, input_text, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            );
+            let late_v1_body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"deletedvone","input":"deletedvoneprompt","start_ns":1700000001000000000,"_version":1}}"#
+            );
+            let partial_v3_body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","output":"v3aliceout","end_ns":1700000005000000000,"status":"OK","_version":3}}"#
+            );
+
+            // 1. Seed v1, delete at v2 via ingest_spans_lww + flush so ONLY the durable mark remains,
+            //    then apply late v1 + partial v3 (with user_id="alice") through Raft without flushing.
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+                let v1_seed = Span::from_json(
+                    &crate::codec::json::parse(&late_v1_body).unwrap(),
+                )
+                .unwrap();
+                let v2_del = Span::from_json(
+                    &crate::codec::json::parse(&format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+                db.ingest_spans(vec![v1_seed]).unwrap();
+                db.flush().unwrap();
+                db.ingest_spans_lww(vec![v2_del]).unwrap();
+                db.flush().unwrap();
+
+                let entries = vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/spans".into(),
+                            query: String::new(),
+                            body_b64: base64_encode(late_v1_body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: Some(admin_rp.clone()),
+                        }
+                        .to_log_bytes(apply_level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/spans".into(),
+                            query: String::new(),
+                            body_b64: base64_encode(partial_v3_body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: Some(admin_rp.clone()),
+                        }
+                        .to_log_bytes(apply_level),
+                    },
+                ];
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries,
+                    leader_commit: 2,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply);
+                group.apply_committed().unwrap();
+                assert_eq!(group.last_applied_index(), 2);
+                // Drop WITHOUT flushing.
+            }
+
+            // 2. Restart #1 through ShardRaftGroup::open, apply DELETE USER 'alice', drop without flush.
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+                let purge_entry = RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: "DELETE USER 'alice'".into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(apply_level),
+                };
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 2,
+                    prev_log_term: 1,
+                    entries: vec![purge_entry],
+                    leader_commit: 3,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply);
+                group.apply_committed().unwrap();
+                assert_eq!(group.last_applied_index(), 3);
+                // Drop WITHOUT flushing.
+            }
+
+            // 3. Restart #2 through ShardRaftGroup::open -> deleted v1 MUST NOT reappear (0 rows).
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let _group = open_group(db.clone());
+                let rows = db.query(&q).unwrap().rows;
+                assert!(
+                    rows.is_empty(),
+                    "level {apply_level}: DELETE USER + restart must leave 0 rows (never resurrect deleted v1): {rows:?}"
+                );
+                assert_eq!(
+                    db.stats().unwrap().memtable_spans,
+                    0,
+                    "level {apply_level}: deleted v1 must not remain in memtable after DELETE USER + restart"
                 );
             }
         }

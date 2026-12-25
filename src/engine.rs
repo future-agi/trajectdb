@@ -6721,6 +6721,7 @@ impl TrajectDb {
             replay_span_lsn: &mut HashMap<(TraceId, SpanId), u64>,
             replay_winner_lsn: &mut HashMap<SpanLwwKey, u64>,
             replay_older_parts: &mut HashMap<SpanLwwKey, Vec<(u64, Arc<Span>)>>,
+            deleted_winner_vers: &HashMap<SpanLwwKey, u64>,
         ) {
             replay_span_pos.clear();
             for (idx, s) in span_memtable.iter().enumerate() {
@@ -6736,9 +6737,15 @@ impl TrajectDb {
             let mut promoted = Vec::with_capacity(promoted_keys.len());
             for key in promoted_keys {
                 if let Some(mut parts) = replay_older_parts.remove(&key)
-                    && let Some((part_lsn, part_sp)) = parts.pop()
+                    && let Some(&deleted_ver) = deleted_winner_vers.get(&key)
                 {
-                    promoted.push((part_lsn, key, part_sp, parts));
+                    // Promote only parts sharing the removed winner's `_version`; drop strictly
+                    // lower-version parts so a purge or row delete never exposes an older row that
+                    // may sit behind a durable delete mark.
+                    parts.retain(|(_, part)| span_lww_version(part) == deleted_ver);
+                    if let Some((part_lsn, part_sp)) = parts.pop() {
+                        promoted.push((part_lsn, key, part_sp, parts));
+                    }
                 }
             }
             promoted.sort_by_key(|(part_lsn, _, _, _)| *part_lsn);
@@ -7167,6 +7174,10 @@ impl TrajectDb {
                                             && !new_del
                                             && (old_ver == new_ver
                                                 || (use_durable_lww_at_open && old_ver < new_ver))
+                                            && !(use_durable_lww_at_open
+                                                && replay_max_tombstone_ver
+                                                    .get(&key)
+                                                    .is_some_and(|&tv| old_ver <= tv))
                                             && new_arc.has_incomplete_partial_mask()
                                         {
                                             if new_arc.covers_older_part(&old_arc) {
@@ -7461,8 +7472,12 @@ impl TrajectDb {
                                 .and_modify(|v| *v = (*v).max(entry.lsn))
                                 .or_insert(entry.lsn);
                         })?;
+                        let mut deleted_winner_vers: HashMap<SpanLwwKey, u64> = HashMap::new();
                         span_memtable.retain(|s| {
                             if target.matches(s) {
+                                if !s.span_id.is_zero() {
+                                    deleted_winner_vers.insert(s.lww_key(), span_lww_version(s));
+                                }
                                 let packed = pack_ivf_id(s.trace_id, s.span_id);
                                 replayed_ivf_excluded_ids.insert(packed);
                                 replayed_ivf_excluded_id_lsns
@@ -7494,6 +7509,7 @@ impl TrajectDb {
                             &mut replay_span_lsn,
                             &mut replay_winner_lsn,
                             &mut replay_older_parts,
+                            &deleted_winner_vers,
                         );
                         gdpr_replayed = true;
                     } else if entry.lsn > idx_watermark_lsn {
@@ -7758,8 +7774,14 @@ impl TrajectDb {
                         // retention expiry) trusts a zonemap or Bloom.
                         columnar.verify_pending_legacy_segments_before_replay()?;
                         let mut batch_deleted_ids: HashSet<[u8; 24]> = HashSet::new();
-                        span_memtable
-                            .retain(|sp| delete.retain(sp, &mut batch_deleted_ids));
+                        let mut deleted_winner_vers: HashMap<SpanLwwKey, u64> = HashMap::new();
+                        span_memtable.retain(|sp| {
+                            let keep = delete.retain(sp, &mut batch_deleted_ids);
+                            if !keep && !sp.span_id.is_zero() {
+                                deleted_winner_vers.insert(sp.lww_key(), span_lww_version(sp));
+                            }
+                            keep
+                        });
                         replay_older_parts.retain(|_, parts| {
                             parts.retain(|(_, sp)| delete.retain(sp, &mut batch_deleted_ids));
                             !parts.is_empty()
@@ -7770,6 +7792,7 @@ impl TrajectDb {
                             &mut replay_span_lsn,
                             &mut replay_winner_lsn,
                             &mut replay_older_parts,
+                            &deleted_winner_vers,
                         );
                         delete.replay_segments(
                             &mut columnar,
@@ -13967,6 +13990,14 @@ impl TrajectDb {
     /// strictly from replicated level-2+ entries and snapshots — never seeded from the volatile
     /// in-memory `legacy_lww_tombstones` map, so restarted and non-restarted replicas converge.
     pub(crate) fn set_multi_raft_apply_level(&self, level: u32) -> Result<()> {
+        self.set_multi_raft_apply_level_with_floor(level, false)
+    }
+
+    pub(crate) fn set_multi_raft_apply_level_with_floor(
+        &self,
+        level: u32,
+        force_advance_floor: bool,
+    ) -> Result<()> {
         let enable_durable =
             level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES;
         let mut db = self
@@ -13976,22 +14007,36 @@ impl TrajectDb {
         let marker = self.storage_root.join(LWW_TOMBSTONES_LEGACY_LEVEL_MARKER);
         if enable_durable {
             let tomb_kr = db.config.resolved_key_ring();
-            if db.config.stateless_s3.is_none() && !db.lww_tombstones.has_dir() {
-                let tomb_dir = self.storage_root.join(LWW_TOMBSTONE_DIR);
+            let marker_exists = marker.exists();
+            let had_dir = db.lww_tombstones.has_dir();
+            let tomb_dir = self.storage_root.join(LWW_TOMBSTONE_DIR);
+            let had_manifest =
+                had_dir && tomb_dir.join(LWW_TOMBSTONE_MANIFEST).exists();
+            let switching_on = !db.durable_lww_tombstones.load(Ordering::Acquire)
+                || marker_exists
+                || !had_dir
+                || !had_manifest;
+            if db.config.stateless_s3.is_none() && !had_dir {
                 db.lww_tombstones = LwwTombstoneStore::open(
                     Some(tomb_dir),
                     tomb_kr.as_ref().filter(|kr| kr.has_master_key()),
                     !self.read_only,
                 )?;
             }
-            // Crash-safety ordering: checkpoint the floor LSN past all pre-adoption WAL frames
-            // BEFORE removing the legacy marker so a crash in between never reopens durable with
-            // `last_mutation_lsn = 0` and replays level-1 WAL history into the durable store.
-            let adopt_lsn = db.wal.last_lsn();
-            db.lww_tombstones
-                .advance_floor_lsn(adopt_lsn, tomb_kr.as_ref())?;
-            db.lww_tombstones.ensure_manifest(tomb_kr.as_ref())?;
-            if !self.read_only && db.config.stateless_s3.is_none() && marker.exists() {
+            // Only move the durable tombstone floor when switching durable marks on (or when
+            // explicitly advancing on snapshot install / level adoption). A store already open
+            // in durable-marks mode has already replayed its own WAL and must not bump the floor
+            // over unflushed WAL frames on restart.
+            if switching_on || force_advance_floor {
+                // Crash-safety ordering: checkpoint the floor LSN past all pre-adoption WAL frames
+                // BEFORE removing the legacy marker so a crash in between never reopens durable with
+                // `last_mutation_lsn = 0` and replays level-1 WAL history into the durable store.
+                let adopt_lsn = db.wal.last_lsn();
+                db.lww_tombstones
+                    .advance_floor_lsn(adopt_lsn, tomb_kr.as_ref())?;
+                db.lww_tombstones.ensure_manifest(tomb_kr.as_ref())?;
+            }
+            if !self.read_only && db.config.stateless_s3.is_none() && marker_exists {
                 fs::remove_file(&marker)?;
                 if let Some(parent) = marker.parent() {
                     let _ = crate::storage::kernel_io::sync_dir(parent);
@@ -77802,7 +77847,7 @@ mod tests {
         assert!(
             !payload_str.contains("secret_cleared_key")
                 && !payload_str.contains("another_private_attr"),
-            "erased-row placeholder must not leak cleared attribute names: {payload_str}"
+            "erased-row placeholder must not include cleared attribute names: {payload_str}"
         );
         let parsed = crate::codec::json::parse(payload_str).unwrap();
         let placeholder_sp = Span::from_internal_json(&parsed).unwrap();
@@ -77846,31 +77891,31 @@ mod tests {
 
         {
             let db = TrajectDb::open(make_cfg()).unwrap();
-            // 1. Same-version two parts
+            // 1. Same-version two parts (distinct single-word tokens without underscores)
             db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_same}","name":"same_ft","input":"quasar_same_p1_only","start_ns":1700000001000000000}}"#
+                r#"{{"trace_id":"{tid}","span_id":"{sid_same}","name":"alphaone","input":"quasaralpha","start_ns":1700000001000000000}}"#
             ))])
             .unwrap();
             db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_same}","output":"nebula_same_p2_only","end_ns":1700000005000000000,"status":"OK"}}"#
+                r#"{{"trace_id":"{tid}","span_id":"{sid_same}","output":"nebulabeta","end_ns":1700000005000000000,"status":"OK"}}"#
             ))])
             .unwrap();
             // 2. Rising versions (v1 then v2)
             db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_rising}","name":"rising_ft","input":"pulsar_rising_v1_only","start_ns":1700000001000000000,"_version":1}}"#
+                r#"{{"trace_id":"{tid}","span_id":"{sid_rising}","name":"gammatwo","input":"pulsargamma","start_ns":1700000001000000000,"_version":1}}"#
             ))])
             .unwrap();
             db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_rising}","output":"magnetar_rising_v2_only","end_ns":1700000005000000000,"status":"OK","_version":2}}"#
+                r#"{{"trace_id":"{tid}","span_id":"{sid_rising}","output":"magnetardelta","end_ns":1700000005000000000,"status":"OK","_version":2}}"#
             ))])
             .unwrap();
             // 3. Reversed versions (v2 first, late v1 second)
             db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_reversed}","output":"solstice_rev_v2_only","end_ns":1700000005000000000,"status":"OK","_version":2}}"#
+                r#"{{"trace_id":"{tid}","span_id":"{sid_reversed}","output":"solsticezeta","end_ns":1700000005000000000,"status":"OK","_version":2}}"#
             ))])
             .unwrap();
             db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_reversed}","name":"rev_ft","input":"equinox_rev_v1_only","start_ns":1700000001000000000,"_version":1}}"#
+                r#"{{"trace_id":"{tid}","span_id":"{sid_reversed}","name":"epsilthree","input":"equinoxepsilon","start_ns":1700000001000000000,"_version":1}}"#
             ))])
             .unwrap();
             // Drop without flush so all pairs replay from WAL.
@@ -77882,22 +77927,28 @@ mod tests {
             let idx = guard.indexes.read().unwrap();
             let expected_tid = TraceId::parse_flexible(tid).unwrap();
             for (token, expected_sid_hex, label) in [
-                ("quasar_same_p1_only", sid_same, "same-ver part 1"),
-                ("nebula_same_p2_only", sid_same, "same-ver part 2"),
-                ("pulsar_rising_v1_only", sid_rising, "rising-ver part 1"),
-                ("magnetar_rising_v2_only", sid_rising, "rising-ver part 2"),
-                ("equinox_rev_v1_only", sid_reversed, "reversed-ver late v1"),
-                ("solstice_rev_v2_only", sid_reversed, "reversed-ver v2"),
+                ("quasaralpha", sid_same, "same-ver part 1"),
+                ("nebulabeta", sid_same, "same-ver part 2"),
+                ("pulsargamma", sid_rising, "rising-ver part 1"),
+                ("magnetardelta", sid_rising, "rising-ver part 2"),
+                ("equinoxepsilon", sid_reversed, "reversed-ver late v1"),
+                ("solsticezeta", sid_reversed, "reversed-ver v2"),
             ] {
                 let expected_sid = SpanId::parse_flexible(expected_sid_hex).unwrap();
                 let hits = idx.fulltext.search(token, 10);
-                assert!(
-                    hits.iter().any(|h| {
-                        h.doc_ref.trace_id == expected_tid && h.doc_ref.span_id == expected_sid
-                    }),
-                    "in-memory FullTextIndex must index {label} token '{token}' directly after WAL replay; hits={hits:?}"
+                assert_eq!(
+                    hits.len(),
+                    1,
+                    "in-memory FullTextIndex must match exactly the one span for {label} token '{token}'; hits={hits:?}"
                 );
+                assert_eq!(hits[0].doc_ref.trace_id, expected_tid);
+                assert_eq!(hits[0].doc_ref.span_id, expected_sid);
             }
+            let absent_hits = idx.fulltext.search("absentomegaword", 10);
+            assert!(
+                absent_hits.is_empty(),
+                "negative-control token must match nothing in FullTextIndex; hits={absent_hits:?}"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -77944,14 +77995,16 @@ mod tests {
                 ));
                 db.ingest_spans(vec![v1]).unwrap();
                 db.flush().unwrap();
-                db.ingest_spans(vec![v2_del]).unwrap();
+                // Write delete via ingest_spans_lww + flush so segments hold zero physical v2 rows
+                // and ONLY the durable mark in `lww_tombstones` can hide late v1 rows.
+                db.ingest_spans_lww(vec![v2_del]).unwrap();
                 db.flush().unwrap();
             }
 
             // Now write unflushed post-delete rows in both orders:
             // 1. sid_v1_first: late v1 FIRST, then partial v3 AFTER
             db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_v1_first}","name":"late_v1_a","model":"stale_a","start_ns":1700000001000000000,"_version":1}}"#
+                r#"{{"trace_id":"{tid}","span_id":"{sid_v1_first}","name":"stalealpha","model":"stale_a","start_ns":1700000001000000000,"_version":1}}"#
             ))])
             .unwrap();
             db.ingest_spans(vec![parse(&format!(
@@ -77965,13 +78018,13 @@ mod tests {
             ))])
             .unwrap();
             db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_v3_first}","name":"late_v1_b","model":"stale_b","start_ns":1700000001000000000,"_version":1}}"#
+                r#"{{"trace_id":"{tid}","span_id":"{sid_v3_first}","name":"stalebeta","model":"stale_b","start_ns":1700000001000000000,"_version":1}}"#
             ))])
             .unwrap();
 
             // 3. sid_extra_v4: late v1 + partial v3 before mark checkpoint, then v4 AFTER checkpoint
             db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_extra_v4}","name":"late_v1_c","model":"stale_c","start_ns":1700000001000000000,"_version":1}}"#
+                r#"{{"trace_id":"{tid}","span_id":"{sid_extra_v4}","name":"stalegamma","model":"stale_c","start_ns":1700000001000000000,"_version":1}}"#
             ))])
             .unwrap();
             db.ingest_spans(vec![parse(&format!(
@@ -77988,6 +78041,11 @@ mod tests {
             let reopen1 = TrajectDb::open(make_cfg()).unwrap();
             {
                 let mut guard = reopen1.inner.write().unwrap();
+                assert_eq!(
+                    guard.span_memtable.total_len(),
+                    3,
+                    "reopen #1 memtable must hold only the 3 v3 rows with zero late v1 rows"
+                );
                 guard.lww_tombstones.checkpoint(None, false).unwrap();
                 for sid in [sid_v1_first, sid_v3_first, sid_extra_v4] {
                     let key = parse(&format!(r#"{{"trace_id":"{tid}","span_id":"{sid}"}}"#)).lww_key();
@@ -78012,6 +78070,22 @@ mod tests {
         // and sid_extra_v4 MUST keep both v3 ("v3_out_c") and v4 ("stop")!
         {
             let reopen2 = TrajectDb::open(make_cfg()).unwrap();
+            {
+                let guard = reopen2.inner.read().unwrap();
+                assert_eq!(
+                    guard.span_memtable.total_len(),
+                    4,
+                    "reopen #2 memtable must hold only the 4 post-delete rows (v3_a, v3_b, v3_c, v4_c) with zero late v1 rows"
+                );
+                let idx = guard.indexes.read().unwrap();
+                for stale_tok in ["stalealpha", "stalebeta", "stalegamma"] {
+                    let hits = idx.fulltext.search(stale_tok, 10);
+                    assert!(
+                        hits.is_empty(),
+                        "FullTextIndex must not contain pre-delete token '{stale_tok}' after reopen #2: {hits:?}"
+                    );
+                }
+            }
             let rows_a = reopen2.query(&q(sid_v1_first)).unwrap().rows;
             assert_eq!(rows_a.len(), 1);
             assert_eq!(rows_a[0][0].as_str(), Some(""));
@@ -78117,5 +78191,147 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promoted_lower_version_below_tombstone_stays_hidden_on_reopen() {
+        let leader_dir = std::env::temp_dir().join(format!(
+            "trajectdb_promo_tomb_leader_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let follower_dir = std::env::temp_dir().join(format!(
+            "trajectdb_promo_tomb_follower_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&leader_dir).unwrap();
+        fs::create_dir_all(&follower_dir).unwrap();
+
+        let tid = "a734567890abcdef1234567890abcdef";
+        let sid_sd_stored = "a711222233334444";
+        let sid_gdpr_stored = "a711222233334445";
+        let sid_sd_inwal = "a711222233334446";
+        let parse = |raw: &str| Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap();
+        let make_cfg = |dir: &Path| {
+            let mut cfg = DbConfig::new(dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            cfg.enable_query_cache = false;
+            cfg.span_memtable_flush_rows = 10_000_000;
+            cfg.span_memtable_flush_bytes = usize::MAX;
+            cfg
+        };
+
+        // 1. On follower: establish durable v2 delete marks ONLY in `lww_tombstones` (zero
+        //    physical tombstone rows remaining in segments) for sid_sd_stored and sid_gdpr_stored.
+        {
+            let follower = TrajectDb::open(make_cfg(&follower_dir)).unwrap();
+            for sid in [sid_sd_stored, sid_gdpr_stored] {
+                let v1 = parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"seedvone","status":"UNSET","start_ns":1700000001000000000,"_version":1}}"#
+                ));
+                let v2_del = parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"status":"UNSET","_version":2}}"#
+                ));
+                follower.ingest_spans(vec![v1]).unwrap();
+                follower.flush().unwrap();
+                follower.ingest_spans_lww(vec![v2_del]).unwrap();
+                follower.flush().unwrap();
+            }
+        }
+
+        // 2. Replicate late v1 + partial v3 + SpanDelete(v3) and GdprPurgeUser("alice") to
+        //    follower without flushing follower.
+        {
+            let leader = TrajectDb::open(make_cfg(&leader_dir)).unwrap();
+            let follower = TrajectDb::open(make_cfg(&follower_dir)).unwrap();
+            let sd_v1 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_sd_stored}","name":"phantomsdvone","input":"phantomsdvone","status":"UNSET","start_ns":1700000001000000000,"_version":1}}"#
+            ));
+            let sd_v3 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_sd_stored}","output":"v3sdout","end_ns":1700000005000000000,"status":"OK","_version":3}}"#
+            ));
+            let gdpr_v1 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_gdpr_stored}","name":"phantomgdprvone","input":"phantomgdprvone","status":"UNSET","start_ns":1700000001000000000,"_version":1}}"#
+            ));
+            let gdpr_v3 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_gdpr_stored}","user_id":"alice","output":"v3gdprout","end_ns":1700000005000000000,"status":"UNSET","_version":3}}"#
+            ));
+            let inwal_v2_del = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_sd_inwal}","is_deleted":true,"status":"UNSET","_version":2}}"#
+            ));
+            let inwal_v1 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_sd_inwal}","name":"phantominwalvone","input":"phantominwalvone","status":"UNSET","start_ns":1700000001000000000,"_version":1}}"#
+            ));
+            let inwal_v3 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_sd_inwal}","output":"v3inwalout","end_ns":1700000005000000000,"status":"OK","_version":3}}"#
+            ));
+
+            leader.ingest_spans(vec![inwal_v2_del]).unwrap();
+            leader
+                .ingest_spans(vec![sd_v1, gdpr_v1, inwal_v1])
+                .unwrap();
+            leader
+                .ingest_spans(vec![sd_v3, gdpr_v3, inwal_v3])
+                .unwrap();
+            leader
+                .query("DELETE FROM spans WHERE status = 'OK'")
+                .unwrap();
+            let lsn_before_purge = leader.wal_last_lsn();
+            let pre_purge_entries = leader.wal_entries_since(0, 10_000).unwrap();
+            assert!(
+                pre_purge_entries
+                    .iter()
+                    .any(|e| e.record_type == WalRecordType::SpanDelete),
+                "replicated entries must include SpanDelete"
+            );
+            follower
+                .apply_replicated_wal_entries(pre_purge_entries)
+                .unwrap();
+
+            leader.delete_user_data("alice").unwrap();
+            let purge_entries = leader.wal_entries_since(lsn_before_purge, 10_000).unwrap();
+            assert!(
+                purge_entries
+                    .iter()
+                    .any(|e| e.record_type == WalRecordType::GdprPurgeUser),
+                "replicated tail must include GdprPurgeUser"
+            );
+            follower
+                .apply_replicated_wal_entries(purge_entries)
+                .unwrap();
+        }
+
+        // 3. Reopen follower: lower-version rows behind removed v3 winners MUST be absent from
+        //    span_memtable, FullTextIndex, and SELECT.
+        {
+            let reopened = TrajectDb::open(make_cfg(&follower_dir)).unwrap();
+            {
+                let guard = reopened.inner.read().unwrap();
+                assert_eq!(
+                    guard.span_memtable.total_len(),
+                    0,
+                    "lower-version rows behind removed v3 winners must not be promoted into span_memtable"
+                );
+                let idx = guard.indexes.read().unwrap();
+                for tok in ["phantomsdvone", "phantomgdprvone", "phantominwalvone"] {
+                    let hits = idx.fulltext.search(tok, 10);
+                    assert!(
+                        hits.is_empty(),
+                        "FullTextIndex must not index pre-delete token '{tok}': {hits:?}"
+                    );
+                }
+            }
+            let rows = reopened
+                .query(&format!(
+                    "SELECT span_id, name, input_text, output_text FROM spans WHERE trace_id = '{tid}'"
+                ))
+                .unwrap()
+                .rows;
+            assert!(rows.is_empty(), "SELECT must return zero rows: {rows:?}");
+        }
+
+        let _ = fs::remove_dir_all(&leader_dir);
+        let _ = fs::remove_dir_all(&follower_dir);
     }
 }

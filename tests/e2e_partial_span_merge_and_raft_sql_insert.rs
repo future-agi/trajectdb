@@ -1424,7 +1424,9 @@ fn late_row_below_delete_stays_hidden() {
             ));
             db.ingest_spans(vec![v1_before]).unwrap();
             db.flush().unwrap();
-            db.ingest_spans(vec![v2_del]).unwrap();
+            // Write delete via ingest_spans_lww + flush so segments retain zero physical v2 rows
+            // and ONLY the durable mark in `lww_tombstones` can hide late v1 rows.
+            db.ingest_spans_lww(vec![v2_del]).unwrap();
             db.flush().unwrap();
         }
 
@@ -1465,6 +1467,13 @@ fn late_row_below_delete_stays_hidden() {
 
     {
         let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        // Raw memtable must hold only v3_a, v3_b, and v1_late_deleted (3 rows total); both
+        // late v1 rows below the v2 mark behind v3 winners must have been dropped on replay.
+        assert_eq!(
+            reopened.stats().unwrap().memtable_spans,
+            3,
+            "reopened memtable must drop both late v1 rows behind v3 winners"
+        );
         for (label, sid) in [
             ("v1-first then v3", sid_reborn_v1_first),
             ("v3-first then late v1", sid_reborn_v3_first),
