@@ -2705,3 +2705,109 @@ fn e2e_broadcast_dimension_end_users_and_trace_sessions_join() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn coordinator_dictionary_functions_refused_in_derived_and_shuffle() {
+    let dir = make_temp_dir("coord_dict_refuse");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let health = format!("127.0.0.1:{}", free_port());
+    let (_c, coord) = spawn_coord_with_health(&[a0, a1], &health, &[]);
+
+    // Create and populate dictionary `model_pricing`.
+    let (st, resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/query",
+        r#"{"query":"CREATE DICTIONARY model_pricing (key String, tier String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())"}"#,
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY failed: {resp}");
+    let (st, resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/dictionaries/model_pricing/rows",
+        r#"{"rows":[{"key":"gpt-4o","tier":"premium"},{"key":"u_alpha","tier":"vip"}]}"#,
+    );
+    assert!((200..300).contains(&st), "populate dict rows: {st} {resp}");
+
+    // Seed spans, memories, and scores through the coordinator across shards.
+    let tid1 = "0000000000000000000000000000aa01";
+    let tid2 = "0000000000000000000000000000bb02";
+    for (tid, sid, uid) in [
+        (tid1, "000000000000aa01", "u_alpha"),
+        (tid2, "000000000000bb02", "u_beta"),
+    ] {
+        let span_body = format!(
+            r#"{{"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"llm","kind":"LLM","model":"gpt-4o","user_id":"{uid}","start_ns":1731844800000000000,"end_ns":1731844800001000000,"status":"OK"}}]}}"#
+        );
+        let (st, resp) = http_request(&coord, "POST", "/api/v1/spans", &span_body);
+        assert!((200..300).contains(&st), "ingest span: {st} {resp}");
+
+        let mem_body = format!(
+            r#"{{"user_id":"{uid}","content":"likes concise answers","memory_type":"semantic"}}"#
+        );
+        let (st, resp) = http_request(&coord, "POST", "/api/v1/memories", &mem_body);
+        assert!((200..300).contains(&st), "store memory: {st} {resp}");
+
+        let score_body = format!(
+            r#"{{"trace_id":"{tid}","name":"quality","value_num":0.9,"source":"HEURISTIC"}}"#
+        );
+        let (st, resp) = http_request(&coord, "POST", "/api/v1/scores", &score_body);
+        assert!((200..300).contains(&st), "store score: {st} {resp}");
+    }
+
+    let run_sql = |sql: &str| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            trajectdb::codec::json::JsonValue::String(sql.into()).to_canonical_string()
+        );
+        http_request(&coord, "POST", "/api/v1/query", &body)
+    };
+
+    // Queries evaluated on the coordinator (derived outer + shuffle join + shuffle entity) MUST return 400
+    // and must not include the dictionary name in the error message.
+    let refused_queries = [
+        // Derived table outer query
+        "SELECT dictGetString('model_pricing', 'tier', m) FROM (SELECT model AS m FROM spans)",
+        "SELECT m FROM (SELECT model AS m FROM spans) WHERE dictHas('model_pricing', m) = 1",
+        // Cross-shard JOIN (SELECT, WHERE, ON)
+        "SELECT s.model, dictGetString('model_pricing', 'tier', s.model) FROM spans s JOIN memories m ON s.user_id = m.user_id",
+        "SELECT s.model FROM spans s JOIN memories m ON s.user_id = m.user_id WHERE dictHas('model_pricing', s.model) = 1",
+        "SELECT s.model FROM spans s JOIN memories m ON s.user_id = m.user_id AND dictHas('model_pricing', s.model) = 1",
+        // CTE over cross-shard JOIN
+        "WITH j AS (SELECT s.model AS m, dictGetString('model_pricing', 'tier', s.model) AS t FROM spans s JOIN memories m ON s.user_id = m.user_id) SELECT m, t FROM j",
+        // JOIN subquery
+        "SELECT s.model FROM spans s JOIN (SELECT user_id, dictGetString('model_pricing', 'tier', user_id) AS t FROM memories) m ON s.user_id = m.user_id",
+        // Entity shuffle (FROM users)
+        "SELECT user_id, dictGetString('model_pricing', 'tier', user_id) FROM users",
+        "SELECT user_id FROM users WHERE dictHas('model_pricing', user_id) = 1",
+        // Trace-colocated join with only count(*) routes through shuffle and is refused
+        "SELECT count(*) FROM spans s JOIN scores c ON s.trace_id = c.trace_id WHERE dictHas('model_pricing', s.model) = 1",
+    ];
+    for sql in refused_queries {
+        let (st, resp) = run_sql(sql);
+        assert_eq!(st, 400, "expected 400 for `{sql}`, got {st}: {resp}");
+        assert!(
+            !resp.contains("model_pricing"),
+            "refusal for `{sql}` must not name the dictionary: {resp}"
+        );
+    }
+
+    // Shard-evaluated queries stay 200: plain spans, pinned-trace join, and spans/scores join with avg.
+    let allowed_queries = [
+        "SELECT model, dictGetString('model_pricing', 'tier', model) AS tier FROM spans",
+        &format!(
+            "SELECT s.model, dictGetString('model_pricing', 'tier', s.model) AS tier FROM spans s JOIN scores c ON s.trace_id = c.trace_id WHERE s.trace_id = '{tid1}'"
+        ),
+        "SELECT dictGetString('model_pricing', 'tier', s.model) AS tier, avg(c.value_num) AS a FROM spans s JOIN scores c ON s.trace_id = c.trace_id GROUP BY tier",
+    ];
+    for sql in allowed_queries {
+        let (st, resp) = run_sql(sql);
+        assert_eq!(st, 200, "expected 200 for shard-local `{sql}`, got {st}: {resp}");
+        assert!(
+            resp.contains("premium"),
+            "expected dictionary value 'premium' in `{sql}`: {resp}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

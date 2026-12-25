@@ -22204,7 +22204,7 @@ fn dict_ddl_denied(caller: &CallerIdentity, name: &str) -> DbError {
     ))
 }
 
-fn is_dict_lookup_function(name: &str) -> bool {
+pub(crate) fn is_dict_lookup_function(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
         "DICTHAS"
@@ -61916,11 +61916,137 @@ impl<'a> IntervalShift<'a> {
         if self.negate { iv.checked_neg() } else { Some(iv) }
     }
 
-    /// Resolve the interval and then the date with `eval` and apply the exact shift. `None`
-    /// when the interval has no exact value or the date value cannot be shifted.
-    pub(crate) fn eval(&self, mut eval: impl FnMut(&Expr) -> JsonValue) -> Option<JsonValue> {
-        let iv = self.interval(&mut eval)?;
-        apply_calendar_interval(iv, &eval(self.date))
+    /// False when the interval operand is statically invalid (unknown unit, fractional calendar
+    /// unit such as `INTERVAL 1.5 MONTH`, fractional multiplier on a calendar interval, or
+    /// non-numeric literal count). Dynamic operands return true and are checked at runtime.
+    pub(crate) fn is_statically_valid(&self) -> bool {
+        interval_operand_statically_valid(self.interval)
+    }
+
+    /// Resolve the interval and then the date with `eval` and apply the exact shift.
+    /// SQL NULL operands and non-numeric counts on fixed units (`day`, `hour`, etc.) yield
+    /// `Ok(Some(Null))` matching single-node execution; invalid non-NULL counts on calendar units
+    /// (`month`, `quarter`, `year`) return `Err(...)`.
+    pub(crate) fn eval_checked(
+        &self,
+        mut eval: impl FnMut(&Expr) -> JsonValue,
+    ) -> std::result::Result<Option<JsonValue>, &'static str> {
+        let mut saw_null = false;
+        let iv_opt = self.interval(&mut |arg| {
+            let v = eval(arg);
+            if matches!(v, JsonValue::Null) {
+                saw_null = true;
+            }
+            v
+        });
+        let Some(iv) = iv_opt else {
+            if saw_null {
+                return Ok(Some(JsonValue::Null));
+            }
+            if interval_has_calendar_unit_runtime(self.interval, &mut eval) {
+                return Err("invalid calendar INTERVAL count or unit");
+            }
+            return Ok(Some(JsonValue::Null));
+        };
+        Ok(apply_calendar_interval(iv, &eval(self.date)))
+    }
+}
+
+fn is_calendar_interval_unit_name(unit: &str) -> bool {
+    matches!(
+        unit.trim().to_ascii_lowercase().as_str(),
+        "month" | "months" | "quarter" | "quarters" | "year" | "years"
+    )
+}
+
+fn interval_has_calendar_unit_runtime<F: FnMut(&Expr) -> JsonValue>(
+    e: &Expr,
+    eval: &mut F,
+) -> bool {
+    match e {
+        Expr::Function { name, args } if name == "INTERVAL" && args.len() >= 2 => {
+            let uv = eval(&args[1]);
+            !matches!(uv, JsonValue::Null) && is_calendar_interval_unit_name(&format_cell(&uv))
+        }
+        Expr::UnaryNeg(inner) => interval_has_calendar_unit_runtime(inner, eval),
+        Expr::Binary {
+            left,
+            op: BinOp::Mul | BinOp::Add | BinOp::Sub,
+            right,
+        } => {
+            interval_has_calendar_unit_runtime(left, eval)
+                || interval_has_calendar_unit_runtime(right, eval)
+        }
+        _ => false,
+    }
+}
+
+fn interval_expr_has_calendar_unit(e: &Expr) -> bool {
+    match e {
+        Expr::Function { name, args } if name == "INTERVAL" && args.len() >= 2 => {
+            matches!(&args[1], Expr::Literal(Literal::Str(unit)) if is_calendar_interval_unit_name(unit))
+        }
+        Expr::UnaryNeg(inner) => interval_expr_has_calendar_unit(inner),
+        Expr::Binary {
+            left,
+            op: BinOp::Mul | BinOp::Add | BinOp::Sub,
+            right,
+        } => interval_expr_has_calendar_unit(left) || interval_expr_has_calendar_unit(right),
+        _ => false,
+    }
+}
+
+fn static_calendar_interval_scalar_check(e: &Expr) -> bool {
+    match e {
+        Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Null) => true,
+        Expr::Literal(Literal::Float(f)) => f.is_finite() && f.fract() == 0.0,
+        Expr::Literal(Literal::Str(s)) => s.trim().parse::<i64>().is_ok(),
+        Expr::Literal(Literal::Bool(_)) => false,
+        Expr::UnaryNeg(inner) => static_calendar_interval_scalar_check(inner),
+        _ => true,
+    }
+}
+
+fn interval_operand_statically_valid(e: &Expr) -> bool {
+    match e {
+        Expr::Function { name, args } if name == "INTERVAL" && args.len() >= 2 => {
+            let is_calendar = match &args[1] {
+                Expr::Literal(Literal::Str(unit)) => {
+                    let u = unit.trim().to_ascii_lowercase();
+                    if CalendarInterval::from_unit(1, &u).is_none() {
+                        return false;
+                    }
+                    is_calendar_interval_unit_name(&u)
+                }
+                Expr::Literal(Literal::Null) => false,
+                Expr::Literal(_) => return false,
+                _ => false,
+            };
+            !is_calendar || static_calendar_interval_scalar_check(&args[0])
+        }
+        Expr::UnaryNeg(inner) => interval_operand_statically_valid(inner),
+        Expr::Binary {
+            left,
+            op: BinOp::Mul,
+            right,
+        } => {
+            let (iv_side, scalar_side) = if expr_is_interval_operand(right) {
+                (right.as_ref(), left.as_ref())
+            } else if expr_is_interval_operand(left) {
+                (left.as_ref(), right.as_ref())
+            } else {
+                return false;
+            };
+            interval_operand_statically_valid(iv_side)
+                && (!interval_expr_has_calendar_unit(iv_side)
+                    || static_calendar_interval_scalar_check(scalar_side))
+        }
+        Expr::Binary {
+            left,
+            op: BinOp::Add | BinOp::Sub,
+            right,
+        } => interval_operand_statically_valid(left) && interval_operand_statically_valid(right),
+        _ => true,
     }
 }
 
@@ -65917,7 +66043,7 @@ fn expr_is_wide_int_or_uint64(expr: &Expr, ctx: &EvalContext) -> bool {
         .is_some_and(is_wide_int_or_uint64_col_type)
 }
 
-fn numeric_int_str_is_nonzero(s: &str) -> bool {
+pub(crate) fn numeric_int_str_is_nonzero(s: &str) -> bool {
     let t = s.trim();
     let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
     !digits.is_empty()
@@ -66986,20 +67112,23 @@ fn merged_date_add(args: &[Expr], values: &[JsonValue]) -> Option<JsonValue> {
 }
 
 /// The `TOTYPENAME` arm of `eval_expr` without column types.
-fn merged_type_name(arg: Option<&Expr>, value: &JsonValue) -> String {
-    if let Some(Expr::Literal(Literal::Int(i))) = arg {
-        return clickhouse_int_type_name(*i).into();
+/// Type name that `merged_type_name` can infer purely from the AST without column types.
+pub(crate) fn static_merged_type_name(arg: Option<&Expr>) -> Option<String> {
+    let a = arg?;
+    if let Expr::Literal(Literal::Int(i)) = a {
+        return Some(clickhouse_int_type_name(*i).into());
     }
     let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy()
         || crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active();
-    let inferred = arg.and_then(|a| {
-        if legacy_apply {
-            infer_expr_ch_type_legacy(a, &|_| None)
-        } else {
-            infer_expr_ch_type_for_name(a, &|_| None)
-        }
-    });
-    if let Some(ty) = inferred {
+    if legacy_apply {
+        infer_expr_ch_type_legacy(a, &|_| None)
+    } else {
+        infer_expr_ch_type_for_name(a, &|_| None)
+    }
+}
+
+fn merged_type_name(arg: Option<&Expr>, value: &JsonValue) -> String {
+    if let Some(ty) = static_merged_type_name(arg) {
         return ty;
     }
     match value {
@@ -130373,15 +130502,29 @@ pub(crate) fn lookup_shuffle_source_in_db<'a>(
     tables.get(key).or_else(|| tables.get(&key.to_ascii_lowercase()))
 }
 
+/// Build a default [`EvalContext`] configured only with the SQL `LIKE` dialect flag
+/// (without setting span-specific comparison semantics).
+pub(crate) fn eval_context_for_dialect(clickhouse_dialect: bool) -> EvalContext {
+    EvalContext {
+        extras: clickhouse_dialect.then(|| {
+            Box::new(EvalContextExtras {
+                clickhouse_dialect: true,
+                ..EvalContextExtras::default()
+            })
+        }),
+        ..EvalContext::default()
+    }
+}
+
 /// Evaluate a boolean SQL expression over a single joined `RowMap` (used by distributed shuffle
 /// residual `ON` predicates), propagating any evaluation error instead of silently returning false
 /// .
 pub(crate) fn eval_expr_bool_row_checked(
     expr: &Expr,
     row: &BTreeMap<String, JsonValue>,
+    ctx: &EvalContext,
 ) -> Result<bool> {
-    let ctx = EvalContext::default();
-    let hit = eval_bool(expr, row, &ctx);
+    let hit = eval_bool(expr, row, ctx);
     if let Some(err) = ctx.take_eval_error() {
         return Err(err);
     }
@@ -130416,7 +130559,7 @@ pub(crate) fn finish_shuffled_select(
                 .collect();
         }
     }
-    let ctx = EvalContext::default();
+    let ctx = eval_context_for_dialect(qctx.is_some_and(|q| q.clickhouse_dialect));
     let plan = crate::query::planner::QueryPlan {
         table: table_ref_canonical_name(&stmt.from),
         hints: crate::query::planner::PushdownHints::default(),
@@ -130529,7 +130672,7 @@ pub fn execute_select_over_table_rows_with_ctx(
         }
     }
 
-    let ctx = EvalContext::default();
+    let ctx = eval_context_for_dialect(qctx.is_some_and(|q| q.clickhouse_dialect));
     for jc in &stmt.joins {
         let (r_cols, r_rows) = resolve_tref(&jc.table, jc.table_raw_name.as_deref(), &local_tables)?;
         let l_pad_cols = default_cols.clone();

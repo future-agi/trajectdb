@@ -407,3 +407,69 @@ fn two_shard_coordinator_direct_derived_and_having() {
         srv.stop();
     }
 }
+
+fn post_coord_clickhouse_lines(addr: &str, sql: &str) -> Vec<String> {
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sql}",
+        sql.len()
+    );
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let status_line = resp.lines().next().unwrap_or("");
+    assert!(
+        status_line.contains(" 200 "),
+        "ClickHouse POST / `{sql}` failed: {resp}"
+    );
+    let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    let mut lines: Vec<String> = body
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    lines.sort();
+    lines
+}
+
+#[test]
+fn shuffle_join_preserves_like_escape_dialect() {
+    let g = DirGuard(temp_dir("shuffle_like_dialect"));
+    let mut servers = Vec::new();
+    let mut ring = ConsistentHashRing::new(16);
+    for (sid, ids) in [(0u32, &[0usize, 2][..]), (1u32, &[1usize, 3][..])] {
+        let db = TrajectDb::open(DbConfig::new(g.0.join(format!("shard_{sid}")))).unwrap();
+        tra118_seed(&db, ids);
+        let addr = format!("127.0.0.1:{}", free_port());
+        let srv = spawn_server_with_config(db, HttpServerConfig::new(addr.clone())).unwrap();
+        ring.add_shard(sid, vec![format!("http://{addr}")]);
+        servers.push(srv);
+    }
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let coord = spawn_coordinator(ring, &coord_addr).unwrap();
+
+    // `a\_b`: in ClickHouse dialect (`POST /`), `\_` escapes `_` so it matches `a_b`.
+    // In Standard SQL (`POST /api/v1/query`), `\` is literal so it matches no rows.
+    for sql in [
+        r#"SELECT s.name FROM spans s JOIN samples t ON s.name = t.s WHERE s.name LIKE 'a\_b'"#,
+        r#"SELECT s.name FROM spans s JOIN samples t ON s.name = t.s AND s.name LIKE 'a\_b'"#,
+    ] {
+        let ch_rows = post_coord_clickhouse_lines(&coord_addr, sql);
+        assert_eq!(
+            ch_rows,
+            vec!["a_b".to_string()],
+            "ClickHouse POST / shuffle join must match literal a_b for `{sql}`"
+        );
+        let rest_rows = post_coord_query(&coord_addr, sql);
+        assert!(
+            rest_rows.is_empty(),
+            "Standard SQL REST shuffle join must return empty for `{sql}`, got {rest_rows:?}"
+        );
+    }
+
+    coord.stop();
+    for srv in servers {
+        srv.stop();
+    }
+}
