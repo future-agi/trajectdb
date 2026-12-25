@@ -8188,7 +8188,7 @@ mod access_control_tests {
                 ),
             ],
             DictionarySource::JsonFile(data_file.clone()),
-            1,
+            3600,
         );
         // Install at apply level 1 so the dictionary starts legacy (`has_raw_rls_values = false`)
         // and force its LIFETIME to be expired.
@@ -8365,7 +8365,7 @@ mod access_control_tests {
                 ),
             ],
             DictionarySource::JsonFile(legacy_file.clone()),
-            1,
+            3600,
         );
         // Install at apply level 1 so the dictionary starts legacy (`has_raw_rls_values = false`)
         // and force its LIFETIME to be expired.
