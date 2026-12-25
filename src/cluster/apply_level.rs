@@ -64,6 +64,7 @@
 //! - [`LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG`]: rejecting non-UTC timezone arguments on temporal functions and accepting extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`.
 //! - [`LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT`]: 1-based integer `TUPLEELEMENT(Object, Int)` resolution via `_N` struct field names.
 //! - [`LEVEL_UINT64_TRUTHINESS`]: `UInt64` and wide-integer truthiness.
+//! - [`LEVEL_VECTOR_RANK_READS_ROWS`]: skipping local IVF vector indexes during replicated apply for vector-ordered `spans` queries and disabling the `max_query_ms` query time limit for every SQL statement in a replicated entry.
 //! - [`LEVEL_VECTOR_WIDTH_MISMATCH_ERROR`]: vector query width mismatch errors and mixed-width coverage reporting in ranking queries.
 //! - [`LEVEL_VOICE_SESSION_ALL_MATCH_AUTH`]: all-match tenant scope checks on existing voice sessions.
 //! - [`LEVEL_VOICE_TELEMETRY_NULLS`]: nullable/unknown voice telemetry defaults.
@@ -945,6 +946,14 @@ pub const LEVEL_CUSTOM_UINT_MINMAX_FOLD: u32 = 3;
 /// (levels 1 and 2), replicated apply keeps uncounted needle depth so entries committed under
 /// v1.13.2 parse identically on every replica.
 pub const LEVEL_POSITION_NEEDLE_DEPTH: u32 = 3;
+
+/// First level at which Multi-Raft apply skips local IVF vector indexes when evaluating
+/// vector-ordered `spans` queries (reading stored rows directly so every replica computes the
+/// same row order regardless of local index state or flush boundaries) and disables the
+/// `max_query_ms` query time limit for every SQL statement in a replicated entry so node-local
+/// clock speed cannot halt followers. Below this level (levels 1 and 2), replicated apply keeps
+/// the v1.13.2 index lookup and query time limit behaviour.
+pub const LEVEL_VECTOR_RANK_READS_ROWS: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";

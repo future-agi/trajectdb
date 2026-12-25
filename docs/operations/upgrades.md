@@ -95,6 +95,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG`: refusing non-UTC timezone arguments on temporal SQL functions and enabling extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`.
 - `LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT`: 1-based integer `TUPLEELEMENT(Object, Int)` `_N` lookup.
 - `LEVEL_UINT64_TRUTHINESS`: treating non-zero `UInt64` and wide-integer values as truthy.
+- `LEVEL_VECTOR_RANK_READS_ROWS`: skipping local IVF vector indexes during replicated apply for vector-ordered `spans` queries and disabling the `max_query_ms` query time limit for every SQL statement in a replicated entry.
 - `LEVEL_VECTOR_WIDTH_MISMATCH_ERROR`: vector ranking width mismatch errors with mixed-width coverage reporting.
 - `LEVEL_VOICE_SESSION_ALL_MATCH_AUTH`: all-match tenant scope checks on existing voice sessions.
 - `LEVEL_VOICE_TELEMETRY_NULLS`: nullable/unknown voice telemetry defaults.

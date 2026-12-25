@@ -274,3 +274,118 @@ fn route_proof_admin_bm25_regex_error_fails_closed_on_cbo_hybrid_route() {
     let ok = ok.unwrap_or_else(|e| panic!("admin BM25_SCORE: control query must succeed: {e}"));
     assert_eq!(ok.rows.len(), 1, "admin BM25_SCORE: control must match only ok-span-1");
 }
+
+#[test]
+fn index_answers_with_other_widths() {
+    use trajectdb::model::span::SpanKind;
+    use trajectdb::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+    let run_case = |prefix: &str, include_1024: bool| {
+        let dir = temp_dir(prefix);
+        let _guard = DirGuard(dir.clone());
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let mut ivf_items = Vec::with_capacity(100);
+        for i in 0..100usize {
+            let mut emb = vec![0.0f32; 768];
+            emb[0] = 1.0;
+            emb[1] = (i as f32) * 0.01;
+            let sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("sp768_{i:03}"),
+                kind: SpanKind::Llm,
+                start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000,
+                end_ns: 1_700_000_000_000_000_500 + (i as u64) * 1_000,
+                embedding: Some(emb.clone()),
+                ..Span::default()
+            };
+            ivf_items.push(IvfVectorItem {
+                trace_id: sp.trace_id,
+                span_id: sp.span_id,
+                vector: emb,
+                tenant_id: String::new(),
+            });
+            db.ingest_span(sp).unwrap();
+        }
+        if include_1024 {
+            for i in 0..20usize {
+                let mut emb = vec![0.0f32; 1024];
+                emb[0] = 1.0;
+                emb[2] = (i as f32) * 0.02;
+                let sp = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: format!("sp1024_{i:02}"),
+                    kind: SpanKind::Llm,
+                    start_ns: 1_700_000_001_000_000_000 + (i as u64) * 1_000,
+                    end_ns: 1_700_000_001_000_000_500 + (i as u64) * 1_000,
+                    embedding: Some(emb),
+                    ..Span::default()
+                };
+                db.ingest_span(sp).unwrap();
+            }
+        }
+        // One LLM span with text only (gets an automatic 128-wide sketch under default config).
+        let text_only = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "llm_text_only".into(),
+            kind: SpanKind::Llm,
+            output_text: "telemetry summary complete".into(),
+            start_ns: 1_700_000_002_000_000_000,
+            end_ns: 1_700_000_002_000_000_500,
+            embedding: None,
+            ..Span::default()
+        };
+        db.ingest_span(text_only).unwrap();
+        db.flush().unwrap();
+
+        db.build_ivf_vector_index(
+            &ivf_items,
+            &IvfBuildConfig {
+                dim: 768,
+                nlist: 4,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut qparts = vec!["0.0"; 768];
+        qparts[0] = "1.0";
+        let sql = format!(
+            "SELECT name FROM spans ORDER BY cosineDistance(embedding, [{}]) ASC LIMIT 10",
+            qparts.join(",")
+        );
+        let qctx = QueryExecutionContext::default();
+        let res = execute_statement_with_ctx(&db, parse_query(&sql).unwrap(), None, "__default__", &qctx)
+            .unwrap();
+        assert_eq!(res.rows.len(), 10, "{prefix}: expected 10 rows");
+        assert_eq!(
+            qctx.exec_stats.vector_topk_routes(),
+            1,
+            "{prefix}: expected vector_topk route"
+        );
+        assert_eq!(
+            qctx.exec_stats.vector_index_answers(),
+            1,
+            "{prefix}: IVF index must answer even when sketches/other widths exist"
+        );
+        assert!(
+            res.extra_json.is_none(),
+            "{prefix}: index-answered query should not build partial coverage metadata, got {:?}",
+            res.extra_json
+        );
+        let names: Vec<&str> = res
+            .rows
+            .iter()
+            .filter_map(|r| r.first().and_then(|v| v.as_str()))
+            .collect();
+        let expected: Vec<String> = (0..10).map(|i| format!("sp768_{i:03}")).collect();
+        let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_eq!(names, expected_refs, "{prefix}: top-10 nearest 768-wide spans must be exact");
+    };
+
+    run_case("with_1024_and_sketch", true);
+    run_case("sketch_only_other_width", false);
+}
