@@ -301,6 +301,7 @@ pub fn spawn_pgwire_server_with_config(db: TrajectDb, mut cfg: PgWireConfig) -> 
                     let cancel_c = cancel_registry.clone();
                     if thread::Builder::new()
                         .name("trajectdb-pgwire-sess".into())
+                        .stack_size(8 * 1024 * 1024)
                         .spawn(move || {
                             struct ConnSlotGuard(Arc<AtomicUsize>);
                             impl Drop for ConnSlotGuard {

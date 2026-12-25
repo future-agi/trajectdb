@@ -272,6 +272,7 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
         let state_w = flight_state.clone();
         let j = thread::Builder::new()
             .name(format!("trajectdb-grpc-w{wi}"))
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 // Flight SQL queries wait on this shared worker, so the governor keeps at least
                 // half of this pool free of query waits.

@@ -4895,21 +4895,26 @@ fn serve_single_coord_request(
     };
     // The same browser-write rule as a standalone node: a state-changing request that carries
     // `Origin` needs a non-simple `Content-Type` or a custom header, and `Sec-Fetch-Mode: no-cors`
-    // is refused. It runs before authentication and before the body is decoded. A standalone node
-    // also checks before it decodes the body, so on both the read-only `POST /` exception sees the
-    // body as sent: a compressed body never qualifies.
-    if let Err(msg) = crate::server::http::check_browser_write_proof(&req, cors_origin.is_some()) {
-        let mut resp = HttpResponse::error_json(403, &msg);
-        resp.encode_otlp_error(&req);
-        return write_http_response(
-            conn.reader.get_mut(),
-            resp,
-            keep_alive,
-            cors_origin.as_deref(),
-        )
-        .is_ok()
-            && keep_alive;
-    }
+    // is refused. Header refusals run before authentication; when only the same-origin read-only
+    // `POST /` exception could admit the request, its SQL body parse is deferred until after
+    // authentication and before body decompression, so unauthenticated callers never trigger SQL
+    // parsing and compressed bodies still never qualify.
+    let needs_read_only_browser_sql_check =
+        match crate::server::http::check_browser_write_proof(&req, cors_origin.is_some()) {
+            Ok(flag) => flag,
+            Err(msg) => {
+                let mut resp = HttpResponse::error_json(403, &msg);
+                resp.encode_otlp_error(&req);
+                return write_http_response(
+                    conn.reader.get_mut(),
+                    resp,
+                    keep_alive,
+                    cors_origin.as_deref(),
+                )
+                .is_ok()
+                    && keep_alive;
+            }
+        };
     let is_probe = matches!(
         (req.method.as_str(), req.path.as_str()),
         ("GET", "/ping") | ("GET", "/health") | ("GET", "/healthz") | ("GET", "/readyz") | ("GET", "/metrics")
@@ -4951,6 +4956,20 @@ fn serve_single_coord_request(
     };
     if let Some((status, msg)) = oidc_refusal {
         let mut resp = HttpResponse::error_json(status, &msg);
+        resp.encode_otlp_error(&req);
+        return write_http_response(
+            conn.reader.get_mut(),
+            resp,
+            keep_alive,
+            cors_origin.as_deref(),
+        )
+        .is_ok()
+            && keep_alive;
+    }
+    if needs_read_only_browser_sql_check
+        && let Err(msg) = crate::server::http::check_read_only_browser_sql(&req)
+    {
+        let mut resp = HttpResponse::error_json(403, &msg);
         resp.encode_otlp_error(&req);
         return write_http_response(
             conn.reader.get_mut(),

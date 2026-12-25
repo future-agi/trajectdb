@@ -419,32 +419,52 @@ pub(crate) fn authenticate_http_request_with_policy(
     let is_protected = !is_public_probe_or_ui;
 
     // Cross-origin browser request protection (`Origin`, `Sec-Fetch-Site`, `Sec-Fetch-Mode`,
-    // non-simple browser write proof, and loopback `Host` DNS-rebinding guard) BEFORE executing
-    // any route or SQL query!
-    if let Err(msg) = crate::server::http::check_cross_site_request_with_policy(
+    // non-simple browser write proof headers, and loopback `Host` DNS-rebinding guard) BEFORE
+    // executing any route or SQL query. When only the same-origin read-only `POST /` browser SQL
+    // exception could admit the request, defer body parsing until after authentication succeeds.
+    let needs_read_only_browser_sql_check = match crate::server::http::check_cross_site_request_with_policy(
         req,
         db.requires_auth(),
         is_health_or_metrics_probe,
         is_public_ui,
         policy,
     ) {
-        if is_clickhouse_sql {
-            let qid = resolve_clickhouse_query_id(req);
-            let fmt = resolve_clickhouse_default_format(req);
-            return Err(clickhouse_http_error(
-                403,
-                crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED,
-                &msg,
-                &qid,
-                canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
-            ));
+        Ok(flag) => flag,
+        Err(msg) => {
+            if is_clickhouse_sql {
+                let qid = resolve_clickhouse_query_id(req);
+                let fmt = resolve_clickhouse_default_format(req);
+                return Err(clickhouse_http_error(
+                    403,
+                    crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED,
+                    &msg,
+                    &qid,
+                    canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
+                ));
+            }
+            return Err(HttpResponse::error_json(403, &msg));
         }
-        return Err(HttpResponse::error_json(403, &msg));
-    }
+    };
 
     if is_protected {
         match db.authenticate_http_bearer(supplied_key.as_deref()) {
             Ok(p) => {
+                if needs_read_only_browser_sql_check
+                    && let Err(msg) = crate::server::http::check_read_only_browser_sql(req)
+                {
+                    if is_clickhouse_sql {
+                        let qid = resolve_clickhouse_query_id(req);
+                        let fmt = resolve_clickhouse_default_format(req);
+                        return Err(clickhouse_http_error(
+                            403,
+                            crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED,
+                            &msg,
+                            &qid,
+                            canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
+                        ));
+                    }
+                    return Err(HttpResponse::error_json(403, &msg));
+                }
                 // Record each API-key or OIDC JWT request in the SIEM ledger before it runs (skip
                 // audit-read endpoints so `/audit/verify` stays read-only). This runs on the node
                 // that receives the request, before any Raft proposal; replicated apply never
@@ -9733,14 +9753,23 @@ pub(crate) fn substitute_clickhouse_params_with_max_bytes(
     params: &BTreeMap<String, String>,
     max_out_bytes: Option<usize>,
 ) -> std::result::Result<String, String> {
+    let legacy_param_binding = crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING,
+    );
+    substitute_clickhouse_params_with_options(sql, params, max_out_bytes, legacy_param_binding)
+}
+
+fn substitute_clickhouse_params_with_options(
+    sql: &str,
+    params: &BTreeMap<String, String>,
+    max_out_bytes: Option<usize>,
+    legacy_param_binding: bool,
+) -> std::result::Result<String, String> {
     if let Some(limit) = max_out_bytes
         && sql.len() > limit
     {
         return Err(format!("SQL query exceeds {limit} byte limit"));
     }
-    let legacy_param_binding = crate::cluster::apply_level::replicated_apply_below(
-        crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING,
-    );
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let cap = match max_out_bytes {
@@ -11383,6 +11412,23 @@ pub(crate) fn clickhouse_http_handler_sql(req: &HttpRequest) -> Option<String> {
     let body_str = std::str::from_utf8(&body).ok()?;
     let sql = join_clickhouse_http_sql(q_param, body_str);
     Some(strip_trailing_clickhouse_format(&sql).0)
+}
+
+/// Return the ClickHouse HTTP SQL text after applying `?param_*` substitution using the exact
+/// `legacy_param_binding` mode that replicas will use at apply time. Returns `None` for non-SQL
+/// (`FORMAT Native` / `JSONEachRow`) inserts or bodies that fail decompression / UTF-8 decoding.
+pub(crate) fn clickhouse_http_substituted_sql(
+    req: &HttpRequest,
+    legacy_param_binding: bool,
+) -> Option<std::result::Result<String, String>> {
+    let stripped = clickhouse_http_handler_sql(req)?;
+    let ch_params = extract_clickhouse_query_params(&req.query);
+    Some(substitute_clickhouse_params_with_options(
+        &stripped,
+        &ch_params,
+        Some(MAX_EXPANDED_SQL_BYTES),
+        legacy_param_binding,
+    ))
 }
 
 /// Extracted LWW span batch from an HTTP write request for Multi-Raft pre-propose gating.

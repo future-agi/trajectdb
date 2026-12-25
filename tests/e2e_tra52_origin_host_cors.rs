@@ -1037,3 +1037,156 @@ fn test_tra52_coordinator_enforces_origin_and_loopback_host() {
         "coordinator no-cors state-changing request must be 403, got {st_nc}: {body_nc}"
     );
 }
+
+#[test]
+fn browser_sql_needs_login_before_parse() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = TempDir::new("browser_sql_login_first");
+    let mut big_write = String::from("CREATE TABLE t_unauth (");
+    big_write.push_str(&",".repeat(1024 * 1024));
+    big_write.push(')');
+
+    // 1. Standalone node with API key configured: matching Origin + `text/plain` + no credentials
+    //    on `POST /` must fail authentication (401) before any read-only SQL body parse (not 403).
+    let shard_port = free_port();
+    let shard_addr = format!("127.0.0.1:{shard_port}");
+    let shard_child = Command::new(bin)
+        .args([
+            "serve",
+            "--data",
+            dir.0.join("shard").to_str().unwrap(),
+            "--bind",
+            &shard_addr,
+            "--workers",
+            "2",
+        ])
+        .env("TRAJECTDB_API_KEYS", "admin:secret_login_first")
+        .env_remove("TRAJECTDB_API_KEYS_FILE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn auth shard");
+    let _shard_guard = ChildGuard(shard_child);
+    wait_ready(&shard_addr, Duration::from_secs(15));
+
+    let (st_standalone, _, body_standalone) = raw_http(
+        &shard_addr,
+        "POST",
+        "/",
+        &shard_addr,
+        &[
+            ("Origin", &format!("http://127.0.0.1:{shard_port}")),
+            ("Content-Type", "text/plain"),
+        ],
+        &big_write,
+    );
+    assert_eq!(
+        st_standalone, 401,
+        "standalone same-origin text/plain POST / without credentials must return 401 before SQL parse, got {st_standalone}: {body_standalone}"
+    );
+
+    // Foreign Origin still returns 403 before authentication.
+    let (st_foreign, _, body_foreign) = raw_http(
+        &shard_addr,
+        "POST",
+        "/",
+        &shard_addr,
+        &[
+            ("Origin", "https://foreign.example"),
+            ("Content-Type", "text/plain"),
+        ],
+        "SELECT 1",
+    );
+    assert_eq!(
+        st_foreign, 403,
+        "foreign Origin must still return 403 before login, got {st_foreign}: {body_foreign}"
+    );
+
+    // 2. API-key-only coordinator: matching Origin + `text/plain` + no credentials on `POST /` -> 401.
+    let key_coord_port = free_port();
+    let key_coord_addr = format!("127.0.0.1:{key_coord_port}");
+    let key_coord_child = Command::new(bin)
+        .args([
+            "coordinator",
+            "--bind",
+            &key_coord_addr,
+            "--shards",
+            &format!("0=http://{shard_addr}"),
+            "--workers",
+            "2",
+        ])
+        .env("TRAJECTDB_API_KEYS", "admin:secret_login_first")
+        .env_remove("TRAJECTDB_API_KEYS_FILE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn key-only coordinator");
+    let _key_coord_guard = ChildGuard(key_coord_child);
+    wait_ready(&key_coord_addr, Duration::from_secs(15));
+
+    let (st_key_coord, _, body_key_coord) = raw_http(
+        &key_coord_addr,
+        "POST",
+        "/",
+        &key_coord_addr,
+        &[
+            ("Origin", &format!("http://127.0.0.1:{key_coord_port}")),
+            ("Content-Type", "text/plain"),
+        ],
+        &big_write,
+    );
+    assert_eq!(
+        st_key_coord, 401,
+        "key-only coordinator same-origin text/plain POST / without credentials must return 401, got {st_key_coord}: {body_key_coord}"
+    );
+
+    // 3. OIDC-only coordinator: matching Origin + `text/plain` + no credentials on `POST /` -> 401.
+    let jwks_path = dir.0.join("oidc_jwks.json");
+    std::fs::write(
+        &jwks_path,
+        r#"{"keys":[{"kty":"oct","kid":"test-oct","k":"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY"}]}"#,
+    )
+    .expect("write static JWKS");
+    let oidc_coord_port = free_port();
+    let oidc_coord_addr = format!("127.0.0.1:{oidc_coord_port}");
+    let oidc_coord_child = Command::new(bin)
+        .args([
+            "coordinator",
+            "--bind",
+            &oidc_coord_addr,
+            "--shards",
+            &format!("0=http://{shard_addr}"),
+            "--workers",
+            "2",
+            "--oidc-issuer",
+            "https://idp.example.test",
+            "--oidc-audience",
+            "trajectdb-test",
+            "--oidc-jwks-file",
+            jwks_path.to_str().unwrap(),
+        ])
+        .env_remove("TRAJECTDB_API_KEYS")
+        .env_remove("TRAJECTDB_API_KEYS_FILE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn OIDC-only coordinator");
+    let _oidc_coord_guard = ChildGuard(oidc_coord_child);
+    wait_ready(&oidc_coord_addr, Duration::from_secs(15));
+
+    let (st_oidc_coord, _, body_oidc_coord) = raw_http(
+        &oidc_coord_addr,
+        "POST",
+        "/",
+        &oidc_coord_addr,
+        &[
+            ("Origin", &format!("http://127.0.0.1:{oidc_coord_port}")),
+            ("Content-Type", "text/plain"),
+        ],
+        &big_write,
+    );
+    assert_eq!(
+        st_oidc_coord, 401,
+        "OIDC-only coordinator same-origin text/plain POST / without credentials must return 401, got {st_oidc_coord}: {body_oidc_coord}"
+    );
+}
