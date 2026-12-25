@@ -305,13 +305,13 @@ MINE GRPO GROUPS MIN_STD 0.15;
 
 ### Live GRPO Stream Rollout Assembly
 
-`GET`/`POST /api/v1/training/grpo/stream` and Arrow Flight `TicketRlvrStream` (`mode = "grpo"`) assemble one rollout record per trace from step-level `rl_signals`, matching `MINE GRPO GROUPS` and DLPack export semantics:
+`GET`/`POST /api/v1/training/grpo/stream` and Arrow Flight `TicketRlvrStream` (`mode = "grpo"`) assemble one rollout record per trace from step-level `rl_signals`, matching `MINE GRPO GROUPS` and DLPack export on token stitching and step ordering (group IDs carried only on spans without a rewarded span hint and rewards derived from `scores` remain specific to `MINE GRPO GROUPS` and DLPack export):
 
 - **Per-trace stitching:** All `rl_signals` belonging to the same `trace_id` are deduplicated by `(trace_id, signal_id)` in storage-key order and sorted numerically by `(step_index, created_ns)`. Step token arrays are concatenated in step order and capped at 32,768 tokens. Reusing the same `signal_id` for multiple steps of the same trace keeps only the first entry by storage key; give each step a distinct `signal_id`.
 - **Reward resolution:** Signal rewards resolve in precedence order: last finite `outcome_reward`, mean of finite `prm_reward` values, last explicit `verifier_passed` (`1.0`/`0.0`), and finally the last rewarded span on that trace by `(step_index, start_ns)`. Traces without an explicit finite reward, or with conflicting non-zero `policy_version` values across steps, are excluded rather than assigned synthetic rewards.
 - **Span-attribute rollouts:** When a trace has no `rl_signals`, each rewarded span emits its own rollout row (using token `[0]` with mask `[0]` if neither `token_ids` nor `output_text` is present). Once `rl_signals` exist for a trace, the trace produces a single stitched rollout rather than duplicating rewarded spans.
 - **Rollout IDs & resume cursors:** Signal-backed traces derive `rollout_id` from `trace_id` (distinct from PER `numeric_sample_ids`). Resume cursor partition fingerprints include member `rollout_id`, reward bits, and `token_ids`, so late steps arriving mid-epoch fail resume with a fingerprint mismatch instead of silently altering group advantages.
-- **Stream stats (`SHOW TRAINING STREAM STATS`):** `grpo_hot_rollouts` and `grpo_total_rollouts` report the number of assembled live rollout rows (`grpo_cold_rollouts` is `0`), while `total_ingested_rollouts` continues to count live signal and span writes.
+- **Stream stats (`SHOW TRAINING STREAM STATS`):** `grpo_hot_rollouts` and `grpo_total_rollouts` report the tracked live rollout counter (`grpo_cold_rollouts` is `0`), while `total_ingested_rollouts` continues to count live signal and span writes.
 
 ### Exporting Clean SFT / DPO / GRPO Training Datasets
 

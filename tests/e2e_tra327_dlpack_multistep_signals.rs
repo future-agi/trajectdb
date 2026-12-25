@@ -981,12 +981,38 @@ fn same_key_two_tenants() {
     })
     .unwrap();
 
+    // With store-backed streaming, tenant b's overwrite of the exact LSM key reassigns that row's
+    // owner to tenant b, so tenant a never observes token 9 (nor unattributed token 99).
     let rows_a = collect_live_grpo_rows(&db, "a");
-    assert_eq!(rows_a.len(), 2, "tenant a must still have its 2 rollouts: {rows_a:?}");
     for r in &rows_a {
         assert!(
-            !r.tokens.contains(&9),
-            "tenant a must NEVER observe tenant b's token 9: {rows_a:?}"
+            !r.tokens.contains(&9) && !r.tokens.contains(&99),
+            "tenant a must never observe tenant b's token 9 or unattributed token 99: {rows_a:?}"
+        );
+    }
+    // Adding a second unaffected tenant-a signal on shared_tid lets tenant a stream its own rows
+    // while continuing to exclude tenant b's overwritten key and unattributed rows.
+    db.put_rl_signal_for_tenant(
+        "a",
+        RlSignal {
+            signal_id: "a_step0".into(),
+            trace_id: shared_tid,
+            rollout_group_id: "p".into(),
+            step_index: 0,
+            token_ids: vec![7],
+            loss_mask: vec![1],
+            outcome_reward: Some(0.0),
+            created_ns: 350,
+            ..RlSignal::default()
+        },
+    )
+    .unwrap();
+    let rows_a2 = collect_live_grpo_rows(&db, "a");
+    assert_eq!(rows_a2.len(), 2, "tenant a must stream its 2 own rollouts: {rows_a2:?}");
+    for r in &rows_a2 {
+        assert!(
+            !r.tokens.contains(&9) && !r.tokens.contains(&99),
+            "tenant a must never observe tenant b's token 9 or unattributed token 99: {rows_a2:?}"
         );
     }
 
