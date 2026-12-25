@@ -679,6 +679,17 @@ impl QueryExecutionContext {
         Ok(())
     }
 
+    /// Check shutdown/cancellation on every row (atomic loads only) and poll the wall-clock
+    /// deadline every 1,024 rows to avoid per-row `Instant::now()` syscalls in tight scans.
+    #[inline]
+    pub(crate) fn check_cancel_or_periodic(&self, step: usize) -> Result<()> {
+        if step & 1023 == 0 {
+            self.check()
+        } else {
+            self.check_shutdown_or_cancel()
+        }
+    }
+
     /// `true` while a replicated log entry is applied on this thread, directly or as a
     /// [`crate::query::morsel::ScopedWorkerPool`] worker acting for such a caller. The incremental
     /// scan, projection and export accounting never fails a committed entry, so replicas of every
@@ -6296,6 +6307,7 @@ impl ActiveQueryCheck {
         }
         Ok(())
     }
+
 }
 
 #[inline]

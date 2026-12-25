@@ -526,3 +526,116 @@ fn kill_query_over_http_stops_held_span_delete_as_admin_and_refuses_non_admin() 
     drop(db);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn stale_login_scope_rejected_after_drop_role_and_new_rls_policy() {
+    let (dir, db) = open_test_db("stale_login_scope");
+    setup_roles(&db);
+    db.create_role(RoleDef {
+        role_name: "temp_admin".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: Some("temp-admin-key".into()),
+        created_ns: 1,
+    })
+    .expect("create temp_admin");
+
+    // Capture login snapshots BEFORE role drop and BEFORE new RLS policy binding.
+    let dropped_admin_login = db.resolve_login_control_rights(Some("temp_admin"));
+    let scoped_admin_login = db.resolve_login_control_rights(Some("ops_admin"));
+    assert!(dropped_admin_login.is_some());
+    assert!(scoped_admin_login.is_some());
+
+    // 1. Drop `temp_admin` and bind an RLS policy onto `ops_admin`.
+    db.drop_role("temp_admin").expect("drop temp_admin");
+    db.create_policy(RlsPolicy {
+        policy_name: "p_ops_admin_scoped".into(),
+        table_name: "spans".into(),
+        role_name: "ops_admin".into(),
+        filter_column: "project_id".into(),
+        filter_value: "p1".into(),
+        created_ns: 2,
+    })
+    .expect("bind rls policy onto ops_admin");
+
+    // 2. When the store is unlocked AND auth_cache is invalidated, live store rebuild via try_read
+    //    rejects both stale login snapshots with "permission denied".
+    for (role, login_snap) in [
+        ("temp_admin", dropped_admin_login.clone()),
+        ("ops_admin", scoped_admin_login.clone()),
+    ] {
+        db.auth_cache.write().expect("lock auth_cache").valid = false;
+        let _guard = audit::CallerControlRightsGuard::enter(login_snap);
+        for sql in ["SHOW PROCESSLIST", "KILL QUERY WHERE query_id = 'q-1'"] {
+            let err = db
+                .query_as_role(sql, Some(role))
+                .expect_err("stale login snapshot must be rejected when unlocked");
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("permission denied"),
+                "expected permission denied for {role} ({sql}), got {err}"
+            );
+        }
+    }
+
+    // 3. When inner.write() IS held AND auth_cache is invalid, the epoch mismatch rejects stale
+    //    login snapshots and fails closed with "busy, try again" within 1s instead of granting access.
+    let write_guard = db.inner.write().expect("acquire inner write lock");
+    db.auth_cache.write().expect("lock auth_cache").valid = false;
+    for (role, login_snap) in [
+        ("temp_admin", dropped_admin_login),
+        ("ops_admin", scoped_admin_login),
+    ] {
+        let _guard = audit::CallerControlRightsGuard::enter(login_snap);
+        for sql in ["SHOW PROCESSLIST", "KILL QUERY WHERE query_id = 'q-1'"] {
+            let t0 = Instant::now();
+            let err = db
+                .query_as_role(sql, Some(role))
+                .expect_err("stale login snapshot must fail closed under write lock");
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "{role} {sql} waited {:?}",
+                t0.elapsed()
+            );
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("busy, try again"),
+                "expected busy fallback for stale {role} ({sql}), got {err}"
+            );
+        }
+    }
+    drop(write_guard);
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn explain_process_control_enforces_privileges_lock_free_under_write_lock() {
+    let (dir, db) = open_test_db("explain_proc_ctrl");
+    setup_roles(&db);
+
+    let write_guard = db.inner.write().expect("acquire inner write lock");
+    for role in ["reader_role", "rls_admin"] {
+        for sql in [
+            "EXPLAIN SHOW PROCESSLIST",
+            "EXPLAIN KILL QUERY WHERE query_id = 'q-1'",
+        ] {
+            let t0 = Instant::now();
+            let err = db
+                .query_as_role(sql, Some(role))
+                .expect_err("EXPLAIN of process control must enforce privileges");
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "{role} {sql} took {:?}",
+                t0.elapsed()
+            );
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("permission denied"),
+                "expected permission denied for {role} ({sql}), got {err}"
+            );
+        }
+    }
+    drop(write_guard);
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}

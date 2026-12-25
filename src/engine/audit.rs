@@ -20,12 +20,15 @@ pub(crate) struct CallerControlRights {
     /// `Some(true)` if the role has any RLS policy, `Some(false)` if verified unscoped, or
     /// `None` if RLS binding was not available when entering the request scope.
     pub(crate) is_rls_bound: Option<bool>,
+    /// Monotonic `TrajectDb::auth_epoch` observed when these login rights were captured.
+    pub(crate) auth_epoch: u64,
 }
 
 impl CallerControlRights {
     pub(crate) fn from_principal(
         principal: &AuthenticatedPrincipal,
         is_rls_bound: Option<bool>,
+        auth_epoch: u64,
     ) -> Self {
         let inferred_rls_bound = if principal.is_superuser
             || (principal.is_admin && principal.resolved_role.is_none())
@@ -49,6 +52,7 @@ impl CallerControlRights {
             is_superuser: principal.is_superuser,
             can_admin: principal.is_admin,
             is_rls_bound: inferred_rls_bound,
+            auth_epoch,
         }
     }
 }
