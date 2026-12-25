@@ -48,6 +48,7 @@
 //! - [`LEVEL_MINMAX_SKIP_NAN`]: skipping `Float64` `NaN` in `MIN`/`MAX`/`argMin`/`argMax` accumulators.
 //! - [`LEVEL_MV_FILTER_OPERAND_CHECKS`]: incremental materialized view `WHERE` and aggregate `-If` filter operand checks during apply.
 //! - [`LEVEL_MV_MAP_CUSTOM_ROW_ACCESS`]: custom-row `Map` column subscript access and case-insensitive custom-row field lookup in incremental materialized views.
+//! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
 //! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
 //! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
 //! - [`LEVEL_SPAN_PATH_TOP_N`]: dotted-path span top-N ordering.
@@ -886,6 +887,12 @@ pub const LEVEL_MINMAX_SKIP_NAN: u32 = 3;
 /// behaviour so DML subqueries and view builds stay identical across mixed-version replicas.
 pub const LEVEL_SPAN_PATH_TOP_N: u32 = 3;
 
+/// First level at which Multi-Raft apply evaluates row-level security policies against stored
+/// source columns before applying `FROM ... AS alias(col, ...)` column alias lists. Below this
+/// level (levels 1 and 2), replicated apply keeps the v1.13.2 order; direct queries and
+/// standalone single-node migrations outside Multi-Raft always use stored-column order.
+pub const LEVEL_RLS_BEFORE_COLUMN_ALIASES: u32 = 3;
+
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";
 
@@ -943,6 +950,7 @@ std::thread_local! {
     static WORKER_LEGACY_DECIMAL_STRING_ROW_FALLBACK: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_MINMAX_SKIP_NAN: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_SPAN_POLICY_BEFORE_PREFILTER: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_RLS_ON_COLUMN_ALIASES: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -1047,6 +1055,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_decimal_string_row_fallback: bool,
     legacy_minmax_skip_nan: bool,
     legacy_span_policy_before_prefilter: bool,
+    legacy_rls_on_column_aliases: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -1089,6 +1098,7 @@ impl ApplyContextSnapshot {
             || self.legacy_decimal_string_row_fallback
             || self.legacy_minmax_skip_nan
             || self.legacy_span_policy_before_prefilter
+            || self.legacy_rls_on_column_aliases
     }
 }
 
@@ -1460,6 +1470,17 @@ pub(crate) fn legacy_span_policy_before_prefilter_active() -> bool {
         || WORKER_LEGACY_SPAN_POLICY_BEFORE_PREFILTER.with(Cell::get)
 }
 
+/// Returns `true` when row-level security policies must evaluate against `FROM` column aliases
+/// in the v1.13.2 order on this thread or on a scoped worker executing on its behalf.
+///
+/// Returns `false` for direct queries, standalone single-node migrations outside Multi-Raft,
+/// and Multi-Raft entries at or above [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`].
+#[inline]
+pub(crate) fn legacy_rls_on_column_aliases_active() -> bool {
+    !apply_semantics_at_least_forwarded(LEVEL_RLS_BEFORE_COLUMN_ALIASES)
+        || WORKER_LEGACY_RLS_ON_COLUMN_ALIASES.with(Cell::get)
+}
+
 /// Run `f` with this thread's [`legacy_relational_type_coercion_active`] worker flag set to
 /// `legacy`, restoring the previous value afterwards (also on unwind).
 pub(crate) fn with_worker_legacy_relational_type_coercion<R>(
@@ -1518,6 +1539,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_decimal_string_row_fallback: legacy_decimal_string_row_fallback_active(),
         legacy_minmax_skip_nan: legacy_minmax_skip_nan_active(),
         legacy_span_policy_before_prefilter: legacy_span_policy_before_prefilter_active(),
+        legacy_rls_on_column_aliases: legacy_rls_on_column_aliases_active(),
     }
 }
 
@@ -1562,6 +1584,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_decimal_string_fallback: bool,
         prev_minmax_skip_nan: bool,
         prev_span_policy_before_prefilter: bool,
+        prev_rls_on_column_aliases: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1614,6 +1637,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_MINMAX_SKIP_NAN.with(|c| c.set(self.prev_minmax_skip_nan));
             WORKER_LEGACY_SPAN_POLICY_BEFORE_PREFILTER
                 .with(|c| c.set(self.prev_span_policy_before_prefilter));
+            WORKER_LEGACY_RLS_ON_COLUMN_ALIASES.with(|c| c.set(self.prev_rls_on_column_aliases));
         }
     }
     let _restore = Restore {
@@ -1688,6 +1712,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_minmax_skip_nan)),
         prev_span_policy_before_prefilter: WORKER_LEGACY_SPAN_POLICY_BEFORE_PREFILTER
             .with(|c| c.replace(ctx.legacy_span_policy_before_prefilter)),
+        prev_rls_on_column_aliases: WORKER_LEGACY_RLS_ON_COLUMN_ALIASES
+            .with(|c| c.replace(ctx.legacy_rls_on_column_aliases)),
     };
     f()
 }
@@ -2928,6 +2954,8 @@ mod tests {
         assert!(!legacy_tuple_element_object_active());
         assert!(!legacy_left_join_lc_nullable_count_active());
         assert!(!legacy_minmax_skip_nan_active());
+        assert_eq!(LEVEL_RLS_BEFORE_COLUMN_ALIASES, 3);
+        assert!(!legacy_rls_on_column_aliases_active());
 
         let pool = crate::query::morsel::ScopedWorkerPool::new(2);
         let caller_tid = std::thread::current().id();
@@ -2937,6 +2965,7 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT - 1);
             assert!(legacy_tuple_element_object_active());
             assert!(legacy_left_join_lc_nullable_count_active());
+            assert!(legacy_rls_on_column_aliases_active());
             let worker_ctx = capture_worker_apply_context();
             let barrier = Barrier::new(2);
             pool.run_scoped_limited(2, 2, |_| {
@@ -2944,6 +2973,7 @@ mod tests {
                 assert!(legacy_tuple_element_object_active());
                 assert!(legacy_left_join_lc_nullable_count_active());
                 assert!(legacy_minmax_skip_nan_active());
+                assert!(legacy_rls_on_column_aliases_active());
                 if std::thread::current().id() != caller_tid {
                     helper_checked_l2.store(true, Ordering::SeqCst);
                 }
@@ -2953,6 +2983,7 @@ mod tests {
                     legacy_tuple_element_object_active()
                         && legacy_left_join_lc_nullable_count_active()
                         && legacy_minmax_skip_nan_active()
+                        && legacy_rls_on_column_aliases_active()
                 })
             })
             .join()
@@ -2972,6 +3003,7 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT);
             assert!(!legacy_tuple_element_object_active());
             assert!(!legacy_left_join_lc_nullable_count_active());
+            assert!(!legacy_rls_on_column_aliases_active());
             let worker_ctx = capture_worker_apply_context();
             let barrier = Barrier::new(2);
             pool.run_scoped_limited(2, 2, |_| {
@@ -2979,6 +3011,7 @@ mod tests {
                 assert!(!legacy_tuple_element_object_active());
                 assert!(!legacy_left_join_lc_nullable_count_active());
                 assert!(!legacy_minmax_skip_nan_active());
+                assert!(!legacy_rls_on_column_aliases_active());
                 if std::thread::current().id() != caller_tid {
                     helper_checked_l3.store(true, Ordering::SeqCst);
                 }
@@ -2988,6 +3021,7 @@ mod tests {
                     legacy_tuple_element_object_active()
                         || legacy_left_join_lc_nullable_count_active()
                         || legacy_minmax_skip_nan_active()
+                        || legacy_rls_on_column_aliases_active()
                 })
             })
             .join()
@@ -3004,17 +3038,20 @@ mod tests {
 
         // Standalone single-node migrations enter `ReplicatedApplyGuard::enter(0)` outside
         // Multi-Raft (no `ApplyLevelScope`), so `legacy_left_join_lc_nullable_count_active()`
-        // must stay false on both the caller thread and scoped worker threads.
+        // and `legacy_rls_on_column_aliases_active()` must stay false on both the caller thread
+        // and scoped worker threads.
         let helper_checked_mig = AtomicBool::new(false);
         {
             let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
             assert!(!legacy_left_join_lc_nullable_count_active());
             assert!(!legacy_minmax_skip_nan_active());
+            assert!(!legacy_rls_on_column_aliases_active());
             let barrier = Barrier::new(2);
             pool.run_scoped_limited(2, 2, |_| {
                 barrier.wait();
                 assert!(!legacy_left_join_lc_nullable_count_active());
                 assert!(!legacy_minmax_skip_nan_active());
+                assert!(!legacy_rls_on_column_aliases_active());
                 if std::thread::current().id() != caller_tid {
                     helper_checked_mig.store(true, Ordering::SeqCst);
                 }

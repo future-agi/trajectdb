@@ -884,6 +884,464 @@ fn policy_that_evaluates_to_null_hides_the_row() {
     check(&db, "after flush");
 }
 
+#[test]
+fn from_column_aliases_evaluate_row_policy_on_stored_columns() {
+    use trajectdb::server::http::{HttpServerConfig, spawn_server_with_config};
+    use trajectdb::server::pgwire::{PgAuthMode, PgWireConfig, spawn_pgwire_server_with_config};
+
+    let dir = Temp::new("from-col-alias-rls");
+    let lake_root = dir.0.join("lake");
+    let db_dir = dir.0.join("db");
+    std::fs::create_dir_all(&lake_root).unwrap();
+    std::fs::create_dir_all(&db_dir).unwrap();
+
+    let pq_path = lake_root.join("src_lake.parquet");
+    write_zstd_parquet_file(
+        &pq_path,
+        &["tenant".to_string(), "v".to_string()],
+        &[
+            vec![text("acme"), text("x")],
+            vec![text("beta"), text("acme")],
+        ],
+    )
+    .unwrap();
+
+    let mut cfg = DbConfig::new(&db_dir)
+        .with_external_access_policy(ExternalAccessPolicy::with_local_root(&lake_root));
+    cfg.enable_query_cache = false;
+    cfg.api_keys = vec!["alias-admin-key".into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 1. MergeTree (default allow_extra_columns = 1)
+    db.query("CREATE TABLE src_mt (tenant String, v String) ENGINE = MergeTree ORDER BY tenant")
+        .unwrap();
+    db.query("INSERT INTO src_mt VALUES ('acme', 'x'), ('beta', 'acme')")
+        .unwrap();
+    db.custom_tables().flush_table("src_mt").unwrap();
+
+    // 2. MergeTree with allow_extra_columns = 0
+    db.query(
+        "CREATE TABLE src_mt_fixed (tenant String, v String) ENGINE = MergeTree ORDER BY tenant SETTINGS allow_extra_columns = 0",
+    )
+    .unwrap();
+    db.query("INSERT INTO src_mt_fixed VALUES ('acme', 'x'), ('beta', 'acme')")
+        .unwrap();
+    db.custom_tables().flush_table("src_mt_fixed").unwrap();
+
+    // 3. Relational table (no ENGINE)
+    db.query("CREATE TABLE src_rel (tenant TEXT, v TEXT)").unwrap();
+    db.query("INSERT INTO src_rel VALUES ('acme', 'x'), ('beta', 'acme')")
+        .unwrap();
+
+    // 4. External lake Parquet table
+    db.register_external_lake_table(
+        "acme",
+        "src_lake",
+        ExternalTableFormat::Parquet,
+        &format!("file://{}", pq_path.display()),
+        false,
+        BTreeMap::new(),
+    )
+    .unwrap();
+
+    // 5-7. Snapshot MV, live view, and incremental MV over a policy-free base table,
+    // with row policies declared directly on each view.
+    db.query("CREATE TABLE base_free (tenant String, v String) ENGINE = MergeTree ORDER BY tenant")
+        .unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_inc ENGINE = AggregatingMergeTree() ORDER BY tenant AS SELECT tenant, v, countState() AS c FROM base_free GROUP BY tenant, v",
+    )
+    .unwrap();
+    db.query("INSERT INTO base_free VALUES ('acme', 'x'), ('beta', 'acme')")
+        .unwrap();
+    db.query("CREATE MATERIALIZED VIEW mv_snap AS SELECT tenant, v FROM base_free")
+        .unwrap();
+    db.query("CREATE VIEW v_live AS SELECT tenant, v FROM base_free")
+        .unwrap();
+
+    let mut role = restricted_role(
+        "alias_reader",
+        false,
+        &[
+            "src_mt",
+            "src_mt_fixed",
+            "src_rel",
+            "src_lake",
+            "base_free",
+            "mv_snap",
+            "v_live",
+            "mv_inc",
+        ],
+    );
+    role.api_key = Some("alias-reader-key".into());
+    db.create_role(role).unwrap();
+
+    for tbl in [
+        "src_mt",
+        "src_mt_fixed",
+        "src_rel",
+        "src_lake",
+        "mv_snap",
+        "v_live",
+        "mv_inc",
+    ] {
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{tbl}"),
+            table_name: tbl.into(),
+            role_name: "alias_reader".into(),
+            filter_column: "tenant".into(),
+            filter_value: "acme".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+
+    let expected_two = vec![vec![text("acme"), text("x")]];
+    for tbl in ["src_mt", "src_mt_fixed", "src_rel", "src_lake", "mv_snap", "v_live"] {
+        let res = db
+            .query_as_role(
+                &format!("SELECT * FROM {tbl} AS x(z, tenant)"),
+                Some("alias_reader"),
+            )
+            .unwrap();
+        assert_eq!(res.columns, vec!["z", "tenant"], "{tbl}: columns");
+        assert_eq!(
+            res.rows, expected_two,
+            "{tbl}: row policy must evaluate stored `tenant` before FROM alias rename"
+        );
+    }
+
+    let inc_res = db
+        .query_as_role(
+            "SELECT * FROM mv_inc AS x(z, tenant, c)",
+            Some("alias_reader"),
+        )
+        .unwrap();
+    assert_eq!(inc_res.columns, vec!["z", "tenant", "c"]);
+    assert_eq!(
+        inc_res.rows,
+        vec![vec![text("acme"), text("x"), JsonValue::Int(1)]],
+        "mv_inc: row policy must evaluate stored `tenant` before FROM alias rename"
+    );
+
+    // HTTP and PGwire checks on the same query.
+    let http_srv =
+        spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let (status, body) = http_post(
+        &http_srv.addr,
+        "/api/v1/query",
+        "alias-reader-key",
+        r#"{"query":"SELECT * FROM src_mt AS x(z, tenant)"}"#,
+    );
+    assert_eq!(status, 200, "HTTP query failed: {body}");
+    let parsed = trajectdb::codec::json::parse(&body).unwrap();
+    let mut expected_http_row = BTreeMap::new();
+    expected_http_row.insert("z".into(), text("acme"));
+    expected_http_row.insert("tenant".into(), text("x"));
+    assert_eq!(
+        parsed.get("rows").and_then(|v| v.as_array()).map(|s| s.to_vec()),
+        Some(vec![JsonValue::Object(expected_http_row)]),
+        "HTTP: row policy must evaluate stored `tenant` before FROM alias rename: {body}"
+    );
+    let (ch_status, ch_body) = http_post(
+        &http_srv.addr,
+        "/",
+        "alias-reader-key",
+        "SELECT * FROM src_mt AS x(z, tenant) FORMAT TabSeparated",
+    );
+    assert_eq!(ch_status, 200, "ClickHouse HTTP query failed: {ch_body}");
+    assert_eq!(
+        ch_body.trim(),
+        "acme\tx",
+        "ClickHouse HTTP: row policy must evaluate stored `tenant` before FROM alias rename"
+    );
+    http_srv.stop();
+
+    let mut pg_cfg = PgWireConfig::new("127.0.0.1:0");
+    pg_cfg.auth_mode = PgAuthMode::Cleartext;
+    let pg_srv = spawn_pgwire_server_with_config(db.clone(), pg_cfg).unwrap();
+    let mut pg = pg_login(&pg_srv.addr, "alias_reader", "alias-reader-key");
+    let pg_rows = pg_query_with_param(
+        &mut pg,
+        "SELECT * FROM src_mt AS x(z, tenant) WHERE z <> $1",
+        25,
+        "none",
+    )
+    .expect("PGwire query must succeed");
+    assert_eq!(
+        pg_rows,
+        vec!["acme:x".to_string()],
+        "PGwire: row policy must evaluate stored `tenant` before FROM alias rename"
+    );
+    drop(pg);
+    pg_srv.stop();
+}
+
+#[test]
+fn join_column_aliases_evaluate_row_policy_on_stored_columns() {
+    let dir = Temp::new("join-col-alias-rls");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE one (k TEXT)").unwrap();
+    db.query("INSERT INTO one VALUES ('acme'), ('x')").unwrap();
+    db.query("CREATE TABLE src (tenant TEXT, v TEXT)").unwrap();
+    db.query("INSERT INTO src VALUES ('acme', 'x'), ('beta', 'acme')")
+        .unwrap();
+
+    db.create_role(restricted_role("join_reader", false, &["one", "src"]))
+        .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_join_src".into(),
+        table_name: "src".into(),
+        role_name: "join_reader".into(),
+        filter_column: "tenant".into(),
+        filter_value: "acme".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    let res = db
+        .query_as_role(
+            "SELECT x.z FROM one JOIN src AS x(z, tenant) ON one.k = x.tenant",
+            Some("join_reader"),
+        )
+        .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![vec![text("acme")]],
+        "JOIN side row policy must evaluate stored `tenant` before alias rename"
+    );
+}
+
+#[test]
+fn integer_table_from_column_aliases_evaluate_row_policy_on_stored_columns() {
+    let dir = Temp::new("int-col-alias-rls");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query(
+        "CREATE TABLE t_int_mt (org_id Int64, is_active Int64, amount Int64) ENGINE = MergeTree ORDER BY org_id",
+    )
+    .unwrap();
+    db.query("INSERT INTO t_int_mt VALUES (1, 0, 10), (2, 1, 20)")
+        .unwrap();
+    db.custom_tables().flush_table("t_int_mt").unwrap();
+
+    db.query("CREATE TABLE t_int_rel (org_id INT, is_active INT, amount INT)")
+        .unwrap();
+    db.query("INSERT INTO t_int_rel VALUES (1, 0, 10), (2, 1, 20)")
+        .unwrap();
+
+    db.create_role(restricted_role("int_reader", false, &["t_int_mt", "t_int_rel"]))
+        .unwrap();
+    for tbl in ["t_int_mt", "t_int_rel"] {
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{tbl}"),
+            table_name: tbl.into(),
+            role_name: "int_reader".into(),
+            filter_column: "org_id".into(),
+            filter_value: "1".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+
+    let expected = vec![vec![
+        JsonValue::Int(1),
+        JsonValue::Int(0),
+        JsonValue::Int(10),
+    ]];
+    for tbl in ["t_int_mt", "t_int_rel"] {
+        let res = db
+            .query_as_role(
+                &format!("SELECT * FROM {tbl} AS x(real_org, org_id, amount)"),
+                Some("int_reader"),
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows, expected,
+            "{tbl}: integer table row policy must evaluate stored `org_id` before alias rename"
+        );
+    }
+}
+
+#[test]
+fn wildcard_policy_on_aliased_cte_and_views_preserves_own_rows() {
+    let dir = Temp::new("wildcard-alias-guard");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE ledger (tenant String, v String) ENGINE = MergeTree ORDER BY tenant")
+        .unwrap();
+    db.query("INSERT INTO ledger VALUES ('acme', 'x'), ('beta', 'y')")
+        .unwrap();
+    db.query("CREATE VIEW v_live_star AS SELECT tenant AS t, v FROM ledger")
+        .unwrap();
+    db.query("CREATE MATERIALIZED VIEW mv_snap_star AS SELECT tenant AS t, v FROM ledger")
+        .unwrap();
+
+    db.create_role(restricted_role(
+        "star_reader",
+        false,
+        &["ledger", "v_live_star", "mv_snap_star"],
+    ))
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_star_tenant".into(),
+        table_name: "*".into(),
+        role_name: "star_reader".into(),
+        filter_column: "tenant".into(),
+        filter_value: "acme".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    let expected = vec![vec![text("acme"), text("x")]];
+    let cte = db
+        .query_as_role(
+            "WITH c AS (SELECT tenant AS t, v FROM ledger) SELECT * FROM c AS x(tenant, v)",
+            Some("star_reader"),
+        )
+        .unwrap();
+    assert_eq!(cte.rows, expected, "CTE aliased back to wildcard policy column must preserve own row");
+
+    let live = db
+        .query_as_role(
+            "SELECT * FROM v_live_star AS x(tenant, v)",
+            Some("star_reader"),
+        )
+        .unwrap();
+    assert_eq!(live.rows, expected, "live view aliased back to wildcard policy column must preserve own row");
+
+    let snap = db
+        .query_as_role(
+            "SELECT * FROM mv_snap_star AS x(tenant, v)",
+            Some("star_reader"),
+        )
+        .unwrap();
+    assert_eq!(snap.rows, expected, "snapshot view aliased back to wildcard policy column must preserve own row");
+}
+
+#[test]
+fn from_column_aliases_standalone_migration_refresh_mv_keeps_owner_rows() {
+    use trajectdb::server::http::{HttpServerConfig, spawn_server_with_config};
+
+    let dir = Temp::new("standalone-mig-refresh-mv");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE ledger (tenant String, v String) ENGINE = MergeTree ORDER BY tenant")
+        .unwrap();
+    db.query("INSERT INTO ledger VALUES ('acme', 'x'), ('beta', 'acme')")
+        .unwrap();
+
+    db.create_role(restricted_role("acme_user", true, &["ledger", "acme_mv"]))
+        .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_acme_ledger".into(),
+        table_name: "ledger".into(),
+        role_name: "acme_user".into(),
+        filter_column: "tenant".into(),
+        filter_value: "acme".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_role(RoleDef {
+        role_name: "mig_admin".into(),
+        is_superuser: true,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: Default::default(),
+        api_key: Some("mig-admin-key".into()),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    db.query_as_role(
+        "CREATE MATERIALIZED VIEW acme_mv AS SELECT * FROM ledger AS x(z, tenant)",
+        Some("acme_user"),
+    )
+    .unwrap();
+    let before = db
+        .query_as_role("SELECT * FROM acme_mv ORDER BY tenant", Some("acme_user"))
+        .unwrap();
+    assert_eq!(before.rows, vec![vec![text("acme"), text("x")]]);
+
+    db.query("INSERT INTO ledger VALUES ('acme', 'x2'), ('beta', 'acme')")
+        .unwrap();
+
+    let http_srv =
+        spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let (status, body) = http_post(
+        &http_srv.addr,
+        "/api/v1/admin/migrations/record",
+        "mig-admin-key",
+        r#"{"version":"20261225_refresh_acme_mv","statements":["REFRESH MATERIALIZED VIEW acme_mv"]}"#,
+    );
+    http_srv.stop();
+    assert_eq!(status, 200, "standalone migration failed: {body}");
+
+    let expected = vec![
+        vec![text("acme"), text("x")],
+        vec![text("acme"), text("x2")],
+    ];
+    let after = db
+        .query_as_role("SELECT * FROM acme_mv ORDER BY tenant", Some("acme_user"))
+        .unwrap();
+    assert_eq!(
+        after.rows, expected,
+        "standalone migration REFRESH MATERIALIZED VIEW must keep only owner rows"
+    );
+    let stored = db.query("SELECT * FROM acme_mv ORDER BY tenant").unwrap();
+    assert_eq!(
+        stored.rows, expected,
+        "materialized view storage after standalone migration refresh must hold only owner rows"
+    );
+}
+
+#[test]
+fn from_column_aliases_tableless_snapshot_mv_enforces_wildcard_policy_before_rename() {
+    let dir = Temp::new("tableless-mv-wildcard-alias");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_tableless AS          SELECT 'beta' AS tenant, 'acme' AS v          UNION ALL          SELECT 'acme' AS tenant, 'other' AS v",
+    )
+    .unwrap();
+
+    db.create_role(restricted_role("star_reader", false, &["mv_tableless"]))
+        .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_star_tableless".into(),
+        table_name: "*".into(),
+        role_name: "star_reader".into(),
+        filter_column: "tenant".into(),
+        filter_value: "acme".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    let res = db
+        .query_as_role(
+            "SELECT * FROM mv_tableless AS x(z, tenant)",
+            Some("star_reader"),
+        )
+        .unwrap();
+    assert_eq!(res.columns, vec!["z", "tenant"]);
+    assert_eq!(
+        res.rows,
+        vec![vec![text("acme"), text("other")]],
+        "tableless snapshot MV must evaluate wildcard policy on stored columns before alias rename"
+    );
+}
+
 
 fn rich_span(
     n: u8,

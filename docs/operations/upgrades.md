@@ -79,6 +79,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_MINMAX_SKIP_NAN`: skipping `Float64` `NaN` in `MIN`/`MAX`/`argMin`/`argMax` accumulators.
 - `LEVEL_MV_FILTER_OPERAND_CHECKS`: incremental MV `WHERE`/`-If` filter operand checks during apply.
 - `LEVEL_MV_MAP_CUSTOM_ROW_ACCESS`: custom-row `Map` column access, missing-key defaults, bracket-subscript `RENAME COLUMN` checks, and unsupported-MV rewrite exclusion.
+- `LEVEL_RLS_BEFORE_COLUMN_ALIASES`: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
 - `LEVEL_ROLLUP_BUDGET_AND_VALIDATION`: rollup `GROUP BY` uniqueness validation and per-tenant view quotas (`v1.13.2` cannot open a server with more than 4,096 rollup views in total).
 - `LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`: blocking extra-column pushdown for `SELECT` projection aliases.
 - `LEVEL_SPAN_PATH_TOP_N`: dotted-path span top-N ordering.
