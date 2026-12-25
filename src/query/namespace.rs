@@ -26,6 +26,19 @@ pub(crate) fn cte_key(name: &str) -> String {
     key
 }
 
+// ASCII unit separator cannot occur in SQL identifiers; keeps `(database, name)`
+// shuffle-map keys disjoint from CTE keys and canonical built-in keys.
+const QUALIFIED_SHUFFLE_PREFIX: char = '\x1f';
+
+pub(crate) fn shuffle_table_key(database: &str, bare: &str) -> String {
+    let db = database
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"')
+        .to_ascii_lowercase();
+    let tbl = bare.trim().trim_matches(|c| c == '`' || c == '"');
+    format!("{QUALIFIED_SHUFFLE_PREFIX}{db}{QUALIFIED_SHUFFLE_PREFIX}{tbl}")
+}
+
 pub(super) fn implicit_alias(name: &str) -> &str {
     name.strip_prefix(CTE_PREFIX).unwrap_or(name)
 }

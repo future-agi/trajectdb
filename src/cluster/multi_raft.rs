@@ -13961,6 +13961,7 @@ impl ShardRaftGroup {
                     | "/api/v1/arrow/query"
                     | "/api/v1/internal/shuffle"
                     | "/api/v1/internal/dremel/query"
+                    | "/api/v1/internal/resolve-tables"
             );
         if req_read_only && !is_safe_method && !is_sql_post {
             return Err(DbError::PermissionDenied(
@@ -14130,7 +14131,8 @@ impl ShardRaftGroup {
                 || path.starts_with("/v1/trajectdb/namespaces/")
                 || (method == "POST"
                     && (path == "/api/v1/internal/shuffle"
-                        || path == "/api/v1/internal/dremel/query"));
+                        || path == "/api/v1/internal/dremel/query"
+                        || path == "/api/v1/internal/resolve-tables"));
             let is_ingest_write = (method == "POST"
                 && (matches!(
                     path,
@@ -60083,6 +60085,7 @@ mod tests {
             "/api/v1/arrow/query",
             "/api/v1/internal/shuffle",
             "/api/v1/internal/dremel/query",
+            "/api/v1/internal/resolve-tables",
         ];
 
         let dir = temp_dir("router_write_route_grants");

@@ -6576,6 +6576,24 @@ impl EvalLsmStore {
         }
     }
 
+    /// Check whether a live view or snapshot materialized view exists and, when `need_owner` is
+    /// true, extract its `owner_role` from the header without deserializing materialized rows.
+    /// Returns `Ok(None)` if the view does not exist, or `Ok(Some(owner_role))` if it exists.
+    pub(crate) fn materialized_view_header_if_exists(
+        &self,
+        name: &str,
+        need_owner: bool,
+    ) -> Result<Option<Option<String>>> {
+        let Some(bytes) = self.get_exact(LsmNamespace::MaterializedView, &name.to_ascii_lowercase())?
+        else {
+            return Ok(None);
+        };
+        if !need_owner {
+            return Ok(Some(None));
+        }
+        Ok(Some(MaterializedView::decode_owner_role_header(&bytes)?))
+    }
+
     pub fn all_materialized_views(&self) -> Result<Vec<MaterializedView>> {
         let rows = self.scan_prefix(LsmNamespace::MaterializedView, "")?;
         rows.into_iter()

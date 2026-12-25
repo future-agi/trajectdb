@@ -1013,9 +1013,9 @@ fn every_documented_route_is_served_or_refused_with_a_reason() {
         }
         checked += 1;
     }
-    // dremel/query, export, export_scores (lossless rebalance score export), import,
-    // prune_traces, route_fence (rebalance routing fence) and shuffle.
-    assert_eq!(internal, 7, "the seven documented internal routes must be exercised");
+    // dremel/query, resolve-tables, export, export_scores (lossless rebalance score export),
+    // import, prune_traces, route_fence (rebalance routing fence) and shuffle.
+    assert_eq!(internal, 8, "the eight documented internal routes must be exercised");
     assert_eq!(
         checked + streaming.len(),
         routes.len(),
@@ -2551,3 +2551,156 @@ fn coord_span_prefilter_applies_row_policy_before_where_across_shards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+/// 3 servers with different users/sessions and `end_users,trace_sessions` in
+/// `--broadcast-dimension-tables`: subquery JOIN, CTE JOIN, and direct JOIN must merge across all
+/// 3 servers when no custom table of that name exists, and read the custom broadcast table when
+/// a custom table of that name exists.
+#[test]
+fn e2e_broadcast_dimension_end_users_and_trace_sessions_join() {
+    let dir = make_temp_dir("bcast_end_users_sessions");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_s2, a2) = spawn_shard(&dir, "s2");
+    let health = format!("127.0.0.1:{}", free_port());
+    let (_c, coord) = spawn_coord_with_health(
+        &[a0.clone(), a1.clone(), a2.clone()],
+        &health,
+        &["--broadcast-dimension-tables", "end_users,trace_sessions"],
+    );
+
+    // Pick 3 trace_ids that land on all 3 distinct shards (0, 1, 2).
+    let ring = trajectdb::cluster::coordinator::parse_shard_spec(&format!(
+        "0=http://{a0},1=http://{a1},2=http://{a2}"
+    ))
+    .unwrap();
+    let mut tids = [String::new(), String::new(), String::new()];
+    for n in 1u128..100_000 {
+        let tid = format!("{:032x}", 0x1111_0000_0000_0000_0000_0000_0000_0000u128 + n);
+        let sid = ring
+            .route(&trajectdb::cluster::sharding::canonical_shard_key(&tid))
+            .unwrap()
+            .shard_id as usize;
+        if tids[sid].is_empty() {
+            tids[sid] = tid;
+            if tids.iter().all(|s| !s.is_empty()) {
+                break;
+            }
+        }
+    }
+    assert!(tids.iter().all(|s| !s.is_empty()));
+
+    for (idx, tid) in tids.iter().enumerate() {
+        let body = format!(
+            r#"{{"spans":[{{"trace_id":"{tid}","span_id":"{:016x}","name":"sp_{idx}","kind":"llm","user_id":"user_{idx}","session_id":"sess_{idx}","start_ns":1000,"end_ns":2000}}]}}"#,
+            idx + 1
+        );
+        let (st, resp) = http_request(&coord, "POST", "/api/v1/spans", &body);
+        assert!((200..300).contains(&st), "ingest span {idx}: {st} {resp}");
+    }
+    // Verify each of the 3 shards holds exactly 1 span (different users across all 3 servers).
+    for (idx, shard_addr) in [&a0, &a1, &a2].iter().enumerate() {
+        let (st, resp) = http_request(
+            shard_addr,
+            "POST",
+            "/api/v1/query",
+            r#"{"query":"SELECT count(*) FROM spans"}"#,
+        );
+        assert_eq!(st, 200, "shard {idx} count: {resp}");
+        assert_eq!(query_rows(&resp), vec![vec!["1".to_string()]], "shard {idx}");
+    }
+
+    let query_count = |sql: &str| -> u64 {
+        let body = format!(r#"{{"query":"{sql}"}}"#);
+        let (st, resp) = http_request(&coord, "POST", "/api/v1/query", &body);
+        assert_eq!(st, 200, "{sql}: {resp}");
+        query_rows(&resp)[0][0].parse().unwrap()
+    };
+
+    // Part A: Without custom tables named `end_users` / `trace_sessions` -> all 3 users/sessions.
+    assert_eq!(
+        query_count("SELECT count(*) FROM spans s JOIN (SELECT user_id FROM end_users) u ON s.user_id = u.user_id"),
+        3
+    );
+    assert_eq!(
+        query_count("WITH u AS (SELECT user_id FROM end_users) SELECT count(*) FROM spans s JOIN u ON s.user_id = u.user_id"),
+        3
+    );
+    assert_eq!(
+        query_count("SELECT count(*) FROM spans s JOIN end_users u ON s.user_id = u.user_id"),
+        3
+    );
+    assert_eq!(
+        query_count("SELECT count(*) FROM spans s JOIN (SELECT conversation_id FROM trace_sessions) c ON s.session_id = c.conversation_id"),
+        3
+    );
+    assert_eq!(
+        query_count("WITH c AS (SELECT conversation_id FROM trace_sessions) SELECT count(*) FROM spans s JOIN c ON s.session_id = c.conversation_id"),
+        3
+    );
+    assert_eq!(
+        query_count("SELECT count(*) FROM spans s JOIN trace_sessions c ON s.session_id = c.conversation_id"),
+        3
+    );
+    // Direct, subquery, and CTE JOIN between `end_users` and `trace_sessions` when BOTH names
+    // are in `--broadcast-dimension-tables`: must merge all 3 servers, not cut to 1 shard.
+    assert_eq!(
+        query_count("SELECT count(*) FROM end_users u JOIN trace_sessions s ON u.user_id = s.user_id"),
+        3
+    );
+    assert_eq!(
+        query_count("SELECT count(*) FROM (SELECT user_id FROM end_users) u JOIN (SELECT user_id FROM trace_sessions) s ON u.user_id = s.user_id"),
+        3
+    );
+    assert_eq!(
+        query_count("WITH u AS (SELECT user_id FROM end_users), s AS (SELECT user_id FROM trace_sessions) SELECT count(*) FROM u JOIN s ON u.user_id = s.user_id"),
+        3
+    );
+
+    // Part B: With custom tables named `end_users` and `trace_sessions` replicated as broadcast
+    // dimension tables holding 2 of the 3 users/sessions -> all 3 query forms return 2.
+    for ddl in [
+        "CREATE TABLE end_users (user_id String) ENGINE = MergeTree ORDER BY user_id",
+        "CREATE TABLE trace_sessions (conversation_id String) ENGINE = MergeTree ORDER BY conversation_id",
+    ] {
+        let (st, resp) = http_request(&coord, "POST", "/api/v1/query", &format!(r#"{{"query":"{ddl}"}}"#));
+        assert_eq!(st, 200, "{ddl}: {resp}");
+    }
+    for shard_addr in [&a0, &a1, &a2] {
+        for ins in [
+            "INSERT INTO end_users (user_id) VALUES ('user_0'), ('user_1')",
+            "INSERT INTO trace_sessions (conversation_id) VALUES ('sess_0'), ('sess_1')",
+        ] {
+            let (st, resp) = http_request(shard_addr, "POST", "/api/v1/query", &format!(r#"{{"query":"{ins}"}}"#));
+            assert_eq!(st, 200, "{ins} on {shard_addr}: {resp}");
+        }
+    }
+    assert_eq!(
+        query_count("SELECT count(*) FROM spans s JOIN (SELECT user_id FROM end_users) u ON s.user_id = u.user_id"),
+        2
+    );
+    assert_eq!(
+        query_count("WITH u AS (SELECT user_id FROM end_users) SELECT count(*) FROM spans s JOIN u ON s.user_id = u.user_id"),
+        2
+    );
+    assert_eq!(
+        query_count("SELECT count(*) FROM spans s JOIN end_users u ON s.user_id = u.user_id"),
+        2
+    );
+    assert_eq!(
+        query_count("SELECT count(*) FROM spans s JOIN (SELECT conversation_id FROM trace_sessions) c ON s.session_id = c.conversation_id"),
+        2
+    );
+    assert_eq!(
+        query_count("WITH c AS (SELECT conversation_id FROM trace_sessions) SELECT count(*) FROM spans s JOIN c ON s.session_id = c.conversation_id"),
+        2
+    );
+    assert_eq!(
+        query_count("SELECT count(*) FROM spans s JOIN trace_sessions c ON s.session_id = c.conversation_id"),
+        2
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

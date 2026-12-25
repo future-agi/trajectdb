@@ -697,9 +697,18 @@ fn resolve_gb_expr<'a>(
     gb_raw: &'a Expr,
     projections: &'a [SelectItem],
 ) -> &'a Expr {
-    if let Expr::Literal(Literal::Int(ord)) = gb_raw
-        && *ord >= 1
-        && let Some(SelectItem::Expr { expr, .. }) = projections.get((*ord - 1) as usize)
+    let ord_idx = match gb_raw {
+        Expr::Ordinal(ord) if *ord >= 1 => Some(*ord - 1),
+        Expr::Literal(Literal::Int(ord))
+            if *ord >= 1
+                && crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active() =>
+        {
+            usize::try_from(*ord - 1).ok()
+        }
+        _ => None,
+    };
+    if let Some(idx) = ord_idx
+        && let Some(SelectItem::Expr { expr, .. }) = projections.get(idx)
     {
         return expr;
     }
@@ -889,11 +898,20 @@ pub fn try_transparent_mv_rewrite(
             if nulls_first.is_some() {
                 continue 'cand;
             }
-            if let Some(Expr::Literal(Literal::Int(ord))) = expr
-                && *ord >= 1
-                && ((*ord - 1) as usize) < proj_plans.len()
+            let ord_idx = match expr {
+                Some(Expr::Ordinal(ord)) if *ord >= 1 => Some(*ord - 1),
+                Some(Expr::Literal(Literal::Int(ord)))
+                    if *ord >= 1
+                        && crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active() =>
+                {
+                    usize::try_from(*ord - 1).ok()
+                }
+                _ => None,
+            };
+            if let Some(idx) = ord_idx
+                && idx < proj_plans.len()
             {
-                order_cols.push(((*ord - 1) as usize, *desc));
+                order_cols.push((idx, *desc));
                 continue;
             }
             if let Some(pos) = proj_plans

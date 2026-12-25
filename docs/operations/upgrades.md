@@ -92,6 +92,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`: blocking extra-column pushdown for `SELECT` projection aliases.
 - `LEVEL_SPAN_PATH_TOP_N`: dotted-path span top-N ordering.
 - `LEVEL_SPAN_POLICY_BEFORE_PREFILTER`: evaluating span row policies before caller `WHERE` pre-filter conjuncts (direct reads adopt row-policy-first pre-filtering immediately on upgrade, whereas until a shard adopts apply level 3, a role permitted to write a table can still observe column values from non-matching `spans` rows in expression error messages produced by a replicated `DELETE` or `UPDATE` containing a subquery over `spans`).
+- `LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`: treating only written SQL ordinals (`Expr::Ordinal`) as 1-based projection positions in `ORDER BY`/`GROUP BY` and clearing derived-table `ORDER BY` column names when substituted with expressions.
 - `LEVEL_STRICT_ENUM_VALUES`: leader and coordinator pre-check validation of literal `Enum8`/`Enum16` column values.
 - `LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG`: refusing non-UTC timezone arguments on temporal SQL functions and enabling extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`.
 - `LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT`: 1-based integer `TUPLEELEMENT(Object, Int)` `_N` lookup.

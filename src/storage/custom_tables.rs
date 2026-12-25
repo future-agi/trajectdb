@@ -18427,6 +18427,28 @@ impl CustomTableStore {
         self.with_sql_schema(table, |schema| schema.map(|s| s.name.clone()))
     }
 
+    /// O(1) metadata-only check for whether a custom table exists in `database` without reading rows.
+    pub(crate) fn table_exists_in_database(&self, table: &str, database: &str) -> Result<bool> {
+        self.with_sql_schema(table, |schema| {
+            schema.is_some_and(|s| s.matches_database(Some(database)))
+        })
+    }
+
+    /// O(1) metadata-only ownership lookup for a custom table in `database` without reading rows.
+    /// Returns `Ok(Some((owner_role, tenant_scope)))` when the table exists in `database`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn table_owner_in_database(
+        &self,
+        table: &str,
+        database: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        self.with_sql_schema(table, |schema| {
+            schema
+                .filter(|s| s.matches_database(Some(database)))
+                .map(|s| (s.owner_role.clone(), s.tenant_scope.clone()))
+        })
+    }
+
     /// Legacy tables and built-ins have no catalog database and live in `default`.
     /// Never fall through to one of them on a custom-table namespace mismatch.
     pub(crate) fn check_table_database(&self, table: &str, database: &str) -> Result<()> {

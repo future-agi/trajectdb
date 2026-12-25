@@ -61,6 +61,7 @@
 //! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
 //! - [`LEVEL_SPAN_PATH_TOP_N`]: dotted-path span top-N ordering.
 //! - [`LEVEL_SPAN_POLICY_BEFORE_PREFILTER`]: evaluating span row policies before caller `WHERE` pre-filter conjuncts.
+//! - [`LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`]: treating only written SQL ordinals (`Expr::Ordinal`) as 1-based projection positions in `ORDER BY`/`GROUP BY` and clearing derived-table `ORDER BY` column names when substituted with expressions.
 //! - [`LEVEL_STRICT_ENUM_VALUES`]: leader and coordinator pre-check validation of `Enum8`/`Enum16` values.
 //! - [`LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG`]: rejecting non-UTC timezone arguments on temporal functions and accepting extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`.
 //! - [`LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT`]: 1-based integer `TUPLEELEMENT(Object, Int)` resolution via `_N` struct field names.
@@ -750,6 +751,14 @@ pub const LEVEL_STRICT_ENUM_VALUES: u32 = 3;
 /// `v1.13.2` columnar block views.
 pub const LEVEL_DECIMAL_STRING_ROW_FALLBACK: u32 = 3;
 
+/// First level at which Multi-Raft apply treats only written SQL ordinals (`Expr::Ordinal`) as
+/// 1-based projection positions in `ORDER BY`/`GROUP BY` and clears derived-table `ORDER BY`
+/// column names when substituted with expressions (matching direct queries and standalone
+/// migrations). Below it (levels 1 and 2, matching `v1.13.2`), replicated apply treats positive
+/// integer literals as 1-based positions and leaves derived-table `ORDER BY` column names
+/// untouched so rolling upgrades never diverge.
+pub const LEVEL_SQL_ORDINAL_AND_ALIAS_RULES: u32 = 3;
+
 /// First level at which Multi-Raft apply uses unified numeric Iceberg metadata selection across
 /// `vN` and `NNNNN-<uuid>` filenames (including compressed suffixes), probes `vN.gz.metadata.json`
 /// version hints, gunzip-decompresses `.gz.metadata.json` metadata files, refuses unsupported
@@ -1026,6 +1035,7 @@ std::thread_local! {
     static WORKER_LEGACY_MERGE_COMBINATOR_CHECK: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_PRE_PROJECTION_LIMIT: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -1136,6 +1146,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_merge_combinator_check: bool,
     legacy_pre_projection_limit: bool,
     legacy_iceberg_monotonic_timestamps: bool,
+    legacy_sql_ordinal_and_alias_rules: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -1184,6 +1195,7 @@ impl ApplyContextSnapshot {
             || self.legacy_merge_combinator_check
             || self.legacy_pre_projection_limit
             || self.legacy_iceberg_monotonic_timestamps
+            || self.legacy_sql_ordinal_and_alias_rules
     }
 }
 
@@ -1589,6 +1601,15 @@ pub(crate) fn legacy_otlp_openllmetry_cache_aliases_active() -> bool {
 pub(crate) fn legacy_optional_sensor_frame_pose_hz_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ)
         || WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ.with(Cell::get)
+
+/// Returns `true` when SQL `ORDER BY` / `GROUP BY` ordinal and derived-table alias rewriting must
+/// preserve `v1.13.2` (level 1/2) behavior inside a Multi-Raft apply entry below
+/// [`LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`] or on a scoped worker executing on its behalf. Direct
+/// statements, standalone migrations, and Multi-Raft apply at or above level 3 return `false`.
+#[inline]
+pub(crate) fn legacy_sql_ordinal_and_alias_rules_active() -> bool {
+    !apply_semantics_at_least_forwarded(LEVEL_SQL_ORDINAL_AND_ALIAS_RULES)
+        || WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES.with(Cell::get)
 }
 
 /// Run `f` with this thread's [`legacy_relational_type_coercion_active`] worker flag set to
@@ -1675,6 +1696,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_merge_combinator_check: legacy_merge_combinator_check_active(),
         legacy_pre_projection_limit: legacy_pre_projection_limit_active(),
         legacy_iceberg_monotonic_timestamps: legacy_iceberg_monotonic_timestamps_active(),
+        legacy_sql_ordinal_and_alias_rules: legacy_sql_ordinal_and_alias_rules_active(),
     }
 }
 
@@ -1725,6 +1747,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_merge_combinator: bool,
         prev_pre_proj_limit: bool,
         prev_iceberg_ts: bool,
+        prev_sql_ordinal_alias: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1785,6 +1808,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_MERGE_COMBINATOR_CHECK.with(|c| c.set(self.prev_merge_combinator));
             WORKER_LEGACY_PRE_PROJECTION_LIMIT.with(|c| c.set(self.prev_pre_proj_limit));
             WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS.with(|c| c.set(self.prev_iceberg_ts));
+            WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES
+                .with(|c| c.set(self.prev_sql_ordinal_alias));
         }
     }
     let _restore = Restore {
@@ -1871,6 +1896,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_pre_projection_limit)),
         prev_iceberg_ts: WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS
             .with(|c| c.replace(ctx.legacy_iceberg_monotonic_timestamps)),
+        prev_sql_ordinal_alias: WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES
+            .with(|c| c.replace(ctx.legacy_sql_ordinal_and_alias_rules)),
     };
     f()
 }
@@ -3106,6 +3133,79 @@ mod tests {
             helper_checked_l1.load(Ordering::SeqCst),
             "regression test must execute on a ScopedWorkerPool helper thread at level 1"
         );
+    }
+
+    #[test]
+    fn worker_pool_forwards_legacy_sql_ordinal_and_alias_rules_at_level_1_2_and_clears_at_level_3() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert_eq!(LEVEL_SQL_ORDINAL_AND_ALIAS_RULES, 3);
+        // Direct statements and standalone migrations (`ReplicatedApplyGuard` without a Raft
+        // `ApplyLevelScope`) run at level 3 (not legacy).
+        assert!(!legacy_sql_ordinal_and_alias_rules_active());
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(1);
+            assert!(
+                !legacy_sql_ordinal_and_alias_rules_active(),
+                "standalone ReplicatedApplyGuard (migrations) must run at level 3"
+            );
+            let _l1 = ApplyLevelScope::enter(1);
+            assert!(
+                legacy_sql_ordinal_and_alias_rules_active(),
+                "ReplicatedApplyGuard + ApplyLevelScope(1) must activate legacy rules"
+            );
+        }
+
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+
+        for level in [1u32, 2u32] {
+            let helper_checked = AtomicBool::new(false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 40 + u64::from(level), || {
+                let _level = ApplyLevelScope::enter(level);
+                assert!(legacy_sql_ordinal_and_alias_rules_active());
+                let worker_ctx = capture_worker_apply_context();
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    assert!(legacy_sql_ordinal_and_alias_rules_active());
+                    if std::thread::current().id() != caller_tid {
+                        helper_checked.store(true, Ordering::SeqCst);
+                    }
+                });
+                let worker_saw = std::thread::spawn(move || {
+                    with_worker_apply_context(worker_ctx, legacy_sql_ordinal_and_alias_rules_active)
+                })
+                .join()
+                .unwrap();
+                assert!(worker_saw);
+            });
+            assert!(helper_checked.load(Ordering::SeqCst));
+        }
+
+        let helper_checked_l3 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 43, || {
+            let _level = ApplyLevelScope::enter(LEVEL_SQL_ORDINAL_AND_ALIAS_RULES);
+            assert!(!legacy_sql_ordinal_and_alias_rules_active());
+            let worker_ctx = capture_worker_apply_context();
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_sql_ordinal_and_alias_rules_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+            let worker_saw_l3 = std::thread::spawn(move || {
+                with_worker_apply_context(worker_ctx, legacy_sql_ordinal_and_alias_rules_active)
+            })
+            .join()
+            .unwrap();
+            assert!(!worker_saw_l3);
+        });
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
+        assert!(!legacy_sql_ordinal_and_alias_rules_active());
     }
 
     #[test]
