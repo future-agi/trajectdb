@@ -1014,8 +1014,9 @@ fn every_documented_route_is_served_or_refused_with_a_reason() {
         checked += 1;
     }
     // dremel/query, resolve-tables, export, export_scores (lossless rebalance score export),
-    // import, prune_traces, route_fence (rebalance routing fence) and shuffle.
-    assert_eq!(internal, 8, "the eight documented internal routes must be exercised");
+    // import, prune_traces, rebalance_inventory (pre-cutover parity check), route_fence
+    // (rebalance routing fence) and shuffle.
+    assert_eq!(internal, 9, "the nine documented internal routes must be exercised");
     assert_eq!(
         checked + streaming.len(),
         routes.len(),

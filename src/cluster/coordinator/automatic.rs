@@ -261,6 +261,35 @@ impl AutomaticSplit {
         Ok(())
     }
 
+    fn check_spare_inventory(&self) -> Result<()> {
+        let active_ring = self.controller.active_ring();
+        let sources: Vec<(u32, Vec<String>)> = active_ring
+            .all_shards()
+            .into_iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect();
+        let ctx = super::rebalance_gate::RebalanceCheckContext {
+            new_shard_id: self.target_id,
+            is_multi_raft: false,
+        };
+        let target_eps = vec![self.target.clone()];
+        super::rebalance_gate::fetch_and_check_rebalance_inventory(
+            |eps, method, path, body| {
+                self.controller
+                    .transport()
+                    .request_any_endpoint(eps, method, path, body, true, method == "GET")
+            },
+            &sources,
+            &target_eps,
+            &ctx,
+        )
+        .map_err(|err| match err.status {
+            401 | 403 => DbError::PermissionDenied(err.detail),
+            409 => DbError::Conflict(err.detail),
+            _ => DbError::Http(err.detail),
+        })
+    }
+
     /// Body of [`Self::run`] while every coordinator operation is fenced.
     fn split_fenced(&self, manual: bool) -> Result<Option<MigrationReport>> {
         if self.controller.in_flight_record().is_some() {
@@ -268,6 +297,7 @@ impl AutomaticSplit {
         }
         let samples = self.samples()?;
         self.require_empty_spare()?;
+        self.check_spare_inventory()?;
         let endpoints = vec![self.target.clone()];
         if manual {
             self.controller
@@ -317,6 +347,7 @@ impl AutomaticSplit {
                 return Ok(None);
             }
             self.require_empty_spare()?;
+            self.check_spare_inventory()?;
         }
         self.run(state, false)
     }
@@ -333,6 +364,14 @@ impl AutomaticSplit {
                 409,
                 "automatic split mode accepts only the configured spare shard with prune_source enabled",
             );
+        }
+        if !self.complete() && self.controller.in_flight_record().is_none() {
+            if let Err(e) = self.require_empty_spare() {
+                return HttpResponse::error_json(e.http_status(), &e.to_string());
+            }
+            if let Err(e) = self.check_spare_inventory() {
+                return HttpResponse::error_json(e.http_status(), &e.to_string());
+            }
         }
         match self.run(state, true) {
             Ok(Some(report)) => {
@@ -366,25 +405,93 @@ impl AutomaticSplit {
         let handle = thread::Builder::new()
             .name("trajectdb-auto-split".into())
             .spawn(move || {
+                let mut consecutive_failures: u32 = 0;
+                let mut next_new_split_at: Option<Instant> = None;
                 while !shutdown.load(Ordering::Acquire)
                     && !state.draining.load(Ordering::Acquire)
                     && !split.complete()
                 {
+                    // Never sleep longer than `interval`: check the new-split backoff timestamp
+                    // only when nothing is in flight so a manually triggered in-flight split is
+                    // resumed immediately on the next plain probe interval.
+                    let in_flight = split.controller.in_flight_record().is_some();
+                    if !in_flight
+                        && let Some(until) = next_new_split_at
+                        && Instant::now() < until
+                    {
+                        thread::park_timeout(interval);
+                        continue;
+                    }
                     let outcome =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| split.tick(&state)));
                     match outcome {
-                        Ok(Ok(Some(report))) => eprintln!(
-                            "[trajectdb-coord] automatic split {} {}",
-                            report.migration_id,
-                            report.phase.as_str()
-                        ),
-                        Ok(Ok(None)) => {}
-                        Ok(Err(e)) => eprintln!("[trajectdb-coord] automatic split: {e}"),
-                        Err(_) => eprintln!("[trajectdb-coord] automatic split worker panicked"),
+                        Ok(Ok(Some(report))) => {
+                            if matches!(report.phase, RebalancePhase::Aborted(_)) {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                            } else {
+                                consecutive_failures = 0;
+                            }
+                            eprintln!(
+                                "[trajectdb-coord] automatic split {} {}",
+                                report.migration_id,
+                                report.phase.as_str()
+                            );
+                        }
+                        Ok(Ok(None)) => {
+                            consecutive_failures = 0;
+                        }
+                        Ok(Err(e)) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            eprintln!("[trajectdb-coord] automatic split: {e}");
+                        }
+                        Err(_) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            eprintln!("[trajectdb-coord] automatic split worker panicked");
+                        }
+                    }
+                    if split.controller.in_flight_record().is_some() {
+                        consecutive_failures = 0;
+                        next_new_split_at = None;
+                    } else if consecutive_failures > 0 {
+                        next_new_split_at =
+                            Some(Instant::now() + automatic_split_backoff(interval, consecutive_failures));
+                    } else {
+                        next_new_split_at = None;
                     }
                     thread::park_timeout(interval);
                 }
             })?;
         Ok(Some(handle))
+    }
+}
+
+/// Cap exponential retry backoff after a refusal or failure at 5 minutes so the automatic split
+/// worker does not hammer shards every probe interval while waiting for operator intervention.
+const AUTOMATIC_SPLIT_MAX_BACKOFF: Duration = Duration::from_secs(300);
+
+fn automatic_split_backoff(base: Duration, consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 {
+        return base;
+    }
+    let factor = 1u32
+        .checked_shl(consecutive_failures.min(10))
+        .unwrap_or(u32::MAX);
+    base.saturating_mul(factor)
+        .min(AUTOMATIC_SPLIT_MAX_BACKOFF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_split_backoff_grows_and_caps_at_five_minutes() {
+        let base = Duration::from_secs(2);
+        assert_eq!(automatic_split_backoff(base, 0), Duration::from_secs(2));
+        assert_eq!(automatic_split_backoff(base, 1), Duration::from_secs(4));
+        assert_eq!(automatic_split_backoff(base, 2), Duration::from_secs(8));
+        assert_eq!(automatic_split_backoff(base, 4), Duration::from_secs(32));
+        assert_eq!(automatic_split_backoff(base, 8), Duration::from_secs(300));
+        assert_eq!(automatic_split_backoff(base, 50), Duration::from_secs(300));
     }
 }

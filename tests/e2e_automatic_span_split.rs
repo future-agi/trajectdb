@@ -347,3 +347,319 @@ fn test_shipped_binary_split_recovers_after_coordinator_kill() {
         out.status.code()
     );
 }
+
+#[test]
+fn test_tra27_automatic_split_refuses_missing_policy_on_spare() {
+    use std::collections::HashSet;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let tmp = temp_dir("missing_policy");
+    let dbs: Vec<TrajectDb> = (0..4)
+        .map(|i| {
+            TrajectDb::open(DbConfig::new(tmp.0.join(format!("shard_{i}")))).expect("open shard")
+        })
+        .collect();
+    // Create the reader role WITHOUT an API key so shards stay unauthenticated and the
+    // automatic-split coordinator reaches /api/v1/internal/shard/rebalance_inventory (HTTP 200)
+    // instead of failing on HTTP 401. Create policy `p` only on the three source shards first.
+    for db in &dbs {
+        db.create_role_cli_managed_or_replace(RoleDef {
+            role_name: "acme_reader".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .expect("create role");
+    }
+    let policy = RlsPolicy {
+        policy_name: "p".into(),
+        table_name: "spans".into(),
+        role_name: "acme_reader".into(),
+        filter_column: "project_id".into(),
+        filter_value: "acme".into(),
+        created_ns: 2,
+    };
+    for db in &dbs[..3] {
+        db.create_policy(policy.clone())
+            .expect("create policy on source");
+    }
+
+    let ids: Vec<u64> = (0..SPANS).collect();
+    for chunk in ids.chunks(100) {
+        dbs[0]
+            .ingest_spans(chunk.iter().map(|&i| span(i)).collect())
+            .expect("seed spans");
+    }
+    let servers: Vec<_> = dbs
+        .iter()
+        .map(|db| spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn shard"))
+        .collect();
+    let endpoints: Vec<String> = servers.iter().map(|s| format!("http://{}", s.addr)).collect();
+    let seed = parse_shard_spec(&format!(
+        "0={},1={},2={}",
+        endpoints[0], endpoints[1], endpoints[2]
+    ))
+    .expect("seed ring");
+    let spare = endpoints[3].clone();
+    let state = tmp.0.join("coord_state");
+
+    let (cfg, ring) = configured(&state, &seed, &spare, Some(SPANS / 2));
+    let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
+
+    // Let initial automatic-split ticks run; missing policy `p` on spare must block the split.
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        topology_shards(&coord.addr),
+        3,
+        "automatic split must not cut over while the spare is missing policy `p`"
+    );
+    assert_eq!(
+        shard_count(&dbs[3]),
+        0,
+        "spare shard must remain empty when inventory parity fails"
+    );
+
+    // Now provision the matching policy on the spare and verify the automatic split runs to completion.
+    dbs[3]
+        .create_policy(policy)
+        .expect("create policy on spare");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && topology_shards(&coord.addr) < 4 {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        topology_shards(&coord.addr),
+        4,
+        "automatic split must complete once the spare has matching policy `p`"
+    );
+    let moved = shard_count(&dbs[3]);
+    assert!(moved > 0, "spare shard must receive moved spans after split");
+    let total: u64 = dbs.iter().map(shard_count).sum();
+    assert_eq!(total, SPANS, "total spans across all 4 shards must stay conserved");
+
+    coord.stop();
+    for server in servers {
+        server.stop();
+    }
+}
+
+#[test]
+fn test_tra27_automatic_split_in_flight_prune_retry_ignores_prior_backoff() {
+    use std::collections::HashSet;
+    use std::io::BufRead;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let tmp = temp_dir("in_flight_no_backoff");
+    let dbs: Vec<TrajectDb> = (0..4)
+        .map(|i| {
+            TrajectDb::open(DbConfig::new(tmp.0.join(format!("shard_{i}")))).expect("open shard")
+        })
+        .collect();
+    for db in &dbs {
+        db.create_role_cli_managed_or_replace(RoleDef {
+            role_name: "acme_reader".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .expect("create role");
+    }
+    let policy = RlsPolicy {
+        policy_name: "p".into(),
+        table_name: "spans".into(),
+        role_name: "acme_reader".into(),
+        filter_column: "project_id".into(),
+        filter_value: "acme".into(),
+        created_ns: 2,
+    };
+    for db in &dbs[..3] {
+        db.create_policy(policy.clone())
+            .expect("create policy on source");
+    }
+    let ids: Vec<u64> = (0..SPANS).collect();
+    for chunk in ids.chunks(100) {
+        dbs[0]
+            .ingest_spans(chunk.iter().map(|&i| span(i)).collect())
+            .expect("seed spans");
+    }
+    let servers: Vec<_> = dbs
+        .iter()
+        .map(|db| spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn shard"))
+        .collect();
+
+    // Front shard 0 with a minimal HTTP proxy that fails the FIRST prune_traces request with 500
+    // and forwards every other request verbatim.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+    let proxy_addr = listener.local_addr().expect("proxy addr").to_string();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let backend0 = servers[0].addr.to_string();
+    let prune_injected = Arc::new(AtomicUsize::new(0));
+    let stop_proxy = Arc::new(AtomicBool::new(false));
+    let pi_bg = Arc::clone(&prune_injected);
+    let stop_bg = Arc::clone(&stop_proxy);
+    let proxy_thread = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            let Ok((mut client, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let backend = backend0.clone();
+            let pi = Arc::clone(&pi_bg);
+            thread::spawn(move || {
+                let _ = client.set_nonblocking(false);
+                let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut reader = std::io::BufReader::new(match client.try_clone() {
+                    Ok(c) => c,
+                    Err(_) => return,
+                });
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut headers = Vec::new();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                    headers.push(line);
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 && std::io::Read::read_exact(&mut reader, &mut body).is_err() {
+                    return;
+                }
+                let is_prune = req_line.contains("/api/v1/internal/shard/prune_traces");
+                if is_prune && pi.fetch_add(1, Ordering::AcqRel) < 3 {
+                    let err_b = br#"{"error":"injected one-shot prune failure"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        err_b.len()
+                    );
+                    let _ = client.write_all(resp.as_bytes());
+                    let _ = client.write_all(err_b);
+                    return;
+                }
+                let Ok(mut up) = TcpStream::connect(&backend) else {
+                    return;
+                };
+                let _ = up.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = up.write_all(req_line.as_bytes());
+                for h in &headers {
+                    if h.to_ascii_lowercase().starts_with("connection:") {
+                        continue;
+                    }
+                    let _ = up.write_all(h.as_bytes());
+                }
+                let _ = up.write_all(b"Connection: close\r\n\r\n");
+                if !body.is_empty() {
+                    let _ = up.write_all(&body);
+                }
+                let mut resp = Vec::new();
+                let _ = up.read_to_end(&mut resp);
+                let _ = client.write_all(&resp);
+            });
+        }
+    });
+
+    let endpoints: Vec<String> = vec![
+        format!("http://{proxy_addr}"),
+        format!("http://{}", servers[1].addr),
+        format!("http://{}", servers[2].addr),
+        format!("http://{}", servers[3].addr),
+    ];
+    let seed = parse_shard_spec(&format!(
+        "0={},1={},2={}",
+        endpoints[0], endpoints[1], endpoints[2]
+    ))
+    .expect("seed ring");
+    let spare = endpoints[3].clone();
+    let state = tmp.0.join("coord_state");
+
+    // Use a 150ms base interval; after 3 refusals backoff is 1.2s (would be 2.4s+ if applied
+    // to an in-flight prune failure!).
+    let mut cfg = CoordinatorConfig::new("127.0.0.1:0").with_state_dir(&state);
+    cfg.health_probe_interval_ms = 150;
+    let (cfg, ring) = cfg
+        .configure_automatic_split(seed, Some(&spare), Some(SPANS / 2), None)
+        .expect("configure split");
+    let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
+
+    // Wait long enough for several consecutive refusals to push new-split backoff well beyond
+    // 1.5s (at 150ms base interval, 4 refusals => 2.4s backoff).
+    thread::sleep(Duration::from_millis(1800));
+    assert_eq!(topology_shards(&coord.addr), 3);
+
+    // Confirm manual POST before repairing the spare refuses with 409 without pausing traffic.
+    let manual_body = format!(r#"{{"shard_id":3,"endpoints":["{spare}"],"prune_source":true}}"#);
+    let (pre_st, pre_body) = http(&coord.addr, "POST", "/api/v1/cluster/rebalance", &manual_body);
+    assert_eq!(
+        pre_st, 409,
+        "manual POST before spare parity must refuse with 409, got {pre_st}: {pre_body}"
+    );
+    assert_eq!(
+        coordinator_count(&coord.addr),
+        Some(SPANS),
+        "failed manual preflight must not leave traffic paused"
+    );
+
+    // Repair the spare and start the split manually via POST while the background worker's
+    // new-split backoff is still active. Shard 0 fails prune 3 times, exhausting the manual call's
+    // internal retries and leaving the split IN FLIGHT with traffic paused.
+    dbs[3]
+        .create_policy(policy)
+        .expect("create policy on spare");
+    let (m_st, m_body) = http(&coord.addr, "POST", "/api/v1/cluster/rebalance", &manual_body);
+    assert_ne!(
+        m_st, 200,
+        "manual split with 3 injected prune failures should return error while leaving split in flight: {m_body}"
+    );
+    assert!(
+        prune_injected.load(Ordering::Acquire) >= 3,
+        "expected prune on shard 0 to fail 3 times, got {}",
+        prune_injected.load(Ordering::Acquire)
+    );
+
+    // Because the worker never sleeps longer than `interval` (150ms) and ignores new-split backoff
+    // whenever `in_flight_record().is_some()`, traffic must resume within a few plain intervals!
+    let after_prune_fail = Instant::now();
+    let resume_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < resume_deadline {
+        if coordinator_count(&coord.addr) == Some(SPANS) && topology_shards(&coord.addr) == 4 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    let recovery = after_prune_fail.elapsed();
+    assert_eq!(
+        coordinator_count(&coord.addr),
+        Some(SPANS),
+        "traffic must resume after 3-shot prune failure"
+    );
+    assert_eq!(topology_shards(&coord.addr), 4);
+    assert!(
+        recovery < Duration::from_millis(1200),
+        "in-flight prune retry took {recovery:?}; prior refusal backoff must not stall a manually started split"
+    );
+
+    stop_proxy.store(true, Ordering::Release);
+    coord.stop();
+    let _ = proxy_thread.join();
+    for server in servers {
+        server.stop();
+    }
+}

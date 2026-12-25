@@ -423,6 +423,13 @@ fn coordinator_failing_shard_500_maps_to_retryable_503_and_dual_write_only_retur
                 let head = String::from_utf8_lossy(&buf[..n]);
                 if head.starts_with("GET /health") {
                     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                } else if head.starts_with("GET /api/v1/internal/shard/rebalance_inventory") {
+                    let inv = r#"{"auth_required":false,"geo_enforced":false,"geo_policies":{},"oidc_configured":false,"oidc_fingerprint":null,"policies":{},"roles":{}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{inv}",
+                        inv.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
                 } else if head.contains("dedup_span_id=1") {
                     hits_s.fetch_add(1, Ordering::Relaxed);
                     let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":\"shadow target 500\"}");

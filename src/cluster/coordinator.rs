@@ -65,6 +65,7 @@ use crate::server::http::{
 };
 
 mod automatic;
+mod rebalance_gate;
 use automatic::AutomaticSplit;
 
 type ReadRingExclusionsGuard<'a> = (
@@ -2103,6 +2104,19 @@ impl CoordinatorState {
             .read()
             .ok()
             .is_some_and(|g| g.as_ref().is_some_and(|m| m.phase.is_in_flight()))
+    }
+
+    fn has_pre_cutover_migration_in_flight(&self) -> bool {
+        self.active_migration.read().ok().is_some_and(|g| {
+            g.as_ref().is_some_and(|m| {
+                matches!(
+                    m.phase,
+                    RebalancePhase::Preparing
+                        | RebalancePhase::Backfilling
+                        | RebalancePhase::Verifying
+                )
+            })
+        })
     }
 
     fn check_coord_admin_auth(&self, req: &HttpRequest) -> bool {
@@ -8065,6 +8079,20 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                      span table: it would run the full LWW reconcile on every replica at once. \
                      Issue it directly on each node, one node at a time",
                 );
+            }
+            let (_write_guard, _ring, dual_write_target) = match state.enter_write_snapshot() {
+                Ok(s) => s,
+                Err(e) => return HttpResponse::error_json(500, &e),
+            };
+            if dual_write_target.is_some() || state.has_pre_cutover_migration_in_flight() {
+                let err = DbError::unavailable(
+                    "rebalance_in_progress",
+                    5_000,
+                    false,
+                    "a shard rebalance is in progress; retry /api/v1/admin/migrations/record after cutover completes",
+                );
+                return HttpResponse::json(503, err.to_json().to_canonical_string())
+                    .with_header("Retry-After", "5");
             }
             let _cg = state.enter_cache_invalidation_guard();
             broadcast_admin_all_replicas(state, &full_target_path(req), &req.body, &fwd_hdrs)
@@ -43852,6 +43880,32 @@ fn handle_cluster_rebalance(
             );
         }
     }
+    // Pre-Preparing access inventory check: verify auth mode, OIDC settings, roles, RLS policies,
+    // and geo-residency policies across all source shards and every target endpoint before entering
+    // Preparing or registering target shard state.
+    {
+        let preflight_sources: Vec<(u32, Vec<String>)> = {
+            let Ok(ring) = state.ring.read() else {
+                return HttpResponse::error_json(500, "coordinator ring lock poisoned");
+            };
+            ring.all_shards()
+                .into_iter()
+                .map(|s| (s.shard_id, s.endpoints.clone()))
+                .collect()
+        };
+        if let Err(err) = rebalance_gate::check_rebalance_inventory_for_cluster(
+            state,
+            &preflight_sources,
+            &norm_eps,
+            new_shard_id,
+            &internal_hdrs,
+            rebalance_gate::InventoryRetryPolicy::none(),
+        ) {
+            eprintln!("[trajectdb-coord] rebalance preflight refused: {}", err.detail);
+            return HttpResponse::error_json(err.status, &err.detail);
+        }
+    }
+
     let mr_reps_for_persist = parsed_mr_replicas.clone();
     if let (Some(router), Some(mr_reps)) = (state.multi_raft_router.as_ref(), parsed_mr_replicas) {
         router.register_shard(new_shard_id, mr_reps);
@@ -43936,22 +43990,29 @@ fn handle_cluster_rebalance(
     // Pre-cutover abort helper ONLY (NEVER called after cutover!).
     // Clears dual-write, marks `Aborted`, and purges partial copies written to `new_shard_id`
     // so neither duplicated nor deleted rows remain on the unused target shard.
-    let abort_migration = |reason: String, status_code: u16| -> HttpResponse {
-        clear_raft_dual_write_metadata(state, new_shard_id);
-        if let Ok(mut ep_w) = state.route_epoch.write() {
-            if let Ok(mut guard) = state.active_migration.write()
-                && let Some(ref mut mig) = *guard
-            {
-                mig.dual_write_active = false;
-                mig.phase = RebalancePhase::Aborted(reason.clone());
-                mig.completed_ns = Some(now_unix_nanos());
-                let _ = state.persist_migration_snapshot(Some(mig));
-                state.splits_aborted.fetch_add(1, Ordering::Relaxed);
+    let abort_migration_with_status =
+        |status_reason: String, admin_reason: String, status_code: u16| -> HttpResponse {
+            if status_reason != admin_reason {
+                eprintln!("[trajectdb-coord] rebalance aborted: {admin_reason}");
             }
-            *ep_w += 1;
-        }
-        wipe_partial_target_shard(state, new_shard_id, &norm_eps, &internal_hdrs);
-        HttpResponse::error_json(status_code, &reason)
+            clear_raft_dual_write_metadata(state, new_shard_id);
+            if let Ok(mut ep_w) = state.route_epoch.write() {
+                if let Ok(mut guard) = state.active_migration.write()
+                    && let Some(ref mut mig) = *guard
+                {
+                    mig.dual_write_active = false;
+                    mig.phase = RebalancePhase::Aborted(status_reason);
+                    mig.completed_ns = Some(now_unix_nanos());
+                    let _ = state.persist_migration_snapshot(Some(mig));
+                    state.splits_aborted.fetch_add(1, Ordering::Relaxed);
+                }
+                *ep_w += 1;
+            }
+            wipe_partial_target_shard(state, new_shard_id, &norm_eps, &internal_hdrs);
+            HttpResponse::error_json(status_code, &admin_reason)
+        };
+    let abort_migration = |reason: String, status_code: u16| -> HttpResponse {
+        abort_migration_with_status(reason.clone(), reason, status_code)
     };
 
     // persist the new shard's Multi-Raft replicas now, after this request owns the
@@ -44037,6 +44098,19 @@ fn handle_cluster_rebalance(
         );
     }
 
+    // Post-drain access inventory check: re-verify auth, OIDC, roles, and policies after
+    // pre-migration writers have drained and before backfill starts.
+    if let Err(err) = rebalance_gate::check_rebalance_inventory_for_cluster(
+        state,
+        &source_shards,
+        &norm_eps,
+        new_shard_id,
+        &internal_hdrs,
+        rebalance_gate::InventoryRetryPolicy::none(),
+    ) {
+        return abort_migration_with_status(err.neutral, err.detail, err.status);
+    }
+
     // Phase 2 (BACKFILLING): Stream all spans & eval scores whose trace_id routes to new_shard_id in target_ring
     if let Ok(mut guard) = state.active_migration.write()
         && let Some(ref mut mig) = *guard
@@ -44108,6 +44182,21 @@ fn handle_cluster_rebalance(
                 502,
             );
         }
+    }
+
+    // Post-flush access inventory check before cutover: retry parity differences briefly (3x) and
+    // retry connection-refused/5xx shards for ~30 seconds so a restarting shard or concurrent
+    // CREATE ROLE/POLICY broadcast does not discard a completed backfill; 401/403/404 still refuse
+    // immediately.
+    if let Err(err) = rebalance_gate::check_rebalance_inventory_for_cluster(
+        state,
+        &source_shards,
+        &norm_eps,
+        new_shard_id,
+        &internal_hdrs,
+        rebalance_gate::InventoryRetryPolicy::pre_cutover(),
+    ) {
+        return abort_migration_with_status(err.neutral, err.detail, err.status);
     }
 
     // Phase 4 (ATOMIC CUTOVER -> `RebalancePhase::Pruning` -> ROLL-FORWARD TO `Committed`):

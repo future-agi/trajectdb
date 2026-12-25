@@ -39155,6 +39155,242 @@ impl TrajectDb {
         db.eval_lsm.scores_for_trace(trace_id)
     }
 
+    /// Return a fingerprint inventory of access settings (authentication mode, OIDC settings
+    /// fingerprint, roles, row-level security policies, geo-residency policies, and whether
+    /// `--region-id` geo enforcement is active) for pre-cutover shard rebalance parity checks.
+    /// Timestamps and non-permission role flags are excluded so shards with equivalent effective
+    /// access rules produce identical fingerprints.
+    pub fn rebalance_inventory(&self) -> Result<JsonValue> {
+        use crate::crypto::blake3::Blake3Hasher;
+
+        /// Returns `Some("oidc_rls_<short>")` when `role` is an `OidcScoped` sign-in role whose
+        /// effective rights still match its exact initial sign-in provisioning.
+        fn unmodified_oidc_auto_policy_name(
+            role: &GrantedRole,
+            origin: crate::security::RoleOrigin,
+            policies_by_name: &HashMap<String, &RlsPolicy>,
+        ) -> Option<String> {
+            if origin != crate::security::RoleOrigin::OidcScoped {
+                return None;
+            }
+            if role.is_superuser
+                || role.can_admin
+                || role.allowed_tables.len() != 1
+                || !role.allowed_tables.contains("*")
+                || !role.write_tables.is_empty()
+                || !role.write_exceptions.is_empty()
+                || role.api_key_b3_bytes().is_some()
+            {
+                return None;
+            }
+            let rname = role.role_name.to_ascii_lowercase();
+            let rest = rname.strip_prefix("oidc_")?;
+            let (role_ident, short) = rest.rsplit_once('_')?;
+            if role_ident.is_empty()
+                || short.len() != 12
+                || !short.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            let expected_policy = format!("oidc_rls_{short}");
+            let pol = policies_by_name.get(&expected_policy)?;
+            if pol.table_name.trim() != "*" || !pol.role_name.eq_ignore_ascii_case(&rname) {
+                return None;
+            }
+            let col_norm = pol.filter_column.trim().to_ascii_lowercase();
+            let mut h = Blake3Hasher::new();
+            h.update(b"trajectdb-oidc-role-v1:");
+            h.update(role_ident.as_bytes());
+            h.update(b":");
+            h.update(if role.can_write { b"rw" } else { b"ro" });
+            h.update(b":");
+            h.update(col_norm.as_bytes());
+            h.update(b":");
+            h.update(pol.filter_value.as_bytes());
+            let recomputed = crate::codec::base64::hex_encode(&h.finalize());
+            recomputed.starts_with(short).then_some(expected_policy)
+        }
+
+        let auth_required = self.requires_auth();
+        let oidc_fingerprint = self.oidc.config_fingerprint();
+        let oidc_configured = oidc_fingerprint.is_some();
+        let geo_enforced = self.local_region.is_some();
+
+        // Phase 1: Snapshot roles and RLS policies under `inner.read()`.
+        let (roles_map, policies_map) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+            let roles_with_origin = db.all_roles_with_origin_effective()?;
+            let all_policies = db.all_policies_effective()?;
+            let policies_by_name: HashMap<String, &RlsPolicy> = all_policies
+                .iter()
+                .map(|p| (p.policy_name.to_ascii_lowercase(), p))
+                .collect();
+
+            let mut unmodified_oidc_policies: HashSet<String> = HashSet::new();
+            let mut roles_map: BTreeMap<String, JsonValue> = BTreeMap::new();
+            for (role, origin) in roles_with_origin {
+                let rname = role.role_name.to_ascii_lowercase();
+                if let Some(exact_pol) =
+                    unmodified_oidc_auto_policy_name(&role, origin, &policies_by_name)
+                {
+                    unmodified_oidc_policies.insert(exact_pol);
+                    continue;
+                }
+
+                // Per-part hashes let 409 diagnostics pinpoint which role part differs
+                // (flags, tables, writes, key). For superusers, compare only name, flags, and key.
+                let mut h_flags = Blake3Hasher::new();
+                h_flags.update(b"tdb-rebal-role-flags-v1\0");
+                h_flags.update(rname.as_bytes());
+                h_flags.update(b"\0");
+                h_flags.update(&[
+                    u8::from(role.is_superuser),
+                    u8::from(role.can_write),
+                    u8::from(role.can_admin),
+                ]);
+                let flags_fp = crate::codec::base64::hex_encode(&h_flags.finalize());
+
+                let (tables_fp, writes_fp) = if role.is_superuser {
+                    (String::new(), String::new())
+                } else {
+                    let mut h_tables = Blake3Hasher::new();
+                    h_tables.update(b"tdb-rebal-role-tables-v1\0");
+                    let mut allowed: Vec<String> = role
+                        .allowed_tables
+                        .iter()
+                        .map(|t| t.to_ascii_lowercase())
+                        .collect();
+                    allowed.sort();
+                    h_tables.update((allowed.len() as u64).to_le_bytes().as_slice());
+                    for t in &allowed {
+                        h_tables.update(t.as_bytes());
+                        h_tables.update(b"\0");
+                    }
+
+                    let mut h_writes = Blake3Hasher::new();
+                    h_writes.update(b"tdb-rebal-role-writes-v1\0");
+                    let mut wt: Vec<String> = role
+                        .write_tables
+                        .iter()
+                        .map(|t| t.to_ascii_lowercase())
+                        .collect();
+                    wt.sort();
+                    h_writes.update((wt.len() as u64).to_le_bytes().as_slice());
+                    for t in &wt {
+                        h_writes.update(t.as_bytes());
+                        h_writes.update(b"\0");
+                    }
+                    let mut we: Vec<String> = role
+                        .write_exceptions
+                        .iter()
+                        .map(|t| t.to_ascii_lowercase())
+                        .collect();
+                    we.sort();
+                    h_writes.update((we.len() as u64).to_le_bytes().as_slice());
+                    for t in &we {
+                        h_writes.update(t.as_bytes());
+                        h_writes.update(b"\0");
+                    }
+                    (
+                        crate::codec::base64::hex_encode(&h_tables.finalize()),
+                        crate::codec::base64::hex_encode(&h_writes.finalize()),
+                    )
+                };
+
+                let mut h_key = Blake3Hasher::new();
+                h_key.update(b"tdb-rebal-role-key-v1\0");
+                match role.api_key_b3_bytes() {
+                    Some(b3) => {
+                        h_key.update(b"key:1:");
+                        h_key.update(&b3);
+                    }
+                    None => h_key.update(b"key:0"),
+                }
+                let key_fp = crate::codec::base64::hex_encode(&h_key.finalize());
+
+                let mut role_obj = BTreeMap::new();
+                role_obj.insert("flags".into(), JsonValue::String(flags_fp));
+                role_obj.insert("tables".into(), JsonValue::String(tables_fp));
+                role_obj.insert("writes".into(), JsonValue::String(writes_fp));
+                role_obj.insert("key".into(), JsonValue::String(key_fp));
+                roles_map.insert(rname, JsonValue::Object(role_obj));
+            }
+
+            let mut policies_map: BTreeMap<String, JsonValue> = BTreeMap::new();
+            for pol in all_policies {
+                let pname = pol.policy_name.to_ascii_lowercase();
+                let rname = pol.role_name.to_ascii_lowercase();
+                if unmodified_oidc_policies.contains(&pname) {
+                    continue;
+                }
+                let mut h = Blake3Hasher::new();
+                h.update(b"tdb-rebal-rls-v1\0");
+                h.update(pname.as_bytes());
+                h.update(b"\0");
+                h.update(pol.table_name.to_ascii_lowercase().as_bytes());
+                h.update(b"\0");
+                h.update(rname.as_bytes());
+                h.update(b"\0");
+                h.update(pol.filter_column.to_ascii_lowercase().as_bytes());
+                h.update(b"\0");
+                h.update(pol.filter_value.as_bytes());
+                policies_map.insert(
+                    pname,
+                    JsonValue::String(crate::codec::base64::hex_encode(&h.finalize())),
+                );
+            }
+
+            (roles_map, policies_map)
+        };
+
+        // Phase 2: Geo-residency registry under its own lock.
+        let mut geo_policies_map: BTreeMap<String, JsonValue> = BTreeMap::new();
+        {
+            let reg = self
+                .geo_residency
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            for gp in reg.list_policies()? {
+                let tid = gp.tenant_id.to_ascii_lowercase();
+                let mut h = Blake3Hasher::new();
+                h.update(b"tdb-rebal-geo-v1\0");
+                h.update(tid.as_bytes());
+                h.update(b"\0");
+                h.update(format!("{:?}", gp.mode).as_bytes());
+                h.update(b"\0");
+                let mut tags = gp.compliance_tags.clone();
+                tags.sort();
+                h.update((tags.len() as u64).to_le_bytes().as_slice());
+                for t in &tags {
+                    h.update(t.as_bytes());
+                    h.update(b"\0");
+                }
+                h.update(&[u8::from(gp.require_tls)]);
+                geo_policies_map.insert(
+                    tid,
+                    JsonValue::String(crate::codec::base64::hex_encode(&h.finalize())),
+                );
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        out.insert("auth_required".into(), JsonValue::Bool(auth_required));
+        out.insert("oidc_configured".into(), JsonValue::Bool(oidc_configured));
+        out.insert(
+            "oidc_fingerprint".into(),
+            oidc_fingerprint.map_or(JsonValue::Null, JsonValue::String),
+        );
+        out.insert("geo_enforced".into(), JsonValue::Bool(geo_enforced));
+        out.insert("roles".into(), JsonValue::Object(roles_map));
+        out.insert("policies".into(), JsonValue::Object(policies_map));
+        out.insert("geo_policies".into(), JsonValue::Object(geo_policies_map));
+        Ok(JsonValue::Object(out))
+    }
+
     /// Every live eval score in the lossless form that Raft entries and snapshots use
     /// ([`EvalScore::to_replication_json`]), for the internal rebalance score export
     /// (`GET /api/v1/internal/shard/export_scores`). `SELECT ... FROM scores` shows only the
@@ -79429,6 +79665,168 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_follower);
+    }
+
+    #[test]
+    fn rebalance_inventory_oidc_origin_filter() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rebal_inv_oidc_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let make_short = |role_ident: &str, can_write: bool, col: &str, tenant: &str| -> String {
+            let mut h = crate::crypto::blake3::Blake3Hasher::new();
+            h.update(b"trajectdb-oidc-role-v1:");
+            h.update(role_ident.as_bytes());
+            h.update(b":");
+            h.update(if can_write { b"rw" } else { b"ro" });
+            h.update(b":");
+            h.update(col.to_ascii_lowercase().as_bytes());
+            h.update(b":");
+            h.update(tenant.as_bytes());
+            crate::codec::base64::hex_encode(&h.finalize())[..12].to_string()
+        };
+
+        // 1. Unmodified OidcScoped sign-in role + matching oidc_rls_* policy -> skipped.
+        let short_ok = make_short("user", false, "project_id", "acme");
+        let oidc_role_name = format!("oidc_user_{short_ok}");
+        let oidc_pol_name = format!("oidc_rls_{short_ok}");
+        let oidc_role = GrantedRole::from(RoleDef {
+            role_name: oidc_role_name.clone(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        });
+        let oidc_pol = RlsPolicy {
+            policy_name: oidc_pol_name.clone(),
+            table_name: "*".into(),
+            role_name: oidc_role_name.clone(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: 2,
+        };
+
+        // 2. OidcScoped role originally created with rw rights, then REVOKE WRITE applied
+        //    (can_write flipped to false) -> MUST NOT be skipped so the REVOKE is preserved!
+        let short_rev = make_short("writer", true, "project_id", "acme");
+        let revoked_role_name = format!("oidc_writer_{short_rev}");
+        let revoked_pol_name = format!("oidc_rls_{short_rev}");
+        let revoked_role = GrantedRole::from(RoleDef {
+            role_name: revoked_role_name.clone(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 3,
+        });
+        let revoked_pol = RlsPolicy {
+            policy_name: revoked_pol_name.clone(),
+            table_name: "*".into(),
+            role_name: revoked_role_name.clone(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: 4,
+        };
+
+        {
+            let mut inner = db.inner.write().unwrap();
+            inner
+                .eval_lsm
+                .put_role_with_origin(&oidc_role, RoleOrigin::OidcScoped)
+                .unwrap();
+            inner.eval_lsm.put_policy(&oidc_pol).unwrap();
+            // Extra oidc_rls_* policy on the unmodified OIDC role with a non-matching suffix
+            // must NOT be skipped.
+            inner
+                .eval_lsm
+                .put_policy(&RlsPolicy {
+                    policy_name: "oidc_rls_000000000000".into(),
+                    table_name: "spans".into(),
+                    role_name: oidc_role_name.clone(),
+                    filter_column: "project_id".into(),
+                    filter_value: "other".into(),
+                    created_ns: 2,
+                })
+                .unwrap();
+            inner
+                .eval_lsm
+                .put_role_with_origin(&revoked_role, RoleOrigin::OidcScoped)
+                .unwrap();
+            inner.eval_lsm.put_policy(&revoked_pol).unwrap();
+        }
+
+        // 3. CLI-managed role + oidc_rls_* policy -> never skipped.
+        db.create_role_cli_managed_or_replace(RoleDef {
+            role_name: "acme_reader".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: Some("k".into()),
+            created_ns: 5,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "oidc_rls_fedcba987654".into(),
+            table_name: "*".into(),
+            role_name: "acme_reader".into(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: 6,
+        })
+        .unwrap();
+
+        let inv = db.rebalance_inventory().unwrap();
+        let roles = inv.get("roles").and_then(JsonValue::as_object).unwrap();
+        let policies = inv.get("policies").and_then(JsonValue::as_object).unwrap();
+        assert!(!roles.contains_key(&oidc_role_name));
+        assert!(!policies.contains_key(&oidc_pol_name));
+        assert!(
+            policies.contains_key("oidc_rls_000000000000"),
+            "unrelated oidc_rls_* policy on OIDC role must not be skipped"
+        );
+        assert!(
+            roles.contains_key(&revoked_role_name),
+            "revoked OIDC role must stay in inventory so REVOKE is not lost on a new shard"
+        );
+        assert!(policies.contains_key(&revoked_pol_name));
+        assert!(roles.contains_key("acme_reader"));
+        assert!(policies.contains_key("oidc_rls_fedcba987654"));
+
+        // 4. OIDC settings fingerprint changes when tenant_rls_column changes.
+        let mut cfg_a = crate::security::enterprise::OidcConfig::new("https://idp.example", "tdb");
+        cfg_a.hs256_secret = Some("secret-1".into());
+        cfg_a.tenant_rls_column = "project_id".into();
+        db.oidc.configure(cfg_a.clone()).unwrap();
+        let fp_a = db
+            .rebalance_inventory()
+            .unwrap()
+            .get("oidc_fingerprint")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+            .expect("oidc_fingerprint set");
+
+        let mut cfg_b = cfg_a;
+        cfg_b.tenant_rls_column = "user_id".into();
+        db.oidc.configure(cfg_b).unwrap();
+        let fp_b = db
+            .rebalance_inventory()
+            .unwrap()
+            .get("oidc_fingerprint")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+            .expect("oidc_fingerprint set");
+        assert_ne!(fp_a, fp_b, "tenant_rls_column change must alter oidc_fingerprint");
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
