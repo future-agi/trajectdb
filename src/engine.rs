@@ -4402,8 +4402,11 @@ pub struct TrajectDb {
     video_gop_stores: Arc<RwLock<BTreeMap<String, TenantVideoStore>>>,
     /// Tenant-isolated 4D spatio-temporal Morton Z-order indices (`<data_dir>/spatial_4d/`).
     spatial_4d_stores: Arc<RwLock<BTreeMap<String, Spatial4DIndex>>>,
-    /// Tenant-isolated live PER SumTree + GRPO distributed stream sampler (`<data_dir>/training_per/`).
+    /// Tenant-isolated live PER SumTree + GRPO distributed stream state (`<data_dir>/training_per/`).
     training_stores: Arc<RwLock<BTreeMap<String, TenantTrainingState>>>,
+    /// Traces whose live in-memory RL signals may be incomplete (unattributed arrival, eviction,
+    /// or WAL follower apply), mapped to a monotonically rising generation number.
+    partial_traces: Arc<RwLock<PartialTracesIndex>>,
     /// Bounded O(1) trace_id -> Option<tenant_id> lookup cache (`Some(t)` = unambiguous,
     /// `None` = contested across >=2 tenants) feeding live `put_rl_signal` GRPO indexing (`[RT5-#1]`).
     trace_tenant_cache: Arc<RwLock<TraceTenantCache>>,
@@ -9054,16 +9057,43 @@ impl TrajectDb {
             record_trace_tenant_entry(&mut full_memtable_tenants, sp.trace_id, tenant.clone());
             initial_trace_tenants.record(sp.trace_id, tenant);
         }
-        if let Ok(recovered_signals) = eval_lsm.all_rl_signals()
+        let mut initial_partial_traces = PartialTracesIndex::default();
+        if let Ok(mut recovered_signals) = eval_lsm.all_rl_signals()
             && !recovered_signals.is_empty()
         {
-            // Collect trace_ids needing span-based attribution (i.e. lacking explicit `signal_id -> tenant`
-            // ownership) and resolve them across BOTH `span_memtable` AND all flushed `columnar.segments`
-            // so flushed Tenant B signals NEVER fall back to `"default"` and cross-tenant collisions
-            // are detected as contested (`None`) and skipped (`[RT5-#1]`).
+            recovered_signals.sort_by_key(|s| s.created_ns);
+            // Detect signal_ids reused across distinct traces: the owner map only remembers the
+            // last writer per signal_id, so those traces must prefer their unambiguous span tenant.
+            let mut sig_id_traces: HashMap<&str, Option<TraceId>> = HashMap::new();
+            for sig in &recovered_signals {
+                if sig.signal_id.is_empty() {
+                    continue;
+                }
+                sig_id_traces
+                    .entry(sig.signal_id.as_str())
+                    .and_modify(|slot| {
+                        if *slot != Some(sig.trace_id) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(sig.trace_id));
+            }
+            let shared_sig_ids: HashSet<String> = sig_id_traces
+                .into_iter()
+                .filter(|(_, slot)| slot.is_none())
+                .map(|(sid, _)| sid.to_string())
+                .collect();
+
+            // Collect trace_ids needing span-based attribution (lacking explicit `signal_id -> tenant`
+            // ownership OR reusing a `signal_id` across traces) and resolve them across BOTH
+            // `span_memtable` AND all flushed `columnar.segments` so flushed signals NEVER fall
+            // back to `"default"` and cross-tenant collisions are detected as contested (`None`).
             let needed_tids: HashSet<TraceId> = recovered_signals
                 .iter()
-                .filter(|sig| !initial_rl_signal_tenants.contains_key(&sig.signal_id))
+                .filter(|sig| {
+                    !initial_rl_signal_tenants.contains_key(&sig.signal_id)
+                        || shared_sig_ids.contains(&sig.signal_id)
+                })
                 .map(|sig| sig.trace_id)
                 .collect();
             let mut resolved_trace_tenants = full_memtable_tenants;
@@ -9083,14 +9113,22 @@ impl TrajectDb {
                 }
             }
             for sig in recovered_signals {
-                let tenant_opt = initial_rl_signal_tenants
-                    .get(&sig.signal_id)
-                    .cloned()
-                    .or_else(|| {
-                        resolved_trace_tenants
-                            .get(&sig.trace_id)
-                            .and_then(|opt| opt.clone())
-                    });
+                let tenant_opt = if shared_sig_ids.contains(&sig.signal_id) {
+                    match resolved_trace_tenants.get(&sig.trace_id) {
+                        Some(Some(t)) => Some(t.clone()),
+                        Some(None) => None,
+                        None => initial_rl_signal_tenants.get(&sig.signal_id).cloned(),
+                    }
+                } else {
+                    initial_rl_signal_tenants
+                        .get(&sig.signal_id)
+                        .cloned()
+                        .or_else(|| {
+                            resolved_trace_tenants
+                                .get(&sig.trace_id)
+                                .and_then(|opt| opt.clone())
+                        })
+                };
                 let Some(tenant) = tenant_opt else {
                     // Unknown or contested trace_id -> NEVER leak into `"default"`!
                     continue;
@@ -9098,10 +9136,14 @@ impl TrajectDb {
                 let st = initial_training_stores
                     .entry(tenant.clone())
                     .or_insert_with(TenantTrainingState::new_default);
-                index_rl_signal_into_state(st, &tenant, &sig, false);
+                let evicted = index_rl_signal_into_state(st, &tenant, &sig, false);
+                for tid in evicted {
+                    initial_partial_traces.record(tid);
+                }
             }
         }
         let training_stores = Arc::new(RwLock::new(initial_training_stores));
+        let partial_traces = Arc::new(RwLock::new(initial_partial_traces));
         let trace_tenant_cache = Arc::new(RwLock::new(initial_trace_tenants));
         let rl_signal_tenants = Arc::new(RwLock::new(initial_rl_signal_tenants));
         let tde_required = Arc::new(AtomicBool::new(
@@ -9565,6 +9607,7 @@ impl TrajectDb {
             video_gop_stores,
             spatial_4d_stores,
             training_stores,
+            partial_traces,
             trace_tenant_cache,
             rl_signal_tenants,
             tde_required,
@@ -19445,11 +19488,16 @@ impl TrajectDb {
             };
             persist_rl_signal_tenants_file(&self.storage_root, kr.as_ref(), tde_req, &snap)?;
         }
-        if let Ok(mut stores) = self.training_stores.write() {
+        let evicted = if let Ok(mut stores) = self.training_stores.write() {
             let st = stores
                 .entry(tenant.clone())
                 .or_insert_with(TenantTrainingState::new_default);
-            index_rl_signal_into_state(st, &tenant, &sig, true);
+            index_rl_signal_into_state(st, &tenant, &sig, true)
+        } else {
+            Vec::new()
+        };
+        if !evicted.is_empty() {
+            self.record_partial_traces(&evicted);
         }
         Ok(())
     }
@@ -30033,6 +30081,7 @@ impl TrajectDb {
         let mut applied = 0usize;
         let mut applied_spans = false;
         let mut deleted_scores = false;
+        let mut applied_rl_signal_traces: Vec<TraceId> = Vec::new();
         let mut pending_score_deletes = false;
         let mut rebuild_after_purge = false;
         let mut replicated_ivf_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
@@ -30609,6 +30658,7 @@ impl TrajectDb {
                     if let Ok(s) = RlSignal::decode_bin(&entry.payload) {
                         db.wal.append(WalRecordType::RlSignal, &entry.payload)?;
                         db.eval_lsm.put_rl_signal(&s)?;
+                        applied_rl_signal_traces.push(s.trace_id);
                         applied += 1;
                     }
                 }
@@ -31128,6 +31178,9 @@ impl TrajectDb {
         // never trust a stale count-only proof over unobserved writes or LWW replacements.
         if applied_spans && !rebuilt_views && self.mv_catalog.has_spans_mvs() {
             self.mv_catalog.invalidate_span_coverage();
+        }
+        if !applied_rl_signal_traces.is_empty() {
+            self.record_partial_traces(&applied_rl_signal_traces);
         }
         if deleted_scores {
             self.sync_stateless_scores_state()?;
@@ -51133,7 +51186,6 @@ const MAX_PER_BATCH_SIZE: usize = 65_536;
 const DEFAULT_SPATIAL_4D_QUERY_LIMIT: usize = 10_000;
 const MAX_SPATIAL_4D_QUERY_LIMIT: usize = 100_000;
 const DEFAULT_PER_SUMTREE_CAPACITY: usize = 65_536;
-const MAX_LIVE_GRPO_HOT_BUFFER: usize = 4_096;
 const MAX_LIVE_GRPO_ROLLOUTS_PER_TENANT: usize = 65_536;
 const MAX_TRACE_TENANT_CACHE_ENTRIES: usize = 65_536;
 const MAX_PERSISTED_RL_SIGNAL_TENANTS: usize = 262_144;
@@ -51476,13 +51528,79 @@ struct TenantVideoStore {
     rig_cameras: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+#[derive(Debug, Default)]
+struct PartialTracesIndex {
+    next_gen: u64,
+    by_trace: HashMap<TraceId, u64>,
+    by_gen: std::collections::BTreeSet<(u64, TraceId)>,
+}
+
+impl PartialTracesIndex {
+    fn record(&mut self, tid: TraceId) -> u64 {
+        self.next_gen = self.next_gen.saturating_add(1).max(1);
+        let generation = self.next_gen;
+        if let Some(old_gen) = self.by_trace.insert(tid, generation) {
+            self.by_gen.remove(&(old_gen, tid));
+        }
+        self.by_gen.insert((generation, tid));
+        while self.by_trace.len() > MAX_LIVE_GRPO_ROLLOUTS_PER_TENANT {
+            if let Some((oldest_gen, oldest_tid)) = self.by_gen.pop_first() {
+                if self.by_trace.get(&oldest_tid) == Some(&oldest_gen) {
+                    self.by_trace.remove(&oldest_tid);
+                }
+            } else {
+                break;
+            }
+        }
+        generation
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_trace.is_empty()
+    }
+
+    fn get(&self, tid: &TraceId) -> Option<u64> {
+        self.by_trace.get(tid).copied()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LiveSpanRollout {
+    span_id: SpanId,
+    step_index: u32,
+    start_ns: u64,
+    rollout_id: u64,
+    rollout_group_id: u64,
+    generation_id: String,
+    policy_version: u64,
+    token_ids: Vec<i64>,
+    attention_mask: Vec<u8>,
+    reward: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LiveTrace {
+    /// Signals kept sorted by `RlSignal::lsm_key()`.
+    signals: Vec<RlSignal>,
+    /// Rewarded spans keyed by `span_id`.
+    spans: BTreeMap<SpanId, LiveSpanRollout>,
+    /// Monotonic write sequence for whole-trace LRU eviction.
+    last_write_seq: u64,
+    /// Last `PartialTracesIndex` generation reloaded from `eval_lsm` for this trace.
+    loaded_gen: u64,
+}
+
 #[derive(Debug, Clone)]
 struct TenantTrainingState {
     per_tree: PerSumTree,
     str_to_num: HashMap<String, u64>,
     num_to_str: HashMap<u64, String>,
     next_sample_num: u64,
-    sampler: GrpoStreamSampler,
+    traces: BTreeMap<TraceId, LiveTrace>,
+    lru_order: std::collections::BTreeSet<(u64, TraceId)>,
+    live_entry_count: usize,
+    max_live_entries: usize,
+    next_write_seq: u64,
     total_ingested_rollouts: u64,
     total_priority_updates: u64,
     total_per_batches_sampled: u64,
@@ -51498,7 +51616,11 @@ impl TenantTrainingState {
             str_to_num: HashMap::new(),
             num_to_str: HashMap::new(),
             next_sample_num: 1,
-            sampler: GrpoStreamSampler::new(),
+            traces: BTreeMap::new(),
+            lru_order: std::collections::BTreeSet::new(),
+            live_entry_count: 0,
+            max_live_entries: MAX_LIVE_GRPO_ROLLOUTS_PER_TENANT,
+            next_write_seq: 1,
             total_ingested_rollouts: 0,
             total_priority_updates: 0,
             total_per_batches_sampled: 0,
@@ -51538,23 +51660,112 @@ impl TenantTrainingState {
         Ok(())
     }
 
-    fn ingest_rollout_bounded(&mut self, rollout: GrpoRolloutRecord) -> Result<()> {
-        if self.sampler.total_rollouts() >= MAX_LIVE_GRPO_ROLLOUTS_PER_TENANT {
-            // Bound RAM strictly: rotate sampler keeping only the active hot tail.
-            self.sampler = GrpoStreamSampler::new();
+    fn touch_trace(&mut self, trace_id: TraceId) -> &mut LiveTrace {
+        let seq = self.next_write_seq;
+        self.next_write_seq = self.next_write_seq.saturating_add(1).max(1);
+        let trace = self.traces.entry(trace_id).or_default();
+        if trace.last_write_seq != 0 {
+            self.lru_order.remove(&(trace.last_write_seq, trace_id));
         }
-        self.sampler.ingest_rollout(rollout)?;
-        self.total_ingested_rollouts = self.total_ingested_rollouts.saturating_add(1);
-        if self.sampler.hot_len() >= MAX_LIVE_GRPO_HOT_BUFFER {
-            let _ = self.sampler.flush_hot_to_cold();
-        }
-        Ok(())
+        trace.last_write_seq = seq;
+        self.lru_order.insert((seq, trace_id));
+        trace
     }
+
+    fn evict_whole_traces_if_needed(&mut self) -> Vec<TraceId> {
+        let mut evicted = Vec::new();
+        while self.live_entry_count > self.max_live_entries {
+            let Some((_, victim_tid)) = self.lru_order.pop_first() else {
+                break;
+            };
+            if let Some(victim) = self.traces.remove(&victim_tid) {
+                let removed_entries = victim.signals.len() + victim.spans.len();
+                self.live_entry_count = self.live_entry_count.saturating_sub(removed_entries);
+                evicted.push(victim_tid);
+            }
+        }
+        evicted
+    }
+
+    fn insert_signal(&mut self, sig: &RlSignal, count_write: bool) -> Vec<TraceId> {
+        let clean = sanitize_live_rl_signal(sig);
+        let key = clean.lsm_key();
+        let trace_id = clean.trace_id;
+        let added = {
+            let trace = self.touch_trace(trace_id);
+            match trace
+                .signals
+                .binary_search_by(|existing| existing.lsm_key().cmp(&key))
+            {
+                Ok(idx) => {
+                    if clean.created_ns >= trace.signals[idx].created_ns {
+                        trace.signals[idx] = clean;
+                    }
+                    false
+                }
+                Err(idx) => {
+                    trace.signals.insert(idx, clean);
+                    true
+                }
+            }
+        };
+        if added {
+            self.live_entry_count = self.live_entry_count.saturating_add(1);
+        }
+        if count_write {
+            self.total_ingested_rollouts = self.total_ingested_rollouts.saturating_add(1);
+        }
+        self.evict_whole_traces_if_needed()
+    }
+
+    fn insert_span_rollout(&mut self, hint: SpanRolloutHint, count_write: bool) -> Vec<TraceId> {
+        let trace_id = hint.trace_id;
+        let span_id = hint.span_id;
+        let rec = LiveSpanRollout {
+            span_id,
+            step_index: hint.step_index,
+            start_ns: hint.start_ns,
+            rollout_id: hint.rollout_id,
+            rollout_group_id: hint.rollout_group_id,
+            generation_id: hint.generation_id,
+            policy_version: hint.policy_version,
+            token_ids: hint.token_ids,
+            attention_mask: hint.attention_mask,
+            reward: hint.reward,
+        };
+        let added = {
+            let trace = self.touch_trace(trace_id);
+            trace.spans.insert(span_id, rec).is_none()
+        };
+        if added {
+            self.live_entry_count = self.live_entry_count.saturating_add(1);
+        }
+        if count_write {
+            self.total_ingested_rollouts = self.total_ingested_rollouts.saturating_add(1);
+        }
+        self.evict_whole_traces_if_needed()
+    }
+}
+
+struct SpanRolloutHint {
+    tenant_id: String,
+    trace_id: TraceId,
+    span_id: SpanId,
+    step_index: u32,
+    start_ns: u64,
+    sample_key: String,
+    rollout_id: u64,
+    rollout_group_id: u64,
+    generation_id: String,
+    policy_version: u64,
+    token_ids: Vec<i64>,
+    attention_mask: Vec<u8>,
+    reward: f32,
 }
 
 struct SpanTrainingHints {
     trace_tenants: HashMap<TraceId, Option<String>>,
-    rollouts: Vec<(String, String, GrpoRolloutRecord)>,
+    rollouts: Vec<SpanRolloutHint>,
 }
 
 fn hash_per_sample_id(s: &str) -> u64 {
@@ -51590,6 +51801,151 @@ fn blake3_hex_key(domain: &[u8], parts: &[&str]) -> String {
     crate::codec::base64::hex_encode(&h.finalize())
 }
 
+const MAX_LIVE_RLVR_SEQ_LEN: usize = 32_768;
+
+fn sanitize_live_rl_signal(sig: &RlSignal) -> RlSignal {
+    let token_ids: Vec<u32> = sig
+        .token_ids
+        .iter()
+        .copied()
+        .take(MAX_LIVE_RLVR_SEQ_LEN)
+        .collect();
+    let loss_mask = if token_ids.is_empty() {
+        Vec::new()
+    } else if sig.loss_mask.len() >= token_ids.len() {
+        sig.loss_mask[..token_ids.len()].to_vec()
+    } else {
+        vec![1u8; token_ids.len()]
+    };
+    RlSignal {
+        signal_id: sig.signal_id.clone(),
+        trace_id: sig.trace_id,
+        span_id: sig.span_id,
+        rollout_group_id: sig.rollout_group_id.clone(),
+        generation_id: sig.generation_id.clone(),
+        policy_version: sig.policy_version,
+        step_index: sig.step_index,
+        prm_reward: sig.prm_reward.filter(|v| v.is_finite()),
+        outcome_reward: sig.outcome_reward.filter(|v| v.is_finite()),
+        verifier_passed: sig.verifier_passed,
+        logprob_sum: None,
+        ref_logprob_sum: None,
+        entropy: None,
+        verifier: String::new(),
+        token_ids,
+        sampler_logprobs: Vec::new(),
+        ref_logprobs: Vec::new(),
+        loss_mask,
+        prm_token_scores: Vec::new(),
+        created_ns: sig.created_ns,
+    }
+}
+
+fn build_trace_rollouts(
+    tenant_id: &str,
+    trace_id: TraceId,
+    trace: &LiveTrace,
+    out: &mut Vec<GrpoRolloutRecord>,
+) {
+    if trace.signals.is_empty() {
+        for sp in trace.spans.values() {
+            out.push(GrpoRolloutRecord {
+                rollout_id: sp.rollout_id,
+                rollout_group_id: sp.rollout_group_id,
+                tenant_id: tenant_id.to_string(),
+                generation_id: sp.generation_id.clone(),
+                policy_version: sp.policy_version,
+                token_ids: sp.token_ids.clone(),
+                attention_mask: sp.attention_mask.clone(),
+                reward: sp.reward,
+            });
+        }
+        return;
+    }
+
+    let by_trace = crate::rl::order_signals_by_trace(&trace.signals);
+    let Some(ordered) = by_trace.get(&trace_id) else {
+        return;
+    };
+    if ordered.is_empty() {
+        return;
+    }
+    let summary = crate::rl::summarize_trace_signals(ordered);
+    if summary.mixed_policy {
+        return;
+    }
+
+    let last_span = trace
+        .spans
+        .values()
+        .max_by_key(|sp| (sp.step_index, sp.start_ns, sp.span_id));
+
+    let reward_f64 = summary
+        .reward
+        .map(|(r, _)| r)
+        .or_else(|| summary.verifier_passed.map(|b| if b { 1.0 } else { 0.0 }))
+        .or_else(|| last_span.map(|sp| f64::from(sp.reward)))
+        .filter(|v| v.is_finite());
+    let Some(reward_f64) = reward_f64 else {
+        return;
+    };
+
+    let trace_hex = trace_id.to_hex();
+    let rollout_group_id = if !summary.group_id.is_empty() {
+        hash_str_u64(&summary.group_id)
+    } else if let Some(sp) = last_span {
+        sp.rollout_group_id
+    } else {
+        hash_str_u64(&trace_hex)
+    };
+    let generation_id = if !summary.generation_id.is_empty() {
+        summary.generation_id
+    } else if let Some(sp) = last_span {
+        sp.generation_id.clone()
+    } else {
+        String::new()
+    };
+    let policy_version = if summary.policy_version > 0 {
+        summary.policy_version
+    } else if let Some(sp) = last_span {
+        sp.policy_version
+    } else {
+        0
+    };
+
+    let (token_ids, attention_mask) =
+        if summary.tokens.payload_valid && !summary.tokens.token_ids.is_empty() {
+            let toks: Vec<i64> = summary
+                .tokens
+                .token_ids
+                .iter()
+                .take(MAX_LIVE_RLVR_SEQ_LEN)
+                .map(|&t| i64::from(t))
+                .collect();
+            let mask = if summary.tokens.loss_mask.len() >= toks.len() {
+                summary.tokens.loss_mask[..toks.len()].to_vec()
+            } else {
+                vec![1u8; toks.len()]
+            };
+            (toks, mask)
+        } else if let Some(sp) = last_span {
+            (sp.token_ids.clone(), sp.attention_mask.clone())
+        } else {
+            (vec![0i64], vec![0u8])
+        };
+
+    out.push(GrpoRolloutRecord {
+        rollout_id: hash_per_sample_id(&trace_hex),
+        rollout_group_id,
+        tenant_id: tenant_id.to_string(),
+        generation_id,
+        policy_version,
+        token_ids,
+        attention_mask,
+        reward: reward_f64 as f32,
+    });
+}
+
 fn collect_span_training_hints(spans: &[Span]) -> SpanTrainingHints {
     let mut trace_tenants: HashMap<TraceId, Option<String>> =
         HashMap::with_capacity(spans.len().min(1024));
@@ -51613,22 +51969,29 @@ fn collect_span_training_hints(spans: &[Span]) -> SpanTrainingHints {
             .and_then(|v| v.as_f64())
             .filter(|f| f.is_finite());
         if let (Some(grp), Some(rew)) = (group_str, reward_opt) {
-            let token_ids: Vec<i64> = sp
+            let (token_ids, attention_mask): (Vec<i64>, Vec<u8>) = sp
                 .attributes
                 .get("token_ids")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .take(32_768)
+                        .take(MAX_LIVE_RLVR_SEQ_LEN)
                         .filter_map(|x| x.as_i64())
                         .collect::<Vec<_>>()
                 })
                 .filter(|v| !v.is_empty())
+                .map(|toks| {
+                    let mask = vec![1u8; toks.len()];
+                    (toks, mask)
+                })
                 .unwrap_or_else(|| {
                     if !sp.output_text.is_empty() {
-                        sp.output_text.bytes().take(512).map(i64::from).collect()
+                        let toks: Vec<i64> =
+                            sp.output_text.bytes().take(512).map(i64::from).collect();
+                        let mask = vec![1u8; toks.len()];
+                        (toks, mask)
                     } else {
-                        vec![1, 2, 3, 4]
+                        (vec![0i64], vec![0u8])
                     }
                 });
             let policy_version = sp
@@ -51637,17 +52000,21 @@ fn collect_span_training_hints(spans: &[Span]) -> SpanTrainingHints {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             let sample_key = format!("{}:{}", sp.trace_id.to_hex(), sp.span_id.to_hex());
-            let rollout = GrpoRolloutRecord {
+            rollouts.push(SpanRolloutHint {
+                tenant_id: tenant,
+                trace_id: sp.trace_id,
+                span_id: sp.span_id,
+                step_index: sp.step_index,
+                start_ns: sp.start_ns,
                 rollout_id: hash_per_sample_id(&sample_key),
+                sample_key,
                 rollout_group_id: hash_str_u64(grp),
-                tenant_id: tenant.clone(),
                 generation_id: sp.generation_id.clone(),
                 policy_version,
-                attention_mask: vec![1u8; token_ids.len()],
                 token_ids,
+                attention_mask,
                 reward: rew as f32,
-            };
-            rollouts.push((tenant, sample_key, rollout));
+            });
         }
     }
     SpanTrainingHints {
@@ -51658,55 +52025,27 @@ fn collect_span_training_hints(spans: &[Span]) -> SpanTrainingHints {
 
 fn index_rl_signal_into_state(
     state: &mut TenantTrainingState,
-    tenant_id: &str,
+    _tenant_id: &str,
     sig: &RlSignal,
     push_per: bool,
-) {
+) -> Vec<TraceId> {
     let reward_f64 = sig
         .outcome_reward
         .or(sig.prm_reward)
         .or_else(|| sig.verifier_passed.map(|b| if b { 1.0 } else { 0.0 }))
         .filter(|v| v.is_finite())
         .unwrap_or(0.0);
-    let group_id = if !sig.rollout_group_id.is_empty() {
-        hash_str_u64(&sig.rollout_group_id)
-    } else {
-        hash_str_u64(&sig.trace_id.to_hex())
-    };
     let sample_id = if !sig.signal_id.is_empty() {
         sig.signal_id.clone()
     } else {
         sig.trace_id.to_hex()
     };
-    let token_ids: Vec<i64> = if !sig.token_ids.is_empty() {
-        sig.token_ids
-            .iter()
-            .take(32_768)
-            .map(|&t| i64::from(t))
-            .collect()
-    } else {
-        vec![1, 2, 3, 4]
-    };
-    let attention_mask = if sig.loss_mask.len() >= token_ids.len() {
-        sig.loss_mask[..token_ids.len()].to_vec()
-    } else {
-        vec![1u8; token_ids.len()]
-    };
-    let rollout = GrpoRolloutRecord {
-        rollout_id: hash_per_sample_id(&sample_id),
-        rollout_group_id: group_id,
-        tenant_id: tenant_id.to_string(),
-        generation_id: sig.generation_id.clone(),
-        policy_version: sig.policy_version,
-        token_ids,
-        attention_mask,
-        reward: reward_f64 as f32,
-    };
-    let _ = state.ingest_rollout_bounded(rollout);
+    let evicted = state.insert_signal(sig, true);
     if push_per {
         let init_prio = reward_f64.abs().max(0.01);
         let _ = state.push_priority(&sample_id, init_prio);
     }
+    evicted
 }
 
 #[derive(Debug, Clone)]
@@ -53483,7 +53822,11 @@ fn load_training_per_stores(
                 str_to_num,
                 num_to_str,
                 next_sample_num,
-                sampler: GrpoStreamSampler::new(),
+                traces: BTreeMap::new(),
+                lru_order: std::collections::BTreeSet::new(),
+                live_entry_count: 0,
+                max_live_entries: MAX_LIVE_GRPO_ROLLOUTS_PER_TENANT,
+                next_write_seq: 1,
                 total_ingested_rollouts: 0,
                 total_priority_updates,
                 total_per_batches_sampled: 0,
@@ -53871,17 +54214,23 @@ impl TrajectDb {
                 }
             }
         }
+        let mut evicted_all = Vec::new();
         if !hints.rollouts.is_empty()
             && let Ok(mut stores) = self.training_stores.write()
         {
-            for (tenant, sample_id, rollout) in hints.rollouts {
-                let init_prio = (rollout.reward as f64).abs().max(0.01);
+            for hint in hints.rollouts {
+                let init_prio = (hint.reward as f64).abs().max(0.01);
+                let sample_id = hint.sample_key.clone();
                 let st = stores
-                    .entry(tenant)
+                    .entry(hint.tenant_id.clone())
                     .or_insert_with(TenantTrainingState::new_default);
-                let _ = st.ingest_rollout_bounded(rollout);
+                let evicted = st.insert_span_rollout(hint, true);
+                evicted_all.extend(evicted);
                 let _ = st.push_priority(&sample_id, init_prio);
             }
+        }
+        if !evicted_all.is_empty() {
+            self.record_partial_traces(&evicted_all);
         }
     }
 
@@ -54359,17 +54708,151 @@ impl TrajectDb {
         self.enforce_geo_residency_for_tenants(&[tenant])
     }
 
+    fn record_partial_trace(&self, tid: TraceId) {
+        if let Ok(mut pt) = self.partial_traces.write() {
+            pt.record(tid);
+        }
+    }
+
+    fn record_partial_traces(&self, tids: &[TraceId]) {
+        if tids.is_empty() {
+            return;
+        }
+        if let Ok(mut pt) = self.partial_traces.write() {
+            for &tid in tids {
+                pt.record(tid);
+            }
+        }
+    }
+
+    /// Reload any trace held by `tenant` whose `partial_traces` generation exceeds `loaded_gen`.
+    /// Never acquires `self.inner` while holding `self.training_stores` (key rotation locks them
+    /// in `inner -> training_stores` order). Never writes `trace_tenant_cache` from readers.
+    /// Returns traces whose storage read failed so callers omit only those traces.
+    fn sync_partial_traces_for_tenant(&self, tenant: &str) -> HashSet<TraceId> {
+        let mut failed_traces = HashSet::new();
+        // Phase 1: identify candidate traces without taking `self.inner`.
+        let candidates: Vec<(TraceId, u64)> = {
+            let Ok(pt) = self.partial_traces.read() else {
+                return failed_traces;
+            };
+            if pt.is_empty() {
+                return failed_traces;
+            }
+            let Ok(stores) = self.training_stores.read() else {
+                return failed_traces;
+            };
+            let Some(st) = stores.get(tenant) else {
+                return failed_traces;
+            };
+            st.traces
+                .iter()
+                .filter_map(|(&tid, tr)| {
+                    pt.get(&tid)
+                        .filter(|&generation| generation > tr.loaded_gen)
+                        .map(|generation| (tid, generation))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return failed_traces;
+        }
+
+        // Phase 2: read `eval_lsm` and resolve span ownership WITHOUT holding `training_stores`.
+        let mut reloaded: Vec<(TraceId, u64, Vec<RlSignal>)> = Vec::with_capacity(candidates.len());
+        for (tid, target_gen) in candidates {
+            let sigs_res = {
+                let Ok(db) = self.inner.read() else {
+                    failed_traces.insert(tid);
+                    continue;
+                };
+                db.eval_lsm.rl_signals_for_trace(tid)
+            };
+            let Ok(sigs) = sigs_res else {
+                failed_traces.insert(tid);
+                continue;
+            };
+            let span_tenant_opt = self.resolve_trace_tenant_from_storage(tid);
+            let accepted: Vec<RlSignal> = match span_tenant_opt {
+                Some(Some(ref span_t)) if span_t == tenant => sigs,
+                Some(Some(_)) | Some(None) => Vec::new(),
+                None => {
+                    if let Ok(map) = self.rl_signal_tenants.read() {
+                        sigs.into_iter()
+                            .filter(|s| {
+                                !s.signal_id.is_empty()
+                                    && map.get(&s.signal_id).map(String::as_str) == Some(tenant)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            reloaded.push((tid, target_gen, accepted));
+        }
+        if reloaded.is_empty() {
+            return failed_traces;
+        }
+
+        // Phase 3: insert accepted rows into `training_stores` (skipping keys held live by
+        // another tenant), without PER push and without holding `self.inner`.
+        let mut evicted_all = Vec::new();
+        if let Ok(mut stores) = self.training_stores.write() {
+            for (tid, target_gen, accepted) in reloaded {
+                if !stores
+                    .get(tenant)
+                    .is_some_and(|st| st.traces.contains_key(&tid))
+                {
+                    continue;
+                }
+                let mut other_tenant_keys: HashSet<String> = HashSet::new();
+                for (other_tenant, other_st) in stores.iter() {
+                    if other_tenant == tenant {
+                        continue;
+                    }
+                    if let Some(other_tr) = other_st.traces.get(&tid) {
+                        for s in &other_tr.signals {
+                            other_tenant_keys.insert(s.lsm_key());
+                        }
+                    }
+                }
+                if let Some(st) = stores.get_mut(tenant) {
+                    for sig in &accepted {
+                        if other_tenant_keys.contains(&sig.lsm_key()) {
+                            continue;
+                        }
+                        let evicted = st.insert_signal(sig, false);
+                        evicted_all.extend(evicted);
+                    }
+                    if let Some(tr) = st.traces.get_mut(&tid) {
+                        tr.loaded_gen = tr.loaded_gen.max(target_gen);
+                    }
+                }
+            }
+        }
+        if !evicted_all.is_empty() {
+            self.record_partial_traces(&evicted_all);
+        }
+        failed_traces
+    }
+
     fn index_live_rl_signal(&self, sig: &RlSignal) {
         // 1. Check explicit signal_id -> tenant map first.
         if !sig.signal_id.is_empty()
             && let Ok(map) = self.rl_signal_tenants.read()
             && let Some(tenant) = map.get(&sig.signal_id).cloned()
         {
-            if let Ok(mut stores) = self.training_stores.write() {
+            let evicted = if let Ok(mut stores) = self.training_stores.write() {
                 let st = stores
                     .entry(tenant.clone())
                     .or_insert_with(TenantTrainingState::new_default);
-                index_rl_signal_into_state(st, &tenant, sig, true);
+                index_rl_signal_into_state(st, &tenant, sig, true)
+            } else {
+                Vec::new()
+            };
+            if !evicted.is_empty() {
+                self.record_partial_traces(&evicted);
             }
             return;
         }
@@ -54396,17 +54879,27 @@ impl TrajectDb {
                     }
                     return;
                 }
-                None => return, // Unattributed trace -> never leak into `"default"`!
+                None => {
+                    // Unattributed trace -> record so once spans arrive & a later signal indexes
+                    // the trace, sampling reloads this signal from `eval_lsm`!
+                    self.record_partial_trace(sig.trace_id);
+                    return;
+                }
             },
         };
         let Some(tenant) = resolved_tenant else {
             return;
         };
-        if let Ok(mut stores) = self.training_stores.write() {
+        let evicted = if let Ok(mut stores) = self.training_stores.write() {
             let st = stores
                 .entry(tenant.clone())
                 .or_insert_with(TenantTrainingState::new_default);
-            index_rl_signal_into_state(st, &tenant, sig, true);
+            index_rl_signal_into_state(st, &tenant, sig, true)
+        } else {
+            Vec::new()
+        };
+        if !evicted.is_empty() {
+            self.record_partial_traces(&evicted);
         }
     }
 
@@ -58934,57 +59427,65 @@ impl TrajectDb {
             .with_skip_zero_variance_groups(skip_zero_variance)
             .with_cursor_signing_key(cursor_key);
 
-        let (batches, _stats, has_more) = {
+        let skipped_traces = self.sync_partial_traces_for_tenant(&tenant);
+        let sampler = {
             let stores = self
                 .training_stores
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let empty_sampler;
-            let sampler = match stores.get(&tenant) {
-                Some(st) => &st.sampler,
-                None => {
-                    empty_sampler = GrpoStreamSampler::new();
-                    &empty_sampler
+            let mut sampler = GrpoStreamSampler::new();
+            if let Some(st) = stores.get(&tenant) {
+                let mut rollouts = Vec::new();
+                for (&tid, trace) in &st.traces {
+                    if skipped_traces.contains(&tid) {
+                        continue;
+                    }
+                    rollouts.clear();
+                    build_trace_rollouts(&tenant, tid, trace, &mut rollouts);
+                    for rec in rollouts.drain(..) {
+                        let _ = sampler.ingest_rollout(rec);
+                    }
                 }
-            };
-            if let Some(tok) = cursor_token {
-                let trimmed_tok = tok.trim();
-                if trimmed_tok.is_empty() {
-                    return Err(DbError::InvalidArgument(
-                        "cursor_token must not be empty when provided".into(),
-                    ));
-                }
-                let decoded =
-                    DistributedStreamCursor::decode_token(trimmed_tok, Some(&cursor_key))?;
-                if decoded.rank != rank_u32
-                    || decoded.world_size != world_u32
-                    || decoded.epoch != epoch
-                    || decoded.seed != seed
-                {
-                    return Err(DbError::InvalidArgument(format!(
-                        "cursor (rank={}, world_size={}, epoch={}, seed={}) does not match requested (rank={}, world_size={}, epoch={}, seed={})",
-                        decoded.rank,
-                        decoded.world_size,
-                        decoded.epoch,
-                        decoded.seed,
-                        rank_u32,
-                        world_u32,
-                        epoch,
-                        seed
-                    )));
-                }
-                sampler.resume_rank_batches_paged(&cfg, &decoded, max_batches, max_wire_bytes)?
-            } else {
-                sampler.sample_rank_batches_paged(
-                    &cfg,
+            }
+            sampler
+        };
+        let (batches, _stats, has_more) = if let Some(tok) = cursor_token {
+            let trimmed_tok = tok.trim();
+            if trimmed_tok.is_empty() {
+                return Err(DbError::InvalidArgument(
+                    "cursor_token must not be empty when provided".into(),
+                ));
+            }
+            let decoded =
+                DistributedStreamCursor::decode_token(trimmed_tok, Some(&cursor_key))?;
+            if decoded.rank != rank_u32
+                || decoded.world_size != world_u32
+                || decoded.epoch != epoch
+                || decoded.seed != seed
+            {
+                return Err(DbError::InvalidArgument(format!(
+                    "cursor (rank={}, world_size={}, epoch={}, seed={}) does not match requested (rank={}, world_size={}, epoch={}, seed={})",
+                    decoded.rank,
+                    decoded.world_size,
+                    decoded.epoch,
+                    decoded.seed,
                     rank_u32,
                     world_u32,
                     epoch,
-                    seed,
-                    max_batches,
-                    max_wire_bytes,
-                )?
+                    seed
+                )));
             }
+            sampler.resume_rank_batches_paged(&cfg, &decoded, max_batches, max_wire_bytes)?
+        } else {
+            sampler.sample_rank_batches_paged(
+                &cfg,
+                rank_u32,
+                world_u32,
+                epoch,
+                seed,
+                max_batches,
+                max_wire_bytes,
+            )?
         };
 
         let next_cursor = batches.last().map(|b| b.cursor_token.clone());
@@ -59002,6 +59503,7 @@ impl TrajectDb {
     /// Return live PER SumTree and GRPO distributed stream sampler telemetry scoped to `tenant_id`.
     pub fn training_stream_stats(&self, tenant_id: &str) -> Result<JsonValue> {
         let tenant = validate_store_label("tenant_id", tenant_id)?;
+        let skipped_traces = self.sync_partial_traces_for_tenant(&tenant);
         let stores = self
             .training_stores
             .read()
@@ -59009,6 +59511,16 @@ impl TrajectDb {
         let mut out = BTreeMap::new();
         out.insert("tenant_id".into(), JsonValue::String(tenant.clone()));
         if let Some(st) = stores.get(&tenant) {
+            let mut built_rows: usize = 0;
+            let mut scratch = Vec::new();
+            for (&tid, trace) in &st.traces {
+                if skipped_traces.contains(&tid) {
+                    continue;
+                }
+                scratch.clear();
+                build_trace_rollouts(&tenant, tid, trace, &mut scratch);
+                built_rows += scratch.len();
+            }
             out.insert("per_len".into(), JsonValue::Int(st.per_tree.len() as i64));
             out.insert(
                 "per_capacity".into(),
@@ -59029,21 +59541,12 @@ impl TrajectDb {
                 "per_recalibration_count".into(),
                 JsonValue::Int(st.per_tree.recalibration_count() as i64),
             );
-            out.insert(
-                "grpo_hot_rollouts".into(),
-                JsonValue::Int(st.sampler.hot_len() as i64),
-            );
-            out.insert(
-                "grpo_cold_batches".into(),
-                JsonValue::Int(st.sampler.cold_batch_count() as i64),
-            );
-            out.insert(
-                "grpo_cold_rollouts".into(),
-                JsonValue::Int(st.sampler.cold_len() as i64),
-            );
+            out.insert("grpo_hot_rollouts".into(), JsonValue::Int(built_rows as i64));
+            out.insert("grpo_cold_batches".into(), JsonValue::Int(0));
+            out.insert("grpo_cold_rollouts".into(), JsonValue::Int(0));
             out.insert(
                 "grpo_total_rollouts".into(),
-                JsonValue::Int(st.sampler.total_rollouts() as i64),
+                JsonValue::Int(built_rows as i64),
             );
             out.insert(
                 "total_ingested_rollouts".into(),
@@ -77590,5 +78093,164 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tomb_bak);
+    }
+
+    #[test]
+    fn live_grpo_small_cap_evicts_whole_traces_and_reloads_on_later_step() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_live_grpo_evict_reload_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+
+        // Configure a tight cap of 5 live entries for tenant "lab".
+        {
+            let mut stores = db.training_stores.write().unwrap();
+            let st = stores
+                .entry("lab".to_string())
+                .or_insert_with(TenantTrainingState::new_default);
+            st.max_live_entries = 5;
+        }
+
+        let tid1 = TraceId::new_random();
+        let tid2 = TraceId::new_random();
+        let tid3 = TraceId::new_random();
+        let now = now_unix_nanos();
+        for tid in [tid1, tid2, tid3] {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("tenant_id".into(), JsonValue::String("lab".into()));
+            db.ingest_spans(vec![Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "step".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                rollout_group_id: "p".into(),
+                start_ns: now,
+                end_ns: now + 1_000,
+                attributes: attrs,
+                ..Span::default()
+            }])
+            .unwrap();
+        }
+
+        // Trace 1: 2 steps (tokens 101, 102) -> live_entry_count = 2
+        for step in 1u32..=2 {
+            db.put_rl_signal_for_tenant(
+                "lab",
+                RlSignal {
+                    signal_id: format!("t1_s{step}"),
+                    trace_id: tid1,
+                    rollout_group_id: "p".into(),
+                    step_index: step,
+                    token_ids: vec![100 + step],
+                    loss_mask: vec![1],
+                    ..RlSignal::default()
+                },
+            )
+            .unwrap();
+        }
+        // Trace 2: 2 steps (tokens 201, 202) -> live_entry_count = 4
+        for step in 1u32..=2 {
+            db.put_rl_signal_for_tenant(
+                "lab",
+                RlSignal {
+                    signal_id: format!("t2_s{step}"),
+                    trace_id: tid2,
+                    rollout_group_id: "p".into(),
+                    step_index: step,
+                    token_ids: vec![200 + step],
+                    loss_mask: vec![1],
+                    outcome_reward: if step == 2 { Some(0.5) } else { None },
+                    ..RlSignal::default()
+                },
+            )
+            .unwrap();
+        }
+        // Trace 3: 2 steps (tokens 301, 302, reward 1.0) -> 6 > cap(5), so WHOLE Trace 1 is evicted!
+        for step in 1u32..=2 {
+            db.put_rl_signal_for_tenant(
+                "lab",
+                RlSignal {
+                    signal_id: format!("t3_s{step}"),
+                    trace_id: tid3,
+                    rollout_group_id: "p".into(),
+                    step_index: step,
+                    token_ids: vec![300 + step],
+                    loss_mask: vec![1],
+                    outcome_reward: if step == 2 { Some(1.0) } else { None },
+                    ..RlSignal::default()
+                },
+            )
+            .unwrap();
+        }
+
+        {
+            let stores = db.training_stores.read().unwrap();
+            let st = stores.get("lab").unwrap();
+            assert!(
+                !st.traces.contains_key(&tid1),
+                "least recently written trace must be evicted as a whole"
+            );
+            assert!(st.traces.contains_key(&tid2));
+            assert!(st.traces.contains_key(&tid3));
+            assert!(
+                st.live_entry_count <= 5,
+                "live_entry_count {} must remain <= cap 5",
+                st.live_entry_count
+            );
+        }
+        assert!(
+            db.partial_traces.read().unwrap().get(&tid1).is_some(),
+            "evicted trace must be recorded in partial_traces"
+        );
+
+        // Now step 3 arrives for evicted Trace 1 with reward 0.0 -> only step 3 is initially in RAM.
+        db.put_rl_signal_for_tenant(
+            "lab",
+            RlSignal {
+                signal_id: "t1_s3".into(),
+                trace_id: tid1,
+                rollout_group_id: "p".into(),
+                step_index: 3,
+                token_ids: vec![103],
+                loss_mask: vec![1],
+                outcome_reward: Some(0.0),
+                ..RlSignal::default()
+            },
+        )
+        .unwrap();
+
+        // Sampling reloads evicted steps 1 & 2 of Trace 1 from eval_lsm so its full [101, 102, 103]
+        // sequence streams alongside Trace 3 ([301, 302], reward 1.0).
+        let (batches, _) = db
+            .stream_grpo_batches("lab", 0, 1, 1, 0, 42, 2, 0, true, None)
+            .expect("stream_grpo_batches");
+        assert_eq!(batches.len(), 1);
+        let b = batches[0].packed.batch_size;
+        let seq = batches[0].packed.seq_len;
+        let toks = batches[0].packed.token_ids.as_i64_slice().unwrap();
+        let masks = batches[0].packed.attention_mask.as_slice();
+        let rews = batches[0].packed.rewards.as_f32_slice().unwrap();
+        let mut rows: Vec<(f32, Vec<i64>)> = Vec::new();
+        for i in 0..b {
+            let mut row_t = Vec::new();
+            for j in 0..seq {
+                if masks[i * seq + j] != 0 || toks[i * seq + j] != 0 {
+                    row_t.push(toks[i * seq + j]);
+                }
+            }
+            rows.push((rews[i], row_t));
+        }
+        rows.sort_by(|x, y| x.0.total_cmp(&y.0));
+        assert_eq!(rows.len(), 2, "expected Trace 1 (reloaded) + Trace 3: {rows:?}");
+        assert!((rows[0].0 - 0.0).abs() < 1e-6);
+        assert_eq!(rows[0].1, vec![101, 102, 103], "reloaded trace 1 must stitch all 3 steps");
+        assert!((rows[1].0 - 1.0).abs() < 1e-6);
+        assert_eq!(rows[1].1, vec![301, 302]);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

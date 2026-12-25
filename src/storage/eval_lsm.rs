@@ -6288,6 +6288,14 @@ impl EvalLsmStore {
             .collect()
     }
 
+    pub fn rl_signals_for_trace(&self, trace_id: TraceId) -> Result<Vec<RlSignal>> {
+        let prefix = format!("{}:", trace_id.to_hex());
+        let rows = self.scan_prefix(LsmNamespace::RlSignal, &prefix)?;
+        rows.into_iter()
+            .map(|(_, b)| RlSignal::decode_bin(&b))
+            .collect()
+    }
+
     pub fn put_memory(&mut self, mem: &MemoryRecord) -> Result<()> {
         self.put_raw(
             LsmNamespace::Memory,

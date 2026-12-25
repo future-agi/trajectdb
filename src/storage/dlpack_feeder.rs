@@ -6260,14 +6260,20 @@ impl GrpoStreamSampler {
 
         let rank_groups: Vec<EligibleGroup> = eligible.drain(start..start + len).collect();
 
-        // Compute deterministic partition fingerprint over the ordered group IDs + member rollout IDs.
-        let mut fp_buf = Vec::with_capacity(rank_groups.len() * 16 + 16);
+        // Compute deterministic partition fingerprint over the ordered group IDs + member rollout IDs,
+        // reward bits, and token IDs (excluding attention_mask since cold batches normalize it).
+        let mut fp_buf = Vec::with_capacity(rank_groups.len() * 32 + 16);
         fp_buf.extend_from_slice(&(rank_groups.len() as u64).to_le_bytes());
         for g in &rank_groups {
             fp_buf.extend_from_slice(&g.group_id.to_le_bytes());
             fp_buf.extend_from_slice(&(g.members.len() as u64).to_le_bytes());
             for (rec, _) in &g.members {
                 fp_buf.extend_from_slice(&rec.rollout_id.to_le_bytes());
+                fp_buf.extend_from_slice(&rec.reward.to_bits().to_le_bytes());
+                fp_buf.extend_from_slice(&(rec.token_ids.len() as u64).to_le_bytes());
+                for &tok in &rec.token_ids {
+                    fp_buf.extend_from_slice(&tok.to_le_bytes());
+                }
             }
         }
         let fp_hash = blake3_hash(&fp_buf);
@@ -7646,5 +7652,70 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), total);
+    }
+
+    #[test]
+    fn grpo_cursor_fingerprint_rejects_changed_tokens_and_rewards_on_same_rollout_id() {
+        let key = [0x5Au8; 32];
+        let cfg = GrpoSamplerConfig::new("lab", 2, 1)
+            .with_skip_zero_variance_groups(true)
+            .with_cursor_signing_key(key);
+
+        let mk = |rid: u64, gid: u64, rew: f32, toks: Vec<i64>, mask: Vec<u8>| GrpoRolloutRecord {
+            rollout_id: rid,
+            rollout_group_id: gid,
+            tenant_id: "lab".into(),
+            generation_id: String::new(),
+            policy_version: 0,
+            token_ids: toks,
+            attention_mask: mask,
+            reward: rew,
+        };
+
+        let mut sampler = GrpoStreamSampler::new();
+        sampler.ingest_rollout(mk(100, 1, 0.0, vec![1, 2], vec![0, 1])).unwrap();
+        sampler.ingest_rollout(mk(101, 1, 1.0, vec![3, 4], vec![1, 1])).unwrap();
+        sampler.ingest_rollout(mk(200, 2, 0.0, vec![5, 6], vec![1, 1])).unwrap();
+        sampler.ingest_rollout(mk(201, 2, 1.0, vec![7, 8], vec![1, 1])).unwrap();
+
+        let (page1, _, has_more) = sampler
+            .sample_rank_batches_paged(&cfg, 0, 1, 0, 42, Some(1), None)
+            .unwrap();
+        assert_eq!(page1.len(), 1);
+        assert!(has_more);
+        let cursor = DistributedStreamCursor::decode_token(&page1[0].cursor_token, Some(&key)).unwrap();
+
+        // Flushing hot -> cold normalizes masks but leaves reward & tokens intact: resume MUST succeed
+        sampler.flush_hot_to_cold().unwrap();
+        let (page2, _, _) = sampler
+            .resume_rank_batches_paged(&cfg, &cursor, Some(1), None)
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+
+        // Late step changes token_ids on existing rollout_id 100 (same reward & group) -> MUST fail fingerprint!
+        let mut mutated_toks = sampler.clone();
+        mutated_toks
+            .ingest_rollout(mk(100, 1, 0.0, vec![1, 2, 99], vec![0, 1, 1]))
+            .unwrap();
+        let err_tok = mutated_toks
+            .resume_rank_batches_paged(&cfg, &cursor, Some(1), None)
+            .unwrap_err();
+        assert!(
+            err_tok.to_string().contains("partition fingerprint mismatch"),
+            "changed tokens must invalidate cursor: {err_tok}"
+        );
+
+        // Late step changes reward on existing rollout_id 100 (same tokens & group) -> MUST fail fingerprint!
+        let mut mutated_rew = sampler;
+        mutated_rew
+            .ingest_rollout(mk(100, 1, 0.25, vec![1, 2], vec![0, 1]))
+            .unwrap();
+        let err_rew = mutated_rew
+            .resume_rank_batches_paged(&cfg, &cursor, Some(1), None)
+            .unwrap_err();
+        assert!(
+            err_rew.to_string().contains("partition fingerprint mismatch"),
+            "changed reward must invalidate cursor: {err_rew}"
+        );
     }
 }
