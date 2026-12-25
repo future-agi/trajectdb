@@ -26999,8 +26999,8 @@ fn unwrap_explain_stmt(stmt: &crate::query::ast::Statement) -> &crate::query::as
 }
 
 /// Leader pre-check for nested `POSITION`/`SUBSTRING`/`SUBSTR` calls in a replicated SQL text:
-/// - Fast path: non-`COPY` texts with `<= 12` raw call-site occurrences of
-///   `position`/`substring`/`substr` followed by `(` pass without lexing.
+/// - Fast path: non-`COPY` texts with `<= 12` raw word occurrences of
+///   `position`/`substring`/`substr` pass without lexing.
 /// - Otherwise: checks exact nesting over the whole text, parser-extracted inner SQL
 ///   (`sql_template`, `query_sql`), and `COPY '<text>' TO` table expressions across all three
 ///   dialect readings (Standard, ClickHouse current escapes, ClickHouse legacy escapes),

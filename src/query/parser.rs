@@ -9040,15 +9040,13 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
     Ok(item)
 }
 
-/// Fast, infallible raw-text counter for `position`, `substring`, and `substr` call sites
-/// (any ASCII letter case, strings and comments included).
+/// Fast, infallible, strictly O(N) raw-text word counter for `position`, `substring`, and
+/// `substr` (any ASCII letter case, strings and comments included).
 ///
-/// Counts only occurrences followed by `(` (allowing an optional closing backtick and any
-/// intervening whitespace or SQL comments), so column or identifier lists such as
-/// `joint_position_1, ..., joint_position_14` do not trigger lexing. Every token matching
-/// one of those names directly before `(` in `tokenize_query_with_dialect` appears in this
-/// form, so a non-`COPY` text with at most `N` occurrences can never contain more than `N`
-/// nested calls under any dialect, escape rule, or parser cutout.
+/// Every token matching one of those names in `tokenize_query_with_dialect` appears as a
+/// contiguous ASCII-letter run in `sql`, so a non-`COPY` text with at most `N` occurrences
+/// can never contain more than `N` nested calls under any dialect, escape rule, or parser
+/// cutout.
 #[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub(crate) fn count_first_arg_call_words(sql: &str) -> usize {
     let bytes = sql.as_bytes();
@@ -9067,13 +9065,7 @@ pub(crate) fn count_first_arg_call_words(sql: &str) -> usize {
                 || word.eq_ignore_ascii_case(b"substring")
                 || word.eq_ignore_ascii_case(b"substr")
             {
-                let mut rest = &sql[i..];
-                if let Some(after_bt) = rest.strip_prefix('`') {
-                    rest = after_bt;
-                }
-                if skip_ws_and_comments(rest).starts_with('(') {
-                    count += 1;
-                }
+                count += 1;
             }
         } else {
             i += 1;
@@ -9420,8 +9412,8 @@ pub(crate) fn nested_first_arg_call_depth(sql: &str, dialect: SqlDialect) -> Res
 
 /// Fast-path + fail-closed gate check for nested `POSITION` / `SUBSTRING` / `SUBSTR` calls.
 ///
-/// First counts raw call-site occurrences of `position`, `substring`, and `substr` followed
-/// by `(` (any case, strings and comments included). For non-`COPY` statements with `<= limit`
+/// First counts raw word occurrences of `position`, `substring`, and `substr` (any case,
+/// strings and comments included). For non-`COPY` statements with `<= limit`
 /// occurrences, returns `Ok(false)` without lexing. Otherwise runs [`nested_first_arg_call_depth`]
 /// and returns `Ok(depth > limit)`, propagating any tokenization error in `dialect` so callers
 /// fail closed.
@@ -10855,9 +10847,9 @@ mod first_arg_linear_and_needle_depth_tests {
             1
         );
 
-        // Word-followed-by-`(` and `$n -> 0` replacement in PREPARE:
-        // 14 `joint_position_*` columns with `$1..$14` stay at 0; 14 sequential `substring($i, 1)`
-        // stay at 1; 13 nested calls around `$1` report 13.
+        // `$n -> 0` replacement in PREPARE:
+        // 14 `joint_position_*` columns with `$1..$14` count 14 raw words, exact depth 0;
+        // 14 sequential `substring($i, 1)` stay at 1; 13 nested calls around `$1` report 13.
         let arm_cols = (1..=14)
             .map(|i| format!("joint_position_{i}"))
             .collect::<Vec<_>>()
@@ -10867,7 +10859,7 @@ mod first_arg_linear_and_needle_depth_tests {
             .collect::<Vec<_>>()
             .join(", ");
         let arm_prepare = format!("PREPARE ins AS INSERT INTO arm ({arm_cols}) VALUES ({arm_vals})");
-        assert_eq!(count_first_arg_call_words(&arm_prepare), 0);
+        assert_eq!(count_first_arg_call_words(&arm_prepare), 14);
         assert_eq!(
             nested_first_arg_call_depth(&arm_prepare, SqlDialect::Standard).unwrap(),
             0
@@ -10946,6 +10938,21 @@ mod first_arg_linear_and_needle_depth_tests {
                 12
             )
             .unwrap()
+        );
+
+        // Linear-time prefilter & depth check: 1 MiB of `position/*` repeated finishes within 1s
+        // in both Standard and ClickHouse dialects (both unterminated and closed comment forms).
+        let big_unclosed_comment = "position/*".repeat(105_000);
+        let big_closed_comment = format!("{big_unclosed_comment}*/");
+        let t0 = std::time::Instant::now();
+        for d in [SqlDialect::Standard, SqlDialect::ClickHouse] {
+            assert!(nested_first_arg_call_depth_exceeds(&big_unclosed_comment, d, 12).is_err());
+            assert!(!nested_first_arg_call_depth_exceeds(&big_closed_comment, d, 12).unwrap());
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "1 MiB position/* gate check must finish within 1s, took {:?}",
+            t0.elapsed()
         );
     }
 
