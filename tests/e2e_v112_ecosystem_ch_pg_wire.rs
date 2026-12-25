@@ -4093,3 +4093,300 @@ fn pgwire_coordinator_rejects_non_utf8_client_encoding_at_startup_and_set() {
     drop((s, coord, shard));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn unclosed_position_chain_keeps_server_alive() {
+    use std::collections::HashMap;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+    use trajectdb::codec::protobuf::ProtoWriter;
+    use trajectdb::server::grpc::FLIGHT_SQL_CMD_STATEMENT_QUERY;
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn write_h2(s: &mut TcpStream, ft: u8, fl: u8, sid: u32, body: &[u8]) {
+        let len = body.len() as u32;
+        let hdr = [
+            ((len >> 16) & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            (len & 0xff) as u8,
+            ft,
+            fl,
+            ((sid >> 24) & 0x7f) as u8,
+            ((sid >> 16) & 0xff) as u8,
+            ((sid >> 8) & 0xff) as u8,
+            (sid & 0xff) as u8,
+        ];
+        s.write_all(&hdr).unwrap();
+        if !body.is_empty() {
+            s.write_all(body).unwrap();
+        }
+    }
+
+    fn read_h2(s: &mut TcpStream) -> Option<(u8, u8, u32, Vec<u8>)> {
+        let mut hdr = [0u8; 9];
+        s.read_exact(&mut hdr).ok()?;
+        let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            s.read_exact(&mut body).ok()?;
+        }
+        let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+        Some((hdr[3], hdr[4], sid, body))
+    }
+
+    fn hpack_int(out: &mut Vec<u8>, bits: u8, mask: u8, mut v: usize) {
+        let maxp = (1usize << bits) - 1;
+        if v < maxp {
+            out.push(mask | (v as u8));
+        } else {
+            out.push(mask | (maxp as u8));
+            v -= maxp;
+            while v >= 128 {
+                out.push(((v & 0x7f) as u8) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+    }
+
+    fn hpack_lit(out: &mut Vec<u8>, k: &str, v: &str) {
+        out.push(0x00);
+        hpack_int(out, 7, 0x00, k.len());
+        out.extend_from_slice(k.as_bytes());
+        hpack_int(out, 7, 0x00, v.len());
+        out.extend_from_slice(v.as_bytes());
+    }
+
+    fn hpack_dec_int(d: &[u8], pos: &mut usize, bits: u8) -> Option<usize> {
+        let mask = ((1u16 << bits) - 1) as u8;
+        let mut v = (d.get(*pos)? & mask) as usize;
+        *pos += 1;
+        if v < mask as usize {
+            return Some(v);
+        }
+        let mut shift = 0u32;
+        loop {
+            let b = *d.get(*pos)?;
+            *pos += 1;
+            v += ((b & 0x7f) as usize) << shift;
+            if (b & 0x80) == 0 {
+                return Some(v);
+            }
+            shift += 7;
+        }
+    }
+
+    fn hpack_dec_str(d: &[u8], pos: &mut usize) -> Option<String> {
+        let len = hpack_dec_int(d, pos, 7)?;
+        let s = String::from_utf8(d.get(*pos..*pos + len)?.to_vec()).ok()?;
+        *pos += len;
+        Some(s)
+    }
+
+    fn decode_h2_hdrs(d: &[u8], out: &mut HashMap<String, String>) {
+        let mut pos = 0usize;
+        while pos < d.len() {
+            let b = d[pos];
+            if (b & 0x80) != 0 {
+                let _ = hpack_dec_int(d, &mut pos, 7);
+            } else if (b & 0x40) != 0 {
+                let idx = hpack_dec_int(d, &mut pos, 6).unwrap_or(0);
+                let k = if idx == 0 {
+                    hpack_dec_str(d, &mut pos).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let v = hpack_dec_str(d, &mut pos).unwrap_or_default();
+                if !k.is_empty() {
+                    out.insert(k.to_ascii_lowercase(), v);
+                }
+            } else if (b & 0x20) != 0 {
+                let _ = hpack_dec_int(d, &mut pos, 5);
+            } else {
+                let idx = hpack_dec_int(d, &mut pos, 4).unwrap_or(0);
+                let k = if idx == 0 {
+                    hpack_dec_str(d, &mut pos).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let v = hpack_dec_str(d, &mut pos).unwrap_or_default();
+                if !k.is_empty() {
+                    out.insert(k.to_ascii_lowercase(), v);
+                }
+            }
+        }
+    }
+
+    fn flight_get_flight_info(addr: &str, sql: &str) -> (u32, String) {
+        let mut qmsg = ProtoWriter::new();
+        qmsg.write_string(1, sql);
+        let mut any = ProtoWriter::new();
+        any.write_string(1, FLIGHT_SQL_CMD_STATEMENT_QUERY);
+        any.write_bytes(2, &qmsg.into_bytes());
+        let mut desc = ProtoWriter::new();
+        desc.write_varint(1, 2); // CMD
+        desc.write_bytes(2, &any.into_bytes());
+        let proto = desc.into_bytes();
+
+        let mut s = TcpStream::connect(addr).expect("connect flight grpc");
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+        write_h2(&mut s, 0x4, 0, 0, &[]);
+        let mut hdrs = Vec::new();
+        hpack_lit(&mut hdrs, ":method", "POST");
+        hpack_lit(&mut hdrs, ":scheme", "http");
+        hpack_lit(&mut hdrs, ":path", "/arrow.flight.protocol.FlightService/GetFlightInfo");
+        hpack_lit(&mut hdrs, "content-type", "application/grpc");
+        write_h2(&mut s, 0x1, 0x4, 1, &hdrs);
+
+        let mut packed = Vec::with_capacity(5 + proto.len());
+        packed.push(0);
+        packed.extend_from_slice(&(proto.len() as u32).to_be_bytes());
+        packed.extend_from_slice(&proto);
+        const MAX_DATA_CHUNK: usize = 16_384;
+        let chunks: Vec<&[u8]> = packed.chunks(MAX_DATA_CHUNK).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let flags = if i + 1 == chunks.len() { 0x1 } else { 0x0 };
+            write_h2(&mut s, 0x0, flags, 1, chunk);
+        }
+        s.flush().unwrap();
+
+        let mut rh = HashMap::new();
+        while let Some((ft, fl, sid, body)) = read_h2(&mut s) {
+            if ft == 0x4 && (fl & 0x1) == 0 {
+                write_h2(&mut s, 0x4, 0x1, 0, &[]);
+                let _ = s.flush();
+            } else if sid == 1 && ft == 0x1 {
+                decode_h2_hdrs(&body, &mut rh);
+                if (fl & 0x1) != 0 {
+                    break;
+                }
+            } else if sid == 1 && ft == 0x0 && (fl & 0x1) != 0 {
+                break;
+            }
+        }
+        let st = rh
+            .get("grpc-status")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(99);
+        let msg = rh.get("grpc-message").cloned().unwrap_or_default();
+        (st, msg)
+    }
+
+    let root = temp_dir("unclosed_position_server_alive");
+    std::fs::create_dir_all(&root).unwrap();
+    let listen = || {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string()
+    };
+    let http = listen();
+    let pg = listen();
+    let grpc = listen();
+
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+            .args([
+                "serve",
+                "--data",
+                root.join("data").to_str().unwrap(),
+                "--bind",
+                &http,
+                "--pg-bind",
+                &pg,
+                "--grpc-bind",
+                &grpc,
+                "--workers",
+                "2",
+            ])
+            .env_remove("TRAJECTDB_API_KEYS")
+            .env_remove("TRAJECTDB_API_KEYS_FILE")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn trajectdb serve"),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    for addr in [&http, &pg, &grpc] {
+        while TcpStream::connect(addr).is_err() {
+            assert!(
+                server.0.try_wait().unwrap().is_none(),
+                "server exited before listening on {addr}"
+            );
+            assert!(Instant::now() < deadline, "server startup timed out on {addr}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    let assert_healthz_ok = |label: &str| {
+        let resp = send_raw_http(&http, "GET", "/healthz", &[], b"");
+        assert_eq!(
+            resp.status, 200,
+            "/healthz must return 200 after {label}, got {}: {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        );
+    };
+    assert_healthz_ok("startup");
+
+    let bad_sql = format!("SELECT {}", "position(".repeat(200_000));
+
+    // 1. HTTP
+    let http_resp = send_raw_http(
+        &http,
+        "POST",
+        "/",
+        &[("Content-Type", "text/plain")],
+        bad_sql.as_bytes(),
+    );
+    assert_eq!(
+        http_resp.status, 400,
+        "HTTP unclosed position chain must return 400 parse error, got {}: {}",
+        http_resp.status,
+        String::from_utf8_lossy(&http_resp.body)
+    );
+    assert_healthz_ok("HTTP unclosed position chain");
+
+    // 2. PGwire
+    let (mut pg_stream, _) = pg_connect_with_params(&pg, &[("user", "trajectdb")]);
+    let pg_resp = pg_simple(&mut pg_stream, &bad_sql);
+    assert!(
+        pg_resp.error_code.is_some(),
+        "PGwire unclosed position chain must return a SQL parse error, got code={:?} ready={}",
+        pg_resp.error_code,
+        pg_resp.ready_status as char
+    );
+    assert_eq!(pg_resp.ready_status, b'I');
+    assert_eq!(
+        pg_simple(&mut pg_stream, "SELECT 1").rows,
+        vec![vec![Some(vec![b'1'])]]
+    );
+    drop(pg_stream);
+    assert_healthz_ok("PGwire unclosed position chain");
+
+    // 3. Arrow Flight SQL (gRPC)
+    let (grpc_status, grpc_msg) = flight_get_flight_info(&grpc, &bad_sql);
+    assert!(
+        grpc_status != 0 && grpc_status != 99,
+        "Flight SQL unclosed position chain must return a gRPC parse error status, got status={grpc_status} msg={grpc_msg}"
+    );
+    assert_healthz_ok("Flight SQL unclosed position chain");
+
+    assert!(
+        server.0.try_wait().unwrap().is_none(),
+        "server child process must remain alive after all three unclosed position chains"
+    );
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+}

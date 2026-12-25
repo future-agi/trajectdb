@@ -5601,6 +5601,11 @@ fn has_non_simple_browser_write_proof(req: &HttpRequest) -> bool {
 /// non-simple write proof, and DNS-rebinding `Host` validation) across all non-probe HTTP routes
 /// and SQL endpoints.
 ///
+/// Returns `Ok(true)` when header checks pass only subject to the deferred same-origin read-only
+/// `POST /` browser SQL body check (which the caller must enforce via
+/// [`check_read_only_browser_sql`] after authentication and before body decompression), and
+/// `Ok(false)` otherwise.
+///
 /// In unauthenticated loopback mode (`requires_auth == false`), arbitrary loopback origins on
 /// other ports (e.g. `http://localhost:8000` or `http://127.0.0.1:8000`) are REJECTED alongside
 /// private-LAN and external origins: ONLY the exact serving origin and explicit
@@ -5612,7 +5617,7 @@ pub(crate) fn check_cross_site_request_with_policy(
     is_health_or_metrics_probe: bool,
     is_public_ui: bool,
     policy: &HttpSecurityPolicy,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<bool, String> {
     let host_opt = req.headers.get("host").map(String::as_str);
 
     // 1. Host header validation in unauthenticated mode: reject non-loopback `Host` headers
@@ -5636,7 +5641,7 @@ pub(crate) fn check_cross_site_request_with_policy(
 
     // Read-only health/metrics probes and top-level static UI navigation do not leak/mutate DB data.
     if is_health_or_metrics_probe || is_public_ui {
-        return Ok(());
+        return Ok(false);
     }
 
     let origin_opt = req.headers.get("origin").map(String::as_str);
@@ -5681,21 +5686,25 @@ pub(crate) fn check_cross_site_request_with_policy(
     check_browser_write_proof(req, explicitly_allowed)
 }
 
-/// Defense-in-depth on state-changing browser writes, shared by standalone nodes and the
-/// coordinator. Call it only after the `Origin` header, when present, has been accepted.
+const BROWSER_WRITE_PROOF_ERR: &str = "forbidden: browser-Origin write requires non-simple Content-Type (e.g. application/json) or custom header (e.g. X-Requested-With)";
+
+/// Defense-in-depth header check on state-changing browser writes, shared by standalone nodes and
+/// the coordinator. Call it only after the `Origin` header, when present, has been accepted.
 ///
 /// A request whose method is not `GET`, `HEAD` or `OPTIONS` is refused when it carries
 /// `Sec-Fetch-Mode: no-cors`, or when it carries `Origin` without a non-simple `Content-Type`
-/// (e.g. `application/json`) or custom header. A same-origin `POST /` with no query string whose
-/// body parses as a read-only SQL statement passes. `explicitly_allowed` is true when `Origin`
-/// matched the operator allow-list; the read-only exception then does not apply.
+/// (e.g. `application/json`) or custom header. Never reads or parses `req.body`: when only the
+/// same-origin `POST /` (empty query string) read-only SQL exception could admit the request,
+/// returns `Ok(true)` so the caller runs [`check_read_only_browser_sql`] after authentication.
+/// `explicitly_allowed` is true when `Origin` matched the operator allow-list; the read-only
+/// exception then does not apply.
 pub(crate) fn check_browser_write_proof(
     req: &HttpRequest,
     explicitly_allowed: bool,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<bool, String> {
     let is_state_changing = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
     if !is_state_changing {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(sfm) = req.headers.get("sec-fetch-mode").map(String::as_str)
         && sfm.trim().eq_ignore_ascii_case("no-cors")
@@ -5703,22 +5712,32 @@ pub(crate) fn check_browser_write_proof(
         return Err("forbidden: no-cors state-changing browser request rejected".to_string());
     }
     if req.headers.contains_key("origin") && !has_non_simple_browser_write_proof(req) {
-        let is_same_origin_readonly_sql = !explicitly_allowed
+        if !explicitly_allowed
             && req.method == "POST"
             && req.path == "/"
             && req.query.trim().is_empty()
-            && std::str::from_utf8(&req.body)
-                .ok()
-                .and_then(|s| crate::query::parser::parse_query(s).ok())
-                .is_some_and(|stmt| crate::query::executor::is_read_only_sql_stmt(&stmt));
-        if !is_same_origin_readonly_sql {
-            return Err(
-                "forbidden: browser-Origin write requires non-simple Content-Type (e.g. application/json) or custom header (e.g. X-Requested-With)"
-                    .to_string(),
-            );
+        {
+            return Ok(true);
         }
+        return Err(BROWSER_WRITE_PROOF_ERR.to_string());
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Deferred body check for a same-origin `POST /` browser request carrying a simple
+/// `Content-Type` and no custom header. Run only after authentication succeeds and before body
+/// decompression: admits the request only when the raw wire body parses as a read-only SQL
+/// statement, otherwise returns the same `403` refusal message as [`check_browser_write_proof`].
+pub(crate) fn check_read_only_browser_sql(req: &HttpRequest) -> std::result::Result<(), String> {
+    let is_same_origin_readonly_sql = std::str::from_utf8(&req.body)
+        .ok()
+        .and_then(|s| crate::query::parser::parse_query(s).ok())
+        .is_some_and(|stmt| crate::query::executor::is_read_only_sql_stmt(&stmt));
+    if is_same_origin_readonly_sql {
+        Ok(())
+    } else {
+        Err(BROWSER_WRITE_PROOF_ERR.to_string())
+    }
 }
 
 /// Resolve the `Access-Control-Allow-Origin` value to echo for a request.

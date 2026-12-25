@@ -1,9 +1,14 @@
 //! Recursive-descent parser for ANSI SQL + ATQL Agent, RL, Memory, Robotics & Admin Commands
 //! with strict recursion-depth protection.
 
+use std::collections::HashSet;
+
 use crate::error::{DbError, Result};
 use crate::query::ast::*;
-use crate::query::lexer::{tokenize_query, tokenize_query_with_dialect_with_double_quotes, SqlDialect, Token};
+use crate::query::lexer::{
+    tokenize_query, tokenize_query_with_dialect_and_legacy_ch,
+    tokenize_query_with_dialect_with_double_quotes, SqlDialect, Token,
+};
 use crate::storage::custom_tables::ColumnEncryption;
 use crate::storage::relations::ColumnDef;
 
@@ -120,6 +125,8 @@ fn parse_query_inner(
         depth: 0,
         expr_nodes: 0,
         in_where_or_on: false,
+        position_not_in: HashSet::new(),
+        in_needle: false,
     };
     let stmt = p.parse_statement()?;
     if matches!(p.peek(), Token::Semicolon) {
@@ -209,8 +216,15 @@ fn eat_header_ident(s: &str) -> Option<(String, &str)> {
     Some((s[..end].to_string(), &s[end..]))
 }
 
-/// Parse `CREATE [OR REPLACE] VIEW [IF NOT EXISTS] [db.]<name> [ON CLUSTER ...] [(c1, c2, ...)] [COMMENT '...'] AS <select>`.
-fn try_parse_create_view(sql: &str, dialect: SqlDialect) -> Option<Result<Statement>> {
+struct CreateViewHeader<'a> {
+    name: String,
+    or_replace: bool,
+    if_not_exists: bool,
+    columns: Vec<String>,
+    query_sql: &'a str,
+}
+
+fn parse_create_view_header(sql: &str) -> Option<Result<CreateViewHeader<'_>>> {
     let mut rest = eat_header_kw(sql, "CREATE")?;
     let or_replace = if let Some(r1) = eat_header_kw(rest, "OR") {
         let r2 = eat_header_kw(r1, "REPLACE")?;
@@ -327,22 +341,34 @@ fn try_parse_create_view(sql: &str, dialect: SqlDialect) -> Option<Result<Statem
             )));
         }
     };
-    let query_sql = skip_ws_and_comments(after_as)
-        .trim_end_matches(';')
-        .trim()
-        .to_string();
+    let query_sql = skip_ws_and_comments(after_as).trim_end_matches(';').trim();
     if query_sql.is_empty() {
         return Some(Err(DbError::QueryParse(
             "empty SELECT body in CREATE VIEW".into(),
         )));
     }
-    match parse_query_inner(&query_sql, false, dialect, None) {
+    Some(Ok(CreateViewHeader {
+        name,
+        or_replace,
+        if_not_exists,
+        columns,
+        query_sql,
+    }))
+}
+
+/// Parse `CREATE [OR REPLACE] VIEW [IF NOT EXISTS] [db.]<name> [ON CLUSTER ...] [(c1, c2, ...)] [COMMENT '...'] AS <select>`.
+fn try_parse_create_view(sql: &str, dialect: SqlDialect) -> Option<Result<Statement>> {
+    let hdr = match parse_create_view_header(sql)? {
+        Ok(h) => h,
+        Err(e) => return Some(Err(e)),
+    };
+    match parse_query_inner(hdr.query_sql, false, dialect, None) {
         Ok(Statement::Select(_)) | Ok(Statement::SetOp { .. }) => Some(Ok(Statement::CreateView {
-            name,
-            or_replace,
-            if_not_exists,
-            columns,
-            query_sql,
+            name: hdr.name,
+            or_replace: hdr.or_replace,
+            if_not_exists: hdr.if_not_exists,
+            columns: hdr.columns,
+            query_sql: hdr.query_sql.to_string(),
         })),
         Ok(_) => Some(Err(DbError::QueryParse(
             "CREATE VIEW body must be a SELECT or UNION query".into(),
@@ -363,6 +389,8 @@ struct Parser<'a> {
     depth: usize,
     expr_nodes: usize,
     in_where_or_on: bool,
+    position_not_in: HashSet<(usize, bool, usize)>,
+    in_needle: bool,
 }
 
 impl Parser<'_> {
@@ -7709,10 +7737,38 @@ impl Parser<'_> {
                     }
                     // SQL-standard `POSITION(<needle> IN <haystack>)` -> swapped to ClickHouse
                     // `POSITION(<haystack>, <needle>)` while preserving ClickHouse 2-arg `position(haystack, needle)`.
-                    if name.eq_ignore_ascii_case("POSITION") {
+                    if name.eq_ignore_ascii_case("POSITION")
+                        && !matches!(self.peek(), Token::RParen | Token::Star)
+                        && !self
+                            .position_not_in
+                            .contains(&(self.pos, self.in_where_or_on, self.expr_nodes))
+                    {
                         let saved_pos = self.pos;
                         let saved_nodes = self.expr_nodes;
-                        if let Ok(needle) = self.parse_additive()
+                        let saved_depth = self.depth;
+                        let prev_in_needle = self.in_needle;
+                        self.in_needle = true;
+                        let count_needle_depth = prev_in_needle
+                            && crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                                crate::cluster::apply_level::LEVEL_POSITION_NEEDLE_DEPTH,
+                            );
+                        let needle_res = if count_needle_depth {
+                            match self.enter_depth() {
+                                Ok(()) => {
+                                    let r = self.parse_additive();
+                                    self.leave_depth();
+                                    r
+                                }
+                                Err(e) => {
+                                    self.leave_depth();
+                                    Err(e)
+                                }
+                            }
+                        } else {
+                            self.parse_additive()
+                        };
+                        self.in_needle = prev_in_needle;
+                        if let Ok(needle) = needle_res
                             && self.eat_kw("IN")
                         {
                             let haystack = self.parse_expr()?;
@@ -7726,19 +7782,21 @@ impl Parser<'_> {
                                 args: vec![haystack, needle],
                             });
                         }
+                        self.position_not_in
+                            .insert((saved_pos, self.in_where_or_on, saved_nodes));
                         self.pos = saved_pos;
                         self.expr_nodes = saved_nodes;
+                        self.depth = saved_depth;
                     }
                     // ANSI SQL `SUBSTRING(<expr> FROM <start> [FOR <len>])` / `SUBSTR(...)`
                     // while preserving comma-separated `SUBSTRING(expr, start [, len])` calls.
-                    if name.eq_ignore_ascii_case("SUBSTRING")
-                        || name.eq_ignore_ascii_case("SUBSTR")
+                    let mut pre_parsed_first_arg: Option<Expr> = None;
+                    if (name.eq_ignore_ascii_case("SUBSTRING")
+                        || name.eq_ignore_ascii_case("SUBSTR"))
+                        && !matches!(self.peek(), Token::RParen | Token::Star)
                     {
-                        let saved_pos = self.pos;
-                        let saved_nodes = self.expr_nodes;
-                        if let Ok(target) = self.parse_expr()
-                            && self.eat_kw("FROM")
-                        {
+                        let target = self.parse_expr()?;
+                        if self.eat_kw("FROM") {
                             let start_expr = self.parse_expr()?;
                             let mut args = vec![target, start_expr];
                             if self.eat_kw("FOR") {
@@ -7754,8 +7812,7 @@ impl Parser<'_> {
                                 args,
                             });
                         }
-                        self.pos = saved_pos;
-                        self.expr_nodes = saved_nodes;
+                        pre_parsed_first_arg = Some(target);
                     }
                     let func_upper_init = name.to_ascii_uppercase();
                     if matches!(
@@ -7952,23 +8009,32 @@ impl Parser<'_> {
                             | "MAPFILTER"
                     );
                     let mut args = Vec::new();
-                    if !matches!(self.peek(), Token::RParen) {
-                        loop {
-                            if matches!(self.peek(), Token::Star) {
-                                self.advance();
-                                args.push(Expr::Column("*".into()));
-                            } else if is_higher_order
-                                && let Some(lam) = self.try_parse_lambda()?
-                            {
-                                args.push(lam);
-                            } else {
-                                args.push(self.parse_expr()?);
-                            }
-                            if matches!(self.peek(), Token::Comma) {
-                                self.advance();
-                            } else {
-                                break;
-                            }
+                    let mut parse_more_args = if let Some(first) = pre_parsed_first_arg {
+                        args.push(first);
+                        if matches!(self.peek(), Token::Comma) {
+                            self.advance();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        !matches!(self.peek(), Token::RParen)
+                    };
+                    while parse_more_args {
+                        if matches!(self.peek(), Token::Star) {
+                            self.advance();
+                            args.push(Expr::Column("*".into()));
+                        } else if is_higher_order
+                            && let Some(lam) = self.try_parse_lambda()?
+                        {
+                            args.push(lam);
+                        } else {
+                            args.push(self.parse_expr()?);
+                        }
+                        if matches!(self.peek(), Token::Comma) {
+                            self.advance();
+                        } else {
+                            parse_more_args = false;
                         }
                     }
                     if !matches!(self.advance(), Token::RParen) {
@@ -8900,6 +8966,8 @@ pub(crate) fn parse_table_ref_str(raw: &str) -> Result<(TableRef, Option<String>
         depth: 0,
         expr_nodes: 0,
         in_where_or_on: false,
+        position_not_in: HashSet::new(),
+        in_needle: false,
     };
     let res = p.parse_table_ref_with_raw()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -8928,6 +8996,8 @@ pub(crate) fn parse_expr_str(raw: &str) -> Result<Expr> {
         depth: 0,
         expr_nodes: 0,
         in_where_or_on: false,
+        position_not_in: HashSet::new(),
+        in_needle: false,
     };
     let expr = p.parse_expr()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -8956,6 +9026,8 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
         depth: 0,
         expr_nodes: 0,
         in_where_or_on: false,
+        position_not_in: HashSet::new(),
+        in_needle: false,
     };
     let item = p.parse_single_order_by_item()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -8965,6 +9037,395 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
         )));
     }
     Ok(item)
+}
+
+/// Fast, infallible, strictly O(N) raw-text word counter for `position`, `substring`, and
+/// `substr` (any ASCII letter case, strings and comments included).
+///
+/// Every token matching one of those names in `tokenize_query_with_dialect` appears as a
+/// contiguous ASCII-letter run in `sql`, so a non-`COPY` text with at most `N` occurrences
+/// can never contain more than `N` nested calls under any dialect, escape rule, or parser
+/// cutout.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+pub(crate) fn count_first_arg_call_words(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < len {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let word = &bytes[start..i];
+            if word.eq_ignore_ascii_case(b"position")
+                || word.eq_ignore_ascii_case(b"substring")
+                || word.eq_ignore_ascii_case(b"substr")
+            {
+                count += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+/// Returns `true` when `sql` (possibly wrapped in `PREPARE ... AS` and/or `EXPLAIN ...`)
+/// starts with `COPY`, so `nested_first_arg_call_depth_exceeds` always inspects `COPY '<text>' TO`
+/// expansion even when escapes hide raw function-name letters in the string literal.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn sql_may_contain_copy_to(sql: &str) -> bool {
+    let mut cur = sql;
+    for _ in 0..=8 {
+        let mut s = cur;
+        while let Some(after_explain) = eat_header_kw(s, "EXPLAIN") {
+            s = eat_header_kw(after_explain, "ESTIMATE")
+                .or_else(|| eat_header_kw(after_explain, "ANALYZE"))
+                .or_else(|| eat_header_kw(after_explain, "PLAN"))
+                .or_else(|| eat_header_kw(after_explain, "PIPELINE"))
+                .or_else(|| eat_header_kw(after_explain, "SYNTAX"))
+                .or_else(|| eat_header_kw(after_explain, "AST"))
+                .unwrap_or(after_explain);
+        }
+        if eat_header_kw(s, "COPY").is_some() {
+            return true;
+        }
+        match extract_parser_inner_sql(cur) {
+            Some((inner, true)) => cur = inner,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Replace `$1..$N` prepared-statement placeholders with `0` before lexing, matching
+/// [`crate::query::executor::parse_prepared_template_probe`].
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn substitute_prepared_placeholders_zero(text: &str) -> Result<std::borrow::Cow<'_, str>> {
+    let bytes = text.as_bytes();
+    let mut max_idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(idx) = text[start..end].parse::<usize>()
+                && idx <= 1024
+            {
+                max_idx = max_idx.max(idx);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    if max_idx == 0 {
+        return Ok(std::borrow::Cow::Borrowed(text));
+    }
+    let num_params = vec!["0".to_string(); max_idx];
+    Ok(std::borrow::Cow::Owned(
+        crate::security::bind_prepared_params(text, &num_params)?,
+    ))
+}
+
+/// Extract the table/query string from a tokenized `[EXPLAIN ...] COPY <table> TO ...` statement,
+/// matching [`Parser::parse_statement_inner`] and `Statement::CopyTo` (`SELECT * FROM {table}`).
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn extract_copy_to_table_from_tokens(tokens: &[Token]) -> Option<String> {
+    let mut idx = 0usize;
+    while matches!(tokens.get(idx), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("EXPLAIN")) {
+        idx += 1;
+        if let Some(Token::Ident(sub)) = tokens.get(idx)
+            && (sub.eq_ignore_ascii_case("ESTIMATE")
+                || sub.eq_ignore_ascii_case("ANALYZE")
+                || sub.eq_ignore_ascii_case("PLAN")
+                || sub.eq_ignore_ascii_case("PIPELINE")
+                || sub.eq_ignore_ascii_case("SYNTAX")
+                || sub.eq_ignore_ascii_case("AST"))
+        {
+            idx += 1;
+        }
+    }
+    if !matches!(tokens.get(idx), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("COPY")) {
+        return None;
+    }
+    idx += 1;
+    let first = match tokens.get(idx)? {
+        Token::Ident(s) | Token::QuotedIdent(s) | Token::StringLit(s) => s.as_str(),
+        _ => return None,
+    };
+    idx += 1;
+    let table = if matches!(tokens.get(idx), Some(Token::Dot)) {
+        idx += 1;
+        let second = match tokens.get(idx)? {
+            Token::Ident(s) | Token::QuotedIdent(s) | Token::StringLit(s) => s.as_str(),
+            _ => return None,
+        };
+        idx += 1;
+        format!("{first}.{second}")
+    } else {
+        first.to_string()
+    };
+    if matches!(tokens.get(idx), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("TO")) {
+        Some(table)
+    } else {
+        None
+    }
+}
+
+/// Extract inner SQL text cut out by `parse_query_inner` before tokenization (`PREPARE`
+/// `sql_template`, `CREATE MATERIALIZED VIEW` `query_sql`, and `CREATE VIEW` `query_sql`).
+/// The boolean flag indicates whether `parse_query_inner` may cut out another layer (`PREPARE`).
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn extract_parser_inner_sql(sql: &str) -> Option<(&str, bool)> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("PREPARE ")
+        && let Some(as_pos) = upper.find(" AS ")
+    {
+        let header = trimmed[..as_pos].trim();
+        let sql_template = trimmed[as_pos + 4..].trim();
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() == 2
+            && parts[0].eq_ignore_ascii_case("PREPARE")
+            && !sql_template.is_empty()
+        {
+            return Some((sql_template, true));
+        }
+    }
+    if upper.starts_with("CREATE ")
+        && upper.contains("MATERIALIZED VIEW ")
+        && let Some(as_pos) = upper.find(" AS ")
+    {
+        let header = trimmed[..as_pos].trim();
+        let query_sql = trimmed[as_pos + 4..].trim();
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() == 4
+            && parts[0].eq_ignore_ascii_case("CREATE")
+            && parts[1].eq_ignore_ascii_case("MATERIALIZED")
+            && parts[2].eq_ignore_ascii_case("VIEW")
+            && !query_sql.is_empty()
+        {
+            return Some((query_sql, false));
+        }
+    }
+    if let Some(Ok(hdr)) = parse_create_view_header(trimmed) {
+        return Some((hdr.query_sql, false));
+    }
+    None
+}
+
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn nested_first_arg_call_depth_in_tokens(tokens: &[Token]) -> usize {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Prefix {
+        None,
+        PgCatalog,
+        PgCatalogDot,
+        OtherDot,
+        TargetCall,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Bracket {
+        TargetCall,
+        Paren,
+        Square,
+    }
+
+    let is_target_name = |name: &str| {
+        name.eq_ignore_ascii_case("POSITION")
+            || name.eq_ignore_ascii_case("SUBSTRING")
+            || name.eq_ignore_ascii_case("SUBSTR")
+    };
+
+    let mut stack: Vec<Bracket> = Vec::new();
+    let mut cur_depth: usize = 0;
+    let mut max_depth: usize = 0;
+    let mut prefix = Prefix::None;
+
+    for tok in tokens {
+        match tok {
+            Token::Eof => break,
+            Token::LParen => {
+                if prefix == Prefix::TargetCall {
+                    stack.push(Bracket::TargetCall);
+                    cur_depth += 1;
+                    if cur_depth > max_depth {
+                        max_depth = cur_depth;
+                    }
+                } else {
+                    stack.push(Bracket::Paren);
+                }
+                prefix = Prefix::None;
+            }
+            Token::RParen => {
+                while stack.last() == Some(&Bracket::Square) {
+                    stack.pop();
+                }
+                if stack.pop() == Some(Bracket::TargetCall) {
+                    cur_depth = cur_depth.saturating_sub(1);
+                }
+                prefix = Prefix::None;
+            }
+            Token::LBracket => {
+                stack.push(Bracket::Square);
+                prefix = Prefix::None;
+            }
+            Token::RBracket => {
+                if stack.last() == Some(&Bracket::Square) {
+                    stack.pop();
+                }
+                prefix = Prefix::None;
+            }
+            Token::Ident(name) | Token::QuotedIdent(name) => {
+                prefix = match prefix {
+                    Prefix::OtherDot => Prefix::None,
+                    Prefix::PgCatalogDot => {
+                        if is_target_name(name) {
+                            Prefix::TargetCall
+                        } else {
+                            Prefix::None
+                        }
+                    }
+                    _ => {
+                        if name.eq_ignore_ascii_case("pg_catalog") {
+                            Prefix::PgCatalog
+                        } else if is_target_name(name) {
+                            Prefix::TargetCall
+                        } else {
+                            Prefix::None
+                        }
+                    }
+                };
+            }
+            Token::Dot => {
+                prefix = if prefix == Prefix::PgCatalog {
+                    Prefix::PgCatalogDot
+                } else {
+                    Prefix::OtherDot
+                };
+            }
+            _ => {
+                prefix = Prefix::None;
+            }
+        }
+    }
+
+    max_depth
+}
+
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn nested_first_arg_call_depth_exact_one(
+    text: &str,
+    request_dialect: SqlDialect,
+    allow_copy: bool,
+) -> Result<usize> {
+    const READINGS: [(SqlDialect, bool); 3] = [
+        (SqlDialect::Standard, false),
+        (SqlDialect::ClickHouse, false),
+        (SqlDialect::ClickHouse, true),
+    ];
+    let mut max_depth = 0usize;
+    for (d, legacy_ch) in READINGS {
+        let required = d == request_dialect;
+        let tokens = match tokenize_query_with_dialect_and_legacy_ch(text, d, legacy_ch) {
+            Ok(tokens) => tokens,
+            Err(err) if required => return Err(err),
+            Err(_) => continue,
+        };
+        let depth = nested_first_arg_call_depth_in_tokens(&tokens);
+        if depth > max_depth {
+            max_depth = depth;
+        }
+        if allow_copy && let Some(copy_table) = extract_copy_to_table_from_tokens(&tokens) {
+            let expanded = format!("SELECT * FROM {copy_table}");
+            match nested_first_arg_call_depth_exact_one(&expanded, SqlDialect::Standard, false) {
+                Ok(copy_depth) => {
+                    if copy_depth > max_depth {
+                        max_depth = copy_depth;
+                    }
+                }
+                Err(err) if required => return Err(err),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(max_depth)
+}
+
+/// Exact single-pass token-level counter of nested `POSITION` / `SUBSTRING` / `SUBSTR` calls.
+///
+/// Walks the tokenized SQL once with an explicit bracket stack and counts every
+/// `POSITION` / `SUBSTRING` / `SUBSTR` identifier (unquoted or quoted, case-insensitive,
+/// bare or prefixed with `pg_catalog.`) standing directly before `(`, with no exception
+/// for `IN` or `FROM`. Checks the whole text, any inner SQL extracted before tokenization
+/// (`PREPARE` `sql_template`, `CREATE VIEW` / `CREATE MATERIALIZED VIEW` `query_sql`), and
+/// any `COPY '<text>' TO` table expression (expanded into `SELECT * FROM ...`), substituting
+/// `$n` prepared placeholders with `0` for `PREPARE` texts. Evaluates every text under all
+/// three readings (`SqlDialect::Standard`, `SqlDialect::ClickHouse` current escapes, and
+/// `SqlDialect::ClickHouse` legacy escapes), returning the maximum depth observed. Tokenization
+/// errors in readings other than `dialect` are skipped; errors in `dialect` fail closed (`Err`).
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+pub(crate) fn nested_first_arg_call_depth(sql: &str, dialect: SqlDialect) -> Result<usize> {
+    let first_inner = extract_parser_inner_sql(sql);
+    let in_prepare = matches!(first_inner, Some((_, true)));
+    let prepared_whole = if in_prepare {
+        substitute_prepared_placeholders_zero(sql)?
+    } else {
+        std::borrow::Cow::Borrowed(sql)
+    };
+    let mut max_depth = nested_first_arg_call_depth_exact_one(&prepared_whole, dialect, true)?;
+    let mut remaining_layers = 8usize;
+    let mut next_inner = first_inner;
+    while let Some((inner, recurse)) = next_inner {
+        let prepared_inner = if in_prepare {
+            substitute_prepared_placeholders_zero(inner)?
+        } else {
+            std::borrow::Cow::Borrowed(inner)
+        };
+        let inner_depth = nested_first_arg_call_depth_exact_one(&prepared_inner, dialect, true)?;
+        if inner_depth > max_depth {
+            max_depth = inner_depth;
+        }
+        if !recurse {
+            break;
+        }
+        if remaining_layers == 0 {
+            return Err(DbError::QueryParse(
+                "nested PREPARE template depth limit exceeded".into(),
+            ));
+        }
+        remaining_layers -= 1;
+        next_inner = extract_parser_inner_sql(inner);
+    }
+
+    Ok(max_depth)
+}
+
+/// Fast-path + fail-closed gate check for nested `POSITION` / `SUBSTRING` / `SUBSTR` calls.
+///
+/// First counts raw word occurrences of `position`, `substring`, and `substr` (any case,
+/// strings and comments included). For non-`COPY` statements with `<= limit`
+/// occurrences, returns `Ok(false)` without lexing. Otherwise runs [`nested_first_arg_call_depth`]
+/// and returns `Ok(depth > limit)`, propagating any tokenization error in `dialect` so callers
+/// fail closed.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+pub(crate) fn nested_first_arg_call_depth_exceeds(
+    sql: &str,
+    dialect: SqlDialect,
+    limit: usize,
+) -> Result<bool> {
+    if !sql_may_contain_copy_to(sql) && count_first_arg_call_words(sql) <= limit {
+        return Ok(false);
+    }
+    Ok(nested_first_arg_call_depth(sql, dialect)? > limit)
 }
 
 #[cfg(test)]
@@ -10019,5 +10480,513 @@ mod branch_clause_quoted_name_tests {
         assert_eq!(branch_of("SELECT * FROM spans BRANCH 'feature'").as_deref(), Some("feature"));
         assert_eq!(branch_of("SELECT * FROM spans BRANCH feature").as_deref(), Some("feature"));
         assert_eq!(branch_of("SELECT * FROM spans").as_deref(), None);
+    }
+}
+
+#[cfg(test)]
+mod first_arg_linear_and_needle_depth_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn nested_first_arguments_finish() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("nested-first-arg-deadline".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let sub40 = format!("SELECT {}'a'{}", "substring(".repeat(40), ",1)".repeat(40));
+                let pos40 = format!("SELECT {}'a'{}", "position(".repeat(40), ",'x')".repeat(40));
+                let unclosed_sub60 = format!("SELECT {}", "substring(".repeat(60));
+                let r_sub40 = parse_query(&sub40).is_ok();
+                let r_pos40 = parse_query(&pos40).is_ok();
+                let r_unclosed = matches!(parse_query(&unclosed_sub60), Err(DbError::QueryParse(_)));
+                let _ = tx.send((r_sub40, r_pos40, r_unclosed));
+            })
+            .expect("spawn parser deadline thread");
+
+        let (r_sub40, r_pos40, r_unclosed) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("nested SUBSTRING/POSITION first arguments must finish well within 5s");
+        assert!(r_sub40, "40-deep comma SUBSTRING must parse Ok");
+        assert!(r_pos40, "40-deep comma POSITION must parse Ok");
+        assert!(r_unclosed, "60-deep unclosed SUBSTRING must return QueryParse Err");
+    }
+
+    #[test]
+    fn first_argument_trees_unchanged() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let sum100 = vec!["1"; 100].join("+");
+        let twenty_pos = format!(
+            "SELECT {}",
+            vec![format!("position({sum100}, 'x')"); 20].join(", ")
+        );
+        let stmt_cases = [
+            "SELECT position('a' IN 'b')",
+            "SELECT position(NOT(a), 'x')",
+            "SELECT substring(s FROM 2 FOR 3)",
+            "SELECT substring(*)",
+            twenty_pos.as_str(),
+        ];
+
+        for sql in stmt_cases {
+            let direct = format!("{:?}", parse_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}")));
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                for level in [1u32, 2, 3] {
+                    let _scope = ApplyLevelScope::enter(level);
+                    let at_level = format!(
+                        "{:?}",
+                        parse_query(sql)
+                            .unwrap_or_else(|e| panic!("level {level} {sql}: {e:?}"))
+                    );
+                    assert_eq!(
+                        at_level, direct,
+                        "AST differed at apply level {level} for `{sql}`"
+                    );
+                }
+            });
+        }
+
+        // Verify key structural invariants of the parsed trees.
+        assert_eq!(
+            parse_expr_str("position('a' IN 'b')").unwrap(),
+            Expr::Function {
+                name: "POSITION".into(),
+                args: vec![
+                    Expr::Literal(Literal::Str("b".into())),
+                    Expr::Literal(Literal::Str("a".into())),
+                ],
+            }
+        );
+        assert_eq!(
+            parse_expr_str("position(NOT(a), 'x')").unwrap(),
+            Expr::Function {
+                name: "POSITION".into(),
+                args: vec![
+                    Expr::Not(Box::new(Expr::Column("a".into()))),
+                    Expr::Literal(Literal::Str("x".into())),
+                ],
+            }
+        );
+        assert_eq!(
+            parse_expr_str("substring(s FROM 2 FOR 3)").unwrap(),
+            Expr::Function {
+                name: "SUBSTRING".into(),
+                args: vec![
+                    Expr::Column("s".into()),
+                    Expr::Literal(Literal::Int(2)),
+                    Expr::Literal(Literal::Int(3)),
+                ],
+            }
+        );
+        assert_eq!(
+            parse_expr_str("substring(*)").unwrap(),
+            Expr::Function {
+                name: "SUBSTRING".into(),
+                args: vec![Expr::Column("*".into())],
+            }
+        );
+
+        let plus127 = format!("position({} IN 'b')", vec!["1"; 128].join("+"));
+        let nest63 = format!("position({}'a'{} IN 'b')", "(".repeat(63), ")".repeat(63));
+        for expr_sql in [plus127.as_str(), nest63.as_str()] {
+            let direct = parse_expr_str(expr_sql)
+                .unwrap_or_else(|e| panic!("direct parse_expr_str `{expr_sql}`: {e:?}"));
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                for level in [1u32, 2, 3] {
+                    let _scope = ApplyLevelScope::enter(level);
+                    let at_level = parse_expr_str(expr_sql).unwrap_or_else(|e| {
+                        panic!("level {level} parse_expr_str `{expr_sql}`: {e:?}")
+                    });
+                    assert_eq!(
+                        at_level, direct,
+                        "parse_expr_str AST differed at apply level {level}"
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn needle_depth_by_level() {
+        use crate::cluster::apply_level::{with_forwarded_apply_level, ApplyLevelScope};
+
+        let h = std::thread::Builder::new()
+            .name("needle-depth-by-level".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let sql = format!(
+                    "SELECT {}'a'{}",
+                    "position(".repeat(70),
+                    " IN 'b')".repeat(70)
+                );
+
+                // Direct parse uses level-3 needle depth -> Err.
+                assert!(
+                    matches!(parse_query(&sql), Err(DbError::QueryParse(_))),
+                    "direct parse of 70-deep POSITION needle must fail"
+                );
+
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                    {
+                        let _l1 = ApplyLevelScope::enter(1);
+                        assert!(
+                            parse_query(&sql).is_ok(),
+                            "level-1 apply must preserve uncounted POSITION needle depth"
+                        );
+                    }
+                    {
+                        let _l2 = ApplyLevelScope::enter(2);
+                        assert!(
+                            parse_query(&sql).is_ok(),
+                            "level-2 apply must preserve uncounted POSITION needle depth"
+                        );
+                    }
+                    {
+                        let _l3 = ApplyLevelScope::enter(3);
+                        assert!(
+                            matches!(parse_query(&sql), Err(DbError::QueryParse(_))),
+                            "level-3 apply must enforce POSITION needle depth"
+                        );
+                    }
+                });
+
+                // Forwarded apply level 2 preserves legacy depth; forwarded level 3 enforces it.
+                assert!(
+                    with_forwarded_apply_level(Some(2), || parse_query(&sql)).is_ok(),
+                    "with_forwarded_apply_level(Some(2)) must allow 70-deep POSITION needle"
+                );
+                assert!(
+                    matches!(
+                        with_forwarded_apply_level(Some(3), || parse_query(&sql)),
+                        Err(DbError::QueryParse(_))
+                    ),
+                    "with_forwarded_apply_level(Some(3)) must reject 70-deep POSITION needle"
+                );
+            })
+            .expect("spawn 8 MiB stack thread for needle_depth_by_level");
+        h.join().expect("needle_depth_by_level thread panicked");
+    }
+
+    #[test]
+    fn nested_first_arg_call_depth_counts_all_forms() {
+        // Sequential calls stay at depth 1.
+        let seq = format!("SELECT {}", vec!["substring('a', 1)"; 20].join(" || "));
+        assert_eq!(
+            nested_first_arg_call_depth(&seq, SqlDialect::Standard).unwrap(),
+            1
+        );
+
+        // Bare, backtick-quoted, and `pg_catalog.`-qualified calls count; other dotted prefixes do not.
+        assert_eq!(
+            nested_first_arg_call_depth(
+                "SELECT pg_catalog.substring(pg_catalog.position(`SUBSTR`('a', 1), 'x'), 1)",
+                SqlDialect::Standard,
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            nested_first_arg_call_depth(
+                "SELECT t.substring(db.pg_catalog.position('a', 'x'), 1)",
+                SqlDialect::Standard,
+            )
+            .unwrap(),
+            0
+        );
+
+        // `IS DISTINCT FROM` and `c IN (...)` inside first arguments do not reset nesting.
+        let mut distinct_13 = "'a'".to_string();
+        for _ in 0..13 {
+            distinct_13 = format!(
+                "substring(CASE WHEN id IS DISTINCT FROM 2 THEN {distinct_13} ELSE 'z' END, 1)"
+            );
+        }
+        assert_eq!(
+            nested_first_arg_call_depth(&format!("SELECT {distinct_13}"), SqlDialect::Standard)
+                .unwrap(),
+            13
+        );
+
+        let mut in_list_13 = "'a'".to_string();
+        for _ in 0..13 {
+            in_list_13 = format!(
+                "position(CASE WHEN a = b AND c IN (1, 2) THEN {in_list_13} ELSE 'z' END, 'x')"
+            );
+        }
+        assert_eq!(
+            nested_first_arg_call_depth(&format!("SELECT {in_list_13}"), SqlDialect::Standard)
+                .unwrap(),
+            13
+        );
+
+        // No exception for IN or FROM forms, and PREPARE templates are counted directly.
+        let in_form_15 = format!(
+            "PREPARE p AS SELECT {}'a'{}",
+            "position(".repeat(15),
+            " IN 'b')".repeat(15)
+        );
+        assert_eq!(
+            nested_first_arg_call_depth(&in_form_15, SqlDialect::Standard).unwrap(),
+            15
+        );
+
+        // Fast path: <= 12 raw word occurrences lets text through without failing even on syntax
+        // tokens that require later binding or legacy rules.
+        assert!(!nested_first_arg_call_depth_exceeds(
+            "PREPARE p AS SELECT substring($1, 1)",
+            SqlDialect::Standard,
+            12,
+        )
+        .unwrap());
+        assert!(!nested_first_arg_call_depth_exceeds(
+            r"SELECT '\xZZ', substring('a', 1)",
+            SqlDialect::ClickHouse,
+            12,
+        )
+        .unwrap());
+
+        // Above 12 raw word occurrences: tokenization errors fail closed (never return 0).
+        let sub_13 = format!("{}'a'{}", "substring(".repeat(13), ",1)".repeat(13));
+        assert!(
+            nested_first_arg_call_depth_exceeds(
+                &format!(r"SELECT '\xZZ' || {sub_13}"),
+                SqlDialect::ClickHouse,
+                12,
+            )
+            .is_err(),
+            "ClickHouse escape that fails current rules must fail closed"
+        );
+        assert!(
+            nested_first_arg_call_depth_exceeds(
+                &format!("CREATE MATERIALIZED VIEW mv@bad AS SELECT {sub_13}"),
+                SqlDialect::Standard,
+                12,
+            )
+            .is_err(),
+            "MV name that fails whole-text lexing must fail closed"
+        );
+        assert!(
+            nested_first_arg_call_depth_exceeds(
+                &format!(r"CREATE VIEW 'v\'bad' AS SELECT {sub_13}"),
+                SqlDialect::Standard,
+                12,
+            )
+            .is_err(),
+            "CREATE VIEW header that fails whole-text lexing must fail closed"
+        );
+
+        // Commented-out MV header cuts out inner `query_sql` and takes the max depth.
+        assert_eq!(
+            nested_first_arg_call_depth(
+                &format!("CREATE MATERIALIZED VIEW mv--x AS SELECT {sub_13}"),
+                SqlDialect::Standard,
+            )
+            .unwrap(),
+            13
+        );
+        assert!(nested_first_arg_call_depth_exceeds(
+            &format!("CREATE MATERIALIZED VIEW mv--x AS SELECT {sub_13}"),
+            SqlDialect::Standard,
+            12,
+        )
+        .unwrap());
+
+        // Positive control: many occurrences inside a string literal (with and without `(`)
+        // do not exceed depth 12.
+        let long_str = "position substring substr ".repeat(20);
+        let long_call_str = "position( substring( substr( ".repeat(20);
+        for lit in [&long_str, &long_call_str] {
+            assert!(!nested_first_arg_call_depth_exceeds(
+                &format!("INSERT INTO t VALUES (1, '{lit}')"),
+                SqlDialect::Standard,
+                12,
+            )
+            .unwrap());
+            assert!(!nested_first_arg_call_depth_exceeds(
+                &format!("INSERT INTO t VALUES (1, '{lit}')"),
+                SqlDialect::ClickHouse,
+                12,
+            )
+            .unwrap());
+        }
+
+        // All 3 readings are counted: a Standard-dialect CREATE MATERIALIZED VIEW whose
+        // `/*__CH__*/` body is flat under Standard SQL and 13-deep under ClickHouse still reports 13.
+        let sub_s_13 = format!("{}s{}", "substring(".repeat(13), ",1)".repeat(13));
+        let ch_view_sql = format!(
+            "CREATE MATERIALIZED VIEW mv_ch AS /*__CH__*/ SELECT 'a\\' || ' || {sub_s_13} -- '\nFROM t"
+        );
+        assert_eq!(
+            nested_first_arg_call_depth(&ch_view_sql, SqlDialect::Standard).unwrap(),
+            13
+        );
+        assert!(
+            nested_first_arg_call_depth_exceeds(&ch_view_sql, SqlDialect::Standard, 12).unwrap()
+        );
+
+        // Non-request-dialect tokenization errors are skipped (Standard `\xZZ` and ClickHouse `\'`).
+        let seq_14 = vec!["substring('a', 1)"; 14].join(", ");
+        assert_eq!(
+            nested_first_arg_call_depth(
+                &format!(r"SELECT '\xZZ', {seq_14}"),
+                SqlDialect::Standard,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            nested_first_arg_call_depth(
+                &format!(r"SELECT 'it\'s', {seq_14}"),
+                SqlDialect::ClickHouse,
+            )
+            .unwrap(),
+            1
+        );
+
+        // `$n -> 0` replacement in PREPARE:
+        // 14 `joint_position_*` columns with `$1..$14` count 14 raw words, exact depth 0;
+        // 14 sequential `substring($i, 1)` stay at 1; 13 nested calls around `$1` report 13.
+        let arm_cols = (1..=14)
+            .map(|i| format!("joint_position_{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let arm_vals = (1..=14)
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let arm_prepare = format!("PREPARE ins AS INSERT INTO arm ({arm_cols}) VALUES ({arm_vals})");
+        assert_eq!(count_first_arg_call_words(&arm_prepare), 14);
+        assert_eq!(
+            nested_first_arg_call_depth(&arm_prepare, SqlDialect::Standard).unwrap(),
+            0
+        );
+        assert!(
+            !nested_first_arg_call_depth_exceeds(&arm_prepare, SqlDialect::Standard, 12).unwrap()
+        );
+
+        let prep_seq_14 = format!(
+            "PREPARE p_seq AS SELECT {}",
+            (1..=14)
+                .map(|i| format!("substring(${i}, 1)"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert_eq!(count_first_arg_call_words(&prep_seq_14), 14);
+        assert_eq!(
+            nested_first_arg_call_depth(&prep_seq_14, SqlDialect::Standard).unwrap(),
+            1
+        );
+        assert!(
+            !nested_first_arg_call_depth_exceeds(&prep_seq_14, SqlDialect::Standard, 12).unwrap()
+        );
+
+        let prep_deep_param = format!(
+            "PREPARE p_deep AS SELECT {}$1{}",
+            "substring(".repeat(13),
+            ",1)".repeat(13)
+        );
+        assert_eq!(
+            nested_first_arg_call_depth(&prep_deep_param, SqlDialect::Standard).unwrap(),
+            13
+        );
+        assert!(
+            nested_first_arg_call_depth_exceeds(&prep_deep_param, SqlDialect::Standard, 12)
+                .unwrap()
+        );
+
+        // Spaces/comments/backtick between function name and `(` are still counted.
+        let spaced_13 = format!(
+            "SELECT {}'a'{}",
+            "`substring` /* c */ (".repeat(13),
+            ",1)".repeat(13)
+        );
+        assert_eq!(count_first_arg_call_words(&spaced_13), 13);
+        assert_eq!(
+            nested_first_arg_call_depth(&spaced_13, SqlDialect::Standard).unwrap(),
+            13
+        );
+
+        // `COPY '<text>' TO` expands its table string into `SELECT * FROM ...` and counts it.
+        let copy_deep = format!("COPY 't WHERE {sub_s_13} = 1' TO '/tmp/out.csv'");
+        assert_eq!(
+            nested_first_arg_call_depth(&copy_deep, SqlDialect::Standard).unwrap(),
+            13
+        );
+        assert!(nested_first_arg_call_depth_exceeds(&copy_deep, SqlDialect::Standard, 12).unwrap());
+        let explain_copy_deep = format!("EXPLAIN ANALYZE {copy_deep}");
+        assert!(
+            nested_first_arg_call_depth_exceeds(&explain_copy_deep, SqlDialect::Standard, 12)
+                .unwrap()
+        );
+        let ch_hex_copy_deep = format!(
+            "COPY 't WHERE {}s{} = 1' TO '/tmp/out.csv'",
+            r"\x73ubstring(".repeat(13),
+            ",1)".repeat(13)
+        );
+        assert!(
+            nested_first_arg_call_depth_exceeds(&ch_hex_copy_deep, SqlDialect::ClickHouse, 12)
+                .unwrap()
+        );
+        assert!(
+            !nested_first_arg_call_depth_exceeds(
+                "COPY 't' TO '/tmp/out.csv'",
+                SqlDialect::Standard,
+                12
+            )
+            .unwrap()
+        );
+
+        // Linear-time prefilter & depth check: 1 MiB of `position/*` repeated finishes within 1s
+        // in both Standard and ClickHouse dialects (both unterminated and closed comment forms).
+        let big_unclosed_comment = "position/*".repeat(105_000);
+        let big_closed_comment = format!("{big_unclosed_comment}*/");
+        let t0 = std::time::Instant::now();
+        for d in [SqlDialect::Standard, SqlDialect::ClickHouse] {
+            assert!(nested_first_arg_call_depth_exceeds(&big_unclosed_comment, d, 12).is_err());
+            assert!(!nested_first_arg_call_depth_exceeds(&big_closed_comment, d, 12).unwrap());
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "1 MiB position/* gate check must finish within 1s, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn position_not_in_key_includes_expr_nodes_at_limit() {
+        let tokens =
+            tokenize_query("position(1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1 IN 'b')").unwrap();
+        let mut p = Parser {
+            create_database: None,
+            tokens,
+            double_quoted_positions: Vec::new(),
+            pos: 0,
+            depth: 0,
+            expr_nodes: MAX_EXPR_NODES - 14, // 15 `+` crosses MAX_EXPR_NODES -> speculative IN fails
+            in_where_or_on: false,
+            position_not_in: HashSet::new(),
+            in_needle: false,
+        };
+        assert!(p.parse_expr().is_err());
+        assert!(p
+            .position_not_in
+            .contains(&(2, false, MAX_EXPR_NODES - 14)));
+        // Retrying at the exact same token position with 1 fewer expr_node must NOT skip the IN pass.
+        p.pos = 0;
+        p.depth = 0;
+        p.expr_nodes = MAX_EXPR_NODES - 15;
+        let parsed = p
+            .parse_expr()
+            .expect("retry with 1 fewer expr_node must parse IN form");
+        assert!(matches!(
+            parsed,
+            Expr::Function { ref name, ref args }
+                if name == "POSITION"
+                    && args.len() == 2
+                    && args[0] == Expr::Literal(Literal::Str("b".into()))
+        ));
     }
 }

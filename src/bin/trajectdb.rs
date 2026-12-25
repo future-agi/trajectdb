@@ -3556,6 +3556,7 @@ fn spawn_coordinator_pgwire_server_with_fd_budget(
                         cc.fetch_add(1, Ordering::AcqRel);
                         let spawned = thread::Builder::new()
                             .name("trajectdb-coord-pgwire-sess".into())
+                            .stack_size(8 * 1024 * 1024)
                             .spawn(move || {
                                 // Held until the session returns and its socket is closed.
                                 let _fd_permit = fd_permit;

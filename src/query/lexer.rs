@@ -171,17 +171,35 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
     tokenize_query_with_dialect_with_double_quotes(input, dialect).map(|(tokens, _)| tokens)
 }
 
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+pub(crate) fn tokenize_query_with_dialect_and_legacy_ch(
+    input: &str,
+    dialect: SqlDialect,
+    legacy_ch: bool,
+) -> Result<Vec<Token>> {
+    tokenize_query_with_dialect_inner(input, dialect, legacy_ch).map(|(tokens, _)| tokens)
+}
+
 pub(crate) fn tokenize_query_with_dialect_with_double_quotes(
     input: &str,
     dialect: SqlDialect,
+) -> Result<(Vec<Token>, Vec<usize>)> {
+    // Earlier ClickHouse escape rules while a replicated entry is applied.
+    let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_clickhouse_escapes();
+    tokenize_query_with_dialect_inner(input, dialect, legacy_ch)
+}
+
+fn tokenize_query_with_dialect_inner(
+    input: &str,
+    dialect: SqlDialect,
+    legacy_ch: bool,
 ) -> Result<(Vec<Token>, Vec<usize>)> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut tokens = Vec::new();
     let mut double_quoted_positions = Vec::new();
-    // Earlier ClickHouse escape rules while a replicated entry is applied.
-    let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_clickhouse_escapes();
+    let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_ch;
 
     while i < len {
         let b = bytes[i];

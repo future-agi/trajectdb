@@ -53,6 +53,7 @@
 //! - [`LEVEL_MV_MAP_CUSTOM_ROW_ACCESS`]: custom-row `Map` column subscript access and case-insensitive custom-row field lookup in incremental materialized views.
 //! - [`LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ`]: treating omitted or `null` `ee_pose` and `control_hz` on robotics `SensorFrame` payloads as absent with 7-element validation and `"optional_pose_hz": true` storage tagging.
 //! - [`LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES`]: recognizing OpenLLMetry underscore prompt-cache token aliases (`gen_ai.usage.cache_read_input_tokens` and `gen_ai.usage.cache_creation_input_tokens`) in OTLP span decoding and automatic span cost estimation.
+//! - [`LEVEL_POSITION_NEEDLE_DEPTH`]: counting nested `POSITION(<needle> IN <haystack>)` needle expressions toward the parser recursion depth limit (the outermost needle still adds zero depth).
 //! - [`LEVEL_PRE_PROJECTION_LIMIT`]: pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards.
 //! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
 //! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
@@ -938,6 +939,12 @@ pub const LEVEL_RLS_BEFORE_COLUMN_ALIASES: u32 = 3;
 /// fast path for results up to `i64::MAX`. Below this level (levels 1 and 2), replicated apply
 /// keeps the v1.13.2 metadata fast-path behaviour.
 pub const LEVEL_CUSTOM_UINT_MINMAX_FOLD: u32 = 3;
+
+/// First level at which nested `POSITION(<needle> IN <haystack>)` needle expressions count toward
+/// the parser recursion depth limit (the outermost needle still adds zero depth). Below this level
+/// (levels 1 and 2), replicated apply keeps uncounted needle depth so entries committed under
+/// v1.13.2 parse identically on every replica.
+pub const LEVEL_POSITION_NEEDLE_DEPTH: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";
