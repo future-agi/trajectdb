@@ -819,6 +819,159 @@ pub(super) fn retain_visible(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DatasetItemState {
+    Visible,
+    Shared,
+    Foreign,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DatasetOwnershipOutcome {
+    /// No `Foreign` item was encountered; `has_own` is true iff at least one item
+    /// resolved to `Visible` or `Shared`.
+    Clean { has_own: bool },
+    /// Stopped early upon encountering the first `Foreign` item (missing `source_trace_id`
+    /// or a trace whose live spans are all denied by `policies`).
+    Foreign,
+}
+
+/// Check dataset item ownership against `policies`, stopping at the first `Foreign` item
+/// instead of scanning every trace in the dataset.
+pub(super) fn check_dataset_items_ownership(
+    db: &TrajectDb,
+    items: &[crate::model::eval::DatasetItem],
+    policies: &[RlsPolicy],
+    qctx: &QueryExecutionContext,
+) -> Result<DatasetOwnershipOutcome> {
+    if items.is_empty() {
+        return Ok(DatasetOwnershipOutcome::Clean { has_own: false });
+    }
+    let mut scratch = QueryScratch::new(qctx);
+    let mut ordered_traces: Vec<TraceId> = Vec::new();
+    let mut unique: HashSet<TraceId> = HashSet::new();
+    for (i, item) in items.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            qctx.check()?;
+        }
+        let Some(tid) = item.source_trace_id else {
+            return Ok(DatasetOwnershipOutcome::Foreign);
+        };
+        if unique.insert(tid) {
+            scratch.reserve(48)?;
+            ordered_traces.push(tid);
+        }
+    }
+    let mut has_own = false;
+    let mut offset = 0usize;
+    let mut chunk_len = 1usize;
+    while offset < ordered_traces.len() {
+        qctx.check()?;
+        let end = (offset + chunk_len).min(ordered_traces.len());
+        let mut chunk_traces: HashSet<TraceId> = HashSet::with_capacity(end - offset);
+        let mut seen: HashMap<TraceId, (bool, bool)> = HashMap::with_capacity(end - offset);
+        for &tid in &ordered_traces[offset..end] {
+            chunk_traces.insert(tid);
+            seen.insert(tid, (false, false));
+        }
+        let scope = Scope::Traces(&chunk_traces);
+        let snapshot = Snapshot::new(db, policies, scope, qctx)?;
+        let project = |sp: &Span| (sp.trace_id, visible(sp, policies));
+        let mut apply = |(tid, allowed): (TraceId, bool)| -> Result<()> {
+            if let Some((saw_allowed, saw_denied)) = seen.get_mut(&tid) {
+                if allowed {
+                    *saw_allowed = true;
+                } else {
+                    *saw_denied = true;
+                }
+            }
+            Ok(())
+        };
+        if !snapshot.lww {
+            snapshot.visit(scope, |_, sp| apply(project(sp)))?;
+        } else {
+            snapshot.winners(&chunk_traces, project, apply)?;
+        }
+        for &tid in &ordered_traces[offset..end] {
+            match seen.get(&tid).copied().unwrap_or((false, false)) {
+                (false, true) => return Ok(DatasetOwnershipOutcome::Foreign),
+                (true, _) => has_own = true,
+                (false, false) => {}
+            }
+        }
+        offset = end;
+        chunk_len = if chunk_len < 64 {
+            chunk_len.saturating_mul(8)
+        } else {
+            ordered_traces.len().saturating_sub(offset)
+        };
+    }
+    Ok(DatasetOwnershipOutcome::Clean { has_own })
+}
+
+pub(super) fn dataset_item_states(
+    db: &TrajectDb,
+    items: &[crate::model::eval::DatasetItem],
+    policies: &[RlsPolicy],
+    qctx: &QueryExecutionContext,
+) -> Result<Vec<DatasetItemState>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut scratch = QueryScratch::new(qctx);
+    let mut traces: HashSet<TraceId> = HashSet::new();
+    let mut seen: HashMap<TraceId, (bool, bool)> = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            qctx.check()?;
+        }
+        if let Some(tid) = item.source_trace_id
+            && traces.insert(tid)
+        {
+            scratch.reserve(96)?;
+            seen.insert(tid, (false, false));
+        }
+    }
+    if !traces.is_empty() {
+        let scope = Scope::Traces(&traces);
+        let snapshot = Snapshot::new(db, policies, scope, qctx)?;
+        let project = |sp: &Span| (sp.trace_id, visible(sp, policies));
+        let mut apply = |(tid, allowed): (TraceId, bool)| -> Result<()> {
+            if let Some((saw_allowed, saw_denied)) = seen.get_mut(&tid) {
+                if allowed {
+                    *saw_allowed = true;
+                } else {
+                    *saw_denied = true;
+                }
+            }
+            Ok(())
+        };
+        if !snapshot.lww {
+            snapshot.visit(scope, |_, sp| apply(project(sp)))?;
+        } else {
+            snapshot.winners(&traces, project, apply)?;
+        }
+    }
+    let mut states = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            qctx.check()?;
+        }
+        let state = match item.source_trace_id {
+            None => DatasetItemState::Foreign,
+            Some(tid) => match seen.get(&tid).copied().unwrap_or((false, false)) {
+                (true, false) => DatasetItemState::Visible,
+                (true, true) => DatasetItemState::Shared,
+                (false, true) => DatasetItemState::Foreign,
+                (false, false) => DatasetItemState::Unknown,
+            },
+        };
+        states.push(state);
+    }
+    Ok(states)
+}
+
 struct CatalogEntry {
     ty: &'static str,
     segs: u64,

@@ -15682,7 +15682,23 @@ fn handle_promote_dataset(
             .filter_map(JsonValue::as_str)
             .map(TraceId::parse_lossless);
         return match db.promote_dataset_with_ids(name, tids, desc) {
-            Ok(snap) => HttpResponse::json(201, snap.to_json().to_canonical_string()),
+            Ok(snap) => {
+                let body = if !principal.is_superuser
+                    && crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY,
+                    )
+                    && let Ok(policies) = crate::query::executor::role_span_rls_policies(
+                        db,
+                        principal.resolved_role.as_deref(),
+                    )
+                    && !policies.is_empty()
+                {
+                    snap.to_summary_json().to_canonical_string()
+                } else {
+                    snap.to_json().to_canonical_string()
+                };
+                HttpResponse::json(201, body)
+            }
             Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
         };
     }
@@ -15788,10 +15804,18 @@ fn handle_promote_dataset(
         }
     }
 
-    match db.promote_dataset_with_ids(name, tids, desc) {
-        Ok(snap) => HttpResponse::json(201, snap.to_json().to_canonical_string()),
-        Err(e) => db_err_to_http_resp(e),
-    }
+    let qctx = db.default_query_ctx(None);
+    let role = (!principal.is_superuser)
+        .then_some(principal.resolved_role.as_deref())
+        .flatten();
+    let (mut snap, policies) = match crate::query::executor::promote_dataset_checked_single_server(
+        db, name, &tids, desc, role, &qctx,
+    ) {
+        Ok(res) => res,
+        Err(e) => return db_err_to_http_resp(e),
+    };
+    crate::query::executor::trim_promoted_snapshot_for_reply(db, &mut snap, &policies, &qctx);
+    HttpResponse::json(201, snap.to_json().to_canonical_string())
 }
 
 fn handle_put_experiment(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {

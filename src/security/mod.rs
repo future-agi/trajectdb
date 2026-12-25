@@ -393,6 +393,21 @@ impl GrantedRole {
             && (self.allowed_tables.contains("*") || self.allowed_tables.contains(name))
     }
 
+    /// True when the role holds an explicit per-table `GRANT WRITE ON <table>`
+    /// rather than inheriting write permission from a role-wide write flag plus `GRANT SELECT`.
+    pub fn has_explicit_table_write(&self, table: &str) -> bool {
+        let lower;
+        let name = if table.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower = table.to_ascii_lowercase();
+            lower.as_str()
+        } else {
+            table
+        };
+        !self.write_exceptions.contains(name)
+            && self.write_tables.contains(name)
+            && (self.allowed_tables.contains("*") || self.allowed_tables.contains(name))
+    }
+
     /// Ingest accepts several names for one physical table. A wildcard exception must
     /// not be defeated by trying another alias of the same target.
     pub(crate) fn allows_write_aliases(&self, names: &[&str]) -> bool {
@@ -700,7 +715,7 @@ impl RoleDef {
 
 /// Postgres-style Row-Level Security (RLS) policy binding a role to a mandatory row predicate
 /// (e.g. `CREATE POLICY tenant_iso ON spans FOR tenant_a USING user_id = 'alice'`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RlsPolicy {
     pub policy_name: String,
     pub table_name: String,

@@ -1411,3 +1411,52 @@ fn tx_savepoint_rollback_mixed_user_table_and_builtin_writes() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scoped_admin_foreign_dataset() {
+    let dir = make_temp_dir("scoped_admin_foreign_ds");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auth_required = true;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.create_role(role_def("super_admin", "k_super", true, true, true))
+        .unwrap();
+    db.create_role(role_def("tenant_b_admin", "k_tb_admin", false, true, true))
+        .unwrap();
+    db.query("CREATE POLICY p_tb_admin ON spans FOR tenant_b_admin USING project_id = 'tenant_b'")
+        .unwrap();
+
+    let tid_a = TraceId::new_random();
+    let tid_b = TraceId::new_random();
+    db.ingest_spans(vec![
+        make_span(tid_a, "a_span", "OK", Some("tenant_a")),
+        make_span(tid_b, "b_span", "OK", Some("tenant_b")),
+    ])
+    .unwrap();
+
+    let ds_json = json::parse(&format!(
+        r#"{{"name":"golden","items":[{{"item_id":"item-a","input":"alpha_prompt_payload","source_trace_id":"{}"}}]}}"#,
+        tid_a.to_hex()
+    ))
+    .unwrap();
+    db.put_dataset(trajectdb::model::eval::DatasetSnapshot::from_json(&ds_json).unwrap())
+        .unwrap();
+
+    let resp = handle_request(
+        &db,
+        &req_with_key(
+            "POST",
+            "/api/v1/datasets/promote",
+            &format!(r#"{{"name":"golden","trace_ids":["{}"]}}"#, tid_b.to_hex()),
+            Some("k_tb_admin"),
+        ),
+    );
+    let body = String::from_utf8_lossy(&resp.body);
+    assert_eq!(resp.status, 403, "expected 403, got {} {body}", resp.status);
+    assert!(!body.contains("alpha_prompt_payload"), "{body}");
+    assert!(!body.contains("golden"), "error must omit dataset name: {body}");
+    assert_eq!(db.get_dataset("golden", None).unwrap().unwrap().version, 1);
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

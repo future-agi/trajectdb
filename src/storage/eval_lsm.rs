@@ -2325,6 +2325,10 @@ pub struct EvalLsmStore {
     /// Generation-guarded exact entity inventory counts across all namespaces (`TRA-377`).
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
+    /// Monotonic counter incremented whenever any `LsmNamespace::Dataset` entry is stored,
+    /// rewritten, deleted, or bulk-reloaded, enabling O(1) lock-held staleness checks with zero
+    /// SST reads.
+    dataset_mutation_gen: Arc<AtomicU64>,
     /// Multi-Raft shard ownership metadata for shared databases.
     shard_ownership: ShardKeyOwnership,
 }
@@ -2458,6 +2462,7 @@ impl EvalLsmStore {
             voice_session_index: RwLock::new(None),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
+            dataset_mutation_gen: Arc::new(AtomicU64::new(0)),
             shard_ownership: ShardKeyOwnership {
                 configured_shared: shared_raft_store,
                 ..ShardKeyOwnership::default()
@@ -2587,12 +2592,20 @@ impl EvalLsmStore {
         self.invalidate_role_index();
         self.invalidate_policy_index();
         self.inventory_gen.fetch_add(1, Ordering::AcqRel);
+        self.dataset_mutation_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inventory_cache.write() {
             *slot = None;
         }
         if let Ok(slot) = self.voice_session_index.get_mut() {
             *slot = None;
         }
+    }
+
+    /// Monotonic generation counter incremented on every stored, rewritten, deleted, or reloaded
+    /// dataset version. Reading it performs zero SST or disk I/O.
+    #[inline]
+    pub(crate) fn dataset_mutation_gen(&self) -> u64 {
+        self.dataset_mutation_gen.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -3191,6 +3204,8 @@ impl EvalLsmStore {
                 self.invalidate_score_cache();
             } else if ns == LsmNamespace::VoiceSession {
                 self.update_voice_session_index_on_write(key, false);
+            } else if ns == LsmNamespace::Dataset {
+                self.dataset_mutation_gen.fetch_add(1, Ordering::AcqRel);
             }
             if ns == LsmNamespace::Role
                 && let Ok(slot) = self.role_index.get_mut()
@@ -3285,6 +3300,8 @@ impl EvalLsmStore {
                 }
                 if ns == LsmNamespace::VoiceSession {
                     self.update_voice_session_index_on_write(raw_key, true);
+                } else if ns == LsmNamespace::Dataset {
+                    self.dataset_mutation_gen.fetch_add(1, Ordering::AcqRel);
                 }
                 self.update_inventory_on_write(ns, &ck, true);
             } else {

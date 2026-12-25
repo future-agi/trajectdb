@@ -6274,6 +6274,308 @@ pub(crate) fn parse_view_sql_with_dialect(sql: &str) -> Result<(Statement, bool)
     ))
 }
 
+pub(crate) const PROMOTE_TARGET_DENIED_MSG: &str = "this dataset holds items outside your row policies or without live visible source spans; a superuser can GRANT WRITE ON datasets";
+
+const MAX_PROMOTE_VERSION_RETRIES: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PromoteRoleScope {
+    pub(crate) policies: Vec<RlsPolicy>,
+    pub(crate) has_explicit_datasets_write: bool,
+}
+
+pub(crate) struct PromoteTargetCheck {
+    pub(crate) policies: Vec<RlsPolicy>,
+    pub(crate) has_explicit_datasets_write: bool,
+    pub(crate) dataset_mutation_gen: u64,
+    pub(crate) used_grant: bool,
+}
+
+pub(crate) fn role_span_rls_policies(
+    db: &TrajectDb,
+    active_role: Option<&str>,
+) -> Result<Vec<RlsPolicy>> {
+    let Some(role_name) = active_role else {
+        return Ok(Vec::new());
+    };
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let Some(role) = guard.get_role_effective(role_name)? else {
+        return Ok(Vec::new());
+    };
+    if role.is_superuser {
+        return Ok(Vec::new());
+    }
+    Ok(guard
+        .policies_for_role_effective(role_name)?
+        .into_iter()
+        .filter(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*")
+        .collect())
+}
+
+/// Resolve the caller's span-RLS scope and explicit `GRANT WRITE ON datasets` status.
+/// Returns `Ok(None)` when the caller is unrestricted (no role, superuser, or no `spans`/`*`
+/// policies), and `Err(PermissionDenied)` when `active_role` names an unknown role.
+pub(crate) fn role_promote_scope(
+    db: &TrajectDb,
+    active_role: Option<&str>,
+) -> Result<Option<PromoteRoleScope>> {
+    let Some(role_name) = active_role else {
+        return Ok(None);
+    };
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let Some(role) = guard.get_role_effective(role_name)? else {
+        return Err(DbError::PermissionDenied(format!(
+            "permission denied: unknown role '{role_name}'"
+        )));
+    };
+    if role.is_superuser {
+        return Ok(None);
+    }
+    let policies: Vec<RlsPolicy> = guard
+        .policies_for_role_effective(role_name)?
+        .into_iter()
+        .filter(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*")
+        .collect();
+    if policies.is_empty() {
+        return Ok(None);
+    }
+    let has_explicit_datasets_write = role.has_explicit_table_write("datasets");
+    Ok(Some(PromoteRoleScope {
+        policies,
+        has_explicit_datasets_write,
+    }))
+}
+
+pub(crate) fn check_promote_target(
+    db: &TrajectDb,
+    name: &str,
+    active_role: Option<&str>,
+    grant_ok: bool,
+    qctx: &QueryExecutionContext,
+) -> Result<PromoteTargetCheck> {
+    let Some(role_name) = active_role else {
+        return Ok(PromoteTargetCheck {
+            policies: Vec::new(),
+            has_explicit_datasets_write: false,
+            dataset_mutation_gen: 0,
+            used_grant: false,
+        });
+    };
+    let (policies, has_explicit_datasets_write, dataset_mutation_gen, prev) = {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let dataset_mutation_gen = guard.eval_lsm.dataset_mutation_gen();
+        let Some(role) = guard.get_role_effective(role_name)? else {
+            return Err(DbError::PermissionDenied(format!(
+                "permission denied: unknown role '{role_name}'"
+            )));
+        };
+        if role.is_superuser {
+            return Ok(PromoteTargetCheck {
+                policies: Vec::new(),
+                has_explicit_datasets_write: false,
+                dataset_mutation_gen,
+                used_grant: false,
+            });
+        }
+        let policies: Vec<RlsPolicy> = guard
+            .policies_for_role_effective(role_name)?
+            .into_iter()
+            .filter(|p| p.table_name.eq_ignore_ascii_case("spans") || p.table_name == "*")
+            .collect();
+        if policies.is_empty() {
+            return Ok(PromoteTargetCheck {
+                policies,
+                has_explicit_datasets_write: false,
+                dataset_mutation_gen,
+                used_grant: false,
+            });
+        }
+        let has_explicit_datasets_write = role.has_explicit_table_write("datasets");
+        let prev = if grant_ok && has_explicit_datasets_write {
+            // Explicit `GRANT WRITE ON datasets` is permitted at this level, so we only capture
+            // the atomic dataset mutation generation without reading SSTs or scanning spans.
+            return Ok(PromoteTargetCheck {
+                policies,
+                has_explicit_datasets_write,
+                dataset_mutation_gen,
+                used_grant: true,
+            });
+        } else {
+            guard.eval_lsm.get_dataset(name, None)?
+        };
+        (policies, has_explicit_datasets_write, dataset_mutation_gen, prev)
+    };
+    let Some(snap) = prev else {
+        return Ok(PromoteTargetCheck {
+            policies,
+            has_explicit_datasets_write,
+            dataset_mutation_gen,
+            used_grant: false,
+        });
+    };
+    if snap.items.is_empty() {
+        return Ok(PromoteTargetCheck {
+            policies,
+            has_explicit_datasets_write,
+            dataset_mutation_gen,
+            used_grant: false,
+        });
+    }
+    match linked_rls::check_dataset_items_ownership(db, &snap.items, &policies, qctx)? {
+        linked_rls::DatasetOwnershipOutcome::Clean { has_own: true } => Ok(PromoteTargetCheck {
+            policies,
+            has_explicit_datasets_write,
+            dataset_mutation_gen,
+            used_grant: false,
+        }),
+        linked_rls::DatasetOwnershipOutcome::Clean { has_own: false }
+        | linked_rls::DatasetOwnershipOutcome::Foreign => {
+            Err(DbError::PermissionDenied(PROMOTE_TARGET_DENIED_MSG.into()))
+        }
+    }
+}
+
+/// Direct single-server ownership check and compare-and-write loop for dataset promotion.
+/// On concurrent dataset version updates, checks only newly appended items when the prior
+/// prefix and caller policies are unchanged, pauses briefly, and gives up with `Conflict`
+/// after `MAX_PROMOTE_VERSION_RETRIES` attempts.
+pub(crate) fn promote_dataset_checked_single_server(
+    db: &TrajectDb,
+    name: &str,
+    tids: &[(TraceId, Option<String>)],
+    description: &str,
+    active_role: Option<&str>,
+    qctx: &QueryExecutionContext,
+) -> Result<(crate::model::eval::DatasetSnapshot, Vec<RlsPolicy>)> {
+    let mut checked_prefix: Vec<(String, Option<TraceId>)> = Vec::new();
+    let mut checked_policies: Vec<RlsPolicy> = Vec::new();
+    let mut saw_own = false;
+
+    for attempt in 0..MAX_PROMOTE_VERSION_RETRIES {
+        qctx.check()?;
+        let Some(scope) = role_promote_scope(db, active_role)? else {
+            let snap = db.promote_dataset_with_ids(name, tids.iter().cloned(), description)?;
+            return Ok((snap, Vec::new()));
+        };
+        if scope.has_explicit_datasets_write {
+            let snap = db.promote_dataset_with_ids(name, tids.iter().cloned(), description)?;
+            return Ok((snap, scope.policies));
+        }
+        let expected_ver = {
+            let prev = db.get_dataset(name, None)?;
+            match prev {
+                None => {
+                    checked_prefix.clear();
+                    checked_policies.clear();
+                    saw_own = false;
+                    None
+                }
+                Some(snap) => {
+                    if !snap.items.is_empty() {
+                        let prefix_matches = checked_policies == scope.policies
+                            && snap.items.len() >= checked_prefix.len()
+                            && snap.items.iter().zip(checked_prefix.iter()).all(
+                                |(it, (id, tid))| it.item_id == *id && it.source_trace_id == *tid,
+                            );
+                        let start_idx = if prefix_matches {
+                            checked_prefix.len()
+                        } else {
+                            checked_prefix.clear();
+                            checked_policies = scope.policies.clone();
+                            saw_own = false;
+                            0
+                        };
+                        let new_items = &snap.items[start_idx..];
+                        if !new_items.is_empty() {
+                            match linked_rls::check_dataset_items_ownership(
+                                db,
+                                new_items,
+                                &scope.policies,
+                                qctx,
+                            )? {
+                                linked_rls::DatasetOwnershipOutcome::Clean { has_own } => {
+                                    saw_own |= has_own;
+                                    for item in new_items {
+                                        checked_prefix
+                                            .push((item.item_id.clone(), item.source_trace_id));
+                                    }
+                                }
+                                linked_rls::DatasetOwnershipOutcome::Foreign => {
+                                    return Err(DbError::PermissionDenied(
+                                        PROMOTE_TARGET_DENIED_MSG.into(),
+                                    ));
+                                }
+                            }
+                        }
+                        if !saw_own {
+                            return Err(DbError::PermissionDenied(
+                                PROMOTE_TARGET_DENIED_MSG.into(),
+                            ));
+                        }
+                    } else {
+                        checked_prefix.clear();
+                        checked_policies.clear();
+                        saw_own = false;
+                    }
+                    Some(snap.version)
+                }
+            }
+        };
+
+        if let Some(snap) = db.promote_dataset_with_ids_if_version(
+            name,
+            tids.iter().cloned(),
+            description,
+            Some(expected_ver),
+        )? {
+            return Ok((snap, scope.policies));
+        }
+
+        if attempt + 1 < MAX_PROMOTE_VERSION_RETRIES {
+            std::thread::sleep(std::time::Duration::from_millis(1u64 << attempt.min(3)));
+        }
+    }
+
+    Err(DbError::Conflict(
+        "dataset was concurrently updated; retry promote".into(),
+    ))
+}
+
+pub(crate) fn trim_promoted_snapshot_for_reply(
+    db: &TrajectDb,
+    snap: &mut crate::model::eval::DatasetSnapshot,
+    policies: &[RlsPolicy],
+    qctx: &QueryExecutionContext,
+) {
+    if policies.is_empty()
+        || snap.items.is_empty()
+        || !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY,
+        )
+    {
+        return;
+    }
+    match linked_rls::dataset_item_states(db, &snap.items, policies, qctx) {
+        Ok(states) => {
+            let mut it = states.into_iter();
+            snap.items
+                .retain(|_| it.next() == Some(linked_rls::DatasetItemState::Visible));
+        }
+        Err(_) => {
+            snap.items.clear();
+        }
+    }
+}
+
 /// True when executing inside replicated log apply where node-local deadlines must not fire.
 fn in_replicated_apply_context() -> bool {
     crate::engine::in_replicated_apply()
@@ -18085,26 +18387,58 @@ fn execute_statement_inner_body(
                 set_ops: Vec::new(),
             };
             let res = execute_select(db, sel, start, active_role, session_id, qctx)?;
-            let tids = res.rows.iter()
+            let tids: Vec<(TraceId, Option<String>)> = res
+                .rows
+                .iter()
                 .filter_map(|row| row.first()?.as_str())
-                .map(TraceId::parse_lossless);
-            let snap = db.promote_dataset_with_ids(
-                &dataset_name,
-                tids,
-                "Promoted via ATQL zero-copy query",
-            )?;
+                .map(TraceId::parse_lossless)
+                .collect();
+            let replicated = in_replicated_apply_context();
+            let (mut snap, policies) = if !replicated {
+                promote_dataset_checked_single_server(
+                    db,
+                    &dataset_name,
+                    &tids,
+                    "Promoted via ATQL zero-copy query",
+                    active_role,
+                    qctx,
+                )?
+            } else {
+                let snap = db.promote_dataset_with_ids(
+                    &dataset_name,
+                    tids,
+                    "Promoted via ATQL zero-copy query",
+                )?;
+                let policies = role_span_rls_policies(db, active_role).unwrap_or_default();
+                (snap, policies)
+            };
+            let total_items = snap.items.len();
+            let extra_json = if replicated {
+                if !policies.is_empty()
+                    && crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY,
+                    )
+                {
+                    snap.to_summary_json()
+                } else {
+                    snap.to_json()
+                }
+            } else {
+                trim_promoted_snapshot_for_reply(db, &mut snap, &policies, qctx);
+                snap.to_json()
+            };
             Ok(QueryResult {
                 columns: vec!["dataset".into(), "version".into(), "items".into()],
                 rows: vec![vec![
                     JsonValue::String(snap.name.clone()),
                     JsonValue::Int(snap.version as i64),
-                    JsonValue::Int(snap.items.len() as i64),
+                    JsonValue::Int(total_items as i64),
                 ]],
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 segments_scanned: res.segments_scanned,
                 segments_pruned: res.segments_pruned,
                 text_output: None,
-                extra_json: Some(snap.to_json()),
+                extra_json: Some(extra_json),
             })
         }
         Statement::Replay {

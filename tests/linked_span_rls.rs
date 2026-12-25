@@ -1509,3 +1509,490 @@ fn replicated_apply_dml_and_mv_match_at_levels_1_and_2() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn promote_refuses_foreign_dataset() -> Result<()> {
+    use std::collections::HashMap;
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let tid_a = TraceId([0xaa; 16]);
+        let sp_a = span(tid_a, 1, "proj_a");
+        if remote {
+            let cfg = StatelessS3Config::new("promote-foreign", dir.0.join("cache"));
+            let engine = Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?);
+            engine.ingest_sync(vec![sp_a])?;
+            db.attach_stateless_s3(engine);
+        } else {
+            db.ingest_spans(vec![sp_a])?;
+            db.flush()?;
+        }
+        let ds_json = json::parse(&format!(
+            r#"{{"name":"golden","items":[{{"item_id":"item-a","input":"alpha_prompt_payload","expected":"alpha_expected","source_trace_id":"{}"}}]}}"#,
+            tid_a.to_hex()
+        ))?;
+        db.put_dataset(DatasetSnapshot::from_json(&ds_json)?)?;
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+
+        let post_query = |sql: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                    body: format!(r#"{{"query":"{sql}"}}"#).into_bytes(),
+                },
+            )
+        };
+
+        let resp = post_query("PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'");
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 403, "remote={remote}: expected 403, got {} {body}", resp.status);
+        assert!(!body.contains("alpha_prompt_payload"), "remote={remote}: {body}");
+        assert!(!body.contains("golden"), "remote={remote}: error must omit dataset name: {body}");
+        assert_eq!(db.get_dataset("golden", None)?.unwrap().version, 1, "remote={remote}");
+
+        // EXECUTE prepared statement
+        let prep_resp = post_query("PREPARE p_prom AS PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'");
+        assert_eq!(prep_resp.status, 200, "remote={remote}: {}", String::from_utf8_lossy(&prep_resp.body));
+        let exec_resp = post_query("EXECUTE p_prom");
+        let exec_body = String::from_utf8_lossy(&exec_resp.body);
+        assert_eq!(exec_resp.status, 403, "remote={remote}: EXECUTE expected 403, got {} {exec_body}", exec_resp.status);
+        assert!(!exec_body.contains("alpha_prompt_payload"), "remote={remote}: {exec_body}");
+        assert_eq!(db.get_dataset("golden", None)?.unwrap().version, 1, "remote={remote}");
+
+        // MCP trajectdb_query_sql
+        let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}}}"#;
+        let mcp_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: mcp_body.as_bytes().to_vec(),
+            },
+        );
+        let mcp_txt = String::from_utf8_lossy(&mcp_resp.body);
+        let mcp_doc = json::parse(&mcp_txt)?;
+        assert_eq!(
+            mcp_doc.get("result").and_then(|r| r.get("isError")).and_then(|v| v.as_bool()),
+            Some(true),
+            "remote={remote}: MCP must return tool error, got {mcp_txt}"
+        );
+        assert!(!mcp_txt.contains("alpha_prompt_payload"), "remote={remote}: {mcp_txt}");
+        assert_eq!(db.get_dataset("golden", None)?.unwrap().version, 1, "remote={remote}");
+
+        // EXPLAIN ANALYZE
+        let ea_resp = post_query("EXPLAIN ANALYZE PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'");
+        let ea_body = String::from_utf8_lossy(&ea_resp.body);
+        assert_eq!(ea_resp.status, 403, "remote={remote}: EXPLAIN ANALYZE expected 403, got {} {ea_body}", ea_resp.status);
+        assert!(!ea_body.contains("alpha_prompt_payload"), "remote={remote}: {ea_body}");
+        assert_eq!(db.get_dataset("golden", None)?.unwrap().version, 1, "remote={remote}");
+    }
+    Ok(())
+}
+
+#[test]
+fn promote_own_dataset_keeps_working() -> Result<()> {
+    use std::collections::HashMap;
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let tid_own1 = TraceId([0xb1; 16]);
+        let tid_own2 = TraceId([0xb2; 16]);
+        let tid_shared = TraceId([0xb3; 16]);
+
+        let sp_own1 = span(tid_own1, 1, "proj_b");
+        let sp_own2 = span(tid_own2, 2, "proj_b");
+        let mut sp_shared_a = span(tid_shared, 3, "proj_a");
+        sp_shared_a.agent_name = "alpha_internal_agent".into();
+        sp_shared_a.model = "alpha_private_model".into();
+        let mut sp_shared_b = span(tid_shared, 4, "proj_b");
+        sp_shared_b.agent_name = "beta_agent".into();
+
+        if remote {
+            let cfg = StatelessS3Config::new("promote-own", dir.0.join("cache"));
+            let engine = Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?);
+            engine.ingest_sync(vec![sp_own1, sp_own2, sp_shared_a, sp_shared_b])?;
+            db.attach_stateless_s3(engine);
+        } else {
+            db.ingest_spans(vec![sp_own1, sp_own2, sp_shared_a, sp_shared_b])?;
+            db.flush()?;
+        }
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+
+        let post_query = |sql: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                    body: format!(r#"{{"query":"{sql}"}}"#).into_bytes(),
+                },
+            )
+        };
+
+        // Create own dataset with own traces + shared trace.
+        let r1 = post_query("PROMOTE TO DATASET 'beta_ds' FROM TRACES");
+        let b1 = String::from_utf8_lossy(&r1.body);
+        assert_eq!(r1.status, 200, "remote={remote}: {b1}");
+        assert!(!b1.contains("alpha_internal_agent"), "remote={remote}: {b1}");
+        assert!(!b1.contains("alpha_private_model"), "remote={remote}: {b1}");
+        let d1 = json::parse(&b1)?;
+        let items1 = d1
+            .get("detail")
+            .and_then(|d| d.get("items"))
+            .and_then(|v| v.as_array())
+            .expect("detail.items array");
+        assert_eq!(items1.len(), 2, "remote={remote}: only the two Visible items in reply: {b1}");
+        assert_eq!(db.get_dataset("beta_ds", None)?.unwrap().items.len(), 3, "remote={remote}");
+
+        // Promote again onto existing dataset with own + shared traces: still allowed, only Visible items returned.
+        let r2 = post_query("PROMOTE TO DATASET 'beta_ds' FROM TRACES WHERE trace_id = 'none'");
+        let b2 = String::from_utf8_lossy(&r2.body);
+        assert_eq!(r2.status, 200, "remote={remote}: {b2}");
+        assert!(!b2.contains("alpha_internal_agent"), "remote={remote}: {b2}");
+        let d2 = json::parse(&b2)?;
+        assert_eq!(
+            d2.get("detail").and_then(|d| d.get("version")).and_then(|v| v.as_u64()),
+            Some(2),
+            "remote={remote}: {b2}"
+        );
+        let items2 = d2
+            .get("detail")
+            .and_then(|d| d.get("items"))
+            .and_then(|v| v.as_array())
+            .expect("detail.items array");
+        assert_eq!(items2.len(), 2, "remote={remote}: {b2}");
+
+        // Delete one of tenant_b's own traces so its dataset item becomes Unknown while another Visible item remains.
+        if let Some(engine) = db.stateless_s3() {
+            let mut del_sp = span(tid_own2, 2, "proj_b");
+            del_sp.attributes.insert("is_deleted".into(), JsonValue::Bool(true));
+            del_sp.attributes.insert("_version".into(), JsonValue::Int(2));
+            engine.ingest_sync(vec![del_sp])?;
+        } else {
+            let del_sql = format!("DELETE FROM spans WHERE trace_id = '{}'", tid_own2.to_hex());
+            db.query_as_role(&del_sql, Some("owner_su"))?;
+        }
+
+        let r3 = post_query("PROMOTE TO DATASET 'beta_ds' FROM TRACES WHERE trace_id = 'none'");
+        let b3 = String::from_utf8_lossy(&r3.body);
+        assert_eq!(r3.status, 200, "remote={remote}: {b3}");
+        assert!(!b3.contains("alpha_internal_agent"), "remote={remote}: {b3}");
+        let d3 = json::parse(&b3)?;
+        assert_eq!(
+            d3.get("detail").and_then(|d| d.get("version")).and_then(|v| v.as_u64()),
+            Some(3),
+            "remote={remote}: {b3}"
+        );
+        let items3 = d3
+            .get("detail")
+            .and_then(|d| d.get("items"))
+            .and_then(|v| v.as_array())
+            .expect("detail.items array");
+        assert_eq!(items3.len(), 1, "remote={remote}: only the remaining live Visible item: {b3}");
+        assert_eq!(
+            items3[0].get("source_trace_id").and_then(|v| v.as_str()),
+            Some(tid_own1.to_hex().as_str()),
+            "remote={remote}: {b3}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn promote_with_datasets_grant() -> Result<()> {
+    use std::collections::HashMap;
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let tid_a = TraceId([0xc1; 16]);
+        let tid_b = TraceId([0xc2; 16]);
+        let sp_a = span(tid_a, 1, "proj_a");
+        let sp_b = span(tid_b, 2, "proj_b");
+        if remote {
+            let cfg = StatelessS3Config::new("promote-grant", dir.0.join("cache"));
+            let engine = Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?);
+            engine.ingest_sync(vec![sp_a, sp_b])?;
+            db.attach_stateless_s3(engine);
+        } else {
+            db.ingest_spans(vec![sp_a, sp_b])?;
+            db.flush()?;
+        }
+        let ds_json = json::parse(&format!(
+            r#"{{"name":"golden","items":[{{"item_id":"item-a","input":"alpha_prompt_payload","source_trace_id":"{}"}}]}}"#,
+            tid_a.to_hex()
+        ))?;
+        db.put_dataset(DatasetSnapshot::from_json(&ds_json)?)?;
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "GRANT SELECT ON datasets TO tenant_b",
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+
+        // GRANT SELECT ON datasets alone (even on a WRITE role) must NOT switch off the check.
+        let select_only_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES"}"#.to_vec(),
+            },
+        );
+        assert_eq!(
+            select_only_resp.status,
+            403,
+            "remote={remote}: GRANT SELECT ON datasets alone must return 403: {}",
+            String::from_utf8_lossy(&select_only_resp.body)
+        );
+        assert_eq!(db.get_dataset("golden", None)?.unwrap().version, 1);
+
+        // Explicit GRANT WRITE ON datasets opens append access.
+        db.query_as_role("GRANT WRITE ON datasets TO tenant_b", Some("owner_su"))?;
+
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES"}"#.to_vec(),
+            },
+        );
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 200, "remote={remote}: {body}");
+        assert!(!body.contains("alpha_prompt_payload"), "remote={remote}: {body}");
+        let doc = json::parse(&body)?;
+        assert_eq!(
+            doc.get("detail").and_then(|d| d.get("version")).and_then(|v| v.as_u64()),
+            Some(2),
+            "remote={remote}: {body}"
+        );
+        let items = doc
+            .get("detail")
+            .and_then(|d| d.get("items"))
+            .and_then(|v| v.as_array())
+            .expect("detail.items");
+        assert_eq!(items.len(), 1, "remote={remote}: only tenant_b Visible item in reply: {body}");
+        assert_eq!(
+            items[0].get("source_trace_id").and_then(|v| v.as_str()),
+            Some(tid_b.to_hex().as_str()),
+            "remote={remote}: {body}"
+        );
+        let stored = db.get_dataset("golden", None)?.unwrap();
+        assert_eq!(stored.version, 2, "remote={remote}");
+        assert_eq!(stored.items.len(), 2, "remote={remote}");
+
+        // Revoking WRITE ON datasets restores the 403 refusal.
+        db.query_as_role("REVOKE WRITE ON datasets FROM tenant_b", Some("owner_su"))?;
+        let revoked_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES"}"#.to_vec(),
+            },
+        );
+        assert_eq!(
+            revoked_resp.status,
+            403,
+            "remote={remote}: REVOKE WRITE ON datasets must return 403: {}",
+            String::from_utf8_lossy(&revoked_resp.body)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn promote_refuses_no_source_trace_and_vanished_spans() -> Result<()> {
+    use std::collections::HashMap;
+    let dir = Dir::default();
+    let db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+    let tid_b = TraceId([0xe3; 16]);
+    db.ingest_spans(vec![span(tid_b, 1, "proj_b")])?;
+    db.flush()?;
+
+    // 1. Dataset with an item that has NO source_trace_id (manually uploaded).
+    let no_src_json = json::parse(
+        r#"{"name":"manual_ds","items":[{"item_id":"manual-1","input":"manual_payload"}]}"#,
+    )?;
+    db.put_dataset(DatasetSnapshot::from_json(&no_src_json)?)?;
+
+    // 2. Dataset whose source spans are all gone (Unknown trace ID not present in store).
+    let vanished_tid = TraceId([0xe4; 16]);
+    let vanished_json = json::parse(&format!(
+        r#"{{"name":"vanished_ds","items":[{{"item_id":"gone-1","input":"gone_payload","source_trace_id":"{}"}}]}}"#,
+        vanished_tid.to_hex()
+    ))?;
+    db.put_dataset(DatasetSnapshot::from_json(&vanished_json)?)?;
+
+    db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+    for sql in [
+        "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+        "GRANT SELECT ON traces TO tenant_b",
+        "GRANT SELECT ON spans TO tenant_b",
+        "GRANT SELECT ON datasets TO tenant_b",
+        "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+    ] {
+        db.query_as_role(sql, Some("owner_su"))?;
+    }
+
+    for ds in ["manual_ds", "vanished_ds"] {
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: format!(r#"{{"query":"PROMOTE TO DATASET '{ds}' FROM TRACES"}}"#)
+                    .into_bytes(),
+            },
+        );
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 403, "{ds}: expected 403, got {body}");
+        assert!(
+            body.contains("live visible source spans") && body.contains("GRANT WRITE ON datasets"),
+            "{ds}: error message should explain missing live visible source spans: {body}"
+        );
+        assert!(
+            !body.contains(ds),
+            "{ds}: error message must omit dataset name: {body}"
+        );
+        assert_eq!(db.get_dataset(ds, None)?.unwrap().version, 1);
+    }
+
+    // Explicit GRANT WRITE ON datasets allows appending to both.
+    db.query_as_role("GRANT WRITE ON datasets TO tenant_b", Some("owner_su"))?;
+    for ds in ["manual_ds", "vanished_ds"] {
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: format!(r#"{{"query":"PROMOTE TO DATASET '{ds}' FROM TRACES"}}"#)
+                    .into_bytes(),
+            },
+        );
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(
+            resp.status, 200,
+            "{ds}: expected 200 with grant, got {body}"
+        );
+        assert!(!body.contains("manual_payload") && !body.contains("gone_payload"));
+        assert_eq!(db.get_dataset(ds, None)?.unwrap().version, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn promote_unrestricted_roles_unchanged() -> Result<()> {
+    use std::collections::HashMap;
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let tid_a = TraceId([0xd1; 16]);
+        let sp_a = span(tid_a, 1, "proj_a");
+        if remote {
+            let cfg = StatelessS3Config::new("promote-guard", dir.0.join("cache"));
+            let engine = Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()),
+                cfg,
+                None,
+            )?);
+            engine.ingest_sync(vec![sp_a])?;
+            db.attach_stateless_s3(engine);
+        } else {
+            db.ingest_spans(vec![sp_a])?;
+            db.flush()?;
+        }
+        let ds_json = json::parse(&format!(
+            r#"{{"name":"golden","items":[{{"item_id":"item-a","input":"alpha_prompt_payload","source_trace_id":"{}"}}]}}"#,
+            tid_a.to_hex()
+        ))?;
+        db.put_dataset(DatasetSnapshot::from_json(&ds_json)?)?;
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+        for sql in [
+            "CREATE ROLE plain_writer WRITE API_KEY 'plain_key'",
+            "GRANT SELECT ON traces TO plain_writer",
+            "CREATE ROLE traces_only_policy WRITE API_KEY 'traces_pol_key'",
+            "GRANT SELECT ON traces TO traces_only_policy",
+            "CREATE POLICY p_traces_only ON traces FOR traces_only_policy USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+
+        for (expected_ver, key) in [(2u64, "su_key"), (3u64, "plain_key"), (4u64, "traces_pol_key")] {
+            let resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    headers: HashMap::from([("x-api-key".into(), key.into())]),
+                    body: br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}"#.to_vec(),
+                },
+            );
+            let body = String::from_utf8_lossy(&resp.body);
+            assert_eq!(resp.status, 200, "remote={remote} key={key}: {body}");
+            assert!(body.contains("alpha_prompt_payload"), "remote={remote} key={key}: {body}");
+            let doc = json::parse(&body)?;
+            assert_eq!(
+                doc.get("detail").and_then(|d| d.get("version")).and_then(|v| v.as_u64()),
+                Some(expected_ver),
+                "remote={remote} key={key}: {body}"
+            );
+        }
+    }
+    Ok(())
+}
