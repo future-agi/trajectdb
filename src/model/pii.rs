@@ -48,13 +48,14 @@ fn redact(
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
+    let json_escape_boundaries = !crate::cluster::apply_level::legacy_chat_input_active();
     // Scan forward to each @ only once so repeated underscores in large SQL or
     // span payloads do not repeatedly rescan the local part.
     let mut next_at = 0usize;
 
     while i < len {
         // 1. Secret / API key prefixes
-        if let Some(end) = match_api_key(bytes, i) {
+        if let Some(end) = match_api_key(bytes, i, json_escape_boundaries) {
             out.push_str("[REDACTED_API_KEY]");
             report.api_keys += 1;
             i = end;
@@ -62,7 +63,7 @@ fn redact(
         }
 
         // 2. SSN: XXX-XX-XXXX with non-digit boundaries
-        if is_ssn_at(bytes, i) {
+        if is_ssn_at(bytes, i, json_escape_boundaries) {
             out.push_str("[REDACTED_SSN]");
             report.ssns += 1;
             i += 11;
@@ -70,7 +71,7 @@ fn redact(
         }
 
         // 3. Luhn-validated credit card number (13..19 digits with optional - or space)
-        if let Some(end) = match_credit_card(bytes, i, card_mode) {
+        if let Some(end) = match_credit_card(bytes, i, card_mode, json_escape_boundaries) {
             out.push_str("[REDACTED_CARD]");
             report.credit_cards += 1;
             i = end;
@@ -86,7 +87,8 @@ fn redact(
         }
         if next_at < len
             && next_at - i <= 64
-            && let Some(end) = match_email(bytes, i, next_at, sql_preview)
+            && let Some(end) =
+                match_email(bytes, i, next_at, sql_preview, json_escape_boundaries)
         {
             out.push_str("[REDACTED_EMAIL]");
             report.emails += 1;
@@ -393,7 +395,17 @@ fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
 }
 
-fn match_api_key(bytes: &[u8], i: usize) -> Option<usize> {
+/// Returns `true` when `bytes[idx]` is a JSON control-escape letter (`\n`, `\r`, `\t`, `\b`,
+/// `\f`) directly preceded by `\`. Matches both single-encoded JSON (`\n`) and JSON-in-JSON
+/// (`\\n`) so serialized JSON strings preserve valid escapes and recognize token boundaries.
+#[inline]
+fn is_json_escape_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx > 0
+        && bytes[idx - 1] == b'\\'
+        && matches!(bytes[idx], b'n' | b'r' | b't' | b'b' | b'f')
+}
+
+fn match_api_key(bytes: &[u8], i: usize, json_escape_boundaries: bool) -> Option<usize> {
     let rest = &bytes[i..];
     let prefixes: &[(&[u8], usize)] = &[
         (b"sk-ant-", 24),
@@ -405,7 +417,11 @@ fn match_api_key(bytes: &[u8], i: usize) -> Option<usize> {
         (b"AIza", 30),
         (b"eyJhbGci", 32), // JWT header base64
     ];
-    if i > 0 && is_token_char(bytes[i - 1]) && bytes[i - 1] != b'_' {
+    if i > 0
+        && is_token_char(bytes[i - 1])
+        && bytes[i - 1] != b'_'
+        && !(json_escape_boundaries && is_json_escape_boundary(bytes, i - 1))
+    {
         return None;
     }
     for &(prefix, min_len) in prefixes {
@@ -422,11 +438,14 @@ fn match_api_key(bytes: &[u8], i: usize) -> Option<usize> {
     None
 }
 
-fn is_ssn_at(bytes: &[u8], i: usize) -> bool {
+fn is_ssn_at(bytes: &[u8], i: usize, json_escape_boundaries: bool) -> bool {
     if i + 11 > bytes.len() {
         return false;
     }
-    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+    if i > 0
+        && bytes[i - 1].is_ascii_alphanumeric()
+        && !(json_escape_boundaries && is_json_escape_boundary(bytes, i - 1))
+    {
         return false;
     }
     if i + 11 < bytes.len() && bytes[i + 11].is_ascii_alphanumeric() {
@@ -446,11 +465,19 @@ fn is_ssn_at(bytes: &[u8], i: usize) -> bool {
         && s[10].is_ascii_digit()
 }
 
-fn match_credit_card(bytes: &[u8], i: usize, card_mode: CardRedactionMode) -> Option<usize> {
+fn match_credit_card(
+    bytes: &[u8],
+    i: usize,
+    card_mode: CardRedactionMode,
+    json_escape_boundaries: bool,
+) -> Option<usize> {
     if !bytes[i].is_ascii_digit() {
         return None;
     }
-    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-') {
+    if i > 0
+        && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-')
+        && !(json_escape_boundaries && is_json_escape_boundary(bytes, i - 1))
+    {
         return None;
     }
     let mut digits = [0u8; 20];
@@ -534,8 +561,19 @@ fn escaped_separator(bytes: &[u8], start: usize, allowed: &[u8]) -> Option<usize
         .map(|_| separator + 1)
 }
 
-fn match_email(bytes: &[u8], i: usize, at: usize, sql_preview: bool) -> Option<usize> {
-    if !bytes[i].is_ascii_alphanumeric() || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
+fn match_email(
+    bytes: &[u8],
+    i: usize,
+    at: usize,
+    sql_preview: bool,
+    json_escape_boundaries: bool,
+) -> Option<usize> {
+    if !bytes[i].is_ascii_alphanumeric()
+        || (json_escape_boundaries && is_json_escape_boundary(bytes, i))
+        || (i > 0
+            && bytes[i - 1].is_ascii_alphanumeric()
+            && !(json_escape_boundaries && is_json_escape_boundary(bytes, i - 1)))
+    {
         return None;
     }
     // Scan from the earliest viable start. Punctuation inside a complete
@@ -576,7 +614,7 @@ fn match_email(bytes: &[u8], i: usize, at: usize, sql_preview: bool) -> Option<u
     }
     // A recognized token in the domain can extend beyond the matched
     // address (for instance, through an underscore). Mask its whole suffix.
-    Some(match_api_key(bytes, domain_start).map_or(j, |end| end.max(j)))
+    Some(match_api_key(bytes, domain_start, json_escape_boundaries).map_or(j, |end| end.max(j)))
 }
 
 /// Prefix of a keyed identifier pseudonym (see [`pseudonymize_identifier`]).
@@ -1097,5 +1135,103 @@ mod tests {
         assert!(clean.contains("[REDACTED_SSN]"));
         assert!(!clean.contains("alice.smith"));
         assert!(!clean.contains("sk-proj-"));
+    }
+
+    #[test]
+    fn json_escape_boundaries_redact_secrets_and_gate_on_apply_level() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_OPENAI_CHAT_INPUT, with_legacy_chat_input,
+        };
+        use crate::codec::json;
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let card = "4111-1111-1111-1111";
+        let ssn = "123-45-6789";
+        let email = "alice.smith@example.com";
+
+        // Every JSON control escape (\n, \r, \t, \b, \f) counts as a word boundary for all
+        // four detectors, and email matching never eats the escape letter (keeping valid JSON).
+        for esc in [r"\n", r"\r", r"\t", r"\b", r"\f"] {
+            let raw_json = format!(
+                r#"{{"text":"hdr{esc}{api_key}{esc}{card}{esc}{ssn}{esc}{email}{esc}n_user@example.com{esc}@example.com"}}"#
+            );
+            let (clean, rep) = redact_pii(&raw_json);
+            assert_eq!(rep.api_keys, 1, "esc={esc} clean={clean}");
+            assert_eq!(rep.credit_cards, 1, "esc={esc} clean={clean}");
+            assert_eq!(rep.ssns, 1, "esc={esc} clean={clean}");
+            assert_eq!(rep.emails, 2, "esc={esc} clean={clean}");
+            for secret in [api_key, card, ssn, email, "n_user@example.com"] {
+                assert!(!clean.contains(secret), "esc={esc} retained {secret} in {clean}");
+            }
+            let expected = format!(
+                r#"{{"text":"hdr{esc}[REDACTED_API_KEY]{esc}[REDACTED_CARD]{esc}[REDACTED_SSN]{esc}[REDACTED_EMAIL]{esc}[REDACTED_EMAIL]{esc}@example.com"}}"#
+            );
+            assert_eq!(clean, expected, "esc={esc}");
+            assert!(
+                json::parse(&clean).is_ok(),
+                "esc={esc} produced invalid JSON: {clean}"
+            );
+        }
+
+        // Nested JSON-inside-JSON (e.g. tool call arguments serialized inside a JSON string).
+        let nested_json = format!(
+            r#"{{"arguments":"{{\"note\":\"line\\n{api_key}\\t{card}\\n{ssn}\\t{email}\"}}"}}"#
+        );
+        let (clean_nested, rep_nested) = redact_pii(&nested_json);
+        assert_eq!(rep_nested.api_keys, 1);
+        assert_eq!(rep_nested.credit_cards, 1);
+        assert_eq!(rep_nested.ssns, 1);
+        assert_eq!(rep_nested.emails, 1);
+        for secret in [api_key, card, ssn, email] {
+            assert!(!clean_nested.contains(secret), "nested retained {secret}: {clean_nested}");
+        }
+        let parsed_outer = json::parse(&clean_nested).expect("outer JSON must remain valid");
+        let inner_str = parsed_outer
+            .get("arguments")
+            .and_then(json::JsonValue::as_str)
+            .expect("arguments string");
+        assert!(
+            json::parse(inner_str).is_ok(),
+            "inner JSON must remain valid: {inner_str}"
+        );
+
+        // Plain unescaped letters still block mid-word false positives.
+        let non_boundary = format!(
+            "n{api_key} n{card} n{ssn} r{api_key} t{card} b{ssn}"
+        );
+        let (clean_nb, rep_nb) = redact_pii(&non_boundary);
+        assert_eq!(rep_nb.total(), 0, "mid-word letters must not trigger: {clean_nb}");
+        assert_eq!(clean_nb, non_boundary);
+
+        // Multi-Raft levels 1 and 2 (and explicit legacy override) keep exact v1.13.2 output;
+        // level 3 enables JSON-escape boundaries.
+        let sample = format!(r#"{{"text":"a\n{api_key}\t{card}\n{ssn}\t{email}"}}"#);
+        let check_legacy = |label: &str| {
+            let (out, rep) = redact_pii(&sample);
+            assert_eq!(rep.api_keys, 0, "{label}: api_key must stay v1.13.2");
+            assert_eq!(rep.credit_cards, 0, "{label}: card must stay v1.13.2");
+            assert_eq!(rep.ssns, 0, "{label}: ssn must stay v1.13.2");
+            assert_eq!(rep.emails, 1, "{label}: email eats t in v1.13.2");
+            assert!(out.contains(api_key), "{label}: {out}");
+            assert!(out.contains(card), "{label}: {out}");
+            assert!(out.contains(ssn), "{label}: {out}");
+            assert!(out.contains(r"\[REDACTED_EMAIL]"), "{label}: {out}");
+        };
+        with_legacy_chat_input(true, || check_legacy("override"));
+        for level in [1u32, 2u32] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 70 + u64::from(level), || {
+                let _lvl = ApplyLevelScope::enter(level);
+                check_legacy(&format!("level_{level}"));
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 73, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_OPENAI_CHAT_INPUT);
+            let (out, rep) = redact_pii(&sample);
+            assert_eq!(rep.api_keys, 1);
+            assert_eq!(rep.credit_cards, 1);
+            assert_eq!(rep.ssns, 1);
+            assert_eq!(rep.emails, 1);
+            assert!(json::parse(&out).is_ok(), "level 3 output must be valid JSON: {out}");
+        });
     }
 }

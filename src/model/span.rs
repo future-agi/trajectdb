@@ -953,6 +953,7 @@ impl ChatMessage {
             .and_then(|x| x.as_array())
             .map(|arr| arr.iter().filter_map(ToolCall::from_json).collect())
             .unwrap_or_default();
+        let explicit_tool_calls_len = tool_calls.len();
         // Canonical messages already have content (even for tool-only turns). Never project
         // twice on hydration, or a second pass would append duplicate calls.
         let content = match v.get("content") {
@@ -968,7 +969,16 @@ impl ChatMessage {
                         }
                         Some("tool_call") => {
                             if let Some(call) = ToolCall::from_json(part) {
-                                tool_calls.push(call);
+                                let dup_from_tool_calls =
+                                    !crate::cluster::apply_level::legacy_chat_input_active()
+                                        && tool_calls[..explicit_tool_calls_len].iter().any(
+                                            |existing| {
+                                                existing.id == call.id && existing.name == call.name
+                                            },
+                                        );
+                                if !dup_from_tool_calls {
+                                    tool_calls.push(call);
+                                }
                             }
                         }
                         Some("tool_call_response") => {
@@ -3207,32 +3217,33 @@ impl Span {
                         parsed_input_attr = Some(raw_input_str);
                     }
                 } else {
-                    let mut keep_raw_incomplete = false;
-                    if s.input_messages.is_empty() {
+                    let omit_large_raw = if s.input_messages.is_empty() {
                         if let Some(parsed) = parse_input_to_messages_opt(inp) {
                             s.input_messages = parsed.messages;
-                            keep_raw_incomplete = !parsed.complete;
-                        } else if raw_input_str.len() < 2048 {
-                            // Avoid 2× Merkle storage for huge (>= 2 KiB) opaque non-chat `input`
-                            // strings: `attributes["input"]` already deduplicates them via
-                            // 64 KiB FastCDC + Zstd.
-                            s.input_messages =
-                                vec![ChatMessage::new("user", raw_input_str.clone())];
+                            parsed.complete
+                        } else {
+                            if raw_input_str.len() < 2048 {
+                                // Avoid 2× Merkle storage for huge (>= 2 KiB) opaque non-chat
+                                // `input` strings: `attributes["input"]` already deduplicates them
+                                // via 64 KiB FastCDC + Zstd.
+                                s.input_messages =
+                                    vec![ChatMessage::new("user", raw_input_str.clone())];
+                            }
+                            false
                         }
-                    } else if raw_input_str.len() >= 2048
-                        && let Some(parsed) = parse_input_to_messages_opt(inp)
-                        && !parsed.complete
-                        && !s.input_messages.iter().any(|m| m.content == raw_input_str)
-                    {
-                        keep_raw_incomplete = true;
-                    }
-                    // Avoid 2× storage only for large (>= 2 KiB) chat payloads already stored
-                    // losslessly in `input_messages`; always preserve small (< 2 KiB) `input`
-                    // strings and incomplete large chat arrays in `attributes["input"]`.
-                    if s.input_messages.is_empty()
-                        || raw_input_str.len() < 2048
-                        || keep_raw_incomplete
-                    {
+                    } else if raw_input_str.len() >= 2048 {
+                        s.input_messages.iter().any(|m| m.content == raw_input_str)
+                            || parse_input_to_messages_opt(inp).is_some_and(|parsed| {
+                                parsed.complete && parsed.messages == s.input_messages
+                            })
+                    } else {
+                        false
+                    };
+                    // Avoid 2× storage only for large (>= 2 KiB) payloads already stored
+                    // losslessly in `input_messages` (complete parsed messages equal to stored
+                    // `input_messages`, or a stored message whose `content` equals the raw text);
+                    // keep `attributes["input"]` in every other case and for all < 2 KiB inputs.
+                    if raw_input_str.len() < 2048 || !omit_large_raw {
                         parsed_input_attr = Some(raw_input_str);
                     }
                 }
@@ -3278,9 +3289,18 @@ impl Span {
             s.attributes = obj.clone();
         }
         if let Some(inp_text) = parsed_input_attr {
-            s.attributes
-                .entry("input".into())
-                .or_insert(JsonValue::String(inp_text));
+            match s.attributes.entry("input".into()) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(JsonValue::String(inp_text));
+                }
+                std::collections::btree_map::Entry::Occupied(mut e)
+                    if matches!(e.get(), JsonValue::Null)
+                        && !crate::cluster::apply_level::legacy_chat_input_active() =>
+                {
+                    e.insert(JsonValue::String(inp_text));
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
+            }
         }
 
         // Merge ClickHouse / FutureAGI `fi-collector` typed attribute maps cleanly into `s.attributes`:
@@ -3496,9 +3516,18 @@ impl Span {
                         s.input_messages = vec![ChatMessage::new("user", raw_input_str.clone())];
                     }
                 }
-                s.attributes
-                    .entry("input".into())
-                    .or_insert(JsonValue::String(raw_input_str));
+                match s.attributes.entry("input".into()) {
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(JsonValue::String(raw_input_str));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut e)
+                        if matches!(e.get(), JsonValue::Null)
+                            && !crate::cluster::apply_level::legacy_chat_input_active() =>
+                    {
+                        e.insert(JsonValue::String(raw_input_str));
+                    }
+                    std::collections::btree_map::Entry::Occupied(_) => {}
+                }
             }
         }
         if let Some(x) = moved_output {

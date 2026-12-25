@@ -15636,11 +15636,13 @@ impl ShardRaftGroup {
                         self.db.enforce_geo_residency_for_spans(&spans)?;
                     }
                     let mut redacted_any = false;
-                    for sp in &mut spans {
-                        if crate::model::pii::redact_span_pii(sp) > 0 {
-                            redacted_any = true;
+                    crate::cluster::apply_level::with_legacy_chat_input(legacy_chat, || {
+                        for sp in &mut spans {
+                            if crate::model::pii::redact_span_pii(sp) > 0 {
+                                redacted_any = true;
+                            }
                         }
-                    }
+                    });
                     if redacted_any {
                         pre_check_apply_level = Some(propose_level);
                         let arr = JsonValue::Array(
@@ -16181,9 +16183,17 @@ impl ShardRaftGroup {
                                                 self.db.enforce_geo_residency_for_spans(&spans)?;
                                             }
                                             if self.db.is_pii_redaction_enabled() {
-                                                for sp in &mut spans {
-                                                    let _ = crate::model::pii::redact_span_pii(sp);
-                                                }
+                                                crate::cluster::apply_level::with_legacy_chat_input(
+                                                    legacy_chat,
+                                                    || {
+                                                        for sp in &mut spans {
+                                                            let _ =
+                                                                crate::model::pii::redact_span_pii(
+                                                                    sp,
+                                                                );
+                                                        }
+                                                    },
+                                                );
                                             }
                                             writes_spans = writes_spans || !spans.is_empty();
                                             env.insert(
@@ -16601,10 +16611,13 @@ impl ShardRaftGroup {
                         } else {
                             &pending.spans
                         };
-                        let stored_conflicts = self.db.find_equal_version_live_span_replacements(
-                            probe_spans,
-                            &pending.write_policies,
-                        )?;
+                        let stored_conflicts =
+                            crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                                self.db.find_equal_version_live_span_replacements(
+                                    probe_spans,
+                                    &pending.write_policies,
+                                )
+                            })?;
                         let rt = self
                             .runtime
                             .lock()
@@ -82956,6 +82969,72 @@ mod routed_replication_tests {
                 )?
                 .expect("parallel CH JSONEachRow commits");
 
+            // 6. Small (< 2 KiB) input with JSON-escaped \n and \t secrets (REST + IngestSpanBatch)
+            let pii_key = "sk-proj-55556666777788889999000011";
+            let pii_card = "4111-1111-1111-1111";
+            let pii_ssn = "123-45-6789";
+            let pii_email = "esc.lvl@example.com";
+            let small_esc_input = format!(
+                r#"[{{"role":"user","content":"hdr\n{pii_key}\t{pii_card}\n{pii_ssn}\t{pii_email}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]"#
+            );
+            assert!(small_esc_input.len() < 2048);
+            let tid_esc_rest = TraceId::new_random();
+            let sid_esc_rest = SpanId::new_random();
+            let esc_rest_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"esc_rest","input":{small_esc_input}}}"#,
+                tid_esc_rest.to_hex(),
+                sid_esc_rest.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", esc_rest_body.as_bytes()), None)?
+                .expect("esc_rest commits");
+
+            let tid_esc_batch = TraceId::new_random();
+            let sid_esc_batch = SpanId::new_random();
+            let esc_batch_json = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"esc_batch","start_ns":1760000000000000000,"end_ns":1760000000001000000,"input":{small_esc_input}}}]"#,
+                tid_esc_batch.to_hex(),
+                sid_esc_batch.to_hex(),
+            );
+            group
+                .propose_cmd_local(
+                    MultiRaftCmd::IngestSpanBatch {
+                        fencing_term: 0,
+                        spans_json: esc_batch_json,
+                        omitted_start_hints: Vec::new(),
+                    },
+                    None,
+                )?
+                .expect("esc_batch commits");
+
+            // 7. Large (>= 2 KiB) mixed array with JSON-escaped secrets via REST
+            let large_esc_input = format!(
+                r#"[{{"role":"user","content":"hdr\n{pii_key}\t{pii_card}\n{pii_ssn}\t{pii_email} {pad_2100}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]"#
+            );
+            assert!(large_esc_input.len() >= 2048);
+            let tid_esc_large = TraceId::new_random();
+            let sid_esc_large = SpanId::new_random();
+            let esc_large_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"esc_large","input":{large_esc_input}}}"#,
+                tid_esc_large.to_hex(),
+                sid_esc_large.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", esc_large_body.as_bytes()), None)?
+                .expect("esc_large commits");
+
+            // 8. Duplicate flat `tool_calls` + `parts` and `"attributes": {"input": null}` gate
+            let tid_small_gates = TraceId::new_random();
+            let sid_small_gates = SpanId::new_random();
+            let small_gates_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"small_gates","attributes":{{"input":null}},"input":"raw_small_text","input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"c_dup","name":"lookup","arguments":"{{}}"}}],"parts":[{{"type":"tool_call","id":"c_dup","name":"lookup","arguments":"{{}}"}}]}}]}}"#,
+                tid_small_gates.to_hex(),
+                sid_small_gates.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", small_gates_body.as_bytes()), None)?
+                .expect("small_gates commits");
+
             group.apply_committed()?;
 
             // Assert exact level-1/2 (v1.13.2) vs level-3 parity across all 5 paths.
@@ -83010,6 +83089,84 @@ mod routed_replication_tests {
                         );
                     }
                 }
+            }
+
+            // Assert JSON-escaped PII redaction parity at levels 1 & 2 vs level 3.
+            for (label, tid) in [("esc_rest", &tid_esc_rest), ("esc_batch", &tid_esc_batch)] {
+                let spans = db.get_trace_spans_hydrated(tid)?;
+                assert_eq!(spans.len(), 1, "level {target_level} {label}");
+                let raw = spans[0]
+                    .attributes
+                    .get("input")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_else(|| panic!("level {target_level} {label}: missing attributes.input"));
+                if expect_new {
+                    for secret in [pii_key, pii_card, pii_ssn, pii_email] {
+                        assert!(!raw.contains(secret), "level {target_level} {label} retained {secret}: {raw}");
+                    }
+                    assert!(
+                        json::parse(raw).is_ok(),
+                        "level {target_level} {label}: redacted attributes.input must be valid JSON: {raw}"
+                    );
+                    let q = db.query(&format!(
+                        "SELECT input_text FROM spans WHERE trace_id = '{}'",
+                        tid.to_hex()
+                    ))?;
+                    let sql_it = q.rows[0][0].as_str().expect("sql input_text");
+                    assert_eq!(sql_it, raw, "level {target_level} {label}");
+                } else {
+                    assert!(raw.contains(pii_key), "level {target_level} {label} must stay v1.13.2: {raw}");
+                    assert!(raw.contains(pii_card), "level {target_level} {label} must stay v1.13.2: {raw}");
+                    assert!(raw.contains(pii_ssn), "level {target_level} {label} must stay v1.13.2: {raw}");
+                    assert!(raw.contains(r"\[REDACTED_EMAIL]"), "level {target_level} {label} must stay v1.13.2: {raw}");
+                }
+            }
+
+            let spans_esc_large = db.get_trace_spans_hydrated(&tid_esc_large)?;
+            assert_eq!(spans_esc_large.len(), 1);
+            if expect_new {
+                let raw = spans_esc_large[0]
+                    .attributes
+                    .get("input")
+                    .and_then(JsonValue::as_str)
+                    .expect("level 3 esc_large must retain attributes.input");
+                for secret in [pii_key, pii_card, pii_ssn, pii_email] {
+                    assert!(!raw.contains(secret), "level 3 esc_large retained {secret}: {raw}");
+                }
+                assert!(
+                    json::parse(raw).is_ok(),
+                    "level 3 esc_large attributes.input must be valid JSON: {raw}"
+                );
+            } else {
+                assert!(
+                    !spans_esc_large[0].attributes.contains_key("input"),
+                    "level {target_level} esc_large must match v1.13.2 (omitted)"
+                );
+            }
+
+            let spans_gates = db.get_trace_spans_hydrated(&tid_small_gates)?;
+            assert_eq!(spans_gates.len(), 1);
+            if expect_new {
+                assert_eq!(
+                    spans_gates[0].input_messages[0].tool_calls.len(),
+                    1,
+                    "level 3 must deduplicate matching parts tool_call against tool_calls"
+                );
+                assert_eq!(
+                    spans_gates[0].attributes.get("input"),
+                    Some(&JsonValue::String("raw_small_text".into())),
+                    "level 3 must treat attributes.input: null like missing"
+                );
+            } else {
+                assert_eq!(
+                    spans_gates[0].input_messages[0].tool_calls.len(),
+                    2,
+                    "level {target_level} must preserve v1.13.2 parts projection"
+                );
+                assert!(
+                    !spans_gates[0].attributes.contains_key("input"),
+                    "level {target_level} must preserve v1.13.2 (null attributes.input suppresses copy)"
+                );
             }
 
             drop(group);
