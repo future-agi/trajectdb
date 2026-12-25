@@ -31544,12 +31544,14 @@ impl TrajectDb {
         db.eval_lsm.get_dataset(name, version)
     }
 
-    pub(crate) fn latest_dataset_version(&self, name: &str) -> Result<Option<u32>> {
+    /// Monotonic counter incremented on every stored, rewritten, deleted, or reloaded dataset
+    /// version in `EvalLsmStore` (O(1) atomic read, zero SST/file I/O).
+    pub(crate) fn dataset_mutation_gen(&self) -> Result<u64> {
         let db = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        db.eval_lsm.latest_dataset_version(name)
+        Ok(db.eval_lsm.dataset_mutation_gen())
     }
 
     pub fn resolve_dataset_item_messages(&self, item: &DatasetItem) -> Result<Vec<ChatMessage>> {
@@ -78232,10 +78234,10 @@ mod tests {
             .expect("matching version must succeed");
         assert_eq!(snap.version, 2);
         assert_eq!(db.get_dataset("ver_ds", None).unwrap().unwrap().version, 2);
-        assert_eq!(db.latest_dataset_version("ver_ds").unwrap(), Some(2));
-        assert_eq!(db.latest_dataset_version("missing_ds").unwrap(), None);
+        let gen_after_v2 = db.dataset_mutation_gen().unwrap();
+        assert!(gen_after_v2 > 0);
 
-        // Sibling dataset name sharing the `ver_ds:v` key prefix must not affect `ver_ds` version.
+        // Storing another dataset increments the in-memory mutation counter.
         let sib_json = crate::codec::json::parse(&format!(
             r#"{{"name":"ver_ds:variant","version":9,"items":[{{"item_id":"s1","source_trace_id":"{}"}}]}}"#,
             tid.to_hex()
@@ -78243,21 +78245,24 @@ mod tests {
         .unwrap();
         db.put_dataset(DatasetSnapshot::from_json(&sib_json).unwrap())
             .unwrap();
-        assert_eq!(db.latest_dataset_version("ver_ds").unwrap(), Some(2));
-        assert_eq!(
-            db.latest_dataset_version("ver_ds:variant").unwrap(),
-            Some(9)
-        );
+        let gen_after_sib = db.dataset_mutation_gen().unwrap();
+        assert!(gen_after_sib > gen_after_v2);
 
-        // Flush to SST and add v3 in memtable -> key-only version matches across SST + memtable.
+        // Flush to SST: reading `dataset_mutation_gen` performs zero SST block reads,
+        // and writing v3 advances the counter again.
         db.flush().unwrap();
-        assert_eq!(db.latest_dataset_version("ver_ds").unwrap(), Some(2));
+        let sst_reads_before = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+        assert_eq!(db.dataset_mutation_gen().unwrap(), gen_after_sib);
+        assert_eq!(
+            crate::storage::eval_lsm::eval_lsm_sst_block_read_count(),
+            sst_reads_before
+        );
         let snap3 = db
             .promote_dataset_with_ids_if_version("ver_ds", Vec::new(), "d3", Some(Some(2)))
             .unwrap()
             .expect("v3 after flush must succeed");
         assert_eq!(snap3.version, 3);
-        assert_eq!(db.latest_dataset_version("ver_ds").unwrap(), Some(3));
+        assert!(db.dataset_mutation_gen().unwrap() > gen_after_sib);
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);

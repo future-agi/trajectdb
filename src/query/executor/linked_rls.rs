@@ -901,7 +901,11 @@ pub(super) fn check_dataset_items_ownership(
             }
         }
         offset = end;
-        chunk_len = (chunk_len.saturating_mul(8)).min(2048);
+        chunk_len = if chunk_len < 64 {
+            chunk_len.saturating_mul(8)
+        } else {
+            ordered_traces.len().saturating_sub(offset)
+        };
     }
     Ok(DatasetOwnershipOutcome::Clean { has_own })
 }

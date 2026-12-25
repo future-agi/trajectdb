@@ -6203,7 +6203,7 @@ pub(crate) struct PromoteRoleScope {
 pub(crate) struct PromoteTargetCheck {
     pub(crate) policies: Vec<RlsPolicy>,
     pub(crate) has_explicit_datasets_write: bool,
-    pub(crate) version: Option<u32>,
+    pub(crate) dataset_mutation_gen: u64,
     pub(crate) used_grant: bool,
 }
 
@@ -6279,15 +6279,16 @@ pub(crate) fn check_promote_target(
         return Ok(PromoteTargetCheck {
             policies: Vec::new(),
             has_explicit_datasets_write: false,
-            version: None,
+            dataset_mutation_gen: 0,
             used_grant: false,
         });
     };
-    let (policies, has_explicit_datasets_write, prev) = {
+    let (policies, has_explicit_datasets_write, dataset_mutation_gen, prev) = {
         let guard = db
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let dataset_mutation_gen = guard.eval_lsm.dataset_mutation_gen();
         let Some(role) = guard.get_role_effective(role_name)? else {
             return Err(DbError::PermissionDenied(format!(
                 "permission denied: unknown role '{role_name}'"
@@ -6297,7 +6298,7 @@ pub(crate) fn check_promote_target(
             return Ok(PromoteTargetCheck {
                 policies: Vec::new(),
                 has_explicit_datasets_write: false,
-                version: None,
+                dataset_mutation_gen,
                 used_grant: false,
             });
         }
@@ -6310,30 +6311,30 @@ pub(crate) fn check_promote_target(
             return Ok(PromoteTargetCheck {
                 policies,
                 has_explicit_datasets_write: false,
-                version: None,
+                dataset_mutation_gen,
                 used_grant: false,
             });
         }
         let has_explicit_datasets_write = role.has_explicit_table_write("datasets");
         let prev = if grant_ok && has_explicit_datasets_write {
-            // Explicit `GRANT WRITE ON datasets` is permitted at this level, so we only need
-            // the current dataset version without decoding snapshot items or scanning spans.
+            // Explicit `GRANT WRITE ON datasets` is permitted at this level, so we only capture
+            // the atomic dataset mutation generation without reading SSTs or scanning spans.
             return Ok(PromoteTargetCheck {
                 policies,
                 has_explicit_datasets_write,
-                version: guard.eval_lsm.latest_dataset_version(name)?,
+                dataset_mutation_gen,
                 used_grant: true,
             });
         } else {
             guard.eval_lsm.get_dataset(name, None)?
         };
-        (policies, has_explicit_datasets_write, prev)
+        (policies, has_explicit_datasets_write, dataset_mutation_gen, prev)
     };
     let Some(snap) = prev else {
         return Ok(PromoteTargetCheck {
             policies,
             has_explicit_datasets_write,
-            version: None,
+            dataset_mutation_gen,
             used_grant: false,
         });
     };
@@ -6341,7 +6342,7 @@ pub(crate) fn check_promote_target(
         return Ok(PromoteTargetCheck {
             policies,
             has_explicit_datasets_write,
-            version: Some(snap.version),
+            dataset_mutation_gen,
             used_grant: false,
         });
     }
@@ -6349,7 +6350,7 @@ pub(crate) fn check_promote_target(
         linked_rls::DatasetOwnershipOutcome::Clean { has_own: true } => Ok(PromoteTargetCheck {
             policies,
             has_explicit_datasets_write,
-            version: Some(snap.version),
+            dataset_mutation_gen,
             used_grant: false,
         }),
         linked_rls::DatasetOwnershipOutcome::Clean { has_own: false }
@@ -6381,9 +6382,11 @@ pub(crate) fn promote_dataset_checked_single_server(
             let snap = db.promote_dataset_with_ids(name, tids.iter().cloned(), description)?;
             return Ok((snap, Vec::new()));
         };
-        let expected_ver = if scope.has_explicit_datasets_write {
-            db.latest_dataset_version(name)?
-        } else {
+        if scope.has_explicit_datasets_write {
+            let snap = db.promote_dataset_with_ids(name, tids.iter().cloned(), description)?;
+            return Ok((snap, scope.policies));
+        }
+        let expected_ver = {
             let prev = db.get_dataset(name, None)?;
             match prev {
                 None => {

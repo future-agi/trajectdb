@@ -2325,6 +2325,10 @@ pub struct EvalLsmStore {
     /// Generation-guarded exact entity inventory counts across all namespaces (`TRA-377`).
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
+    /// Monotonic counter incremented whenever any `LsmNamespace::Dataset` entry is stored,
+    /// rewritten, deleted, or bulk-reloaded, enabling O(1) lock-held staleness checks with zero
+    /// SST reads.
+    dataset_mutation_gen: Arc<AtomicU64>,
     /// Multi-Raft shard ownership metadata for shared databases.
     shard_ownership: ShardKeyOwnership,
 }
@@ -2458,6 +2462,7 @@ impl EvalLsmStore {
             voice_session_index: RwLock::new(None),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
+            dataset_mutation_gen: Arc::new(AtomicU64::new(0)),
             shard_ownership: ShardKeyOwnership {
                 configured_shared: shared_raft_store,
                 ..ShardKeyOwnership::default()
@@ -2587,12 +2592,20 @@ impl EvalLsmStore {
         self.invalidate_role_index();
         self.invalidate_policy_index();
         self.inventory_gen.fetch_add(1, Ordering::AcqRel);
+        self.dataset_mutation_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inventory_cache.write() {
             *slot = None;
         }
         if let Ok(slot) = self.voice_session_index.get_mut() {
             *slot = None;
         }
+    }
+
+    /// Monotonic generation counter incremented on every stored, rewritten, deleted, or reloaded
+    /// dataset version. Reading it performs zero SST or disk I/O.
+    #[inline]
+    pub(crate) fn dataset_mutation_gen(&self) -> u64 {
+        self.dataset_mutation_gen.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -3191,6 +3204,8 @@ impl EvalLsmStore {
                 self.invalidate_score_cache();
             } else if ns == LsmNamespace::VoiceSession {
                 self.update_voice_session_index_on_write(key, false);
+            } else if ns == LsmNamespace::Dataset {
+                self.dataset_mutation_gen.fetch_add(1, Ordering::AcqRel);
             }
             if ns == LsmNamespace::Role
                 && let Ok(slot) = self.role_index.get_mut()
@@ -3285,6 +3300,8 @@ impl EvalLsmStore {
                 }
                 if ns == LsmNamespace::VoiceSession {
                     self.update_voice_session_index_on_write(raw_key, true);
+                } else if ns == LsmNamespace::Dataset {
+                    self.dataset_mutation_gen.fetch_add(1, Ordering::AcqRel);
                 }
                 self.update_inventory_on_write(ns, &ck, true);
             } else {
@@ -6174,73 +6191,6 @@ impl EvalLsmStore {
 
     pub fn put_dataset(&mut self, ds: &DatasetSnapshot) -> Result<()> {
         self.put_raw(LsmNamespace::Dataset, &ds.lsm_key(), ds.created_ns, ds.encode_bin())
-    }
-
-    /// Parse the version number from a `Dataset` namespace key formatted by
-    /// `DatasetSnapshot::lsm_key` (`{name}:v{:06}`), rejecting sibling names like
-    /// `"{name}:variant:v000001"` that share the `"{name}:v"` prefix.
-    pub(crate) fn parse_dataset_version_key(key: &str, name: &str) -> Option<u32> {
-        let suffix = key.strip_prefix(name)?.strip_prefix(":v")?;
-        if suffix.len() < 6 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if suffix.len() > 6 && suffix.starts_with("0") {
-            return None;
-        }
-        suffix.parse::<u32>().ok()
-    }
-
-    /// Return the highest live version number stored for dataset `name` by reading only
-    /// `Dataset` keys (`{name}:vNNNNNN`) without decoding any `DatasetSnapshot` payload.
-    pub(crate) fn latest_dataset_version(&self, name: &str) -> Result<Option<u32>> {
-        if !self.pending_remote.is_empty() {
-            return Err(DbError::Storage(
-                "cannot resolve dataset versions with detached Eval SSTs".into(),
-            ));
-        }
-        let key_prefix = format!("{name}:v");
-        let full_prefix = Self::composite_key(LsmNamespace::Dataset, &key_prefix);
-        let ns_strip = format!("{}:", LsmNamespace::Dataset as u8);
-        let mut versions: HashMap<u32, (u64, bool)> = HashMap::new();
-        let merge =
-            |versions: &mut HashMap<u32, (u64, bool)>, k: &str, version_ns: u64, deleted: bool| {
-                let stripped = k.strip_prefix(&ns_strip).unwrap_or(k);
-                let Some(ver) = Self::parse_dataset_version_key(stripped, name) else {
-                    return;
-                };
-                match versions.get(&ver) {
-                    Some(&(curr_ns, _)) if curr_ns > version_ns => {}
-                    _ => {
-                        versions.insert(ver, (version_ns, deleted));
-                    }
-                }
-            };
-        for sst in &self.ssts {
-            if !sst.max_key.is_empty() && sst.max_key < full_prefix {
-                continue;
-            }
-            if !sst.min_key.is_empty()
-                && !sst.min_key.starts_with(&full_prefix)
-                && sst.min_key > full_prefix
-            {
-                continue;
-            }
-            visit_sst_prefix_streaming(sst, &full_prefix, self.key_ring.as_ref(), |k, e| {
-                merge(&mut versions, &k, e.version_ns, e.deleted);
-                Ok(true)
-            })?;
-        }
-        for (k, entry) in self.memtable.range(full_prefix.clone()..) {
-            if !k.starts_with(&full_prefix) {
-                break;
-            }
-            merge(&mut versions, k, entry.version_ns, entry.deleted);
-        }
-        Ok(versions
-            .into_iter()
-            .filter(|(_, (_, deleted))| !deleted)
-            .map(|(v, _)| v)
-            .max())
     }
 
     pub fn get_dataset(&self, name: &str, version: Option<u32>) -> Result<Option<DatasetSnapshot>> {

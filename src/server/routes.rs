@@ -337,21 +337,6 @@ pub(crate) fn extract_supplied_api_key(
 /// Shared by external HTTP listeners (`handle_request` / `handle_request_with_policy`) and
 /// Multi-Raft leader admission (`MultiRaftCmd::ApplyLocalHttpWrite`), so OIDC JWTs and API keys
 /// are verified identically before proposing to Raft.
-/// Read-only role lookup for pre-proposal Multi-Raft checks before taking `catalog_order`,
-/// without emitting an `auth.success` audit record. Returns `None` for anonymous/superuser
-/// callers or when credentials cannot be resolved yet.
-pub(crate) fn peek_http_request_role(db: &TrajectDb, req: &HttpRequest) -> Option<String> {
-    let is_clickhouse_sql = req.path == "/"
-        && (req.method == "POST"
-            || (req.method == "GET" && parse_query_param(&req.query, "query").is_some()));
-    let supplied_key = extract_supplied_api_key(req, is_clickhouse_sql);
-    let principal = db.authenticate_http_bearer(supplied_key.as_deref()).ok()?;
-    if principal.is_superuser {
-        return None;
-    }
-    principal.resolved_role
-}
-
 pub fn authenticate_http_request(
     db: &TrajectDb,
     req: &HttpRequest,
