@@ -202,6 +202,7 @@ use crate::streaming::{
 thread_local! {
     static ACTIVE_HTTP_IDEMPOTENCY_KEY: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    static SKIP_SHARD_QUERY_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn with_http_idempotency_key<R>(key: Option<&str>, f: impl FnOnce() -> R) -> R {
@@ -221,6 +222,25 @@ pub(crate) fn with_http_idempotency_key<R>(key: Option<&str>, f: impl FnOnce() -
 
 pub(crate) fn active_http_idempotency_key() -> Option<String> {
     ACTIVE_HTTP_IDEMPOTENCY_KEY.with(|cell| cell.borrow().clone())
+}
+
+pub(crate) fn with_query_cache_disabled<R>(disabled: bool, f: impl FnOnce() -> R) -> R {
+    if !disabled {
+        return f();
+    }
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SKIP_SHARD_QUERY_CACHE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = SKIP_SHARD_QUERY_CACHE.with(|cell| cell.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn query_cache_disabled_for_request() -> bool {
+    SKIP_SHARD_QUERY_CACHE.with(std::cell::Cell::get)
 }
 
 fn custom_insert_op_id_digest(
@@ -28777,6 +28797,15 @@ impl TrajectDb {
     }
 
     /// Stateless per-request variant of [`Self::query_as_role_with_cache`].
+    /// Number of entries currently stored in this node's local query result cache.
+    pub fn query_cache_entry_count(&self) -> usize {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|db| db.query_cache.lock().ok().map(|c| c.len()))
+            .unwrap_or(0)
+    }
+
     pub fn query_stateless_as_role_with_cache(
         &self,
         sql: &str,
@@ -34966,6 +34995,7 @@ impl TrajectDb {
                 // `ReplicatedApplyGuard`) neither reads nor fills it: some SELECT semantics, such
                 // as span-named map subscripts on custom tables, differ there.
                 let is_cacheable_select = use_query_cache
+                    && !query_cache_disabled_for_request()
                     && eff_branch.is_none()
                     && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
                     && !in_replicated_apply()

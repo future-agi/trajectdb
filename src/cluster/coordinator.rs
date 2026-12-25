@@ -17363,11 +17363,24 @@ fn execute_scatter_gather_sql_cancellable(
         }
     }
     let exec_sql = folded_sql.as_deref().unwrap_or(sql_text);
+    let folded_fwd_hdrs: Option<Vec<(String, String)>> = if folded_sql.is_some() {
+        let mut hdrs = fwd_hdrs.to_vec();
+        if !hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-no-query-cache"))
+        {
+            hdrs.push(("X-TrajectDB-No-Query-Cache".into(), "1".into()));
+        }
+        Some(hdrs)
+    } else {
+        None
+    };
+    let eff_fwd_hdrs = folded_fwd_hdrs.as_deref().unwrap_or(fwd_hdrs);
     let mut res = execute_scatter_gather_sql_depth_cancellable(
         state,
         exec_sql,
         extra_req_obj,
-        fwd_hdrs,
+        eff_fwd_hdrs,
         0,
         false,
         cancelled,
@@ -18107,6 +18120,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             None
         } else {
             let gb_flags = simple_gb_info.as_ref().map(|(flags, _)| flags.as_slice());
+            let (agg_dep_projs, _) = projection_agg_dependencies(sel);
             let mut all_simple_or_non_agg = true;
             let mut has_real_agg = false;
             let col_kinds: Vec<DremelAggKind> = sel
@@ -18151,17 +18165,14 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                                 DremelAggKind::AnyLastVal
                             }
                             _ => {
-                                if expr_contains_any_agg(&crate::query::ast::Expr::Function {
-                                    name: name.clone(),
-                                    args: args.clone(),
-                                }) {
+                                if agg_dep_projs[idx] {
                                     all_simple_or_non_agg = false;
                                 }
                                 non_agg_kind()
                             }
                         },
-                        crate::query::ast::SelectItem::Expr { expr, .. } => {
-                            if expr_contains_any_agg(expr) {
+                        crate::query::ast::SelectItem::Expr { .. } => {
+                            if agg_dep_projs[idx] {
                                 all_simple_or_non_agg = false;
                             }
                             non_agg_kind()
@@ -20514,14 +20525,14 @@ fn scatter_gather_flight_query(
     let max_fanin = state.max_fanin_bytes as u64;
     let total_bytes = AtomicU64::new(0);
     let sql_scope = sql_text.as_str();
-    let flight_body: Vec<u8> = if shards.len() > 1
+    let (flight_body, flight_folded): (Vec<u8>, bool) = if shards.len() > 1
         && let Some(folded) = fold_statement_clock(
             &sql_text,
             sql_dialect_from_headers(fwd_hdrs),
             crate::model::ids::now_unix_nanos() as i64,
         )
     {
-        if let Some(JsonValue::Object(mut m)) = parsed_req_obj {
+        let body = if let Some(JsonValue::Object(mut m)) = parsed_req_obj {
             if m.contains_key("query") {
                 m.insert("query".into(), JsonValue::String(folded));
             } else {
@@ -20530,9 +20541,10 @@ fn scatter_gather_flight_query(
             JsonValue::Object(m).to_canonical_string().into_bytes()
         } else {
             folded.into_bytes()
-        }
+        };
+        (body, true)
     } else {
-        req.body.clone()
+        (req.body.clone(), false)
     };
     let flight_body_ref = flight_body.as_slice();
     let shard_streams: Vec<std::result::Result<Vec<u8>, (u16, String)>> = thread::scope(|scope| {
@@ -20544,6 +20556,13 @@ fn scatter_gather_flight_query(
                 let shard_id = *sid;
                 scope.spawn(move || {
                     let mut sh_hdrs = fwd_hdrs.to_vec();
+                    if flight_folded
+                        && !sh_hdrs
+                            .iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-no-query-cache"))
+                    {
+                        sh_hdrs.push(("X-TrajectDB-No-Query-Cache".into(), "1".into()));
+                    }
                     if let Some(ex) = ex_hdr {
                         sh_hdrs.push(("X-TrajectDB-Exclude-Migrated-To".into(), ex));
                     }
@@ -27974,9 +27993,10 @@ fn select_has_unmergeable_cross_shard_ops_ex(
     if sel.having.is_some() && has_star {
         return true;
     }
+    let (agg_dep_projs, agg_aliases) = projection_agg_dependencies(sel);
     let mut projected_names: Vec<String> = Vec::new();
     let mut projected_expr_sqls: Vec<String> = Vec::new();
-    for p in &sel.projections {
+    for (idx, p) in sel.projections.iter().enumerate() {
         if let Some(n) = projection_output_name(p) {
             projected_names.push(n);
         }
@@ -27987,7 +28007,9 @@ fn select_has_unmergeable_cross_shard_ops_ex(
             if expr_has_unmergeable_agg(expr) {
                 return true;
             }
-            if expr_contains_any_agg(expr) && !dremel_expr_supported_ex(expr, allow_mv_state) {
+            if agg_dep_projs[idx]
+                && !dremel_expr_supported_with_agg_aliases(expr, allow_mv_state, &agg_aliases)
+            {
                 return true;
             }
         }
@@ -28069,6 +28091,14 @@ fn select_has_unmergeable_cross_shard_ops_ex(
 }
 
 fn dremel_expr_supported_ex(e: &crate::query::ast::Expr, allow_mv_state: bool) -> bool {
+    dremel_expr_supported_with_agg_aliases(e, allow_mv_state, &HashSet::new())
+}
+
+fn dremel_expr_supported_with_agg_aliases(
+    e: &crate::query::ast::Expr,
+    allow_mv_state: bool,
+    agg_aliases: &HashSet<String>,
+) -> bool {
     use crate::query::ast::{BinOp, Expr};
     match e {
         Expr::Literal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => true,
@@ -28079,11 +28109,11 @@ fn dremel_expr_supported_ex(e: &crate::query::ast::Expr, allow_mv_state: bool) -
             if is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state) {
                 args.iter()
                     .all(|a| !expr_contains_any_agg(a) && format_expr_sql(a).is_some())
-            } else if expr_contains_any_agg(e) {
+            } else if expr_contains_any_agg(e) || expr_references_agg_alias(e, agg_aliases) {
                 is_dremel_post_scalar_fn(name.as_str())
-                    && args
-                        .iter()
-                        .all(|a| dremel_expr_supported_ex(a, allow_mv_state))
+                    && args.iter().all(|a| {
+                        dremel_expr_supported_with_agg_aliases(a, allow_mv_state, agg_aliases)
+                    })
                     && post_scalar_args_supported(name.as_str(), args)
             } else {
                 format_expr_sql(e).is_some()
@@ -28092,10 +28122,9 @@ fn dremel_expr_supported_ex(e: &crate::query::ast::Expr, allow_mv_state: bool) -
         Expr::Binary { left, op, right } => {
             // A date shift resolves its date and interval operands after the merge.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
-                return shift
-                    .operands()
-                    .into_iter()
-                    .all(|a| dremel_expr_supported_ex(a, allow_mv_state));
+                return shift.operands().into_iter().all(|a| {
+                    dremel_expr_supported_with_agg_aliases(a, allow_mv_state, agg_aliases)
+                });
             }
             matches!(
                 op,
@@ -28121,37 +28150,37 @@ fn dremel_expr_supported_ex(e: &crate::query::ast::Expr, allow_mv_state: bool) -
                     | BinOp::IRegex
                     | BinOp::NotRegex
                     | BinOp::NotIRegex
-            ) && dremel_expr_supported_ex(left, allow_mv_state)
-                && dremel_expr_supported_ex(right, allow_mv_state)
+            ) && dremel_expr_supported_with_agg_aliases(left, allow_mv_state, agg_aliases)
+                && dremel_expr_supported_with_agg_aliases(right, allow_mv_state, agg_aliases)
         }
         Expr::UnaryNeg(x)
         | Expr::Not(x)
         | Expr::Cast { expr: x, .. }
         | Expr::IsNull { expr: x, .. }
         | Expr::InList { expr: x, .. }
-        | Expr::NotInList { expr: x, .. } => dremel_expr_supported_ex(x, allow_mv_state),
+        | Expr::NotInList { expr: x, .. } => {
+            dremel_expr_supported_with_agg_aliases(x, allow_mv_state, agg_aliases)
+        }
         Expr::Between {
             expr, low, high, ..
         } => {
-            dremel_expr_supported_ex(expr, allow_mv_state)
-                && dremel_expr_supported_ex(low, allow_mv_state)
-                && dremel_expr_supported_ex(high, allow_mv_state)
+            dremel_expr_supported_with_agg_aliases(expr, allow_mv_state, agg_aliases)
+                && dremel_expr_supported_with_agg_aliases(low, allow_mv_state, agg_aliases)
+                && dremel_expr_supported_with_agg_aliases(high, allow_mv_state, agg_aliases)
         }
         Expr::Case {
             operand,
             branches,
             else_expr,
         } => {
-            operand
-                .as_deref()
-                .is_none_or(|o| dremel_expr_supported_ex(o, allow_mv_state))
-                && branches.iter().all(|(c, v)| {
-                    dremel_expr_supported_ex(c, allow_mv_state)
-                        && dremel_expr_supported_ex(v, allow_mv_state)
-                })
-                && else_expr
-                    .as_deref()
-                    .is_none_or(|el| dremel_expr_supported_ex(el, allow_mv_state))
+            operand.as_deref().is_none_or(|o| {
+                dremel_expr_supported_with_agg_aliases(o, allow_mv_state, agg_aliases)
+            }) && branches.iter().all(|(c, v)| {
+                dremel_expr_supported_with_agg_aliases(c, allow_mv_state, agg_aliases)
+                    && dremel_expr_supported_with_agg_aliases(v, allow_mv_state, agg_aliases)
+            }) && else_expr.as_deref().is_none_or(|el| {
+                dremel_expr_supported_with_agg_aliases(el, allow_mv_state, agg_aliases)
+            })
         }
         _ => false,
     }
@@ -32776,14 +32805,62 @@ fn expr_contains_array_join(e: &crate::query::ast::Expr) -> bool {
 ///
 /// Returns `None` when `sel` has neither `GROUP BY` nor any aggregate projection so plain scans
 /// keep every row unmerged.
+/// Compute which SELECT projections depend on an aggregate — either directly
+/// (`expr_contains_any_agg`) or transitively through one or more aggregate-dependent aliases —
+/// along with the lowercase set of those aggregate-dependent output aliases.
+fn projection_agg_dependencies(
+    sel: &crate::query::ast::SelectStmt,
+) -> (Vec<bool>, HashSet<String>) {
+    use crate::query::ast::SelectItem;
+    let n = sel.projections.len();
+    let mut is_agg_dep = vec![false; n];
+    let mut agg_aliases = HashSet::new();
+
+    for (idx, proj) in sel.projections.iter().enumerate() {
+        if let SelectItem::Expr { expr, .. } = proj
+            && expr_contains_any_agg(expr)
+        {
+            is_agg_dep[idx] = true;
+            if let Some(name) = projection_output_name(proj) {
+                agg_aliases.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+
+    if agg_aliases.is_empty() {
+        return (is_agg_dep, agg_aliases);
+    }
+
+    loop {
+        let mut changed = false;
+        for (idx, proj) in sel.projections.iter().enumerate() {
+            if is_agg_dep[idx] {
+                continue;
+            }
+            if let SelectItem::Expr { expr, .. } = proj
+                && expr_references_agg_alias(expr, &agg_aliases)
+            {
+                is_agg_dep[idx] = true;
+                changed = true;
+                if let Some(name) = projection_output_name(proj) {
+                    agg_aliases.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    (is_agg_dep, agg_aliases)
+}
+
 fn group_key_projections(sel: &crate::query::ast::SelectStmt) -> Option<(Vec<bool>, bool)> {
     use crate::query::ast::{Expr, SelectItem};
 
     let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
-    let has_any_agg_proj = sel.projections.iter().any(|p| match p {
-        SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
-        _ => false,
-    });
+    let (agg_dep_projs, _) = projection_agg_dependencies(sel);
+    let has_any_agg_proj = agg_dep_projs.iter().any(|&b| b);
     if !has_group_by && !has_any_agg_proj {
         return None;
     }
@@ -32791,7 +32868,7 @@ fn group_key_projections(sel: &crate::query::ast::SelectStmt) -> Option<(Vec<boo
     let mut is_key = vec![false; sel.projections.len()];
     for (idx, proj) in sel.projections.iter().enumerate() {
         if let SelectItem::Expr { expr, .. } = proj
-            && !expr_contains_any_agg(expr)
+            && !agg_dep_projs[idx]
             && expr_contains_array_join(expr)
         {
             is_key[idx] = true;
@@ -32811,7 +32888,7 @@ fn group_key_projections(sel: &crate::query::ast::SelectStmt) -> Option<(Vec<boo
     for ge in &raw_gb_exprs {
         let resolved: Expr = match ge {
             Expr::Ordinal(ord) if *ord >= 1 => match sel.projections.get(*ord - 1) {
-                Some(SelectItem::Expr { expr, .. }) if !expr_contains_any_agg(expr) => {
+                Some(SelectItem::Expr { expr, .. }) if !agg_dep_projs[*ord - 1] => {
                     is_key[*ord - 1] = true;
                     expr.clone()
                 }
@@ -32819,14 +32896,14 @@ fn group_key_projections(sel: &crate::query::ast::SelectStmt) -> Option<(Vec<boo
             },
             Expr::Column(name) => {
                 let mut found = None;
-                for p in &sel.projections {
+                for (p_idx, p) in sel.projections.iter().enumerate() {
                     if let SelectItem::Expr {
                         expr,
                         alias: Some(al),
                     } = p
                         && al.eq_ignore_ascii_case(name)
                     {
-                        if expr_contains_any_agg(expr) {
+                        if agg_dep_projs[p_idx] {
                             return None;
                         }
                         found = Some(expr.clone());
@@ -32850,7 +32927,7 @@ fn group_key_projections(sel: &crate::query::ast::SelectStmt) -> Option<(Vec<boo
             let SelectItem::Expr { expr, alias } = proj else {
                 continue;
             };
-            if expr_contains_any_agg(expr) {
+            if agg_dep_projs[idx] {
                 continue;
             }
             let alias_match = alias.as_deref().is_some_and(|al| {
@@ -33309,25 +33386,29 @@ fn build_dremel_plan_with_dialect_full(
     } else {
         false
     };
-    let has_any_agg_proj = sel.projections.iter().any(|p| match p {
-        SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
-        _ => false,
-    });
+    let (agg_dep_projs, transitive_agg_aliases) = projection_agg_dependencies(sel);
+    let has_any_agg_proj = agg_dep_projs.iter().any(|&b| b);
     let needs_dremel = sel.having.is_some()
         || has_unprojected_gb
         || (has_group_by && !has_any_agg_proj)
         || (allow_mv_state && select_contains_mv_state(sel))
-        || sel.projections.iter().any(|p| match p {
-            SelectItem::Expr { expr, .. } => match expr {
-                Expr::CountDistinct(_) => true,
-                Expr::Function { name, .. } => {
-                    (is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state)
-                        && !matches!(name.as_str(), "COUNT" | "SUM" | "MIN" | "MAX"))
-                        || (!is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state)
-                            && expr_contains_any_agg(expr))
+        || sel.projections.iter().enumerate().any(|(idx, p)| match p {
+            SelectItem::Expr { expr, .. } => {
+                if agg_dep_projs[idx] && !expr_contains_any_agg(expr) {
+                    true
+                } else {
+                    match expr {
+                        Expr::CountDistinct(_) => true,
+                        Expr::Function { name, .. } => {
+                            (is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state)
+                                && !matches!(name.as_str(), "COUNT" | "SUM" | "MIN" | "MAX"))
+                                || (!is_dremel_leaf_agg_name_ex(name.as_str(), allow_mv_state)
+                                    && expr_contains_any_agg(expr))
+                        }
+                        other => expr_contains_any_agg(other),
+                    }
                 }
-                other => expr_contains_any_agg(other),
-            },
+            }
             _ => false,
         });
     if !needs_dremel {
@@ -33375,7 +33456,7 @@ fn build_dremel_plan_with_dialect_full(
             allow_internal_mv_state_merge,
         ) {
             final_specs.push(spec);
-        } else if expr_contains_any_agg(expr) {
+        } else if agg_dep_projs[proj_idx] {
             // Fail-closed: if a leaf aggregate function was NOT handled by `register_dremel_leaf_agg`
             // (e.g. bad argument shape or unsupported aggregate), do NOT pretend it's a post-scalar!
             if let Expr::Function { name, .. } = expr
@@ -33383,8 +33464,18 @@ fn build_dremel_plan_with_dialect_full(
             {
                 return None;
             }
+            // Fail-closed: any post-aggregate expression (including transitive references to
+            // aggregate aliases) must be evaluable by the coordinator post-evaluator.
+            if !dremel_expr_supported_with_agg_aliases(
+                expr,
+                allow_mv_state,
+                &transitive_agg_aliases,
+            ) {
+                return None;
+            }
             // Post-aggregate expression (e.g. `CASE WHEN count() = 0 THEN 0.0 ELSE ... END`,
-            // `avg(sc.value_num) * 100.0`, `COALESCE(P95(latency_ms), 0.0)`, `COUNT_IF(...) / greatest(count(), 1)`)
+            // `avg(sc.value_num) * 100.0`, `COALESCE(P95(latency_ms), 0.0)`, `COUNT_IF(...) / greatest(count(), 1)`,
+            // or alias expressions like `now() - last_ns`, `c / n`, `n * 2`).
             collect_dremel_expr_leaves(
                 expr,
                 &mut map_items,
@@ -33441,21 +33532,21 @@ fn build_dremel_plan_with_dialect_full(
     for ge in &raw_gb_exprs {
         let resolved: Expr = match ge {
             Expr::Ordinal(ord) if *ord >= 1 => match sel.projections.get(*ord - 1) {
-                Some(SelectItem::Expr { expr, .. }) if !expr_contains_any_agg(expr) => {
+                Some(SelectItem::Expr { expr, .. }) if !agg_dep_projs[*ord - 1] => {
                     expr.clone()
                 }
                 _ => return None,
             },
             Expr::Column(name) => {
                 let mut found = None;
-                for p in &sel.projections {
+                for (p_idx, p) in sel.projections.iter().enumerate() {
                     if let SelectItem::Expr {
                         expr,
                         alias: Some(al),
                     } = p
                         && al.eq_ignore_ascii_case(name)
                     {
-                        if expr_contains_any_agg(expr) {
+                        if agg_dep_projs[p_idx] {
                             return None;
                         }
                         found = Some(expr.clone());
@@ -33498,19 +33589,12 @@ fn build_dremel_plan_with_dialect_full(
             .iter()
             .map(|sp| sp.name().to_ascii_lowercase())
             .collect();
-        let agg_aliases: HashSet<String> = sel
-            .projections
-            .iter()
-            .zip(final_specs.iter())
-            .filter(|(proj, sp)| {
-                !matches!(sp, FinalColSpec::Direct { .. })
-                    || matches!(
-                        proj,
-                        SelectItem::Expr { expr, .. } if expr_contains_any_agg(expr)
-                    )
-            })
-            .map(|(_, sp)| sp.name().to_ascii_lowercase())
-            .collect();
+        let mut agg_aliases = transitive_agg_aliases.clone();
+        for (idx, sp) in final_specs.iter().enumerate() {
+            if !matches!(sp, FinalColSpec::Direct { .. }) || agg_dep_projs[idx] {
+                agg_aliases.insert(sp.name().to_ascii_lowercase());
+            }
+        }
         for sp in &final_specs {
             if let FinalColSpec::PostExpr { expr, .. } = sp {
                 ship_dremel_post_expr_args(
@@ -56801,6 +56885,53 @@ mod route_fence_cutover_tests {
             non_agg_plan.map_sql.to_ascii_lowercase().contains("todatetime("),
             "non-agg Direct alias expression should ship to shards: {}",
             non_agg_plan.map_sql
+        );
+
+        // Transitive aggregate-alias expressions must force Dremel PostExpr planning (never AnyVal)
+        // and fail closed when an unsupported scalar wraps a transitive agg alias.
+        let sql_lag = "SELECT max(start_ns) AS last_ns, CAST(1717245296789123456 AS Int64) - last_ns AS lag_ns FROM spans";
+        let lag_plan = build_dremel_plan(sql_lag, &parse_select(sql_lag))
+            .expect("now() - last_ns must plan via Dremel PostExpr");
+        assert!(
+            matches!(lag_plan.final_specs.get(1), Some(FinalColSpec::PostExpr { .. })),
+            "lag_ns must be PostExpr"
+        );
+        assert!(
+            !lag_plan.map_sql.contains("1717245296789123456")
+                && !lag_plan.map_sql.to_ascii_lowercase().contains("lag_ns"),
+            "lag_ns expression must not ship to shards: {}",
+            lag_plan.map_sql
+        );
+
+        let sql_ratio = "SELECT sum(cost_usd) AS c, count(*) AS n, c / n AS avg_cost FROM spans";
+        let ratio_plan = build_dremel_plan(sql_ratio, &parse_select(sql_ratio))
+            .expect("c / n must plan via Dremel PostExpr");
+        assert!(matches!(
+            ratio_plan.final_specs.get(2),
+            Some(FinalColSpec::PostExpr { .. })
+        ));
+
+        let sql_chain = "SELECT model, count(*) AS n, n * 2 AS d, d + 1 AS d2 FROM spans GROUP BY model";
+        let chain_plan = build_dremel_plan(sql_chain, &parse_select(sql_chain))
+            .expect("multi-step agg alias chain must plan via Dremel PostExpr");
+        assert!(matches!(
+            chain_plan.final_specs.get(2),
+            Some(FinalColSpec::PostExpr { .. })
+        ));
+        assert!(matches!(
+            chain_plan.final_specs.get(3),
+            Some(FinalColSpec::PostExpr { .. })
+        ));
+
+        let sql_chain_bad =
+            "SELECT model, count(*) AS n, n * 2 AS d, toDateTime(d) AS dt FROM spans GROUP BY model";
+        assert!(
+            build_dremel_plan(sql_chain_bad, &parse_select(sql_chain_bad)).is_none(),
+            "unsupported scalar over transitive agg alias must fail closed"
+        );
+        assert!(
+            validate_coordinator_multi_shard_sql(sql_chain_bad).is_err(),
+            "validator must refuse unsupported scalar over transitive agg alias"
         );
     }
 

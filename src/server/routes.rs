@@ -7617,8 +7617,14 @@ fn handle_flight_query(
         .get("x-trajectdb-exclude-migrated-to")
         .and_then(|v| crate::query::executor::RebalanceExcludeFilter::parse_header(v))
         .map(std::sync::Arc::new);
-    let stream_res = if exclude_migrated.is_some() {
-        db.execute_sql_with_database_role_and_rebalance_filter(sql, None, principal, exclude_migrated)
+    let stream_res = crate::engine::with_query_cache_disabled(request_skips_query_cache(req), || {
+        if exclude_migrated.is_some() {
+            db.execute_sql_with_database_role_and_rebalance_filter(
+                sql,
+                None,
+                principal,
+                exclude_migrated,
+            )
             .and_then(|res| {
                 let hints = res.declared_arrow_type_hints_with_db(db, Some(sql));
                 crate::codec::arrow_parquet::stream_arrow_ipc_chunks_with_types(
@@ -7628,9 +7634,10 @@ fn handle_flight_query(
                     4096,
                 )
             })
-    } else {
-        db.stream_query_to_arrow_ipc_as_role(sql, role)
-    };
+        } else {
+            db.stream_query_to_arrow_ipc_as_role(sql, role)
+        }
+    });
     match stream_res {
         Ok(stream) => HttpResponse::chunked(
             200,
@@ -8256,19 +8263,21 @@ fn handle_query_impl(
     receipt.finish(crate::engine::with_http_idempotency_key(
         idemp_key.as_deref(),
         || {
-            with_similar_to_partial_results(req, || {
-                execute_audited_http_query_with_filter(
-                    db,
-                    &sql,
-                    scoped_db,
-                    principal,
-                    want_tdbr,
-                    allow_internal_dremel,
-                    exclude_migrated,
-                    clickhouse_dialect,
-                    read_only,
-                    branch_opt.as_deref(),
-                )
+            crate::engine::with_query_cache_disabled(request_skips_query_cache(req), || {
+                with_similar_to_partial_results(req, || {
+                    execute_audited_http_query_with_filter(
+                        db,
+                        &sql,
+                        scoped_db,
+                        principal,
+                        want_tdbr,
+                        allow_internal_dremel,
+                        exclude_migrated,
+                        clickhouse_dialect,
+                        read_only,
+                        branch_opt.as_deref(),
+                    )
+                })
             })
         },
     ))
@@ -8283,6 +8292,12 @@ const PARTIAL_RESULT_HEADER: &str = "X-TrajectDB-Partial-Result";
 /// Run a query handler. When the request sets `similar_to_allow_partial=1`, a `SIMILAR_TO`
 /// candidate whose sketch input cannot be read is skipped instead of failing the query, and the
 /// response reports the skipped candidates as `X-TrajectDB-Partial-Result: skipped=<n>`.
+fn request_skips_query_cache(req: &HttpRequest) -> bool {
+    req.headers
+        .get("x-trajectdb-no-query-cache")
+        .is_some_and(|v| matches!(v.trim(), "1" | "true"))
+}
+
 fn with_similar_to_partial_results(
     req: &HttpRequest,
     run: impl FnOnce() -> HttpResponse,
@@ -8358,19 +8373,21 @@ fn handle_query_get(
     // on no-cors GETs, so mutating SQL must use `POST`.
     let read_only = true;
     let branch_opt = resolve_request_branch_opt(req, None);
-    with_similar_to_partial_results(req, || {
-        execute_audited_http_query_with_filter(
-            db,
-            &sql,
-            scoped_db,
-            principal,
-            want_tdbr,
-            false,
-            exclude_migrated,
-            clickhouse_dialect,
-            read_only,
-            branch_opt.as_deref(),
-        )
+    crate::engine::with_query_cache_disabled(request_skips_query_cache(req), || {
+        with_similar_to_partial_results(req, || {
+            execute_audited_http_query_with_filter(
+                db,
+                &sql,
+                scoped_db,
+                principal,
+                want_tdbr,
+                false,
+                exclude_migrated,
+                clickhouse_dialect,
+                read_only,
+                branch_opt.as_deref(),
+            )
+        })
     })
 }
 

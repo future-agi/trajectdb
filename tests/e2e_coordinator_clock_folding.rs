@@ -399,7 +399,7 @@ fn coord_clock_folding_and_non_key_projections_match_single_node() {
         "SetOp header must be restored: {c_set:?}"
     );
 
-    // Coordinator query cache bypass on clock queries (`enable_query_cache = true`):
+    // Coordinator query cache skip on clock queries (`enable_query_cache = true`):
     // both `SELECT now()` and a folded query with whitespace before `(` (`now ()`, where the
     // substring check in `sql_is_coord_cacheable` alone would not match) must advance over time.
     let (_, r_now_a) = query_ok("SELECT now()");
@@ -409,7 +409,7 @@ fn coord_clock_folding_and_non_key_projections_match_single_node() {
     let now_b = r_now_b[0][0].as_i64().expect("SELECT now() second timestamp");
     assert!(
         now_b > now_a,
-        "SELECT now() must bypass coordinator query cache and advance: {now_a} -> {now_b}"
+        "SELECT now() must skip coordinator query cache and advance: {now_a} -> {now_b}"
     );
 
     let (_, r_fold_a) = query_ok("SELECT count(*) AS n, now () AS ts FROM spans");
@@ -507,6 +507,33 @@ fn coord_clock_folding_and_non_key_projections_match_single_node() {
         tcp_r3.rows
     );
 
+    // Verify folded clock queries never populate the shard local result cache (ClickHouse HTTP,
+    // Arrow Flight, and REST all send `X-TrajectDB-No-Query-Cache: 1`), while an unfolded
+    // ClickHouse HTTP query DOES populate the shard cache as a positive control.
+    for (sid, db) in shard_dbs.iter().enumerate() {
+        assert_eq!(
+            db.query_cache_entry_count(),
+            0,
+            "shard {sid} query cache must remain empty after folded clock queries"
+        );
+    }
+    let (ch_ctrl_st, ch_ctrl_body) = post_raw(
+        &coord_addr,
+        "/",
+        b"SELECT count(*) AS n FROM spans FORMAT TabSeparated",
+        "text/plain",
+    );
+    assert_eq!(
+        ch_ctrl_st,
+        200,
+        "unfolded CH HTTP control failed: {}",
+        String::from_utf8_lossy(&ch_ctrl_body)
+    );
+    assert!(
+        shard_dbs.iter().any(|db| db.query_cache_entry_count() > 0),
+        "positive control: unfolded ClickHouse HTTP query should populate shard query cache"
+    );
+
     coord.stop();
     for srv in shard_srvs {
         srv.stop();
@@ -583,4 +610,159 @@ fn coord_clock_folding_over_pgwire_matches_single_node() {
     assert!(pg_lag > 0, "PGwire q3 lag must be positive, got {pg_lag}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coord_transitive_agg_aliases_match_single_node_with_skewed_shards() {
+    let base = temp_dir("3shard_agg_aliases");
+    let gt_db = TrajectDb::open(DbConfig::new(base.join("single"))).unwrap();
+
+    let mut shard_dbs = Vec::new();
+    let mut shard_srvs = Vec::new();
+    let mut spec_parts = Vec::new();
+    for sid in 0..3u32 {
+        let db = TrajectDb::open(DbConfig::new(base.join(format!("s{sid}")))).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        spec_parts.push(format!("{sid}=http://{}", srv.addr));
+        shard_dbs.push(db);
+        shard_srvs.push(srv);
+    }
+    let spec = spec_parts.join(",");
+    let ring = parse_shard_spec(&spec).unwrap();
+    let coord = spawn_coordinator_with_config(ring.clone(), CoordinatorConfig::new("127.0.0.1:0"))
+        .unwrap();
+    let coord_addr = coord.addr.clone();
+
+    // Seed VERY different row counts, timestamps, and costs on each shard so any shard-local
+    // `AnyVal` evaluation diverges sharply from the true cross-shard merge:
+    //   shard 0: 1x m1 (ts +10s, cost 1.0), 2x m2 (ts +1..2s, cost 0.5)
+    //   shard 1: 3x m1 (ts +100..300s, cost 2/4/6), 1x m2 (ts +50s, cost 10.0)
+    //   shard 2: 5x m1 (ts +1000..5000s, cost 3..15), 4x m2 (ts +600..900s, cost 20..50)
+    let base_ts: u64 = 1_717_200_000_000_000_000;
+    let plan_rows: &[(u32, &str, u64, f64)] = &[
+        // shard 0
+        (0, "m1", 10, 1.0),
+        (0, "m2", 1, 0.5),
+        (0, "m2", 2, 0.5),
+        // shard 1
+        (1, "m1", 100, 2.0),
+        (1, "m1", 200, 4.0),
+        (1, "m1", 300, 6.0),
+        (1, "m2", 50, 10.0),
+        // shard 2 (holds the true global max(start_ns) = base_ts + 5000s!)
+        (2, "m1", 1000, 3.0),
+        (2, "m1", 2000, 6.0),
+        (2, "m1", 3000, 9.0),
+        (2, "m1", 4000, 12.0),
+        (2, "m1", 5000, 15.0),
+        (2, "m2", 600, 20.0),
+        (2, "m2", 700, 30.0),
+        (2, "m2", 800, 40.0),
+        (2, "m2", 900, 50.0),
+    ];
+
+    let mut seed_counter = 1u128;
+    for (idx, &(target_shard, model, offset_sec, cost_usd)) in plan_rows.iter().enumerate() {
+        let trace_hex = loop {
+            let cand = format!(
+                "{:032x}",
+                0x7e00_0000_0000_0000_0000_0000_0000_0000u128 + seed_counter
+            );
+            seed_counter += 1;
+            if ring.route(&canonical_shard_key(&cand)).unwrap().shard_id == target_shard {
+                break cand;
+            }
+        };
+        let mut sp = seed_span(
+            &trace_hex,
+            (idx + 1) as u8,
+            model,
+            base_ts + offset_sec * 1_000_000_000,
+            25,
+        );
+        sp.cost_usd = cost_usd;
+        shard_dbs[target_shard as usize]
+            .ingest_spans(vec![sp.clone()])
+            .unwrap();
+        gt_db.ingest_spans(vec![sp]).unwrap();
+    }
+
+    let query_ok = |sql: &str| -> (Vec<String>, Vec<Vec<JsonValue>>) {
+        let (st, body) = post_sql_json(&coord_addr, sql);
+        assert_eq!(st, 200, "coordinator HTTP {st} for `{sql}`: {body}");
+        parse_cols_and_rows(&body)
+    };
+
+    // 1. `SELECT max(start_ns) AS last_ns, now() - last_ns AS lag_ns FROM spans`:
+    //    `last_ns` must equal the global max (on shard 2, 4990s newer than shard 0), and
+    //    `last_ns + lag_ns` must equal the coordinator's folded `now()` within [before, after].
+    let gt_max = gt_db
+        .query("SELECT max(start_ns) AS last_ns FROM spans")
+        .unwrap();
+    let expected_last_ns = gt_max.rows[0][0].as_i64().unwrap();
+    assert_eq!(expected_last_ns, (base_ts + 5000 * 1_000_000_000) as i64);
+
+    let before_ns = trajectdb::model::ids::now_unix_nanos() as i64;
+    let (_, r_lag) = query_ok("SELECT max(start_ns) AS last_ns, now() - last_ns AS lag_ns FROM spans");
+    let after_ns = trajectdb::model::ids::now_unix_nanos() as i64;
+    assert_eq!(r_lag.len(), 1, "expected 1 row for lag query: {r_lag:?}");
+    let got_last_ns = r_lag[0][0].as_i64().expect("last_ns i64");
+    let got_lag_ns = r_lag[0][1].as_i64().expect("lag_ns i64");
+    assert_eq!(got_last_ns, expected_last_ns, "last_ns must match global max");
+    let reconstructed_now = got_last_ns + got_lag_ns;
+    assert!(
+        reconstructed_now >= before_ns && reconstructed_now <= after_ns,
+        "lag_ns must be computed from global last_ns (not a single shard):          got last_ns={got_last_ns}, lag_ns={got_lag_ns}, sum={reconstructed_now},          window=[{before_ns}, {after_ns}]"
+    );
+
+    // 2. `SELECT sum(cost_usd) AS c, count(*) AS n, c / n AS avg_cost FROM spans`:
+    let q_cost = "SELECT sum(cost_usd) AS c, count(*) AS n, c / n AS avg_cost FROM spans";
+    let gt_cost = gt_db.query(q_cost).unwrap();
+    let (_, r_cost) = query_ok(q_cost);
+    assert_eq!(r_cost.len(), 1, "expected 1 row for avg_cost: {r_cost:?}");
+    assert!((r_cost[0][0].as_f64().unwrap() - gt_cost.rows[0][0].as_f64().unwrap()).abs() < 1e-6);
+    assert_eq!(r_cost[0][1], gt_cost.rows[0][1]);
+    assert!(
+        (r_cost[0][2].as_f64().unwrap() - gt_cost.rows[0][2].as_f64().unwrap()).abs() < 1e-6,
+        "c / n avg_cost mismatch: coord={:?} vs single={:?}",
+        r_cost[0][2],
+        gt_cost.rows[0][2]
+    );
+
+    // 3. `SELECT model, count(*) AS n, n * 2 AS d FROM spans GROUP BY model ORDER BY model`:
+    let q_mul = "SELECT model, count(*) AS n, n * 2 AS d FROM spans GROUP BY model ORDER BY model";
+    let gt_mul = gt_db.query(q_mul).unwrap();
+    let (_, r_mul) = query_ok(q_mul);
+    assert_eq!(r_mul, gt_mul.rows, "n * 2 must match single node");
+    assert_eq!(r_mul[0][1], JsonValue::Int(9));
+    assert_eq!(r_mul[0][2], JsonValue::Int(18));
+    assert_eq!(r_mul[1][1], JsonValue::Int(7));
+    assert_eq!(r_mul[1][2], JsonValue::Int(14));
+
+    // 4. Multi-step transitive chain (`n -> d -> d2`):
+    let q_chain =
+        "SELECT model, count(*) AS n, n * 2 AS d, d + 1 AS d2 FROM spans GROUP BY model ORDER BY model";
+    let gt_chain = gt_db.query(q_chain).unwrap();
+    let (_, r_chain) = query_ok(q_chain);
+    assert_eq!(r_chain, gt_chain.rows, "multi-step transitive chain must match single node");
+    assert_eq!(r_chain[0][3], JsonValue::Int(19));
+    assert_eq!(r_chain[1][3], JsonValue::Int(15));
+
+    // 5. Unsupported scalar over transitive aggregate alias fails closed with HTTP 400:
+    let (st_bad, body_bad) = post_sql_json(
+        &coord_addr,
+        "SELECT model, count(*) AS n, n * 2 AS d, toDateTime(d) AS dt FROM spans GROUP BY model",
+    );
+    assert_eq!(
+        st_bad, 400,
+        "unsupported scalar over transitive agg alias must return 400: {body_bad}"
+    );
+
+    coord.stop();
+    for srv in shard_srvs {
+        srv.stop();
+    }
+    drop(shard_dbs);
+    drop(gt_db);
+    let _ = std::fs::remove_dir_all(&base);
 }
