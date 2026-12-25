@@ -18037,7 +18037,7 @@ fn handle_internal_shuffle(
                         .filter_map(|x| x.as_str().map(|s| s.to_string()))
                         .collect()
                 });
-            crate::query::executor::extract_shuffle_table_rows_with_exclude_and_extra(
+            crate::query::executor::extract_shuffle_table_rows_with_exclude_and_extra_meta(
                 db,
                 table,
                 cols.as_deref(),
@@ -18067,6 +18067,12 @@ fn handle_internal_shuffle(
                 active_role,
                 exclude_migrated,
             )
+            .map(|(columns, rows)| crate::query::executor::ShuffleTableScanResult {
+                columns,
+                rows,
+                extra_only_cols: std::collections::HashSet::new(),
+                hidden_wildcard_cols: std::collections::HashSet::new(),
+            })
         }
         "trace_entity_lookup" => {
             let tids: Vec<String> = val
@@ -18078,18 +18084,30 @@ fn handle_internal_shuffle(
                         .collect()
                 })
                 .unwrap_or_default();
-            crate::query::executor::extract_trace_entity_lookup(db, &tids, active_role)
+            crate::query::executor::extract_trace_entity_lookup(db, &tids, active_role).map(
+                |(columns, rows)| crate::query::executor::ShuffleTableScanResult {
+                    columns,
+                    rows,
+                    extra_only_cols: std::collections::HashSet::new(),
+                    hidden_wildcard_cols: std::collections::HashSet::new(),
+                },
+            )
         }
         other => {
             return HttpResponse::error_json(400, &format!("unsupported shuffle mode '{other}'"));
         }
     };
 
-    let (cols, rows) = match extracted {
-        Ok(pair) => pair,
+    let scan = match extracted {
+        Ok(scan) => scan,
         Err(e) => return query_error_response(&e),
     };
-    match crate::cluster::shuffle::encode_rows_to_arrow_ipc(&cols, &rows) {
+    match crate::cluster::shuffle::encode_rows_to_arrow_ipc_with_col_flags(
+        &scan.columns,
+        &scan.rows,
+        &scan.extra_only_cols,
+        &scan.hidden_wildcard_cols,
+    ) {
         Ok(bytes) => HttpResponse::bytes(200, "application/vnd.apache.arrow.stream", bytes),
         Err(e) => {
             let msg = e.to_string();

@@ -118987,7 +118987,11 @@ fn collect_alias_referenced_cols_with_on_override(
     }
     if !stmt.group_by_exprs.is_empty() {
         for ge in &stmt.group_by_exprs {
-            expr_collect_col_refs(ge, &mut alias_allowed_cols, &mut has_wildcard);
+            if let Expr::Column(c) = ge {
+                alias_allowed_cols.push(c.clone());
+            } else {
+                expr_collect_col_refs(ge, &mut table_cols, &mut has_wildcard);
+            }
         }
     } else {
         for g in &stmt.group_by {
@@ -118997,11 +119001,19 @@ fn collect_alias_referenced_cols_with_on_override(
         }
     }
     if let Some(ref h) = stmt.having {
-        expr_collect_col_refs(h, &mut alias_allowed_cols, &mut has_wildcard);
+        if let Expr::Column(c) = h {
+            alias_allowed_cols.push(c.clone());
+        } else {
+            expr_collect_col_refs(h, &mut table_cols, &mut has_wildcard);
+        }
     }
     for ob in &stmt.order_by {
         if let Some(ref e) = ob.expr {
-            expr_collect_col_refs(e, &mut alias_allowed_cols, &mut has_wildcard);
+            if let Expr::Column(c) = e {
+                alias_allowed_cols.push(c.clone());
+            } else {
+                expr_collect_col_refs(e, &mut table_cols, &mut has_wildcard);
+            }
         } else if !ob.column.is_empty() {
             alias_allowed_cols.push(ob.column.clone());
         }
@@ -125998,6 +126010,9 @@ fn shuffle_row_only_cols(tref: &TableRef) -> Option<&'static [&'static str]> {
 }
 
 fn shuffle_row_only_col_for_ref(tref: &TableRef, name: &str) -> Option<&'static str> {
+    if matches!(tref, TableRef::Spans) && name.eq_ignore_ascii_case("output") {
+        return Some("output_text");
+    }
     let row_only = shuffle_row_only_cols(tref)?;
     if let Some(&col) = row_only.iter().find(|&&c| c.eq_ignore_ascii_case(name)) {
         return Some(col);
@@ -126013,10 +126028,27 @@ fn shuffle_row_only_col_for_ref(tref: &TableRef, name: &str) -> Option<&'static 
     None
 }
 
+fn shuffle_extra_col_for_ref(tref: &TableRef, name: &str) -> Option<&'static str> {
+    if let Some(col) = shuffle_row_only_col_for_ref(tref, name) {
+        return Some(col);
+    }
+    if matches!(tref, TableRef::Spans) && name.eq_ignore_ascii_case("output_text") {
+        return Some("output_text");
+    }
+    None
+}
+
 /// Resolve a requested column (or span alias) against a default-database built-in table's
 /// row-only shuffle column list.
 pub(crate) fn shuffle_row_only_col(table: &str, name: &str) -> Option<&'static str> {
     shuffle_row_only_col_for_ref(&parse_shuffle_table_ref(table), name)
+}
+
+pub(crate) struct ShuffleTableScanResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<JsonValue>>,
+    pub extra_only_cols: HashSet<String>,
+    pub hidden_wildcard_cols: HashSet<String>,
 }
 
 /// Names present in `shuffle_known_table_cols` that no materialized row actually populates;
@@ -126106,6 +126138,25 @@ pub(crate) fn extract_shuffle_table_rows_with_exclude_and_extra(
     active_role: Option<&str>,
     exclude_migrated_ring: Option<Arc<RebalanceExcludeFilter>>,
 ) -> Result<(Vec<String>, Vec<Vec<JsonValue>>)> {
+    let scan = extract_shuffle_table_rows_with_exclude_and_extra_meta(
+        db,
+        table_name,
+        requested_cols,
+        extra_cols,
+        active_role,
+        exclude_migrated_ring,
+    )?;
+    Ok((scan.columns, scan.rows))
+}
+
+pub(crate) fn extract_shuffle_table_rows_with_exclude_and_extra_meta(
+    db: &TrajectDb,
+    table_name: &str,
+    requested_cols: Option<&[String]>,
+    extra_cols: Option<&[String]>,
+    active_role: Option<&str>,
+    exclude_migrated_ring: Option<Arc<RebalanceExcludeFilter>>,
+) -> Result<ShuffleTableScanResult> {
     // Shuffle RPCs carry a single source rather than a SQL statement, so they
     // do not pass through execute_statement_with_ctx. Bind before projecting.
     let tref = if table_name.starts_with("system.") || table_name.starts_with("dataset:")
@@ -126127,13 +126178,18 @@ pub(crate) fn extract_shuffle_table_rows_with_exclude_and_extra(
         TableRef::Scores => db.builtin_table_extensions("scores"),
         _ => Vec::new(),
     };
+    let mut extra_only_cols: HashSet<String> = HashSet::new();
+    let mut hidden_wildcard_cols: HashSet<String> = HashSet::new();
     let projections: Vec<SelectItem> = match (shuffle_known_table_cols(&tref), requested_cols) {
         (Some(known), Some(req)) if !req.is_empty() => {
             let mut matched: Vec<SelectItem> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
-            let mut push_col = |col: &str| {
+            let mut push_col = |col: &str| -> bool {
                 if seen.insert(col.to_ascii_lowercase()) {
                     matched.push(shuffle_select_item(&tref, col));
+                    true
+                } else {
+                    false
                 }
             };
             for rc in req {
@@ -126143,7 +126199,8 @@ pub(crate) fn extract_shuffle_table_rows_with_exclude_and_extra(
                     }
                 } else if let Some(ext) = exts.iter().find(|e| e.name.eq_ignore_ascii_case(rc)) {
                     push_col(&ext.name);
-                } else if let Some(canon) = canonical_span_alias(rc)
+                } else if !rc.eq_ignore_ascii_case("output")
+                    && let Some(canon) = canonical_span_alias(rc)
                     && let Some(&kcol) = known.iter().find(|&&k| k.eq_ignore_ascii_case(canon))
                     && !shuffle_phantom_old_col(&tref, kcol)
                 {
@@ -126152,8 +126209,10 @@ pub(crate) fn extract_shuffle_table_rows_with_exclude_and_extra(
             }
             if let Some(extras) = extra_cols {
                 for ec in extras {
-                    if let Some(col) = shuffle_row_only_col_for_ref(&tref, ec) {
-                        push_col(col);
+                    if let Some(col) = shuffle_extra_col_for_ref(&tref, ec)
+                        && push_col(col)
+                    {
+                        extra_only_cols.insert(col.to_ascii_lowercase());
                     }
                 }
             }
@@ -126166,9 +126225,12 @@ pub(crate) fn extract_shuffle_table_rows_with_exclude_and_extra(
         (Some(known), _) => {
             let mut matched: Vec<SelectItem> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
-            let mut push_col = |col: &str| {
+            let mut push_col = |col: &str| -> bool {
                 if seen.insert(col.to_ascii_lowercase()) {
                     matched.push(shuffle_select_item(&tref, col));
+                    true
+                } else {
+                    false
                 }
             };
             for &k in known {
@@ -126179,8 +126241,14 @@ pub(crate) fn extract_shuffle_table_rows_with_exclude_and_extra(
             }
             if let Some(extras) = extra_cols {
                 for ec in extras {
-                    if let Some(col) = shuffle_row_only_col_for_ref(&tref, ec) {
-                        push_col(col);
+                    if let Some(col) = shuffle_extra_col_for_ref(&tref, ec)
+                        && push_col(col)
+                    {
+                        let low = col.to_ascii_lowercase();
+                        extra_only_cols.insert(low.clone());
+                        if !(matches!(tref, TableRef::Spans) && low == "embedding") {
+                            hidden_wildcard_cols.insert(low);
+                        }
                     }
                 }
             }
@@ -126199,7 +126267,7 @@ pub(crate) fn extract_shuffle_table_rows_with_exclude_and_extra(
         from_alias: None,
         from_column_aliases: Vec::new(),
         time_travel: None,
-            branch: None,
+        branch: None,
         joins: Vec::new(),
         array_joins: Vec::new(),
         sample: None,
@@ -126234,7 +126302,12 @@ pub(crate) fn extract_shuffle_table_rows_with_exclude_and_extra(
         &qctx,
         0,
     )?;
-    Ok((res.columns, res.rows))
+    Ok(ShuffleTableScanResult {
+        columns: res.columns,
+        rows: res.rows,
+        extra_only_cols,
+        hidden_wildcard_cols,
+    })
 }
 
 /// Shard-side un-filtered entity accumulator extractor for `POST /api/v1/internal/shuffle`
