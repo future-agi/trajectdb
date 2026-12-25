@@ -6641,7 +6641,7 @@ fn map_direct_ddl_propose_err_to_http(sid: u32, sql: &str, err: DbError) -> (u16
     map_multiraft_propose_err_to_http(sid, err)
 }
 
-fn sql_dialect_from_headers(fwd_hdrs: &[(String, String)]) -> crate::query::lexer::SqlDialect {
+pub(crate) fn sql_dialect_from_headers(fwd_hdrs: &[(String, String)]) -> crate::query::lexer::SqlDialect {
     if fwd_hdrs.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
             && v.trim().eq_ignore_ascii_case("clickhouse")
@@ -33154,7 +33154,7 @@ fn validate_coordinator_multi_shard_sql_depth(
                         "distributed scatter-gather rejects top-level *State combinators".into(),
                     );
                 }
-                validate_derived_outer_aggs(&sel).map_err(|(_, msg)| msg)?;
+                validate_derived_outer_aggs(&sel, None).map_err(|(_, msg)| msg)?;
                 let inner_sql = extract_derived_subquery_sql(sql_text)
                     .ok_or_else(|| "failed to extract derived-table subquery SQL".to_string())?;
                 validate_coordinator_multi_shard_sql_depth(&inner_sql, true)?;
@@ -33181,6 +33181,8 @@ fn validate_coordinator_multi_shard_sql_depth(
             let can_shuffle_join =
                 !sel.joins.is_empty() && !colocated_join && !select_has_any_subquery(&sel);
             if can_shuffle_join {
+                crate::cluster::shuffle::refuse_shuffle_context_forms(&sel)
+                    .map_err(|(_, msg)| msg)?;
                 return Ok(CoordinatorQueryPlanKind::ShuffleJoin);
             }
             // The offline planner has no shard catalog to probe, but a non-default
@@ -33195,6 +33197,8 @@ fn validate_coordinator_multi_shard_sql_depth(
                 })
                 && !select_has_any_subquery(&sel);
             if can_shuffle_entity {
+                crate::cluster::shuffle::refuse_shuffle_context_forms(&sel)
+                    .map_err(|(_, msg)| msg)?;
                 return Ok(CoordinatorQueryPlanKind::ShuffleEntity);
             }
             if select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state) {
@@ -39070,13 +39074,89 @@ fn validate_derived_outer_agg_args(
     Ok(())
 }
 
+fn display_derived_outer_fn_name(name: &str) -> &str {
+    match name {
+        "__WILDCARD_EXCEPT__" => "* EXCEPT",
+        "ARRAYELEMENT" => "[...]",
+        other => other,
+    }
+}
+
+fn build_derived_output_col_specs(
+    sel: &crate::query::ast::SelectStmt,
+    in_cols: Option<&[String]>,
+) -> (Vec<String>, Vec<Option<String>>, bool) {
+    let mut out_cols: Vec<String> = Vec::new();
+    let mut proj_expr_sqls: Vec<Option<String>> = Vec::new();
+    let mut unresolved_wildcard = false;
+    for p in &sel.projections {
+        match p {
+            crate::query::ast::SelectItem::Wildcard => {
+                if let Some(cols) = in_cols {
+                    for c in cols {
+                        out_cols.push(c.clone());
+                        proj_expr_sqls.push(Some(c.to_ascii_lowercase()));
+                    }
+                } else {
+                    unresolved_wildcard = true;
+                }
+            }
+            crate::query::ast::SelectItem::Expr { expr, alias } => {
+                let name = alias
+                    .clone()
+                    .or_else(|| format_expr_label(expr))
+                    .unwrap_or_else(|| "expr".into());
+                out_cols.push(name);
+                proj_expr_sqls.push(format_expr_sql(expr).map(|s| s.to_ascii_lowercase()));
+            }
+        }
+    }
+    (out_cols, proj_expr_sqls, unresolved_wildcard)
+}
+
+fn find_derived_order_by_output_col(
+    ob: &crate::query::ast::OrderByItem,
+    out_cols: &[String],
+    proj_expr_sqls: &[Option<String>],
+) -> Option<usize> {
+    if let Some(crate::query::ast::Expr::Ordinal(ord)) = &ob.expr
+        && *ord >= 1
+        && *ord <= out_cols.len()
+    {
+        return Some(*ord - 1);
+    }
+    if let Some(idx) = out_cols
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(&ob.column))
+    {
+        return Some(idx);
+    }
+    if let Some(ob_sql) = ob
+        .expr
+        .as_ref()
+        .and_then(format_expr_sql)
+        .map(|s| s.to_ascii_lowercase())
+        && let Some(idx) = proj_expr_sqls
+            .iter()
+            .position(|pe| pe.as_deref() == Some(ob_sql.as_str()))
+        && idx < out_cols.len()
+    {
+        return Some(idx);
+    }
+    None
+}
+
 fn validate_derived_outer_aggs_expr(
     e: &crate::query::ast::Expr,
+    agg_allowed: bool,
     depth: usize,
 ) -> std::result::Result<(), (u16, String)> {
-    use crate::query::ast::Expr;
+    use crate::query::ast::{BinOp, Expr, Literal};
     if depth > 64 {
-        return Ok(());
+        return Err((
+            400,
+            "multi-shard coordinator cannot evaluate expressions nested deeper than 64 levels in the outer query over a derived table; compute it inside the subquery".into(),
+        ));
     }
     match e {
         Expr::Function { name, args } => {
@@ -39085,6 +39165,14 @@ fn validate_derived_outer_aggs_expr(
                 || crate::query::executor::is_known_agg_function(upper.as_str())
                 || crate::query::executor::is_mv_state_function(upper.as_str())
             {
+                if !agg_allowed {
+                    return Err((
+                        400,
+                        format!(
+                            "multi-shard coordinator cannot evaluate aggregate {upper} in WHERE, GROUP BY, or nested inside another aggregate in the outer query over a derived table; compute it inside the subquery"
+                        ),
+                    ));
+                }
                 if !is_derived_outer_agg_supported(upper.as_str(), args.len()) {
                     return Err((
                         400,
@@ -39092,31 +39180,96 @@ fn validate_derived_outer_aggs_expr(
                     ));
                 }
                 validate_derived_outer_agg_args(name, upper.as_str(), args)?;
+                for a in args {
+                    validate_derived_outer_aggs_expr(a, false, 0)?;
+                }
+                return Ok(());
+            }
+            if !is_dremel_post_scalar_fn(upper.as_str()) {
+                return Err((
+                    400,
+                    format!(
+                        "multi-shard coordinator cannot evaluate {} in the outer query over a derived table; compute it inside the subquery",
+                        display_derived_outer_fn_name(upper.as_str())
+                    ),
+                ));
+            }
+            if matches!(upper.as_str(), "DATEADD" | "DATE_ADD")
+                && (args.len() != 3
+                    || (matches!(args.first(), Some(Expr::Literal(Literal::Str(_))))
+                        && !crate::query::executor::is_date_add_unit(&args[0])))
+            {
+                return Err((
+                    400,
+                    format!(
+                        "multi-shard coordinator cannot evaluate {upper} with that unit in the outer query over a derived table; compute it inside the subquery"
+                    ),
+                ));
             }
             for a in args {
-                validate_derived_outer_aggs_expr(a, depth + 1)?;
+                validate_derived_outer_aggs_expr(a, agg_allowed, depth + 1)?;
             }
             Ok(())
         }
-        Expr::CountDistinct(inner) | Expr::UnaryNeg(inner) | Expr::Not(inner) => {
-            validate_derived_outer_aggs_expr(inner, depth + 1)
+        Expr::CountDistinct(inner) => {
+            if !agg_allowed {
+                return Err((
+                    400,
+                    "multi-shard coordinator cannot evaluate COUNT(DISTINCT ...) in WHERE, GROUP BY, or nested inside another aggregate in the outer query over a derived table; compute it inside the subquery".into(),
+                ));
+            }
+            validate_derived_outer_aggs_expr(inner, false, 0)
         }
-        Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            validate_derived_outer_aggs_expr(expr, depth + 1)
+        Expr::Binary { left, op, right } => {
+            if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
+                for operand in shift.operands() {
+                    validate_derived_outer_aggs_expr(operand, agg_allowed, depth + 1)?;
+                }
+                return Ok(());
+            }
+            if let Some(sym) = match op {
+                BinOp::Regex => Some("~"),
+                BinOp::IRegex => Some("~*"),
+                BinOp::NotRegex => Some("!~"),
+                BinOp::NotIRegex => Some("!~*"),
+                _ => None,
+            } {
+                return Err((
+                    400,
+                    format!(
+                        "multi-shard coordinator cannot evaluate regex operator {sym} in the outer query over a derived table; compute it inside the subquery"
+                    ),
+                ));
+            }
+            validate_derived_outer_aggs_expr(left, agg_allowed, depth + 1)?;
+            validate_derived_outer_aggs_expr(right, agg_allowed, depth + 1)
         }
-        Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
-            validate_derived_outer_aggs_expr(expr, depth + 1)
+        Expr::Column(c) => {
+            if c.ends_with(".*") {
+                return Err((
+                    400,
+                    format!(
+                        "multi-shard coordinator cannot evaluate {c} in the outer query over a derived table; compute it inside the subquery"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Expr::Literal(_) | Expr::JsonExtract { .. } => Ok(()),
+        Expr::UnaryNeg(inner)
+        | Expr::Not(inner)
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. } => {
+            validate_derived_outer_aggs_expr(inner, agg_allowed, depth + 1)
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_derived_outer_aggs_expr(expr, depth + 1)?;
-            validate_derived_outer_aggs_expr(low, depth + 1)?;
-            validate_derived_outer_aggs_expr(high, depth + 1)
-        }
-        Expr::Binary { left, right, .. } => {
-            validate_derived_outer_aggs_expr(left, depth + 1)?;
-            validate_derived_outer_aggs_expr(right, depth + 1)
+            validate_derived_outer_aggs_expr(expr, agg_allowed, depth + 1)?;
+            validate_derived_outer_aggs_expr(low, agg_allowed, depth + 1)?;
+            validate_derived_outer_aggs_expr(high, agg_allowed, depth + 1)
         }
         Expr::Case {
             operand,
@@ -39124,35 +39277,102 @@ fn validate_derived_outer_aggs_expr(
             else_expr,
         } => {
             if let Some(op) = operand {
-                validate_derived_outer_aggs_expr(op, depth + 1)?;
+                validate_derived_outer_aggs_expr(op, agg_allowed, depth + 1)?;
             }
             for (c, v) in branches {
-                validate_derived_outer_aggs_expr(c, depth + 1)?;
-                validate_derived_outer_aggs_expr(v, depth + 1)?;
+                validate_derived_outer_aggs_expr(c, agg_allowed, depth + 1)?;
+                validate_derived_outer_aggs_expr(v, agg_allowed, depth + 1)?;
             }
             if let Some(el) = else_expr {
-                validate_derived_outer_aggs_expr(el, depth + 1)?;
+                validate_derived_outer_aggs_expr(el, agg_allowed, depth + 1)?;
             }
             Ok(())
         }
-        _ => Ok(()),
+        Expr::Ordinal(_) => Err((
+            400,
+            "multi-shard coordinator cannot evaluate ordinal expression in the outer query over a derived table; compute it inside the subquery".into(),
+        )),
+        Expr::Lambda { .. } => Err((
+            400,
+            "multi-shard coordinator cannot evaluate lambda expression in the outer query over a derived table; compute it inside the subquery".into(),
+        )),
+        Expr::Window { .. } => Err((
+            400,
+            "multi-shard coordinator cannot evaluate window function in the outer query over a derived table; compute it inside the subquery".into(),
+        )),
+        Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => Err((
+            400,
+            "multi-shard coordinator cannot evaluate subquery expression in the outer query over a derived table; compute it inside the subquery".into(),
+        )),
+        Expr::Matches(_) => Err((
+            400,
+            "multi-shard coordinator cannot evaluate MATCHES in the outer query over a derived table; compute it inside the subquery".into(),
+        )),
+        Expr::SimilarTo { .. } => Err((
+            400,
+            "multi-shard coordinator cannot evaluate SIMILAR_TO in the outer query over a derived table; compute it inside the subquery".into(),
+        )),
+        Expr::Trajectory(_) | Expr::QualifiedTrajectory(_) => Err((
+            400,
+            "multi-shard coordinator cannot evaluate TRAJECTORY in the outer query over a derived table; compute it inside the subquery".into(),
+        )),
     }
 }
 
 fn validate_derived_outer_aggs(
     sel: &crate::query::ast::SelectStmt,
+    in_cols: Option<&[String]>,
 ) -> std::result::Result<(), (u16, String)> {
+    use crate::query::ast::{Expr, SelectItem};
     for p in &sel.projections {
-        if let crate::query::ast::SelectItem::Expr { expr, .. } = p {
-            validate_derived_outer_aggs_expr(expr, 0)?;
+        if let SelectItem::Expr { expr, .. } = p {
+            validate_derived_outer_aggs_expr(expr, true, 0)?;
+        }
+    }
+    if let Some(ref w) = sel.where_clause {
+        validate_derived_outer_aggs_expr(w, false, 0)?;
+    }
+    if !sel.group_by_exprs.is_empty() {
+        for ge in &sel.group_by_exprs {
+            if let Expr::Ordinal(ord) = ge {
+                if *ord >= 1
+                    && let Some(SelectItem::Expr { expr, .. }) = sel.projections.get(*ord - 1)
+                {
+                    validate_derived_outer_aggs_expr(expr, false, 0)?;
+                }
+                continue;
+            }
+            validate_derived_outer_aggs_expr(ge, false, 0)?;
+        }
+    } else {
+        for g in &sel.group_by {
+            if g.ends_with(".*") {
+                validate_derived_outer_aggs_expr(&Expr::Column(g.clone()), false, 0)?;
+            }
         }
     }
     if let Some(ref hav) = sel.having {
-        validate_derived_outer_aggs_expr(hav, 0)?;
+        validate_derived_outer_aggs_expr(hav, true, 0)?;
     }
+    let (out_cols, proj_expr_sqls, unresolved_wildcard) =
+        build_derived_output_col_specs(sel, in_cols);
     for ob in &sel.order_by {
+        let has_agg = ob.expr.as_ref().is_some_and(expr_contains_any_agg);
+        if !has_agg {
+            if find_derived_order_by_output_col(ob, &out_cols, &proj_expr_sqls).is_some() {
+                continue;
+            }
+            if in_cols.is_none() && unresolved_wildcard {
+                continue;
+            }
+        }
         if let Some(ref expr) = ob.expr {
-            validate_derived_outer_aggs_expr(expr, 0)?;
+            validate_derived_outer_aggs_expr(expr, true, 0)?;
+        } else if ob.column.ends_with(".*") {
+            validate_derived_outer_aggs_expr(&Expr::Column(ob.column.clone()), true, 0)?;
         }
     }
     Ok(())
@@ -40272,7 +40492,7 @@ fn eval_select_over_derived_table_with_dialect(
     sql_dialect: crate::query::lexer::SqlDialect,
 ) -> DerivedTableResult {
     use crate::query::ast::{Expr, SelectItem};
-    validate_derived_outer_aggs(sel)?;
+    validate_derived_outer_aggs(sel, Some(in_cols))?;
     let from_alias = sel.from_alias.as_deref();
 
     let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
@@ -40370,26 +40590,8 @@ fn eval_select_over_derived_table_with_dialect(
                 .order_by
                 .iter()
                 .map(|ob| {
-                    if let Some(Expr::Ordinal(ord)) = &ob.expr
-                        && *ord >= 1
-                        && *ord <= vals.len()
-                    {
-                        return vals[*ord - 1].clone();
-                    }
-                    if let Some(idx) = out_cols
-                        .iter()
-                        .position(|c| c.eq_ignore_ascii_case(&ob.column))
-                    {
-                        return vals[idx].clone();
-                    }
-                    if let Some(ob_sql) = ob
-                        .expr
-                        .as_ref()
-                        .and_then(format_expr_sql)
-                        .map(|s| s.to_ascii_lowercase())
-                        && let Some(idx) = proj_expr_sqls
-                            .iter()
-                            .position(|pe| pe.as_deref() == Some(ob_sql.as_str()))
+                    if let Some(idx) =
+                        find_derived_order_by_output_col(ob, &out_cols, &proj_expr_sqls)
                         && idx < vals.len()
                     {
                         return vals[idx].clone();
@@ -40485,24 +40687,8 @@ fn eval_select_over_derived_table_with_dialect(
             }
             let mut sort_keys: Vec<JsonValue> = Vec::with_capacity(sel.order_by.len());
             for ob in &sel.order_by {
-                let key = if let Some(Expr::Ordinal(ord)) = &ob.expr
-                    && *ord >= 1
-                    && *ord <= vals.len()
-                {
-                    vals[*ord - 1].clone()
-                } else if let Some(idx) = out_cols
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(&ob.column))
-                {
-                    vals[idx].clone()
-                } else if let Some(ob_sql) = ob
-                    .expr
-                    .as_ref()
-                    .and_then(format_expr_sql)
-                    .map(|s| s.to_ascii_lowercase())
-                    && let Some(idx) = proj_expr_sqls
-                        .iter()
-                        .position(|pe| pe.as_deref() == Some(ob_sql.as_str()))
+                let key = if let Some(idx) =
+                    find_derived_order_by_output_col(ob, &out_cols, &proj_expr_sqls)
                     && idx < vals.len()
                 {
                     vals[idx].clone()
@@ -40593,6 +40779,7 @@ fn execute_derived_subquery_select(
             "top-level SELECT cannot return unmerged *State aggregate (wrap with *Merge)".into(),
         ));
     }
+    validate_derived_outer_aggs(outer_sel, None)?;
     // `outer_sel` was parsed with this same header-derived dialect (see the caller's
     // `parse_query_with_dialect`), so the outer `LIKE` must use the same default escape.
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
@@ -55803,6 +55990,266 @@ mod route_fence_cutover_tests {
         // Tableless subqueries are always allowed.
         let tableless = parse("DELETE FROM events WHERE user_id IN (SELECT 'u1')");
         assert!(!dml_subquery_reads_shard_rows(&tableless, "default", true));
+    }
+
+    #[test]
+    fn derived_outer_refuses_uncomputable_expressions() {
+        let parse_sel = |sql: &str| -> crate::query::ast::SelectStmt {
+            match crate::query::parser::parse_query(sql).unwrap() {
+                crate::query::ast::Statement::Select(s) => s,
+                other => panic!("expected Select for `{sql}`, got {other:?}"),
+            }
+        };
+        let cols: Vec<String> = vec![
+            "ts".into(),
+            "n".into(),
+            "model".into(),
+            "arr".into(),
+        ];
+        let sample_rows: Vec<Vec<JsonValue>> = vec![vec![
+            JsonValue::Int(1_731_844_800_000_000_000),
+            JsonValue::Int(5),
+            JsonValue::String("gpt-4o".into()),
+            JsonValue::Array(vec![JsonValue::Int(10), JsonValue::Int(20)]),
+        ]];
+        let empty_rows: Vec<Vec<JsonValue>> = Vec::new();
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "SELECT toStartOfHour(ts) AS h, sum(n) AS n FROM (SELECT start_time AS ts, count() AS n FROM spans GROUP BY ts) GROUP BY h ORDER BY h",
+                "TOSTARTOFHOUR",
+            ),
+            (
+                "SELECT model FROM (SELECT model FROM spans) WHERE replaceAll(model, '-', '') = 'gpt4o'",
+                "REPLACEALL",
+            ),
+            (
+                "SELECT count() FROM (SELECT start_time AS ts FROM spans) GROUP BY toDate(ts)",
+                "TODATE",
+            ),
+            (
+                "SELECT count() FROM (SELECT model FROM spans) HAVING position(max(model), 'g') > 0",
+                "POSITION",
+            ),
+            (
+                "SELECT model FROM (SELECT model FROM spans) ORDER BY lengthUTF8(model)",
+                "LENGTHUTF8",
+            ),
+            (
+                "SELECT sum(toHour(ts)) FROM (SELECT start_time AS ts FROM spans)",
+                "TOHOUR",
+            ),
+            (
+                "SELECT model FROM (SELECT model FROM spans) WHERE match(model, 'g')",
+                "MATCH",
+            ),
+            (
+                "SELECT model FROM (SELECT model FROM spans) WHERE model ~ 'g'",
+                "~",
+            ),
+            (
+                "SELECT n FROM (SELECT n FROM spans) WHERE sum(n) > 1",
+                "SUM",
+            ),
+            (
+                "SELECT nosuchfn(n) FROM (SELECT n FROM spans)",
+                "NOSUCHFN",
+            ),
+            (
+                "SELECT s.* FROM (SELECT model FROM spans) AS s",
+                "s.*",
+            ),
+            (
+                "SELECT dateAdd('fortnight', 1, ts) FROM (SELECT start_time AS ts FROM spans)",
+                "DATEADD",
+            ),
+            (
+                "SELECT * EXCEPT (model) FROM (SELECT ts, model FROM spans)",
+                "* EXCEPT",
+            ),
+            (
+                "SELECT arr[1] FROM (SELECT arr FROM spans)",
+                "[...]",
+            ),
+        ];
+
+        for &(sql, expected_token) in cases {
+            let sel = parse_sel(sql);
+            for (tag, rows) in [("with_rows", &sample_rows), ("empty", &empty_rows)] {
+                let err = eval_select_over_derived_table(&sel, &cols, rows)
+                    .expect_err(&format!("[{tag}] expected 400 refusal for `{sql}`"));
+                assert_eq!(err.0, 400, "[{tag}] status for `{sql}`: {err:?}");
+                assert!(
+                    err.1.to_ascii_uppercase().contains(&expected_token.to_ascii_uppercase()),
+                    "[{tag}] refusal for `{sql}` should mention `{expected_token}`, got: {}",
+                    err.1
+                );
+            }
+        }
+
+        // Depth > 64 must also be refused with 400 instead of silently returning NULL,
+        // while depth == 64 still evaluates.
+        let make_nested_abs = |levels: usize| {
+            let mut expr = crate::query::ast::Expr::Column("n".into());
+            for _ in 0..levels {
+                expr = crate::query::ast::Expr::Function {
+                    name: "ABS".into(),
+                    args: vec![expr],
+                };
+            }
+            let mut sel = parse_sel("SELECT n FROM (SELECT n FROM spans)");
+            sel.projections = vec![crate::query::ast::SelectItem::Expr { expr, alias: None }];
+            sel
+        };
+        let ok_sel = make_nested_abs(64);
+        let (_, ok_rows) = eval_select_over_derived_table(&ok_sel, &cols, &sample_rows)
+            .expect("expression nested at depth 64 should still evaluate");
+        assert_eq!(ok_rows, vec![vec![JsonValue::Int(5)]]);
+
+        let deep_sel = make_nested_abs(65);
+        let deep_err = eval_select_over_derived_table(&deep_sel, &cols, &sample_rows)
+            .expect_err("expression nested > 64 levels must be refused");
+        assert_eq!(deep_err.0, 400);
+    }
+
+    #[test]
+    fn derived_outer_supported_forms_still_evaluate() {
+        let parse_sel = |sql: &str| -> crate::query::ast::SelectStmt {
+            match crate::query::parser::parse_query(sql).unwrap() {
+                crate::query::ast::Statement::Select(s) => s,
+                other => panic!("expected Select for `{sql}`, got {other:?}"),
+            }
+        };
+
+        // Hand-listed allowed post-scalar functions from `is_dremel_post_scalar_fn`.
+        let allowed_cases: &[(&str, &str)] = &[
+            ("__LIKE_ESCAPE__", "SELECT s LIKE 'a#_b' ESCAPE '#' FROM (SELECT s FROM spans)"),
+            ("__ILIKE_ESCAPE__", "SELECT s ILIKE 'A#_B' ESCAPE '#' FROM (SELECT s FROM spans)"),
+            ("__NOT_LIKE_ESCAPE__", "SELECT s NOT LIKE 'z#_b' ESCAPE '#' FROM (SELECT s FROM spans)"),
+            ("__NOT_ILIKE_ESCAPE__", "SELECT s NOT ILIKE 'Z#_B' ESCAPE '#' FROM (SELECT s FROM spans)"),
+            ("COALESCE", "SELECT coalesce(NULL, n) FROM (SELECT n FROM spans)"),
+            ("IFNULL", "SELECT ifNull(NULL, n) FROM (SELECT n FROM spans)"),
+            ("NVL", "SELECT nvl(NULL, n) FROM (SELECT n FROM spans)"),
+            ("NULLIF", "SELECT nullIf(n, 999) FROM (SELECT n FROM spans)"),
+            ("IF", "SELECT if(n > 0, 1, 0) FROM (SELECT n FROM spans)"),
+            ("ROUND", "SELECT round(f, 1) FROM (SELECT f FROM spans)"),
+            ("ABS", "SELECT abs(neg) FROM (SELECT neg FROM spans)"),
+            ("FLOOR", "SELECT floor(f) FROM (SELECT f FROM spans)"),
+            ("CEIL", "SELECT ceil(f) FROM (SELECT f FROM spans)"),
+            ("CEILING", "SELECT ceiling(f) FROM (SELECT f FROM spans)"),
+            ("SQRT", "SELECT sqrt(f) FROM (SELECT f FROM spans)"),
+            ("LN", "SELECT ln(f) FROM (SELECT f FROM spans)"),
+            ("LOG", "SELECT log(f) FROM (SELECT f FROM spans)"),
+            ("LOG2", "SELECT log2(f) FROM (SELECT f FROM spans)"),
+            ("LOG10", "SELECT log10(f) FROM (SELECT f FROM spans)"),
+            ("EXP", "SELECT exp(1.0) FROM (SELECT n FROM spans)"),
+            ("POW", "SELECT pow(2.0, 3.0) FROM (SELECT n FROM spans)"),
+            ("POWER", "SELECT power(2.0, 3.0) FROM (SELECT n FROM spans)"),
+            ("TOYEAR", "SELECT toYear(ts) FROM (SELECT ts FROM spans)"),
+            ("TOMONTH", "SELECT toMonth(ts) FROM (SELECT ts FROM spans)"),
+            ("TODAYOFMONTH", "SELECT toDayOfMonth(ts) FROM (SELECT ts FROM spans)"),
+            ("TODAYOFWEEK", "SELECT toDayOfWeek(ts) FROM (SELECT ts FROM spans)"),
+            ("TOSTARTOFYEAR", "SELECT toStartOfYear(ts) FROM (SELECT ts FROM spans)"),
+            ("TOSTARTOFQUARTER", "SELECT toStartOfQuarter(ts) FROM (SELECT ts FROM spans)"),
+            ("DATEADD", "SELECT dateAdd('day', 1, ts) FROM (SELECT ts FROM spans)"),
+            ("DATE_ADD", "SELECT date_add(day, 1, ts) FROM (SELECT ts FROM spans)"),
+            ("TOTYPENAME", "SELECT toTypeName(n) FROM (SELECT n FROM spans)"),
+            ("GREATEST", "SELECT greatest(n, 1) FROM (SELECT n FROM spans)"),
+            ("LEAST", "SELECT least(n, 99) FROM (SELECT n FROM spans)"),
+            ("TOFLOAT64", "SELECT toFloat64(n) FROM (SELECT n FROM spans)"),
+            ("TOFLOAT32", "SELECT toFloat32(n) FROM (SELECT n FROM spans)"),
+            ("TOFLOAT64ORZERO", "SELECT toFloat64OrZero(n) FROM (SELECT n FROM spans)"),
+            ("TOFLOAT64ORNULL", "SELECT toFloat64OrNull(n) FROM (SELECT n FROM spans)"),
+            ("TOINT64", "SELECT toInt64(f) FROM (SELECT f FROM spans)"),
+            ("TOINT32", "SELECT toInt32(f) FROM (SELECT f FROM spans)"),
+            ("TOINT64ORZERO", "SELECT toInt64OrZero(f) FROM (SELECT f FROM spans)"),
+            ("TOINT64ORNULL", "SELECT toInt64OrNull(f) FROM (SELECT f FROM spans)"),
+            ("TOUINT64", "SELECT toUInt64(n) FROM (SELECT n FROM spans)"),
+            ("TOSTRING", "SELECT toString(n) FROM (SELECT n FROM spans)"),
+            ("LOWER", "SELECT lower(s) FROM (SELECT s FROM spans)"),
+            ("LOWERUTF8", "SELECT lowerUTF8(s) FROM (SELECT s FROM spans)"),
+            ("UPPER", "SELECT upper(s) FROM (SELECT s FROM spans)"),
+            ("UPPERUTF8", "SELECT upperUTF8(s) FROM (SELECT s FROM spans)"),
+            ("TRIM", "SELECT trim(s) FROM (SELECT s FROM spans)"),
+            ("LENGTH", "SELECT length(s) FROM (SELECT s FROM spans)"),
+            ("LEN", "SELECT len(s) FROM (SELECT s FROM spans)"),
+            ("CONCAT", "SELECT concat(s, '!') FROM (SELECT s FROM spans)"),
+            ("STARTSWITH", "SELECT startsWith(s, 'a') FROM (SELECT s FROM spans)"),
+            ("STARTS_WITH", "SELECT starts_with(s, 'a') FROM (SELECT s FROM spans)"),
+            ("ENDSWITH", "SELECT endsWith(s, 'b') FROM (SELECT s FROM spans)"),
+            ("ENDS_WITH", "SELECT ends_with(s, 'b') FROM (SELECT s FROM spans)"),
+            ("CONTAINS", "SELECT contains(s, '_b') FROM (SELECT s FROM spans)"),
+            ("SUBSTR", "SELECT substr(s, 1, 2) FROM (SELECT s FROM spans)"),
+            ("SUBSTRING", "SELECT substring(s, 1, 2) FROM (SELECT s FROM spans)"),
+            ("ARRAYSORT", "SELECT arraySort(arr) FROM (SELECT arr FROM spans)"),
+            ("ARRAY_SORT", "SELECT array_sort(arr) FROM (SELECT arr FROM spans)"),
+            ("ARRAYDISTINCT", "SELECT arrayDistinct(arr) FROM (SELECT arr FROM spans)"),
+            ("ARRAY_DISTINCT", "SELECT array_distinct(arr) FROM (SELECT arr FROM spans)"),
+            ("ARRAYREVERSE", "SELECT arrayReverse(arr) FROM (SELECT arr FROM spans)"),
+            ("ARRAY_REVERSE", "SELECT array_reverse(arr) FROM (SELECT arr FROM spans)"),
+            ("ARRAYCONCAT", "SELECT arrayConcat(arr, arr) FROM (SELECT arr FROM spans)"),
+            ("ARRAY_CONCAT", "SELECT array_concat(arr, arr) FROM (SELECT arr FROM spans)"),
+            ("ARRAYSLICE", "SELECT arraySlice(arr, 1, 1) FROM (SELECT arr FROM spans)"),
+            ("ARRAY_SLICE", "SELECT array_slice(arr, 1, 1) FROM (SELECT arr FROM spans)"),
+            ("ARRAYLENGTH", "SELECT arrayLength(arr) FROM (SELECT arr FROM spans)"),
+            ("ARRAY_LENGTH", "SELECT array_length(arr) FROM (SELECT arr FROM spans)"),
+            ("DATE_LIT", "SELECT DATE '2024-11-17' FROM (SELECT n FROM spans)"),
+            ("TIMESTAMP_LIT", "SELECT TIMESTAMP '2024-11-17 12:00:00' FROM (SELECT n FROM spans)"),
+        ];
+
+        let cols: Vec<String> = vec![
+            "n".into(),
+            "neg".into(),
+            "f".into(),
+            "s".into(),
+            "ts".into(),
+            "arr".into(),
+        ];
+        let rows: Vec<Vec<JsonValue>> = vec![vec![
+            JsonValue::Int(4),
+            JsonValue::Int(-7),
+            JsonValue::Float(4.25),
+            JsonValue::String("a_b".into()),
+            JsonValue::Int(1_731_844_800_000_000_000),
+            JsonValue::Array(vec![JsonValue::Int(2), JsonValue::Int(1), JsonValue::Int(2)]),
+        ]];
+
+        for &(fn_name, sql) in allowed_cases {
+            assert!(
+                is_dremel_post_scalar_fn(fn_name),
+                "expected `{fn_name}` in is_dremel_post_scalar_fn"
+            );
+            let sel = parse_sel(sql);
+            let (_, out) = eval_select_over_derived_table(&sel, &cols, &rows)
+                .unwrap_or_else(|e| panic!("allowed fn `{fn_name}` (`{sql}`) failed: {e:?}"));
+            assert_eq!(out.len(), 1, "expected 1 row for `{fn_name}`");
+            assert!(
+                !matches!(out[0][0], JsonValue::Null),
+                "allowed fn `{fn_name}` (`{sql}`) returned NULL"
+            );
+        }
+
+        // `SELECT * ... ORDER BY toHour(start_time)` when the input already has column `TOHOUR(start_time)`:
+        // ORDER BY resolves the output column by label and keeps rows sorted without refusing.
+        let sel_ob = parse_sel(
+            "SELECT * FROM (SELECT toHour(start_time) FROM spans) ORDER BY toHour(start_time)",
+        );
+        let ob_cols = vec!["TOHOUR(start_time)".to_string(), "v".to_string()];
+        let ob_rows = vec![
+            vec![JsonValue::Int(14), JsonValue::String("late".into())],
+            vec![JsonValue::Int(9), JsonValue::String("early".into())],
+            vec![JsonValue::Int(11), JsonValue::String("mid".into())],
+        ];
+        let (_, sorted) = eval_select_over_derived_table(&sel_ob, &ob_cols, &ob_rows)
+            .expect("ORDER BY referencing input column label TOHOUR(start_time) must succeed");
+        assert_eq!(
+            sorted,
+            vec![
+                vec![JsonValue::Int(9), JsonValue::String("early".into())],
+                vec![JsonValue::Int(11), JsonValue::String("mid".into())],
+                vec![JsonValue::Int(14), JsonValue::String("late".into())],
+            ]
+        );
     }
 
 }

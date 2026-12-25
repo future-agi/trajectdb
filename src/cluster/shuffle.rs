@@ -43,7 +43,8 @@ use crate::model::ids::TraceId;
 use crate::query::ast::{BinOp, Expr, JoinClause, JoinKind, SelectItem, SelectStmt, TableRef};
 use crate::query::cbo::BloomJoinFilter;
 use crate::query::executor::{
-    eval_expr_bool_row_checked, execute_select_over_table_rows_with_ctx, finish_shuffled_select,
+    eval_context_for_dialect, eval_expr_bool_row_checked, execute_select_over_table_rows_with_ctx,
+    finish_shuffled_select,
     table_ref_canonical_name, QueryExecutionContext, QueryResult, ShuffleTableData,
     ShuffleTableMap,
 };
@@ -731,7 +732,11 @@ impl ShuffleExchange {
     }
 
     fn build_query_ctx(&self) -> QueryExecutionContext {
-        let mut qctx = QueryExecutionContext::new(None, self.max_fanin_bytes.saturating_mul(4), None);
+        let mut qctx = QueryExecutionContext::new(None, self.max_fanin_bytes.saturating_mul(4), None)
+            .with_clickhouse_dialect(
+                crate::cluster::coordinator::sql_dialect_from_headers(&self.fwd_headers)
+                    == crate::query::lexer::SqlDialect::ClickHouse,
+            );
         if let Some(ref dir) = self.spill_dir {
             qctx = qctx
                 .with_spill(dir.clone(), self.effective_spill_budget())
@@ -778,6 +783,7 @@ impl ShuffleExchange {
         start: Instant,
         fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<QueryResult, (u16, String)> {
+        refuse_shuffle_context_forms(sel)?;
         let entity = match sel.from {
             TableRef::Users => "users",
             TableRef::Conversations => "conversations",
@@ -829,6 +835,7 @@ impl ShuffleExchange {
         start: Instant,
         fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<QueryResult, (u16, String)> {
+        refuse_shuffle_context_forms(sel)?;
         let active = self.fwd_headers.iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("x-clickhouse-database"))
             .map_or("default", |(_, v)| v.as_str());
@@ -2963,6 +2970,182 @@ struct ShuffleJoinNullPad<'a> {
     right_cols: &'a [String],
 }
 
+const MAX_SHUFFLE_CONTEXT_CHECK_DEPTH: usize = 256;
+
+/// Refuse query forms that require node-local engine context (dictionaries or secondary indexes)
+/// before a multi-shard coordinator executes a shuffle join or entity shuffle query.
+pub(crate) fn refuse_shuffle_context_forms(
+    sel: &SelectStmt,
+) -> std::result::Result<(), (u16, String)> {
+    refuse_shuffle_context_in_select(sel, 0)
+}
+
+fn refuse_shuffle_context_in_select(
+    sel: &SelectStmt,
+    depth: usize,
+) -> std::result::Result<(), (u16, String)> {
+    if depth >= MAX_SHUFFLE_CONTEXT_CHECK_DEPTH {
+        return Err((
+            400,
+            "multi-shard coordinator shuffle query exceeds maximum expression nesting depth".into(),
+        ));
+    }
+    let next = depth + 1;
+    for cte in &sel.ctes {
+        refuse_shuffle_context_in_select(&cte.query, next)?;
+    }
+    if let TableRef::Subquery(sub) = &sel.from {
+        refuse_shuffle_context_in_select(sub, next)?;
+    }
+    for jc in &sel.joins {
+        if let TableRef::Subquery(sub) = &jc.table {
+            refuse_shuffle_context_in_select(sub, next)?;
+        }
+        if let Some(on) = &jc.on {
+            refuse_shuffle_context_in_expr(on, next)?;
+        }
+    }
+    for aj in &sel.array_joins {
+        refuse_shuffle_context_in_expr(&aj.expr, next)?;
+    }
+    for p in &sel.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            refuse_shuffle_context_in_expr(expr, next)?;
+        }
+    }
+    if let Some(w) = &sel.where_clause {
+        refuse_shuffle_context_in_expr(w, next)?;
+    }
+    for g in &sel.group_by_exprs {
+        refuse_shuffle_context_in_expr(g, next)?;
+    }
+    if let Some(h) = &sel.having {
+        refuse_shuffle_context_in_expr(h, next)?;
+    }
+    for ob in &sel.order_by {
+        if let Some(e) = &ob.expr {
+            refuse_shuffle_context_in_expr(e, next)?;
+        }
+    }
+    if let Some((_, by_exprs)) = &sel.limit_by {
+        for e in by_exprs {
+            refuse_shuffle_context_in_expr(e, next)?;
+        }
+    }
+    for (_, right) in &sel.set_ops {
+        refuse_shuffle_context_in_select(right, next)?;
+    }
+    Ok(())
+}
+
+fn refuse_shuffle_context_in_expr(
+    e: &Expr,
+    depth: usize,
+) -> std::result::Result<(), (u16, String)> {
+    if depth >= MAX_SHUFFLE_CONTEXT_CHECK_DEPTH {
+        return Err((
+            400,
+            "multi-shard coordinator shuffle query exceeds maximum expression nesting depth".into(),
+        ));
+    }
+    let next = depth + 1;
+    match e {
+        Expr::Function { name, .. } if name.eq_ignore_ascii_case("INDEXHINT") => Ok(()),
+        Expr::Function { name, args } => {
+            if crate::query::executor::is_dict_lookup_function(name) {
+                return Err((
+                    400,
+                    format!(
+                        "multi-shard coordinator shuffle query cannot evaluate dictionary function {}",
+                        name.to_ascii_uppercase()
+                    ),
+                ));
+            }
+            for a in args {
+                refuse_shuffle_context_in_expr(a, next)?;
+            }
+            Ok(())
+        }
+        Expr::Matches(_) => Err((
+            400,
+            "multi-shard coordinator shuffle query cannot evaluate MATCHES full-text predicate"
+                .into(),
+        )),
+        Expr::SimilarTo { .. } => Err((
+            400,
+            "multi-shard coordinator shuffle query cannot evaluate SIMILAR_TO vector predicate"
+                .into(),
+        )),
+        Expr::Trajectory(_) | Expr::QualifiedTrajectory(_) => Err((
+            400,
+            "multi-shard coordinator shuffle query cannot evaluate TRAJECTORY sequence predicate"
+                .into(),
+        )),
+        Expr::Lambda { body, .. } => refuse_shuffle_context_in_expr(body, next),
+        Expr::CountDistinct(x)
+        | Expr::UnaryNeg(x)
+        | Expr::Not(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. } => refuse_shuffle_context_in_expr(x, next),
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args
+                .iter()
+                .chain(partition_by_exprs.iter())
+                .chain(order_by.iter().filter_map(|ob| ob.expr.as_ref()))
+            {
+                refuse_shuffle_context_in_expr(a, next)?;
+            }
+            Ok(())
+        }
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            refuse_shuffle_context_in_expr(expr, next)?;
+            refuse_shuffle_context_in_select(subquery, next)
+        }
+        Expr::Exists(sub) | Expr::ScalarSubquery(sub) => {
+            refuse_shuffle_context_in_select(sub, next)
+        }
+        Expr::Binary { left, right, .. } => {
+            refuse_shuffle_context_in_expr(left, next)?;
+            refuse_shuffle_context_in_expr(right, next)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            refuse_shuffle_context_in_expr(expr, next)?;
+            refuse_shuffle_context_in_expr(low, next)?;
+            refuse_shuffle_context_in_expr(high, next)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(o) = operand {
+                refuse_shuffle_context_in_expr(o, next)?;
+            }
+            for (c, v) in branches {
+                refuse_shuffle_context_in_expr(c, next)?;
+                refuse_shuffle_context_in_expr(v, next)?;
+            }
+            if let Some(el) = else_expr {
+                refuse_shuffle_context_in_expr(el, next)?;
+            }
+            Ok(())
+        }
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. } => Ok(()),
+    }
+}
+
 fn execute_repartitioned_rowmap_join(
     left_rows: Vec<BTreeMap<String, JsonValue>>,
     right_rows: Vec<BTreeMap<String, JsonValue>>,
@@ -2971,6 +3154,7 @@ fn execute_repartitioned_rowmap_join(
     qctx: Option<&QueryExecutionContext>,
     pad: &ShuffleJoinNullPad<'_>,
 ) -> RowMapJoinResult {
+    let clickhouse_dialect = qctx.is_some_and(|q| q.clickhouse_dialect);
     let mut mem = ShuffleJoinMemTracker::new(qctx);
     mem.check()?;
     let join_kind = ShuffleJoinKind::from(jc.kind);
@@ -3189,6 +3373,7 @@ fn execute_repartitioned_rowmap_join(
                 let mut out_rows = Vec::new();
                 let mut residual_err: Option<crate::error::DbError> = None;
                 let mut seen = 0usize;
+                let residual_ctx = eval_context_for_dialect(clickhouse_dialect);
                 let gm = grace
                     .finish_each_filtered(
                         |lv, rv| {
@@ -3202,7 +3387,7 @@ fn execute_repartitioned_rowmap_join(
                                 &left_cols, lv, None, &right_cols, rv, r_alias,
                             );
                             for p in &residuals {
-                                match eval_expr_bool_row_checked(p, &merged) {
+                                match eval_expr_bool_row_checked(p, &merged, &residual_ctx) {
                                     Ok(true) => {}
                                     Ok(false) => return false,
                                     Err(e) => {
@@ -3325,6 +3510,7 @@ fn execute_repartitioned_rowmap_join(
             let join_part = |lp: &[(Vec<JoinKeyAtom>, BTreeMap<String, JsonValue>)],
                              rp: &[(Vec<JoinKeyAtom>, BTreeMap<String, JsonValue>)]|
              -> std::result::Result<Vec<BTreeMap<String, JsonValue>>, crate::error::DbError> {
+                let part_ctx = eval_context_for_dialect(clickhouse_dialect);
                 let mut pmem = ShuffleJoinMemTracker::new(qctx);
                 pmem.check_db()?;
                 let mut out = Vec::new();
@@ -3388,7 +3574,7 @@ fn execute_repartitioned_rowmap_join(
                             let merged = merge_rowmaps_with_right_alias(lrow, &rp[ri].1, r_alias);
                             let mut passed = true;
                             for p in residuals_ref {
-                                match eval_expr_bool_row_checked(p, &merged) {
+                                match eval_expr_bool_row_checked(p, &merged, &part_ctx) {
                                     Ok(true) => {}
                                     Ok(false) => {
                                         passed = false;
@@ -3529,6 +3715,7 @@ fn execute_repartitioned_rowmap_join(
     }
 
     // Fallback nested-loop join for `CROSS JOIN` or pure non-equi `ON` predicates.
+    let nl_ctx = eval_context_for_dialect(clickhouse_dialect);
     let mut out = Vec::new();
     let mut right_matched = vec![false; right_rows.len()];
     let mut pairs_tried = 0usize;
@@ -3544,7 +3731,7 @@ fn execute_repartitioned_rowmap_join(
             }
             let merged = merge_rowmaps_with_right_alias(l, r, r_alias);
             let ok = match &jc.on {
-                Some(cond) => eval_expr_bool_row_checked(cond, &merged)
+                Some(cond) => eval_expr_bool_row_checked(cond, &merged, &nl_ctx)
                     .map_err(|e| (e.http_status(), e.to_string()))?,
                 None => true,
             };

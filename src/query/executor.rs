@@ -21050,7 +21050,7 @@ fn dict_ddl_denied(caller: &CallerIdentity, name: &str) -> DbError {
     ))
 }
 
-fn is_dict_lookup_function(name: &str) -> bool {
+pub(crate) fn is_dict_lookup_function(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
         "DICTHAS"
@@ -126827,15 +126827,29 @@ pub(crate) fn lookup_shuffle_source<'a>(
     tables.get(key).or_else(|| tables.get(&key.to_ascii_lowercase()))
 }
 
+/// Build a default [`EvalContext`] configured only with the SQL `LIKE` dialect flag
+/// (without setting span-specific comparison semantics).
+pub(crate) fn eval_context_for_dialect(clickhouse_dialect: bool) -> EvalContext {
+    EvalContext {
+        extras: clickhouse_dialect.then(|| {
+            Box::new(EvalContextExtras {
+                clickhouse_dialect: true,
+                ..EvalContextExtras::default()
+            })
+        }),
+        ..EvalContext::default()
+    }
+}
+
 /// Evaluate a boolean SQL expression over a single joined `RowMap` (used by distributed shuffle
 /// residual `ON` predicates), propagating any evaluation error instead of silently returning false
 /// (`TRA-10`, `TRA-12`).
 pub(crate) fn eval_expr_bool_row_checked(
     expr: &Expr,
     row: &BTreeMap<String, JsonValue>,
+    ctx: &EvalContext,
 ) -> Result<bool> {
-    let ctx = EvalContext::default();
-    let hit = eval_bool(expr, row, &ctx);
+    let hit = eval_bool(expr, row, ctx);
     if let Some(err) = ctx.take_eval_error() {
         return Err(err);
     }
@@ -126870,7 +126884,7 @@ pub(crate) fn finish_shuffled_select(
                 .collect();
         }
     }
-    let ctx = EvalContext::default();
+    let ctx = eval_context_for_dialect(qctx.is_some_and(|q| q.clickhouse_dialect));
     let plan = crate::query::planner::QueryPlan {
         table: table_ref_canonical_name(&stmt.from),
         hints: crate::query::planner::PushdownHints::default(),
@@ -126982,7 +126996,7 @@ pub fn execute_select_over_table_rows_with_ctx(
         }
     }
 
-    let ctx = EvalContext::default();
+    let ctx = eval_context_for_dialect(qctx.is_some_and(|q| q.clickhouse_dialect));
     for jc in &stmt.joins {
         let (r_cols, r_rows) = resolve_tref(&jc.table, jc.table_raw_name.as_deref(), &local_tables)?;
         let l_pad_cols = default_cols.clone();
