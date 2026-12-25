@@ -23595,7 +23595,10 @@ impl TrajectDb {
         let kr = self.unlocked_keyring_for(db)?;
         let rollups = self.has_rollup_views.load(Ordering::Acquire);
         self.mv_catalog.rebuild_span_views(kr.as_ref(), |update_mvs, mv_attr| {
-            self.rollup_engine.rebuild_from_spans(|update_rollups, rollup_attr| {
+            self.rollup_engine.rebuild_from_spans(
+                &self.rollup_snapshot_path(),
+                kr.as_ref(),
+                |update_rollups, rollup_attr| {
                 if let Some(s3) = self.stateless_s3() {
                     return s3.visit_span_winners(|batch| {
                         for sp in batch.iter_mut() {
