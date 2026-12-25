@@ -2303,6 +2303,11 @@ fn forest_refused() {
         let (st, b) = query_with_key(sa, "sk-su", "CREATE ROLE no_spans_reader API_KEY 'sk-denied'");
         assert_eq!(st, 200, "create ungranted role on {sa} failed ({st}): {b}");
     }
+    let (st_unauth, body_unauth) = http_request(&coord, "POST", "/api/v1/query", q_forest);
+    assert_eq!(
+        st_unauth, 401,
+        "unauthenticated query on ROLLOUT_FOREST(...) must get 401, got {st_unauth}: {body_unauth}"
+    );
     let (st_dn, body_dn) = query_with_key(
         &coord,
         "sk-denied",

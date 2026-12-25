@@ -28083,7 +28083,7 @@ fn select_has_outer_rollup_reagg(sel: &crate::query::ast::SelectStmt) -> bool {
     sel.distinct
         || !sel.group_by.is_empty()
         || !sel.group_by_exprs.is_empty()
-        || sel.having.is_some()
+        || sel.having.as_ref().is_some_and(expr_contains_rollup_agg)
         || sel.projections.iter().any(|p| match p {
             crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_rollup_agg(expr),
             _ => false,
@@ -28183,12 +28183,15 @@ fn verify_caller_can_read_spans_for_refusal(
 ) -> std::result::Result<(), (u16, String)> {
     let shard_endpoint_sets: Vec<Vec<String>> = {
         let Ok(ring) = state.ring.read() else {
-            return Ok(());
+            return Err((500, "shard ring lock poisoned".into()));
         };
         let mut all = ring.all_shards();
         all.sort_by_key(|s| s.shard_id);
         all.into_iter().map(|s| s.endpoints.clone()).collect()
     };
+    if shard_endpoint_sets.is_empty() {
+        return Err((503, "coordinator has no shards configured".into()));
+    }
     let auth_hdrs: Vec<(String, String)> = fwd_hdrs
         .iter()
         .filter(|(k, _)| {
@@ -28205,8 +28208,26 @@ fn verify_caller_can_read_spans_for_refusal(
         .cloned()
         .collect();
     let probe_body = br#"{"query":"SELECT 1 FROM spans LIMIT 0"}"#;
+    let parse_err_body = |resp_body: Vec<u8>, fallback: &str| -> String {
+        String::from_utf8(resp_body)
+            .ok()
+            .and_then(|s| {
+                let parsed = crate::codec::json::parse(&s)
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+                if parsed.is_some() {
+                    parsed
+                } else if !s.is_empty() {
+                    Some(s)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| fallback.into())
+    };
+    let mut last_err: Option<(u16, String)> = None;
     for endpoints in &shard_endpoint_sets {
-        if let Ok((status, resp_body)) = send_with_safe_failover(
+        match send_with_safe_failover(
             state,
             endpoints,
             "POST",
@@ -28216,24 +28237,26 @@ fn verify_caller_can_read_spans_for_refusal(
             true,
             state.max_fanin_bytes,
         ) {
-            if matches!(status, 401 | 403) {
-                let msg = String::from_utf8(resp_body)
-                    .ok()
-                    .and_then(|s| {
-                        crate::codec::json::parse(&s)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("error").and_then(|e| e.as_str()).map(str::to_string)
-                            })
-                            .or(Some(s))
-                    })
-                    .unwrap_or_else(|| "permission denied".into());
-                return Err((status, msg));
+            Ok((status, resp_body)) => {
+                if matches!(status, 401 | 403) {
+                    return Err((status, parse_err_body(resp_body, "permission denied")));
+                }
+                if (200..300).contains(&status) || matches!(status, 400 | 404) {
+                    return Ok(());
+                }
+                last_err = Some((
+                    status,
+                    parse_err_body(resp_body, "shard failed authorization check"),
+                ));
             }
-            return Ok(());
+            Err(e) => {
+                let msg = e.to_string();
+                let code = if msg.contains("413") { 413 } else { 502 };
+                last_err = Some((code, msg));
+            }
         }
     }
-    Ok(())
+    Err(last_err.unwrap_or_else(|| (503, "no shard available to verify caller authorization".into())))
 }
 
 fn expr_contains_any_agg(e: &crate::query::ast::Expr) -> bool {
@@ -41584,7 +41607,7 @@ fn execute_derived_subquery_select(
         fwd_hdrs,
         subquery_depth + 1,
         true,
-        true,
+        false,
         None,
         inner_reagg,
     )?;
@@ -56806,10 +56829,12 @@ mod route_fence_cutover_tests {
             None
         );
 
-        // Raw rollup('v') and JOIN with rollup('v') are refused.
+        // Raw rollup('v'), window-only rollup('v'), non-agg HAVING, and JOIN with rollup('v') are refused.
         for bad in [
             "SELECT * FROM rollup('v')",
             "SELECT model, count FROM rollup('v') WHERE model = 'm1'",
+            "SELECT * FROM rollup('v') HAVING 1 = 1",
+            "SELECT model, SUM(count) OVER () FROM rollup('v')",
             "SELECT * FROM (SELECT * FROM rollup('v')) t",
             "SELECT r.model, s.name FROM rollup('v') r JOIN spans s ON r.model = s.model",
             "SELECT s.name, r.model FROM spans s JOIN rollup('v') r ON s.model = r.model",
@@ -56825,6 +56850,7 @@ mod route_fence_cutover_tests {
         for ok in [
             "SELECT model, SUM(count) AS total FROM rollup('v') GROUP BY model",
             "SELECT model, SUM(count) AS n FROM rollup('v') GROUP BY model HAVING n > 100",
+            "SELECT model FROM rollup('v') HAVING SUM(count) > 100",
             "SELECT model, SUM(count) AS total FROM (SELECT * FROM rollup('v')) t GROUP BY model",
             "SELECT DISTINCT model FROM rollup('v')",
             "SELECT COUNT(*) FROM rollup('v')",

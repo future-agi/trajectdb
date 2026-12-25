@@ -1233,6 +1233,16 @@ fn rollup_refused() {
         "JOIN with rollup('v') through coordinator must return 400, got {st_join}: {body_join}"
     );
 
+    // Window function without GROUP BY/aggregate over rollup('v') must return 400.
+    let (st_win, body_win) = query(
+        &coord,
+        "SELECT model, SUM(count) OVER () FROM rollup('v')",
+    );
+    assert_eq!(
+        st_win, 400,
+        "window over rollup('v') through coordinator must return 400, got {st_win}: {body_win}"
+    );
+
     // Re-aggregating additive counts (direct and via derived table) remains supported and exact (24).
     for sql in [
         "SELECT model, SUM(count) AS total FROM rollup('v') GROUP BY model",
@@ -1286,6 +1296,11 @@ fn rollup_refused() {
         let (st, b) = query_with_key(sa, "sk-su", "CREATE ROLE no_spans_reader API_KEY 'sk-denied'");
         assert_eq!(st, 200, "create ungranted role on {sa} failed ({st}): {b}");
     }
+    let (st_unauth, body_unauth) = query(&coord, "SELECT * FROM rollup('v')");
+    assert_eq!(
+        st_unauth, 401,
+        "unauthenticated query on raw rollup('v') must get 401, got {st_unauth}: {body_unauth}"
+    );
     let (st_dn, body_dn) = query_with_key(&coord, "sk-denied", "SELECT * FROM rollup('v')");
     assert_eq!(
         st_dn, 403,
