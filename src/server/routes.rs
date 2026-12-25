@@ -895,6 +895,7 @@ fn is_route_fence_read_post(path: &str) -> bool {
             | "/api/v1/cluster"
             | "/api/v1/failures/cluster"
             | "/api/v1/internal/dremel/query"
+            | "/api/v1/internal/resolve-tables"
     )
 }
 
@@ -1023,6 +1024,7 @@ pub fn handle_request_with_principal(
                     | "/api/v1/arrow/query"
                     | "/api/v1/internal/shuffle"
                     | "/api/v1/internal/dremel/query"
+                    | "/api/v1/internal/resolve-tables"
             );
         if !is_safe_method && !is_ro_sql_or_export_post {
             let _ = db.audit_logger().log_event(
@@ -1153,7 +1155,8 @@ pub fn handle_request_with_principal(
             || is_iceberg_rest_catalog_path(&req.path)
             || (req.method == "POST"
                 && (req.path == "/api/v1/internal/shuffle"
-                    || req.path == "/api/v1/internal/dremel/query"))
+                    || req.path == "/api/v1/internal/dremel/query"
+                    || req.path == "/api/v1/internal/resolve-tables"))
             || req.path == "/api/v1/autocomplete"
             || req.path == "/api/v1/attributes/values"
             || req.path == "/api/v1/cluster"
@@ -1785,6 +1788,10 @@ fn dispatch_http_route(
         // Internal Coordinator-to-Shard read-only Dremel leaf SQL endpoint (permits `__MV_STATE_MERGE__`)
         ("POST", "/api/v1/internal/dremel/query") => {
             handle_internal_dremel_query(db, req, principal)
+        }
+        // Internal Coordinator-to-Shard lightweight metadata-only table routing probe (loads zero rows)
+        ("POST", "/api/v1/internal/resolve-tables") => {
+            handle_internal_resolve_tables(db, req, principal)
         }
         // Multimodal Media, FastCDC Lossless Blobs, Lossless Raw Images & Computer-Use Telemetry
         ("POST", "/api/v1/blobs" | "/api/v1/media/image")
@@ -17987,6 +17994,59 @@ fn build_autocomplete_json(
     root.insert("values".into(), JsonValue::Array(values_out));
     root.insert("terms".into(), JsonValue::Array(terms_out));
     Ok(JsonValue::Object(root))
+}
+
+/// Metadata-only coordinator-to-shard table routing probe (`POST /api/v1/internal/resolve-tables`).
+/// Classifies each requested table name in the active database using the caller's exact
+/// authenticated principal (`"customer"`, `"single_shard"`, or `"not_found"`) without loading rows
+/// or listing unrelated catalog entries.
+fn handle_internal_resolve_tables(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return HttpResponse::error_json(400, "invalid utf8 in resolve-tables request");
+    };
+    let Ok(val) = json::parse(body_str) else {
+        return HttpResponse::error_json(400, "invalid JSON in resolve-tables request");
+    };
+    let active_db = val
+        .get("database")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let Some(arr) = val.get("tables").and_then(|v| v.as_array()) else {
+        return HttpResponse::error_json(400, "missing 'tables' array in resolve-tables request");
+    };
+    if arr.len() > 1024 {
+        return HttpResponse::error_json(400, "too many tables in resolve-tables request");
+    }
+    let mut names = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return HttpResponse::error_json(400, "all entries in 'tables' must be strings");
+        };
+        names.push(s.to_string());
+    }
+    match crate::query::executor::resolve_table_routing_kinds_for_principal(
+        db,
+        principal,
+        active_db,
+        &names,
+    ) {
+        Ok(kinds) => {
+            let mut tbl_map = BTreeMap::new();
+            for (k, v) in kinds {
+                tbl_map.insert(k, JsonValue::String(v.to_string()));
+            }
+            let mut out = BTreeMap::new();
+            out.insert("tables".into(), JsonValue::Object(tbl_map));
+            HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
+        }
+        Err(e) => db_err_json_resp(&e),
+    }
 }
 
 /// Internal Distributed Arrow IPC Shuffle Streaming endpoint (`POST /api/v1/internal/shuffle`).

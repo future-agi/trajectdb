@@ -344,6 +344,7 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
 | `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs/{name}` | Write |
 | `POST` | `/api/v1/internal/dremel/query` | Read |
+| `POST` | `/api/v1/internal/resolve-tables` | Read |
 | `GET` | `/api/v1/internal/shard/export` | Superuser, or Admin without row-level security policies |
 | `GET` | `/api/v1/internal/shard/export_scores` | Superuser, or Admin without row-level security policies |
 | `POST` | `/api/v1/internal/shard/import` | Superuser, or Admin without row-level security policies |
