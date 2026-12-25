@@ -395,14 +395,45 @@ fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
 }
 
-/// Returns `true` when `bytes[idx]` is a JSON control-escape letter (`\n`, `\r`, `\t`, `\b`,
-/// `\f`) directly preceded by `\`. Matches both single-encoded JSON (`\n`) and JSON-in-JSON
-/// (`\\n`) so serialized JSON strings preserve valid escapes and recognize token boundaries.
+/// Returns `true` when `bytes[idx]` is the final byte of a JSON control escape (`\n`, `\r`,
+/// `\t`, `\b`, `\f`) or a `\uXXXX` Unicode escape directly preceded by `\`. Matches both
+/// single-encoded JSON (`\n`, `\u201c`) and JSON-in-JSON (`\\n`, `\\u201c`) so serialized
+/// JSON strings preserve valid escapes and recognize token boundaries.
 #[inline]
 fn is_json_escape_boundary(bytes: &[u8], idx: usize) -> bool {
-    idx > 0
+    (idx > 0
+        && bytes[idx - 1] == b'\\'
+        && matches!(bytes[idx], b'n' | b'r' | b't' | b'b' | b'f'))
+        || (idx >= 5
+            && bytes[idx - 5] == b'\\'
+            && bytes[idx - 4] == b'u'
+            && bytes[idx - 3..=idx].iter().all(u8::is_ascii_hexdigit))
+}
+
+/// Returns `true` when `bytes[idx]` is the escape letter of a JSON control escape (`\n`, `\r`,
+/// `\t`, `\b`, `\f`) or any byte of the `uXXXX` body of a `\uXXXX` Unicode escape, so email
+/// matching never starts inside an escape sequence and corrupts serialized JSON.
+#[inline]
+fn is_inside_json_escape(bytes: &[u8], idx: usize) -> bool {
+    if idx > 0
         && bytes[idx - 1] == b'\\'
         && matches!(bytes[idx], b'n' | b'r' | b't' | b'b' | b'f')
+    {
+        return true;
+    }
+    for offset in 0..=4 {
+        if idx > offset {
+            let u_pos = idx - offset;
+            if u_pos + 4 < bytes.len()
+                && bytes[u_pos - 1] == b'\\'
+                && bytes[u_pos] == b'u'
+                && bytes[u_pos + 1..=u_pos + 4].iter().all(u8::is_ascii_hexdigit)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn match_api_key(bytes: &[u8], i: usize, json_escape_boundaries: bool) -> Option<usize> {
@@ -569,7 +600,7 @@ fn match_email(
     json_escape_boundaries: bool,
 ) -> Option<usize> {
     if !bytes[i].is_ascii_alphanumeric()
-        || (json_escape_boundaries && is_json_escape_boundary(bytes, i))
+        || (json_escape_boundaries && is_inside_json_escape(bytes, i))
         || (i > 0
             && bytes[i - 1].is_ascii_alphanumeric()
             && !(json_escape_boundaries && is_json_escape_boundary(bytes, i - 1)))
@@ -1225,6 +1256,78 @@ mod tests {
             });
         }
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 73, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_OPENAI_CHAT_INPUT);
+            let (out, rep) = redact_pii(&sample);
+            assert_eq!(rep.api_keys, 1);
+            assert_eq!(rep.credit_cards, 1);
+            assert_eq!(rep.ssns, 1);
+            assert_eq!(rep.emails, 1);
+            assert!(json::parse(&out).is_ok(), "level 3 output must be valid JSON: {out}");
+        });
+    }
+
+    #[test]
+    fn json_unicode_escape_boundaries_redact_secrets_and_preserve_valid_json() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_OPENAI_CHAT_INPUT, with_legacy_chat_input,
+        };
+        use crate::codec::json;
+
+        let api_key = "sk-proj-9876543210abcdefghijklmnop";
+        let card = "4111-1111-1111-1111";
+        let ssn = "123-45-6789";
+        let email = "bob.jones@example.com";
+        let padding = "x".repeat(2200);
+
+        for esc in [r"\u201c", r"\uff1a", r"\u001b"] {
+            let raw_json = format!(
+                r#"{{"text":"{padding} {esc}{api_key} {esc}{card} {esc}{ssn} {esc}{email} {esc}@example.com"}}"#
+            );
+            assert!(raw_json.len() > 2048);
+            let (clean, rep) = redact_pii(&raw_json);
+            assert_eq!(rep.api_keys, 1, "esc={esc} clean={clean}");
+            assert_eq!(rep.credit_cards, 1, "esc={esc} clean={clean}");
+            assert_eq!(rep.ssns, 1, "esc={esc} clean={clean}");
+            assert_eq!(rep.emails, 1, "esc={esc} clean={clean}");
+            for secret in [api_key, card, ssn, email] {
+                assert!(!clean.contains(secret), "esc={esc} retained {secret} in {clean}");
+            }
+            let expected = format!(
+                r#"{{"text":"{padding} {esc}[REDACTED_API_KEY] {esc}[REDACTED_CARD] {esc}[REDACTED_SSN] {esc}[REDACTED_EMAIL] {esc}@example.com"}}"#
+            );
+            assert_eq!(clean, expected, "esc={esc}");
+            assert!(
+                json::parse(&clean).is_ok(),
+                "esc={esc} produced invalid JSON: {clean}"
+            );
+        }
+
+        // Email matching must never start on any character of `uXXXX` (including `\u201c@example.com`
+        // or `\uabcd@example.com` where all 4 hex digits are letters).
+        let hex_letters = r#"{"text":"\uabcd@example.com \u201c@example.com \uff1a@example.com \u001b@example.com"}"#;
+        let (clean_hl, rep_hl) = redact_pii(hex_letters);
+        assert_eq!(rep_hl.total(), 0, "must not eat uXXXX into email: {clean_hl}");
+        assert_eq!(clean_hl, hex_letters);
+        assert!(json::parse(&clean_hl).is_ok());
+
+        // Legacy levels 1 and 2 (and explicit override) keep exact v1.13.2 output.
+        let sample = format!(r#"{{"text":"\u201c{api_key} \uff1a{card} \u001b{ssn} \u201c{email}"}}"#);
+        let check_legacy = |label: &str| {
+            let (out, rep) = redact_pii(&sample);
+            assert_eq!(rep.api_keys, 0, "{label}: api_key must stay v1.13.2");
+            assert_eq!(rep.credit_cards, 0, "{label}: card must stay v1.13.2");
+            assert_eq!(rep.ssns, 0, "{label}: ssn must stay v1.13.2");
+            assert!(out.contains(api_key), "{label}: {out}");
+            assert!(out.contains(r"\[REDACTED_EMAIL]"), "{label}: {out}");
+        };
+        with_legacy_chat_input(true, || check_legacy("override"));
+        for level in [1u32, 2u32] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 80 + u64::from(level), || {
+                let _lvl = ApplyLevelScope::enter(level);
+                check_legacy(&format!("level_{level}"));
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 83, || {
             let _lvl = ApplyLevelScope::enter(LEVEL_OPENAI_CHAT_INPUT);
             let (out, rep) = redact_pii(&sample);
             assert_eq!(rep.api_keys, 1);

@@ -5072,4 +5072,125 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_split_controller_completes_with_pii_redact_and_stored_escape_rows() {
+        use crate::DbConfig;
+        use crate::cluster::apply_level::with_legacy_chat_input;
+        use crate::codec::json::JsonValue;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_split_pii_escapes_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let mk_ring = |shards: &[u32]| {
+            let mut r = ConsistentHashRing::new(16);
+            for &sid in shards {
+                r.add_shard(sid, vec![format!("http://127.0.0.1:{}", 4350 + sid)]);
+            }
+            r
+        };
+        let target_ring = mk_ring(&[0, 1]);
+
+        let open_pii_db = |sub: &str| {
+            let mut cfg = DbConfig::new(dir.join(sub));
+            cfg.enable_pii_redaction = true;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let db_src = open_pii_db("src");
+        let db_dst = open_pii_db("dst");
+
+        // Pick two trace IDs that route to shard 1 under the post-split ring so both migrate.
+        let mut migrating_tids = Vec::new();
+        for n in 1u128..10_000 {
+            let tid = TraceId(n.to_be_bytes());
+            if target_ring.route(&tid.to_hex()).map(|s| s.shard_id) == Some(1) {
+                migrating_tids.push(tid);
+                if migrating_tids.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(migrating_tids.len(), 2);
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let l2_raw_input = format!(r#"{{"note":"line\n{api_key}"}}"#);
+        let l3_raw_input = r#"{"code":"def f():\n@app.route('/x')\n    return 1"}"#.to_string();
+
+        // Row 1: stored under legacy (level-2) PII rules so `\n<api_key>` remains as stored.
+        let mut sp_l2 = Span {
+            trace_id: migrating_tids[0],
+            span_id: SpanId::new_random(),
+            name: "split-l2-row".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_100_000_000,
+            ..Span::default()
+        };
+        sp_l2
+            .attributes
+            .insert("input".into(), JsonValue::String(l2_raw_input.clone()));
+        with_legacy_chat_input(true, || {
+            db_src.ingest_spans_dedup(vec![sp_l2]).unwrap();
+        });
+
+        // Row 2: stored under level-3 PII rules with `\n@app.route('/x')`.
+        let mut sp_l3 = Span {
+            trace_id: migrating_tids[1],
+            span_id: SpanId::new_random(),
+            name: "split-l3-row".into(),
+            start_ns: 1_700_000_001_000_000_000,
+            end_ns: 1_700_000_001_100_000_000,
+            ..Span::default()
+        };
+        sp_l3
+            .attributes
+            .insert("input".into(), JsonValue::String(l3_raw_input.clone()));
+        db_src.ingest_spans_dedup(vec![sp_l3]).unwrap();
+
+        let src_hashes: BTreeMap<TraceId, [u8; 32]> = db_src
+            .export_rebalanced_spans_page_for_key("pre_split", 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|sp| (sp.trace_id, compute_span_canonical_blake3(&sp)))
+            .collect();
+        assert_eq!(src_hashes.len(), 2);
+
+        let transport = Arc::new(InProcessTrajectDbTransport::new());
+        transport.register_shard(0, db_src.clone()).unwrap();
+        transport.register_shard(1, db_dst.clone()).unwrap();
+        let controller = ShardSplitController::new(
+            mk_ring(&[0]),
+            transport,
+            ShardSplitConfig::default(),
+            None,
+        )
+        .unwrap();
+        let report = controller
+            .execute_split(1, vec!["http://127.0.0.1:4351".into()], None)
+            .unwrap();
+        assert!(
+            matches!(report.phase, RebalancePhase::Committed),
+            "split with PII redaction and stored escape rows must commit cleanly, got: {:?}",
+            report.phase
+        );
+        assert_eq!(report.spans_migrated, 2);
+
+        let dst_spans = db_dst
+            .export_rebalanced_spans_page_for_key("post_split", 0, 100)
+            .unwrap();
+        let dst_hashes: BTreeMap<TraceId, [u8; 32]> = dst_spans
+            .iter()
+            .map(|sp| (sp.trace_id, compute_span_canonical_blake3(sp)))
+            .collect();
+        assert_eq!(
+            dst_hashes, src_hashes,
+            "target shard rows must have identical canonical hashes to source"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

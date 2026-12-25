@@ -38826,6 +38826,7 @@ impl TrajectDb {
     /// tombstone store normally, while the two Multi-Raft snapshot install call sites enter a
     /// level-1 `ApplyLevelScope` so pre-adoption level-1 tombstone rows in a snapshot never seed
     /// the durable store (durable tombstones are reconciled explicitly from snapshot metadata).
+    #[cfg(test)]
     pub(crate) fn import_stored_spans(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
         let (live_ids, _) =
             self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow, None)?;
@@ -38857,22 +38858,34 @@ impl TrajectDb {
                 }
             }
         }
-        let (live_ids, _) =
-            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow, None)?;
+        let skip_pii = !crate::cluster::apply_level::legacy_chat_input_active();
+        let (live_ids, _) = self.ingest_spans_lww_inner_with_options(
+            spans,
+            &[],
+            SpanWriteSource::StoredRow,
+            None,
+            None,
+            skip_pii,
+        )?;
         Ok(live_ids)
     }
 
-    /// Streaming snapshot span import: when `bulk` is true, skips in-memory full-text and
-    /// auto-sketch HNSW population (marking `fulltext_complete = false` so BM25/MATCHES queries
-    /// transparently stream over all hydrated spans) while preserving explicit embeddings.
+    /// Streaming or single-payload snapshot span import: when `bulk` is true, skips in-memory
+    /// full-text and auto-sketch HNSW population (marking `fulltext_complete = false` so
+    /// BM25/MATCHES queries transparently stream over all hydrated spans) while preserving
+    /// explicit embeddings. Snapshots taken at or above `LEVEL_OPENAI_CHAT_INPUT` skip PII
+    /// re-redaction so already-stored rows stay bit-identical to the leader even while the
+    /// snapshot span import runs inside the level-1 tombstone scope.
     pub(crate) fn import_stored_spans_for_snapshot(
         &self,
         spans: Vec<Span>,
         bulk: bool,
+        snap_apply_level: u32,
     ) -> Result<Vec<(TraceId, SpanId)>> {
         if spans.is_empty() {
             return Ok(Vec::new());
         }
+        let skip_pii = snap_apply_level >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
         if bulk {
             if let Ok(db) = self.inner.read()
                 && let Ok(mut idx) = db.indexes.write()
@@ -38880,12 +38893,24 @@ impl TrajectDb {
                 idx.fulltext_complete = false;
                 idx.sketches_current = false;
             }
-            let (live_ids, _) =
-                self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::SnapshotBulk, None)?;
+            let (live_ids, _) = self.ingest_spans_lww_inner_with_options(
+                spans,
+                &[],
+                SpanWriteSource::SnapshotBulk,
+                None,
+                None,
+                skip_pii,
+            )?;
             return Ok(live_ids);
         }
-        let (live_ids, _) =
-            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow, None)?;
+        let (live_ids, _) = self.ingest_spans_lww_inner_with_options(
+            spans,
+            &[],
+            SpanWriteSource::StoredRow,
+            None,
+            None,
+            skip_pii,
+        )?;
         Ok(live_ids)
     }
 
@@ -39983,6 +40008,7 @@ impl TrajectDb {
             Some(proven_winners),
             Some(wan_tenants),
             None,
+            false,
         )
     }
 
@@ -40010,6 +40036,25 @@ impl TrajectDb {
         wan_tenants: Option<&[String]>,
         allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
     ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
+        self.ingest_spans_lww_inner_with_options(
+            spans,
+            write_rls_policies,
+            source,
+            wan_tenants,
+            allow_equal_version_replace,
+            false,
+        )
+    }
+
+    fn ingest_spans_lww_inner_with_options(
+        &self,
+        spans: Vec<Span>,
+        write_rls_policies: &[RlsPolicy],
+        source: SpanWriteSource,
+        wan_tenants: Option<&[String]>,
+        allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
+        skip_pii_redaction: bool,
+    ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
         let guard = self.lock_dedup_import()?;
         let out = self.ingest_spans_lww_with_guard(
             &guard,
@@ -40019,6 +40064,7 @@ impl TrajectDb {
             None,
             wan_tenants,
             allow_equal_version_replace,
+            skip_pii_redaction,
         )?;
         drop(guard);
         out.finish_stateless_rollup_publish(self);
@@ -40035,6 +40081,7 @@ impl TrajectDb {
         wan_proven_winners: Option<&HashSet<SpanLwwKey>>,
         wan_tenants: Option<&[String]>,
         allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
+        skip_pii_redaction: bool,
     ) -> Result<LwwIngestOutcome> {
         use crate::storage::columnar_seg::ColMask;
 
@@ -40055,7 +40102,9 @@ impl TrajectDb {
         }
         // Single-point span PII redaction BEFORE LWW dedup, WAL, stateless S3, memtable,
         // tombstones, MVs, rollups, alerts, or secondary/FST indexing (`TRA-59`).
-        if self.ingest_flags.enable_pii_redaction {
+        // Already-stored rows from level-3+ snapshots or rebalanced shard imports skip
+        // re-redaction so followers and split targets stay bit-identical to their source.
+        if self.ingest_flags.enable_pii_redaction && !skip_pii_redaction {
             let mut lww_pii = 0u64;
             for sp in &mut spans {
                 lww_pii += redact_span_pii(sp);

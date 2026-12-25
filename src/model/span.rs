@@ -953,13 +953,25 @@ impl ChatMessage {
             .and_then(|x| x.as_array())
             .map(|arr| arr.iter().filter_map(ToolCall::from_json).collect())
             .unwrap_or_default();
-        let explicit_tool_calls_len = tool_calls.len();
         // Canonical messages already have content (even for tool-only turns). Never project
         // twice on hydration, or a second pass would append duplicate calls.
         let content = match v.get("content") {
             Some(JsonValue::String(s)) => s.clone(),
             Some(JsonValue::Null) | None => {
                 let mut text = String::new();
+                let dedup_parts = !tool_calls.is_empty()
+                    && parts.as_deref().is_some_and(|ps| !ps.is_empty())
+                    && !crate::cluster::apply_level::legacy_chat_input_active();
+                let explicit_call_keys: std::collections::HashSet<(&str, &str)> = if dedup_parts {
+                    tool_calls
+                        .iter()
+                        .filter(|c| !c.id.is_empty())
+                        .map(|c| (c.id.as_str(), c.name.as_str()))
+                        .collect()
+                } else {
+                    std::collections::HashSet::new()
+                };
+                let mut part_tool_calls: Vec<ToolCall> = Vec::new();
                 for part in parts.as_deref().unwrap_or_default() {
                     match part.get("type").and_then(JsonValue::as_str) {
                         Some("text") => {
@@ -969,15 +981,12 @@ impl ChatMessage {
                         }
                         Some("tool_call") => {
                             if let Some(call) = ToolCall::from_json(part) {
-                                let dup_from_tool_calls =
-                                    !crate::cluster::apply_level::legacy_chat_input_active()
-                                        && tool_calls[..explicit_tool_calls_len].iter().any(
-                                            |existing| {
-                                                existing.id == call.id && existing.name == call.name
-                                            },
-                                        );
+                                let dup_from_tool_calls = dedup_parts
+                                    && !call.id.is_empty()
+                                    && explicit_call_keys
+                                        .contains(&(call.id.as_str(), call.name.as_str()));
                                 if !dup_from_tool_calls {
-                                    tool_calls.push(call);
+                                    part_tool_calls.push(call);
                                 }
                             }
                         }
@@ -994,6 +1003,7 @@ impl ChatMessage {
                         _ => {}
                     }
                 }
+                tool_calls.extend(part_tool_calls);
                 text
             }
             Some(other) => other.to_canonical_string(),
@@ -3516,18 +3526,9 @@ impl Span {
                         s.input_messages = vec![ChatMessage::new("user", raw_input_str.clone())];
                     }
                 }
-                match s.attributes.entry("input".into()) {
-                    std::collections::btree_map::Entry::Vacant(e) => {
-                        e.insert(JsonValue::String(raw_input_str));
-                    }
-                    std::collections::btree_map::Entry::Occupied(mut e)
-                        if matches!(e.get(), JsonValue::Null)
-                            && !crate::cluster::apply_level::legacy_chat_input_active() =>
-                    {
-                        e.insert(JsonValue::String(raw_input_str));
-                    }
-                    std::collections::btree_map::Entry::Occupied(_) => {}
-                }
+                s.attributes
+                    .entry("input".into())
+                    .or_insert_with(|| JsonValue::String(raw_input_str));
             }
         }
         if let Some(x) = moved_output {
@@ -4466,5 +4467,88 @@ mod cost_auto_tests {
             assert_eq!(Span::from_internal_json(&int_json)?.cost_provenance, prov);
         }
         Ok(())
+    }
+
+    #[test]
+    fn chat_message_dedups_parts_tool_calls_by_non_empty_id_in_linear_time() {
+        // 1. Distinct tool calls without an `id` (same name, different arguments) must both be
+        //    preserved, while matching non-empty `(id, name)` pairs are deduplicated.
+        let msg_json = crate::codec::json::parse(
+            r#"{
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"name": "search", "arguments": "{\"q\":\"first\"}"},
+                    {"id": "call_dup", "name": "search", "arguments": "{\"q\":\"dup\"}"},
+                    {"id": "call_keep", "name": "fetch", "arguments": "{\"url\":\"a\"}"}
+                ],
+                "parts": [
+                    {"type": "tool_call", "name": "search", "arguments": "{\"q\":\"second\"}"},
+                    {"type": "tool_call", "id": "call_dup", "name": "search", "arguments": "{\"q\":\"dup\"}"},
+                    {"type": "tool_call", "id": "call_other", "name": "search", "arguments": "{\"q\":\"third\"}"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let msg = ChatMessage::from_json(&msg_json).expect("parsed message");
+        assert_eq!(
+            msg.tool_calls.len(),
+            5,
+            "both id-less calls and non-duplicate keyed calls must survive: {:?}",
+            msg.tool_calls
+        );
+        assert_eq!(msg.tool_calls[0].id, "");
+        assert_eq!(msg.tool_calls[0].arguments, r#"{"q":"first"}"#);
+        assert_eq!(msg.tool_calls[1].id, "call_dup");
+        assert_eq!(msg.tool_calls[2].id, "call_keep");
+        assert_eq!(msg.tool_calls[3].id, "");
+        assert_eq!(msg.tool_calls[3].arguments, r#"{"q":"second"}"#);
+        assert_eq!(msg.tool_calls[4].id, "call_other");
+
+        // 2. O(N) scale check: 2,500 explicit tool calls + 2,500 part calls (2,000 duplicate
+        //    non-empty IDs, 250 unique non-empty IDs, 250 id-less calls).
+        let mut explicit = Vec::with_capacity(2500);
+        for i in 0..2500usize {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::String(format!("call_{i}")));
+            m.insert("name".into(), JsonValue::String("run_tool".into()));
+            m.insert("arguments".into(), JsonValue::String("{}".into()));
+            explicit.push(JsonValue::Object(m));
+        }
+        let mut parts = Vec::with_capacity(2500);
+        for i in 0..2000usize {
+            let mut m = BTreeMap::new();
+            m.insert("type".into(), JsonValue::String("tool_call".into()));
+            m.insert("id".into(), JsonValue::String(format!("call_{i}")));
+            m.insert("name".into(), JsonValue::String("run_tool".into()));
+            m.insert("arguments".into(), JsonValue::String("{}".into()));
+            parts.push(JsonValue::Object(m));
+        }
+        for i in 0..250usize {
+            let mut m = BTreeMap::new();
+            m.insert("type".into(), JsonValue::String("tool_call".into()));
+            m.insert("id".into(), JsonValue::String(format!("extra_{i}")));
+            m.insert("name".into(), JsonValue::String("run_tool".into()));
+            m.insert("arguments".into(), JsonValue::String("{}".into()));
+            parts.push(JsonValue::Object(m));
+        }
+        for i in 0..250usize {
+            let mut m = BTreeMap::new();
+            m.insert("type".into(), JsonValue::String("tool_call".into()));
+            m.insert("name".into(), JsonValue::String("run_tool".into()));
+            m.insert("arguments".into(), JsonValue::String(format!("{{\"i\":{i}}}")));
+            parts.push(JsonValue::Object(m));
+        }
+        let mut big = BTreeMap::new();
+        big.insert("role".into(), JsonValue::String("assistant".into()));
+        big.insert("content".into(), JsonValue::Null);
+        big.insert("tool_calls".into(), JsonValue::Array(explicit));
+        big.insert("parts".into(), JsonValue::Array(parts));
+        let parsed_big = ChatMessage::from_json(&JsonValue::Object(big)).expect("big msg");
+        assert_eq!(
+            parsed_big.tool_calls.len(),
+            2500 + 250 + 250,
+            "2000 duplicate (id, name) pairs dropped; 250 unique IDs + 250 id-less calls kept"
+        );
     }
 }

@@ -10596,7 +10596,11 @@ fn route_span_write(
     };
     let enforce_policy = !state.api_key_policies.is_empty()
         || (state.multi_raft_router.is_some() && !state.api_key_hashes.is_empty());
+    let mut raw_spans_for_legacy: Option<Vec<JsonValue>> = None;
     if enforce_policy || lww_scope.is_some() {
+        if state.multi_raft_router.is_some() {
+            raw_spans_for_legacy = Some(spans.clone());
+        }
         let mut parsed_spans = Vec::with_capacity(spans.len());
         for item in &spans {
             match Span::from_json(item) {
@@ -10635,9 +10639,15 @@ fn route_span_write(
         Err(e) => return HttpResponse::error_json(500, &e),
     };
 
-    type SpanShardBatch = (Vec<String>, bool, Vec<(JsonValue, Option<bool>)>);
+    type SpanShardBatch = (
+        Vec<String>,
+        bool,
+        Vec<(JsonValue, Option<JsonValue>, Option<bool>)>,
+    );
     let mut by_shard: BTreeMap<u32, SpanShardBatch> = BTreeMap::new();
+    let mut raw_spans_iter = raw_spans_for_legacy.map(Vec::into_iter);
     for (mut sp, omitted) in spans.into_iter().zip(start_omitted_flags) {
+        let raw_sp = raw_spans_iter.as_mut().and_then(Iterator::next);
         let key = extract_span_json_partition_key(&sp);
 
         // When live shard rebalancing dual-write is active, ensure both primary and target shards
@@ -10688,18 +10698,23 @@ fn route_span_write(
                 .entry(new_sid)
                 .or_insert_with(|| (new_eps.clone(), true, Vec::new()))
                 .2
-                .push((sp.clone(), omitted));
+                .push((sp.clone(), raw_sp.clone(), omitted));
         }
         if let Some(sg) = ring.route(&key) {
             by_shard
                 .entry(sg.shard_id)
                 .or_insert_with(|| (sg.endpoints.clone(), false, Vec::new()))
                 .2
-                .push((sp, omitted));
+                .push((sp, raw_sp, omitted));
         }
     }
 
-    type ShardWriteJob = (u32, Vec<String>, bool, Vec<(JsonValue, Option<bool>)>);
+    type ShardWriteJob = (
+        u32,
+        Vec<String>,
+        bool,
+        Vec<(JsonValue, Option<JsonValue>, Option<bool>)>,
+    );
     let shard_jobs: Vec<ShardWriteJob> = by_shard
         .into_iter()
         .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
@@ -10707,6 +10722,7 @@ fn route_span_write(
 
     let span_fwd_hdrs_ref = span_fwd_hdrs.as_slice();
     let spans_already_validated = enforce_policy || lww_scope.is_some();
+    let lww_scope_ref = lww_scope.as_deref();
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shard_jobs
@@ -10720,7 +10736,7 @@ fn route_span_write(
                         batch
                             .iter()
                             .enumerate()
-                            .filter_map(|(idx, (item, omitted))| {
+                            .filter_map(|(idx, (item, _, omitted))| {
                                 omitted
                                     .or_else(|| {
                                         crate::model::span::json_omits_span_start_time(item).then(
@@ -10753,26 +10769,70 @@ fn route_span_write(
                             );
                         }
                         let omitted_start_hints = collect_omitted_hints();
+                        let legacy_chat = router.shard_uses_legacy_chat_input(sid);
+                        let reparse_validated_legacy =
+                            || -> std::result::Result<Vec<Span>, (u16, String)> {
+                                let mut reparsed = Vec::with_capacity(batch.len());
+                                crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                                    for (item, raw_opt, _) in batch {
+                                        let raw = raw_opt.as_ref().unwrap_or(item);
+                                        let mut sp = Span::from_json(raw).map_err(|e| {
+                                            (400u16, format!("invalid span JSON: {e}"))
+                                        })?;
+                                        if let Ok(pinned) = Span::from_internal_json(item) {
+                                            sp.trace_id = pinned.trace_id;
+                                            sp.span_id = pinned.span_id;
+                                            sp.start_ns = pinned.start_ns;
+                                            sp.end_ns = pinned.end_ns;
+                                        }
+                                        reparsed.push(sp);
+                                    }
+                                    Ok(())
+                                })?;
+                                if enforce_policy {
+                                    state.enforce_span_write_policy(req, &mut reparsed)?;
+                                }
+                                if let Some(policies) = lww_scope_ref {
+                                    crate::engine::stamp_span_lww_scope(&mut reparsed, policies)
+                                        .map_err(|e| (400u16, e.to_string()))?;
+                                }
+                                Ok(reparsed)
+                            };
                         if allow_direct_multiraft {
-                            let mut parsed = Vec::with_capacity(batch.len());
-                            for (item, _) in batch {
-                                let res_sp = if spans_already_validated {
-                                    Span::from_internal_json(item)
-                                } else {
-                                    Span::from_json(item)
-                                };
-                                match res_sp {
-                                    Ok(sp) => parsed.push(sp),
-                                    Err(e) => {
-                                        return (
-                                            sid,
-                                            is_dual,
-                                            cnt,
-                                            Ok((400, format!("invalid span JSON: {e}").into_bytes())),
-                                        );
+                            let parsed = if spans_already_validated && legacy_chat {
+                                match reparse_validated_legacy() {
+                                    Ok(p) => p,
+                                    Err((code, msg)) => {
+                                        return (sid, is_dual, cnt, Ok((code, msg.into_bytes())));
                                     }
                                 }
-                            }
+                            } else {
+                                let mut parsed = Vec::with_capacity(batch.len());
+                                let parse_res: Result<()> =
+                                    crate::cluster::apply_level::with_legacy_chat_input(
+                                        legacy_chat,
+                                        || {
+                                            for (item, _, _) in batch {
+                                                let sp = if spans_already_validated {
+                                                    Span::from_internal_json(item)?
+                                                } else {
+                                                    Span::from_json(item)?
+                                                };
+                                                parsed.push(sp);
+                                            }
+                                            Ok(())
+                                        },
+                                    );
+                                if let Err(e) = parse_res {
+                                    return (
+                                        sid,
+                                        is_dual,
+                                        cnt,
+                                        Ok((400, format!("invalid span JSON: {e}").into_bytes())),
+                                    );
+                                }
+                                parsed
+                            };
                             if let Err(e) = crate::engine::validate_spans_i64_timestamps(&parsed) {
                                 return (
                                     sid,
@@ -10801,11 +10861,24 @@ fn route_span_write(
                             };
                             return (sid, is_dual, cnt, res);
                         }
-                        let payload = JsonValue::Array(
-                            batch.iter().map(|(sp, _)| sp.clone()).collect(),
-                        )
-                        .to_canonical_string()
-                        .into_bytes();
+                        let payload = if spans_already_validated && legacy_chat {
+                            match reparse_validated_legacy() {
+                                Ok(reparsed) => JsonValue::Array(
+                                    reparsed.iter().map(|sp| sp.to_internal_json()).collect(),
+                                )
+                                .to_canonical_string()
+                                .into_bytes(),
+                                Err((code, msg)) => {
+                                    return (sid, is_dual, cnt, Ok((code, msg.into_bytes())));
+                                }
+                            }
+                        } else {
+                            JsonValue::Array(
+                                batch.iter().map(|(sp, _, _)| sp.clone()).collect(),
+                            )
+                            .to_canonical_string()
+                            .into_bytes()
+                        };
                         let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
@@ -10839,7 +10912,7 @@ fn route_span_write(
                     }
 
                     let payload = JsonValue::Array(
-                        batch.iter().map(|(sp, _)| sp.clone()).collect(),
+                        batch.iter().map(|(sp, _, _)| sp.clone()).collect(),
                     )
                     .to_canonical_string()
                     .into_bytes();
@@ -10903,7 +10976,7 @@ fn route_span_write(
                     sid,
                     eps,
                     is_dual,
-                    batch.into_iter().map(|(sp, _)| sp).collect(),
+                    batch.into_iter().map(|(sp, _, _)| sp).collect(),
                 )
             })
             .collect();
@@ -21467,9 +21540,13 @@ fn route_clickhouse_jsoneachrow_insert_inner(
         // Materialize concrete trace_id, span_id, start_ns, and end_ns ONCE before consistent-hash
         // routing and Multi-Raft proposal so every voter stores byte-identical rows.
         parsed_spans = crate::cluster::multi_raft::normalize_spans_for_replication(parsed_spans);
-        type ChShardBatch = (Vec<String>, bool, Vec<(Span, Option<bool>)>);
+        type ChShardBatch = (Vec<String>, bool, Vec<(Span, JsonValue, Option<bool>)>);
         let mut by_shard: BTreeMap<u32, ChShardBatch> = BTreeMap::new();
-        for (sp, omitted) in parsed_spans.into_iter().zip(omitted_starts) {
+        for ((sp, raw_v), omitted) in parsed_spans
+            .into_iter()
+            .zip(rows_json)
+            .zip(omitted_starts)
+        {
             let key = extract_span_partition_key(&sp);
             let primary_sg = match ring.route(&key) {
                 Some(sg) => sg,
@@ -21489,17 +21566,17 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                     .entry(new_sid)
                     .or_insert_with(|| (new_eps.clone(), true, Vec::new()))
                     .2
-                    .push((sp.clone(), omitted));
+                    .push((sp.clone(), raw_v.clone(), omitted));
             }
             by_shard
                 .entry(primary_sg.shard_id)
                 .or_insert_with(|| (primary_sg.endpoints.clone(), false, Vec::new()))
                 .2
-                .push((sp, omitted));
+                .push((sp, raw_v, omitted));
         }
 
         type ChShardInsertOutcome = (u32, bool, Result<(u16, Vec<u8>)>);
-        type ChShardInsertJob = (u32, Vec<String>, bool, Vec<(Span, Option<bool>)>);
+        type ChShardInsertJob = (u32, Vec<String>, bool, Vec<(Span, JsonValue, Option<bool>)>);
         let jobs: Vec<ChShardInsertJob> = by_shard
             .into_iter()
             .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
@@ -21520,7 +21597,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
         let outcomes: Vec<ChShardInsertOutcome> = thread::scope(|scope| {
             let handles: Vec<_> = jobs
                 .into_iter()
-                .map(|(sid, eps, is_dual, batch)| {
+                .map(|(sid, eps, is_dual, mut batch)| {
                     scope.spawn(move || {
                         if let Some(ref router) = state.multi_raft_router {
                             if router.tracker().candidate_replicas(sid).is_empty() {
@@ -21536,10 +21613,43 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                                     )),
                                 );
                             }
+                            if router.shard_uses_legacy_chat_input(sid) {
+                                let mut reparsed = Vec::with_capacity(batch.len());
+                                let parse_res: Result<()> =
+                                    crate::cluster::apply_level::with_legacy_chat_input(
+                                        true,
+                                        || {
+                                            for (pinned, raw_v, _) in &batch {
+                                                let mut sp = Span::from_json(raw_v)?;
+                                                sp.trace_id = pinned.trace_id;
+                                                sp.span_id = pinned.span_id;
+                                                sp.start_ns = pinned.start_ns;
+                                                sp.end_ns = pinned.end_ns;
+                                                reparsed.push(sp);
+                                            }
+                                            Ok(())
+                                        },
+                                    );
+                                if let Err(e) = parse_res {
+                                    return (
+                                        sid,
+                                        is_dual,
+                                        Ok((400, format!("invalid span JSON: {e}").into_bytes())),
+                                    );
+                                }
+                                if let Err((code, msg)) =
+                                    state.enforce_span_write_policy(req, &mut reparsed)
+                                {
+                                    return (sid, is_dual, Ok((code, msg.into_bytes())));
+                                }
+                                for ((slot, _, _), sp) in batch.iter_mut().zip(reparsed) {
+                                    *slot = sp;
+                                }
+                            }
                             if allow_direct_multiraft {
                                 let mut spans_only = Vec::with_capacity(batch.len());
                                 let mut omitted_hints = Vec::new();
-                                for (idx, (sp, omitted)) in batch.into_iter().enumerate() {
+                                for (idx, (sp, _, omitted)) in batch.into_iter().enumerate() {
                                     if let Some(has_explicit_end) = omitted {
                                         omitted_hints.push((idx, has_explicit_end));
                                     }
@@ -21559,12 +21669,12 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                             let omitted_hints: Vec<(usize, bool)> = batch
                                 .iter()
                                 .enumerate()
-                                .filter_map(|(idx, (_, omitted))| {
+                                .filter_map(|(idx, (_, _, omitted))| {
                                     omitted.map(|explicit_end| (idx, explicit_end))
                                 })
                                 .collect();
                             let payload = JsonValue::Array(
-                                batch.iter().map(|(s, _)| s.to_json()).collect(),
+                                batch.iter().map(|(s, _, _)| s.to_json()).collect(),
                             )
                             .to_canonical_string()
                             .into_bytes();
@@ -21597,7 +21707,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                             return (sid, is_dual, res);
                         }
                         let payload = JsonValue::Array(
-                            batch.iter().map(|(s, _)| s.to_json()).collect(),
+                            batch.iter().map(|(s, _, _)| s.to_json()).collect(),
                         )
                         .to_canonical_string()
                         .into_bytes();
@@ -55803,6 +55913,227 @@ mod route_fence_cutover_tests {
         // Tableless subqueries are always allowed.
         let tableless = parse("DELETE FROM events WHERE user_id IN (SELECT 'u1')");
         assert!(!dml_subquery_reads_shard_rows(&tableless, "default", true));
+    }
+
+    /// A newer coordinator in front of a Multi-Raft shard still at apply level 2 (with
+    /// `--pii-redact` enabled) must parse incoming spans inside `with_legacy_chat_input(true, ..)`
+    /// across direct Multi-Raft writes, policy-enforced writes, and ClickHouse HTTP `JSONEachRow`
+    /// inserts so an API key after a line break is never stored in clear.
+    #[test]
+    fn coordinator_uses_legacy_chat_input_for_level2_pii_shard() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_l2_pii_legacy_chat_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut srvs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("n{i}")));
+            db_cfg.enable_pii_redaction = true;
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 180;
+            nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
+            dbs.push(db);
+        }
+        for (idx, node) in nodes.iter().enumerate() {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != node.node_id())
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("raft_n{}", node.node_id())).join("shard_0"),
+                dbs[idx].clone(),
+            );
+            // Cap this shard at apply level 2 (simulating a rolling upgrade where the coordinator
+            // runs the newer binary ahead of shards).
+            scfg.apply_level_max_override = Some(2);
+            node.add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("shard 0 leader at apply level 2", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                })
+            })
+        });
+
+        let replicas: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .zip(&srvs)
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let padding = "p".repeat(2200);
+        // Large (>= 2 KiB) mixed input array with an API key directly after a line break plus an
+        // extra non-message item (`function_call_output`) so level-3 rules would keep raw
+        // `attributes["input"]`, whereas level-2 rules omit it and store only masked messages.
+        let make_span_body = |tid: &str, sid: &str| -> String {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"l2-coord-pii","input":[{{"role":"user","content":"{padding}\n{api_key}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]}}"#
+            )
+        };
+
+        // 1. Direct Multi-Raft path without API key policies (coordinator.rs:10762).
+        let router_direct = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas.clone())]),
+            None,
+            "localhost",
+        ));
+        let coord_direct = spawn_coordinator_with_config(
+            ring.clone(),
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router_direct),
+        )
+        .unwrap();
+        let req_direct = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: make_span_body("22220000000000000000000000000001", "2222000000000001").into_bytes(),
+        };
+        let resp_direct = route_span_write(coord_direct.state(), &req_direct, &[]);
+        assert!(
+            matches!(resp_direct.status, 200 | 201),
+            "direct write failed ({}): {}",
+            resp_direct.status,
+            String::from_utf8_lossy(&resp_direct.body)
+        );
+
+        // 2. Policy-enforced Multi-Raft path (coordinator.rs:10602, 10617).
+        let router_policy = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas.clone())]),
+            None,
+            "localhost",
+        ));
+        let coord_policy = spawn_coordinator_with_config(
+            ring.clone(),
+            CoordinatorConfig::new("127.0.0.1:0")
+                .with_multi_raft_router(router_policy)
+                .with_api_keys(&["admin-k".to_string()])
+                .with_admin_api_keys(&["admin-k".to_string()]),
+        )
+        .unwrap();
+        let req_policy = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::from([("authorization".to_string(), "Bearer admin-k".to_string())]),
+            body: make_span_body("22220000000000000000000000000002", "2222000000000002").into_bytes(),
+        };
+        let resp_policy = route_span_write(coord_policy.state(), &req_policy, &[]);
+        assert!(
+            matches!(resp_policy.status, 200 | 201),
+            "policy write failed ({}): {}",
+            resp_policy.status,
+            String::from_utf8_lossy(&resp_policy.body)
+        );
+
+        // 3. ClickHouse HTTP `INSERT INTO spans FORMAT JSONEachRow` path (coordinator.rs:21445).
+        let ch_ndjson = format!(
+            "{}\n",
+            make_span_body("22220000000000000000000000000003", "2222000000000003")
+        );
+        let ch_req = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+            headers: HashMap::new(),
+            body: ch_ndjson.as_bytes().to_vec(),
+        };
+        let ch_resp = route_clickhouse_jsoneachrow_insert(
+            coord_direct.state(),
+            &ch_req,
+            "INSERT INTO spans FORMAT JSONEachRow",
+            &ch_ndjson,
+            &[],
+        );
+        assert_eq!(
+            ch_resp.status,
+            200,
+            "ClickHouse HTTP insert failed: {}",
+            String::from_utf8_lossy(&ch_resp.body)
+        );
+
+        // Wait until all 3 replicas have applied all 3 spans, then assert ZERO cleartext API key
+        // exists on any replica and every span masked the key in `input_messages`.
+        wait_until("all 3 replicas apply all 3 spans", || {
+            dbs.iter().all(|db| {
+                db.export_rebalanced_spans_page_for_key("chk", 0, 100)
+                    .map(|s| s.len() == 3)
+                    .unwrap_or(false)
+            })
+        });
+        for (idx, db) in dbs.iter().enumerate() {
+            let stored = db
+                .export_rebalanced_spans_page_for_key("verify", 0, 100)
+                .unwrap();
+            assert_eq!(stored.len(), 3, "replica {idx} span count");
+            for sp in &stored {
+                let raw = sp.to_internal_json().to_canonical_string();
+                assert!(
+                    !raw.contains(api_key),
+                    "replica {idx} span {} stored API key in clear: {raw}",
+                    sp.span_id.to_hex()
+                );
+                assert!(
+                    raw.contains("[REDACTED_API_KEY]"),
+                    "replica {idx} span {} missing redacted marker: {raw}",
+                    sp.span_id.to_hex()
+                );
+                assert!(
+                    !sp.attributes.contains_key("input"),
+                    "replica {idx} span {} must not carry level-3 raw attributes.input at level 2",
+                    sp.span_id.to_hex()
+                );
+            }
+        }
+
+        coord_direct.stop();
+        coord_policy.stop();
+        for s in srvs {
+            s.stop();
+        }
+        for n in &nodes {
+            n.stop();
+        }
+        drop((nodes, dbs));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

@@ -670,7 +670,9 @@ pub const LEVEL_ANALYZE_TABLE_SCOPED_ROLE: u32 = 3;
 /// `ToolCall::from_json`, deduplicates `parts` tool calls against `tool_calls`, retains raw
 /// `attributes["input"]` for large (>= 2 KiB) chat inputs unless represented losslessly in
 /// `input_messages` (treating `"attributes": {"input": null}` like missing), and treats JSON
-/// escape letters (`\n`, `\r`, `\t`, `\b`, `\f`) as word boundaries in PII redaction. Below
+/// escape sequences (`\n`, `\r`, `\t`, `\b`, `\f`, `\uXXXX`) as word boundaries in PII
+/// redaction (and skips re-redacting already-stored rows imported from level-3+ snapshots or
+/// rebalanced shard transfers). Below
 /// it (levels 1 and 2, matching `v1.13.2`), replicated apply keeps the prior semantics so
 /// mixed-version replicas never diverge.
 pub const LEVEL_OPENAI_CHAT_INPUT: u32 = 3;

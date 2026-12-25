@@ -11258,8 +11258,11 @@ impl ShardRaftGroup {
                             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
                             );
-                            self.db
-                                .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
+                            self.db.import_stored_spans_for_snapshot(
+                                part.spans,
+                                bulk_span_replay,
+                                session.apply_level,
+                            )?;
                         }
                         if !part.scores.is_empty() {
                             self.db.put_scores(part.scores)?;
@@ -11358,8 +11361,11 @@ impl ShardRaftGroup {
                             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
                             );
-                            self.db
-                                .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
+                            self.db.import_stored_spans_for_snapshot(
+                                part.spans,
+                                bulk_span_replay,
+                                session.apply_level,
+                            )?;
                         }
                         if !part.scores.is_empty() {
                             self.db.put_scores(part.scores)?;
@@ -11956,7 +11962,8 @@ impl ShardRaftGroup {
             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
             );
-            self.db.import_stored_spans(to_insert)?;
+            self.db
+                .import_stored_spans_for_snapshot(to_insert, false, snap_apply_level)?;
         }
 
         // Reconcile and checkpoint durable LWW tombstones AFTER `import_stored_spans` completes
@@ -22462,6 +22469,8 @@ struct ShardLeaderEntry {
     /// Monotonic once observed: `true` if any replica of this shard has reported
     /// [`NON_FINITE_FLOAT_FEATURE`] active or `apply_level >= LEVEL_NON_NULLABLE_FLOAT_CHECKS`.
     non_finite_float_activated: bool,
+    /// Monotonic highest `apply_level` observed from this shard's leader status.
+    observed_apply_level: u32,
 }
 
 #[derive(Default)]
@@ -22499,6 +22508,7 @@ impl ShardLeaderTracker {
                 cached_term: 0,
                 replica_supported_ops: HashMap::new(),
                 non_finite_float_activated: false,
+                observed_apply_level: 0,
             });
             entry.replicas = replicas;
             entry.replica_supported_ops.clear();
@@ -22566,6 +22576,25 @@ impl ShardLeaderTracker {
         {
             entry.non_finite_float_activated = true;
         }
+    }
+
+    /// Record the highest `apply_level` observed for `shard_id` (monotonic).
+    pub fn record_observed_apply_level(&self, shard_id: u32, level: u32) {
+        if let Ok(mut g) = self.shards.write()
+            && let Some(entry) = g.get_mut(&shard_id)
+            && level > entry.observed_apply_level
+        {
+            entry.observed_apply_level = level;
+        }
+    }
+
+    /// Highest `apply_level` observed so far for `shard_id` (0 if not yet queried).
+    pub fn observed_apply_level(&self, shard_id: u32) -> u32 {
+        self.shards
+            .read()
+            .ok()
+            .and_then(|g| g.get(&shard_id).map(|e| e.observed_apply_level))
+            .unwrap_or(0)
     }
 
     /// Whether `shard_id` has been observed with [`NON_FINITE_FLOAT_FEATURE`] active or apply
@@ -23023,6 +23052,40 @@ impl ShardLeaderRouter {
     /// Fetch live `ShardGroupStatus` from a specific replica.
     pub fn shard_status(&self, shard_id: u32, raft_addr: &str) -> Result<ShardGroupStatus> {
         self.transport.send_status(raft_addr, shard_id)
+    }
+
+    /// Return `true` when `shard_id` is currently below [`LEVEL_OPENAI_CHAT_INPUT`], so a
+    /// coordinator parses incoming spans using legacy chat-input rules before proposing to it.
+    /// Once the shard has been observed at `LEVEL_OPENAI_CHAT_INPUT` or above, returns `false`
+    /// directly from the monotonic cache without an extra RPC.
+    pub fn shard_uses_legacy_chat_input(&self, shard_id: u32) -> bool {
+        if self.tracker.observed_apply_level(shard_id)
+            >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT
+        {
+            return false;
+        }
+        let level = self
+            .tracker
+            .cached_leader(shard_id)
+            .and_then(|(ep, term)| {
+                self.shard_status(shard_id, &ep.raft_addr)
+                    .ok()
+                    .filter(|st| {
+                        st.role == crate::cluster::raft::RaftRole::Leader
+                            && st.current_term >= term
+                    })
+                    .map(|st| st.apply_level)
+            })
+            .or_else(|| self.discover_leader(shard_id).map(|(_, st)| st.apply_level));
+        match level {
+            Some(lvl) => {
+                self.tracker.record_observed_apply_level(shard_id, lvl);
+                lvl < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT
+            }
+            // If no leader responded, fail safe to legacy chat-input parsing so a shard below
+            // level 3 never receives level-3 raw `attributes["input"]`.
+            None => true,
+        }
     }
 
     /// Route a batch of `Span`s to `shard_id`'s Raft leader, automatically following `NotLeader`
@@ -83174,6 +83237,279 @@ mod routed_replication_tests {
             drop(db);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn level3_pii_snapshot_preserves_exact_row_hashes_on_empty_and_late_followers() -> Result<()> {
+        use crate::cluster::apply_level::{LEVEL_OPENAI_CHAT_INPUT, LEVEL_PER_MODEL_PRICING};
+        use crate::cluster::rebalancer::compute_span_canonical_blake3;
+        use crate::codec::json;
+
+        let dir = temp_dir("level3_pii_snap_exact_hashes");
+        let make_pii_db = |name: &str| {
+            let mut cfg = DbConfig::new(dir.join(name).join("db"));
+            cfg.enable_pii_redaction = true;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let open_group = |name: &str,
+                          node_id: u64,
+                          peer_id: u64,
+                          db: Arc<TrajectDb>,
+                          max_override: Option<u32>| {
+            let mut peers = HashMap::new();
+            peers.insert(peer_id, format!("127.0.0.1:{}", 21880 + peer_id));
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                peers,
+                dir.join(name).join("raft"),
+                db,
+            );
+            cfg.snapshot_threshold = 0;
+            cfg.apply_level_max_override = max_override;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let elect_leader = |group: &ShardRaftGroup| -> u64 {
+            let t = {
+                let mut rt = group.runtime.lock().unwrap();
+                rt.node.start_election().unwrap();
+                let t = rt.node.current_term;
+                assert!(rt
+                    .node
+                    .handle_vote_response(
+                        2,
+                        &RequestVoteResp {
+                            term: t,
+                            vote_granted: true,
+                        },
+                    )
+                    .unwrap());
+                rt.on_became_leader().unwrap();
+                rt.node.commit_index = rt.node.last_log_index();
+                t
+            };
+            group.apply_committed().unwrap();
+            t
+        };
+        let elect_and_commit = |group: &ShardRaftGroup, term: u64, cmd: MultiRaftCmd| -> u64 {
+            let idx = {
+                let mut rt = group.runtime.lock().unwrap();
+                let lvl = rt.active_apply_level;
+                let data = cmd.to_log_bytes(lvl);
+                let idx = rt.node.propose(data).unwrap();
+                rt.node.commit_index = rt.node.commit_index.max(idx);
+                idx
+            };
+            group.apply_committed().unwrap();
+            let st = group.status().unwrap();
+            assert_eq!(st.last_applied, idx);
+            assert!(
+                st.last_apply_error.is_none(),
+                "apply error at term {term}: {:?}",
+                st.last_apply_error
+            );
+            idx
+        };
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let l2_raw_input = format!(r#"{{"note":"line\n{api_key}"}}"#);
+        let l3_raw_input = r#"{"code":"def f():\n@app.route('/x')\n    return 1"}"#.to_string();
+
+        // 1. Start leader at apply_level_max = 2, adopt level 2, and store Row 1 with a key
+        //    after `\n` (which v1.13.2/level-2 PII redaction leaves untouched on the leader).
+        let db_leader = make_pii_db("leader");
+        let leader_l2 = open_group("leader", 1, 2, db_leader.clone(), Some(LEVEL_PER_MODEL_PRICING));
+        let term1 = elect_leader(&leader_l2);
+        elect_and_commit(&leader_l2, term1, MultiRaftCmd::AdoptApplyLevel { level: 2 });
+        assert_eq!(leader_l2.status().unwrap().apply_level, 2);
+
+        let tid_l2 = TraceId::new_random();
+        let mut sp_l2 = Span {
+            trace_id: tid_l2,
+            span_id: SpanId::new_random(),
+            name: "row-stored-at-level-2".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_100_000_000,
+            ..Span::default()
+        };
+        sp_l2
+            .attributes
+            .insert("input".into(), JsonValue::String(l2_raw_input.clone()));
+        elect_and_commit(&leader_l2, term1, MultiRaftCmd::from_spans(term1, &[sp_l2]));
+
+        // Upgrade leader to level 3, adopt level 3, and store Row 2 with `\n@app.route('/x')`.
+        drop(leader_l2);
+        let leader = open_group("leader", 1, 2, db_leader.clone(), None);
+        let term2 = elect_leader(&leader);
+        elect_and_commit(
+            &leader,
+            term2,
+            MultiRaftCmd::AdoptApplyLevel {
+                level: LEVEL_OPENAI_CHAT_INPUT,
+            },
+        );
+        assert_eq!(leader.status().unwrap().apply_level, LEVEL_OPENAI_CHAT_INPUT);
+
+        let tid_l3 = TraceId::new_random();
+        let mut sp_l3 = Span {
+            trace_id: tid_l3,
+            span_id: SpanId::new_random(),
+            name: "row-stored-at-level-3".into(),
+            start_ns: 1_700_000_001_000_000_000,
+            end_ns: 1_700_000_001_100_000_000,
+            ..Span::default()
+        };
+        sp_l3
+            .attributes
+            .insert("input".into(), JsonValue::String(l3_raw_input.clone()));
+        elect_and_commit(&leader, term2, MultiRaftCmd::from_spans(term2, &[sp_l3]));
+
+        // Sanity-check leader stored both rows as expected.
+        let leader_spans = export_all_hydrated_spans(&db_leader)?;
+        assert_eq!(leader_spans.len(), 2);
+        let leader_hashes: BTreeMap<(TraceId, SpanId), [u8; 32]> = leader_spans
+            .iter()
+            .map(|sp| ((sp.trace_id, sp.span_id), compute_span_canonical_blake3(sp)))
+            .collect();
+        let leader_l2_row = leader_spans.iter().find(|s| s.trace_id == tid_l2).unwrap();
+        let leader_l3_row = leader_spans.iter().find(|s| s.trace_id == tid_l3).unwrap();
+        assert_eq!(
+            leader_l2_row.attributes.get("input").and_then(JsonValue::as_str),
+            Some(l2_raw_input.as_str()),
+            "level-2 row stays unmasked on leader"
+        );
+        assert_eq!(
+            leader_l3_row.attributes.get("input").and_then(JsonValue::as_str),
+            Some(l3_raw_input.as_str()),
+            "level-3 row keeps valid JSON with \\n@app.route('/x') on leader"
+        );
+        assert!(json::parse(leader_l3_row.attributes["input"].as_str().unwrap()).is_ok());
+
+        // Compact a level-3 streaming snapshot on the leader.
+        let snap_idx = leader.force_compact_snapshot()?;
+        let (manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("streaming snapshot manifest"),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        let mut raw_chunks = Vec::with_capacity(manifest.chunk_count);
+        for seq in 0..manifest.chunk_count {
+            raw_chunks.push(fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin")))?);
+        }
+
+        // Helper to install streaming chunks onto a follower and assert identical row hashes.
+        let install_stream_and_verify = |label: &str, follower: &ShardRaftGroup, db_f: &Arc<TrajectDb>| -> Result<()> {
+            for (seq, bytes) in raw_chunks.iter().enumerate() {
+                let req = InstallSnapshotReq {
+                    term: term2,
+                    leader_id: 1,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    data: bytes.clone(),
+                };
+                let is_done = seq + 1 == raw_chunks.len();
+                let resp = follower.handle_install_snapshot_chunk(&req, seq, raw_chunks.len(), is_done)?;
+                assert!(resp.success, "{label}: chunk {seq} failed");
+            }
+            assert_eq!(follower.status().unwrap().apply_level, LEVEL_OPENAI_CHAT_INPUT);
+            let f_spans = export_all_hydrated_spans(db_f)?;
+            assert_eq!(f_spans.len(), leader_spans.len(), "{label}: span count mismatch");
+            let f_hashes: BTreeMap<(TraceId, SpanId), [u8; 32]> = f_spans
+                .iter()
+                .map(|sp| ((sp.trace_id, sp.span_id), compute_span_canonical_blake3(sp)))
+                .collect();
+            assert_eq!(f_hashes, leader_hashes, "{label}: follower row hashes differ from leader");
+            let f_l3 = f_spans.iter().find(|s| s.trace_id == tid_l3).unwrap();
+            assert_eq!(
+                f_l3.attributes.get("input").and_then(JsonValue::as_str),
+                Some(l3_raw_input.as_str()),
+                "{label}: \\n@app.route('/x') must not be re-masked into invalid JSON"
+            );
+            assert!(json::parse(f_l3.attributes["input"].as_str().unwrap()).is_ok());
+            Ok(())
+        };
+
+        // 2a. Empty follower (`needs_reconcile = false`, multi_raft.rs:11358).
+        let db_empty = make_pii_db("follower_empty");
+        let follower_empty = open_group("follower_empty", 2, 1, db_empty.clone(), None);
+        install_stream_and_verify("empty_follower", &follower_empty, &db_empty)?;
+
+        // 2b. Late follower (`needs_reconcile = true`, multi_raft.rs:11258): seed a stale local
+        //     trace so snapshot install runs the full reconcile path before importing data chunks.
+        let db_late = make_pii_db("follower_late");
+        let follower_late = open_group("follower_late", 2, 1, db_late.clone(), None);
+        let stale_tid = TraceId::new_random();
+        let stale_sp = Span {
+            trace_id: stale_tid,
+            span_id: SpanId::new_random(),
+            name: "stale-follower-span".into(),
+            start_ns: 1_699_000_000_000_000_000,
+            end_ns: 1_699_000_000_100_000_000,
+            ..Span::default()
+        };
+        db_late.ingest_spans_dedup(vec![stale_sp])?;
+        {
+            let mut rt = follower_late.runtime.lock().unwrap();
+            rt.owned_traces.insert(stale_tid);
+        }
+        install_stream_and_verify("late_follower", &follower_late, &db_late)?;
+
+        // 2c. Single-payload snapshot install (`handle_install_snapshot`, multi_raft.rs:11956).
+        let db_single = make_pii_db("follower_single");
+        let follower_single = open_group("follower_single", 2, 1, db_single.clone(), None);
+        let single_payload = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: snap_idx,
+            fencing_term: term2,
+            fencing_leader_id: 1,
+            spans: leader_spans.clone(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: Vec::new(),
+        };
+        let single_req = InstallSnapshotReq {
+            term: term2,
+            leader_id: 1,
+            last_included_index: snap_idx,
+            last_included_term: snap_term,
+            data: single_payload.to_bytes_at_level(Some(LEVEL_OPENAI_CHAT_INPUT)),
+        };
+        assert!(follower_single.handle_install_snapshot(&single_req)?.success);
+        let single_spans = export_all_hydrated_spans(&db_single)?;
+        let single_hashes: BTreeMap<(TraceId, SpanId), [u8; 32]> = single_spans
+            .iter()
+            .map(|sp| ((sp.trace_id, sp.span_id), compute_span_canonical_blake3(sp)))
+            .collect();
+        assert_eq!(
+            single_hashes, leader_hashes,
+            "single_follower: follower row hashes differ from leader"
+        );
+
+        drop((
+            leader,
+            follower_empty,
+            follower_late,
+            follower_single,
+            db_leader,
+            db_empty,
+            db_late,
+            db_single,
+        ));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

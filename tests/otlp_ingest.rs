@@ -3337,3 +3337,119 @@ fn pii_redact_json_escaped_secrets_in_large_and_small_mixed_inputs() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pii_redact_unicode_escapes_in_large_mixed_input() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pii_unicode_esc_{}_{}",
+        std::process::id(),
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let mut cfg = trajectdb::DbConfig::new(&dir);
+    cfg.enable_pii_redaction = true;
+    let db = TrajectDb::open(cfg).expect("open db");
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn server");
+
+    let api_key = "sk-proj-9876543210abcdefghijklmnop";
+    let card = "4111-1111-1111-1111";
+    let ssn = "123-45-6789";
+    let email = "carol.davis@example.com";
+    let padding = "m".repeat(2300);
+
+    let tid = "44444444444444444444444444444444";
+    let sid = "4444444444444444";
+    // Mixed array > 2 KiB where secrets sit directly behind `\u201c` (curly quote), `\uff1a`
+    // (full-width colon), and `\u001b` (ESC), plus `\uXXXX@example.com` non-emails.
+    let raw_input_str = format!(
+        r#"[{{"role":"user","content":"{padding} \u201c{api_key} \u201c{card} \u201c{ssn} \u201c{email} \uff1a{api_key} \uff1a{card} \uff1a{ssn} \uff1a{email} \u001b{api_key} \u001b{card} \u001b{ssn} \u001b{email} \u201c@example.com \uff1a@example.com \u001b@example.com"}},{{"type":"function_call_output","call_id":"call_u","output":"done"}}]"#
+    );
+    assert!(raw_input_str.len() > 2048);
+
+    let mut span_obj = std::collections::BTreeMap::new();
+    span_obj.insert("trace_id".into(), JsonValue::String(tid.into()));
+    span_obj.insert("span_id".into(), JsonValue::String(sid.into()));
+    span_obj.insert("name".into(), JsonValue::String("pii-unicode-esc".into()));
+    span_obj.insert("input".into(), JsonValue::String(raw_input_str));
+    let req_body = JsonValue::Object(span_obj).to_canonical_string();
+
+    let resp = http_post(&srv.addr, "/api/v1/spans", "application/json", req_body.as_bytes());
+    assert!(
+        resp.starts_with("HTTP/1.1 200 ") || resp.starts_with("HTTP/1.1 201 "),
+        "POST failed: {resp}"
+    );
+
+    let trace_json = get_trace_json(&srv.addr, tid);
+    let sp = &trace_json
+        .get("spans")
+        .and_then(JsonValue::as_array)
+        .expect("spans array")[0];
+
+    let stored_attr_input = sp
+        .get("attributes")
+        .and_then(|a| a.get("input"))
+        .and_then(JsonValue::as_str)
+        .expect("raw attributes.input must be retained for large mixed array");
+
+    for secret in [api_key, card, ssn, email] {
+        assert!(
+            !stored_attr_input.contains(secret),
+            "attributes.input still contained {secret}: {stored_attr_input}"
+        );
+    }
+    assert_eq!(
+        stored_attr_input.matches("[REDACTED_API_KEY]").count(),
+        3,
+        "all 3 unicode-escape-preceded API keys must be masked: {stored_attr_input}"
+    );
+    assert_eq!(
+        stored_attr_input.matches("[REDACTED_CARD]").count(),
+        3,
+        "all 3 unicode-escape-preceded cards must be masked: {stored_attr_input}"
+    );
+    assert_eq!(
+        stored_attr_input.matches("[REDACTED_SSN]").count(),
+        3,
+        "all 3 unicode-escape-preceded SSNs must be masked: {stored_attr_input}"
+    );
+    assert_eq!(
+        stored_attr_input.matches("[REDACTED_EMAIL]").count(),
+        3,
+        "all 3 unicode-escape-preceded emails must be masked: {stored_attr_input}"
+    );
+    let parsed_raw = json::parse(stored_attr_input)
+        .unwrap_or_else(|e| panic!("attributes.input must remain valid JSON ({e}): {stored_attr_input}"));
+    let arr = parsed_raw.as_array().expect("parsed array");
+    let content = arr[0]
+        .get("content")
+        .and_then(JsonValue::as_str)
+        .expect("message content");
+    assert!(
+        content.contains("\u{201c}[REDACTED_API_KEY] \u{201c}[REDACTED_CARD] \u{201c}[REDACTED_SSN] \u{201c}[REDACTED_EMAIL]"),
+        "curly-quote escapes corrupted: {content:?}"
+    );
+    assert!(
+        content.contains("\u{ff1a}[REDACTED_API_KEY] \u{ff1a}[REDACTED_CARD] \u{ff1a}[REDACTED_SSN] \u{ff1a}[REDACTED_EMAIL]"),
+        "full-width-colon escapes corrupted: {content:?}"
+    );
+    assert!(
+        content.contains("\u{001b}[REDACTED_API_KEY] \u{001b}[REDACTED_CARD] \u{001b}[REDACTED_SSN] \u{001b}[REDACTED_EMAIL]"),
+        "ESC escapes corrupted: {content:?}"
+    );
+    assert!(
+        content.contains("\u{201c}@example.com \u{ff1a}@example.com \u{001b}@example.com"),
+        "non-email @ after unicode escapes must stay intact: {content:?}"
+    );
+
+    let full_span = sp.to_canonical_string();
+    for secret in [api_key, card, ssn, email] {
+        assert!(
+            !full_span.contains(secret),
+            "hydrated span still contained {secret}"
+        );
+    }
+
+    srv.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
