@@ -12869,6 +12869,12 @@ pub struct CustomTableSchema {
     /// Persistent per-table random UUID disambiguating remote `.ctseg` keys across
     /// `DROP TABLE` + `CREATE TABLE` recreations (empty on legacy pre-v1.12 metadata).
     pub table_uuid: String,
+    /// For bare `ReplacingMergeTree` tables (no explicit version/delete engine arguments),
+    /// starting `write_seq` at or above which write order decides instead of legacy implicit
+    /// `version` fallback (ignored while `_version` or `_peerdb_version` is declared), and
+    /// implicit delete detection recognizes only a declared `_peerdb_is_deleted` column.
+    /// `None` preserves legacy rules on existing tables and Multi-Raft shards prior to level 3.
+    pub write_order_from_seq: Option<u64>,
 }
 
 impl CustomTableSchema {
@@ -12900,6 +12906,7 @@ impl CustomTableSchema {
             indexes: Vec::new(),
             projections: Vec::new(),
             table_uuid: generate_table_uuid(),
+            write_order_from_seq: None,
         };
         schema.ensure_col_ids();
         schema
@@ -13021,6 +13028,142 @@ impl CustomTableSchema {
             is_admin,
             caller_tenant,
         )
+    }
+
+    /// `true` when the table uses `ReplacingMergeTree` with no explicit version or delete
+    /// column arguments.
+    pub(crate) fn is_bare_replacing_engine(&self) -> bool {
+        matches!(
+            self.engine,
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
+                is_deleted_col: None,
+            }
+        )
+    }
+
+    /// Starting `write_seq` at or above which write order (`write_seq`) decides `ReplacingMergeTree`
+    /// winners on this table. Returns `None` when the engine has explicit arguments, when no mark
+    /// is set in the schema, or while a declared `_version` or `_peerdb_version` column is present.
+    pub(crate) fn write_order_from(&self) -> Option<u64> {
+        if !self.is_bare_replacing_engine() {
+            return None;
+        }
+        let mark = self.write_order_from_seq?;
+        if self
+            .columns
+            .iter()
+            .any(|c| c.name == "_version" || c.name == "_peerdb_version")
+        {
+            return None;
+        }
+        Some(mark)
+    }
+
+    /// Declared `ReplacingMergeTree` version column under the declared-only rule: explicit engine
+    /// argument if given, otherwise a declared `_version` or `_peerdb_version` column (never a
+    /// plain user `version` column or an undeclared JSON key).
+    pub(crate) fn effective_replacing_version_col(&self) -> Option<&str> {
+        let CustomTableEngine::ReplacingMergeTree { version_col, .. } = &self.engine else {
+            return None;
+        };
+        if let Some(vc) = version_col {
+            return Some(vc.as_str());
+        }
+        if self.columns.iter().any(|c| c.name == "_version") {
+            return Some("_version");
+        }
+        if self.columns.iter().any(|c| c.name == "_peerdb_version") {
+            return Some("_peerdb_version");
+        }
+        None
+    }
+
+    /// Declared `ReplacingMergeTree` delete column under the declared-only rule: explicit engine
+    /// argument if given, otherwise a declared `_peerdb_is_deleted` column (never a plain user
+    /// `is_deleted` column or an undeclared JSON key).
+    pub(crate) fn effective_replacing_is_deleted_col(&self) -> Option<&str> {
+        let CustomTableEngine::ReplacingMergeTree { is_deleted_col, .. } = &self.engine else {
+            return None;
+        };
+        if let Some(dc) = is_deleted_col {
+            return Some(dc.as_str());
+        }
+        if self.columns.iter().any(|c| c.name == "_peerdb_is_deleted") {
+            return Some("_peerdb_is_deleted");
+        }
+        None
+    }
+
+    /// Signature of declared implicit version/delete columns on a `ReplacingMergeTree` table, used
+    /// to invalidate cached `clean_deduped` state when `ALTER TABLE` adds, drops, or renames them.
+    fn replacing_implicit_col_signature(&self) -> (bool, bool, bool, bool) {
+        match self.engine {
+            CustomTableEngine::ReplacingMergeTree {
+                ref version_col,
+                ref is_deleted_col,
+            } => (
+                version_col.is_none() && self.columns.iter().any(|c| c.name == "_version"),
+                version_col.is_none() && self.columns.iter().any(|c| c.name == "_peerdb_version"),
+                is_deleted_col.is_none()
+                    && self.columns.iter().any(|c| c.name == "_peerdb_is_deleted"),
+                is_deleted_col.is_none() && self.columns.iter().any(|c| c.name == "is_deleted"),
+            ),
+            _ => (false, false, false, false),
+        }
+    }
+
+    /// Informational warning emitted when opening a bare `ReplacingMergeTree` table that declares
+    /// a plain `version` and/or `is_deleted` column without a recognized implicit system column.
+    pub(crate) fn replacing_implicit_col_open_notice(&self) -> Option<String> {
+        if !self.is_bare_replacing_engine() {
+            return None;
+        }
+        let has_plain_version = self.effective_replacing_version_col().is_none()
+            && self.columns.iter().any(|c| c.name == "version");
+        let has_plain_is_deleted = self.effective_replacing_is_deleted_col().is_none()
+            && self.columns.iter().any(|c| c.name == "is_deleted");
+        let detail = if let Some(mark) = self.write_order_from_seq {
+            format!(
+                concat!(
+                    "write order decides for rows with write_seq >= {} unless explicit ",
+                    "ReplacingMergeTree(...) or declared ",
+                    "_version/_peerdb_version/_peerdb_is_deleted columns are configured"
+                ),
+                mark
+            )
+        } else {
+            concat!(
+                "this unmarked table currently keeps legacy implicit resolution; specify explicit ",
+                "ReplacingMergeTree(version) or ReplacingMergeTree(version, is_deleted) if you ",
+                "rely on these columns"
+            )
+            .to_string()
+        };
+        match (has_plain_version, has_plain_is_deleted) {
+            (true, true) => Some(format!(
+                concat!(
+                    "[trajectdb] WARN: custom table '{}' uses ReplacingMergeTree without explicit ",
+                    "version/is_deleted arguments and declares 'version' and 'is_deleted' columns; {}"
+                ),
+                self.name, detail
+            )),
+            (true, false) => Some(format!(
+                concat!(
+                    "[trajectdb] WARN: custom table '{}' uses ReplacingMergeTree without a version ",
+                    "argument and declares a 'version' column; {}"
+                ),
+                self.name, detail
+            )),
+            (false, true) => Some(format!(
+                concat!(
+                    "[trajectdb] WARN: custom table '{}' uses ReplacingMergeTree without an ",
+                    "is_deleted argument and declares an 'is_deleted' column; {}"
+                ),
+                self.name, detail
+            )),
+            (false, false) => None,
+        }
     }
 
     /// A granted writer can retry CREATE on a shared table without claiming it.
@@ -13446,6 +13589,14 @@ impl CustomTableSchema {
                 JsonValue::String(self.table_uuid.clone()),
             );
         }
+        if let Some(seq) = self.write_order_from_seq {
+            let val = if seq <= i64::MAX as u64 {
+                JsonValue::Int(seq as i64)
+            } else {
+                JsonValue::UInt(seq)
+            };
+            m.insert("write_order_from_seq".into(), val);
+        }
         JsonValue::Object(m)
     }
 
@@ -13578,6 +13729,7 @@ impl CustomTableSchema {
             })
             .unwrap_or("")
             .to_string();
+        let write_order_from_seq = v.get("write_order_from_seq").and_then(|x| x.as_u64());
         let mut schema = Self {
             name,
             columns,
@@ -13600,6 +13752,7 @@ impl CustomTableSchema {
             indexes,
             projections,
             table_uuid,
+            write_order_from_seq,
         };
         schema.ensure_col_ids();
         Ok(schema)
@@ -16312,6 +16465,9 @@ impl CustomTableStore {
                 st.shredded_memtable_col_ids = wal_shredded_cols;
             }
             st.corrupt_segments = corrupt_segments;
+            if let Some(notice) = st.schema.replacing_implicit_col_open_notice() {
+                eprintln!("{notice}");
+            }
             tables.insert(name, st);
         }
 
@@ -18112,6 +18268,22 @@ impl CustomTableStore {
             | CustomTableEngine::ReplacingMergeTree { .. }
             | CustomTableEngine::AggregatingMergeTree => {}
         }
+        // Always overwrite `write_order_from_seq` on CREATE so callers cannot inject a mark via a
+        // cloned schema. Standalone bare `ReplacingMergeTree` tables start at 0; replicated
+        // entries and stores attached to any Multi-Raft shard keep `None`.
+        let shard_attached = self.is_multi_raft_member()
+            || self
+                .shard_apply_levels
+                .read()
+                .is_ok_and(|levels| !levels.is_empty());
+        schema.write_order_from_seq = if schema.is_bare_replacing_engine()
+            && !crate::cluster::apply_level::in_scoped_apply_level()
+            && !shard_attached
+        {
+            Some(0)
+        } else {
+            None
+        };
         schema.ensure_col_ids();
         // Always assign a fresh per-table UUID so DROP TABLE + CREATE TABLE (even when reusing a
         // cloned schema) NEVER collides with previously published remote `.ctseg` segment keys!
@@ -35076,11 +35248,22 @@ impl CustomTableStore {
         // change (so pre-ALTER WAL frames can never conflict with new/encrypted columns on reopen).
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let prev_implicit_sig = state.schema.replacing_implicit_col_signature();
         col.col_id = state.schema.next_col_id;
         state.schema.next_col_id = state.schema.next_col_id.saturating_add(1);
         state.schema.columns.insert(insert_idx, col);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
+        if (state.clean_deduped || state.clean_deduped_level2)
+            && prev_implicit_sig != state.schema.replacing_implicit_col_signature()
+        {
+            state.clean_deduped = false;
+            state.clean_deduped_level2 = false;
+            let table_dir = self.table_dir(&state.schema.name);
+            fs::create_dir_all(&table_dir)?;
+            let manifest = state.manifest_with_raft_step(None);
+            write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
+        }
         self.persist_entry(state, None)?;
         drop(guard);
         drop(_publish_guard);
@@ -35181,6 +35364,7 @@ impl CustomTableStore {
 
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let prev_implicit_sig = state.schema.replacing_implicit_col_signature();
         let removed = state.schema.columns.remove(idx);
         if !state.schema.dropped_col_ids.contains(&removed.col_id) {
             state.schema.dropped_col_ids.push(removed.col_id);
@@ -35202,6 +35386,17 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
+        if (state.clean_deduped || state.clean_deduped_level2)
+            && prev_implicit_sig != state.schema.replacing_implicit_col_signature()
+        {
+            state.clean_deduped = false;
+            state.clean_deduped_level2 = false;
+            let table_dir = self.table_dir(&state.schema.name);
+            fs::create_dir_all(&table_dir)?;
+            let kr = self.key_ring_clone();
+            let manifest = state.manifest_with_raft_step(None);
+            write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
+        }
         self.block_cache.invalidate_table(table);
         self.persist_entry(state, None)?;
         drop(guard);
@@ -35340,6 +35535,7 @@ impl CustomTableStore {
 
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let prev_implicit_sig = state.schema.replacing_implicit_col_signature();
         state.schema.columns[idx].name = new_name.to_string();
         for idx_def in &mut state.schema.indexes {
             if let Some(new_expr) = rewrite_text_index_expr_col(&idx_def.expr, old_name, new_name) {
@@ -35400,6 +35596,17 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
+        if (state.clean_deduped || state.clean_deduped_level2)
+            && prev_implicit_sig != state.schema.replacing_implicit_col_signature()
+        {
+            state.clean_deduped = false;
+            state.clean_deduped_level2 = false;
+            let table_dir = self.table_dir(&state.schema.name);
+            fs::create_dir_all(&table_dir)?;
+            let kr = self.key_ring_clone();
+            let manifest = state.manifest_with_raft_step(None);
+            write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
+        }
         self.persist_entry(state, None)?;
         drop(guard);
         drop(_publish_guard);
@@ -35596,18 +35803,9 @@ impl CustomTableStore {
             .collect();
 
         let updated_count = match &state.schema.engine {
-            CustomTableEngine::ReplacingMergeTree {
-                version_col,
-                is_deleted_col,
-            } => {
+            CustomTableEngine::ReplacingMergeTree { .. } => {
                 let all_rows = read_all_rows_evolved_locked(state, true, kr.as_ref())?;
-                let (live, _) = resolve_replacing_lww(
-                    &all_rows,
-                    &state.schema.order_by,
-                    &state.col_types,
-                    version_col.as_deref(),
-                    is_deleted_col.as_deref(),
-                );
+                let (live, _) = resolve_replacing_lww(&all_rows, &state.schema, &state.col_types);
                 let mut updated_rows = Vec::with_capacity(live.len());
                 let mut updated_count = 0usize;
                 let mut next_seq = state.next_seq;
@@ -35876,17 +36074,8 @@ impl CustomTableStore {
 
         let all_rows = read_all_rows_evolved_locked(state, true, kr.as_ref())?;
         let (surviving, deleted_count) = match &state.schema.engine {
-            CustomTableEngine::ReplacingMergeTree {
-                version_col,
-                is_deleted_col,
-            } => {
-                let (live, _) = resolve_replacing_lww(
-                    &all_rows,
-                    &state.schema.order_by,
-                    &state.col_types,
-                    version_col.as_deref(),
-                    is_deleted_col.as_deref(),
-                );
+            CustomTableEngine::ReplacingMergeTree { .. } => {
+                let (live, _) = resolve_replacing_lww(&all_rows, &state.schema, &state.col_types);
                 let mut doomed_keys: HashSet<String> = HashSet::new();
                 let mut doomed_seqs: HashSet<u64> = HashSet::new();
                 let mut count = 0usize;
@@ -36771,6 +36960,13 @@ impl CustomTableStore {
         let schema = self.describe_table(table)?;
         let has_delete_col = match &schema.engine {
             CustomTableEngine::ReplacingMergeTree { is_deleted_col: Some(_), .. } => true,
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
+                is_deleted_col: None,
+            } if schema.write_order_from_seq == Some(0) => schema
+                .columns
+                .iter()
+                .any(|c| c.name == "_peerdb_is_deleted"),
             CustomTableEngine::ReplacingMergeTree { is_deleted_col: None, .. } => schema
                 .columns
                 .iter()
@@ -37068,13 +37264,10 @@ impl CustomTableStore {
             compacted = surviving;
             ttl_expired = before_ttl.saturating_sub(compacted.len());
             // A TTL rule can expire a kept delete row too, as in ClickHouse.
-            if ttl_expired > 0
-                && delete_rows_kept > 0
-                && let Some(ref del_col) = rmt_delete_col
-            {
+            if ttl_expired > 0 && delete_rows_kept > 0 && rmt_delete_col.is_some() {
                 delete_rows_kept = compacted
                     .iter()
-                    .filter(|r| is_row_deleted(&r.data, del_col.as_deref()))
+                    .filter(|r| is_row_deleted_for_schema(r, &state.schema))
                     .count();
             }
         }
@@ -40719,6 +40912,57 @@ impl CustomTableStore {
     /// directory lock: a read-only opener shares the directory with other processes and must not
     /// write. Errors are logged, not returned: the rows are already durable in the directory, and
     /// a table whose record was not written gets it at its next flush.
+    /// Remove `write_order_from_seq` from every custom table schema in this store and persist the
+    /// catalog updates durably. Used when attaching a store to a Multi-Raft shard so every replica
+    /// evaluates `ReplacingMergeTree` tables identically. Fails closed on any persistence error.
+    pub(crate) fn clear_replacing_write_order_marks(&self) -> Result<usize> {
+        let mut cleared = 0usize;
+        self.tables.flush_all(|name, slot| {
+            let cur = slot.current()?;
+            if cur.schema.write_order_from_seq.is_none() {
+                return Ok(());
+            }
+            drop(cur);
+            let mut edit = slot.edit(name)?;
+            if edit.schema.write_order_from_seq.is_none() {
+                edit.discard();
+                return Ok(());
+            }
+            #[cfg(test)]
+            if let Some(err) = CLEAR_WRITE_ORDER_MARKS_FAIL.with(|slot| slot.borrow_mut().take()) {
+                edit.discard();
+                return Err(err);
+            }
+            if edit.clean_deduped || edit.clean_deduped_level2 {
+                edit.clean_deduped = false;
+                edit.clean_deduped_level2 = false;
+                let table_dir = self.table_dir(&edit.schema.name);
+                if let Err(err) = fs::create_dir_all(&table_dir)
+                    .map_err(DbError::from)
+                    .and_then(|()| {
+                        let kr = self.key_ring_clone();
+                        let manifest = edit.manifest_with_raft_step(None);
+                        write_table_manifest(&table_dir, &edit.schema.name, &manifest, kr.as_ref())
+                    })
+                {
+                    edit.discard();
+                    return Err(err);
+                }
+            }
+            edit.schema.write_order_from_seq = None;
+            if let Err(err) = self.persist_entry(&edit, None) {
+                edit.discard();
+                return Err(err);
+            }
+            cleared += 1;
+            Ok(())
+        })?;
+        if cleared > 0 && self.catalog_log.has_pending() && !self.has_interrupted_rename() {
+            self.fold_catalog(false)?;
+        }
+        Ok(cleared)
+    }
+
     pub fn record_unrecorded_flushes(&self) {
         let mut recorded = false;
         let scan_res = self.tables.flush_all(|name, slot| {
@@ -131064,6 +131308,13 @@ fn materialize_memtable_row_opts(
 
 #[cfg(test)]
 thread_local! {
+    /// Injects a one-shot error on this thread inside [`CustomTableStore::clear_replacing_write_order_marks`].
+    pub(crate) static CLEAR_WRITE_ORDER_MARKS_FAIL: std::cell::RefCell<Option<DbError>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Runs once on this thread when the next [`CustomTableStore::upgrade_to_tde_key_ring`] has
     /// read every table and has not yet called its `enable_master` closure.
     pub(crate) static TDE_UPGRADE_TABLES_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -131361,15 +131612,11 @@ impl PartialOrd for VersionKey {
     }
 }
 
-fn is_row_deleted(row: &CustomRow, is_deleted_col: Option<&str>) -> bool {
-    let val = if let Some(col) = is_deleted_col {
-        row.get(col)
-    } else {
-        row.get("is_deleted").or_else(|| row.get("_peerdb_is_deleted"))
-    };
+fn is_truthy_delete_value(val: Option<&JsonValue>) -> bool {
     match val {
         Some(JsonValue::Bool(b)) => *b,
         Some(JsonValue::Int(i)) => *i != 0,
+        Some(JsonValue::UInt(u)) => *u != 0,
         Some(JsonValue::Float(f)) => *f != 0.0 && f.is_finite(),
         Some(JsonValue::String(s)) => {
             let t = s.trim();
@@ -131379,15 +131626,79 @@ fn is_row_deleted(row: &CustomRow, is_deleted_col: Option<&str>) -> bool {
     }
 }
 
-fn row_version(row: &CustomRow, version_col: Option<&str>) -> VersionKey {
-    let val = if let Some(col) = version_col {
-        row.get(col)
-    } else {
-        row.get("_version")
-            .or_else(|| row.get("_peerdb_version"))
-            .or_else(|| row.get("version"))
+fn is_row_deleted_for_schema(row: &StoredRow, schema: &CustomTableSchema) -> bool {
+    let CustomTableEngine::ReplacingMergeTree { is_deleted_col, .. } = &schema.engine else {
+        return false;
     };
-    VersionKey::from_value(val)
+    if let Some(col) = is_deleted_col {
+        return is_truthy_delete_value(row.data.get(col));
+    }
+    if schema.is_bare_replacing_engine()
+        && schema
+            .write_order_from_seq
+            .is_some_and(|mark| row.write_seq >= mark)
+    {
+        return schema
+            .effective_replacing_is_deleted_col()
+            .is_some_and(|col| is_truthy_delete_value(row.data.get(col)));
+    }
+    is_truthy_delete_value(
+        row.data
+            .get("is_deleted")
+            .or_else(|| row.data.get("_peerdb_is_deleted")),
+    )
+}
+
+fn row_version_for_schema(row: &StoredRow, schema: &CustomTableSchema) -> VersionKey {
+    let CustomTableEngine::ReplacingMergeTree { version_col, .. } = &schema.engine else {
+        return VersionKey::Missing;
+    };
+    if let Some(col) = version_col {
+        return VersionKey::from_value(row.data.get(col));
+    }
+    if schema.is_bare_replacing_engine()
+        && schema
+            .write_order_from_seq
+            .is_some_and(|mark| row.write_seq >= mark)
+    {
+        return match schema.effective_replacing_version_col() {
+            Some(col) => VersionKey::from_value(row.data.get(col)),
+            None => VersionKey::Missing,
+        };
+    }
+    VersionKey::from_value(
+        row.data
+            .get("_version")
+            .or_else(|| row.data.get("_peerdb_version"))
+            .or_else(|| row.data.get("version")),
+    )
+}
+
+/// Shared row-winner comparison for both `ReplacingMergeTree` merge loops.
+///
+/// When `write_order_mark` is `Some(mark)` (a marked bare table without a declared `_version` or
+/// `_peerdb_version` column) and either row has `write_seq >= mark`, write order decides BEFORE
+/// the delete flag so a live row written after a delete is visible. When both rows are below the
+/// mark or `write_order_mark` is `None`, legacy `(version, delete, write_seq)` ordering applies.
+#[inline]
+fn compare_replacing_rows(
+    cand_ver: &VersionKey,
+    cand_del: bool,
+    cand_seq: u64,
+    cur_ver: &VersionKey,
+    cur_del: bool,
+    cur_seq: u64,
+    write_order_mark: Option<u64>,
+) -> Ordering {
+    if let Some(mark) = write_order_mark
+        && (cand_seq >= mark || cur_seq >= mark)
+    {
+        return cand_seq.cmp(&cur_seq).then_with(|| cand_del.cmp(&cur_del));
+    }
+    cand_ver
+        .cmp(cur_ver)
+        .then_with(|| cand_del.cmp(&cur_del))
+        .then_with(|| cand_seq.cmp(&cur_seq))
 }
 
 fn write_order_by_key_part(v: &JsonValue, out: &mut String) {
@@ -131464,13 +131775,10 @@ fn order_by_key_canonical(
 /// Returns `(surviving_rows_sorted_by_key, tombstone_groups_filtered)`.
 fn resolve_replacing_lww(
     rows: &[StoredRow],
-    order_by: &[String],
+    schema: &CustomTableSchema,
     col_types: &HashMap<String, CustomColType>,
-    version_col: Option<&str>,
-    is_deleted_col: Option<&str>,
 ) -> (Vec<StoredRow>, usize) {
-    let (live, dropped, _) =
-        resolve_replacing_lww_with(rows, order_by, col_types, version_col, is_deleted_col, false);
+    let (live, dropped, _) = resolve_replacing_lww_with(rows, schema, col_types, false);
     (live, dropped)
 }
 
@@ -131482,30 +131790,18 @@ fn resolve_replacing_lww(
 /// Returns `(rows_sorted_by_key, delete_keys_dropped, delete_rows_kept)`.
 fn resolve_replacing_lww_with(
     rows: &[StoredRow],
-    order_by: &[String],
+    schema: &CustomTableSchema,
     col_types: &HashMap<String, CustomColType>,
-    version_col: Option<&str>,
-    is_deleted_col: Option<&str>,
     keep_delete_rows: bool,
 ) -> (Vec<StoredRow>, usize, usize) {
-    resolve_replacing_lww_with_cancellable(
-        rows,
-        order_by,
-        col_types,
-        version_col,
-        is_deleted_col,
-        keep_delete_rows,
-        None,
-    )
-    .expect("infallible without shutdown_cancel")
+    resolve_replacing_lww_with_cancellable(rows, schema, col_types, keep_delete_rows, None)
+        .expect("infallible without shutdown_cancel")
 }
 
 fn resolve_replacing_lww_with_cancellable(
     rows: &[StoredRow],
-    order_by: &[String],
+    schema: &CustomTableSchema,
     col_types: &HashMap<String, CustomColType>,
-    version_col: Option<&str>,
-    is_deleted_col: Option<&str>,
     keep_delete_rows: bool,
     shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(Vec<StoredRow>, usize, usize)> {
@@ -131520,6 +131816,8 @@ fn resolve_replacing_lww_with_cancellable(
         }
         Ok(())
     };
+    let order_by = &schema.order_by;
+    let write_order_mark = schema.write_order_from();
     let mut winners: BTreeMap<String, (VersionKey, bool, u64, &StoredRow)> = BTreeMap::new();
     for (idx, r) in rows.iter().enumerate() {
         if (idx & 1023) == 0 {
@@ -131530,16 +131828,21 @@ fn resolve_replacing_lww_with_cancellable(
         } else {
             order_by_key_canonical(&r.data, order_by, col_types)
         };
-        let ver = row_version(&r.data, version_col);
-        let del = is_row_deleted(&r.data, is_deleted_col);
+        let ver = row_version_for_schema(r, schema);
+        let del = is_row_deleted_for_schema(r, schema);
         let seq = r.write_seq;
         match winners.get(&key) {
             Some((cur_ver, cur_del, cur_seq, _)) => {
-                let cmp = ver
-                    .cmp(cur_ver)
-                    .then_with(|| del.cmp(cur_del))
-                    .then_with(|| seq.cmp(cur_seq));
-                if cmp == Ordering::Greater {
+                if compare_replacing_rows(
+                    &ver,
+                    del,
+                    seq,
+                    cur_ver,
+                    *cur_del,
+                    *cur_seq,
+                    write_order_mark,
+                ) == Ordering::Greater
+                {
                     winners.insert(key, (ver, del, seq, r));
                 }
             }
@@ -131595,15 +131898,10 @@ fn resolve_engine_final_for_compaction_cancellable(
     };
     check_shutdown()?;
     match &schema.engine {
-        CustomTableEngine::ReplacingMergeTree {
-            version_col,
-            is_deleted_col,
-        } => resolve_replacing_lww_with_cancellable(
+        CustomTableEngine::ReplacingMergeTree { .. } => resolve_replacing_lww_with_cancellable(
             rows,
-            &schema.order_by,
+            schema,
             col_types,
-            version_col.as_deref(),
-            is_deleted_col.as_deref(),
             keep_delete_rows,
             shutdown_cancel,
         ),
@@ -131823,16 +132121,9 @@ fn resolve_engine_final(
     col_types: &HashMap<String, CustomColType>,
 ) -> (Vec<StoredRow>, usize) {
     match &schema.engine {
-        CustomTableEngine::ReplacingMergeTree {
-            version_col,
-            is_deleted_col,
-        } => resolve_replacing_lww(
-            rows,
-            &schema.order_by,
-            col_types,
-            version_col.as_deref(),
-            is_deleted_col.as_deref(),
-        ),
+        CustomTableEngine::ReplacingMergeTree { .. } => {
+            resolve_replacing_lww(rows, schema, col_types)
+        }
         CustomTableEngine::SummingMergeTree { cols } => {
             resolve_summing(rows, schema, col_types, cols)
         }
@@ -131857,16 +132148,9 @@ fn resolve_engine_final_checked(
     col_types: &HashMap<String, CustomColType>,
 ) -> Result<(Vec<StoredRow>, usize)> {
     match &schema.engine {
-        CustomTableEngine::ReplacingMergeTree {
-            version_col,
-            is_deleted_col,
-        } => resolve_replacing_lww_checked(
-            rows,
-            &schema.order_by,
-            col_types,
-            version_col.as_deref(),
-            is_deleted_col.as_deref(),
-        ),
+        CustomTableEngine::ReplacingMergeTree { .. } => {
+            resolve_replacing_lww_checked(rows, schema, col_types)
+        }
         CustomTableEngine::SummingMergeTree { cols } => {
             resolve_summing_checked(rows, schema, col_types, cols)
         }
@@ -131892,12 +132176,12 @@ fn resolve_engine_final_checked(
 
 fn resolve_replacing_lww_checked(
     rows: &[StoredRow],
-    order_by: &[String],
+    schema: &CustomTableSchema,
     col_types: &HashMap<String, CustomColType>,
-    version_col: Option<&str>,
-    is_deleted_col: Option<&str>,
 ) -> Result<(Vec<StoredRow>, usize)> {
     let mut mem = CtMemGuard::current();
+    let order_by = &schema.order_by;
+    let write_order_mark = schema.write_order_from();
     let mut winners: BTreeMap<String, (VersionKey, bool, u64, &StoredRow)> = BTreeMap::new();
     let mut batch_bytes = 0usize;
     for (idx, r) in rows.iter().enumerate() {
@@ -131910,16 +132194,21 @@ fn resolve_replacing_lww_checked(
         } else {
             order_by_key_canonical(&r.data, order_by, col_types)
         };
-        let ver = row_version(&r.data, version_col);
-        let del = is_row_deleted(&r.data, is_deleted_col);
+        let ver = row_version_for_schema(r, schema);
+        let del = is_row_deleted_for_schema(r, schema);
         let seq = r.write_seq;
         match winners.get(&key) {
             Some((cur_ver, cur_del, cur_seq, _)) => {
-                let cmp = ver
-                    .cmp(cur_ver)
-                    .then_with(|| del.cmp(cur_del))
-                    .then_with(|| seq.cmp(cur_seq));
-                if cmp == Ordering::Greater {
+                if compare_replacing_rows(
+                    &ver,
+                    del,
+                    seq,
+                    cur_ver,
+                    *cur_del,
+                    *cur_seq,
+                    write_order_mark,
+                ) == Ordering::Greater
+                {
                     winners.insert(key, (ver, del, seq, r));
                 }
             }
@@ -158141,6 +158430,349 @@ mod ctseg_cts1_stats_and_bloom_tests {
             "TDE .ctb Bloom must prune non-matching segments"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_write_order_from_rules_and_json_roundtrip() {
+        let bare_cols = vec![
+            CustomColDef::new("id", CustomColType::Int64),
+            CustomColDef::new("version", CustomColType::String),
+            CustomColDef::new("is_deleted", CustomColType::UInt8),
+        ];
+        let mut s = CustomTableSchema::new(
+            "t_bare",
+            bare_cols.clone(),
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        assert_eq!(s.write_order_from_seq, None);
+        assert_eq!(s.write_order_from(), None);
+        let j_none = s.to_json();
+        assert!(
+            j_none.get("write_order_from_seq").is_none(),
+            "None mark must be omitted from catalog JSON"
+        );
+        let round_none = CustomTableSchema::from_json(&j_none).unwrap();
+        assert_eq!(round_none.write_order_from_seq, None);
+
+        s.write_order_from_seq = Some(0);
+        assert_eq!(s.write_order_from(), Some(0));
+        let j_some = s.to_json();
+        assert_eq!(j_some.get("write_order_from_seq"), Some(&JsonValue::Int(0)));
+        let round_some = CustomTableSchema::from_json(&j_some).unwrap();
+        assert_eq!(round_some.write_order_from_seq, Some(0));
+
+        // Explicit engine args always disable write_order_from().
+        let mut explicit = CustomTableSchema::new(
+            "t_exp",
+            bare_cols.clone(),
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: Some("version".into()),
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        explicit.write_order_from_seq = Some(0);
+        assert_eq!(explicit.write_order_from(), None);
+
+        // Declared `_version` or `_peerdb_version` disables write_order_from().
+        for ver_col in ["_version", "_peerdb_version"] {
+            let mut cols = bare_cols.clone();
+            cols.push(CustomColDef::new(ver_col, CustomColType::UInt64));
+            let mut s_ver = CustomTableSchema::new(
+                "t_ver",
+                cols,
+                CustomTableEngine::ReplacingMergeTree {
+                    version_col: None,
+                    is_deleted_col: None,
+                },
+                vec!["id".into()],
+            );
+            s_ver.write_order_from_seq = Some(0);
+            assert_eq!(s_ver.write_order_from(), None, "declared {ver_col}");
+        }
+
+        // Declared `_peerdb_is_deleted` alone (no version col) still uses write_order_from().
+        let mut del_cols = bare_cols.clone();
+        del_cols.push(CustomColDef::new(
+            "_peerdb_is_deleted",
+            CustomColType::UInt8,
+        ));
+        let mut s_del = CustomTableSchema::new(
+            "t_del",
+            del_cols,
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        s_del.write_order_from_seq = Some(7);
+        assert_eq!(s_del.write_order_from(), Some(7));
+        assert_eq!(
+            s_del.effective_replacing_is_deleted_col(),
+            Some("_peerdb_is_deleted")
+        );
+
+        // Open notice must not contain double spaces for either marked or unmarked tables.
+        let mut marked = CustomTableSchema::new(
+            "t_notice_marked",
+            bare_cols.clone(),
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        marked.write_order_from_seq = Some(0);
+        let msg_marked = marked.replacing_implicit_col_open_notice().unwrap();
+        assert!(
+            !msg_marked.contains("  "),
+            "extra spaces in notice: {msg_marked}"
+        );
+        assert!(msg_marked.contains("write order"), "{msg_marked}");
+
+        let unmarked = CustomTableSchema::new(
+            "t_notice_legacy",
+            bare_cols,
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: None,
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        let msg_unmarked = unmarked.replacing_implicit_col_open_notice().unwrap();
+        assert!(
+            !msg_unmarked.contains("  "),
+            "extra spaces in notice: {msg_unmarked}"
+        );
+        assert!(msg_unmarked.contains("legacy"), "{msg_unmarked}");
+    }
+
+    #[test]
+    fn replacing_create_table_always_overwrites_write_order_mark() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ut_rmt_mark_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CustomTableStore::open(&dir).unwrap();
+
+        let make_bare = |name: &str, preset: Option<u64>| {
+            let mut s = CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("version", CustomColType::Int64),
+                ],
+                CustomTableEngine::ReplacingMergeTree {
+                    version_col: None,
+                    is_deleted_col: None,
+                },
+                vec!["id".into()],
+            );
+            s.write_order_from_seq = preset;
+            s
+        };
+
+        // 1. Standalone bare create overwrites caller-supplied preset to Some(0).
+        store
+            .create_table(make_bare("t_standalone", Some(99)), false)
+            .unwrap();
+        assert_eq!(
+            store
+                .describe_table("t_standalone")
+                .unwrap()
+                .write_order_from_seq,
+            Some(0)
+        );
+
+        // 2. Explicit ReplacingMergeTree(version) overwrites preset to None.
+        let mut exp = CustomTableSchema::new(
+            "t_explicit",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("version", CustomColType::Int64),
+            ],
+            CustomTableEngine::ReplacingMergeTree {
+                version_col: Some("version".into()),
+                is_deleted_col: None,
+            },
+            vec!["id".into()],
+        );
+        exp.write_order_from_seq = Some(0);
+        store.create_table(exp, false).unwrap();
+        assert_eq!(
+            store
+                .describe_table("t_explicit")
+                .unwrap()
+                .write_order_from_seq,
+            None
+        );
+
+        // 3. Inside ApplyLevelScope, bare create overwrites preset to None.
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            store
+                .create_table(make_bare("t_scoped", Some(0)), false)
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .describe_table("t_scoped")
+                .unwrap()
+                .write_order_from_seq,
+            None
+        );
+
+        // 4. Once marked as a Multi-Raft member, bare create leaves mark None.
+        store.set_multi_raft_member(true);
+        store
+            .create_table(make_bare("t_multiraft", Some(0)), false)
+            .unwrap();
+        assert_eq!(
+            store
+                .describe_table("t_multiraft")
+                .unwrap()
+                .write_order_from_seq,
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_mixed_mark_boundary_preserves_below_mark_and_orders_above_mark() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ut_rmt_boundary_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Start with an unmarked (legacy) bare table so rows 1..=4 are written below the mark.
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+                store
+                    .create_table(
+                        CustomTableSchema::new(
+                            "mixed",
+                            vec![
+                                CustomColDef::new("id", CustomColType::Int64),
+                                CustomColDef::new("version", CustomColType::Int64),
+                                CustomColDef::new("is_deleted", CustomColType::UInt8),
+                                CustomColDef::new("val", CustomColType::String),
+                            ],
+                            CustomTableEngine::ReplacingMergeTree {
+                                version_col: None,
+                                is_deleted_col: None,
+                            },
+                            vec!["id".into()],
+                        ),
+                        false,
+                    )
+                    .unwrap();
+            }
+            let row = |id: i64, ver: i64, del: i64, val: &str| {
+                let mut m = BTreeMap::new();
+                m.insert("id".into(), JsonValue::Int(id));
+                m.insert("version".into(), JsonValue::Int(ver));
+                m.insert("is_deleted".into(), JsonValue::Int(del));
+                m.insert("val".into(), JsonValue::String(val.into()));
+                m
+            };
+            // Key 1 (both below mark): legacy rule keeps version 5 over later version 3.
+            // Key 2 (both below mark): legacy rule hides is_deleted = 1.
+            // Key 3 (one below mark, one will be inserted at/above mark): below mark has version 999.
+            store
+                .insert_rows(
+                    "mixed",
+                    vec![
+                        row(1, 5, 0, "k1-v5"),
+                        row(1, 3, 0, "k1-v3"),
+                        row(2, 10, 1, "k2-legacy-del"),
+                        row(3, 999, 0, "k3-old-v999"),
+                    ],
+                )
+                .unwrap();
+
+            // Set mark to current next_seq (5) in catalog.json, simulating a future mark at open.
+            let next_seq = {
+                let guard = store.tables.read().unwrap();
+                guard.get("mixed").unwrap().next_seq
+            };
+            assert!(next_seq >= 5);
+            let cat_path = store.root_dir.join("catalog.json");
+            let mut cat: JsonValue =
+                crate::codec::json::parse(&std::fs::read_to_string(&cat_path).unwrap()).unwrap();
+            if let JsonValue::Object(ref mut root) = cat
+                && let Some(JsonValue::Array(tables)) = root.get_mut("tables")
+            {
+                for t in tables.iter_mut() {
+                    if let JsonValue::Object(obj) = t
+                        && obj.get("name").and_then(|v| v.as_str()) == Some("mixed")
+                    {
+                        obj.insert(
+                            "write_order_from_seq".into(),
+                            JsonValue::Int(next_seq as i64),
+                        );
+                    }
+                }
+            }
+            std::fs::write(&cat_path, cat.to_string()).unwrap();
+        }
+
+        // Reopen with the mark in place, then insert a new row for key 3 at write_seq >= mark
+        // with lower plain `version = 1` and plain `is_deleted = 1`.
+        let store = CustomTableStore::open(&dir).unwrap();
+        let mut r3_new = BTreeMap::new();
+        r3_new.insert("id".into(), JsonValue::Int(3));
+        r3_new.insert("version".into(), JsonValue::Int(1));
+        r3_new.insert("is_deleted".into(), JsonValue::Int(1));
+        r3_new.insert("val".into(), JsonValue::String("k3-new-write-order".into()));
+        store.insert_rows("mixed", vec![r3_new]).unwrap();
+
+        let check_rows = |rows: &[CustomRow], label: &str| {
+            let mut got: Vec<(i64, String)> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.get("id").and_then(|v| v.as_i64()).unwrap(),
+                        r.get("val").and_then(|v| v.as_str()).unwrap().to_string(),
+                    )
+                })
+                .collect();
+            got.sort();
+            assert_eq!(
+                got,
+                vec![
+                    (1, "k1-v5".to_string()),
+                    (3, "k3-new-write-order".to_string()),
+                ],
+                "{label}"
+            );
+        };
+
+        let before_opt = store.scan_rows("mixed", true).unwrap();
+        check_rows(&before_opt, "scan_rows(final=true) before optimize");
+
+        store.compact_table("mixed").unwrap();
+        let after_opt = store.scan_rows("mixed", true).unwrap();
+        check_rows(&after_opt, "scan_rows(final=true) after optimize");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

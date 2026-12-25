@@ -18,6 +18,8 @@ mod crash_recovery;
 mod custom_table_delete_rows_and_cleanup;
 #[path = "custom_table_post_manifest_wal_reset.rs"]
 mod custom_table_post_manifest_wal_reset;
+#[path = "custom_table_replacing_implicit_version.rs"]
+mod custom_table_replacing_implicit_version;
 #[path = "custom_table_recovery_fail_closed.rs"]
 mod custom_table_recovery_fail_closed;
 #[path = "fulltext_tombstone_compaction.rs"]

@@ -16323,6 +16323,22 @@ fn execute_statement_inner_body(
         Statement::ShowCreate { kind, name, .. } => {
             let caller = resolve_caller_identity(db, active_role)?;
             let ddl = build_show_create_ddl(db, kind, &name, &caller)?;
+            let extra_json = if matches!(kind, ShowCreateKind::Table)
+                && let Some(actual) = resolve_custom_table_name(db, &name)
+                && let Ok(schema) = db.custom_tables().describe_table(&actual)
+                && let Some(mark) = schema.write_order_from_seq
+            {
+                let mut detail = BTreeMap::new();
+                let val = if mark <= i64::MAX as u64 {
+                    JsonValue::Int(mark as i64)
+                } else {
+                    JsonValue::UInt(mark)
+                };
+                detail.insert("replacing_write_order_from_seq".into(), val);
+                Some(JsonValue::Object(detail))
+            } else {
+                None
+            };
             Ok(QueryResult {
                 columns: vec!["statement".into()],
                 rows: vec![vec![JsonValue::String(ddl)]],
@@ -16330,7 +16346,7 @@ fn execute_statement_inner_body(
                 segments_scanned: 0,
                 segments_pruned: 0,
                 text_output: None,
-                extra_json: None,
+                extra_json,
             })
         }
         Statement::CreateDatabase {

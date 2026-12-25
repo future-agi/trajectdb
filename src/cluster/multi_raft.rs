@@ -8472,6 +8472,9 @@ impl ShardRaftGroup {
         cfg.db
             .custom_tables()
             .set_shard_apply_level(cfg.shard_id, active_apply_level);
+        if !effective_shared_db {
+            cfg.db.custom_tables().clear_replacing_write_order_marks()?;
+        }
 
         let fencing_guard = Arc::new(FencingGuard::open(Some(
             persist_dir.join("fencing_guard.json"),
@@ -83190,6 +83193,116 @@ mod routed_replication_tests {
                     Some("done")
                 );
             }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shard_open_removes_marks() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_shard_open_removes_marks_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_dir = root.join("db");
+        let raft_dir = root.join("raft");
+        let _ = fs::create_dir_all(&db_dir);
+        let _ = fs::create_dir_all(&raft_dir);
+
+        // 1. Create a standalone bare ReplacingMergeTree table with plain `version` + `is_deleted`,
+        //    insert a row with `is_deleted = 1` (visible under the new write-order mark), and
+        //    compact it so `clean_deduped` is persisted as true.
+        {
+            let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+            db.query(
+                "CREATE TABLE agents (id Int64, version Int64, is_deleted UInt8, name String) \
+                 ENGINE = ReplacingMergeTree ORDER BY id",
+            )
+            .unwrap();
+            assert_eq!(
+                db.custom_tables()
+                    .describe_table("agents")
+                    .unwrap()
+                    .write_order_from_seq,
+                Some(0)
+            );
+            db.query("INSERT INTO agents VALUES (1, 5, 1, 'flagged')")
+                .unwrap();
+            db.query("OPTIMIZE TABLE agents FINAL").unwrap();
+            assert_eq!(
+                db.query("SELECT id, name FROM agents").unwrap().rows,
+                vec![vec![
+                    crate::codec::json::JsonValue::Int(1),
+                    crate::codec::json::JsonValue::String("flagged".into()),
+                ]]
+            );
+        }
+
+        // 2. Inject a one-shot save error: ShardRaftGroup::open must fail closed and leave the
+        //    mark intact on disk.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            crate::storage::custom_tables::CLEAR_WRITE_ORDER_MARKS_FAIL.with(|slot| {
+                *slot.borrow_mut() = Some(DbError::Io(std::io::Error::other(
+                    "injected mark-clear save error",
+                )));
+            });
+            let cfg =
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &raft_dir, db.clone());
+            let err = ShardRaftGroup::open(cfg)
+                .err()
+                .expect("open must fail closed on save error");
+            assert!(
+                err.to_string().contains("injected mark-clear save error"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                db.custom_tables()
+                    .describe_table("agents")
+                    .unwrap()
+                    .write_order_from_seq,
+                Some(0),
+                "failed mark clear must not drop in-memory mark"
+            );
+        }
+
+        // 3. Successful ShardRaftGroup::open clears the mark, persists the cleared catalog, and
+        //    invalidates `clean_deduped` so legacy `is_deleted = 1` hides the row immediately.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let cfg =
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), &raft_dir, db.clone());
+            let _group = ShardRaftGroup::open(cfg).unwrap();
+            assert_eq!(
+                db.custom_tables()
+                    .describe_table("agents")
+                    .unwrap()
+                    .write_order_from_seq,
+                None,
+                "ShardRaftGroup::open must remove write_order_from_seq marks"
+            );
+            assert!(
+                db.query("SELECT id FROM agents").unwrap().rows.is_empty(),
+                "clearing mark must invalidate clean_deduped so legacy is_deleted = 1 hides the row"
+            );
+        }
+
+        // 4. Reopen standalone from disk and verify the cleared mark was durably saved.
+        {
+            let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+            assert_eq!(
+                db.custom_tables()
+                    .describe_table("agents")
+                    .unwrap()
+                    .write_order_from_seq,
+                None,
+                "removed mark must stay cleared after restart"
+            );
+            assert!(db.query("SELECT id FROM agents").unwrap().rows.is_empty());
         }
 
         let _ = fs::remove_dir_all(&root);

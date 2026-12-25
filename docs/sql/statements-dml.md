@@ -334,8 +334,8 @@ TrajectDB natively implements ClickHouse `ReplacingMergeTree` and CDC (PeerDB / 
 
 | Column / Attribute | Type | Meaning |
 | :--- | :--- | :--- |
-| `_version` / `_peerdb_version` | `UInt64` / `Int64` | Monotonic version stamp. When two rows share the same key (`(trace_id, span_id)` on `spans`, or `ORDER BY` key on custom tables), the higher version wins; ties break deterministically by write sequence (`write_seq`). |
-| `is_deleted` / `_peerdb_is_deleted` | `UInt8` / `Bool` | Tombstone flag (`1` / `true` hides the winning row on read and retracts reversible contributions from incremental span MVs). |
+| `_version` / `_peerdb_version` | `UInt64` / `Int64` | Monotonic version stamp. When two rows share the same key (`(trace_id, span_id)` on `spans`, or `ORDER BY` key on custom tables with a declared `_version`/`_peerdb_version` or explicit `ReplacingMergeTree(ver)` argument), the higher version wins; ties break deterministically by write sequence (`write_seq`). |
+| `is_deleted` / `_peerdb_is_deleted` | `UInt8` / `Bool` | Tombstone flag (`1` / `true` hides the winning row on read and retracts reversible contributions from incremental span MVs). On newly created standalone bare `ReplacingMergeTree()` custom tables, declare `_peerdb_is_deleted` or pass `ReplacingMergeTree(ver, is_deleted)` explicitly; plain `is_deleted` is treated as user data. |
 
 <!-- test -->
 ```sql

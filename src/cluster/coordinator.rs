@@ -21036,24 +21036,39 @@ fn resolve_coordinator_arrow_type_hints(
     )
 }
 
-fn is_cdc_delete_tombstone(row: &JsonValue, explicit_delete_col: Option<&str>) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReplacingDeleteRouting {
+    /// Table does not use `ReplacingMergeTree` delete tombstones (non-`ReplacingMergeTree` table,
+    /// or marked bare `ReplacingMergeTree` without a declared `_peerdb_is_deleted` column).
+    None,
+    /// Only this named column acts as the delete tombstone flag.
+    Column(String),
+    /// Unmarked bare `ReplacingMergeTree` (or single-arg `ReplacingMergeTree(ver)`): legacy
+    /// `_peerdb_is_deleted` / `is_deleted` fallback matching the shard.
+    LegacyImplicit,
+}
+
+fn is_cdc_delete_tombstone(row: &JsonValue, routing: &ReplacingDeleteRouting) -> bool {
     let is_tombstone_val = |v: &JsonValue| v.as_i64() == Some(1) || v.as_bool() == Some(true);
-    if let Some(col) = explicit_delete_col {
-        return row.get(col).is_some_and(is_tombstone_val);
-    }
-    for col in ["_peerdb_is_deleted", "is_deleted"] {
-        if let Some(v) = row.get(col)
-            && is_tombstone_val(v)
-        {
-            return true;
+    match routing {
+        ReplacingDeleteRouting::None => false,
+        ReplacingDeleteRouting::Column(col) => row.get(col.as_str()).is_some_and(is_tombstone_val),
+        ReplacingDeleteRouting::LegacyImplicit => {
+            for col in ["_peerdb_is_deleted", "is_deleted"] {
+                if let Some(v) = row.get(col)
+                    && is_tombstone_val(v)
+                {
+                    return true;
+                }
+            }
+            false
         }
     }
-    false
 }
 
 /// Returns `true` when a `POST /api/v1/query` error response indicates a genuine missing table
 /// (`404`, ClickHouse `Code: 60.`, or `400` carrying `DbError::NotFound`'s `"not found"` error),
-/// so `custom_table_replacing_delete_col` can let the downstream shard `INSERT` emit its normal
+/// so `custom_table_replacing_delete_routing` can let the downstream shard `INSERT` emit its normal
 /// table-not-found error instead of masking it.
 fn is_show_create_table_not_found(status: u16, resp_bytes: &[u8]) -> bool {
     if status == 404 {
@@ -21223,10 +21238,11 @@ fn normalize_show_create_ddl_identifiers(ddl: &str) -> String {
     out
 }
 
-fn parse_replacing_delete_col_from_show_create_ddl(
+fn parse_replacing_delete_routing_from_show_create(
     ddl: &str,
+    detail: Option<&JsonValue>,
     quoted_target: &str,
-) -> std::result::Result<Option<String>, (u16, String)> {
+) -> std::result::Result<ReplacingDeleteRouting, (u16, String)> {
     let parsed = match crate::query::parser::parse_query_with_dialect(
         ddl,
         crate::query::lexer::SqlDialect::ClickHouse,
@@ -21247,19 +21263,40 @@ fn parse_replacing_delete_col_from_show_create_ddl(
     };
     match parsed {
         Ok(crate::query::ast::Statement::CreateCustomTable {
+            columns,
             engine:
                 crate::query::ast::ClickHouseTableEngineSpec::ReplacingMergeTree {
+                    version_col,
                     is_deleted_col,
-                    ..
                 },
             ..
-        }) => Ok(is_deleted_col),
+        }) => {
+            if let Some(col) = is_deleted_col {
+                return Ok(ReplacingDeleteRouting::Column(col));
+            }
+            if version_col.is_some() {
+                return Ok(ReplacingDeleteRouting::LegacyImplicit);
+            }
+            let has_write_order_mark = detail
+                .and_then(|d| d.get("replacing_write_order_from_seq"))
+                .and_then(|v| v.as_u64())
+                .is_some();
+            if has_write_order_mark {
+                if columns.iter().any(|c| c.name == "_peerdb_is_deleted") {
+                    Ok(ReplacingDeleteRouting::Column("_peerdb_is_deleted".into()))
+                } else {
+                    Ok(ReplacingDeleteRouting::None)
+                }
+            } else {
+                Ok(ReplacingDeleteRouting::LegacyImplicit)
+            }
+        }
         Ok(
             crate::query::ast::Statement::CreateCustomTable { .. }
             | crate::query::ast::Statement::CreateDictionary { .. }
             | crate::query::ast::Statement::CreateMaterializedView { .. }
             | crate::query::ast::Statement::CreateView { .. },
-        ) => Ok(None),
+        ) => Ok(ReplacingDeleteRouting::None),
         Ok(_) => Err((
             502,
             format!(
@@ -21288,15 +21325,15 @@ fn parse_replacing_delete_col_from_show_create_ddl(
 /// `_peerdb_is_deleted`/`is_deleted` heuristic). Fails closed on `429`, `5xx`, other non-200
 /// statuses, transport errors, or unparsable 200 responses so transient or corrupt schema reads
 /// never fall back silently to the legacy heuristic.
-fn custom_table_replacing_delete_col(
+fn custom_table_replacing_delete_routing(
     state: &CoordinatorState,
     shard0_eps: &[String],
     raw_target_parts: &[&str],
     fwd_hdrs: &[(String, String)],
-) -> std::result::Result<Option<String>, (u16, String)> {
+) -> std::result::Result<ReplacingDeleteRouting, (u16, String)> {
     const MAX_SHOW_CREATE_RESP_BYTES: usize = 16 * 1024 * 1024;
     if raw_target_parts.is_empty() {
-        return Ok(None);
+        return Ok(ReplacingDeleteRouting::None);
     }
     let quoted_target = raw_target_parts
         .iter()
@@ -21333,7 +21370,7 @@ fn custom_table_replacing_delete_col(
     };
     if status != 200 {
         if is_show_create_table_not_found(status, &resp_bytes) {
-            return Ok(None);
+            return Ok(ReplacingDeleteRouting::None);
         }
         let msg = String::from_utf8_lossy(&resp_bytes);
         return Err((
@@ -21383,7 +21420,7 @@ fn custom_table_replacing_delete_col(
                 ),
             )
         })?;
-    parse_replacing_delete_col_from_show_create_ddl(ddl, &quoted_target)
+    parse_replacing_delete_routing_from_show_create(ddl, v.get("detail"), &quoted_target)
 }
 
 /// Distributed ClickHouse `INSERT INTO <table> ... FORMAT JSONEachRow` router:
@@ -21714,23 +21751,23 @@ fn route_clickhouse_jsoneachrow_insert_inner(
             // Partition custom-table rows by `trace_id` (or `id` for `traces` so physical `traces`
             // co-locates on the exact same shard as `spans`!, `trace_session_id` / `end_user_id` /
             // `item_hash` for companion tables); otherwise route to shard 0 (canonical owner).
-            // For CDC delete tombstones (using the table's declared `ReplacingMergeTree`
-            // `is_deleted_col` when present, else `_peerdb_is_deleted`/`is_deleted`) whose shard
-            // routing key is absent (or `trace_id` is NULL under PostgreSQL REPLICA IDENTITY DEFAULT),
-            // broadcast the tombstone to ALL shards so zombie rows are never left behind on shard K!
+            // For CDC delete tombstones (following the target `ReplacingMergeTree` table's active
+            // delete-column rule) whose shard routing key is absent (or `trace_id` is NULL under
+            // PostgreSQL REPLICA IDENTITY DEFAULT), broadcast the tombstone to ALL shards so zombie
+            // rows are never left behind on shard K!
             let needs_tombstone_col = all_shards.len() > 1
                 && rows_json.iter().any(|row| {
                     custom_table_row_shard_key(&target, row).is_none()
                         || matches!(row.get("trace_id"), Some(JsonValue::Null))
                 });
-            let declared_delete_col = if needs_tombstone_col {
-                match custom_table_replacing_delete_col(
+            let delete_routing = if needs_tombstone_col {
+                match custom_table_replacing_delete_routing(
                     state,
                     &all_shards[0].endpoints,
                     &raw_target_parts,
                     fwd_hdrs,
                 ) {
-                    Ok(col) => col,
+                    Ok(routing) => routing,
                     Err((code, msg)) => {
                         return HttpResponse::bytes(
                             code,
@@ -21740,14 +21777,13 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                     }
                 }
             } else {
-                None
+                ReplacingDeleteRouting::None
             };
             for row in rows_json {
                 let shard_key = custom_table_row_shard_key(&target, &row);
-                let broadcast_tombstone =
-                    is_cdc_delete_tombstone(&row, declared_delete_col.as_deref())
-                        && (shard_key.is_none()
-                            || matches!(row.get("trace_id"), Some(JsonValue::Null)));
+                let broadcast_tombstone = is_cdc_delete_tombstone(&row, &delete_routing)
+                    && (shard_key.is_none()
+                        || matches!(row.get("trace_id"), Some(JsonValue::Null)));
                 if broadcast_tombstone {
                     for sg in &all_shards {
                         by_shard
@@ -55675,43 +55711,88 @@ mod route_fence_cutover_tests {
         // by shard `SHOW CREATE TABLE` must round-trip cleanly.
         let hyphen_mt = "CREATE TABLE default.events-2024\n(\n    `id` Int64\n)\nENGINE = MergeTree()\nORDER BY id";
         assert_eq!(
-            parse_replacing_delete_col_from_show_create_ddl(hyphen_mt, "`events-2024`"),
-            Ok(None)
+            parse_replacing_delete_routing_from_show_create(hyphen_mt, None, "`events-2024`"),
+            Ok(ReplacingDeleteRouting::None)
         );
 
         let double_hyphen_rmt = "CREATE TABLE default.orders--archive\n(\n    `id` Int64,\n    `__trajectdb_cdc_version` Int64,\n    `__trajectdb_cdc_is_deleted` Int64\n)\nENGINE = ReplacingMergeTree(__trajectdb_cdc_version, __trajectdb_cdc_is_deleted)\nORDER BY id";
         assert_eq!(
-            parse_replacing_delete_col_from_show_create_ddl(double_hyphen_rmt, "`orders--archive`"),
-            Ok(Some("__trajectdb_cdc_is_deleted".to_string()))
+            parse_replacing_delete_routing_from_show_create(
+                double_hyphen_rmt,
+                None,
+                "`orders--archive`"
+            ),
+            Ok(ReplacingDeleteRouting::Column(
+                "__trajectdb_cdc_is_deleted".to_string()
+            ))
         );
 
         let digit_and_hyphen_cols = "CREATE TABLE default.2024_events\n(\n    `row-id` Int64,\n    `ver-col` UInt64,\n    `del--col` UInt8\n)\nENGINE = ReplacingMergeTree(ver-col, del--col)\nPRIMARY KEY row-id\nORDER BY (row-id, 2024_col)";
         assert_eq!(
-            parse_replacing_delete_col_from_show_create_ddl(digit_and_hyphen_cols, "`2024_events`"),
-            Ok(Some("del--col".to_string()))
+            parse_replacing_delete_routing_from_show_create(
+                digit_and_hyphen_cols,
+                None,
+                "`2024_events`"
+            ),
+            Ok(ReplacingDeleteRouting::Column("del--col".to_string()))
         );
 
         let keyword_table = "CREATE TABLE default.order\n(\n    `id` Int64\n)\nENGINE = MergeTree()\nORDER BY id";
         assert_eq!(
-            parse_replacing_delete_col_from_show_create_ddl(keyword_table, "`order`"),
-            Ok(None)
+            parse_replacing_delete_routing_from_show_create(keyword_table, None, "`order`"),
+            Ok(ReplacingDeleteRouting::None)
+        );
+
+        // Marked bare ReplacingMergeTree tables only recognize declared `_peerdb_is_deleted`
+        // (never plain `is_deleted`), whereas unmarked legacy bare tables keep the legacy rule.
+        let mut mark_detail_map = std::collections::BTreeMap::new();
+        mark_detail_map.insert(
+            "replacing_write_order_from_seq".to_string(),
+            JsonValue::Int(0),
+        );
+        let mark_detail = JsonValue::Object(mark_detail_map);
+
+        let bare_plain_is_deleted = "CREATE TABLE default.items\n(\n    `id` Int64,\n    `is_deleted` UInt8\n)\nENGINE = ReplacingMergeTree()\nORDER BY id";
+        assert_eq!(
+            parse_replacing_delete_routing_from_show_create(
+                bare_plain_is_deleted,
+                Some(&mark_detail),
+                "`items`"
+            ),
+            Ok(ReplacingDeleteRouting::None)
+        );
+        assert_eq!(
+            parse_replacing_delete_routing_from_show_create(bare_plain_is_deleted, None, "`items`"),
+            Ok(ReplacingDeleteRouting::LegacyImplicit)
+        );
+
+        let bare_peerdb_is_deleted = "CREATE TABLE default.cdc_items\n(\n    `id` Int64,\n    `is_deleted` UInt8,\n    `_peerdb_is_deleted` UInt8\n)\nENGINE = ReplacingMergeTree()\nORDER BY id";
+        assert_eq!(
+            parse_replacing_delete_routing_from_show_create(
+                bare_peerdb_is_deleted,
+                Some(&mark_detail),
+                "`cdc_items`"
+            ),
+            Ok(ReplacingDeleteRouting::Column(
+                "_peerdb_is_deleted".to_string()
+            ))
         );
 
         let hyphen_view = "CREATE VIEW events-2024 AS SELECT 1";
         assert_eq!(
-            parse_replacing_delete_col_from_show_create_ddl(hyphen_view, "`events-2024`"),
-            Ok(None)
+            parse_replacing_delete_routing_from_show_create(hyphen_view, None, "`events-2024`"),
+            Ok(ReplacingDeleteRouting::None)
         );
 
         // Corrupt / unexpected DDL must still fail closed with 502.
         assert_eq!(
-            parse_replacing_delete_col_from_show_create_ddl("NOT VALID SQL AT ALL", "`t`")
+            parse_replacing_delete_routing_from_show_create("NOT VALID SQL AT ALL", None, "`t`")
                 .unwrap_err()
                 .0,
             502
         );
         assert_eq!(
-            parse_replacing_delete_col_from_show_create_ddl("SELECT 1", "`t`")
+            parse_replacing_delete_routing_from_show_create("SELECT 1", None, "`t`")
                 .unwrap_err()
                 .0,
             502
