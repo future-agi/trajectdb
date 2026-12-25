@@ -5458,6 +5458,38 @@ impl FlatI64Set {
         }
     }
 
+    #[inline(always)]
+    fn insert_checked(&mut self, v: i64) -> Result<()> {
+        if v == Self::EMPTY {
+            self.has_min = true;
+            return Ok(());
+        }
+        if self.slots.is_empty() {
+            self.slots = vec![Self::EMPTY; 16];
+            self.mask = 15;
+        } else if (self.len + 1) * 3 >= self.slots.len() * 2 {
+            self.grow();
+        }
+        let mut idx = (ct_mul_hash_u64(v as u64) as usize) & self.mask;
+        let mut probes = 1usize;
+        loop {
+            let cur = self.slots[idx];
+            if cur == v {
+                return Ok(());
+            }
+            if cur == Self::EMPTY {
+                self.slots[idx] = v;
+                self.len += 1;
+                return Ok(());
+            }
+            idx = (idx + 1) & self.mask;
+            probes = probes.wrapping_add(1);
+            if (probes & 4095) == 0 {
+                ct_query_check()?;
+            }
+        }
+    }
+
     #[cold]
     fn grow(&mut self) {
         let new_cap = (self.slots.len() * 2).max(16);
@@ -18877,7 +18909,7 @@ impl CustomTableStore {
                 }
             }
         }
-        let mut next_seq = state.next_seq;
+        let mut next_seq = state.next_seq.max(state.flushed_through_seq);
         let mut prepared = Vec::with_capacity(coerced_rows.len());
         for row in coerced_rows {
             let seq = next_seq;
@@ -18893,6 +18925,14 @@ impl CustomTableStore {
             .map(|(first, last)| (first.write_seq, last.write_seq));
 
         let wal_path = self.wal_path(&actual_table);
+        let mut retried_wal_reset = false;
+        if state.wal_reset_pending
+            && state.memtable.is_empty()
+            && remove_file_if_exists(&self.snap_path(&actual_table)).is_ok()
+            && init_wal_file(&wal_path).is_ok()
+        {
+            retried_wal_reset = true;
+        }
         let raft_op = op_id.map(|oid| (oid, prepared.len()));
         let written_bytes = append_wal_batch(
             &wal_path,
@@ -18921,6 +18961,11 @@ impl CustomTableStore {
         lease.append(
             |state| {
                 state.next_seq = next_seq;
+                if retried_wal_reset {
+                    state.wal_reset_pending = false;
+                    state.wal_frames = 0;
+                    state.wal_bytes = WAL_HEADER_LEN as u64;
+                }
                 state.memtable.extend(prepared);
                 if let Some((shard_id, raft_index, step)) = raft_step {
                     state.record_raft_step(shard_id, raft_index, step);
@@ -19005,7 +19050,7 @@ impl CustomTableStore {
                 }
             }
         }
-        let mut next_seq = state.next_seq;
+        let mut next_seq = state.next_seq.max(state.flushed_through_seq);
         let mut prepared = Vec::with_capacity(coerced_rows.len());
         for row in coerced_rows {
             let seq = next_seq;
@@ -21002,8 +21047,27 @@ impl CustomTableStore {
     /// Flush `table`, returning whether this flush wrote the table's first catalog record of
     /// flushed rows (`record_flushed_rows_in_catalog`).
     fn flush_slot(&self, table: &str, slot: &ct_registry::Slot) -> Result<bool> {
-        if slot.current()?.memtable.is_empty() {
-            return Ok(false);
+        let cur = slot.current()?;
+        if cur.memtable.is_empty() {
+            if !cur.wal_reset_pending {
+                return Ok(false);
+            }
+            drop(cur);
+            let _publish_guard = self
+                .publish_gate
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut edit = slot.edit(table)?;
+            if edit.memtable.is_empty() && edit.wal_reset_pending {
+                self.reset_wal_and_snap_after_manifest_commit(table, &mut edit, true);
+                return Ok(false);
+            }
+            edit.discard();
+            if slot.current()?.memtable.is_empty() {
+                return Ok(false);
+            }
+        } else {
+            drop(cur);
         }
         let _publish_guard = self
             .publish_gate
@@ -22385,9 +22449,14 @@ impl CustomTableStore {
         let order_tkind = order_col_idx.map_or(CtTemporalKind::None, |idx| {
             CtTemporalKind::from_col_type(&state.schema.columns[idx].col_type)
         });
-        let order_wide = order_col_idx.map_or(CtWideIntKind::None, |idx| {
-            CtWideIntKind::from_col_type(&state.schema.columns[idx].col_type)
-        });
+        let legacy_wide_topk = crate::cluster::apply_level::legacy_wide_int_topk_active();
+        let order_wide = if legacy_wide_topk {
+            CtWideIntKind::None
+        } else {
+            order_col_idx.map_or(CtWideIntKind::None, |idx| {
+                CtWideIntKind::from_col_type(&state.schema.columns[idx].col_type)
+            })
+        };
         let order_is_temporal = order_tkind.is_temporal();
         let order_canonical_name: String = order_col_idx
             .map(|idx| state.schema.columns[idx].name.clone())
@@ -22533,7 +22602,13 @@ impl CustomTableStore {
                     Some(TopKKey::Null)
                 } else {
                     entry.zone_map.as_ref().and_then(|zm| {
-                        TopKKey::from_zone_map_bound(zm, desc, order_tkind, entry.temporal_zm_mode)
+                        TopKKey::from_zone_map_bound(
+                            zm,
+                            desc,
+                            order_tkind,
+                            entry.temporal_zm_mode,
+                            order_wide,
+                        )
                     })
                 };
                 (b, all_nn)
@@ -23150,11 +23225,14 @@ impl CustomTableStore {
                 && ord_entry.is_some_and(|e| e.col_type == ord_def.col_type);
             let ord_temporal_sorted_ok = !order_temporal_v2
                 || ord_entry.is_some_and(|e| seg_ord_col_is_level2_monotonic(e, order_tkind));
+            let ord_wide_tail_ok = order_wide == CtWideIntKind::None
+                || ord_entry.is_some_and(|e| matches!(e.zone_map, Some(ZoneMapRange::Int { .. })));
 
             let sorted_tail_ok = all_non_null
                 && limit > 0
                 && fast_ord_eligible
                 && ord_temporal_sorted_ok
+                && ord_wide_tail_ok
                 && match sorted_tail_pin_col_idx {
                     Some(None) => true,
                     Some(Some(ob0_idx)) => {
@@ -23284,6 +23362,66 @@ impl CustomTableStore {
                         false
                     };
                     if !strictly_separated {
+                        ord_surviving = surviving.as_slice();
+                        if loaded_selective_ord_tail {
+                            raw_cache.remove(&ord_def.col_id);
+                            let num_tiles = row_count.div_ceil(CT_TILE_ROWS);
+                            let full_active_tiles: Option<Vec<bool>> =
+                                if num_tiles >= 2 && ord_surviving.len() < row_count {
+                                    let mut at = vec![false; num_tiles];
+                                    for &r in ord_surviving {
+                                        let t = r / CT_TILE_ROWS;
+                                        if t < num_tiles {
+                                            at[t] = true;
+                                        }
+                                    }
+                                    if at.iter().any(|&a| !a) {
+                                        Some(at)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                            read_ctseg_raw_blocks_selective_lazy(
+                                &mut file_opt,
+                                seg,
+                                &[ord_def.col_id],
+                                full_active_tiles.as_deref(),
+                                row_count,
+                                &mut raw_cache,
+                                schema_ref,
+                                kr_ref,
+                                bc_ref,
+                            )?;
+                        }
+                    }
+                }
+                // For wide-integer order columns (`UInt64`/`Int128`/`UInt128`), only trust
+                // `sorted_tail_ok` when the segment's stored block is a pure `Int64` block;
+                // string or JSON-lines blocks (including segments compacted by earlier releases)
+                // must scan all surviving rows through numeric wide-integer keying.
+                if sorted_tail_ok
+                    && ord_surviving.len() < surviving.len()
+                    && order_wide != CtWideIntKind::None
+                {
+                    let is_i64_block = raw_cache.get(&ord_def.col_id).is_some_and(|raw| {
+                        CtBlockView::parse_cached(
+                            raw,
+                            row_count,
+                            bc_ref,
+                            seg,
+                            schema_ref,
+                            ord_def.col_id,
+                            kr_ref,
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| {
+                            matches!(v, CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_))
+                        })
+                    });
+                    if !is_i64_block {
                         ord_surviving = surviving.as_slice();
                         if loaded_selective_ord_tail {
                             raw_cache.remove(&ord_def.col_id);
@@ -24798,14 +24936,19 @@ impl CustomTableStore {
             .map(|&(_, d, nf)| (d, nf))
             .collect::<Vec<_>>()
             .into();
+        let legacy_wide_topk = crate::cluster::apply_level::legacy_wide_int_topk_active();
         for (col_name, _, _) in order_by {
             let idx = find_schema_col_index(&state.schema, col_name);
             ord_temporal_kinds.push(idx.map_or(CtTemporalKind::None, |i| {
                 CtTemporalKind::from_col_type(&state.schema.columns[i].col_type)
             }));
-            ord_wide_kinds.push(idx.map_or(CtWideIntKind::None, |i| {
-                CtWideIntKind::from_col_type(&state.schema.columns[i].col_type)
-            }));
+            ord_wide_kinds.push(if legacy_wide_topk {
+                CtWideIntKind::None
+            } else {
+                idx.map_or(CtWideIntKind::None, |i| {
+                    CtWideIntKind::from_col_type(&state.schema.columns[i].col_type)
+                })
+            });
             ord_canonical_names.push(
                 idx.map(|i| state.schema.columns[i].name.clone())
                     .unwrap_or_else(|| col_name.clone()),
@@ -24989,6 +25132,7 @@ impl CustomTableStore {
                                 desc0,
                                 tkind0,
                                 entry.temporal_zm_mode,
+                                ord_wide_kinds[0],
                             )
                         })
                 };
@@ -25144,7 +25288,6 @@ impl CustomTableStore {
         let ord_defs_ref = ord_defs.as_slice();
         let ord_tkinds_ref = ord_temporal_kinds.as_slice();
         let ord_wides_ref = ord_wide_kinds.as_slice();
-        let any_ord_wide = ord_wides_ref.iter().any(|&w| w != CtWideIntKind::None);
         let specs_ref = &specs;
         let kr_ref = kr.as_ref();
         let bc_ref = Some(self.block_cache.as_ref());
@@ -25288,8 +25431,8 @@ impl CustomTableStore {
                 }
 
                 let mut k0_cands: Vec<(usize, TopKKey)> = Vec::new();
-                if !any_ord_wide
-                    && let Some(raw0) = raw_cache.get(&ord0_def.col_id)
+                let wide0 = ord_wides_ref[0];
+                if let Some(raw0) = raw_cache.get(&ord0_def.col_id)
                     && let Some(mut view0) = CtBlockView::parse_cached(
                         raw0,
                         row_count,
@@ -25299,6 +25442,10 @@ impl CustomTableStore {
                         ord0_def.col_id,
                         kr_ref,
                     )?
+                    .filter(|v| {
+                        wide0 == CtWideIntKind::None
+                            || matches!(v, CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_))
+                    })
                 {
                     maybe_attach_tile_cache(
                         &mut view0,
@@ -25689,6 +25836,7 @@ impl CustomTableStore {
                 }
 
                 // Phase 2b: Lazily load tie-breaker columns `order_by[1..]` ONLY for surviving `k0_cands`!
+                let mut partial_tie_cids: Vec<u32> = Vec::new();
                 if handled_fast && !k0_cands.is_empty() {
                     let missing_tie_cids: Vec<u32> = ord_defs_ref[1..]
                         .iter()
@@ -25714,6 +25862,9 @@ impl CustomTableStore {
                             } else {
                                 None
                             };
+                        if tie_active.is_some() {
+                            partial_tie_cids.extend_from_slice(&missing_tie_cids);
+                        }
                         read_ctseg_raw_blocks_selective_lazy(
                             &mut file_opt,
                             seg,
@@ -25738,9 +25889,11 @@ impl CustomTableStore {
                     let mut tie_views: Vec<TieColSource<'_>> =
                         Vec::with_capacity(ord_defs_ref.len() - 1);
                     let mut all_tie_views_ok = true;
-                    for od in &ord_defs_ref[1..] {
+                    for (ti, od) in ord_defs_ref[1..].iter().enumerate() {
+                        let wide_i = ord_wides_ref[ti + 1];
                         if let Some(raw) = raw_cache.get(&od.col_id) {
-                            if !k0_row_indices.is_empty()
+                            if wide_i == CtWideIntKind::None
+                                && !k0_row_indices.is_empty()
                                 && raw.first().copied() == Some(COL_ENC_DICT_STR_FDBP)
                                 && let Some(ids_only) =
                                     ParsedFdbpIdsOnly::parse(&raw[1..], row_count)?
@@ -25756,7 +25909,14 @@ impl CustomTableStore {
                                 schema_ref,
                                 od.col_id,
                                 kr_ref,
-                            )? {
+                            )?
+                            .filter(|v| {
+                                wide_i == CtWideIntKind::None
+                                    || matches!(
+                                        v,
+                                        CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_)
+                                    )
+                            }) {
                                 maybe_attach_tile_cache(
                                     &mut v,
                                     bc_ref,
@@ -25968,6 +26128,9 @@ impl CustomTableStore {
                             publish_multi_thresh(target_heap, shared_thresh);
                         }
                     } else {
+                        for cid in &partial_tie_cids {
+                            raw_cache.remove(cid);
+                        }
                         handled_fast = false;
                     }
                 }
@@ -26446,6 +26609,23 @@ impl CustomTableStore {
             .get(table)
             .map(|st| st.applied_raft_steps.clone())
             .unwrap_or_default()
+    }
+
+    /// Return the Multi-Raft shard IDs recorded as owning `table` (union of
+    /// `applied_raft_indices` and `applied_raft_steps` keys).
+    pub fn owning_shard_ids(&self, table: &str) -> Vec<u32> {
+        let Ok(st) = self.tables.get(table) else {
+            return Vec::new();
+        };
+        let mut sids: Vec<u32> = st
+            .applied_raft_indices
+            .keys()
+            .chain(st.applied_raft_steps.keys())
+            .copied()
+            .collect();
+        sids.sort_unstable();
+        sids.dedup();
+        sids
     }
 
     /// Return the coalesced `write_seq` ranges allocated by `ALTER TABLE ... UPDATE` rewrites
@@ -34910,8 +35090,9 @@ impl CustomTableStore {
             }
         };
 
-        // Flush pre-ALTER memtable so WAL & segments match exact schema versions.
-        self.flush_state_locked(table, state, false)?;
+        // Flush pre-ALTER memtable and ensure the WAL is cleanly reset BEFORE persisting a schema
+        // change (so pre-ALTER WAL frames can never conflict with new/encrypted columns on reopen).
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         col.col_id = state.schema.next_col_id;
         state.schema.next_col_id = state.schema.next_col_id.saturating_add(1);
@@ -35016,7 +35197,7 @@ impl CustomTableStore {
             }
         }
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let removed = state.schema.columns.remove(idx);
         if !state.schema.dropped_col_ids.contains(&removed.col_id) {
@@ -35082,7 +35263,7 @@ impl CustomTableStore {
             )));
         };
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let col = &mut state.schema.columns[idx];
         let col_id = col.col_id;
@@ -35175,7 +35356,7 @@ impl CustomTableStore {
             }
         }
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         state.schema.columns[idx].name = new_name.to_string();
         for idx_def in &mut state.schema.indexes {
@@ -35288,7 +35469,7 @@ impl CustomTableStore {
             )));
         };
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let cutoff = state.next_seq;
         state
@@ -35491,11 +35672,22 @@ impl CustomTableStore {
                     false,
                     raft_step,
                 ) {
-                    state.update_seq_ranges = prev_update_ranges;
-                    state.next_seq = prev_next_seq;
+                    // Only roll back sequence tracking when the manifest did not commit;
+                    // once `flushed_through_seq >= next_seq`, the manifest is durable and
+                    // reverting `next_seq` would cause follow-up WAL inserts to be skipped
+                    // on reopen.
+                    if state.flushed_through_seq < next_seq {
+                        state.update_seq_ranges = prev_update_ranges;
+                        state.next_seq = prev_next_seq;
+                    }
                     return Err(err);
                 }
-                self.persist_entry(state, None)?;
+                if let Err(err) = self.persist_entry(state, None) {
+                    eprintln!(
+                        "[trajectdb] WARN: custom table '{}' update committed to manifest, but catalog delta failed ({err}); will retry on next flush",
+                        state.schema.name
+                    );
+                }
                 updated_count
             }
             CustomTableEngine::MergeTree
@@ -35639,8 +35831,13 @@ impl CustomTableStore {
         drop(guard);
         drop(_publish_guard);
         drop(lease);
-        if updated_count > 0 {
-            self.checkpoint_catalog_after_delta()?;
+        if updated_count > 0
+            && let Err(err) = self.checkpoint_catalog_after_delta()
+        {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after update failed ({err}); will retry later",
+                table
+            );
         }
         Ok(updated_count)
     }
@@ -35778,11 +35975,16 @@ impl CustomTableStore {
             None,
         )?;
         if surviving.is_empty() {
-            self.persist_entry(state, None)?;
+            if let Err(err) = self.persist_entry(state, None) {
+                eprintln!(
+                    "[trajectdb] WARN: custom table '{}' delete committed to manifest, but catalog delta failed ({err}); will retry on next flush",
+                    state.schema.name
+                );
+            }
             drop(guard);
             drop(_publish_guard);
             drop(lease);
-            self.checkpoint_catalog_after_delta()?;
+            let _ = self.checkpoint_catalog_after_delta();
         }
         Ok(deleted_count)
     }
@@ -36246,6 +36448,21 @@ impl CustomTableStore {
         }
 
         let old_paths: Vec<PathBuf> = state.segments.iter().map(|s| s.path.clone()).collect();
+        let table_dir = self.table_dir(table);
+        fs::create_dir_all(&table_dir)?;
+        let kr = self.key_ring_clone();
+        let mut manifest = state.manifest_with_raft_step(raft_step);
+        manifest.active_seg_ids.clear();
+        manifest.flushed_through_seq = state.next_seq;
+        manifest.update_seq_ranges.clear();
+        manifest.clean_deduped = true;
+        manifest.clean_deduped_level2 = true;
+        manifest.temporal_zm_modes.clear();
+        write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
+
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            state.record_raft_step(shard_id, raft_index, step);
+        }
         state.memtable.clear();
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
@@ -36255,26 +36472,24 @@ impl CustomTableStore {
         state.update_seq_ranges.clear();
         state.clean_deduped = true;
         state.clean_deduped_level2 = true;
-        state.wal_frames = 0;
-        state.wal_bytes = WAL_HEADER_LEN as u64;
-
-        let table_dir = self.table_dir(table);
-        fs::create_dir_all(&table_dir)?;
-        let kr = self.key_ring_clone();
-        let manifest = state.manifest_with_raft_step(raft_step);
-        write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
-        if let Some((shard_id, raft_index, step)) = raft_step {
-            state.record_raft_step(shard_id, raft_index, step);
-        }
-        self.persist_entry(state, None)?;
-
         state.retired_files.extend(old_paths);
-        remove_file_if_exists(&self.snap_path(table))?;
-        init_wal_file(&self.wal_path(table))?;
+        self.reset_wal_and_snap_after_manifest_commit(table, state, true);
         self.block_cache.invalidate_table(table);
+        if let Err(err) = self.persist_entry(state, None) {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' truncate committed to manifest, but catalog delta failed ({err}); will retry on next flush",
+                state.schema.name
+            );
+        }
         drop(guard);
         drop(lease);
-        self.checkpoint_catalog_after_delta()
+        if let Err(err) = self.checkpoint_catalog_after_delta() {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after truncate failed ({err}); will retry later",
+                table
+            );
+        }
+        Ok(())
     }
 
     /// Merge all `.ctseg` segments + memtable into a single deduplicated,
@@ -36356,15 +36571,18 @@ impl CustomTableStore {
         }
     }
 
-    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+    fn shard_apply_level_below(&self, shard_id: u32, min_level: u32) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && let Some(&lvl) = levels.get(&shard_id)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
         }
-        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let data_dir = self.root_dir.parent();
+        let multi_raft_dir = data_dir.map(|p| p.join("multi_raft"));
         let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
-        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+        let direct_state_path = data_dir.map(|p| p.join("raft_apply_level.state"));
+        let has_direct_state = direct_state_path.as_ref().is_some_and(|p| p.is_file());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir && !has_direct_state {
             return false;
         }
         if let Some(state_path) = multi_raft_dir.map(|p| {
@@ -36372,9 +36590,21 @@ impl CustomTableStore {
                 .join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE)
         }) && let Ok(Some(lvl)) = crate::cluster::apply_level::load_apply_level_state(&state_path)
         {
-            return lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION;
+            return lvl < min_level;
+        }
+        if let Some(state_path) = direct_state_path
+            && let Ok(Some(lvl)) = crate::cluster::apply_level::load_apply_level_state(&state_path)
+        {
+            return lvl < min_level;
         }
         true
+    }
+
+    fn shard_apply_level_is_legacy(&self, shard_id: u32) -> bool {
+        self.shard_apply_level_below(
+            shard_id,
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
     }
 
     /// Returns `true` when a node-local maintenance rewrite (`flush_state_locked`,
@@ -36410,46 +36640,89 @@ impl CustomTableStore {
         self.node_local_legacy_relational_coercion_store_wide()
     }
 
-    fn node_local_legacy_relational_coercion_store_wide(&self) -> bool {
+    fn node_local_shard_apply_level_below_store_wide(&self, min_level: u32) -> bool {
         if let Ok(levels) = self.shard_apply_levels.read()
             && !levels.is_empty()
         {
-            return levels
-                .values()
-                .any(|&lvl| lvl < crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION);
+            return levels.values().any(|&lvl| lvl < min_level);
         }
-        let multi_raft_dir = self.root_dir.parent().map(|p| p.join("multi_raft"));
+        let data_dir = self.root_dir.parent();
+        let multi_raft_dir = data_dir.map(|p| p.join("multi_raft"));
         let has_multi_raft_dir = multi_raft_dir.as_ref().is_some_and(|p| p.is_dir());
-        if !self.is_multi_raft_member() && !has_multi_raft_dir {
+        let direct_state_path = data_dir.map(|p| p.join("raft_apply_level.state"));
+        let has_direct_state = direct_state_path.as_ref().is_some_and(|p| p.is_file());
+        if !self.is_multi_raft_member() && !has_multi_raft_dir && !has_direct_state {
             return false;
         }
-        let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) else {
-            return true;
-        };
-        let Ok(entries) = fs::read_dir(&mr_dir) else {
-            return true;
-        };
         let mut saw_shard = false;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
+        if let Some(mr_dir) = multi_raft_dir.filter(|p| p.is_dir()) {
+            let Ok(entries) = fs::read_dir(&mr_dir) else {
+                return true;
             };
-            if !name.starts_with("shard_") {
-                continue;
-            }
-            saw_shard = true;
-            let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
-            match crate::cluster::apply_level::load_apply_level_state(&state_path) {
-                Ok(Some(lvl))
-                    if lvl >= crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION => {}
-                _ => return true,
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with("shard_") {
+                    continue;
+                }
+                saw_shard = true;
+                let state_path = path.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+                match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                    Ok(Some(lvl)) if lvl >= min_level => {}
+                    _ => return true,
+                }
             }
         }
-        !saw_shard
+        if saw_shard {
+            return false;
+        }
+        if let Some(state_path) = direct_state_path {
+            return match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                Ok(Some(lvl)) => lvl < min_level,
+                _ => true,
+            };
+        }
+        true
+    }
+
+    fn node_local_legacy_relational_coercion_store_wide(&self) -> bool {
+        self.node_local_shard_apply_level_below_store_wide(
+            crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+        )
+    }
+
+    /// Returns `true` when segment layout sorting (row-based and columnar `OPTIMIZE` / flush) on
+    /// `state` must preserve pre-level-3 wide-integer text ordering so replicas at apply levels
+    /// 1 and 2 sort segments identically to `v1.13.2`.
+    fn node_local_legacy_wide_int_topk_for_table(&self, state: &TableState) -> bool {
+        if crate::cluster::apply_level::legacy_wide_int_topk_active() {
+            return true;
+        }
+        if crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        {
+            return false;
+        }
+        if !state.applied_raft_indices.is_empty() || !state.applied_raft_steps.is_empty() {
+            return state
+                .applied_raft_indices
+                .keys()
+                .chain(state.applied_raft_steps.keys())
+                .any(|&sid| {
+                    self.shard_apply_level_below(
+                        sid,
+                        crate::cluster::apply_level::LEVEL_WIDE_INT_TOPK,
+                    )
+                });
+        }
+        self.node_local_shard_apply_level_below_store_wide(
+            crate::cluster::apply_level::LEVEL_WIDE_INT_TOPK,
+        )
     }
 
     /// Compact `table` with explicit TTL and delete-row options.
@@ -36491,12 +36764,20 @@ impl CustomTableStore {
         let report = lease.rewrite(
             table,
             |state| self.compact_snapshot(table, state, opts, shutdown_cancel),
-            || init_wal_file(&self.wal_path(table)),
+            || {
+                init_wal_file(&self.wal_path(table))?;
+                remove_file_if_exists(&self.snap_path(table))
+            },
         )?;
         // A compaction to empty appends a catalog delta; checkpoint with no lease held.
         drop(_publish_guard);
         drop(lease);
-        self.checkpoint_catalog_after_delta()?;
+        if let Err(err) = self.checkpoint_catalog_after_delta() {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after compaction failed ({err}); will retry later",
+                table
+            );
+        }
         Ok(report)
     }
 
@@ -36819,8 +37100,14 @@ impl CustomTableStore {
         // Restore true ascending `schema.order_by` order (numeric/temporal/string via `TopKKey`)
         // so compacted segments get tight zone maps, `PgmIndex`, and mathematically guaranteed
         // `order_by` sortedness for Top-K tail fast paths!
+        let wide_int_numeric = !self.node_local_legacy_wide_int_topk_for_table(state);
         if !state.schema.order_by.is_empty() && compacted.len() >= 2 {
-            sort_stored_rows_by_order_by_cancellable(&mut compacted, &state.schema, shutdown_cancel)?;
+            sort_stored_rows_by_order_by_cancellable(
+                &mut compacted,
+                &state.schema,
+                shutdown_cancel,
+                wide_int_numeric,
+            )?;
         }
         check_shutdown()?;
         let rows_after = compacted.len();
@@ -36838,8 +37125,13 @@ impl CustomTableStore {
             raft_step,
             shutdown_cancel,
         )?;
-        if compacted.is_empty() {
-            self.persist_entry(state, None)?;
+        if compacted.is_empty()
+            && let Err(err) = self.persist_entry(state, None)
+        {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' compaction committed to manifest, but catalog delta failed ({err}); will retry on next flush",
+                state.schema.name
+            );
         }
 
         Ok(CustomTableCompactionReport {
@@ -36999,6 +37291,14 @@ impl CustomTableStore {
                 vals: Vec<i64>,
                 nulls: Option<Vec<u8>>,
             },
+            WideI128 {
+                vals: Vec<i128>,
+                nulls: Option<Vec<u8>>,
+            },
+            WideU128 {
+                vals: Vec<u128>,
+                nulls: Option<Vec<u8>>,
+            },
             Float {
                 vals: Vec<f64>,
                 nulls: Option<Vec<u8>>,
@@ -37018,6 +37318,8 @@ impl CustomTableStore {
             fn is_null(&self, r: usize) -> bool {
                 let nb = match self {
                     Self::Int { nulls, .. }
+                    | Self::WideI128 { nulls, .. }
+                    | Self::WideU128 { nulls, .. }
                     | Self::Float { nulls, .. }
                     | Self::Bool { nulls, .. }
                     | Self::Str { nulls, .. } => nulls.as_deref(),
@@ -37034,6 +37336,8 @@ impl CustomTableStore {
                     (false, true) => Ordering::Greater,
                     (false, false) => match self {
                         Self::Int { vals, .. } => vals[a].cmp(&vals[b]),
+                        Self::WideI128 { vals, .. } => vals[a].cmp(&vals[b]),
+                        Self::WideU128 { vals, .. } => vals[a].cmp(&vals[b]),
                         Self::Float { vals, .. } => vals[a].total_cmp(&vals[b]),
                         Self::Bool { vals, .. } => {
                             let ba = (vals[a >> 3] & (1u8 << (a & 7))) != 0;
@@ -37302,6 +37606,76 @@ impl CustomTableStore {
                             // always matches `TopKKey` ordering 100%!
                             all_keys_supported = false;
                             break;
+                        }
+                    } else if !self.node_local_legacy_wide_int_topk_for_table(state)
+                        && CtWideIntKind::from_col_type(&col.col_type) != CtWideIntKind::None
+                    {
+                        let wide = CtWideIntKind::from_col_type(&col.col_type);
+                        let mut all_wide_ok = true;
+                        match wide {
+                            CtWideIntKind::Int128 => {
+                                let mut vals = Vec::with_capacity(total_rows);
+                                for r in 0..total_rows {
+                                    if has_nulls && (null_bm[r >> 3] & (1u8 << (r & 7))) != 0 {
+                                        vals.push(0i128);
+                                    } else {
+                                        let b = &data[offsets[r] as usize..offsets[r + 1] as usize];
+                                        if let Ok(s) = std::str::from_utf8(b)
+                                            && let Ok(v) = s.trim().parse::<i128>()
+                                        {
+                                            vals.push(v);
+                                        } else {
+                                            all_wide_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if all_wide_ok {
+                                    key_cols.push(CompactSortKeyCol::WideI128 {
+                                        vals,
+                                        nulls: has_nulls.then_some(null_bm),
+                                    });
+                                } else {
+                                    all_keys_supported = false;
+                                    break;
+                                }
+                            }
+                            CtWideIntKind::UInt64 | CtWideIntKind::UInt128 => {
+                                let mut vals = Vec::with_capacity(total_rows);
+                                for r in 0..total_rows {
+                                    if has_nulls && (null_bm[r >> 3] & (1u8 << (r & 7))) != 0 {
+                                        vals.push(0u128);
+                                    } else {
+                                        let b = &data[offsets[r] as usize..offsets[r + 1] as usize];
+                                        let parsed = std::str::from_utf8(b).ok().and_then(|s| {
+                                            let t = s.trim();
+                                            match wide {
+                                                CtWideIntKind::UInt64 => {
+                                                    t.parse::<u64>().ok().map(u128::from)
+                                                }
+                                                CtWideIntKind::UInt128 => t.parse::<u128>().ok(),
+                                                _ => None,
+                                            }
+                                        });
+                                        if let Some(v) = parsed {
+                                            vals.push(v);
+                                        } else {
+                                            all_wide_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if all_wide_ok {
+                                    key_cols.push(CompactSortKeyCol::WideU128 {
+                                        vals,
+                                        nulls: has_nulls.then_some(null_bm),
+                                    });
+                                } else {
+                                    all_keys_supported = false;
+                                    break;
+                                }
+                            }
+                            CtWideIntKind::None => unreachable!(),
                         }
                     } else {
                         key_cols.push(CompactSortKeyCol::Str {
@@ -38303,13 +38677,7 @@ impl CustomTableStore {
         state.flushed_through_seq = next_write_seq;
         state.clean_deduped = all_order_keys_sorted;
         state.clean_deduped_level2 = clean_l2;
-        if state.defer_wal_reset {
-            state.wal_reset_pending = true;
-        } else {
-            init_wal_file(&self.wal_path(table))?;
-        }
-        state.wal_frames = 0;
-        state.wal_bytes = WAL_HEADER_LEN as u64;
+        self.reset_wal_and_snap_after_manifest_commit(table, state, false);
         self.block_cache.invalidate_table(table);
         state.retired_files.extend(old_paths);
         Ok(true)
@@ -40087,6 +40455,7 @@ impl CustomTableStore {
         let mut written_paths: Vec<PathBuf> = Vec::new();
         let mut next_seg_id = state.next_seg_id;
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
+        let wide_int_numeric = !self.node_local_legacy_wide_int_topk_for_table(state);
         let part_spec = parse_time_partition_spec(&state.schema);
         crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
             legacy_coercion,
@@ -40104,7 +40473,11 @@ impl CustomTableStore {
                         if !state.schema.order_by.is_empty()
                             && !state.schema.engine.has_final_merge_semantics()
                         {
-                            sort_stored_rows_by_order_by(&mut b_rows, &state.schema);
+                            sort_stored_rows_by_order_by(
+                                &mut b_rows,
+                                &state.schema,
+                                wide_int_numeric,
+                            );
                         }
                         let b_total = b_rows.len();
                         let mut offset = 0usize;
@@ -40246,14 +40619,89 @@ impl CustomTableStore {
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
         self.record_flushed_rows_in_catalog(state);
+        self.reset_wal_and_snap_after_manifest_commit(table, state, false);
+        Ok(())
+    }
+
+    /// Flush any buffered memtable rows and require the table WAL file to be cleanly reset to an
+    /// empty header BEFORE persisting a schema `ALTER` (e.g. adding, renaming, or dropping an
+    /// encrypted column). If flushing committed a manifest whose WAL reset failed, or if prior
+    /// already-flushed WAL frames remain on disk, retry WAL reset strictly and return an error
+    /// without mutating the schema so crash-recovery reopen always decodes the WAL against its
+    /// matching schema.
+    fn ensure_wal_reset_for_schema_alter(
+        &self,
+        table: &str,
+        state: &mut TableState,
+    ) -> Result<()> {
+        self.flush_state_locked(table, state, false)?;
+        let wal_path = self.wal_path(table);
+        let wal_file_non_empty = wal_path
+            .metadata()
+            .is_ok_and(|m| m.len() > WAL_HEADER_LEN as u64);
+        if state.wal_reset_pending
+            || state.wal_frames > 0
+            || state.wal_bytes > WAL_HEADER_LEN as u64
+            || wal_file_non_empty
+        {
+            debug_assert!(
+                state.memtable.is_empty(),
+                "flush_state_locked must empty memtable before schema-alter WAL reset"
+            );
+            init_wal_file(&wal_path)?;
+            state.wal_reset_pending = false;
+            state.wal_frames = 0;
+            state.wal_bytes = WAL_HEADER_LEN as u64;
+        }
+        Ok(())
+    }
+
+    /// Best-effort WAL reset and optional legacy `.snap` removal after a table manifest has
+    /// already committed durably to disk with `flushed_through_seq = state.next_seq`. Because the
+    /// manifest is the commit point, a transient I/O error here must never abort the committed
+    /// operation or revert `state.next_seq`: older WAL records have `write_seq <
+    /// flushed_through_seq` and are skipped on reopen, while `wal_reset_pending` schedules a retry
+    /// on the next eligible flush or empty-memtable insert.
+    fn reset_wal_and_snap_after_manifest_commit(
+        &self,
+        table: &str,
+        state: &mut TableState,
+        remove_snap: bool,
+    ) {
         if state.defer_wal_reset {
             state.wal_reset_pending = true;
-        } else {
-            init_wal_file(&self.wal_path(table))?;
+            state.wal_frames = 0;
+            state.wal_bytes = WAL_HEADER_LEN as u64;
+            return;
         }
-        state.wal_frames = 0;
-        state.wal_bytes = WAL_HEADER_LEN as u64;
-        Ok(())
+        let snap_res = if remove_snap {
+            remove_file_if_exists(&self.snap_path(table))
+        } else {
+            Ok(())
+        };
+        let wal_res = init_wal_file(&self.wal_path(table));
+        match (snap_res, wal_res) {
+            (Ok(()), Ok(())) => {
+                state.wal_reset_pending = false;
+                state.wal_frames = 0;
+                state.wal_bytes = WAL_HEADER_LEN as u64;
+            }
+            (s_res, w_res) => {
+                state.wal_reset_pending = true;
+                if let Err(err) = s_res {
+                    eprintln!(
+                        "[trajectdb] WARN: custom table '{}' manifest committed, but removing legacy snapshot failed ({err}); retrying on next WAL reset",
+                        state.schema.name
+                    );
+                }
+                if let Err(err) = w_res {
+                    eprintln!(
+                        "[trajectdb] WARN: custom table '{}' manifest committed, but WAL reset failed ({err}); keeping sequence {} and retrying WAL reset later",
+                        state.schema.name, state.next_seq
+                    );
+                }
+            }
+        }
     }
 
     /// Called once rows live only in the table directory (a flush, or a segment written
@@ -40508,6 +40956,7 @@ impl CustomTableStore {
             } else {
                 MAX_CTSEG_RAW_BYTES
             };
+            let wide_int_numeric = !self.node_local_legacy_wide_int_topk_for_table(state);
             crate::cluster::apply_level::with_worker_legacy_relational_type_coercion(
                 legacy_coercion,
                 || -> Result<()> {
@@ -40531,6 +40980,7 @@ impl CustomTableStore {
                                     &mut b_rows,
                                     &state.schema,
                                     shutdown_cancel,
+                                    wide_int_numeric,
                                 )
                             {
                                 for p in &written_paths {
@@ -40653,15 +41103,11 @@ impl CustomTableStore {
 
         state.retired_files.extend(old_paths);
         if reset_wal_and_snap {
-            remove_file_if_exists(&self.snap_path(table))?;
-            if state.defer_wal_reset {
-                state.wal_reset_pending = true;
-            } else {
-                init_wal_file(&self.wal_path(table))?;
-            }
+            self.reset_wal_and_snap_after_manifest_commit(table, state, true);
+        } else {
+            state.wal_frames = 0;
+            state.wal_bytes = WAL_HEADER_LEN as u64;
         }
-        state.wal_frames = 0;
-        state.wal_bytes = WAL_HEADER_LEN as u64;
         Ok(())
     }
 
@@ -51269,6 +51715,66 @@ fn ctseg_zone_map_payload_len(zone_map: Option<&ZoneMapRange>) -> usize {
     }
 }
 
+const CTSEG_LONG_TYPE_MARKER_PREFIX: &str = "Dynamic('long-type:";
+const CTSEG_LONG_TYPE_MARKER_SUFFIX: &str = "')";
+
+#[inline]
+fn is_json_shred_col_id(col_id: u32) -> bool {
+    (ct_json_shred::JSON_SHRED_COL_ID_START..ct_json_shred::JSON_SHRED_COL_ID_END).contains(&col_id)
+}
+
+fn ctseg_long_type_hash_hex(type_str: &str) -> String {
+    let digest = crate::crypto::blake3::hash(type_str.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn parse_ctseg_long_type_marker(type_str: &str) -> Option<&str> {
+    let hash = type_str
+        .strip_prefix(CTSEG_LONG_TYPE_MARKER_PREFIX)?
+        .strip_suffix(CTSEG_LONG_TYPE_MARKER_SUFFIX)?;
+    if hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
+/// Directory type string for a `.ctseg` entry. Types whose ClickHouse text fits in `u16` are
+/// written verbatim; longer types are encoded as `Dynamic('long-type:<64-hex-blake3>')` so
+/// both older readers (`CustomColType::Dynamic`) and schema-aware readers can open the segment.
+fn ctseg_dir_type_str(col_type: &CustomColType) -> String {
+    let type_s = col_type.to_ch_type_str();
+    if type_s.len() > u16::MAX as usize {
+        format!(
+            "{CTSEG_LONG_TYPE_MARKER_PREFIX}{}{CTSEG_LONG_TYPE_MARKER_SUFFIX}",
+            ctseg_long_type_hash_hex(&type_s)
+        )
+    } else {
+        type_s
+    }
+}
+
+/// Directory column name for a `.ctseg` entry. Regular columns are looked up by `col_id`, so
+/// names longer than `u16::MAX` outside the shredded sub-column range are truncated at a UTF-8
+/// character boundary; shredded sub-column names are returned unchanged so encoding refuses any
+/// over-limit entry.
+fn ctseg_dir_col_name(col_id: u32, col_name: &str) -> &str {
+    let max_len = u16::MAX as usize;
+    if col_name.len() <= max_len || is_json_shred_col_id(col_id) {
+        return col_name;
+    }
+    let mut end = max_len;
+    while end > 0 && !col_name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &col_name[..end]
+}
+
 /// Length of `encode_ctseg_directory(entries)` without building it.
 fn ctseg_directory_len(entries: &[CtsegColEntry]) -> usize {
     // Fixed part of an entry: col_id(4) + name_len(2) + type_len(2) + non_null(4) + offset(8)
@@ -51277,8 +51783,8 @@ fn ctseg_directory_len(entries: &[CtsegColEntry]) -> usize {
     let mut len = 4usize;
     for e in entries {
         let entry_len = FIXED_ENTRY_BYTES
-            + e.col_name.len()
-            + e.col_type.to_ch_type_str().len()
+            + ctseg_dir_col_name(e.col_id, &e.col_name).len()
+            + ctseg_dir_type_str(&e.col_type).len()
             + ctseg_zone_map_payload_len(e.zone_map.as_ref());
         len = len.saturating_add(entry_len);
     }
@@ -51319,17 +51825,33 @@ fn fit_ctseg_directory_zone_maps(entries: &mut [CtsegColEntry], limit: usize) {
     }
 }
 
-fn encode_ctseg_directory(entries: &[CtsegColEntry]) -> Vec<u8> {
+fn encode_ctseg_directory(entries: &[CtsegColEntry]) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(4 + entries.len() * 64);
     buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for e in entries {
         buf.extend_from_slice(&e.col_id.to_le_bytes());
-        let name_b = e.col_name.as_bytes();
-        buf.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        let name_b = ctseg_dir_col_name(e.col_id, &e.col_name).as_bytes();
+        let name_len = u16::try_from(name_b.len()).map_err(|_| {
+            DbError::InvalidArgument(format!(
+                ".ctseg column id {} name length {} exceeds {}-byte directory limit",
+                e.col_id,
+                name_b.len(),
+                u16::MAX
+            ))
+        })?;
+        buf.extend_from_slice(&name_len.to_le_bytes());
         buf.extend_from_slice(name_b);
-        let type_s = e.col_type.to_ch_type_str();
+        let type_s = ctseg_dir_type_str(&e.col_type);
         let type_b = type_s.as_bytes();
-        buf.extend_from_slice(&(type_b.len() as u16).to_le_bytes());
+        let type_len = u16::try_from(type_b.len()).map_err(|_| {
+            DbError::InvalidArgument(format!(
+                ".ctseg column id {} type length {} exceeds {}-byte directory limit",
+                e.col_id,
+                type_b.len(),
+                u16::MAX
+            ))
+        })?;
+        buf.extend_from_slice(&type_len.to_le_bytes());
         buf.extend_from_slice(type_b);
         buf.extend_from_slice(&e.non_null_count.to_le_bytes());
         buf.extend_from_slice(&e.offset.to_le_bytes());
@@ -51364,7 +51886,7 @@ fn encode_ctseg_directory(entries: &[CtsegColEntry]) -> Vec<u8> {
             }
         }
     }
-    buf
+    Ok(buf)
 }
 
 fn decode_ctseg_directory(raw: &[u8]) -> Result<Vec<CtsegColEntry>> {
@@ -51375,6 +51897,13 @@ fn decode_ctseg_directory(raw: &[u8]) -> Result<Vec<CtsegColEntry>> {
 /// occupy. Bytes after the last entry (the optional tile-index trailer) are not inspected here,
 /// which is also how every earlier reader of this format treats them.
 fn decode_ctseg_directory_entries(raw: &[u8]) -> Result<(Vec<CtsegColEntry>, usize)> {
+    decode_ctseg_directory_entries_with_schema(raw, None)
+}
+
+fn decode_ctseg_directory_entries_with_schema(
+    raw: &[u8],
+    schema: Option<&CustomTableSchema>,
+) -> Result<(Vec<CtsegColEntry>, usize)> {
     if raw.len() < 4 {
         return Err(DbError::Corruption("truncated .ctseg directory".into()));
     }
@@ -51414,7 +51943,19 @@ fn decode_ctseg_directory_entries(raw: &[u8]) -> Result<(Vec<CtsegColEntry>, usi
         }
         let type_str = std::str::from_utf8(&raw[pos..pos + type_len])
             .map_err(|e| DbError::Corruption(e.to_string()))?;
-        let col_type = CustomColType::parse_ch_type(type_str)?;
+        let col_type = if let Some(expected_hash) = parse_ctseg_long_type_marker(type_str) {
+            schema
+                .and_then(|s| s.columns.iter().find(|c| c.col_id == col_id))
+                .and_then(|col| {
+                    let full = col.col_type.to_ch_type_str();
+                    (full.len() > u16::MAX as usize
+                        && ctseg_long_type_hash_hex(&full) == expected_hash)
+                        .then(|| col.col_type.clone())
+                })
+                .unwrap_or(CustomColType::Dynamic)
+        } else {
+            CustomColType::parse_ch_type(type_str)?
+        };
         pos += type_len;
 
         let non_null_count = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
@@ -54809,8 +55350,8 @@ mod ctseg_tile_index_tests {
         assert_eq!(&dir_bytes[used..used + 4], CTSEG_TILE_INDEX_MAGIC);
         let with_trailer = decode_ctseg_directory(dir_bytes).unwrap();
         let without_trailer = decode_ctseg_directory(&dir_bytes[..used]).unwrap();
-        assert_eq!(encode_ctseg_directory(&with_trailer), encode_ctseg_directory(&entries));
-        assert_eq!(encode_ctseg_directory(&without_trailer), dir_bytes[..used].to_vec());
+        assert_eq!(encode_ctseg_directory(&with_trailer).unwrap(), encode_ctseg_directory(&entries).unwrap());
+        assert_eq!(encode_ctseg_directory(&without_trailer).unwrap(), dir_bytes[..used].to_vec());
         // The statistics held after the write are exactly those of the trailer on disk.
         let ctx_slice = parse_ctseg_directory_trailers(&dir_bytes[used..])
             .0
@@ -54946,7 +55487,7 @@ mod ctseg_tile_index_tests {
             e.offset = off;
             off += b.len() as u64;
         }
-        let mut dir = encode_ctseg_directory(&entries);
+        let mut dir = encode_ctseg_directory(&entries).unwrap();
         assert_eq!(dir.len(), used);
         dir.extend_from_slice(&trailer);
         let mut out = bytes[..60].to_vec();
@@ -55213,10 +55754,63 @@ mod ctseg_tile_index_tests {
         // nor changes any entry.
         let old = base_tree_decode_ctseg_directory(dir_bytes)
             .expect("the base-tree decoder accepts a directory with a trailer");
-        assert_eq!(encode_ctseg_directory(&old), encode_ctseg_directory(&entries));
-        assert_eq!(encode_ctseg_directory(&old), dir_bytes[..used].to_vec());
+        assert_eq!(encode_ctseg_directory(&old).unwrap(), encode_ctseg_directory(&entries).unwrap());
+        assert_eq!(encode_ctseg_directory(&old).unwrap(), dir_bytes[..used].to_vec());
         let old_plain = base_tree_decode_ctseg_directory(&dir_bytes[..used]).unwrap();
-        assert_eq!(encode_ctseg_directory(&old_plain), encode_ctseg_directory(&old));
+        assert_eq!(encode_ctseg_directory(&old_plain).unwrap(), encode_ctseg_directory(&old).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_tree_decoder_reads_long_type() {
+        let dir = tmp_dir("basedec_long_type");
+        let enum_entries: Vec<(String, i16)> = (0..5_000i16)
+            .map(|i| (format!("label_{i:08}"), i))
+            .collect();
+        let long_enum = CustomColType::Enum16(enum_entries);
+        assert!(
+            long_enum.to_ch_type_str().len() > u16::MAX as usize,
+            "test precondition: Enum16 type string must exceed u16::MAX"
+        );
+        let seg_path = {
+            let store = open_fast_store(&dir);
+            let schema = CustomTableSchema::new(
+                "tz_long_enum",
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("e", long_enum.clone()),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    "tz_long_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("e".into(), JsonValue::String("label_00000042".into())),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table("tz_long_enum").unwrap();
+            let g = store.tables.get("tz_long_enum").unwrap();
+            g.segments[0].path.clone()
+        };
+        let bytes = fs::read(&seg_path).unwrap();
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let dir_bytes = &bytes[CTSEG_HEADER_LEN..CTSEG_HEADER_LEN + dir_len];
+        let old = base_tree_decode_ctseg_directory(dir_bytes)
+            .expect("base-tree decoder must read a segment carrying a long-type marker");
+        let e_entry = old
+            .iter()
+            .find(|e| e.col_name == "e")
+            .expect("column e must be present in directory");
+        assert_eq!(
+            e_entry.col_type,
+            CustomColType::Dynamic,
+            "base-tree decoder must see long-type marker as Dynamic"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -55933,6 +56527,23 @@ fn write_ctseg_from_encoded_blocks_full(
             )));
         }
     }
+    // Validate shredded sub-column directory names and clear zone maps on over-long types
+    // (which serialize with a `Dynamic('long-type:...')` marker while keeping their exact
+    // `entry.col_type` in memory).
+    for entry in &mut entries {
+        if is_json_shred_col_id(entry.col_id) && entry.col_name.len() > u16::MAX as usize {
+            return Err(DbError::InvalidArgument(format!(
+                ".ctseg shredded column id {} name length {} exceeds {}-byte directory limit",
+                entry.col_id,
+                entry.col_name.len(),
+                u16::MAX
+            )));
+        }
+        if entry.col_type.to_ch_type_str().len() > u16::MAX as usize {
+            entry.zone_map = None;
+            entry.temporal_zm_mode = TemporalZmMode::Legacy;
+        }
+    }
     // Keep the directory under the reader's cap (large string zone maps are dropped). Under
     // Whole-DB TDE the directory is sealed, so leave room for the envelope.
     let dir_key_ring = key_ring.filter(|k| k.has_master_key());
@@ -55944,7 +56555,7 @@ fn write_ctseg_from_encoded_blocks_full(
     fit_ctseg_directory_zone_maps(&mut entries, dir_limit);
     // Compute exact (plaintext or AEAD-encrypted under Whole-DB TDE) directory length
     // & fill exact block offsets before writing the final directory bytes.
-    let mut dir_placeholder = encode_ctseg_directory(&entries);
+    let mut dir_placeholder = encode_ctseg_directory(&entries)?;
     // Optional per-tile index trailer: opt-in per table, plaintext segments only (never under a
     // master key or with an encrypted `__write_seq` block). It holds block-relative offsets only,
     // so the same bytes stay valid after the absolute block offsets are assigned below.
@@ -55987,7 +56598,7 @@ fn write_ctseg_from_encoded_blocks_full(
             entry.offset = cur_offset;
             cur_offset += entry.compressed_len as u64;
         }
-        let mut plain_dir = encode_ctseg_directory(&entries);
+        let mut plain_dir = encode_ctseg_directory(&entries)?;
         plain_dir.extend_from_slice(&int_stats_trailer);
         debug_assert_eq!(plain_dir.len(), dir_placeholder.len());
         let enc_dir = kr.encrypt(dir_aad.as_bytes(), &plain_dir)?;
@@ -56007,7 +56618,7 @@ fn write_ctseg_from_encoded_blocks_full(
             entry.offset = cur_offset;
             cur_offset += entry.compressed_len as u64;
         }
-        let mut plain_dir = encode_ctseg_directory(&entries);
+        let mut plain_dir = encode_ctseg_directory(&entries)?;
         plain_dir.extend_from_slice(&tile_trailer);
         plain_dir.extend_from_slice(&int_stats_trailer);
         debug_assert_eq!(plain_dir.len(), plain_dir_len);
@@ -57650,6 +58261,7 @@ fn open_ctseg_meta(
         CtsegSource::Local(path.to_path_buf()),
         file_len,
         table_name,
+        schema,
         expected_seg_id,
         key_ring,
     )?;
@@ -57773,6 +58385,7 @@ fn open_ctseg_meta_remote(
                 source,
                 actual_len,
                 table_name,
+                schema,
                 expected_seg_id,
                 key_ring,
             );
@@ -57813,6 +58426,7 @@ fn open_ctseg_meta_remote(
             source,
             actual_len,
             table_name,
+            schema,
             expected_seg_id,
             key_ring,
         )?;
@@ -57882,12 +58496,14 @@ fn open_ctseg_meta_remote(
     Ok(meta)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_ctseg_meta_from_reader(
     reader: &mut CtsegReader,
     path: PathBuf,
     source: CtsegSource,
     file_len: u64,
     table_name: &str,
+    schema: &CustomTableSchema,
     expected_seg_id: u64,
     key_ring: Option<&KeyRing>,
 ) -> Result<CtsegMeta> {
@@ -58017,7 +58633,8 @@ fn open_ctseg_meta_from_reader(
         (dir_bytes, false)
     };
 
-    let (entries, dir_entries_len) = decode_ctseg_directory_entries(&plain_dir_bytes)?;
+    let (entries, dir_entries_len) =
+        decode_ctseg_directory_entries_with_schema(&plain_dir_bytes, Some(schema))?;
     // Parse optional sequential directory trailers after the column entries:
     //   - `CTX1`: per-tile index trailer (plaintext V2 segments only)
     //   - `CTS1`: exact per-column integer stats trailer (plaintext & TDE V2 segments)
@@ -90478,14 +91095,19 @@ fn parse_time_partition_spec(schema: &CustomTableSchema) -> Option<CtTimePartiti
     }
 }
 
-fn sort_stored_rows_by_order_by(rows: &mut [StoredRow], schema: &CustomTableSchema) {
-    let _ = sort_stored_rows_by_order_by_cancellable(rows, schema, None);
+fn sort_stored_rows_by_order_by(
+    rows: &mut [StoredRow],
+    schema: &CustomTableSchema,
+    wide_int_numeric: bool,
+) {
+    let _ = sort_stored_rows_by_order_by_cancellable(rows, schema, None, wide_int_numeric);
 }
 
 fn sort_stored_rows_by_order_by_cancellable(
     rows: &mut [StoredRow],
     schema: &CustomTableSchema,
     shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    wide_int_numeric: bool,
 ) -> Result<()> {
     let check_shutdown = || -> Result<()> {
         if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
@@ -90501,19 +91123,20 @@ fn sort_stored_rows_by_order_by_cancellable(
     if rows.len() < 2 || schema.order_by.is_empty() {
         return Ok(());
     }
-    // Layout sort is strictly context-free (never reads thread-local apply-level state) so
-    // background flush/compaction and replicated apply threads produce identical segment order.
+    // Layout sort takes `wide_int_numeric` explicitly from the owning table's apply level so
+    // background/node-local maintenance and replicated apply threads agree at every apply level.
     let key_defs: Vec<(String, bool, CtWideIntKind)> = schema
         .order_by
         .iter()
         .filter_map(|ob| {
             let ci = find_schema_col_index(schema, ob)?;
             let col = &schema.columns[ci];
-            Some((
-                col.name.clone(),
-                col.col_type.is_temporal(),
-                CtWideIntKind::from_col_type(&col.col_type),
-            ))
+            let wide = if wide_int_numeric {
+                CtWideIntKind::from_col_type(&col.col_type)
+            } else {
+                CtWideIntKind::None
+            };
+            Some((col.name.clone(), col.col_type.is_temporal(), wide))
         })
         .collect();
     if key_defs.is_empty() {
@@ -97761,6 +98384,44 @@ fn try_multi_seg_q17_early_probe(
     Ok(Some((rows, pgm_skipped_atomic.load(AtomicOrdering::Relaxed))))
 }
 
+fn run_ungrouped_count_distinct_int_pass2(
+    parts_ref: &RadixPartChunks<i64>,
+    num_parts: usize,
+) -> Result<u64> {
+    let p2_workers = ct_worker_count().min(num_parts).max(1);
+    let next_p = AtomicUsize::new(0);
+    let next_p_ref = &next_p;
+    let worker_totals: Vec<u64> = run_ct_workers(p2_workers, |_| {
+        let mut set = FlatI64Set::with_capacity(4096);
+        let mut local_total = 0u64;
+        loop {
+            let p = next_p_ref.fetch_add(1, AtomicOrdering::Relaxed);
+            if p >= num_parts {
+                break;
+            }
+            ct_query_check()?;
+            let chunks = parts_ref.take_part(p);
+            if chunks.is_empty() {
+                continue;
+            }
+            let part_items: usize = chunks.iter().map(Vec::len).sum();
+            set.ensure_capacity_empty(part_items);
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                if (ci & 7) == 7 {
+                    ct_query_check()?;
+                }
+                for v in chunk {
+                    set.insert_checked(v)?;
+                }
+            }
+            local_total += set.len() as u64;
+            set.clear();
+        }
+        Ok(local_total)
+    })?;
+    Ok(worker_totals.into_iter().sum())
+}
+
 /// Radix Engine 4.1 — Multi-Segment Ungrouped `COUNT(DISTINCT Int64)` (`Q04`) via 64/256-way
 /// lock-free two-pass radix (`RadixPartChunks<i64>` -> worker-reused L2-resident `FlatI64Set`)!
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -97945,35 +98606,7 @@ fn execute_multi_seg_ungrouped_count_distinct_int(
     }
 
     // Pass 2 (100% LOCK-FREE!): steal `0..num_parts`, reuse ONE L2-resident `FlatI64Set` per worker!
-    let p2_workers = ct_worker_count().min(num_parts).max(1);
-    let next_p = AtomicUsize::new(0);
-    let next_p_ref = &next_p;
-    let worker_totals: Vec<u64> = run_ct_workers(p2_workers, |_| {
-        let mut set = FlatI64Set::with_capacity(4096);
-        let mut local_total = 0u64;
-        loop {
-            let p = next_p_ref.fetch_add(1, AtomicOrdering::Relaxed);
-            if p >= num_parts {
-                break;
-            }
-            let chunks = parts_ref.take_part(p);
-            if chunks.is_empty() {
-                continue;
-            }
-            let part_items: usize = chunks.iter().map(Vec::len).sum();
-            set.ensure_capacity_empty(part_items);
-            for chunk in chunks {
-                for v in chunk {
-                    set.insert(v);
-                }
-            }
-            local_total += set.len() as u64;
-            set.clear();
-        }
-        Ok(local_total)
-    })?;
-
-    let total: u64 = worker_totals.into_iter().sum();
+    let total = run_ungrouped_count_distinct_int_pass2(parts_ref, num_parts)?;
     let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
     if !ct_int_expr_legacy() {
         note_ct_sota_fast_path_hit();
@@ -100115,6 +100748,7 @@ fn execute_multi_seg_ungrouped_count_distinct_str(
             if p >= num_parts {
                 break;
             }
+            ct_query_check()?;
             let chunks = parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -101450,6 +102084,7 @@ fn try_execute_multi_seg_1int_count_distinct_int_non_dist_topk(
             if p >= P2_PARTS {
                 break;
             }
+            ct_query_check()?;
             let chunks = parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -102091,6 +102726,7 @@ fn execute_multi_seg_1int_count_distinct_int(
             if p >= num_parts {
                 break;
             }
+            ct_query_check()?;
             let chunks = parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -103174,6 +103810,7 @@ fn execute_multi_seg_1str_count_distinct_int(
             if p >= num_parts {
                 break;
             }
+            ct_query_check()?;
             let chunks = pair_parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -103251,6 +103888,7 @@ fn execute_multi_seg_1str_count_distinct_int(
                 if kp >= MERGE_PARTS {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = merge_parts_ref.take_part(kp);
                 if chunks.is_empty() {
                     continue;
@@ -103364,6 +104002,7 @@ fn execute_multi_seg_1str_count_distinct_int(
                 if kp >= MERGE_PARTS {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = merge_parts_ref.take_part(kp);
                 if chunks.is_empty() {
                     continue;
@@ -104844,6 +105483,7 @@ fn execute_multi_seg_1int_1str_count_distinct_int(
             if p >= num_parts {
                 break;
             }
+            ct_query_check()?;
             let chunks = pair_parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -104948,6 +105588,7 @@ fn execute_multi_seg_1int_1str_count_distinct_int(
                 if kp >= MERGE_PARTS {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = merge_parts_ref.take_part(kp);
                 if chunks.is_empty() {
                     continue;
@@ -105089,6 +105730,7 @@ fn execute_multi_seg_1int_1str_count_distinct_int(
                 if kp >= MERGE_PARTS {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = merge_parts_ref.take_part(kp);
                 if chunks.is_empty() {
                     continue;
@@ -105253,6 +105895,7 @@ fn execute_multi_seg_shape_a_1int(
             if fb_ref.load(AtomicOrdering::Relaxed) {
                 return Ok(None);
             }
+            crate::query::executor::check_active_query_limits()?;
             let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
             if idx >= active_segs.len() {
                 break;
@@ -105310,8 +105953,13 @@ fn execute_multi_seg_shape_a_1int(
                 }
                 let gv_nbm = view.null_bitmap();
                 let mut row = 0usize;
+                let mut batch_i = 0usize;
                 if let Some(bm) = gv_nbm {
                     while row < row_count {
+                        if (batch_i & 1) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
+                        batch_i += 1;
                         let take = (row_count - row).min(128);
                         view.unpack_i64_range(row, take, &mut ibuf[..take]);
                         let mut has_run = false;
@@ -105342,6 +105990,10 @@ fn execute_multi_seg_shape_a_1int(
                     let mut run_v = 0i64;
                     let mut run_len = 0u32;
                     while row < row_count {
+                        if (batch_i & 1) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
+                        batch_i += 1;
                         let take = (row_count - row).min(128);
                         view.unpack_i64_range(row, take, &mut ibuf[..take]);
                         for &v in &ibuf[..take] {
@@ -105708,10 +106360,12 @@ fn execute_multi_seg_shape_a_1int(
                 cmp_1int_topk(a, b, order_by)
             };
             loop {
+                crate::query::executor::check_active_query_limits()?;
                 let p = next_p_ref.fetch_add(1, AtomicOrdering::Relaxed);
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = parts_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -105719,7 +106373,10 @@ fn execute_multi_seg_shape_a_1int(
                 let part_items: usize = chunks.iter().map(IntRunChunk::len).sum();
                 map.reset_for_est(adaptive_part_est(part_items, seen_rows, seen_groups));
                 for chunk in chunks {
-                    for (&k, &c) in chunk.keys.iter().zip(chunk.cnts.iter()) {
+                    for (ci, (&k, &c)) in chunk.keys.iter().zip(chunk.cnts.iter()).enumerate() {
+                        if (ci & 1023) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
                         map.add(k, c as u64);
                     }
                 }
@@ -105792,6 +106449,7 @@ fn execute_multi_seg_shape_a_1int(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = parts_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -107652,6 +108310,7 @@ fn execute_multi_seg_shape_b_1str(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let p_wts = weighted_parts_ref.take_part(p);
                 if p_wts.is_empty() {
                     continue;
@@ -107793,6 +108452,7 @@ fn execute_multi_seg_shape_b_1str(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let p_wts = weighted_parts_ref.take_part(p);
                 if p_wts.is_empty() {
                     continue;
@@ -108809,6 +109469,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                                     if b >= n_buckets {
                                         break;
                                     }
+                                    ct_query_check()?;
                                     let chunks = parts_u32_ref.take_part(b);
                                     if chunks.is_empty() {
                                         continue;
@@ -109514,6 +110175,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                     if p >= num_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = parts_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -109938,6 +110600,7 @@ fn execute_multi_seg_shape_a2_1int_radix_single(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = parts_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -112501,6 +113164,7 @@ fn try_execute_multi_seg_q28_radix(
             if p >= Q28_RADIX_PARTS {
                 break;
             }
+            ct_query_check()?;
             let chunks = owned_parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
@@ -116012,6 +116676,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                     if p >= num_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = parts_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -116119,6 +116784,7 @@ fn execute_multi_seg_shape_c_2int_compact_radix(
                 if p >= num_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = parts_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -116971,6 +117637,7 @@ fn execute_multi_seg_shape_c_2int_inline(
                         if p >= num_parts {
                             break;
                         }
+                        ct_query_check()?;
                         let chunks = parts_ref.take_part(p);
                         if chunks.is_empty() {
                             continue;
@@ -117122,6 +117789,7 @@ fn execute_multi_seg_shape_c_2int_inline(
                     if p >= num_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = parts_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -120767,6 +121435,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_1int_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -120808,6 +121477,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_2c_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -120855,6 +121525,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_2w_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -120912,6 +121583,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                 if p >= lane1_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = l1_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -121085,6 +121757,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_1int_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -121122,6 +121795,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_2c_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -121165,6 +121839,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                     if p >= lane0_parts {
                         break;
                     }
+                    ct_query_check()?;
                     let chunks = l0_2w_ref.take_part(p);
                     if chunks.is_empty() {
                         continue;
@@ -121224,6 +121899,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
                 if p >= lane1_parts {
                     break;
                 }
+                ct_query_check()?;
                 let chunks = l1_ref.take_part(p);
                 if chunks.is_empty() {
                     continue;
@@ -126826,7 +127502,7 @@ impl TopKKey {
                 }
                 TopKKey::Int(*v)
             }
-            JsonValue::UInt(v) => {
+            JsonValue::UInt(v) if !crate::cluster::apply_level::legacy_wide_int_topk_active() => {
                 if tkind.is_temporal()
                     && let Some((lo, _)) = temporal_uint_ns_bounds(*v, *v)
                 {
@@ -126858,6 +127534,7 @@ impl TopKKey {
         desc: bool,
         tkind: CtTemporalKind,
         zm_mode: TemporalZmMode,
+        wide: CtWideIntKind,
     ) -> Option<Self> {
         let is_temporal = tkind.is_temporal();
         let temporal_v2 = is_temporal && !legacy_ct_temporal_apply();
@@ -126913,8 +127590,8 @@ impl TopKKey {
                 }
             }
             ZoneMapRange::Str { min, max } => {
-                if is_temporal {
-                    // Never trust lexicographic `ZoneMapRange::Str` as chronological!
+                if is_temporal || wide != CtWideIntKind::None {
+                    // Never trust lexicographic `ZoneMapRange::Str` as chronological or wide-int numeric!
                     None
                 } else {
                     Some(TopKKey::Str(if desc { max.clone() } else { min.clone() }))
@@ -134555,13 +135232,13 @@ mod tests {
             ct_dir_entry(6, "nóte", nullable, None),
         ];
         let full_len = ctseg_directory_len(&entries);
-        assert_eq!(full_len, encode_ctseg_directory(&entries).len());
+        assert_eq!(full_len, encode_ctseg_directory(&entries).unwrap().len());
         assert!(full_len > MAX_CTSEG_DIR_BYTES, "the directory must start over the reader cap");
 
         for limit in [MAX_CTSEG_DIR_BYTES, MAX_CTSEG_DIR_WRITE_BYTES] {
             let mut fitted = entries.clone();
             fit_ctseg_directory_zone_maps(&mut fitted, limit);
-            let encoded = encode_ctseg_directory(&fitted);
+            let encoded = encode_ctseg_directory(&fitted).unwrap();
             assert_eq!(ctseg_directory_len(&fitted), encoded.len());
             assert!(encoded.len() <= limit, "{} > {limit}", encoded.len());
             // Only the largest zone map goes; the 9 MiB one and the rest still fit.
@@ -134599,7 +135276,7 @@ mod tests {
         });
         let dir_len = ctseg_directory_len(&entries);
         assert_eq!(dir_len, target);
-        assert_eq!(dir_len, encode_ctseg_directory(&entries).len());
+        assert_eq!(dir_len, encode_ctseg_directory(&entries).unwrap().len());
         assert!(dir_len > MAX_CTSEG_DIR_WRITE_BYTES);
         assert!(dir_len <= MAX_CTSEG_DIR_BYTES);
 
@@ -134612,7 +135289,7 @@ mod tests {
         let mut sealed = entries.clone();
         fit_ctseg_directory_zone_maps(&mut sealed, MAX_CTSEG_DIR_WRITE_BYTES);
         assert!(sealed[0].zone_map.is_none());
-        assert!(encode_ctseg_directory(&sealed).len() <= MAX_CTSEG_DIR_WRITE_BYTES);
+        assert!(encode_ctseg_directory(&sealed).unwrap().len() <= MAX_CTSEG_DIR_WRITE_BYTES);
     }
 
     #[test]
@@ -134696,6 +135373,478 @@ mod tests {
         assert!(texts.iter().copied().max() == Some(big_max.as_str()), "scanned MAX(t)");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_long_enum16(count: usize) -> CustomColType {
+        let entries: Vec<(String, i16)> = (0..count)
+            .map(|i| (format!("lbl_{i:010}"), i as i16))
+            .collect();
+        let ty = CustomColType::Enum16(entries);
+        assert!(
+            ty.to_ch_type_str().len() > u16::MAX as usize,
+            "long Enum16 type text must exceed u16::MAX"
+        );
+        ty
+    }
+
+    #[test]
+    fn long_enum16_survives_restart() {
+        let dir = temp_test_dir("long_enum16_restart");
+        let table = "long_enum16_tbl";
+        let long_enum = make_long_enum16(5_000);
+        let long_col_name = "c".repeat(70_000);
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("e", long_enum.clone()),
+                    CustomColDef::new(long_col_name.clone(), CustomColType::Int64),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(1)),
+                            ("e".into(), JsonValue::String("lbl_0000000100".into())),
+                            (long_col_name.clone(), JsonValue::Int(10)),
+                        ]),
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(2)),
+                            ("e".into(), JsonValue::String("lbl_0000004500".into())),
+                            (long_col_name.clone(), JsonValue::Int(20)),
+                        ]),
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(3)),
+                            ("e".into(), JsonValue::String("lbl_0000000100".into())),
+                            (long_col_name.clone(), JsonValue::Int(30)),
+                        ]),
+                    ],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        {
+            let guard = store.tables.read().unwrap();
+            let st = guard.get(table).unwrap();
+            assert_eq!(st.segments.len(), 1);
+            let enum_col_id = st.schema.columns[1].col_id;
+            assert_eq!(
+                st.segments[0].cols_by_id[&enum_col_id].col_type,
+                long_enum,
+                "reopened segment must restore exact Enum16 schema type"
+            );
+            assert!(
+                st.segments[0].cols_by_id[&enum_col_id].zone_map.is_none(),
+                "over-long type entry must clear zone_map"
+            );
+        }
+
+        // Filter on Enum16 column.
+        let filtered = store
+            .scan_rows_filtered(
+                table,
+                false,
+                &[CustomScanPredicate::eq(
+                    "e",
+                    JsonValue::String("lbl_0000004500".into()),
+                )],
+                None,
+            )
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].get("id"), Some(&JsonValue::Int(2)));
+        assert_eq!(filtered[0].get(&long_col_name), Some(&JsonValue::Int(20)));
+
+        // GROUP BY on Enum16 column.
+        let mut grouped = store
+            .aggregate_columnar_fast_multi_topk(
+                table,
+                false,
+                &[],
+                &["e".into()],
+                &[CustomFastAgg::CountStar, CustomFastAgg::SumCol(long_col_name.clone())],
+                None,
+            )
+            .unwrap()
+            .expect("GROUP BY e must succeed");
+        grouped.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].0, vec![JsonValue::String("lbl_0000000100".into())]);
+        assert_eq!(grouped[0].1[0], JsonValue::Int(2));
+        assert_eq!(grouped[0].1[1], JsonValue::Int(40));
+        assert_eq!(grouped[1].0, vec![JsonValue::String("lbl_0000004500".into())]);
+        assert_eq!(grouped[1].1[0], JsonValue::Int(1));
+        assert_eq!(grouped[1].1[1], JsonValue::Int(20));
+
+        // MIN / MAX on Enum16 column.
+        let minmax = store
+            .aggregate_columnar_fast_multi_topk(
+                table,
+                false,
+                &[],
+                &[],
+                &[
+                    CustomFastAgg::MinCol("e".into()),
+                    CustomFastAgg::MaxCol("e".into()),
+                ],
+                None,
+            )
+            .unwrap()
+            .expect("MIN/MAX(e) must succeed");
+        assert_eq!(
+            minmax[0].1,
+            vec![
+                JsonValue::String("lbl_0000000100".into()),
+                JsonValue::String("lbl_0000004500".into()),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_json_path_boundary() {
+        let dir = temp_test_dir("long_json_path_boundary");
+        let table = "t_json_boundary";
+        let exact_key;
+        let over_key;
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("j", CustomColType::Json),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            let j_col_id = {
+                let guard = store.tables.read().unwrap();
+                guard.get(table).unwrap().schema.columns[1].col_id
+            };
+            let prefix_len = format!("__jshred:{j_col_id}:0:").len();
+            let max_key_len = (u16::MAX as usize) - prefix_len;
+            exact_key = "k".repeat(max_key_len);
+            over_key = "m".repeat(max_key_len + 1);
+            assert_eq!(prefix_len + exact_key.len(), u16::MAX as usize);
+            assert_eq!(prefix_len + over_key.len(), (u16::MAX as usize) + 1);
+
+            let mut j_map = BTreeMap::new();
+            j_map.insert(exact_key.clone(), JsonValue::Int(42));
+            j_map.insert(over_key.clone(), JsonValue::Int(99));
+            store
+                .insert_rows(
+                    table,
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("j".into(), JsonValue::Object(j_map)),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert!(
+            store.resolve_json_subcol(table, "j", &exact_key).is_some(),
+            "65,535-byte full shredded directory name must be promoted"
+        );
+        assert!(
+            store.resolve_json_subcol(table, "j", &over_key).is_none(),
+            "65,536-byte full shredded directory name must stay in residual JSON"
+        );
+        {
+            let guard = store.tables.read().unwrap();
+            let seg = &guard.get(table).unwrap().segments[0];
+            assert!(
+                seg.cols_by_id
+                    .values()
+                    .any(|e| is_json_shred_col_id(e.col_id) && e.col_name.len() == u16::MAX as usize),
+                "segment directory must contain the exact 65,535-byte promoted entry"
+            );
+        }
+        let rows = store.scan_rows(table, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        let j_obj = rows[0].get("j").unwrap().as_object().unwrap();
+        assert_eq!(j_obj.get(&exact_key), Some(&JsonValue::Int(42)));
+        assert_eq!(j_obj.get(&over_key), Some(&JsonValue::Int(99)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_json_path_over_limit() {
+        let dir = temp_test_dir("nested_json_path_over_limit");
+        let table = "t_nested_json";
+        let keys: Vec<String> = (0..8u8)
+            .map(|i| std::iter::repeat_n((b'a' + i) as char, 9_000).collect())
+            .collect();
+        let joined_path = keys.join(".");
+        assert!(joined_path.len() > u16::MAX as usize);
+
+        let mut nested = JsonValue::Int(777);
+        for k in keys.iter().rev() {
+            let mut m = BTreeMap::new();
+            m.insert(k.clone(), nested);
+            nested = JsonValue::Object(m);
+        }
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("j", CustomColType::Json),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("j".into(), nested.clone()),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert!(
+            store.resolve_json_subcol(table, "j", &joined_path).is_none(),
+            "joined nested path > 65,535 bytes must remain in residual JSON"
+        );
+        let rows = store.scan_rows(table, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        let mut cur = rows[0].get("j").unwrap();
+        for k in &keys {
+            cur = cur.as_object().unwrap().get(k).unwrap();
+        }
+        assert_eq!(cur, &JsonValue::Int(777));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_type_keeps_exact_decimal() {
+        let dir = temp_test_dir("long_type_exact_decimal");
+        let table = "t_tuple_enum_dec";
+        let enum_entries: Vec<(String, i16)> = (0..5_000i16)
+            .map(|i| (format!("lbl_{i:010}"), i))
+            .collect();
+        let tuple_ty = CustomColType::Tuple(vec![
+            CustomColType::Enum16(enum_entries),
+            CustomColType::Decimal {
+                precision: 38,
+                scale: 10,
+            },
+        ]);
+        assert!(tuple_ty.to_ch_type_str().len() > u16::MAX as usize);
+        let exact_dec = "12345678901234567890.1234567891";
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("v", tuple_ty.clone()),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        (
+                            "v".into(),
+                            JsonValue::Array(vec![
+                                JsonValue::String("lbl_0000001234".into()),
+                                JsonValue::String(exact_dec.into()),
+                            ]),
+                        ),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        // Reopen after flush, check exact decimal digits, then compact (OPTIMIZE) and reopen again.
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let rows = store.scan_rows(table, false).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get("v"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("lbl_0000001234".into()),
+                    JsonValue::String(exact_dec.into()),
+                ]))
+            );
+            store.compact_table(table).unwrap();
+        }
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let rows = store.scan_rows(table, false).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get("v"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("lbl_0000001234".into()),
+                    JsonValue::String(exact_dec.into()),
+                ]))
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_type_modified_then_reopened() {
+        let dir = temp_test_dir("long_type_modified_reopen");
+        let table = "t_enum_mod_str";
+        let enum_entries: Vec<(String, i16)> = (0..5_000i16)
+            .map(|i| (format!("lbl_{i:010}"), i))
+            .collect();
+        let long_enum = CustomColType::Enum16(enum_entries);
+        assert!(long_enum.to_ch_type_str().len() > u16::MAX as usize);
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("e", long_enum),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(1)),
+                            ("e".into(), JsonValue::String("lbl_0000000100".into())),
+                        ]),
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(2)),
+                            ("e".into(), JsonValue::String("lbl_0000004500".into())),
+                        ]),
+                    ],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+            store
+                .modify_column(
+                    table,
+                    "e",
+                    CustomColType::String,
+                    None,
+                    None,
+                    false,
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        {
+            let guard = store.tables.read().unwrap();
+            let st = guard.get(table).unwrap();
+            let col_id = st.schema.columns[1].col_id;
+            assert_eq!(
+                st.segments[0].cols_by_id[&col_id].col_type,
+                CustomColType::Dynamic,
+                "after MODIFY COLUMN to String, mismatched long-type hash must decode as Dynamic"
+            );
+        }
+        let mut rows = store.scan_rows(table, false).unwrap();
+        rows.sort_by_key(|r| r.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("e"), Some(&JsonValue::String("lbl_0000000100".into())));
+        assert_eq!(rows[1].get("e"), Some(&JsonValue::String("lbl_0000004500".into())));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_key_levels_and_wal() {
+        let big_key = "a".repeat(70_000);
+        let mut expected_j = BTreeMap::new();
+        expected_j.insert(big_key.clone(), JsonValue::Int(1));
+        let expected_j = JsonValue::Object(expected_j);
+
+        for level in [1u32, 2u32] {
+            let dir = temp_test_dir(&format!("long_key_lvl_{level}_wal_tde"));
+            let table = "t_wal_lvl";
+            let kr = KeyRing::new(1, [73 + level as u8; 32]);
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+
+            // Step 1: write row to WAL without flushing, then drop.
+            {
+                let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+                let schema = CustomTableSchema::new(
+                    table,
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("j", CustomColType::Json),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                );
+                store.create_table(schema, false).unwrap();
+                store
+                    .insert_rows(
+                        table,
+                        vec![CustomRow::from([
+                            ("id".into(), JsonValue::Int(1)),
+                            ("j".into(), expected_j.clone()),
+                        ])],
+                    )
+                    .unwrap();
+            }
+
+            // Step 2: reopen to replay from WAL, verify row, then flush to TDE-sealed .ctseg.
+            {
+                let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+                let wal_rows = store.scan_rows(table, false).unwrap();
+                assert_eq!(wal_rows.len(), 1);
+                assert_eq!(wal_rows[0].get("id"), Some(&JsonValue::Int(1)));
+                assert_eq!(wal_rows[0].get("j"), Some(&expected_j));
+                store.flush_table(table).unwrap();
+            }
+
+            // Step 3: reopen from TDE-sealed .ctseg and verify row is intact.
+            {
+                let store = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
+                let seg_rows = store.scan_rows(table, false).unwrap();
+                assert_eq!(seg_rows.len(), 1);
+                assert_eq!(seg_rows[0].get("id"), Some(&JsonValue::Int(1)));
+                assert_eq!(seg_rows[0].get("j"), Some(&expected_j));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// A later release may add keys to a custom table's catalog entry, for example a per-table
@@ -147805,6 +148954,116 @@ mod tests {
     }
 
     #[test]
+    fn test_ungrouped_count_distinct_int_pass2_observes_cancel_deadline_and_deterministic_hash() {
+        // 1. `ct_mul_hash_u64` stays strictly deterministic across replicas/processes (matching
+        //    the fixed Fibonacci hash so unordered `GROUP BY ... LIMIT` output never diverges).
+        for x in [0u64, 1, 42, 123_456_789, u64::MAX] {
+            let expected = {
+                let h = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                h ^ (h >> 32)
+            };
+            assert_eq!(ct_mul_hash_u64(x), expected);
+        }
+
+        let build_parts = || {
+            let parts = RadixPartChunks::<i64>::new(64);
+            for p in 0..64usize {
+                let chunk: Vec<i64> = (0..64i64).map(|i| (p as i64) * 1_000 + i).collect();
+                parts.push_chunk(p, chunk);
+            }
+            parts
+        };
+
+        // 2. Positive control: active uncancelled budget returns exact distinct total 64 * 64 = 4096.
+        {
+            let parts = build_parts();
+            let budget = CtQueryBudget::new(
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+                Arc::new(AtomicBool::new(false)),
+                0,
+                Arc::new(AtomicUsize::new(0)),
+            );
+            let _scope = enter_ct_query_budget(Some(budget));
+            let total = run_ungrouped_count_distinct_int_pass2(&parts, 64)
+                .expect("uncancelled pass 2 must succeed");
+            assert_eq!(total, 4_096);
+        }
+
+        // 3. Cancelled flag aborts pass 2 immediately with QueryCancelled without draining partitions.
+        {
+            let parts = build_parts();
+            let cancel = Arc::new(AtomicBool::new(true));
+            let budget = CtQueryBudget::new(None, cancel, 0, Arc::new(AtomicUsize::new(0)));
+            let _scope = enter_ct_query_budget(Some(budget));
+            let err = run_ungrouped_count_distinct_int_pass2(&parts, 64)
+                .expect_err("cancelled pass 2 must abort");
+            assert!(
+                matches!(err, DbError::QueryCancelled(_)),
+                "expected QueryCancelled, got {err:?}"
+            );
+            let remaining: usize = (0..64).map(|p| parts.take_part(p).len()).sum();
+            assert_eq!(
+                remaining, 64,
+                "cancelled pass 2 must stop before taking partitions (remaining={remaining})"
+            );
+        }
+
+        // 4. Expired deadline aborts pass 2 immediately with Timeout without draining partitions.
+        {
+            let parts = build_parts();
+            let expired = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(5))
+                .unwrap_or_else(std::time::Instant::now);
+            let budget = CtQueryBudget::new(
+                Some(expired),
+                Arc::new(AtomicBool::new(false)),
+                0,
+                Arc::new(AtomicUsize::new(0)),
+            );
+            let _scope = enter_ct_query_budget(Some(budget));
+            let err = run_ungrouped_count_distinct_int_pass2(&parts, 64)
+                .expect_err("expired pass 2 must time out");
+            assert!(
+                matches!(err, DbError::Timeout(_)),
+                "expected Timeout, got {err:?}"
+            );
+            let remaining: usize = (0..64).map(|p| parts.take_part(p).len()).sum();
+            assert_eq!(
+                remaining, 64,
+                "expired pass 2 must stop before taking partitions (remaining={remaining})"
+            );
+        }
+
+        // 5. Probe-bounded `insert_checked` aborts promptly on colliding keys under tight deadline.
+        {
+            const INV_FIB: u64 = 0xF1DE_83E1_9937_733D;
+            let parts = RadixPartChunks::<i64>::new(1);
+            let mut colliding = Vec::with_capacity(16_384);
+            for k in 1..=16_384u64 {
+                let h = k << 16;
+                let y = h ^ (h >> 32);
+                colliding.push(y.wrapping_mul(INV_FIB) as i64);
+            }
+            parts.push_chunk(0, colliding);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1);
+            let budget = CtQueryBudget::new(
+                Some(deadline),
+                Arc::new(AtomicBool::new(false)),
+                0,
+                Arc::new(AtomicUsize::new(0)),
+            );
+            let _scope = enter_ct_query_budget(Some(budget));
+            let t0 = std::time::Instant::now();
+            let res = run_ungrouped_count_distinct_int_pass2(&parts, 1);
+            let elapsed = t0.elapsed();
+            assert!(
+                matches!(res, Err(DbError::Timeout(_))) || elapsed < std::time::Duration::from_millis(100),
+                "colliding pass 2 must either time out promptly or finish fast: res={res:?}, elapsed={elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_ungrouped_header_only_fdbp_dict_nulls_and_multi_seg_overlap() {
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_hdr_distinct_{}_{}",
@@ -151608,7 +152867,13 @@ mod scan_perf_tests {
                 "legacy mixed int+string DateTime64({p}) must not false-prune"
             );
             assert!(
-                TopKKey::from_zone_map_bound(&mixed_zm, false, tk, TemporalZmMode::Legacy)
+                TopKKey::from_zone_map_bound(
+                    &mixed_zm,
+                    false,
+                    tk,
+                    TemporalZmMode::Legacy,
+                    CtWideIntKind::None,
+                )
                     .is_none(),
                 "TopKKey zone-map bound on mixed DateTime64({p}) must be None"
             );
@@ -151637,7 +152902,13 @@ mod scan_perf_tests {
                 "DateTime64({p}) CanonicalNs 2026 must prune 2025"
             );
             assert_eq!(
-                TopKKey::from_zone_map_bound(&zm_2026, true, tk, TemporalZmMode::CanonicalNs),
+                TopKKey::from_zone_map_bound(
+                    &zm_2026,
+                    true,
+                    tk,
+                    TemporalZmMode::CanonicalNs,
+                    CtWideIntKind::None,
+                ),
                 Some(TopKKey::Temporal(Some(ns_2026), None)),
                 "DateTime64({p}) CanonicalNs TopKKey bound must be exact level-2 signed Temporal bound"
             );
@@ -156292,7 +157563,7 @@ mod ctseg_cts1_stats_and_bloom_tests {
             e.offset = off;
             off += b.len() as u64;
         }
-        let new_dir = encode_ctseg_directory(&entries);
+        let new_dir = encode_ctseg_directory(&entries).unwrap();
         assert_eq!(new_dir.len(), used);
 
         let mut out = bytes[..56].to_vec();
