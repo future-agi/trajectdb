@@ -1104,7 +1104,7 @@ fn experiments_pareto_and_diff_handle_ungraded_metric() {
     );
     assert_eq!(pareto_resp.status, 200);
     let pareto_json = json::parse(&String::from_utf8_lossy(&pareto_resp.body)).unwrap();
-    let frontier: Vec<&str> = pareto_json
+    let production: Vec<&str> = pareto_json
         .get("pareto_frontier")
         .and_then(JsonValue::as_array)
         .unwrap()
@@ -1112,13 +1112,13 @@ fn experiments_pareto_and_diff_handle_ungraded_metric() {
         .filter_map(JsonValue::as_str)
         .collect();
     assert!(
-        !frontier.contains(&"exp_ungraded"),
-        "ungraded experiment must NOT join Pareto frontier: {frontier:?}"
+        !production.contains(&"exp_ungraded"),
+        "ungraded experiment must NOT join Pareto production: {production:?}"
     );
-    assert!(frontier.contains(&"exp_graded"), "graded run must be on frontier: {frontier:?}");
+    assert!(production.contains(&"exp_graded"), "graded run must be on production: {production:?}");
     assert!(
-        frontier.contains(&"exp_zero_score"),
-        "genuinely 0.0-scored cheaper run must remain eligible for frontier: {frontier:?}"
+        production.contains(&"exp_zero_score"),
+        "genuinely 0.0-scored cheaper run must remain eligible for production: {production:?}"
     );
 
     let exps = pareto_json
@@ -2719,7 +2719,7 @@ fn multiraft_level2_geo_trace_tenant_stamping_is_replica_deterministic() {
     dbs[leader_idx].flush().unwrap();
     dbs[leader_idx].purge_trace(&deleted_tid).unwrap();
     // Contested trace on leader: one eu-corp span + one us-corp span (written with US policy
-    // bypassed only via direct span seed? Wait: use eu-corp + eu-corp-2 both pinned to eu-west-1
+    // circumvention only via direct span seed? Wait: use eu-corp + eu-corp-2 both pinned to eu-west-1
     // so both spans ingest cleanly in eu-west-1 while still contesting the trace across 2 tenants!).
     let eu_reg = RegionId::new("eu-west-1").unwrap();
     for db in &dbs {

@@ -219,7 +219,7 @@ impl QueryPlan {
 
 /// Extract sound literal >=3-byte substring pieces from a SQL `LIKE`/`ILIKE` pattern
 /// (splits on `%`, `_`, and `\` escapes so needles remain 100% sound with zero false negatives
-/// under both Standard SQL and ClickHouse `LIKE` backslash-escape dialects — `TRA-21`).
+/// under both Standard SQL and ClickHouse `LIKE` backslash-escape dialects).
 fn extract_like_literal_needles(pattern: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -257,7 +257,7 @@ fn extract_like_literal_needles(pattern: &str) -> Vec<String> {
 /// callers route the needle to `upper_*_trigram_needles` so pruning runs ONLY on segments
 /// where `!zm.has_upper_case_expansion` (keeping full bloom pruning on ASCII segments while
 /// preserving 100% soundness on `ß`->`SS`, `ﬁ`->`FI`, `ı`->`I`, `ſ`->`S`).
-/// A case mapping nested UNDER `UPPER` is never unwrapped (TRA-81): `UPPER(LOWER(x))` maps `ẞ`
+/// A case mapping nested UNDER `UPPER` is never unwrapped: `UPPER(LOWER(x))` maps `ẞ`
 /// (whose own uppercase does not expand, so its segment is not flagged) to `ß` and then to `SS`.
 fn unwrap_trigram_target(expr: &Expr) -> (&Expr, bool) {
     match expr {
@@ -612,7 +612,7 @@ fn extract_pushdown_hints_depth(expr: &Expr, hints: &mut PushdownHints, or_depth
                     }
                     // Numeric attribute comparisons also accept parseable
                     // strings such as "0503" and "5.03e2". The text Bloom
-                    // cannot prove absence of a numeric value (TRA-318).
+                    // cannot prove absence of a numeric value.
                     (BinOp::Eq, Literal::Int(_) | Literal::Float(_)) => {}
                     (BinOp::Eq, Literal::Bool(b)) if !is_array_path => {
                         hints.attr_eq_filters.push((

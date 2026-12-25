@@ -5244,7 +5244,7 @@ impl IncrementalRollupEngine {
                 .store(count, Ordering::Release);
         }
 
-        // Decode optional trailing `RLWW01` / `RLWW02` LWW seen-span & retention state (`TRA-282`).
+        // Decode optional trailing `RLWW01` / `RLWW02` LWW seen-span & retention state.
         if pos + 6 <= raw.len()
             && (&raw[pos..pos + 6] == b"RLWW01" || &raw[pos..pos + 6] == b"RLWW02")
         {

@@ -6,7 +6,7 @@ Run from the repository root:
 
     python3 -m unittest benchmarks/tpch/test_check_tpch_parity.py -v
 
-tests/tra178_412_bench_table_checks.rs runs this file under cargo nextest. DuckDB is not needed:
+tests/bench_table_checks.rs runs this file under cargo nextest. DuckDB is not needed:
 `main()` imports it lazily, and the tests that call `main()` substitute a stub module.
 """
 import argparse

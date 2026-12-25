@@ -316,7 +316,7 @@ As in ClickHouse, `toDate`, `toStartOfYear`, `toStartOfQuarter`, and `dateAdd`/`
 | **`toUnixTimestamp64Micro`** | — | `toUnixTimestamp64Micro(ts)` | `Nullable(Int64)` | Converts timestamp to Unix epoch **microseconds**. |
 | **`toUnixTimestamp64Nano`** | — | `toUnixTimestamp64Nano(ts)` | `Nullable(Int64)` | Converts timestamp to Unix epoch **nanoseconds**. |
 
-See the [calendar test cases](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra10_date_trunc.rs) for interval arithmetic and week modes.
+See the [calendar test cases](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_date_trunc.rs) for interval arithmetic and week modes.
 
 `formatDateTime` supports `%Y` and `%y` for four- and two-digit years, `%m` for month, `%d` for day, `%H` for hour, `%M` for minute, `%S` for second, `%F` for ISO date, `%T` for clock time, `%w` for Sunday-based weekday starting at zero, `%u` for ISO weekday, `%j` for day of year and `%%` for a percent sign.
 

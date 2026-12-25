@@ -386,7 +386,7 @@ pub(crate) fn authenticate_http_request_with_policy(
             || (req.method == "GET" && parse_query_param(&req.query, "query").is_some()));
     let supplied_key = extract_supplied_api_key(req, is_clickhouse_sql);
     // Reject non-canonical paths defensively even if `handle_request` is called directly in-process,
-    // including trailing `/.`, `/..`, percent-encoded dot segments, or control bytes (`[RT5-P1-6]`).
+    // including trailing `/.`, `/..`, percent-encoded dot segments, or control bytes.
     let has_forbidden_segment = req.path.split('/').any(|seg| {
         if seg == "." || seg == ".." {
             return true;
@@ -413,7 +413,7 @@ pub(crate) fn authenticate_http_request_with_policy(
     // local-dev mode), `authenticate_http_bearer` permits an anonymous local superuser, while
     // `HttpOriginPolicy` + `check_cross_site_request_with_policy` (`src/server/http.rs`) block
     // cross-origin, Origin-less `Sec-Fetch-Site: cross-site|same-site` mutating/SQL, and DNS-rebinding
-    // requests, and `GET /?query=` / `GET /api/v1/query` enforce read-only SQL (`TRA-52`).
+    // requests, and `GET /?query=` / `GET /api/v1/query` enforce read-only SQL.
     let (is_health_or_metrics_probe, is_public_ui) = public_probe_or_ui_route(req);
     let is_public_probe_or_ui = is_health_or_metrics_probe || is_public_ui;
     let is_protected = !is_public_probe_or_ui;
@@ -618,7 +618,7 @@ fn check_multi_raft_replica_http_write_guard(req: &HttpRequest) -> Option<HttpRe
             }
             // Classify the text the handler runs: it strips a trailing `FORMAT <fmt>` /
             // `SETTINGS ...` first, which would otherwise make a write fail to parse here and
-            // pass the first-word fallback (`TRA-15`). The unstripped text is checked too.
+            // pass the first-word fallback. The unstripped text is checked too.
             let (handler_sql, _) = strip_trailing_clickhouse_format(&sql_text);
             !sql_text.trim().is_empty()
                 && (!crate::query::executor::is_read_only_sql_allow_parse_err(&sql_text)
@@ -935,7 +935,7 @@ fn principal_is_unscoped_admin_for_apply(
 }
 /// Dispatch an HTTP request using an already-verified [`AuthenticatedPrincipal`].
 /// Called both by [`handle_request`] (after external listener guards) and directly by
-/// Multi-Raft deterministic state-machine apply (`MultiRaftCmd::ApplyLocalHttpWrite`, `TRA-15`).
+/// Multi-Raft deterministic state-machine apply (`MultiRaftCmd::ApplyLocalHttpWrite`).
 pub fn handle_request_with_principal(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -1004,11 +1004,11 @@ pub fn handle_request_with_principal(
 
     // A read-only request never creates attestation key material: for the rest of this request
     // the key helpers only load existing keys (GET /api/v1/security/attestation-key, read-only SQL
-    // such as `SHOW ATTESTATION PUBLIC KEY` / `PROVE TRACE`) and otherwise return 403 (`TRA-74`).
+    // such as `SHOW ATTESTATION PUBLIC KEY` / `PROVE TRACE`) and otherwise return 403.
     let _ro_key_scope =
         request_is_read_only(req).then(crate::engine::ReadOnlyKeyMaterialScope::enter);
 
-    // Server-side `X-TrajectDB-Read-Only: 1` enforcement (`TRA-74`):
+    // Server-side `X-TrajectDB-Read-Only: 1` enforcement:
     // Block all non-read-only mutating HTTP routes (including POST /api/v1/branches, POST /api/v1/spans,
     // POST /mcp, DELETE/PUT/PATCH, etc.) with HTTP 403 while permitting GET/HEAD/OPTIONS and read-only
     // SQL/export endpoints (whose SQL handlers enforce `is_read_only_sql_stmt` on the AST).
@@ -3133,6 +3133,8 @@ fn image_body_names_owner(val: &JsonValue) -> bool {
     })
 }
 
+pub(crate) type StampedImageOwnerResult = std::result::Result<(Option<Vec<u8>>, bool), (u16, String)>;
+
 /// Leader side of a replicated `POST /api/v1/media/image`. Resolves the owner as a single node
 /// does (the body's fields, else the caller's policy scopes), with the same `400` and `403`
 /// checks, and writes the resolved `user_id` and `attributes` into the body. A
@@ -3140,12 +3142,11 @@ fn image_body_names_owner(val: &JsonValue) -> bool {
 /// changed, and whether the image has an owner; the caller marks an owned entry in the Raft log
 /// envelope, which the body cannot do. A body that is not a JSON object is left unchanged; apply
 /// rejects it on every replica.
-#[allow(clippy::type_complexity)]
 pub(crate) fn stamp_replicated_image_owner(
     db: &TrajectDb,
     body: &[u8],
     principal: &AuthenticatedPrincipal,
-) -> std::result::Result<(Option<Vec<u8>>, bool), (u16, String)> {
+) -> StampedImageOwnerResult {
     let Some(JsonValue::Object(mut fields)) =
         std::str::from_utf8(body).ok().and_then(|s| json::parse(s).ok())
     else {
@@ -5904,7 +5905,7 @@ fn handle_otlp_traces(
     }
 }
 
-/// Map `db.ingest_spans` errors to OTLP/HTTP-compliant status codes (`TRA-55`).
+/// Map `db.ingest_spans` errors to OTLP/HTTP-compliant status codes.
 ///
 /// Per the OTLP/HTTP specification, exporters retry ONLY `429`, `502`, `503`, and `504` (treating
 /// `400` and `500` as permanent drops). Client payload/argument errors stay `400`, authz errors
@@ -7044,7 +7045,7 @@ fn handle_ingest_spans_impl(
     } else if dedup_span_id {
         if preserve_internal_rls_scope {
             // Authenticated admin `/api/v1/internal/shard/import` carries server-stamped
-            // `__trajectdb_rls_scope` from the source shard (`TRA-13`); preserve it intact!
+            // `__trajectdb_rls_scope` from the source shard; preserve it intact!
             let span_count = spans.len();
             // The import trusts the stamps in the batch, so it starts only after its audit intent
             // is recorded: a batch whose intent cannot be written is refused and imports nothing.
@@ -8481,7 +8482,7 @@ fn handle_query_get(
         .get("x-trajectdb-exclude-migrated-to")
         .and_then(|v| crate::query::executor::RebalanceExcludeFilter::parse_header(v))
         .map(std::sync::Arc::new);
-    // HTTP `GET /api/v1/query` is always strictly read-only (`TRA-52`): browsers omit `Origin`
+    // HTTP `GET /api/v1/query` is always strictly read-only: browsers omit `Origin`
     // on no-cors GETs, so mutating SQL must use `POST`.
     let read_only = true;
     let branch_opt = resolve_request_branch_opt(req, None);
@@ -8963,7 +8964,7 @@ pub(crate) fn query_error_response(e: &crate::error::DbError) -> HttpResponse {
 }
 
 /// HTTP status and `X-TrajectDB-Error-Class` value for a `DbError`, decided by the error
-/// variant (shared by the SQL route and the ClickHouse HTTP write legs, `TRA-62`/`TRA-63`).
+/// variant (shared by the SQL route and the ClickHouse HTTP write legs).
 pub(crate) fn db_error_http_class(e: &crate::error::DbError) -> (u16, &'static str) {
     use crate::error::DbError;
     match e {
@@ -9330,7 +9331,7 @@ pub(crate) fn detect_array_param_context(before: &str, after: &str) -> ArrayPara
 fn sql_quote_string_literal(s: &str) -> String {
     // Escape backslashes FIRST so substituted ClickHouse HTTP parameters are 100% SQL-injection-proof
     // under `SqlDialect::ClickHouse` (where `\'`, `\\`, `\0` are decoded), while keeping `''` for
-    // single quotes (`TRA-21`).
+    // single quotes.
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -9817,7 +9818,7 @@ fn push_ch_http_sql_bounded(
 /// Safely substitute ClickHouse HTTP `{param:Type}` (including `{ name : Type }`) and `%(param)s`
 /// placeholders from `?param_*` query params ONLY outside SQL string literals & comments, using
 /// the exact same ClickHouse literal scanner (`lexer::scan_clickhouse_quoted_literal`) shared with
-/// Native TCP (`:9000`) and `SqlDialect::ClickHouse` (`TRA-21`).
+/// Native TCP (`:9000`) and `SqlDialect::ClickHouse`.
 pub(crate) fn substitute_clickhouse_params(
     sql: &str,
     params: &BTreeMap<String, String>,
@@ -10391,7 +10392,7 @@ fn clickhouse_http_error(
 }
 
 /// ClickHouse HTTP error for a failed write leg, tagged with `X-TrajectDB-Error-Class` from the
-/// error variant (`TRA-62`, `TRA-63`). Multi-Raft `ApplyLocalHttpWrite` apply halts on a
+/// error variant. Multi-Raft `ApplyLocalHttpWrite` apply halts on a
 /// node-local class instead of recording the error and skipping the committed entry, so an error
 /// raised after the rows became durable (MV feed, stateless sync) is retried on that replica,
 /// where the Raft step cursors skip the durable insert and feed each MV exactly once.
@@ -10422,7 +10423,7 @@ fn clickhouse_write_db_error(
         .with_header("X-TrajectDB-Error-Class", cls)
 }
 
-/// `map_db_error_to_clickhouse_http` response for a failed write leg (`TRA-62`).
+/// `map_db_error_to_clickhouse_http` response for a failed write leg.
 /// - A 400 carries the variant's `X-TrajectDB-Error-Class`, so Multi-Raft apply never scans a
 ///   client error body that echoes caller text.
 /// - A 5xx carries a class only for node-local variants. A 5xx for any other variant (for
@@ -10962,7 +10963,7 @@ pub(crate) fn replace_current_database_calls(
             out.push_str(&sql[start..i]);
             continue;
         }
-        // Single-quoted strings: honor ClickHouse backslash escaping on ClickHouse endpoints (`TRA-21`),
+        // Single-quoted strings: honor ClickHouse backslash escaping on ClickHouse endpoints,
         // and standard-conforming strings (`\` literal) on Standard SQL endpoints!
         if b == b'\'' {
             let start = i;
@@ -11467,7 +11468,7 @@ fn join_clickhouse_http_sql(q_param: String, body_str: &str) -> String {
 /// substitution are not applied. `None` when the handler takes the request as a `FORMAT Native`
 /// / `JSONEachRow` insert (its rows are not SQL), or when it refuses the body (it does not
 /// decompress or is not UTF-8). The Multi-Raft leader's checks read this text so they judge the
-/// statement replicas run (`TRA-21`, `TRA-181`).
+/// statement replicas run.
 pub(crate) fn clickhouse_http_handler_sql(req: &HttpRequest) -> Option<String> {
     let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
         Some(ce) => std::borrow::Cow::Owned(
@@ -12096,7 +12097,7 @@ enum ClickHouseHttpInsertTarget {
 /// Resolve the target of a ClickHouse HTTP `INSERT ... FORMAT` to its insert kind and stored
 /// name, exactly as `handle_clickhouse_http` writes it. `target_low` is the lowercased bare name
 /// and `table_name` the case-preserved bare name. Shared with the Multi-Raft leader pre-check so
-/// both agree on what exists (`TRA-62`).
+/// both agree on what exists.
 fn resolve_clickhouse_http_insert_target(
     db: &TrajectDb,
     target_low: &str,
@@ -12133,7 +12134,7 @@ fn resolve_clickhouse_http_insert_target(
 }
 
 /// Leader-side existence check for a ClickHouse HTTP `INSERT ... FORMAT` that is about to be
-/// proposed to Multi-Raft as `ApplyLocalHttpWrite` (`TRA-62`). It resolves the table exactly as
+/// proposed to Multi-Raft as `ApplyLocalHttpWrite`. It resolves the table exactly as
 /// `handle_clickhouse_http` does at apply time and returns `InvalidArgument` when it is missing on
 /// the leader, so the write never enters the Raft log:
 /// - a typo or a table missing on every replica never makes every follower halt;
@@ -15670,7 +15671,7 @@ fn handle_cdc_stream(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(100);
     let fmt = parse_query_param(&req.query, "format").unwrap_or_else(|| "sse".into());
-    // TRA-365: the head header is read under the same bus lock as the page. A second read
+    // the head header is read under the same bus lock as the page. A second read
     // after the poll could include an event published in between that is not in the page.
     let polled = db.poll_events_checked_with_head(channel.as_deref(), since_seq, limit);
     let (events, page_head_seq) = match polled {
@@ -16305,7 +16306,7 @@ fn handle_vectors_search(
         Err(msg) => return HttpResponse::error_json(400, msg),
     };
 
-    // Fail-closed RBAC + RLS tenant enforcement (`TRA-149` / `TRA-46`).
+    // Fail-closed RBAC + RLS tenant enforcement.
     // Only superuser (including open-mode anonymous and static/OIDC admin) bypasses table ACL & RLS.
     let eff_tenant: Option<String> = if principal.is_superuser {
         req_tenant.map(str::to_string)
@@ -16902,7 +16903,7 @@ fn handle_get_annotations(
 
 /// Value of the first `key` parameter in a raw query string. The name and the value are each
 /// percent-decoded once (`+` is a space) before the name is compared, case-sensitively. Every
-/// leader-side check of a request must find parameters this way, as the handler does (`TRA-364`).
+/// leader-side check of a request must find parameters this way, as the handler does.
 pub(crate) fn parse_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -16926,7 +16927,7 @@ pub(crate) struct QueryStringCredentials {
     pub(crate) clean_query: String,
 }
 
-/// Split the `?password=` and `?user=` credentials out of a raw query string (`TRA-364`): decoded
+/// Split the `?password=` and `?user=` credentials out of a raw query string: decoded
 /// name, exact case, first pair, as [`extract_supplied_api_key`] reads them for ClickHouse SQL
 /// requests. The Multi-Raft leader and the coordinator use this before proposing, without the
 /// handler's ClickHouse-SQL-only check, and they drop every credential-named pair from the query
@@ -18503,7 +18504,7 @@ fn handle_admin_record_migration(
     }
 
     // The statements below run as replicated apply, which skips the per-statement intent, so the
-    // whole migration takes one intent before anything runs (`TRA-88`). Applying a replicated
+    // whole migration takes one intent before anything runs. Applying a replicated
     // copy of this request skips it, as any replicated apply does.
     if let Err(e) = db.require_audit_intent(role, &format!("migration.record:{version}")) {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
@@ -18711,10 +18712,10 @@ fn handle_admin_record_migration(
             }
         }
         // Role for the DML correlation check, normalized as the statement's execution normalizes
-        // it (`TRA-181`).
+        // it.
         let dml_role = role.map(str::to_ascii_lowercase);
         // A `down` statement also runs in replicated-apply mode, with the newer DML correlation
-        // checks off, so it gets the full check (`TRA-181`). Each inverse is checked right before
+        // checks off, so it gets the full check. Each inverse is checked right before
         // it runs, below. When it can be judged against the schema it will run on, it is also
         // checked here, so a refused `down` entry rejects the request before any statement runs:
         // the statements must all keep the schema, and the `down` entries are walked in the order
@@ -18840,11 +18841,11 @@ fn handle_admin_record_migration(
             // `__default__`). They run in autocommit: on error only an open explicit transaction is
             // rolled back, and statements that completed before the failing one STAY applied. On
             // failure this node drops the objects it newly created and the reply reports them
-            // (`created_inverses`, `rolled_back_inverses`, `TRA-418`), so the coordinator can also
+            // (`created_inverses`, `rolled_back_inverses`), so the coordinator can also
             // compensate this shard through `/api/v1/admin/migrations/rollback` instead of leaving
             // unrecorded objects behind. Replicated apply runs with the newer DML correlation
             // checks off, so the full check runs first unless this request is itself being
-            // applied from a replicated log (`TRA-181`). It checks the caller's subquery table
+            // applied from a replicated log. It checks the caller's subquery table
             // grants first, with the role normalized as the statement's execution normalizes it.
             let run = crate::query::executor::pre_check_dml_correlation(
                 db,
@@ -19102,7 +19103,7 @@ fn handle_admin_record_migration(
 /// Run one inverse of a failed migration run (an automatic inverse or a user `down` statement) in
 /// the run's session. It runs in replicated-apply mode, where the newer DML correlation checks are
 /// off, so the full check runs first, against the schema it runs on, with the caller's role
-/// normalized as `dml_role` (`TRA-181`); the check does nothing while a replicated entry is
+/// normalized as `dml_role`; the check does nothing while a replicated entry is
 /// applied. Text that does not parse is left to execution, which reports the parse error.
 fn run_migration_inverse(
     db: &TrajectDb,
@@ -19391,7 +19392,7 @@ fn is_node_local_query_exec_message(msg: &str) -> bool {
 ///
 /// `deterministic_client` marks an error that follows from the statements and the replicated
 /// catalog. Multi-Raft apply records a migration reply tagged `deterministic_client` as the
-/// entry's outcome, also at HTTP 500 (`QueryExec`), at every apply level (`TRA-15`), so only
+/// entry's outcome, also at HTTP 500 (`QueryExec`), at every apply level, so only
 /// errors that fail the same way on every replica of one build may carry it. Local resources
 /// (I/O, storage, a full volume, an unavailable node, budgets, deadlines, locks) never do. `Codec` errors come from decoding data stored or encoded
 /// on this replica (for example a Bloom filter, a Merkle DAG node or the catalog file), so they
@@ -19790,7 +19791,7 @@ fn handle_admin_rollback_migration(
     let Ok(_mig_lock) = db.migration_exec_lock().lock() else {
         return HttpResponse::error_json(500, "migration execution lock poisoned");
     };
-    // One intent before any inverse statement runs or the record is removed (`TRA-88`).
+    // One intent before any inverse statement runs or the record is removed.
     if let Err(e) = db.require_audit_intent(role, &format!("migration.rollback:{version}")) {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
     }
@@ -19834,7 +19835,7 @@ fn handle_admin_rollback_migration(
     let dml_role = role.map(str::to_ascii_lowercase);
     for (idx, sql) in inverse_sqls.iter().enumerate() {
         // Replicated apply runs with the newer DML correlation checks off, so the full check runs
-        // first unless this request is itself being applied from a replicated log (`TRA-181`).
+        // first unless this request is itself being applied from a replicated log.
         // It checks the caller's subquery table grants first, with the role normalized as the
         // statement's execution normalizes it.
         let run = crate::query::parser::parse_query(sql)
@@ -25197,7 +25198,7 @@ fn handle_edge_sync_push_with_compat(
             }
         }
         {
-            // TRA-19: take the Merkle write lock through the engine helper so the read-only
+            // take the Merkle write lock through the engine helper so the read-only
             // latches (including `forced_read_only` after a failed tape restore) are checked
             // while the lock is held, never through a stale pack descriptor.
             let mut guard = match db.merkle_write_lock() {
@@ -30261,7 +30262,7 @@ fn handle_security_compliance_report(
     }
 }
 
-/// `POST /api/v1/security/compliance-report/verify` (`TRA-72`): re-check a stored compliance
+/// `POST /api/v1/security/compliance-report/verify`: re-check a stored compliance
 /// bundle, or a saved `GET /api/v1/security/compliance-report` envelope, against this node's
 /// verified audit ledger. Read-only; superuser only.
 fn handle_security_compliance_verify(
@@ -31139,7 +31140,7 @@ fn parse_cdc_sink_def_json(
                         ));
                     };
                     // Auto-promote sensitive headers to `secret_headers` so credentials passed via
-                    // `headers` are ALWAYS redacted and KMS-protected (`[RT5-P1-3]`).
+                    // `headers` are ALWAYS redacted and KMS-protected.
                     if is_sensitive_webhook_header_name(k) {
                         secret_headers.insert(k.clone(), SecretString::new(s));
                     } else {
@@ -31402,7 +31403,7 @@ fn handle_register_stream_source(
     // Fail closed at registration time if broker endpoints violate SSRF policy.
     // Note: do NOT persist `allow_private_endpoints_for_test = true` onto the stored source
     // definition; the runtime `--allow-private-stream-brokers` flag is checked dynamically at
-    // registration and connect time while link-local/cloud-metadata IPs remain permanently blocked (`TRA-4`).
+    // registration and connect time while link-local/cloud-metadata IPs remain permanently blocked.
     let allow_private = db.allow_private_stream_brokers();
     if let Err(e) = validate_stream_source_ssrf_for_http(&def, allow_private) {
         return db_err_to_http_resp(e);
@@ -32171,7 +32172,7 @@ fn parse_external_time_travel_json(
 }
 
 /// Fail-closed HTTP/MCP tenant + explicit `allowed_tables` resolver for external lakehouse
-/// listing and querying (`[RT5-P0-1]` & `[RT5-P0-3]`).
+/// listing and querying.
 fn resolve_lake_tenant_scope_http(
     db: &TrajectDb,
     principal: &AuthenticatedPrincipal,
@@ -33831,7 +33832,7 @@ mod edge_sync_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TRA-181: a `down` statement runs in replicated-apply mode, with the newer DML correlation
+    /// a `down` statement runs in replicated-apply mode, with the newer DML correlation
     /// checks off, so it gets the full check. When every statement keeps the schema, a correlated
     /// `down` entry rejects the request before any statement runs. Otherwise it is checked right
     /// before it would run, and refused there: it is listed but not rolled back. An uncorrelated

@@ -22,7 +22,7 @@ fn selector(sql: &str) -> SelectStmt {
 }
 
 #[test]
-fn tra226_policy_text_uses_canonical_integer_spelling() {
+fn policy_text_uses_canonical_integer_spelling() {
     let col = DecodedAttrColumn {
         repr: DecodedAttrColRepr::Ints {
             row_ids: vec![0, 1, 2],
@@ -44,7 +44,7 @@ fn tra226_policy_text_uses_canonical_integer_spelling() {
 }
 
 #[test]
-fn tra226_entity_aggregate_uses_text_and_query_uses_numeric_coercion() {
+fn entity_aggregate_uses_text_and_query_uses_numeric_coercion() {
     let values = [
         JsonValue::String("012".into()),
         JsonValue::String("12".into()),
@@ -111,7 +111,7 @@ fn tra226_entity_aggregate_uses_text_and_query_uses_numeric_coercion() {
 }
 
 #[test]
-fn tra226_predicate_order_skips_user_terms_until_visible() {
+fn predicate_order_skips_user_terms_until_visible() {
     let user = selector("SELECT 1 FROM spans WHERE name > 10")
         .where_clause
         .unwrap();
@@ -153,7 +153,7 @@ fn tra226_predicate_order_skips_user_terms_until_visible() {
 }
 
 #[test]
-fn tra226_policy_text_matches_row_spelling_in_typed_columns() {
+fn policy_text_matches_row_spelling_in_typed_columns() {
     for repr in [
         DecodedAttrColRepr::Floats {
             row_ids: vec![0, 1],
@@ -182,7 +182,7 @@ fn tra226_policy_text_matches_row_spelling_in_typed_columns() {
 }
 
 #[test]
-fn tra226_policy_attribute_defers_comparison_until_hydrated() {
+fn policy_attribute_defers_comparison_until_hydrated() {
     let mut span = Span::default();
     let policies = [policy("version", "012")];
     span.attributes
@@ -200,7 +200,7 @@ fn tra226_policy_attribute_defers_comparison_until_hydrated() {
 }
 
 #[test]
-fn tra226_null_policy_values_fail_closed_for_missing_and_explicit_null() {
+fn null_policy_values_fail_closed_for_missing_and_explicit_null() {
     let policies = [policy("project_id", "NULL")];
     let missing = RowMap::from([("model".into(), JsonValue::String("m".into()))]);
     let explicit_null = RowMap::from([("project_id".into(), JsonValue::Null)]);

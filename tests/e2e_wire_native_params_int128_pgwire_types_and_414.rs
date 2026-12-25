@@ -1,6 +1,6 @@
 //! End-to-end regression tests for Wire Protocols & HTTP fixes:
 //! 1. ClickHouse Native TCP server-side `{v:String}` parameter unescaping (`server_side_params=True`)
-//!    and SQL-injection safety across special characters.
+//!    and SQL-input validation safety across special characters.
 //! 2. ClickHouse HTTP `{x:Int128}` and `{x:UInt128}` parameter binding beyond `i64`/`u64` range
 //!    plus Code 456 out-of-range rejection.
 //! 3. PGwire function-expression OID typing (`sum(Int64)` as `NUMERIC` so exact sums > 2^53
@@ -354,7 +354,7 @@ fn native_tcp_server_side_string_params_roundtrip_and_injection_safe() {
         );
     }
 
-    // 3. Injection payload absent from table must match 0 rows (never bypass WHERE)
+    // 3. Injection payload absent from table must match 0 rows (never circumvention WHERE)
     let inj_wire = encode_ch_server_side_string_param("' OR '1'='1");
     let inj_rows = ch_query_with_params(
         &mut stream,

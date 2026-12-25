@@ -1,4 +1,4 @@
-//! Track 5A End-to-End Verification Suite:
+//! End-to-End Verification Suite:
 //! Enterprise Per-Column Encryption, Instant Crypto-Shredding, Online Key Rotation,
 //! Whole-DB `.ctseg` TDE, Per-Tile AEAD + PGM Dead-Tile Skipping, AAD Tamper Rejection,
 //! and Strict RBAC Superuser Enforcement.
@@ -571,7 +571,7 @@ fn test_02_per_column_encryption_zero_leak_and_metadata_invariants() {
         "CREATE TABLE with DatabaseKey on non-TDE DB MUST fail closed, got {err2:?}"
     );
 
-    // Fail-closed on CREATE ENCRYPTION KEY when no master key is configured (`TRA-16`)!
+    // Fail-closed on CREATE ENCRYPTION KEY when no master key is configured!
     assert!(
         matches!(
             db.query("CREATE ENCRYPTION KEY 'ephem_no_master'"),
@@ -816,7 +816,7 @@ fn test_03_instant_crypto_shredding_and_column_isolation() {
         .expect("SHRED ENCRYPTION KEY");
     let shred_ms = t_shred.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(shred_res.rows[0][1].as_str(), Some("SHREDDED"));
-    // Bound relaxed from 50 ms to 500 ms because TRA-16 requires a master KeyRing and synchronous
+    // Bound relaxed from 50 ms to 500 ms because requires a master KeyRing and synchronous
     // durable `fsync` of `kms/named_keys.tae2` + `kms/shredded_keys.tae2` during shred.
     assert!(
         shred_ms < 500.0,
@@ -1172,7 +1172,7 @@ fn test_05_per_tile_aead_pgm_skipping_and_aad_tamper_rejection() {
         .expect("open clean store");
     assert_eq!(store.scan_rows("t_tiled", true).unwrap().len(), 100_000);
 
-    // 5D. Table-swap attack: copy `t_tiled/seg_000001.ctseg` into identical schema `t_other` ->
+    // 5D. Table-swap malformed input: copy `t_tiled/seg_000001.ctseg` into identical schema `t_other` ->
     // rejected immediately on open by `table_name` AAD on encrypted `.ctseg` directory!
     db.query(
         "CREATE TABLE t_other (

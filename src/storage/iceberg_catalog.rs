@@ -6587,7 +6587,6 @@ fn read_parquet_source_to_rows_bounded<T: ChunkReader + 'static>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn read_parquet_source_to_rows_with_field_ids<T: ChunkReader + 'static>(
     source: T,
     projected_columns: Option<&[String]>,

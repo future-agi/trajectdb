@@ -973,7 +973,7 @@ pub(crate) fn stream_positional_rows_with_options(
 
 /// Encode a merged (positional-row) result in one of the formats the cluster coordinator does not
 /// render itself. Returns `(content_type, body)`, or `None` when `canon` is not handled here.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn encode_positional_rows(
     canon: &str,
     columns: &[String],
@@ -981,43 +981,6 @@ pub(crate) fn encode_positional_rows(
     types: &[String],
 ) -> Option<(&'static str, Vec<u8>)> {
     encode_positional_rows_with_options_and_native_rev(canon, columns, rows, types, true, 0)
-}
-
-/// Encode a merged (positional-row) result with explicit ClickHouse JSON formatting options.
-#[allow(dead_code)]
-pub(crate) fn encode_positional_rows_with_options(
-    canon: &str,
-    columns: &[String],
-    rows: &[Vec<JsonValue>],
-    types: &[String],
-    quote_64bit_ints: bool,
-) -> Option<(&'static str, Vec<u8>)> {
-    encode_positional_rows_with_options_and_native_rev(
-        canon,
-        columns,
-        rows,
-        types,
-        quote_64bit_ints,
-        0,
-    )
-}
-
-#[allow(dead_code)]
-pub(crate) fn encode_positional_rows_with_native_rev(
-    canon: &str,
-    columns: &[String],
-    rows: &[Vec<JsonValue>],
-    types: &[String],
-    native_rev: u64,
-) -> Option<(&'static str, Vec<u8>)> {
-    encode_positional_rows_with_options_and_native_rev(
-        canon,
-        columns,
-        rows,
-        types,
-        true,
-        native_rev,
-    )
 }
 
 /// Encode a merged (positional-row) result with explicit ClickHouse JSON formatting options and
