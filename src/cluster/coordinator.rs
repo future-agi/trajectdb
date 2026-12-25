@@ -5240,17 +5240,14 @@ fn classify_resolve_tables_response(
     }
 }
 
-/// `(single_shard_tables, customer_tables, used_legacy_fallback)`.
-type TableRoutingProbeResult = (HashSet<String>, HashSet<String>, bool);
-
 fn probe_shard_table_routing(
     state: &CoordinatorState,
     shards: &[(u32, Vec<String>)],
     candidate_names: &HashSet<String>,
     fwd_hdrs: &[(String, String)],
-) -> std::result::Result<TableRoutingProbeResult, (u16, String)> {
+) -> std::result::Result<(HashSet<String>, HashSet<String>), (u16, String)> {
     if candidate_names.is_empty() {
-        return Ok((HashSet::new(), HashSet::new(), false));
+        return Ok((HashSet::new(), HashSet::new()));
     }
     let mut sorted_names: Vec<String> = candidate_names.iter().cloned().collect();
     sorted_names.sort_unstable();
@@ -5317,7 +5314,7 @@ fn probe_shard_table_routing(
         );
         match classify_resolve_tables_response(shard_id, &sorted_names, res) {
             ProbeShardOutcome::Resolved(single_shard, customer_tables) => {
-                return Ok((single_shard, customer_tables, false));
+                return Ok((single_shard, customer_tables));
             }
             ProbeShardOutcome::AuthErr(code, msg) => return Err((code, msg)),
             ProbeShardOutcome::LegacyRoute => {
@@ -5338,7 +5335,7 @@ fn probe_shard_table_routing(
         // no shard answered with routing metadata: scatter across all shards (`single_shard_tables`
         // empty) and keep canonical names for built-in aliases (`customer_tables` empty) so legacy
         // shards recognize them even if another shard is temporarily down during an upgrade.
-        return Ok((HashSet::new(), HashSet::new(), true));
+        return Ok((HashSet::new(), HashSet::new()));
     }
     if saw_timeout
         && !saw_non_timeout_err
@@ -5361,9 +5358,9 @@ fn probe_shard_table_routing(
         );
         return match classify_resolve_tables_response(shard_id, &sorted_names, retry_res) {
             ProbeShardOutcome::Resolved(single_shard, customer_tables) => {
-                Ok((single_shard, customer_tables, false))
+                Ok((single_shard, customer_tables))
             }
-            ProbeShardOutcome::LegacyRoute => Ok((HashSet::new(), HashSet::new(), true)),
+            ProbeShardOutcome::LegacyRoute => Ok((HashSet::new(), HashSet::new())),
             ProbeShardOutcome::AuthErr(code, msg) => Err((code, msg)),
             ProbeShardOutcome::TimedOut(msg) | ProbeShardOutcome::Failed(msg) => Err((503, msg)),
         };
@@ -5377,18 +5374,21 @@ fn probe_shard_table_routing(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_reads_only_reference_sources(
     sel: &crate::query::ast::SelectStmt,
     broadcast_dims: &HashSet<String>,
     single_shard_tables: &HashSet<String>,
     active_db: &str,
     outer_ctes: &HashSet<String>,
+    in_join: bool,
     depth: usize,
 ) -> bool {
     use crate::query::ast::TableRef;
     if depth > 16 || select_has_any_subquery(sel) {
         return false;
     }
+    let has_join = in_join || !sel.joins.is_empty();
     let mut ctes = outer_ctes.clone();
     for cte in &sel.ctes {
         if !select_reads_only_reference_sources(
@@ -5397,6 +5397,7 @@ fn select_reads_only_reference_sources(
             single_shard_tables,
             active_db,
             &ctes,
+            has_join,
             depth + 1,
         ) {
             return false;
@@ -5431,6 +5432,7 @@ fn select_reads_only_reference_sources(
                 single_shard_tables,
                 active_db,
                 &ctes,
+                has_join,
                 depth + 1,
             ),
             TableRef::MaterializedView(n) => {
@@ -5451,6 +5453,8 @@ fn select_reads_only_reference_sources(
                     || bare_raw_low.as_deref().is_some_and(|b| broadcast_dims.contains(b))
                     || (is_default && single_shard_tables.contains(eff_exact))
             }
+            TableRef::Users if has_join => broadcast_dims.contains("users"),
+            TableRef::Conversations if has_join => broadcast_dims.contains("conversations"),
             _ => bare_raw_low.as_deref().is_some_and(|b| broadcast_dims.contains(b)),
         }
     };
@@ -5469,119 +5473,13 @@ fn select_reads_only_reference_sources(
             single_shard_tables,
             active_db,
             &ctes,
+            has_join,
             depth + 1,
         ) {
             return false;
         }
     }
     true
-}
-
-/// Returns `true` when a multi-shard join-free SELECT reads built-in `default`-database
-/// `experiments`/`experiment`/`dataset_runs` that were not routed to a single shard (for example
-/// because the caller has a `spans` or `*` row policy, or during a legacy rolling upgrade), so
-/// the coordinator reads all shards and deduplicates by `experiment_id` via `ShuffleExchange`.
-fn can_shuffle_builtin_experiments(
-    sel: &crate::query::ast::SelectStmt,
-    active_db: &str,
-    single_shard_tables: &HashSet<String>,
-    customer_tables: &HashSet<String>,
-    broadcast_dims: &HashSet<String>,
-) -> bool {
-    use crate::query::ast::TableRef;
-    if !sel.joins.is_empty() || select_has_any_subquery(sel) {
-        return false;
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn check_select(
-        sel: &crate::query::ast::SelectStmt,
-        active_db: &str,
-        single_shard_tables: &HashSet<String>,
-        customer_tables: &HashSet<String>,
-        broadcast_dims: &HashSet<String>,
-        outer_ctes: &HashSet<String>,
-        depth: usize,
-        saw_target_exp: &mut bool,
-    ) -> bool {
-        if depth > 16 || select_has_any_subquery(sel) || !sel.set_ops.is_empty() {
-            return false;
-        }
-        let mut ctes = outer_ctes.clone();
-        for cte in &sel.ctes {
-            if !check_select(
-                &cte.query,
-                active_db,
-                single_shard_tables,
-                customer_tables,
-                broadcast_dims,
-                &ctes,
-                depth + 1,
-                saw_target_exp,
-            ) {
-                return false;
-            }
-            ctes.insert(cte.name.to_ascii_lowercase());
-        }
-        let mut check_ref = |tref: &TableRef, raw_name: Option<&str>| -> bool {
-            if crate::query::namespace::references_cte(raw_name, &ctes) {
-                return true;
-            }
-            match tref {
-                TableRef::Experiments => {
-                    let eff = raw_name.unwrap_or("experiments").trim();
-                    let (is_default, bare_exact) = split_table_db_and_bare_exact(eff, active_db);
-                    let bare_low = bare_exact.to_ascii_lowercase();
-                    if is_default
-                        && !customer_tables.contains(&bare_exact)
-                        && !single_shard_tables.contains(&bare_exact)
-                        && !broadcast_dims.contains(&bare_low)
-                    {
-                        *saw_target_exp = true;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                TableRef::Subquery(sub) => check_select(
-                    sub,
-                    active_db,
-                    single_shard_tables,
-                    customer_tables,
-                    broadcast_dims,
-                    &ctes,
-                    depth + 1,
-                    saw_target_exp,
-                ),
-                TableRef::MaterializedView(n) => {
-                    let (_, bare_exact) = split_table_db_and_bare_exact(n, active_db);
-                    let bare_low = bare_exact.to_ascii_lowercase();
-                    raw_name.map_or(!n.contains('.'), |r| !r.contains('.'))
-                        && ctes.contains(&bare_low)
-                }
-                _ => false,
-            }
-        };
-        if !check_ref(&sel.from, sel.from_raw_name.as_deref()) {
-            return false;
-        }
-        for j in &sel.joins {
-            if !check_ref(&j.table, j.table_raw_name.as_deref()) {
-                return false;
-            }
-        }
-        true
-    }
-    let mut saw_target_exp = false;
-    check_select(
-        sel,
-        active_db,
-        single_shard_tables,
-        customer_tables,
-        broadcast_dims,
-        &HashSet::new(),
-        0,
-        &mut saw_target_exp,
-    ) && saw_target_exp
 }
 
 fn shard_has_physical_custom_table(
@@ -17744,22 +17642,21 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     // Ask one healthy shard (metadata-only, caller-scoped, zero row loading) what each referenced
     // `default`-database table resolves to. On probe failure, return a retryable 503 error rather
     // than guessing.
-    let (single_shard_tables, customer_tables, legacy_probe_fallback) =
-        if shards.len() > 1 && !single_shard_meta {
-            let mut default_probe_tables = HashSet::new();
-            if let Some(ref sel) = parsed_select {
-                collect_default_db_probe_tables(
-                    sel,
-                    active_db,
-                    &HashSet::new(),
-                    0,
-                    &mut default_probe_tables,
-                );
-            }
-            probe_shard_table_routing(state, &shards, &default_probe_tables, fwd_hdrs)?
-        } else {
-            (HashSet::new(), HashSet::new(), false)
-        };
+    let (single_shard_tables, customer_tables) = if shards.len() > 1 && !single_shard_meta {
+        let mut default_probe_tables = HashSet::new();
+        if let Some(ref sel) = parsed_select {
+            collect_default_db_probe_tables(
+                sel,
+                active_db,
+                &HashSet::new(),
+                0,
+                &mut default_probe_tables,
+            );
+        }
+        probe_shard_table_routing(state, &shards, &default_probe_tables, fwd_hdrs)?
+    } else {
+        (HashSet::new(), HashSet::new())
+    };
 
     // Single-shard read when every table referenced by the SELECT is held in full on every shard:
     // broadcast dimension tables, unshadowed default-db built-in reference tables, external lake
@@ -17773,6 +17670,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 &single_shard_tables,
                 active_db,
                 &HashSet::new(),
+                false,
                 0,
             )
     });
@@ -17866,14 +17764,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 fwd_hdrs,
                 route_policy,
             )?;
-            let can_shuffle_experiments = can_shuffle_builtin_experiments(
-                sel,
-                active_db,
-                &single_shard_tables,
-                &customer_tables,
-                &state.broadcast_dimension_tables,
-            );
-            if can_shuffle_join || can_shuffle_entity || can_shuffle_experiments {
+            if can_shuffle_join || can_shuffle_entity {
                 let shard_eps: Vec<Vec<String>> =
                     shards.iter().map(|(_, eps)| eps.clone()).collect();
                 let per_shard_exclude: HashMap<usize, String> = shards
@@ -17903,7 +17794,6 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                     .with_broadcast_dimension_tables(state.broadcast_dimension_tables.clone())
                     .with_external_lake_tables(single_shard_tables.clone())
                     .with_customer_tables(customer_tables.clone())
-                    .with_modern_table_probe(!legacy_probe_fallback)
                     .with_per_shard_exclude_headers(per_shard_exclude)
                     .with_fwd_headers(fwd_hdrs.to_vec());
                 let shuffle_fetcher = |shard_idx: usize,
@@ -17959,8 +17849,8 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                         ))
                     }
                 };
-                let qr = if can_shuffle_join || can_shuffle_experiments {
-                    if can_shuffle_join {
+                let qr = if can_shuffle_join {
+                    {
                         // Use the physical name as the merge key as well as the scan
                         // target across top-level sources, derived subqueries, and CTEs,
                         // rather than collapsing a custom table alias into users/sessions.
@@ -18097,7 +17987,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                     segments_scanned: qr.segments_scanned as i64,
                     segments_pruned: qr.segments_pruned as i64,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    no_cache: can_shuffle_join || can_shuffle_experiments,
+                    no_cache: can_shuffle_join,
                 });
             }
             if select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state) {
@@ -56379,11 +56269,10 @@ mod route_fence_cutover_tests {
         handle.state.health.record_failure(&s0_ep, true);
         let shards_ejected = vec![(0u32, vec![s0_ep]), (1u32, vec![s1_ep.clone()])];
         let names = HashSet::from(["events".to_string()]);
-        let (single, cust, legacy) =
+        let (single, cust) =
             probe_shard_table_routing(&handle.state, &shards_ejected, &names, &[]).unwrap();
         assert!(single.contains("events"), "{single:?}");
         assert!(cust.is_empty(), "{cust:?}");
-        assert!(!legacy);
         assert_eq!(
             ejected_hits.load(Ordering::Relaxed),
             0,
@@ -56397,9 +56286,8 @@ mod route_fence_cutover_tests {
         let tarpit_ep = format!("http://{tarpit_addr}");
         let shards_tarpit = vec![(0u32, vec![tarpit_ep.clone()]), (1u32, vec![s1_ep])];
         let t0 = Instant::now();
-        let (single2, _, legacy2) =
+        let (single2, _) =
             probe_shard_table_routing(&handle.state, &shards_tarpit, &names, &[]).unwrap();
-        assert!(!legacy2);
         assert!(
             !handle.state.health.is_ejected(&tarpit_ep),
             "probe timeout must not eject or mark shard as failed"
@@ -56453,14 +56341,14 @@ Connection: close
             spawn_coordinator_with_config(legacy_ring, CoordinatorConfig::new("127.0.0.1:0"))
                 .unwrap();
         let names = HashSet::from(["orders".to_string()]);
-        let (single, cust, is_legacy) = probe_shard_table_routing(
+        let (single, cust) = probe_shard_table_routing(
             &legacy_coord.state,
             &[(0, vec![dead_ep]), (1, vec![legacy_ep])],
             &names,
             &[],
         )
         .expect("legacy shard must enable fallback even when another shard is down");
-        assert!(single.is_empty() && cust.is_empty() && is_legacy);
+        assert!(single.is_empty() && cust.is_empty());
         legacy_coord.stop();
 
         // Part B: Hold `db.inner.write()` for 5 seconds on ALL shards while a client runs

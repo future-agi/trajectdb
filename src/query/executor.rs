@@ -69133,7 +69133,9 @@ fn execute_aggregation(
                     // so ordering by a rewritten group-key expression reads the group's base-row
                     // value (or NULL when ROLLUP removed that key) instead of an outer projection
                     // alias with the same name as a base column.
-                    if let Some(gi) = resolved_gb.iter().position(|ge| rollup_expr_eq_ci(oe, ge)) {
+                    if !legacy_ordinals
+                        && let Some(gi) = resolved_gb.iter().position(|ge| rollup_expr_eq_ci(oe, ge))
+                    {
                         if gi < active_k {
                             group_rows
                                 .first()
@@ -69162,9 +69164,10 @@ fn execute_aggregation(
                     }
                 } else {
                     let col_e = Expr::Column(ob.column.clone());
-                    if let Some(gi) = resolved_gb
-                        .iter()
-                        .position(|ge| rollup_expr_eq_ci(&col_e, ge))
+                    if !legacy_ordinals
+                        && let Some(gi) = resolved_gb
+                            .iter()
+                            .position(|ge| rollup_expr_eq_ci(&col_e, ge))
                     {
                         if gi < active_k {
                             group_rows
@@ -150136,6 +150139,65 @@ mod tests {
                     teams,
                     vec!["a"],
                     "DELETE must delete team 'b' across all apply levels and memory/spill modes (spill={spill_limit:?}, mode={mode:?}): {teams:?}"
+                );
+
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        // Qualified `ORDER BY s.big DESC` and unnested `ORDER BY amount > 100 DESC`:
+        // - Levels 1 & 2 preserve v1.13.2 in-memory order (deletes 'a', leaving ["b"]).
+        // - Level 3 & direct evaluate the group key from the base row (deletes 'b', leaving ["a"]).
+        let qualified_delete_sql = "DELETE FROM victims WHERE v IN (SELECT team FROM (SELECT team, sum(amount) AS amount FROM (SELECT team, amount, amount > 100 AS big FROM payments) s GROUP BY team, big ORDER BY s.big DESC, team LIMIT 1) t)";
+        let unnested_delete_sql = "DELETE FROM victims WHERE v IN (SELECT team FROM (SELECT team, sum(amount) AS amount FROM payments GROUP BY team, amount > 100 ORDER BY amount > 100 DESC, team LIMIT 1) t)";
+        for (label, qsql) in [
+            ("qualified_s_big", qualified_delete_sql),
+            ("unnested_expr", unnested_delete_sql),
+        ] {
+            for mode in [None, Some(1u32), Some(2u32), Some(3u32)] {
+                let dir = std::env::temp_dir().join(format!(
+                    "tdb_gb_ob_lvl_{label}_{:?}_{}",
+                    mode,
+                    SpanId::new_random().to_hex()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                db.query("CREATE TABLE payments (team String, amount Int64) ENGINE = MergeTree ORDER BY team")
+                    .unwrap();
+                db.query("INSERT INTO payments (team, amount) VALUES ('a', 60), ('a', 60), ('b', 150)")
+                    .unwrap();
+                db.query("CREATE TABLE victims (v String) ENGINE = MergeTree ORDER BY v")
+                    .unwrap();
+                db.query("INSERT INTO victims (v) VALUES ('a'), ('b')")
+                    .unwrap();
+
+                match mode {
+                    None => {
+                        db.query(qsql).unwrap();
+                    }
+                    Some(level) => {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                            0,
+                            600 + u64::from(level),
+                            || {
+                                let _guard =
+                                    crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                                db.query(qsql).unwrap();
+                            },
+                        );
+                    }
+                }
+
+                let rem = db.query("SELECT v FROM victims ORDER BY v").unwrap();
+                let teams: Vec<&str> = rem.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+                let expected = match (label, mode) {
+                    ("qualified_s_big", Some(1) | Some(2)) => vec!["b"],
+                    _ => vec!["a"],
+                };
+                assert_eq!(
+                    teams, expected,
+                    "{label} apply mode={mode:?} must leave {expected:?}, got {teams:?}"
                 );
 
                 drop(db);

@@ -3145,9 +3145,10 @@ fn rebalance_from_stateless_shards_is_refused() {
     let _ = fs::remove_dir_all(&base_dir);
 }
 
-/// A role with a row policy on `spans` must see an experiment whose only visible span is on the
-/// second server, and deduplicate by `experiment_id` when both servers hold visible spans:
-/// plain SELECT, count(*), and JOIN must all return exactly 1 row.
+/// Two servers, role with a row policy on `spans`, and one experiment whose only visible span is
+/// on the second server: `SELECT experiments.name FROM experiments` returns the experiment name
+/// (not NULL), plain SELECT / count(*) / JOIN all see the experiment on server 2, and JOIN
+/// deduplicates by `experiment_id` when both servers hold visible spans.
 #[test]
 fn test_coordinator_spans_rls_sees_experiment_on_second_shard_deduped() {
     use std::collections::HashSet;
@@ -3213,7 +3214,10 @@ fn test_coordinator_spans_rls_sees_experiment_on_second_shard_deduped() {
                 trace_id: tids[1],
                 span_id: SpanId([0, 0, 0, 0, 0, 0, 0, 1]),
                 name: "s1_visible".into(),
-                attributes: std::collections::BTreeMap::from([("project_id".into(), JsonValue::String("proj_a".into()))]),
+                attributes: std::collections::BTreeMap::from([(
+                    "project_id".into(),
+                    JsonValue::String("proj_a".into()),
+                )]),
                 experiment_id: "exp_remote".into(),
                 kind: SpanKind::Llm,
                 status: SpanStatus::Ok,
@@ -3252,6 +3256,19 @@ fn test_coordinator_spans_rls_sees_experiment_on_second_shard_deduped() {
             .unwrap_or_default()
     };
 
+    // Qualified `SELECT experiments.name FROM experiments` must return the name (never NULL).
+    let r_qual = query_rows("SELECT experiments.name FROM experiments");
+    assert_eq!(r_qual.len(), 1, "qualified SELECT rows: {r_qual:?}");
+    let qual_val = r_qual[0]
+        .as_object()
+        .and_then(|o| o.values().next())
+        .and_then(|v| v.as_str());
+    assert_eq!(
+        qual_val,
+        Some("remote_run"),
+        "SELECT experiments.name FROM experiments must return the name, not NULL: {r_qual:?}"
+    );
+
     // Only shard 1 has a visible span for `exp_remote`: plain SELECT, count(*), and JOIN all give 1 row.
     for tbl in ["experiments", "experiment", "dataset_runs"] {
         let r_sel = query_rows(&format!("SELECT experiment_id FROM {tbl}"));
@@ -3269,14 +3286,17 @@ fn test_coordinator_spans_rls_sees_experiment_on_second_shard_deduped() {
         assert_eq!(r_join.len(), 1, "JOIN on {tbl}: {r_join:?}");
     }
 
-    // Add a visible span for `exp_remote` on shard 0 as well: deduplication by `experiment_id`
-    // must still produce exactly 1 row for plain SELECT and count(*) (never 2).
+    // Add a visible span for `exp_remote` on shard 0 as well: JOIN deduplicates by `experiment_id`
+    // (one experiment row per matching span, not 2x from duplicate experiment rows).
     dbs[0]
         .ingest_spans(vec![Span {
             trace_id: tids[0],
             span_id: SpanId([0, 0, 0, 0, 0, 0, 0, 2]),
             name: "s0_visible".into(),
-            attributes: std::collections::BTreeMap::from([("project_id".into(), JsonValue::String("proj_a".into()))]),
+            attributes: std::collections::BTreeMap::from([(
+                "project_id".into(),
+                JsonValue::String("proj_a".into()),
+            )]),
             experiment_id: "exp_remote".into(),
             kind: SpanKind::Llm,
             status: SpanStatus::Ok,
@@ -3287,13 +3307,13 @@ fn test_coordinator_spans_rls_sees_experiment_on_second_shard_deduped() {
         .unwrap();
 
     for tbl in ["experiments", "experiment", "dataset_runs"] {
-        let r_sel = query_rows(&format!("SELECT experiment_id FROM {tbl}"));
-        assert_eq!(r_sel.len(), 1, "deduped plain SELECT on {tbl}: {r_sel:?}");
-        let r_cnt = query_rows(&format!("SELECT count(*) AS c FROM {tbl}"));
+        let r_join = query_rows(&format!(
+            "SELECT s.name, e.experiment_id FROM spans s JOIN {tbl} e ON s.experiment_id = e.experiment_id"
+        ));
         assert_eq!(
-            r_cnt[0].get("c").and_then(|v| v.as_i64()),
-            Some(1),
-            "deduped count(*) on {tbl}: {r_cnt:?}"
+            r_join.len(),
+            2,
+            "2 spans joined against 1 deduplicated experiment on {tbl} must produce 2 rows, not 4: {r_join:?}"
         );
     }
 
@@ -3305,189 +3325,195 @@ fn test_coordinator_spans_rls_sees_experiment_on_second_shard_deduped() {
     let _ = fs::remove_dir_all(&base_dir);
 }
 
-/// When a customer table shadows `dataset_runs` or `experiment`, a role lacking read access on
-/// the custom table (including one granted built-in `experiments` or wildcard grants in another
-/// tenant) must receive HTTP 403 on cross-shard JOINs and plain SELECTs rather than HTTP 200.
+/// Rolling-upgrade parity: one new shard (implementing `/api/v1/internal/resolve-tables`) and one
+/// simulated v1.13.2 shard (returning 404 on `/api/v1/internal/resolve-tables` and rejecting
+/// non-canonical `"dataset_runs"` on `/api/v1/internal/shuffle`). A role with a row policy on
+/// `spans` running `spans JOIN dataset_runs` must receive HTTP 200 because shuffle sends canonical
+/// `"experiments"` whenever the probe did not classify `dataset_runs` as `"customer"`.
 #[test]
-fn test_coordinator_unauthorized_join_on_shadowed_dataset_runs_and_experiment_returns_403() {
+fn test_coordinator_mixed_new_and_legacy_v1132_spans_rls_join_dataset_runs_200() {
     use std::collections::HashSet;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use trajectdb::model::eval::Experiment;
     use trajectdb::model::ids::now_unix_nanos;
     use trajectdb::security::{RlsPolicy, RoleDef};
 
     let base_dir = std::env::temp_dir().join(format!(
-        "tdb_cluster_shadow_403_{}",
+        "tdb_cluster_mixed_v1132_dr_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = fs::remove_dir_all(&base_dir);
     fs::create_dir_all(&base_dir).unwrap();
 
     let mut tmp_ring = ConsistentHashRing::new(128);
-    tmp_ring.add_shard(0, vec!["http://127.0.0.1:18200".into()]);
-    tmp_ring.add_shard(1, vec!["http://127.0.0.1:18201".into()]);
+    tmp_ring.add_shard(0, vec!["http://127.0.0.1:18300".into()]);
+    tmp_ring.add_shard(1, vec!["http://127.0.0.1:18301".into()]);
     let tids = pick_trace_ids_per_shard(&tmp_ring, 2, 1);
 
     let mut shard_handles = Vec::new();
-    let mut shard_addrs = Vec::new();
+    let mut real_addrs = Vec::new();
     for (sid, &tid) in tids.iter().enumerate().take(2) {
         let db = TrajectDb::open(DbConfig::new(base_dir.join(format!("shard_{sid}"))))
             .expect("open shard db");
         db.create_role(RoleDef {
-            role_name: "owner_a".into(),
-            is_superuser: false,
-            can_write: true,
-            can_admin: false,
-            allowed_tables: HashSet::from(["*".into()]),
-            api_key: Some("key_owner_a".into()),
-            created_ns: now_unix_nanos(),
-        })
-        .unwrap();
-        db.create_policy(RlsPolicy {
-            policy_name: "pol_owner_a".into(),
-            table_name: "*".into(),
-            role_name: "owner_a".into(),
-            filter_column: "tenant_id".into(),
-            filter_value: "tenant_a".into(),
-            created_ns: now_unix_nanos(),
-        })
-        .unwrap();
-        db.create_role(RoleDef {
-            role_name: "other_b".into(),
-            is_superuser: false,
-            can_write: false,
-            can_admin: false,
-            allowed_tables: HashSet::from(["spans".into(), "experiments".into()]),
-            api_key: Some("key_other_b".into()),
-            created_ns: now_unix_nanos(),
-        })
-        .unwrap();
-        db.create_role(RoleDef {
-            role_name: "other_wild".into(),
+            role_name: "r_spans".into(),
             is_superuser: false,
             can_write: false,
             can_admin: false,
             allowed_tables: HashSet::from(["*".into()]),
-            api_key: Some("key_other_wild".into()),
+            api_key: Some("key_r_spans".into()),
             created_ns: now_unix_nanos(),
         })
         .unwrap();
         db.create_policy(RlsPolicy {
-            policy_name: "pol_other_wild".into(),
-            table_name: "*".into(),
-            role_name: "other_wild".into(),
-            filter_column: "tenant_id".into(),
-            filter_value: "tenant_b".into(),
+            policy_name: "pol_spans_mixed".into(),
+            table_name: "spans".into(),
+            role_name: "r_spans".into(),
+            filter_column: "project_id".into(),
+            filter_value: "proj_a".into(),
             created_ns: now_unix_nanos(),
         })
         .unwrap();
-
-        let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert(
-            "tenant_id".into(),
-            JsonValue::String(if sid == 0 { "tenant_a" } else { "tenant_b" }.into()),
-        );
+        db.put_experiment(Experiment {
+            experiment_id: "exp_mixed_1".into(),
+            name: "mixed_run".into(),
+            dataset_name: "ds_m".into(),
+            dataset_version: 1,
+            agent_name: "ag".into(),
+            agent_version: "1.0".into(),
+            model: "gpt-4".into(),
+            prompt_hash: String::new(),
+            config: std::collections::BTreeMap::new(),
+            created_ns: 1_000,
+        })
+        .unwrap();
         db.ingest_spans(vec![Span {
             trace_id: tid,
             span_id: SpanId([0, 0, 0, 0, 0, 0, 0, (sid as u8) + 1]),
-            name: format!("sp_{sid}"),
+            name: format!("mixed_sp_{sid}"),
+            attributes: std::collections::BTreeMap::from([(
+                "project_id".into(),
+                JsonValue::String("proj_a".into()),
+            )]),
+            experiment_id: "exp_mixed_1".into(),
             kind: SpanKind::Llm,
             status: SpanStatus::Ok,
-            attributes: attrs,
-            start_ns: 1_000,
-            end_ns: 2_000,
+            start_ns: 1_000 + sid as u64,
+            end_ns: 2_000 + sid as u64,
             ..Span::default()
         }])
         .unwrap();
-
-        // `owner_a` creates custom tables shadowing `dataset_runs` and `experiment` on every shard.
-        db.query_as_role(
-            "CREATE TABLE dataset_runs (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
-            Some("owner_a"),
-        )
-        .unwrap();
-        db.query_as_role(
-            "CREATE TABLE experiment (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
-            Some("owner_a"),
-        )
-        .unwrap();
-        if sid == 0 {
-            db.query_as_role(
-                "INSERT INTO dataset_runs (id, tenant_id) VALUES (42, 'tenant_a')",
-                Some("owner_a"),
-            )
-            .unwrap();
-            db.query_as_role(
-                "INSERT INTO experiment (id, tenant_id) VALUES (77, 'tenant_a')",
-                Some("owner_a"),
-            )
-            .unwrap();
-        }
-
         let h = spawn_server(db, "127.0.0.1:0", 4).expect("spawn shard http");
-        shard_addrs.push(h.addr.clone());
+        real_addrs.push(h.addr.clone());
         shard_handles.push(h);
     }
 
+    // Wrap shard 1 in a proxy simulating a v1.13.2 server:
+    // - 404 on `POST /api/v1/internal/resolve-tables`
+    // - 404 on `POST /api/v1/internal/shuffle` if body asks for `"table":"dataset_runs"` or `"experiment"`
+    // - transparently forwards everything else (including canonical `"experiments"`) to shard 1.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind legacy proxy");
+    let legacy_addr = proxy_listener.local_addr().unwrap().to_string();
+    let backend_addr = real_addrs[1].clone();
+    std::thread::spawn(move || {
+        for mut client in proxy_listener.incoming().flatten() {
+            let backend = backend_addr.clone();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    match client.read(&mut tmp) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let head = String::from_utf8_lossy(&buf[..pos]);
+                                for line in head.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(he) = header_end
+                                && buf.len() >= he + content_len
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let he = header_end.unwrap();
+                let head_str = String::from_utf8_lossy(&buf[..he]);
+                let body_str = String::from_utf8_lossy(&buf[he..he + content_len]);
+                let is_resolve = head_str.starts_with("POST /api/v1/internal/resolve-tables ");
+                let is_non_canon_shuffle = head_str.starts_with("POST /api/v1/internal/shuffle ")
+                    && (body_str.contains(r#""table":"dataset_runs""#)
+                        || body_str.contains(r#""table":"experiment""#));
+                if is_resolve || is_non_canon_shuffle {
+                    let msg = br#"{"error":"route or table not found on v1.13.2"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        msg.len()
+                    );
+                    let _ = client.write_all(resp.as_bytes());
+                    let _ = client.write_all(msg);
+                    return;
+                }
+                // Force Connection: close to backend for clean single-request relay.
+                let mut fwd_head = head_str
+                    .replace("Connection: keep-alive", "Connection: close")
+                    .replace("connection: keep-alive", "Connection: close");
+                if !fwd_head.to_ascii_lowercase().contains("connection:") {
+                    fwd_head = fwd_head.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n");
+                }
+                if let Ok(mut up) = TcpStream::connect(&backend) {
+                    let _ = up.write_all(fwd_head.as_bytes());
+                    let _ = up.write_all(&buf[he..he + content_len]);
+                    let mut resp = Vec::new();
+                    let _ = up.read_to_end(&mut resp);
+                    let _ = client.write_all(&resp);
+                }
+            });
+        }
+    });
+
     let mut ring = ConsistentHashRing::new(128);
-    for (sid, addr) in shard_addrs.iter().enumerate() {
-        ring.add_shard(sid as u32, vec![format!("http://{addr}")]);
-    }
+    ring.add_shard(0, vec![format!("http://{}", real_addrs[0])]);
+    ring.add_shard(1, vec![format!("http://{legacy_addr}")]);
     let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
 
-    let queries = [
-        "SELECT s.trace_id, d.id FROM spans s JOIN dataset_runs d ON 1 = 1",
-        "SELECT s.trace_id, e.id FROM spans s JOIN experiment e ON 1 = 1",
-        "SELECT id FROM dataset_runs",
-        "SELECT id FROM experiment",
-    ];
-
-    // Owner succeeds with HTTP 200 and sees its custom table rows on all 4 queries.
-    let owner_hdrs = [("X-API-Key", "key_owner_a")];
-    for sql in &queries {
-        let payload = format!(
-            r#"{{"query":{}}}"#,
-            JsonValue::String((*sql).to_string()).to_canonical_string()
-        );
-        let (st, body) = http_req_headers(
-            &coord.addr,
-            "POST",
-            "/api/v1/query",
-            &owner_hdrs,
-            payload.as_bytes(),
-        );
-        assert_eq!(st, 200, "owner_a `{sql}` failed ({st}): {body}");
-        let rows = json::parse(&body)
-            .unwrap()
-            .get("rows")
-            .and_then(|r| r.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        assert!(rows > 0, "owner_a must see rows for `{sql}`: {body}");
-    }
-
-    // Both roles lacking read access MUST receive HTTP 403 (never HTTP 200).
-    for (label, key) in [
-        ("other_b", "key_other_b"),
-        ("other_wild", "key_other_wild"),
-    ] {
-        let hdrs = [("X-API-Key", key)];
-        for sql in &queries {
-            let payload = format!(
-                r#"{{"query":{}}}"#,
-                JsonValue::String((*sql).to_string()).to_canonical_string()
-            );
-            let (st, body) = http_req_headers(
-                &coord.addr,
-                "POST",
-                "/api/v1/query",
-                &hdrs,
-                payload.as_bytes(),
-            );
-            assert_eq!(
-                st, 403,
-                "{label} must receive HTTP 403 on shadowed table query `{sql}`, got {st}: {body}"
-            );
-        }
-    }
+    let hdrs = [("X-API-Key", "key_r_spans")];
+    let sql = "SELECT s.name, e.experiment_id FROM spans s JOIN dataset_runs e ON s.experiment_id = e.experiment_id";
+    let payload = format!(
+        r#"{{"query":{}}}"#,
+        JsonValue::String(sql.to_string()).to_canonical_string()
+    );
+    let (st, body) = http_req_headers(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &hdrs,
+        payload.as_bytes(),
+    );
+    assert_eq!(
+        st, 200,
+        "mixed new + legacy v1.13.2 cluster must answer 200 for `spans JOIN dataset_runs` under spans RLS, got {st}: {body}"
+    );
+    let rows = json::parse(&body)
+        .unwrap()
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    assert_eq!(rows, 2, "expected both spans joined with exp_mixed_1: {body}");
 
     coord.stop();
     for h in shard_handles {

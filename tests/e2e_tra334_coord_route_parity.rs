@@ -2157,6 +2157,20 @@ fn e2e_broadcast_dimension_end_users_and_trace_sessions_join() {
         query_count("SELECT count(*) FROM spans s JOIN trace_sessions c ON s.session_id = c.conversation_id"),
         3
     );
+    // Direct, subquery, and CTE JOIN between `end_users` and `trace_sessions` when BOTH names
+    // are in `--broadcast-dimension-tables`: must merge all 3 servers, not cut to 1 shard.
+    assert_eq!(
+        query_count("SELECT count(*) FROM end_users u JOIN trace_sessions s ON u.user_id = s.user_id"),
+        3
+    );
+    assert_eq!(
+        query_count("SELECT count(*) FROM (SELECT user_id FROM end_users) u JOIN (SELECT user_id FROM trace_sessions) s ON u.user_id = s.user_id"),
+        3
+    );
+    assert_eq!(
+        query_count("WITH u AS (SELECT user_id FROM end_users), s AS (SELECT user_id FROM trace_sessions) SELECT count(*) FROM u JOIN s ON u.user_id = s.user_id"),
+        3
+    );
 
     // Part B: With custom tables named `end_users` and `trace_sessions` replicated as broadcast
     // dimension tables holding 2 of the 3 users/sessions -> all 3 query forms return 2.
