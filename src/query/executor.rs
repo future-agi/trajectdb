@@ -4829,9 +4829,8 @@ fn enforce_statement_privileges(
                     "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
                 )));
             }
-            if !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
-            ) && db.role_is_rls_bound(&role.role_name)?
+            if !crate::cluster::apply_level::legacy_analyze_table_scoped_role_active()
+                && db.role_is_rls_bound(&role.role_name)?
             {
                 return Err(DbError::PermissionDenied(format!(
                     "permission denied: LISTEN event stream is not filtered by row-level security; role '{}' requires a superuser or an unscoped admin role",
@@ -4850,14 +4849,16 @@ fn enforce_statement_privileges(
                     "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
                 )));
             }
-            let allowed = role.allows_table(table_name)
-                || database
-                    .as_deref()
-                    .is_some_and(|db_name| role.allows_table(&format!("{db_name}.{table_name}")));
-            if !allowed {
-                return Err(DbError::PermissionDenied(format!(
-                    "permission denied for role '{role_name}' on table '{table_name}'"
-                )));
+            if !crate::cluster::apply_level::legacy_analyze_table_scoped_role_active() {
+                let allowed = role.allows_table(table_name)
+                    || database
+                        .as_deref()
+                        .is_some_and(|db_name| role.allows_table(&format!("{db_name}.{table_name}")));
+                if !allowed {
+                    return Err(DbError::PermissionDenied(format!(
+                        "permission denied for role '{role_name}' on table '{table_name}'"
+                    )));
+                }
             }
             return Ok(());
         }
@@ -5975,22 +5976,32 @@ pub(crate) fn span_satisfies_rls_policies(span: &Span, policies: &[RlsPolicy]) -
     row_satisfies_rls(&span_to_row(span), policies)
 }
 
-pub(crate) fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
-    policies.iter().all(|pol| {
-        row.get(&pol.filter_column)
-            .or_else(|| {
-                row.get("attributes")
-                    .and_then(|a| a.as_object())
-                    .and_then(|m| {
-                        m.get(&pol.filter_column).or_else(|| {
-                            m.iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
-                                .map(|(_, v)| v)
-                        })
-                    })
-            })
-            .is_some_and(|v| rls_value_matches(v, &pol.filter_value))
+#[inline]
+fn is_cdc_attr_placeholder(v: &JsonValue) -> bool {
+    v.as_str().is_some_and(|s| {
+        s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+            || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
     })
+}
+
+fn rls_policy_cell<'a>(row: &'a BTreeMap<String, JsonValue>, pol: &RlsPolicy) -> Option<&'a JsonValue> {
+    row.get(&pol.filter_column).or_else(|| {
+        row.get("attributes")
+            .and_then(|a| a.as_object())
+            .and_then(|m| {
+                m.get(&pol.filter_column).or_else(|| {
+                    m.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                        .map(|(_, v)| v)
+                })
+            })
+    })
+}
+
+pub(crate) fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
+    policies
+        .iter()
+        .all(|pol| rls_policy_cell(row, pol).is_some_and(|v| rls_value_matches(v, &pol.filter_value)))
 }
 
 /// Keep each policy before the query's own predicate, including when the
@@ -6037,6 +6048,48 @@ fn visible_and_matches(
     row_satisfies_rls(row, policies) && terms.iter().all(|term| eval_bool(term, row, ctx))
 }
 
+/// Evaluate row policies ahead of caller `WHERE` pre-filter conjuncts on spans so rows excluded by
+/// row-level security never trigger expression evaluation errors before visibility filtering.
+/// When a policy value is not yet hydrated or last-write-wins version deduplication is active,
+/// evaluates the conjunct on an isolated probe context and keeps the span on probe errors so the
+/// post-dedup / post-hydration visibility check determines the final outcome.
+#[allow(clippy::too_many_arguments)]
+fn span_prefilter_keeps(
+    sp: &Span,
+    row: &RowMap,
+    pred: &Expr,
+    policies: &[RlsPolicy],
+    extensions: &[BuiltinColumnExtension],
+    lww_active: bool,
+    ctx: &EvalContext,
+    probe: &mut Option<EvalContext>,
+) -> bool {
+    if policies.is_empty() {
+        return eval_bool(pred, row, ctx);
+    }
+    if ctx.has_eval_error() {
+        return false;
+    }
+    let policy_unread = deferred_policy_value_with_case_folding(sp, policies, extensions, true)
+        || policies.iter().any(|pol| {
+            is_core_payload_col_name(&pol.filter_column.to_ascii_lowercase())
+                || rls_policy_cell(row, pol).is_some_and(is_cdc_attr_placeholder)
+        });
+    if !policy_unread && !row_satisfies_rls(row, policies) {
+        return false;
+    }
+    if policy_unread || lww_active {
+        let pctx = probe.get_or_insert_with(|| ctx.for_prefilter_probe());
+        let matched = eval_bool(pred, row, pctx);
+        if pctx.has_prefilter_probe_error() {
+            pctx.clear_prefilter_probe_errors();
+            return true;
+        }
+        return matched;
+    }
+    eval_bool(pred, row, ctx)
+}
+
 thread_local! {
     /// Worker-side copy of whether the calling thread keeps legacy (apply-level-1) `TRAJECTORY`
     /// evaluation semantics during replicated apply, forwarded exclusively for this gate by
@@ -6071,16 +6124,38 @@ pub(crate) fn with_trajectory_prefilter_legacy<R>(legacy: bool, f: impl FnOnce()
 
 /// A policy on an offloaded attribute must see the decoded value. Inspect
 /// only its keys and extension aliases, rather than walking the entire row.
+#[cfg(test)]
 fn deferred_policy_value(
     sp: &Span,
     policies: &[RlsPolicy],
     extensions: &[BuiltinColumnExtension],
 ) -> bool {
+    deferred_policy_value_with_case_folding(
+        sp,
+        policies,
+        extensions,
+        !crate::cluster::apply_level::legacy_span_policy_before_prefilter_active(),
+    )
+}
+
+fn deferred_policy_value_with_case_folding(
+    sp: &Span,
+    policies: &[RlsPolicy],
+    extensions: &[BuiltinColumnExtension],
+    case_insensitive: bool,
+) -> bool {
     let deferred = |name: &str| {
-        sp.attributes.get(name).and_then(JsonValue::as_str).is_some_and(|v| {
-            v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
-                || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
-        })
+        let cell = sp.attributes.get(name).or_else(|| {
+            if case_insensitive {
+                sp.attributes
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            } else {
+                None
+            }
+        });
+        cell.is_some_and(is_cdc_attr_placeholder)
     };
     policies.iter().any(|p| {
         deferred(&p.filter_column)
@@ -7675,17 +7750,63 @@ fn enforce_explain_expr_access(
     active_role: Option<&str>,
     cte_names: &HashSet<String>,
 ) -> Result<()> {
+    enforce_explain_expr_access_inner(db, expr, active_role, cte_names, 0, false)
+}
+
+fn enforce_explain_expr_access_inner(
+    db: &TrajectDb,
+    expr: &Expr,
+    active_role: Option<&str>,
+    cte_names: &HashSet<String>,
+    depth: usize,
+    expand_live_views: bool,
+) -> Result<()> {
     match expr {
         Expr::InSubquery { expr: lhs, subquery } | Expr::NotInSubquery { expr: lhs, subquery } => {
-            enforce_explain_expr_access(db, lhs, active_role, cte_names)?;
-            enforce_explain_select_access(db, subquery, active_role, cte_names)?;
+            enforce_explain_expr_access_inner(
+                db,
+                lhs,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )?;
+            enforce_explain_select_access_inner(
+                db,
+                subquery,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )?;
         }
         Expr::Exists(sub) | Expr::ScalarSubquery(sub) => {
-            enforce_explain_select_access(db, sub, active_role, cte_names)?;
+            enforce_explain_select_access_inner(
+                db,
+                sub,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )?;
         }
         Expr::Binary { left, right, .. } => {
-            enforce_explain_expr_access(db, left, active_role, cte_names)?;
-            enforce_explain_expr_access(db, right, active_role, cte_names)?;
+            enforce_explain_expr_access_inner(
+                db,
+                left,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )?;
+            enforce_explain_expr_access_inner(
+                db,
+                right,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )?;
         }
         Expr::Not(e)
         | Expr::UnaryNeg(e)
@@ -7694,16 +7815,100 @@ fn enforce_explain_expr_access(
         | Expr::InList { expr: e, .. }
         | Expr::NotInList { expr: e, .. }
         | Expr::CountDistinct(e) => {
-            enforce_explain_expr_access(db, e, active_role, cte_names)?;
+            enforce_explain_expr_access_inner(
+                db,
+                e,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )?;
+        }
+        Expr::Lambda { body: e, .. } if expand_live_views => {
+            enforce_explain_expr_access_inner(
+                db,
+                e,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )?;
         }
         Expr::Between { expr, low, high, .. } => {
-            enforce_explain_expr_access(db, expr, active_role, cte_names)?;
-            enforce_explain_expr_access(db, low, active_role, cte_names)?;
-            enforce_explain_expr_access(db, high, active_role, cte_names)?;
+            enforce_explain_expr_access_inner(
+                db,
+                expr,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )?;
+            enforce_explain_expr_access_inner(
+                db,
+                low,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )?;
+            enforce_explain_expr_access_inner(
+                db,
+                high,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )?;
         }
         Expr::Function { args, .. } => {
             for a in args {
-                enforce_explain_expr_access(db, a, active_role, cte_names)?;
+                enforce_explain_expr_access_inner(
+                    db,
+                    a,
+                    active_role,
+                    cte_names,
+                    depth,
+                    expand_live_views,
+                )?;
+            }
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } if expand_live_views => {
+            for a in args {
+                enforce_explain_expr_access_inner(
+                    db,
+                    a,
+                    active_role,
+                    cte_names,
+                    depth,
+                    expand_live_views,
+                )?;
+            }
+            for p in partition_by_exprs {
+                enforce_explain_expr_access_inner(
+                    db,
+                    p,
+                    active_role,
+                    cte_names,
+                    depth,
+                    expand_live_views,
+                )?;
+            }
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    enforce_explain_expr_access_inner(
+                        db,
+                        e,
+                        active_role,
+                        cte_names,
+                        depth,
+                        expand_live_views,
+                    )?;
+                }
             }
         }
         Expr::Case {
@@ -7712,14 +7917,42 @@ fn enforce_explain_expr_access(
             else_expr,
         } => {
             if let Some(op) = operand {
-                enforce_explain_expr_access(db, op, active_role, cte_names)?;
+                enforce_explain_expr_access_inner(
+                    db,
+                    op,
+                    active_role,
+                    cte_names,
+                    depth,
+                    expand_live_views,
+                )?;
             }
             for (c, v) in branches {
-                enforce_explain_expr_access(db, c, active_role, cte_names)?;
-                enforce_explain_expr_access(db, v, active_role, cte_names)?;
+                enforce_explain_expr_access_inner(
+                    db,
+                    c,
+                    active_role,
+                    cte_names,
+                    depth,
+                    expand_live_views,
+                )?;
+                enforce_explain_expr_access_inner(
+                    db,
+                    v,
+                    active_role,
+                    cte_names,
+                    depth,
+                    expand_live_views,
+                )?;
             }
             if let Some(e) = else_expr {
-                enforce_explain_expr_access(db, e, active_role, cte_names)?;
+                enforce_explain_expr_access_inner(
+                    db,
+                    e,
+                    active_role,
+                    cte_names,
+                    depth,
+                    expand_live_views,
+                )?;
             }
         }
         _ => {}
@@ -7734,8 +7967,27 @@ fn enforce_explain_table_access(
     active_role: Option<&str>,
     cte_names: &HashSet<String>,
 ) -> Result<()> {
+    enforce_explain_table_access_inner(db, tref, raw_name, active_role, cte_names, 0, false)
+}
+
+fn enforce_explain_table_access_inner(
+    db: &TrajectDb,
+    tref: &TableRef,
+    raw_name: Option<&str>,
+    active_role: Option<&str>,
+    cte_names: &HashSet<String>,
+    depth: usize,
+    expand_live_views: bool,
+) -> Result<()> {
     if let TableRef::Subquery(sub) = tref {
-        return enforce_explain_select_access(db, sub, active_role, cte_names);
+        return enforce_explain_select_access_inner(
+            db,
+            sub,
+            active_role,
+            cte_names,
+            depth,
+            expand_live_views,
+        );
     }
     let Some(role_name) = active_role else {
         return Ok(());
@@ -7872,30 +8124,31 @@ fn enforce_explain_table_access(
             && (role.allowed_tables.contains("table_stats")
                 || role.allowed_tables.contains("pg_stats")
                 || role.allowed_tables.contains("system.table_stats")));
+    let is_unfiltered_query_log = !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+    ) && (matches!(tref, TableRef::QueryLog)
+        || matches!(
+            effective_lower,
+            "query_log" | "system.query_log" | "system.processes"
+        )
+        || matches!(
+            table_lower.as_str(),
+            "query_log" | "system.query_log" | "system.processes"
+        ));
+    let is_unfiltered_table_stats =
+        !crate::cluster::apply_level::legacy_analyze_table_scoped_role_active()
+            && (matches!(tref, TableRef::TableStats)
+                || matches!(
+                    effective_lower,
+                    "table_stats" | "pg_stats" | "system.table_stats"
+                )
+                || matches!(
+                    table_lower.as_str(),
+                    "table_stats" | "pg_stats" | "system.table_stats"
+                ));
     if role.can_admin
         && !has_explicit_tbl_grant
-        && !crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
-        )
-        && (matches!(tref, TableRef::QueryLog | TableRef::TableStats)
-            || matches!(
-                effective_lower,
-                "query_log"
-                    | "system.query_log"
-                    | "system.processes"
-                    | "table_stats"
-                    | "pg_stats"
-                    | "system.table_stats"
-            )
-            || matches!(
-                table_lower.as_str(),
-                "query_log"
-                    | "system.query_log"
-                    | "system.processes"
-                    | "table_stats"
-                    | "pg_stats"
-                    | "system.table_stats"
-            ))
+        && (is_unfiltered_query_log || is_unfiltered_table_stats)
         && guard.has_policy_for_role_effective(&role.role_name)?
     {
         return Err(DbError::PermissionDenied(format!(
@@ -7945,6 +8198,20 @@ fn enforce_explain_table_access(
             break;
         }
     }
+    let live_view_body: Option<(String, String)> =
+        if expand_live_views
+            && let TableRef::MaterializedView(view_name) = tref
+            && !is_virtual_catalog_table_lower(&table_lower)
+            && db.mv_catalog().get_mv(view_name)?.is_none()
+            && db.mv_catalog().get_mv(&table_lower)?.is_none()
+            && resolve_custom_table_name(db, view_name).is_none()
+            && let Some(mv) = guard.eval_lsm.get_materialized_view(&table_lower)?
+            && let Some(raw_sql) = mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX)
+        {
+            Some((view_name.clone(), raw_sql.to_string()))
+        } else {
+            None
+        };
     let is_admin = role.is_superuser || role.can_admin;
     let role_name_owned = role.role_name.clone();
     drop(guard);
@@ -7970,14 +8237,34 @@ fn enforce_explain_table_access(
             )?;
         }
     }
+    if let Some((vname, raw_sql)) = live_view_body {
+        if depth >= MAX_LIVE_VIEW_DEPTH {
+            return Err(DbError::InvalidArgument(format!(
+                "view '{vname}' exceeded maximum view nesting depth ({MAX_LIVE_VIEW_DEPTH})"
+            )));
+        }
+        validate_live_view_acyclic(db, &vname, &raw_sql)?;
+        let (mut parsed_view, _) = parse_view_sql_with_dialect(&raw_sql)?;
+        crate::query::namespace::bind_statement(db, &mut parsed_view, "default", false)?;
+        enforce_explain_access_inner(
+            db,
+            &parsed_view,
+            active_role,
+            &HashSet::new(),
+            depth + 1,
+            true,
+        )?;
+    }
     Ok(())
 }
 
-fn enforce_explain_select_access(
+fn enforce_explain_select_access_inner(
     db: &TrajectDb,
     sel: &SelectStmt,
     active_role: Option<&str>,
     parent_ctes: &HashSet<String>,
+    depth: usize,
+    expand_live_views: bool,
 ) -> Result<()> {
     if active_role.is_none() {
         return Ok(());
@@ -7988,56 +8275,820 @@ fn enforce_explain_select_access(
     }
     let mut ctes = parent_ctes.clone();
     for cte in &sel.ctes {
-        enforce_explain_select_access(db, &cte.query, active_role, &ctes)?;
+        enforce_explain_select_access_inner(
+            db,
+            &cte.query,
+            active_role,
+            &ctes,
+            depth,
+            expand_live_views,
+        )?;
         ctes.insert(cte.name.to_ascii_lowercase());
     }
-    enforce_explain_table_access(
+    enforce_explain_table_access_inner(
         db,
         &sel.from,
         sel.from_raw_name.as_deref(),
         active_role,
         &ctes,
+        depth,
+        expand_live_views,
     )?;
     for jc in &sel.joins {
-        enforce_explain_table_access(
+        enforce_explain_table_access_inner(
             db,
             &jc.table,
             jc.table_raw_name.as_deref(),
             active_role,
             &ctes,
+            depth,
+            expand_live_views,
         )?;
         if let Some(on_e) = &jc.on {
-            enforce_explain_expr_access(db, on_e, active_role, &ctes)?;
+            enforce_explain_expr_access_inner(
+                db,
+                on_e,
+                active_role,
+                &ctes,
+                depth,
+                expand_live_views,
+            )?;
+        }
+    }
+    if expand_live_views {
+        for aj in &sel.array_joins {
+            enforce_explain_expr_access_inner(
+                db,
+                &aj.expr,
+                active_role,
+                &ctes,
+                depth,
+                expand_live_views,
+            )?;
         }
     }
     if let Some(w) = &sel.where_clause {
-        enforce_explain_expr_access(db, w, active_role, &ctes)?;
+        enforce_explain_expr_access_inner(db, w, active_role, &ctes, depth, expand_live_views)?;
     }
     if let Some(h) = &sel.having {
-        enforce_explain_expr_access(db, h, active_role, &ctes)?;
+        enforce_explain_expr_access_inner(db, h, active_role, &ctes, depth, expand_live_views)?;
     }
     for p in &sel.projections {
         if let SelectItem::Expr { expr, .. } = p {
-            enforce_explain_expr_access(db, expr, active_role, &ctes)?;
+            enforce_explain_expr_access_inner(
+                db,
+                expr,
+                active_role,
+                &ctes,
+                depth,
+                expand_live_views,
+            )?;
         }
     }
     for ge in &sel.group_by_exprs {
-        enforce_explain_expr_access(db, ge, active_role, &ctes)?;
+        enforce_explain_expr_access_inner(db, ge, active_role, &ctes, depth, expand_live_views)?;
     }
     for ob in &sel.order_by {
         if let Some(ref e) = ob.expr {
-            enforce_explain_expr_access(db, e, active_role, &ctes)?;
+            enforce_explain_expr_access_inner(
+                db,
+                e,
+                active_role,
+                &ctes,
+                depth,
+                expand_live_views,
+            )?;
         }
     }
     if let Some((_, ref lb_exprs)) = sel.limit_by {
         for le in lb_exprs {
-            enforce_explain_expr_access(db, le, active_role, &ctes)?;
+            enforce_explain_expr_access_inner(
+                db,
+                le,
+                active_role,
+                &ctes,
+                depth,
+                expand_live_views,
+            )?;
         }
     }
     for (_, branch) in &sel.set_ops {
-        enforce_explain_select_access(db, branch, active_role, &ctes)?;
+        enforce_explain_select_access_inner(
+            db,
+            branch,
+            active_role,
+            &ctes,
+            depth,
+            expand_live_views,
+        )?;
     }
     Ok(())
+}
+
+/// Must stay 1:1 with `materialize_system_table` so leader pre-check never admits a `system.*`
+/// target that apply rejects with `NotFound`.
+fn is_known_system_table_lower(sys_tbl: &str) -> bool {
+    matches!(
+        sys_tbl,
+        "tables"
+            | "columns"
+            | "parts"
+            | "metrics"
+            | "settings"
+            | "processes"
+            | "query_log"
+            | "dictionaries"
+            | "mutations"
+            | "replicas"
+            | "migrations"
+            | "databases"
+            | "functions"
+            | "clusters"
+            | "one"
+    )
+}
+
+fn pre_check_analyze_expr_targets_exist(
+    db: &TrajectDb,
+    expr: &Expr,
+    active_role: Option<&str>,
+    cte_names: &HashSet<String>,
+    depth: usize,
+) -> Result<()> {
+    match expr {
+        Expr::InSubquery { expr: lhs, subquery } | Expr::NotInSubquery { expr: lhs, subquery } => {
+            pre_check_analyze_expr_targets_exist(db, lhs, active_role, cte_names, depth)?;
+            pre_check_analyze_select_targets_exist(db, subquery, active_role, cte_names, depth)?;
+        }
+        Expr::Exists(sub) | Expr::ScalarSubquery(sub) => {
+            pre_check_analyze_select_targets_exist(db, sub, active_role, cte_names, depth)?;
+        }
+        Expr::Binary { left, right, .. } => {
+            pre_check_analyze_expr_targets_exist(db, left, active_role, cte_names, depth)?;
+            pre_check_analyze_expr_targets_exist(db, right, active_role, cte_names, depth)?;
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::Lambda { body: e, .. } => {
+            pre_check_analyze_expr_targets_exist(db, e, active_role, cte_names, depth)?;
+        }
+        Expr::Between { expr, low, high, .. } => {
+            pre_check_analyze_expr_targets_exist(db, expr, active_role, cte_names, depth)?;
+            pre_check_analyze_expr_targets_exist(db, low, active_role, cte_names, depth)?;
+            pre_check_analyze_expr_targets_exist(db, high, active_role, cte_names, depth)?;
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                pre_check_analyze_expr_targets_exist(db, a, active_role, cte_names, depth)?;
+            }
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                pre_check_analyze_expr_targets_exist(db, a, active_role, cte_names, depth)?;
+            }
+            for p in partition_by_exprs {
+                pre_check_analyze_expr_targets_exist(db, p, active_role, cte_names, depth)?;
+            }
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    pre_check_analyze_expr_targets_exist(db, e, active_role, cte_names, depth)?;
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                pre_check_analyze_expr_targets_exist(db, op, active_role, cte_names, depth)?;
+            }
+            for (c, v) in branches {
+                pre_check_analyze_expr_targets_exist(db, c, active_role, cte_names, depth)?;
+                pre_check_analyze_expr_targets_exist(db, v, active_role, cte_names, depth)?;
+            }
+            if let Some(e) = else_expr {
+                pre_check_analyze_expr_targets_exist(db, e, active_role, cte_names, depth)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn pre_check_analyze_table_ref_exists(
+    db: &TrajectDb,
+    tref: &TableRef,
+    active_role: Option<&str>,
+    cte_names: &HashSet<String>,
+    depth: usize,
+) -> Result<()> {
+    match tref {
+        TableRef::Subquery(sub) => {
+            return pre_check_analyze_select_targets_exist(db, sub, active_role, cte_names, depth);
+        }
+        TableRef::MaterializedView(view_name) => {
+            let low = view_name.to_ascii_lowercase();
+            if low == "__dual__" || cte_names.contains(&low) {
+                return Ok(());
+            }
+            if let Some(sys_tbl) = low.strip_prefix("system.") {
+                if is_known_system_table_lower(sys_tbl) {
+                    return Ok(());
+                }
+                return Err(DbError::NotFound(format!(
+                    "system table 'system.{sys_tbl}' not found"
+                )));
+            }
+            let legacy_pg = crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active();
+            if !legacy_pg
+                && let Some(pg_tbl) = low.strip_prefix("pg_catalog.")
+            {
+                if crate::server::pgwire::is_known_virtual_pg_catalog_table(pg_tbl) {
+                    return Ok(());
+                }
+                return Err(DbError::NotFound(format!(
+                    "table or materialized view '{view_name}'"
+                )));
+            }
+            if !legacy_pg
+                && let Some(info_tbl) = low.strip_prefix("information_schema.")
+            {
+                if crate::server::pgwire::is_known_virtual_information_schema_table(info_tbl) {
+                    return Ok(());
+                }
+                return Err(DbError::NotFound(format!(
+                    "table or materialized view '{view_name}'"
+                )));
+            }
+            if let Some(mv_def) = db
+                .mv_catalog()
+                .get_mv(view_name)?
+                .or_else(|| db.mv_catalog().get_mv(&low).ok().flatten())
+            {
+                if let Some(role_name) = active_role {
+                    let caller = resolve_caller_identity(db, Some(role_name))?;
+                    if !caller.is_superuser {
+                        let guard = db
+                            .inner
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        let role_policies = guard.policies_for_role_effective(role_name)?;
+                        let span_rls_policies: Vec<RlsPolicy> = role_policies
+                            .iter()
+                            .filter(|p| p.table_name == "spans" || p.table_name == "*")
+                            .cloned()
+                            .collect();
+                        let mut required_mv_policies: Vec<RlsPolicy> = Vec::new();
+                        match &mv_def.source_table {
+                            MvSourceTable::Spans | MvSourceTable::Scores => {
+                                required_mv_policies.extend(span_rls_policies);
+                                if mv_def.source_table == MvSourceTable::Scores {
+                                    for p in &role_policies {
+                                        if p.table_name == "scores" {
+                                            required_mv_policies.push(p.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            MvSourceTable::Custom(src_tbl) => {
+                                for p in &role_policies {
+                                    if p.table_name.eq_ignore_ascii_case(src_tbl)
+                                        || p.table_name == "*"
+                                    {
+                                        required_mv_policies.push(p.clone());
+                                    }
+                                }
+                            }
+                        }
+                        let mv_scoped_to_caller = mv_def.tenant_scope.as_deref().is_some_and(|mt| {
+                            caller
+                                .tenant_scope
+                                .as_deref()
+                                .is_some_and(|ct| ct.eq_ignore_ascii_case(mt))
+                        });
+                        for pol in required_mv_policies {
+                            let is_tenant_scope_col = matches!(
+                                pol.filter_column.to_ascii_lowercase().as_str(),
+                                "project_id" | "tenant_id" | "org_id" | "workspace_id"
+                            );
+                            let enforced_by_scope = mv_scoped_to_caller
+                                && is_tenant_scope_col
+                                && matches!(
+                                    mv_def.source_table,
+                                    MvSourceTable::Spans | MvSourceTable::Scores
+                                )
+                                && mv_def
+                                    .tenant_scope
+                                    .as_deref()
+                                    .is_some_and(|mt| mt.eq_ignore_ascii_case(&pol.filter_value));
+                            let already_enforced = enforced_by_scope
+                                || (!pol.filter_value.eq_ignore_ascii_case("NULL")
+                                    && mv_def.rls_filters.iter().any(|(col, val)| {
+                                        col.eq_ignore_ascii_case(&pol.filter_column)
+                                            && val == &pol.filter_value
+                                    }));
+                            if already_enforced {
+                                continue;
+                            }
+                            let matched_gk = mv_def.group_by_keys.iter().find(|gk| {
+                                gk.direct_source_column()
+                                    .is_some_and(|src| src.eq_ignore_ascii_case(&pol.filter_column))
+                            });
+                            if matched_gk.is_none() {
+                                return Err(DbError::PermissionDenied(format!(
+                                    "permission denied: materialized view '{}' reads '{}' without exposing row-level security column '{}'",
+                                    mv_def.name,
+                                    mv_def.source_table.as_str(),
+                                    pol.filter_column
+                                )));
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(actual) = resolve_custom_table_name(db, view_name) {
+                ensure_custom_table_available_for_sql(db, &actual, "SELECT")?;
+                return Ok(());
+            }
+            let live_view_body: Option<String> = {
+                let guard = db
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if let Some(mv) = guard.eval_lsm.get_materialized_view(&low)? {
+                    if let Some(raw_sql) = mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX) {
+                        Some(raw_sql.to_string())
+                    } else {
+                        if let Some(role_name) = active_role {
+                            let is_mv_owner = mv
+                                .owner_role
+                                .as_deref()
+                                .is_some_and(|o| o.eq_ignore_ascii_case(role_name));
+                            if let Some(role) = guard.get_role_effective(role_name)?
+                                && !role.is_superuser
+                                && !is_mv_owner
+                            {
+                                let role_policies = guard.policies_for_role_effective(role_name)?;
+                                let span_rls_policies: Vec<RlsPolicy> = role_policies
+                                    .iter()
+                                    .filter(|p| p.table_name == "spans" || p.table_name == "*")
+                                    .cloned()
+                                    .collect();
+                                let mut empty_rows = Vec::new();
+                                enforce_snapshot_mv_rls(
+                                    db,
+                                    &guard,
+                                    (&mv.name, &mv.query_sql, &mv.columns),
+                                    &mut empty_rows,
+                                    &role_policies,
+                                    &span_rls_policies,
+                                )?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                } else if guard.eval_lsm.user_table_exists(&low)? {
+                    return Ok(());
+                } else {
+                    None
+                }
+            };
+            if let Some(raw_sql) = live_view_body {
+                if depth >= MAX_LIVE_VIEW_DEPTH {
+                    return Err(DbError::InvalidArgument(format!(
+                        "view '{view_name}' exceeded maximum view nesting depth ({MAX_LIVE_VIEW_DEPTH})"
+                    )));
+                }
+                validate_live_view_acyclic(db, view_name, &raw_sql)?;
+                let (mut parsed_view, _) = parse_view_sql_with_dialect(&raw_sql)?;
+                crate::query::namespace::bind_statement(db, &mut parsed_view, "default", false)?;
+                return pre_check_analyze_stmt_targets_exist(
+                    db,
+                    &parsed_view,
+                    active_role,
+                    &HashSet::new(),
+                    depth + 1,
+                );
+            }
+            if let Ok(lake_cat) = db.external_lake_catalog()
+                && lake_cat
+                    .list_tables("default", true)
+                    .ok()
+                    .is_some_and(|ents| ents.iter().any(|e| e.name.eq_ignore_ascii_case(view_name)))
+            {
+                return Ok(());
+            }
+            if db.external_tables().get(view_name)?.is_some()
+                || db.external_tables().get(&low)?.is_some()
+            {
+                return Ok(());
+            }
+            if !legacy_pg && is_bare_virtual_pg_catalog_table_lower(&low) {
+                return Ok(());
+            }
+            ensure_custom_table_available_for_sql(db, view_name, "SELECT")?;
+            return Err(DbError::NotFound(format!(
+                "table or materialized view '{view_name}'"
+            )));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn pre_check_analyze_select_targets_exist(
+    db: &TrajectDb,
+    sel: &SelectStmt,
+    active_role: Option<&str>,
+    parent_ctes: &HashSet<String>,
+    depth: usize,
+) -> Result<()> {
+    let mut ctes = parent_ctes.clone();
+    for cte in &sel.ctes {
+        pre_check_analyze_select_targets_exist(db, &cte.query, active_role, &ctes, depth)?;
+        ctes.insert(cte.name.to_ascii_lowercase());
+    }
+    pre_check_analyze_table_ref_exists(db, &sel.from, active_role, &ctes, depth)?;
+    for jc in &sel.joins {
+        pre_check_analyze_table_ref_exists(db, &jc.table, active_role, &ctes, depth)?;
+        if let Some(on_e) = &jc.on {
+            pre_check_analyze_expr_targets_exist(db, on_e, active_role, &ctes, depth)?;
+        }
+    }
+    for aj in &sel.array_joins {
+        pre_check_analyze_expr_targets_exist(db, &aj.expr, active_role, &ctes, depth)?;
+    }
+    if let Some(w) = &sel.where_clause {
+        pre_check_analyze_expr_targets_exist(db, w, active_role, &ctes, depth)?;
+    }
+    if let Some(h) = &sel.having {
+        pre_check_analyze_expr_targets_exist(db, h, active_role, &ctes, depth)?;
+    }
+    for p in &sel.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            pre_check_analyze_expr_targets_exist(db, expr, active_role, &ctes, depth)?;
+        }
+    }
+    for ge in &sel.group_by_exprs {
+        pre_check_analyze_expr_targets_exist(db, ge, active_role, &ctes, depth)?;
+    }
+    for ob in &sel.order_by {
+        if let Some(ref e) = ob.expr {
+            pre_check_analyze_expr_targets_exist(db, e, active_role, &ctes, depth)?;
+        }
+    }
+    if let Some((_, ref lb_exprs)) = sel.limit_by {
+        for le in lb_exprs {
+            pre_check_analyze_expr_targets_exist(db, le, active_role, &ctes, depth)?;
+        }
+    }
+    for (_, branch) in &sel.set_ops {
+        pre_check_analyze_select_targets_exist(db, branch, active_role, &ctes, depth)?;
+    }
+    Ok(())
+}
+
+fn pre_check_analyze_stmt_targets_exist(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    cte_names: &HashSet<String>,
+    depth: usize,
+) -> Result<()> {
+    match stmt {
+        Statement::Select(sel) => {
+            pre_check_analyze_select_targets_exist(db, sel, active_role, cte_names, depth)
+        }
+        Statement::SetOp { left, right, .. } => {
+            pre_check_analyze_stmt_targets_exist(db, left, active_role, cte_names, depth)?;
+            pre_check_analyze_stmt_targets_exist(db, right, active_role, cte_names, depth)
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) const MAX_PREPARED_ANALYZE_UNWRAP_DEPTH: usize = 8;
+
+/// Unwrap `EXPLAIN` / `EXPLAIN ANALYZE` / `EXPLAIN ESTIMATE` and `EXECUTE <prepared>` wrappers
+/// (capped at `MAX_PREPARED_ANALYZE_UNWRAP_DEPTH`) and return the inner `Statement::AnalyzeTable`
+/// when the resolved statement targets `ANALYZE TABLE`.
+pub(crate) fn resolve_analyze_table_stmt(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+) -> Result<Option<Statement>> {
+    resolve_analyze_table_stmt_with_pending(db, stmt, active_role, None)
+}
+
+fn resolve_analyze_table_stmt_with_pending(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    pending_prepared: Option<&HashMap<String, Option<(String, crate::query::lexer::SqlDialect)>>>,
+) -> Result<Option<Statement>> {
+    fn inner(
+        db: &TrajectDb,
+        stmt: &Statement,
+        active_role: Option<&str>,
+        pending_prepared: Option<
+            &HashMap<String, Option<(String, crate::query::lexer::SqlDialect)>>,
+        >,
+        depth: usize,
+    ) -> Result<Option<Statement>> {
+        match stmt {
+            Statement::AnalyzeTable { .. } => Ok(Some(stmt.clone())),
+            Statement::Explain(child)
+            | Statement::ExplainAnalyze(child)
+            | Statement::ExplainEstimate(child) => {
+                if depth >= MAX_PREPARED_ANALYZE_UNWRAP_DEPTH {
+                    return Err(DbError::InvalidArgument(format!(
+                        "statement wrapper nesting depth limit ({MAX_PREPARED_ANALYZE_UNWRAP_DEPTH}) exceeded"
+                    )));
+                }
+                inner(db, child, active_role, pending_prepared, depth + 1)
+            }
+            Statement::ExecutePrepared { name, params } => {
+                if depth >= MAX_PREPARED_ANALYZE_UNWRAP_DEPTH {
+                    return Err(DbError::InvalidArgument(format!(
+                        "statement wrapper nesting depth limit ({MAX_PREPARED_ANALYZE_UNWRAP_DEPTH}) exceeded"
+                    )));
+                }
+                let key = name.to_ascii_lowercase();
+                let entry = match pending_prepared.and_then(|m| m.get(&key)) {
+                    Some(Some(pair)) => Some(pair.clone()),
+                    Some(None) => None,
+                    None => db.get_prepared_statement_with_dialect(active_role, name)?,
+                };
+                let Some((template, stored_dialect)) = entry else {
+                    return Ok(None);
+                };
+                let Ok(bound_sql) = crate::security::bind_prepared_params(&template, params) else {
+                    return Ok(None);
+                };
+                let force_standard = crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT,
+                );
+                let dialect = if force_standard {
+                    crate::query::lexer::SqlDialect::Standard
+                } else {
+                    stored_dialect
+                };
+                let Ok(parsed) =
+                    crate::query::parser::parse_query_with_dialect(bound_sql.trim(), dialect)
+                else {
+                    return Ok(None);
+                };
+                inner(db, &parsed, active_role, pending_prepared, depth + 1)
+            }
+            _ => Ok(None),
+        }
+    }
+    inner(db, stmt, active_role, pending_prepared, 0)
+}
+
+/// Leader-side pre-check for `ANALYZE TABLE` (directly or wrapped in `EXPLAIN*` / `EXECUTE`):
+/// runs `enforce_statement_privileges` and `pre_check_analyze_table_target` under the caller's
+/// active `ApplyLevelScope` and returns `Ok(true)` when an `ANALYZE TABLE` was checked (so the
+/// leader pins `pre_check_apply_level`), or `Ok(false)` otherwise.
+pub(crate) fn pre_check_resolved_analyze_table(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_database: Option<&str>,
+    active_role: Option<&str>,
+) -> Result<bool> {
+    let Some(analyze_stmt) = resolve_analyze_table_stmt(db, stmt, active_role)? else {
+        return Ok(false);
+    };
+    enforce_statement_privileges(db, &analyze_stmt, active_role)?;
+    if let Statement::AnalyzeTable {
+        ref database,
+        ref table_name,
+    } = analyze_stmt
+    {
+        pre_check_analyze_table_target(
+            db,
+            database.as_deref(),
+            active_database,
+            table_name,
+            active_role,
+        )?;
+    }
+    Ok(true)
+}
+
+/// Leader-side pre-check for `ANALYZE TABLE` (directly or via `EXPLAIN*` / `EXECUTE`) across all
+/// statements of a migration (`up` and `down` / rollback `inverse_sqls`). Tracks tables, views,
+/// and prepared statements defined earlier in the same batch so `CREATE TABLE t; ANALYZE TABLE t;`
+/// still checks statement privileges without false `NotFound`, while `CREATE VIEW v AS SELECT *
+/// FROM restricted; ANALYZE TABLE v;` and existing views/tables are fully validated before Raft.
+pub(crate) fn pre_check_migration_analyze_table_batch(
+    db: &TrajectDb,
+    up_stmts: &[Statement],
+    down_stmts: &[Statement],
+    active_role: Option<&str>,
+) -> Result<bool> {
+    let legacy = crate::cluster::apply_level::legacy_analyze_table_scoped_role_active();
+    let mut pending_prepared: HashMap<
+        String,
+        Option<(String, crate::query::lexer::SqlDialect)>,
+    > = HashMap::new();
+    let mut pending_created_tables: HashSet<(String, String)> = HashSet::new();
+    let mut pending_created_views: HashMap<(String, String), String> = HashMap::new();
+    let mut may_create_hidden_objects = false;
+    let mut found_analyze = false;
+
+    let norm_object_key = |explicit_db: Option<&str>, raw_name: &str| -> (String, String) {
+        if let Some(d) = explicit_db {
+            (d.to_ascii_lowercase(), raw_name.to_ascii_lowercase())
+        } else {
+            let (d, t) = crate::query::namespace::split_name(raw_name, "default");
+            (d.to_ascii_lowercase(), t.to_ascii_lowercase())
+        }
+    };
+
+    let mut check_stmt = |stmt: &Statement,
+                          pending_prepared: &mut HashMap<
+                              String,
+                              Option<(String, crate::query::lexer::SqlDialect)>,
+                          >,
+                          pending_created_tables: &mut HashSet<(String, String)>,
+                          pending_created_views: &mut HashMap<(String, String), String>,
+                          may_create_hidden_objects: &mut bool|
+     -> Result<()> {
+        match stmt {
+            Statement::PrepareStmt { name, sql_template } => {
+                pending_prepared.insert(
+                    name.to_ascii_lowercase(),
+                    Some((sql_template.clone(), crate::query::lexer::SqlDialect::Standard)),
+                );
+            }
+            Statement::DeallocatePrepared { name } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), None);
+            }
+            Statement::CreateCustomTable { database, name, .. } => {
+                let key = norm_object_key(database.as_deref(), name);
+                pending_created_views.remove(&key);
+                pending_created_tables.insert(key);
+            }
+            Statement::CreateTable { name, .. }
+            | Statement::CreateMaterializedView { name, .. }
+            | Statement::CreateClickHouseMv { name, .. }
+            | Statement::CreateExternalTable { name, .. } => {
+                let key = norm_object_key(None, name);
+                pending_created_views.remove(&key);
+                pending_created_tables.insert(key);
+            }
+            Statement::RenameTable {
+                new_database,
+                new_name,
+                ..
+            } => {
+                let key = norm_object_key(new_database.as_deref(), new_name);
+                pending_created_views.remove(&key);
+                pending_created_tables.insert(key);
+            }
+            Statement::CreateView {
+                name, query_sql, ..
+            } => {
+                let key = norm_object_key(None, name);
+                pending_created_tables.remove(&key);
+                pending_created_views.insert(key, query_sql.clone());
+            }
+            _ => {}
+        }
+        if let Some(analyze_stmt) =
+            resolve_analyze_table_stmt_with_pending(db, stmt, active_role, Some(pending_prepared))?
+        {
+            found_analyze = true;
+            enforce_statement_privileges(db, &analyze_stmt, active_role)?;
+            if let Statement::AnalyzeTable {
+                ref database,
+                ref table_name,
+            } = analyze_stmt
+            {
+                let key = if legacy {
+                    ("default".to_string(), table_name.to_ascii_lowercase())
+                } else {
+                    norm_object_key(database.as_deref(), table_name)
+                };
+                if let Some(view_sql) = pending_created_views.get(&key) {
+                    if !legacy {
+                        let (mut parsed_view, _) = parse_view_sql_with_dialect(view_sql)?;
+                        crate::query::namespace::bind_statement(
+                            db,
+                            &mut parsed_view,
+                            "default",
+                            false,
+                        )?;
+                        enforce_explain_access_inner(
+                            db,
+                            &parsed_view,
+                            active_role,
+                            &HashSet::new(),
+                            1,
+                            true,
+                        )?;
+                    }
+                } else if pending_created_tables.contains(&key) {
+                    // Table created earlier in the same migration; statement privileges were checked above.
+                } else {
+                    match pre_check_analyze_table_target(
+                        db,
+                        database.as_deref(),
+                        None,
+                        table_name,
+                        active_role,
+                    ) {
+                        Ok(()) => {}
+                        Err(DbError::NotFound(_)) if *may_create_hidden_objects => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        if matches!(
+            stmt,
+            Statement::ExecutePrepared { .. } | Statement::ExplainAnalyze(_)
+        ) {
+            *may_create_hidden_objects = true;
+        }
+        Ok(())
+    };
+
+    for stmt in up_stmts {
+        check_stmt(
+            stmt,
+            &mut pending_prepared,
+            &mut pending_created_tables,
+            &mut pending_created_views,
+            &mut may_create_hidden_objects,
+        )?;
+    }
+    for stmt in down_stmts {
+        check_stmt(
+            stmt,
+            &mut pending_prepared,
+            &mut pending_created_tables,
+            &mut pending_created_views,
+            &mut may_create_hidden_objects,
+        )?;
+    }
+    Ok(found_analyze)
+}
+
+/// Leader-side pre-check for `ANALYZE TABLE`: validates namespace binding, object existence,
+/// live-view source table grants/ownership, and materialized-view RLS exposure on the
+/// underlying `SELECT * FROM <table>` scan before proposing the statement to Multi-Raft.
+/// While `legacy_analyze_table_scoped_role_active()` holds (apply levels 1 and 2 during rolling
+/// upgrades), level-3-only scoped-role and namespace checks are skipped to match `v1.13.2`.
+pub(crate) fn pre_check_analyze_table_target(
+    db: &TrajectDb,
+    database: Option<&str>,
+    active_database: Option<&str>,
+    table_name: &str,
+    active_role: Option<&str>,
+) -> Result<()> {
+    let legacy = crate::cluster::apply_level::legacy_analyze_table_scoped_role_active();
+    let eff_db = if legacy {
+        "default"
+    } else {
+        database.or(active_database).unwrap_or("default")
+    };
+    let eff_role = if legacy { None } else { active_role };
+    db.custom_tables().check_table_database(table_name, eff_db)?;
+    let quote_ident = |ident: &str| -> Result<String> {
+        if ident.is_empty() || ident.contains('\0') {
+            return Err(DbError::QueryParse("expected valid table identifier".into()));
+        }
+        Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
+    };
+    let target_sql = if legacy {
+        quote_ident(table_name)?
+    } else {
+        match database {
+            Some(db_name) => format!("{}.{}", quote_ident(db_name)?, quote_ident(table_name)?),
+            None => quote_ident(table_name)?,
+        }
+    };
+    let sql = format!("SELECT * FROM {target_sql}");
+    let mut parsed = crate::query::parser::parse_query(&sql)?;
+    crate::query::namespace::bind_statement(db, &mut parsed, eff_db, false)?;
+    if !legacy {
+        enforce_explain_access_inner(db, &parsed, eff_role, &HashSet::new(), 0, true)?;
+    }
+    pre_check_analyze_stmt_targets_exist(db, &parsed, eff_role, &HashSet::new(), 0)
 }
 
 fn enforce_explain_access(
@@ -8046,16 +9097,36 @@ fn enforce_explain_access(
     active_role: Option<&str>,
     cte_names: &HashSet<String>,
 ) -> Result<()> {
+    enforce_explain_access_inner(db, stmt, active_role, cte_names, 0, false)
+}
+
+fn enforce_explain_access_inner(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    cte_names: &HashSet<String>,
+    depth: usize,
+    expand_live_views: bool,
+) -> Result<()> {
     match stmt {
-        Statement::Select(sel) => enforce_explain_select_access(db, sel, active_role, cte_names),
+        Statement::Select(sel) => {
+            enforce_explain_select_access_inner(
+                db,
+                sel,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )
+        }
         Statement::SetOp { left, right, .. } => {
-            enforce_explain_access(db, left, active_role, cte_names)?;
-            enforce_explain_access(db, right, active_role, cte_names)
+            enforce_explain_access_inner(db, left, active_role, cte_names, depth, expand_live_views)?;
+            enforce_explain_access_inner(db, right, active_role, cte_names, depth, expand_live_views)
         }
         Statement::Explain(inner)
         | Statement::ExplainAnalyze(inner)
         | Statement::ExplainEstimate(inner) => {
-            enforce_explain_access(db, inner, active_role, cte_names)
+            enforce_explain_access_inner(db, inner, active_role, cte_names, depth, expand_live_views)
         }
         Statement::CreateBranch { tenant, .. }
         | Statement::ShowBranches { tenant, .. }
@@ -10748,6 +11819,14 @@ fn execute_statement_inner_body(
                     }
                     rows.push(m);
                 }
+                if matches!(
+                    db.tx_session_status_in(session_id)?,
+                    crate::engine::TxSessionStatus::Active
+                ) {
+                    return Err(DbError::InvalidArgument(format!(
+                        "SQLSTATE 0A000: feature not supported — INSERT INTO '{table}' is not supported inside an explicit transaction"
+                    )));
+                }
                 let op_id = crate::engine::active_http_idempotency_key()
                     .and_then(|k| db.durable_custom_insert_op_id(Some(&k), &rows));
                 let inserted = if let Some(ref oid) = op_id {
@@ -10912,7 +11991,12 @@ fn execute_statement_inner_body(
                     db.validate_span_json_write_scope(&raw_rows, &mut spans, active_role)?;
                 }
                 let span_count = spans.len();
-                let staged = if legacy_builtin_insert || !db.in_transaction_in(session_id) {
+                let staged = if legacy_builtin_insert
+                    || !matches!(
+                        db.tx_session_status_in(session_id)?,
+                        crate::engine::TxSessionStatus::Active
+                    )
+                {
                     false
                 } else {
                     // Validate RBAC and per-tenant RLS write scope BEFORE staging so an
@@ -11113,6 +12197,15 @@ fn execute_statement_inner_body(
                         }
                     }
                     dict_rows.push(m);
+                }
+                if matches!(
+                    db.tx_session_status_in(session_id)?,
+                    crate::engine::TxSessionStatus::Active
+                ) {
+                    return Err(DbError::InvalidArgument(format!(
+                        "SQLSTATE 0A000: feature not supported — INSERT INTO dictionary '{}' is not supported inside an explicit transaction",
+                        dict_def.name
+                    )));
                 }
                 let inserted = db.dictionaries().upsert_rows(&dict_def.name, dict_rows)?;
                 db.bump_data_generation();
@@ -11632,7 +12725,12 @@ fn execute_statement_inner_body(
             database,
             table_name,
         } => {
-            let stats = db.analyze_table_as_role(database.as_deref(), &table_name, active_role)?;
+            let stats = db.analyze_table_as_role(
+                database.as_deref(),
+                qctx.active_database.as_deref(),
+                &table_name,
+                active_role,
+            )?;
             let rows = stats
                 .into_iter()
                 .map(|s| {
@@ -17062,7 +18160,8 @@ fn execute_statement_inner_body(
             let exec_start = Instant::now();
             let executed = execute_statement_inner(db, *inner, active_role, session_id, qctx, BindMode::Bound)?;
             let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
-            let (txt, seg_sc, seg_pr) = if caller.is_admin {
+            let sees_scan_counters = caller.is_admin && db.role_sees_scan_counters(active_role);
+            let (txt, seg_sc, seg_pr) = if sees_scan_counters {
                 (
                     format!(
                         "{plan_txt}\n  ActualExecution: elapsed_ms={exec_ms:.3}, rows_returned={}, segments_scanned={}, segments_pruned={}",
@@ -19592,11 +20691,11 @@ impl ComparisonSources {
 
 #[derive(Clone)]
 pub(crate) struct EvalContext {
-    fulltext_hits: HashMap<String, HashSet<(TraceId, SpanId)>>,
-    fulltext_traces: HashMap<String, HashSet<TraceId>>,
-    vector_hits: HashMap<String, HashSet<(TraceId, SpanId)>>,
-    vector_traces: HashMap<String, HashSet<TraceId>>,
-    trajectory_traces: HashMap<String, HashSet<TraceId>>,
+    fulltext_hits: Arc<HashMap<String, HashSet<(TraceId, SpanId)>>>,
+    fulltext_traces: Arc<HashMap<String, HashSet<TraceId>>>,
+    vector_hits: Arc<HashMap<String, HashSet<(TraceId, SpanId)>>>,
+    vector_traces: Arc<HashMap<String, HashSet<TraceId>>>,
+    trajectory_traces: Arc<HashMap<String, HashSet<TraceId>>>,
     in_subqueries: HashMap<String, HashSet<TypedGroupKey>>,
     tuple_in_subqueries: HashMap<String, Arc<TupleSubquerySet>>,
     exists_flags: HashMap<String, bool>,
@@ -19627,11 +20726,11 @@ pub(crate) struct EvalContext {
 impl Default for EvalContext {
     fn default() -> Self {
         Self {
-            fulltext_hits: HashMap::new(),
-            fulltext_traces: HashMap::new(),
-            vector_hits: HashMap::new(),
-            vector_traces: HashMap::new(),
-            trajectory_traces: HashMap::new(),
+            fulltext_hits: Arc::new(HashMap::new()),
+            fulltext_traces: Arc::new(HashMap::new()),
+            vector_hits: Arc::new(HashMap::new()),
+            vector_traces: Arc::new(HashMap::new()),
+            trajectory_traces: Arc::new(HashMap::new()),
             in_subqueries: HashMap::new(),
             tuple_in_subqueries: HashMap::new(),
             exists_flags: HashMap::new(),
@@ -19797,6 +20896,64 @@ impl EvalContext {
     #[inline]
     fn has_eval_error(&self) -> bool {
         self.eval_failed.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Build a lightweight isolated probe context for span pre-filtering with fresh error slots,
+    /// empty subquery maps, and O(1) shared search-hit maps so `MATCHES`, `SIMILAR TO`, and
+    /// `TRAJECTORY` conjuncts keep exact match visibility while probe errors stay isolated.
+    fn for_prefilter_probe(&self) -> Self {
+        let mut probe = Self {
+            fulltext_hits: Arc::clone(&self.fulltext_hits),
+            fulltext_traces: Arc::clone(&self.fulltext_traces),
+            vector_hits: Arc::clone(&self.vector_hits),
+            vector_traces: Arc::clone(&self.vector_traces),
+            trajectory_traces: Arc::clone(&self.trajectory_traces),
+            in_subqueries: HashMap::new(),
+            tuple_in_subqueries: HashMap::new(),
+            exists_flags: HashMap::new(),
+            scalar_subqueries: HashMap::new(),
+            has_correlated_subqueries: self.has_correlated_subqueries,
+            normalize_otel_trace_id: self.normalize_otel_trace_id,
+            comparison_sources: self.comparison_sources.clone(),
+            dictionaries: self.dictionaries.clone(),
+            caller_tenant: self.caller_tenant.clone(),
+            is_admin: self.is_admin,
+            is_superuser: self.is_superuser,
+            dict_access: self.dict_access.clone(),
+            permission_error: Arc::new(std::sync::OnceLock::new()),
+            eval_error: Arc::new(std::sync::Mutex::new(None)),
+            eval_failed: Arc::new(AtomicBool::new(false)),
+            db: self.db.clone(),
+            active_role: self.active_role.clone(),
+            extras: self.extras.clone(),
+            join_exact_int_agg_legacy: self.join_exact_int_agg_legacy,
+        };
+        if let Some(ref mut extras) = probe.extras {
+            extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
+        }
+        probe
+    }
+
+    #[inline]
+    fn has_prefilter_probe_error(&self) -> bool {
+        self.has_eval_error()
+            || self.permission_error.get().is_some()
+            || self
+                .extras
+                .as_deref()
+                .is_some_and(|e| e.scalar_subquery_error.get().is_some())
+    }
+
+    fn clear_prefilter_probe_errors(&mut self) {
+        let _ = self.take_eval_error();
+        if self.permission_error.get().is_some() {
+            self.permission_error = Arc::new(std::sync::OnceLock::new());
+        }
+        if let Some(ref mut extras) = self.extras
+            && extras.scalar_subquery_error.get().is_some()
+        {
+            extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
+        }
     }
 
     #[inline]
@@ -20082,6 +21239,36 @@ impl<'a> DictPrecheckCtx<'a> {
             depth: next_depth,
             pending_prepared: self.pending_prepared,
         })
+    }
+}
+
+/// Parse a `PREPARE` SQL template into a `Statement` for static pre-checks by substituting
+/// `$1..$N` placeholders first with numeric `"0"` and falling back to
+/// [`PREPARED_PARAM_STR_SENTINEL`] when numeric binding fails to parse.
+pub(crate) fn parse_prepared_template_probe(sql_template: &str) -> Result<Statement> {
+    let max_idx = max_prepared_placeholder_index(sql_template);
+    if max_idx == 0 {
+        return crate::query::parser::parse_query_with_dialect(
+            sql_template,
+            crate::query::lexer::SqlDialect::Standard,
+        );
+    }
+    let num_params = vec!["0".to_string(); max_idx];
+    let probe_num = crate::security::bind_prepared_params(sql_template, &num_params)?;
+    match crate::query::parser::parse_query_with_dialect(
+        &probe_num,
+        crate::query::lexer::SqlDialect::Standard,
+    ) {
+        Ok(parsed_stmt) => Ok(parsed_stmt),
+        Err(first_err) => {
+            let str_params = vec![PREPARED_PARAM_STR_SENTINEL.to_string(); max_idx];
+            let probe_str = crate::security::bind_prepared_params(sql_template, &str_params)?;
+            crate::query::parser::parse_query_with_dialect(
+                &probe_str,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .map_err(|_| first_err)
+        }
     }
 }
 
@@ -20632,32 +21819,7 @@ fn pre_check_statement_dict_reads_inner(
             pre_check_refresh_mv_dict_reads(db, name, ctx.mode, ctx.depth + 1)
         }
         Statement::PrepareStmt { sql_template, .. } => {
-            let max_idx = max_prepared_placeholder_index(sql_template);
-            let parsed = if max_idx == 0 {
-                crate::query::parser::parse_query_with_dialect(
-                    sql_template,
-                    crate::query::lexer::SqlDialect::Standard,
-                )?
-            } else {
-                let num_params = vec!["0".to_string(); max_idx];
-                let probe_num = crate::security::bind_prepared_params(sql_template, &num_params)?;
-                match crate::query::parser::parse_query_with_dialect(
-                    &probe_num,
-                    crate::query::lexer::SqlDialect::Standard,
-                ) {
-                    Ok(parsed_stmt) => parsed_stmt,
-                    Err(first_err) => {
-                        let str_params = vec![PREPARED_PARAM_STR_SENTINEL.to_string(); max_idx];
-                        let probe_str =
-                            crate::security::bind_prepared_params(sql_template, &str_params)?;
-                        crate::query::parser::parse_query_with_dialect(
-                            &probe_str,
-                            crate::query::lexer::SqlDialect::Standard,
-                        )
-                        .map_err(|_| first_err)?
-                    }
-                }
-            };
+            let parsed = parse_prepared_template_probe(sql_template)?;
             let child = ctx.nested(crate::query::lexer::SqlDialect::Standard)?;
             pre_check_statement_dict_reads_inner(db, &parsed, &child)
         }
@@ -40806,22 +41968,24 @@ fn execute_select_leaf_inner(
                 && (role.allowed_tables.contains("table_stats")
                     || role.allowed_tables.contains("pg_stats")
                     || role.allowed_tables.contains("system.table_stats")));
+        let is_unfiltered_query_log = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+        ) && (matches!(&stmt.from, TableRef::QueryLog)
+            || matches!(
+                table_name_lower.as_str(),
+                "query_log" | "system.query_log" | "system.processes"
+            ));
+        let is_unfiltered_table_stats =
+            !crate::cluster::apply_level::legacy_analyze_table_scoped_role_active()
+                && (matches!(&stmt.from, TableRef::TableStats)
+                    || matches!(
+                        table_name_lower.as_str(),
+                        "table_stats" | "pg_stats" | "system.table_stats"
+                    ));
         if !role.is_superuser
             && role.can_admin
             && !has_explicit_tbl_grant
-            && !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
-            )
-            && (matches!(&stmt.from, TableRef::QueryLog | TableRef::TableStats)
-                || matches!(
-                    table_name_lower.as_str(),
-                    "query_log"
-                        | "system.query_log"
-                        | "system.processes"
-                        | "table_stats"
-                        | "pg_stats"
-                        | "system.table_stats"
-                ))
+            && (is_unfiltered_query_log || is_unfiltered_table_stats)
             && guard.has_policy_for_role_effective(&role.role_name)?
         {
             return Err(DbError::PermissionDenied(format!(
@@ -41156,8 +42320,8 @@ fn execute_select_leaf_inner(
                         sp_set.insert((tid, sid));
                         tr_set.insert(tid);
                     }
-                    ctx.fulltext_hits.insert(q.clone(), sp_set);
-                    ctx.fulltext_traces.insert(q.clone(), tr_set);
+                    Arc::make_mut(&mut ctx.fulltext_hits).insert(q.clone(), sp_set);
+                    Arc::make_mut(&mut ctx.fulltext_traces).insert(q.clone(), tr_set);
                 } else if db.stateless_s3().is_some() {
                     stateless_pending_ft_queries.push(q.clone());
                 } else {
@@ -41175,8 +42339,8 @@ fn execute_select_leaf_inner(
                         sp_set.insert((h.trace_id, h.span_id));
                         tr_set.insert(h.trace_id);
                     }
-                    ctx.vector_hits.insert(q.clone(), sp_set);
-                    ctx.vector_traces.insert(q.clone(), tr_set);
+                    Arc::make_mut(&mut ctx.vector_hits).insert(q.clone(), sp_set);
+                    Arc::make_mut(&mut ctx.vector_traces).insert(q.clone(), tr_set);
                 }
             }
         }
@@ -41255,8 +42419,8 @@ fn execute_select_leaf_inner(
                     sp_set.insert((tid, sid));
                     tr_set.insert(tid);
                 }
-                ctx.fulltext_hits.insert(q.clone(), sp_set);
-                ctx.fulltext_traces.insert(q, tr_set);
+                Arc::make_mut(&mut ctx.fulltext_hits).insert(q.clone(), sp_set);
+                Arc::make_mut(&mut ctx.fulltext_traces).insert(q, tr_set);
             }
             guard = db
                 .inner
@@ -41935,6 +43099,8 @@ fn execute_select_leaf_inner(
         }
     }
 
+    let legacy_span_prefilter =
+        crate::cluster::apply_level::legacy_span_policy_before_prefilter_active();
     let policy_needs_payload = rls_policies.iter().any(|p| {
         expr_needs_payload_hydration(&Expr::Column(p.filter_column.clone()))
     });
@@ -42210,8 +43376,8 @@ fn execute_select_leaf_inner(
                         tr_set.insert(m.trace_id);
                     }
                 }
-                ctx.fulltext_hits.insert(q.clone(), sp_set);
-                ctx.fulltext_traces.insert(q, tr_set);
+                Arc::make_mut(&mut ctx.fulltext_hits).insert(q.clone(), sp_set);
+                Arc::make_mut(&mut ctx.fulltext_traces).insert(q, tr_set);
             }
         }
 
@@ -44133,9 +45299,26 @@ fn execute_select_leaf_inner(
             } else {
                 None
             };
+            let prefilter_probe: std::cell::RefCell<Option<EvalContext>> =
+                std::cell::RefCell::new(None);
             let passes_pre_where = |sp: &Span| {
                 pre_where_core.as_ref().is_none_or(|w| {
-                    eval_bool(w, &span_to_row_with_exts(sp, &span_extensions), &ctx)
+                    let row = span_to_row_with_exts(sp, &span_extensions);
+                    if legacy_span_prefilter {
+                        eval_bool(w, &row, &ctx)
+                    } else {
+                        let mut probe = prefilter_probe.borrow_mut();
+                        span_prefilter_keeps(
+                            sp,
+                            &row,
+                            w,
+                            &rls_policies,
+                            &span_extensions,
+                            lww_active,
+                            &ctx,
+                            &mut probe,
+                        )
+                    }
                 })
             };
 
@@ -44413,7 +45596,7 @@ fn execute_select_leaf_inner(
         for mut sp in loaded_spans {
             if !legacy_traj_eval {
                 let defer_policy = span_policy_needs_payload
-                    || deferred_policy_value(&sp, &span_rls_policies, &span_extensions);
+                    || deferred_policy_value_with_case_folding(&sp, &span_rls_policies, &span_extensions, !legacy_span_prefilter);
                 if defer_policy
                     && let Some(ref mh) = merkle_handle_opt
                 {
@@ -44479,7 +45662,7 @@ fn execute_select_leaf_inner(
                     for sp in &mut loaded_spans {
                         let hydrate_for_rls = check_span_rls
                             && (span_policy_needs_payload
-                                || deferred_policy_value(sp, &span_rls_policies, &span_extensions));
+                                || deferred_policy_value_with_case_folding(sp, &span_rls_policies, &span_extensions, !legacy_span_prefilter));
                         if hydrate_for_rls || needs_attr_hydrate(sp) {
                             let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
                             if hbytes > 0 {
@@ -44625,7 +45808,7 @@ fn execute_select_leaf_inner(
                     for mut sp in loaded_spans {
                         qctx.check()?;
                         let defer_policy = policy_needs_payload
-                            || deferred_policy_value(&sp, &rls_policies, &span_extensions);
+                            || deferred_policy_value_with_case_folding(&sp, &rls_policies, &span_extensions, !legacy_span_prefilter);
                         if can_prefilter_where && !defer_policy && !cheap_conjuncts.is_empty() {
                             let pre_row = span_to_row_with_exts(&sp, &span_extensions);
                             if !visible_and_matches(&pre_row, &rls_policies, &cheap_conjuncts, &ctx) {
@@ -94901,7 +96084,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     use crate::storage::custom_tables::{
-        CtColPred, CtJoinTileBatch, CtTypedColumnarTable, CustomTableEngine, CustomTableSchema,
+        CtColPred, CtJoinTileBatch, CtJoinTileCol, CtTypedCol, CtTypedColumnarTable,
+        CustomTableEngine, CustomTableSchema,
     };
     use std::sync::Mutex;
 
@@ -95362,10 +96546,22 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         BinOp::Ge => VjCmpOp::Ge,
                         _ => unreachable!(),
                     };
+                    let lit_fits_kind = |vlit: &VjLit, kind: u8| {
+                        matches!(
+                            (vlit, kind),
+                            (VjLit::Null, _)
+                                | (VjLit::Int(_) | VjLit::Float(_), 1 | 2)
+                                | (VjLit::Bool(_), 3)
+                                | (VjLit::Str(_), 4)
+                        )
+                    };
                     match (left.as_ref(), right.as_ref()) {
                         (Expr::Column(c), Expr::Literal(lit)) => {
                             let (ri, cn, kind) = resolve_col(c)?;
                             let vlit = VjLit::for_column(lit, kind, is_timestamp_col_name(&cn))?;
+                            if !lit_fits_kind(&vlit, kind) {
+                                return None;
+                            }
                             Some(LjBoolExpr::CmpColLit {
                                 col: add_col(ri, &cn, kind),
                                 op: cmp,
@@ -95375,6 +96571,9 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         (Expr::Literal(lit), Expr::Column(c)) => {
                             let (ri, cn, kind) = resolve_col(c)?;
                             let vlit = VjLit::for_column(lit, kind, is_timestamp_col_name(&cn))?;
+                            if !lit_fits_kind(&vlit, kind) {
+                                return None;
+                            }
                             let rev = match cmp {
                                 VjCmpOp::Eq => VjCmpOp::Eq,
                                 VjCmpOp::Neq => VjCmpOp::Neq,
@@ -95557,19 +96756,28 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 Self::CmpColLit { col, op, lit } => match lit {
                     VjLit::Null => None,
                     VjLit::Int(rhs) => {
-                        let lhs = if col.rel == 0 {
-                            tile.cols[col.col].i64_at(lr)?
+                        let int_lhs = if col.rel == 0 {
+                            tile.cols[col.col].i64_at(lr)
                         } else {
-                            rtbl.cols[col.col].int_at(rr?)?
+                            rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
                         };
-                        Some(match op {
-                            VjCmpOp::Eq => lhs == *rhs,
-                            VjCmpOp::Neq => lhs != *rhs,
-                            VjCmpOp::Lt => lhs < *rhs,
-                            VjCmpOp::Le => lhs <= *rhs,
-                            VjCmpOp::Gt => lhs > *rhs,
-                            VjCmpOp::Ge => lhs >= *rhs,
-                        })
+                        if let Some(lhs) = int_lhs {
+                            Some(op.matches_ord(lhs.cmp(rhs)))
+                        } else {
+                            let f = if col.rel == 0 {
+                                tile.cols[col.col].f64_at(lr)?
+                            } else {
+                                rtbl.cols[col.col].f64_at(rr?)?
+                            };
+                            if f.is_nan() {
+                                Some(*op == VjCmpOp::Neq)
+                            } else {
+                                Some(op.matches_ord(crate::query::spill::cmp_json_total(
+                                    &JsonValue::Float(f),
+                                    &JsonValue::Int(*rhs),
+                                )))
+                            }
+                        }
                     }
                     VjLit::Float(rhs) => {
                         let lhs = if col.rel == 0 {
@@ -95718,6 +96926,41 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             };
             where_residuals.push(b);
         }
+    }
+
+    fn collect_num_lit_cmp_cols(
+        expr: &LjBoolExpr,
+        left_cols: &mut Vec<usize>,
+        right_cols: &mut Vec<usize>,
+    ) {
+        match expr {
+            LjBoolExpr::Not(inner) => collect_num_lit_cmp_cols(inner, left_cols, right_cols),
+            LjBoolExpr::And(xs) | LjBoolExpr::Or(xs) => {
+                for x in xs {
+                    collect_num_lit_cmp_cols(x, left_cols, right_cols);
+                }
+            }
+            LjBoolExpr::CmpColLit {
+                col,
+                lit: VjLit::Int(_) | VjLit::Float(_),
+                ..
+            } => {
+                let dst = if col.rel == 0 { left_cols } else { right_cols };
+                if !dst.contains(&col.col) {
+                    dst.push(col.col);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut num_cmp_left_cols: Vec<usize> = Vec::new();
+    let mut num_cmp_right_cols: Vec<usize> = Vec::new();
+    for expr in on_right_residuals
+        .iter()
+        .chain(on_match_residuals.iter())
+        .chain(where_residuals.iter())
+    {
+        collect_num_lit_cmp_cols(expr, &mut num_cmp_left_cols, &mut num_cmp_right_cols);
     }
 
     // Parse GROUP BY columns.
@@ -96539,6 +97782,21 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         return Ok(None);
     };
 
+    for &ci in &num_cmp_right_cols {
+        let has_non_null_text = match &right_tbl.cols[ci] {
+            CtTypedCol::DictStr { codes, .. } => codes.iter().any(|&c| c != u32::MAX),
+            CtTypedCol::PlainStr { nulls, .. } => match nulls {
+                None => right_tbl.row_count > 0,
+                Some(bm) => (0..right_tbl.row_count)
+                    .any(|r| (bm[r >> 3] & (1u8 << (r & 7))) == 0),
+            },
+            _ => false,
+        };
+        if has_non_null_text {
+            return Ok(None);
+        }
+    }
+
     let right_lookup: Option<CtJoinLookup> = if right_tbl.row_count == 0 {
         None
     } else {
@@ -96587,8 +97845,9 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             .as_ref()
             .and_then(|_| qctx.effective_spill_threshold_bytes())
     };
-    let exceeded_spill = std::sync::atomic::AtomicBool::new(false);
-    let exceeded_spill_ref = &exceeded_spill;
+    let fall_back = std::sync::atomic::AtomicBool::new(false);
+    let fall_back_ref = &fall_back;
+    let num_cmp_left_ref = num_cmp_left_cols.as_slice();
     let agg_specs_ref = agg_specs.as_slice();
     let group_cols_ref = group_cols.as_slice();
     let on_match_ref = on_match_residuals.as_slice();
@@ -96606,9 +97865,24 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         |tile| {
             qctx.check()?;
             if tile.row_count == 0
-                || exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed)
+                || fall_back_ref.load(std::sync::atomic::Ordering::Relaxed)
             {
                 return Ok(());
+            }
+            for &ci in num_cmp_left_ref {
+                let has_non_null_text = match &tile.cols[ci] {
+                    CtJoinTileCol::DictStr { codes, .. } => codes.iter().any(|&c| c != u32::MAX),
+                    CtJoinTileCol::Bytes { nulls, .. } => match nulls {
+                        None => tile.row_count > 0,
+                        Some(bm) => (0..tile.row_count)
+                            .any(|r| (bm[r >> 3] & (1u8 << (r & 7))) == 0),
+                    },
+                    _ => false,
+                };
+                if has_non_null_text {
+                    fall_back_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
+                }
             }
             let mut state = {
                 let mut g = pool
@@ -96628,7 +97902,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             let mut single_buf = [0u32; 1];
             let mut gkey_buf: Vec<VjGroupKey> = Vec::with_capacity(group_cols_ref.len());
             let mut emit_pair = |lr: usize, rr: Option<usize>| {
-                if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
                 if !where_ref.is_empty()
@@ -96681,7 +97955,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                             if let Some(st) = spill_thresh_opt
                                 && map.len().saturating_add(1).saturating_mul(128) >= st
                             {
-                                exceeded_spill_ref
+                                fall_back_ref
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
                                 return;
                             }
@@ -96698,7 +97972,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             if let Some(lkp) = right_lkp_ref {
                 if lkp.is_unique() && on_match_ref.is_empty() {
                     for lr in 0..tile.row_count {
-                        if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                        if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
                         let dr = lkp.probe_unique_tile_col(&tile.cols[lk_ref.col], lr);
@@ -96706,7 +97980,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     }
                 } else {
                     for lr in 0..tile.row_count {
-                        if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                        if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
                         let matches =
@@ -96737,7 +98011,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 }
             } else {
                 for lr in 0..tile.row_count {
-                    if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                    if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
                     emit_pair(lr, None);
@@ -96750,7 +98024,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             Ok(())
         },
     )?;
-    if !streamed || exceeded_spill.load(std::sync::atomic::Ordering::Relaxed) {
+    if !streamed || fall_back.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(None);
     }
 
@@ -99257,9 +100531,10 @@ fn compile_trajectory_rls_pred(
     if span_rls_policies.is_empty() {
         return Some(None);
     }
+    let deferred_ci = !crate::cluster::apply_level::legacy_span_policy_before_prefilter_active();
     if memtable_snap
         .iter()
-        .any(|sp| deferred_policy_value(sp, span_rls_policies, span_extensions))
+        .any(|sp| deferred_policy_value_with_case_folding(sp, span_rls_policies, span_extensions, deferred_ci))
     {
         return None;
     }
@@ -99386,7 +100661,7 @@ fn evaluate_trajectory_patterns_columnar(
         let cand = collect_candidate_trace_ids(matching_segs, memtable_snap, qctx)?;
         if cand.is_empty() {
             for (pat_str, _) in parsed_pats {
-                ctx.trajectory_traces.insert(pat_str, HashSet::new());
+                Arc::make_mut(&mut ctx.trajectory_traces).insert(pat_str, HashSet::new());
             }
             return Ok(true);
         }
@@ -99767,7 +101042,7 @@ fn evaluate_trajectory_patterns_columnar(
                 tr_set.insert(*tid);
             }
         }
-        ctx.trajectory_traces.insert(pat_str, tr_set);
+        Arc::make_mut(&mut ctx.trajectory_traces).insert(pat_str, tr_set);
     }
     Ok(true)
 }
@@ -99810,7 +101085,7 @@ fn evaluate_trajectory_patterns_over_spans(
                                     tr_set.insert(*tid);
                                 }
                             }
-                            ctx.trajectory_traces.insert(pstr.clone(), tr_set);
+                            Arc::make_mut(&mut ctx.trajectory_traces).insert(pstr.clone(), tr_set);
                         }
                         return Ok(());
                     }
@@ -99871,7 +101146,7 @@ fn evaluate_trajectory_patterns_over_spans(
                 tr_set.insert(*tid);
             }
         }
-        ctx.trajectory_traces.insert(pat_str, tr_set);
+        Arc::make_mut(&mut ctx.trajectory_traces).insert(pat_str, tr_set);
     }
     Ok(())
 }
@@ -128363,10 +129638,13 @@ fn ensure_tx_not_read_only_if_mutating(
     session_id: &str,
     stmt: &Statement,
 ) -> Result<()> {
-    if !db.in_transaction_in(session_id) {
+    if is_read_only_stmt(stmt) || matches!(stmt, Statement::ExecutePrepared { .. }) {
         return Ok(());
     }
-    if is_read_only_stmt(stmt) || matches!(stmt, Statement::ExecutePrepared { .. }) {
+    if !matches!(
+        db.tx_session_status_in(session_id)?,
+        crate::engine::TxSessionStatus::Active
+    ) {
         return Ok(());
     }
     if db.is_tx_read_only_in(session_id) {
@@ -128386,12 +129664,15 @@ fn ensure_tx_writable_if_mutating(
     stmt: &Statement,
     active_role: Option<&str>,
 ) -> Result<()> {
-    if !db.in_transaction_in(session_id) {
-        return Ok(());
-    }
     // `ExecutePrepared` delegates immediately to `query_in_session` with the same `session_id`,
     // where the bound inner statement undergoes full read-only + transactional scope validation.
     if is_read_only_stmt(stmt) || matches!(stmt, Statement::ExecutePrepared { .. }) {
+        return Ok(());
+    }
+    if !matches!(
+        db.tx_session_status_in(session_id)?,
+        crate::engine::TxSessionStatus::Active
+    ) {
         return Ok(());
     }
     // Shared transactional scope guard (`TRA-23`): explicit transactions (`BEGIN`/`SAVEPOINT`/
@@ -128469,7 +129750,7 @@ fn load_rls_policies_for_table_locked(
     let Some(role) = guard.get_role_effective(role_name)? else {
         return Ok(Vec::new());
     };
-    if role.is_superuser || role.can_admin {
+    if role.is_superuser {
         return Ok(Vec::new());
     }
     let mut pols = Vec::new();
@@ -128519,7 +129800,7 @@ fn compute_explain_estimate(
         .from_raw_name
         .clone()
         .unwrap_or_else(|| table_ref_name_lower(&sel.from));
-    if caller.is_admin {
+    if caller.is_admin && db.role_sees_scan_counters(active_role) {
         let inner_guard = db
             .inner
             .read()
@@ -128638,6 +129919,7 @@ fn render_explain_statement(
     active_role: Option<&str>,
 ) -> Result<String> {
     let caller = resolve_caller_identity(db, active_role)?;
+    let sees_scan_counters = caller.is_admin && db.role_sees_scan_counters(active_role);
     if let Statement::Select(sel) = inner
         && matches!(sel.from, TableRef::Spans)
         && crate::query::planner::extract_hybrid_order_spec(sel).is_some()
@@ -128657,12 +129939,12 @@ fn render_explain_statement(
     let text = match inner {
         Statement::Select(sel) => {
             let table_lower = table_ref_name_lower(&sel.from);
-            let rls_policies = if caller.is_admin {
+            let rls_policies = if sees_scan_counters {
                 Vec::new()
             } else {
                 load_rls_policies_for_table_locked(&inner_guard, active_role, &table_lower)?
             };
-            let has_rls = !caller.is_admin && !rls_policies.is_empty();
+            let has_rls = !sees_scan_counters && !rls_policies.is_empty();
             let mut effective_sel = sel.clone();
             if has_rls {
                 effective_sel.where_clause =
@@ -128683,13 +129965,13 @@ fn render_explain_statement(
                 .read()
                 .map(|idx| (idx.ivf_vector.is_some(), idx.fulltext.doc_count() > 0))
                 .unwrap_or((false, false));
-            let (plan_zms, corpus_rows) = if caller.is_admin {
+            let (plan_zms, corpus_rows) = if sees_scan_counters {
                 let seg_rows: u64 = zms.iter().map(|z| z.row_count as u64).sum();
                 let mem_rows: u64 = inner_guard.total_memtable_len() as u64;
                 (zms.as_slice(), seg_rows.saturating_add(mem_rows))
             } else {
-                // Never pass global zonemaps or global corpus_rows for non-admin callers
-                // (prevents segment Bloom-filter existence oracles on victim tenants!).
+                // Keep global zonemaps and corpus row counts hidden unless the caller is an
+                // unscoped admin or superuser.
                 (&[][..], 0u64)
             };
             let mut plan = crate::query::planner::QueryPlanner::plan_with_stats_and_rls(
@@ -128702,7 +129984,7 @@ fn render_explain_statement(
             );
             plan.uses_columnar_fast_path = fast;
             plan.uses_shredded_attr_subcolumns = !attr_keys.is_empty();
-            if caller.is_admin
+            if sees_scan_counters
                 && let Some((total, pruned, scanned)) =
                     custom_table_explain_segment_counts(db, &effective_sel)
             {
@@ -128713,7 +129995,7 @@ fn render_explain_statement(
                     plan.uses_zonemap = true;
                 }
             }
-            let mut rendered = if caller.is_admin {
+            let mut rendered = if sees_scan_counters {
                 plan.render_explain()
             } else {
                 plan.render_explain_redacted()
@@ -128726,7 +130008,7 @@ fn render_explain_statement(
                 crate::codec::simd_arch::active_hw_simd_isa(),
                 crate::storage::io_uring_io::io_uring_available()
             ));
-            if caller.is_admin
+            if sees_scan_counters
                 && !sel.joins.is_empty()
                 && let Some(cbo_plan) = build_cbo_join_plan_locked(&inner_guard, db, sel)
             {
@@ -135002,6 +136284,274 @@ mod tests {
     }
 
     #[test]
+    fn span_prefilter_row_policy_follows_apply_level_and_worker_pool() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_SPAN_POLICY_BEFORE_PREFILTER,
+        };
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = test_temp_dir("apply_level_span_prefilter_policy");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "scoped_dml".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".to_string(), "t".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.query("CREATE POLICY p_alpha ON spans FOR scoped_dml USING (project_id = 'alpha')")
+            .unwrap();
+        db.query_as_role(
+            "CREATE TABLE t (id String) ENGINE = MergeTree ORDER BY id",
+            Some("scoped_dml"),
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO t VALUES ('keep-1')", Some("scoped_dml"))
+            .unwrap();
+
+        let mk_span = |n: u8, project: &str, model: &str, user_id: &str| {
+            let start_ns = 1_700_000_000_000_000_000 + u64::from(n);
+            let mut sp = Span {
+                trace_id: TraceId([n; 16]),
+                span_id: SpanId([n; 8]),
+                start_ns,
+                end_ns: start_ns + 1,
+                name: format!("s-{n}"),
+                model: model.into(),
+                user_id: user_id.into(),
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("project_id".into(), JsonValue::String(project.into()));
+            sp
+        };
+        db.ingest_spans(vec![
+            mk_span(1, "alpha", "7", "user-1"),
+            mk_span(2, "beta", "gpt-4o", "user-beta@example.com"),
+        ])
+        .unwrap();
+
+        let dml_ts = "DELETE FROM t WHERE id IN (SELECT s.user_id FROM spans AS s WHERE s.project_id <> 'alpha' AND s.start_ns > s.user_id)";
+        let dml_num = "DELETE FROM t WHERE id IN (SELECT s.user_id FROM spans AS s WHERE s.model > 5)";
+
+        // Direct DML runs at level 3: 0 rows deleted, no error.
+        let res_direct = db.query_as_role(dml_ts, Some("scoped_dml")).unwrap();
+        assert_eq!(res_direct.rows[0][1], JsonValue::Int(0));
+
+        // Standalone single-node migration outside Multi-Raft also runs at level 3.
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            let res_mig = db.query_as_role(dml_ts, Some("scoped_dml")).unwrap();
+            assert_eq!(res_mig.rows[0][1], JsonValue::Int(0));
+        }
+
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {
+            // Level 1: preserves v1.13.2 behavior (22P02 on numeric comparison) on main + pool worker.
+            {
+                let _l1 = ApplyLevelScope::enter(1);
+                let err_main = db
+                    .query_as_role(dml_num, Some("scoped_dml"))
+                    .expect_err("level 1 must keep v1.13.2 pre-filter behavior");
+                assert!(
+                    err_main.to_string().contains("22P02"),
+                    "level 1 main expected 22P02, got {err_main}"
+                );
+                let helper_ran = AtomicBool::new(false);
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    if std::thread::current().id() != caller_tid {
+                        let err_w = db
+                            .query_as_role(dml_num, Some("scoped_dml"))
+                            .expect_err("level 1 worker must keep v1.13.2 pre-filter behavior");
+                        assert!(
+                            err_w.to_string().contains("22P02"),
+                            "level 1 worker expected 22P02, got {err_w}"
+                        );
+                        helper_ran.store(true, Ordering::SeqCst);
+                    }
+                });
+                assert!(helper_ran.load(Ordering::SeqCst));
+            }
+
+            // Level 2: preserves exact v1.13.2 timestamp error text on main + pool worker.
+            {
+                let _l2 = ApplyLevelScope::enter(2);
+                let err_main = db
+                    .query_as_role(dml_ts, Some("scoped_dml"))
+                    .expect_err("level 2 must keep v1.13.2 pre-filter behavior");
+                assert!(
+                    err_main
+                        .to_string()
+                        .contains("invalid input syntax for type timestamp: 'user-beta@example.com'"),
+                    "level 2 main unexpected error: {err_main}"
+                );
+                let helper_ran = AtomicBool::new(false);
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    if std::thread::current().id() != caller_tid {
+                        let err_w = db
+                            .query_as_role(dml_ts, Some("scoped_dml"))
+                            .expect_err("level 2 worker must keep v1.13.2 pre-filter behavior");
+                        assert!(
+                            err_w.to_string().contains(
+                                "invalid input syntax for type timestamp: 'user-beta@example.com'"
+                            ),
+                            "level 2 worker unexpected error: {err_w}"
+                        );
+                        helper_ran.store(true, Ordering::SeqCst);
+                    }
+                });
+                assert!(helper_ran.load(Ordering::SeqCst));
+            }
+
+            // Level 3: row policy runs before pre-filter on main + pool worker; 0 rows deleted.
+            {
+                let _l3 = ApplyLevelScope::enter(LEVEL_SPAN_POLICY_BEFORE_PREFILTER);
+                let res_main = db.query_as_role(dml_ts, Some("scoped_dml")).unwrap();
+                assert_eq!(res_main.rows[0][1], JsonValue::Int(0));
+                let helper_ran = AtomicBool::new(false);
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    if std::thread::current().id() != caller_tid {
+                        let res_w = db.query_as_role(dml_ts, Some("scoped_dml")).unwrap();
+                        assert_eq!(res_w.rows[0][1], JsonValue::Int(0));
+                        helper_ran.store(true, Ordering::SeqCst);
+                    }
+                });
+                assert!(helper_ran.load(Ordering::SeqCst));
+            }
+        });
+
+        assert_eq!(
+            db.query("SELECT count() FROM t").unwrap().rows[0][0],
+            JsonValue::Int(1)
+        );
+
+        // Case-insensitive offloaded policy attribute (`COHORT` policy vs 3,000-byte `cohort`
+        // attribute flushed to FastCDC): levels 1 and 2 keep exact-key v1.13.2 lookup (0 deleted)
+        // while direct, standalone migration, and level 3 hydrate and match (1 deleted), on both
+        // the applying thread and ScopedWorkerPool workers.
+        let long_cohort = "c".repeat(3000);
+        db.create_role(crate::security::RoleDef {
+            role_name: "cohort_dml".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".to_string(), "t_cohort".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_cohort_ci".into(),
+            table_name: "spans".into(),
+            role_name: "cohort_dml".into(),
+            filter_column: "COHORT".into(),
+            filter_value: long_cohort.clone(),
+            created_ns: 1,
+        })
+        .unwrap();
+        db.query_as_role(
+            "CREATE TABLE t_cohort (id String) ENGINE = MergeTree ORDER BY id",
+            Some("cohort_dml"),
+        )
+        .unwrap();
+        let mut sp_cohort = mk_span(3, "gamma", "10", "u-cohort");
+        sp_cohort
+            .attributes
+            .insert("cohort".into(), JsonValue::String(long_cohort));
+        db.ingest_spans(vec![sp_cohort]).unwrap();
+        db.flush().unwrap();
+
+        let del_cohort = "DELETE FROM t_cohort WHERE id IN (SELECT name FROM spans)";
+        let reset_t_cohort = || {
+            db.query_as_role("DELETE FROM t_cohort WHERE 1 = 1", Some("cohort_dml"))
+                .unwrap();
+            db.query_as_role("INSERT INTO t_cohort VALUES ('s-3')", Some("cohort_dml"))
+                .unwrap();
+        };
+
+        // Direct and standalone migration: level-3 case-insensitive hydration matches s-3 (1 deleted).
+        reset_t_cohort();
+        assert_eq!(
+            db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+            JsonValue::Int(1)
+        );
+        reset_t_cohort();
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+                JsonValue::Int(1)
+            );
+        }
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 82, || {
+            for level in [1u32, 2u32] {
+                reset_t_cohort();
+                let _lv = ApplyLevelScope::enter(level);
+                assert_eq!(
+                    db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+                    JsonValue::Int(0),
+                    "level={level} main thread must keep v1.13.2 exact-key deferred_policy_value"
+                );
+                let helper_ran = AtomicBool::new(false);
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    if std::thread::current().id() != caller_tid {
+                        assert_eq!(
+                            db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+                            JsonValue::Int(0),
+                            "level={level} worker must keep v1.13.2 exact-key deferred_policy_value"
+                        );
+                        helper_ran.store(true, Ordering::SeqCst);
+                    }
+                });
+                assert!(helper_ran.load(Ordering::SeqCst));
+            }
+            {
+                let _l3 = ApplyLevelScope::enter(LEVEL_SPAN_POLICY_BEFORE_PREFILTER);
+                reset_t_cohort();
+                assert_eq!(
+                    db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+                    JsonValue::Int(1),
+                    "level=3 main thread must hydrate case-insensitive COHORT policy"
+                );
+                reset_t_cohort();
+                let helper_ran = AtomicBool::new(false);
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    if std::thread::current().id() != caller_tid {
+                        assert_eq!(
+                            db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+                            JsonValue::Int(1),
+                            "level=3 worker must hydrate case-insensitive COHORT policy"
+                        );
+                        helper_ran.store(true, Ordering::SeqCst);
+                    }
+                });
+                assert!(helper_ran.load(Ordering::SeqCst));
+            }
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tuple_in_3vl_follows_the_entry_apply_level() {
         use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
         let dir = test_temp_dir("apply_level_tuple_in_3vl");
@@ -137002,8 +138552,8 @@ mod tests {
         // (compiled, recorded evaluation error) under a `budget`-byte query context.
         let compile = |expr: &Expr, budget: usize| {
             let mut ctx = EvalContext::default();
-            ctx.fulltext_hits.insert("needle".into(), hits.clone());
-            ctx.vector_hits.insert("needle".into(), hits.clone());
+            Arc::make_mut(&mut ctx.fulltext_hits).insert("needle".into(), hits.clone());
+            Arc::make_mut(&mut ctx.vector_hits).insert("needle".into(), hits.clone());
             ctx.extras = Some(Box::new(EvalContextExtras {
                 qctx: Some(QueryExecutionContext::new(None, budget, None)),
                 ..Default::default()
@@ -147358,6 +148908,51 @@ mod tests {
                 ),
                 "unexpected error for `{ts_sql}`: {scoped_ts_err:?}"
             );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn left_join_int_literal_replicated_apply() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_lj_int_lit_rep_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = crate::engine::DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE l (id Int64, v1 Float64) ENGINE = MergeTree() ORDER BY tuple()")
+            .unwrap();
+        db.query("CREATE TABLE r (id Int64, v2 Float64) ENGINE = MergeTree() ORDER BY tuple()")
+            .unwrap();
+        db.query("INSERT INTO l VALUES (1, 60.0), (2, 70.0)")
+            .unwrap();
+        db.query("INSERT INTO r VALUES (1, 100.0), (2, 200.0)")
+            .unwrap();
+        db.custom_tables().flush_table("l").unwrap();
+        db.custom_tables().flush_table("r").unwrap();
+
+        let sql = "SELECT COUNT(*) AS n, SUM(l.v1) AS s \
+                   FROM l AS l LEFT JOIN r AS r ON l.id = r.id WHERE r.v2 > 50";
+        for (idx, level) in [(901u64, 1u32), (902, 2), (903, 3)] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, idx, || {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                let before = vectorized_perf_path_hits();
+                let res = db.query(sql).unwrap();
+                let after = vectorized_perf_path_hits();
+                assert_eq!(
+                    after.ct_left_join_agg_hits, before.ct_left_join_agg_hits,
+                    "replicated apply at level {level} must decline LEFT JOIN aggregate fast path"
+                );
+                assert_eq!(
+                    res.rows,
+                    vec![vec![JsonValue::Int(2), JsonValue::Float(130.0)]],
+                    "replicated apply at level {level} must return exact row-path totals"
+                );
+            });
         }
 
         drop(db);
