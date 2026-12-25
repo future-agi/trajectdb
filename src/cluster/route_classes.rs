@@ -158,7 +158,7 @@ const ANALYTICS_REASON: &str = "this analysis needs every row in one place (dist
      change points, correlations, cohorts, KV-cache prefixes and agent loops span all traces), \
      so per-shard results cannot be combined into the single-node answer; use SQL aggregates \
      through /api/v1/query or run it on a single node";
-const ROLLOUT_FOREST_REASON: &str = "a rollout forest joins every trace of a prompt group, and \
+pub(crate) const ROLLOUT_FOREST_REASON: &str = "a rollout forest joins every trace of a prompt group, and \
      those traces live on different shards; use SQL ROLLOUT_FOREST on a single node";
 const SCENARIO_MINING_REASON: &str = "scenario mining ranks matches across every episode, so \
      per-shard results cannot be combined into the single-node answer";
@@ -166,7 +166,7 @@ const NODE_STREAM_REASON: &str = "this stream and its cursor belong to one node;
      shard node's own listener";
 const BRANCH_DIFF_REASON: &str = "each shard keeps a branch over the rows it holds, so one \
      shard's branch diff is not the cluster answer; run the diff on each shard node";
-const ROLLUP_QUERY_REASON: &str = "a streaming rollup view aggregates the rows each shard \
+pub(crate) const ROLLUP_QUERY_REASON: &str = "a streaming rollup view aggregates the rows each shard \
      ingested, so one shard's view is not the cluster answer; query the base table with SQL \
      through /api/v1/query";
 const STREAM_SOURCE_REASON: &str = "each shard would run its own consumer; send the messages to \

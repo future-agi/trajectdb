@@ -1160,3 +1160,94 @@ fn test_v111_e2e_05_streaming_admin_sql_and_coordinator_spill_skew_integration()
     coord.stop();
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn rollup_refused() {
+    use super::cluster_http_common::*;
+    use trajectdb::codec::json;
+
+    let dir = make_temp_dir("coord_rollup_refused");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+    let create_body = r#"{"name":"v","bucket_secs":60,"group_by":["model"],"metrics":["COUNT"]}"#;
+    let (st_cr, body_cr) = http_request(&coord, "POST", "/api/v1/streaming/rollups", create_body);
+    assert!(
+        st_cr == 200 || st_cr == 201,
+        "create streaming rollup failed ({st_cr}): {body_cr}"
+    );
+
+    // Ingest same-minute spans of model 'm1' across both shards so each shard holds a partial bucket.
+    let now_ns = now_unix_nanos();
+    let bucket_ns = (now_ns / 60_000_000_000) * 60_000_000_000 + 1_000_000_000;
+    let spans: Vec<String> = (1..=24u64)
+        .map(|i| {
+            format!(
+                r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"r_{i}","model":"m1","start_ns":{bucket_ns},"end_ns":{}}}"#,
+                u128::from(i) * 0x9e37_79b9_7f4a_7c15_u128,
+                i,
+                bucket_ns + 1_000
+            )
+        })
+        .collect();
+    let batch = format!("[{}]", spans.join(","));
+    let (st_ing, body_ing) = http_request(&coord, "POST", "/api/v1/spans/batch", &batch);
+    assert!(
+        (200..=299).contains(&st_ing),
+        "ingest spans failed ({st_ing}): {body_ing}"
+    );
+
+    let query = |addr: &str, sql: &str| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.into()).to_canonical_string()
+        );
+        http_request(addr, "POST", "/api/v1/query", &body)
+    };
+
+    // Confirm both shards have partial rows in rollup('v').
+    for (idx, sa) in [&a0, &a1].iter().enumerate() {
+        let (st, b) = query(sa, "SELECT * FROM rollup('v')");
+        assert_eq!(st, 200, "shard {idx} rollup failed: {b}");
+        let v = json::parse(&b).unwrap();
+        let rows = v.get("rows").and_then(JsonValue::as_array).unwrap();
+        assert!(!rows.is_empty(), "shard {idx} must have partial rollup rows: {b}");
+    }
+
+    // Raw SELECT * FROM rollup('v') through coordinator must return 400.
+    let (st_raw, body_raw) = query(&coord, "SELECT * FROM rollup('v')");
+    assert_eq!(
+        st_raw, 400,
+        "SELECT * FROM rollup('v') through coordinator must return 400, got {st_raw}: {body_raw}"
+    );
+
+    // JOIN with rollup('v') through coordinator must return 400.
+    let (st_join, body_join) = query(
+        &coord,
+        "SELECT r.model, s.name FROM rollup('v') r JOIN spans s ON r.model = s.model",
+    );
+    assert_eq!(
+        st_join, 400,
+        "JOIN with rollup('v') through coordinator must return 400, got {st_join}: {body_join}"
+    );
+
+    // Re-aggregating additive counts (direct and via derived table) remains supported and exact (24).
+    for sql in [
+        "SELECT model, SUM(count) AS total FROM rollup('v') GROUP BY model",
+        "SELECT model, SUM(count) AS total FROM (SELECT * FROM rollup('v')) t GROUP BY model",
+    ] {
+        let (st_ok, body_ok) = query(&coord, sql);
+        assert_eq!(st_ok, 200, "summed rollup `{sql}` failed ({st_ok}): {body_ok}");
+        let v = json::parse(&body_ok).unwrap();
+        let rows = v.get("rows").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(rows.len(), 1, "expected 1 merged model row for `{sql}`: {body_ok}");
+        let total = rows[0]
+            .get("total")
+            .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)));
+        assert_eq!(total, Some(24), "expected summed count 24 for `{sql}`: {body_ok}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

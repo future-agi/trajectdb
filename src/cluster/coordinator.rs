@@ -17772,25 +17772,6 @@ fn execute_scatter_gather_sql_cancellable(
     Ok(res)
 }
 
-fn execute_scatter_gather_sql_depth(
-    state: &CoordinatorState,
-    sql_text: &str,
-    extra_req_obj: Option<JsonValue>,
-    fwd_hdrs: &[(String, String)],
-    subquery_depth: usize,
-    allow_mv_state: bool,
-) -> std::result::Result<MergedQueryResult, (u16, String)> {
-    execute_scatter_gather_sql_depth_cancellable(
-        state,
-        sql_text,
-        extra_req_obj,
-        fwd_hdrs,
-        subquery_depth,
-        allow_mv_state,
-        None,
-    )
-}
-
 fn is_legacy_dremel_mv_state_unsupported_err(code: u16, msg: &str) -> bool {
     matches!(code, 401 | 403 | 404)
         || (code == 400
@@ -17845,7 +17826,35 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
     allow_internal_mv_state_merge: bool,
     cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
+    execute_scatter_gather_sql_depth_cancellable_with_use(
+        state,
+        sql_text,
+        extra_req_obj,
+        fwd_hdrs,
+        subquery_depth,
+        allow_mv_state,
+        allow_internal_mv_state_merge,
+        cancelled,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_scatter_gather_sql_depth_cancellable_with_use(
+    state: &CoordinatorState,
+    sql_text: &str,
+    mut extra_req_obj: Option<JsonValue>,
+    fwd_hdrs: &[(String, String)],
+    subquery_depth: usize,
+    allow_mv_state: bool,
+    allow_internal_mv_state_merge: bool,
+    cancelled: Option<&AtomicBool>,
+    inherited_use: Option<crate::query::cross_shard_sources::SourceUse>,
+) -> std::result::Result<MergedQueryResult, (u16, String)> {
     const MAX_DERIVED_SUBQUERY_DEPTH: usize = 8;
+    if let Some(ref mut req_obj) = extra_req_obj {
+        crate::query::cross_shard_sources::strip_client_carrier(req_obj);
+    }
     let start = Instant::now();
     let used_cold_reader = AtomicBool::new(false);
     let _latency_guard = QueryLatencyObserveGuard {
@@ -18061,6 +18070,8 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         shards.truncate(1);
     }
 
+    let mut cross_shard_carrier: Option<crate::query::cross_shard_sources::CrossShardCarrier> =
+        None;
     if shards.len() > 1 {
         // A routable `SHOW TREE` was already pinned to one shard above; anything left here
         // would be answered from partial data or concatenated per-shard aggregates.
@@ -18086,6 +18097,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 start,
                 subquery_depth,
                 allow_mv_state,
+                inherited_use,
             );
         }
         if let Some(ref mut sel) = parsed_select {
@@ -18095,6 +18107,12 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             // concatenation is the cluster answer (TRA-210).
             if select_is_tableless_source(sel) || select_is_system_table_source(sel) {
                 return Err((400, NODE_METADATA_SHARDED_SUBQUERY_MSG.into()));
+            }
+            if let Some(reason) = crate::query::cross_shard_sources::syntax_refusal_for_select(
+                sel,
+                inherited_use.as_ref(),
+            ) {
+                return Err((400, reason));
             }
             // Derived-table subquery (`SELECT ... FROM (<inner SELECT>) [AS alias]`):
             // Execute the inner distributed query through Coordinator scatter-gather, then
@@ -18116,8 +18134,17 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                     start,
                     subquery_depth,
                     allow_mv_state,
+                    inherited_use,
                 );
             }
+            // Capture the user AST's source usage BEFORE any Dremel rewrite mutates projections.
+            cross_shard_carrier = Some(
+                crate::query::cross_shard_sources::CrossShardCarrier::for_select(
+                    sel,
+                    &state.broadcast_dimension_tables,
+                    inherited_use.as_ref(),
+                ),
+            );
             // Distributed Arrow IPC Shuffle Exchange:
             // 1. Cross-shard non-colocated JOINs (`spans JOIN memories`, etc.)
             //    Trace-colocated JOINs (`spans c JOIN spans p ON c.trace_id = p.trace_id`,
@@ -18636,10 +18663,22 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             } else {
                 m.insert("sql".into(), JsonValue::String(final_sql.to_string()));
             }
+            if let Some(ref carrier) = cross_shard_carrier {
+                m.insert(
+                    crate::query::cross_shard_sources::CROSS_SHARD_BODY_KEY.into(),
+                    carrier.to_json(),
+                );
+            }
             JsonValue::Object(m.clone()).to_canonical_string().into_bytes()
         } else {
             let mut m = BTreeMap::new();
             m.insert("query".into(), JsonValue::String(final_sql.to_string()));
+            if let Some(ref carrier) = cross_shard_carrier {
+                m.insert(
+                    crate::query::cross_shard_sources::CROSS_SHARD_BODY_KEY.into(),
+                    carrier.to_json(),
+                );
+            }
             JsonValue::Object(m).to_canonical_string().into_bytes()
         }
     };
@@ -18959,7 +18998,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 .is_some()
         }) {
             drop(_read_guard);
-            return execute_scatter_gather_sql_depth_cancellable_ex(
+            return execute_scatter_gather_sql_depth_cancellable_with_use(
                 state,
                 sql_text,
                 extra_req_obj,
@@ -18968,6 +19007,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 allow_mv_state,
                 false,
                 cancelled,
+                inherited_use,
             );
         }
         if results.iter().any(|(_, _, r)| {
@@ -20717,10 +20757,13 @@ fn scatter_gather_flight_query(
     req: &HttpRequest,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let (sql_text, parsed_req_obj) = match parse_sql_body(&req.body) {
+    let (sql_text, mut parsed_req_obj) = match parse_sql_body(&req.body) {
         Ok(x) => x,
         Err(resp) => return resp,
     };
+    if let Some(ref mut req_obj) = parsed_req_obj {
+        crate::query::cross_shard_sources::strip_client_carrier(req_obj);
+    }
     // Strictly allow ONLY read-only SELECT / HYBRID SEARCH / EXPLAIN / EXPLAIN ANALYZE / STATS
     // on Arrow IPC scatter-gather so mutating DML/DDL statements can NEVER be fanned out or retried!
     let parsed_stmt = match crate::query::parser::parse_query(&sql_text) {
@@ -20769,6 +20812,14 @@ fn scatter_gather_flight_query(
     } else {
         0
     };
+
+    if shards.len() > 1
+        && let Some(ref sel) = parsed_sel
+        && let Some(reason) =
+            crate::query::cross_shard_sources::syntax_refusal_for_select(sel, None)
+    {
+        return HttpResponse::error_json(400, &reason);
+    }
 
     let needs_two_phase_merge = force_coord_merge
         || if shards.len() > 1
@@ -20852,6 +20903,31 @@ fn scatter_gather_flight_query(
     }
 
     // Pure scan/filter: fan out native Arrow IPC directly across all shards and concatenate RecordBatches!
+    let fanout_body: Vec<u8> = {
+        let mut obj = match parsed_req_obj {
+            Some(JsonValue::Object(m)) => m,
+            _ => {
+                let mut m = BTreeMap::new();
+                m.insert("query".into(), JsonValue::String(sql_text.clone()));
+                m
+            }
+        };
+        if shards.len() > 1
+            && let Some(ref sel) = parsed_sel
+        {
+            let carrier = crate::query::cross_shard_sources::CrossShardCarrier::for_select(
+                sel,
+                &state.broadcast_dimension_tables,
+                None,
+            );
+            obj.insert(
+                crate::query::cross_shard_sources::CROSS_SHARD_BODY_KEY.into(),
+                carrier.to_json(),
+            );
+        }
+        JsonValue::Object(obj).to_canonical_string().into_bytes()
+    };
+    let fanout_body_ref = fanout_body.as_slice();
     state.scatter_queries.fetch_add(1, Ordering::Relaxed);
     let max_fanin = state.max_fanin_bytes as u64;
     let total_bytes = AtomicU64::new(0);
@@ -20874,7 +20950,7 @@ fn scatter_gather_flight_query(
                         eps,
                         "POST",
                         "/api/v1/flight/query",
-                        &req.body,
+                        fanout_body_ref,
                         &sh_hdrs,
                         sql_scope,
                         arrow_use_readers,
@@ -33661,6 +33737,14 @@ fn validate_coordinator_multi_shard_sql_depth(
     sql_text: &str,
     allow_mv_state: bool,
 ) -> std::result::Result<CoordinatorQueryPlanKind, String> {
+    validate_coordinator_multi_shard_sql_depth_with_use(sql_text, allow_mv_state, None)
+}
+
+fn validate_coordinator_multi_shard_sql_depth_with_use(
+    sql_text: &str,
+    allow_mv_state: bool,
+    inherited_use: Option<&crate::query::cross_shard_sources::SourceUse>,
+) -> std::result::Result<CoordinatorQueryPlanKind, String> {
     let stmt = crate::query::parser::parse_query(sql_text)
         .map_err(|e| format!("SQL parse error: {e}"))?;
     if stmt_contains_internal_dremel_agg(&stmt) {
@@ -33707,7 +33791,36 @@ fn validate_coordinator_multi_shard_sql_depth(
         crate::query::ast::Statement::Stats => {
             Ok(CoordinatorQueryPlanKind::SimpleScatterGather { distinct: false })
         }
-        crate::query::ast::Statement::SetOp { left, right, .. } => {
+        crate::query::ast::Statement::SetOp {
+            op,
+            left,
+            right,
+            limit,
+            offset,
+            ..
+        } => {
+            let set_branch_use = if op == crate::query::ast::SetOpKind::UnionAll
+                && limit.is_none()
+                && offset == 0
+            {
+                inherited_use
+            } else {
+                None
+            };
+            if let Some(reason) =
+                crate::query::cross_shard_sources::syntax_refusal_for_statement(
+                    &left,
+                    set_branch_use,
+                )
+                .or_else(|| {
+                    crate::query::cross_shard_sources::syntax_refusal_for_statement(
+                        &right,
+                        set_branch_use,
+                    )
+                })
+            {
+                return Err(reason);
+            }
             if !allow_mv_state && (stmt_contains_mv_state(&left) || stmt_contains_mv_state(&right))
             {
                 return Err(
@@ -33720,6 +33833,12 @@ fn validate_coordinator_multi_shard_sql_depth(
             if select_is_tableless_source(&sel) || select_is_system_table_source(&sel) {
                 return Err(NODE_METADATA_SHARDED_SUBQUERY_MSG.into());
             }
+            if let Some(reason) = crate::query::cross_shard_sources::syntax_refusal_for_select(
+                &sel,
+                inherited_use,
+            ) {
+                return Err(reason);
+            }
             if can_exec_derived_subquery(&sel) {
                 if !allow_mv_state && select_contains_mv_state(&sel) {
                     return Err(
@@ -33729,7 +33848,18 @@ fn validate_coordinator_multi_shard_sql_depth(
                 validate_derived_outer_aggs(&sel).map_err(|(_, msg)| msg)?;
                 let inner_sql = extract_derived_subquery_sql(sql_text)
                     .ok_or_else(|| "failed to extract derived-table subquery SQL".to_string())?;
-                validate_coordinator_multi_shard_sql_depth(&inner_sql, true)?;
+                let next_use = crate::query::parser::parse_query(&inner_sql).ok().and_then(|st| {
+                    crate::query::cross_shard_sources::derived_outer_use_for_inner_stmt(
+                        &sel,
+                        inherited_use,
+                        &st,
+                    )
+                });
+                validate_coordinator_multi_shard_sql_depth_with_use(
+                    &inner_sql,
+                    true,
+                    next_use.as_ref(),
+                )?;
                 return Ok(CoordinatorQueryPlanKind::DerivedSubquery);
             }
             let has_agg_or_gb = !sel.group_by.is_empty()
@@ -38009,6 +38139,7 @@ struct SetOpTrailing<'a> {
 /// Split a top-level `UNION [ALL|DISTINCT] | INTERSECT | EXCEPT` query into `(op, branch_sql)`
 /// segments ignoring quoted strings and parenthesized subqueries, then execute each branch via
 /// full Coordinator scatter-gather and combine rows with exact SQL set semantics!
+#[allow(clippy::too_many_arguments)]
 fn execute_distributed_set_op(
     state: &CoordinatorState,
     sql_text: &str,
@@ -38017,6 +38148,7 @@ fn execute_distributed_set_op(
     start: Instant,
     subquery_depth: usize,
     allow_mv_state: bool,
+    inherited_use: Option<crate::query::cross_shard_sources::SourceUse>,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     use crate::query::ast::SetOpKind;
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
@@ -38206,15 +38338,52 @@ fn execute_distributed_set_op(
     let mut total_pruned = 0i64;
     let mut any_no_cache = false;
 
+    let all_union_all = trailing.limit.is_none()
+        && trailing.offset == 0
+        && parts
+            .iter()
+            .skip(1)
+            .all(|(op, _)| *op == Some(SetOpKind::UnionAll));
+    let first_branch_sel = if all_union_all && inherited_use.is_some() {
+        parts
+            .first()
+            .and_then(|(_, sql)| crate::query::parser::parse_query_with_dialect(sql, sql_dialect).ok())
+            .and_then(|st| match st {
+                crate::query::ast::Statement::Select(s) => Some(s),
+                _ => None,
+            })
+    } else {
+        None
+    };
     let mut evaluated: Vec<(Option<SetOpKind>, Vec<JsonValue>)> = Vec::with_capacity(parts.len());
     for (idx, (op_opt, branch_sql)) in parts.into_iter().enumerate() {
-        let b_res = execute_scatter_gather_sql_depth(
+        let branch_use = if all_union_all {
+            inherited_use.as_ref().map(|u| {
+                if idx > 0
+                    && let Some(ref first_sel) = first_branch_sel
+                    && let Ok(crate::query::ast::Statement::Select(ref cur_sel)) =
+                        crate::query::parser::parse_query_with_dialect(&branch_sql, sql_dialect)
+                {
+                    crate::query::cross_shard_sources::remap_use_for_union_all_branch(
+                        u, first_sel, cur_sel,
+                    )
+                } else {
+                    u.clone()
+                }
+            })
+        } else {
+            None
+        };
+        let b_res = execute_scatter_gather_sql_depth_cancellable_with_use(
             state,
             &branch_sql,
             None,
             fwd_hdrs,
             subquery_depth + 1,
             allow_mv_state,
+            true,
+            None,
+            branch_use,
         )?;
         total_shards = total_shards.max(b_res.shards_queried);
         total_scanned += b_res.segments_scanned;
@@ -41147,6 +41316,7 @@ fn eval_select_over_derived_table_with_dialect(
     Ok((out_cols, out_rows))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_derived_subquery_select(
     state: &CoordinatorState,
     sql_text: &str,
@@ -41155,6 +41325,7 @@ fn execute_derived_subquery_select(
     start: Instant,
     subquery_depth: usize,
     allow_mv_state: bool,
+    inherited_use: Option<crate::query::cross_shard_sources::SourceUse>,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     if select_contains_internal_dremel_agg(outer_sel) {
         return Err((400, "unknown SQL function __MV_STATE_MERGE__".into()));
@@ -41174,13 +41345,25 @@ fn execute_derived_subquery_select(
             "failed to extract derived-table subquery SQL from FROM (...)".into(),
         ));
     };
-    let inner_res = execute_scatter_gather_sql_depth(
+    let inner_use = crate::query::parser::parse_query_with_dialect(&inner_sql, sql_dialect)
+        .ok()
+        .and_then(|inner_stmt| {
+            crate::query::cross_shard_sources::derived_outer_use_for_inner_stmt(
+                outer_sel,
+                inherited_use.as_ref(),
+                &inner_stmt,
+            )
+        });
+    let inner_res = execute_scatter_gather_sql_depth_cancellable_with_use(
         state,
         &inner_sql,
         None,
         fwd_hdrs,
         subquery_depth + 1,
         true,
+        true,
+        None,
+        inner_use,
     )?;
     let inner_rows_pos =
         MergedQueryResult::take_positional_rows(&inner_res.columns, inner_res.rows);

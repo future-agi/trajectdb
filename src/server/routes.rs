@@ -7635,6 +7635,18 @@ fn handle_flight_query(
             return HttpResponse::error_json(status, &e.to_string());
         }
     }
+    if let Some(carrier) = crate::query::cross_shard_sources::extract_carrier(&val)
+        && let Err(msg) = crate::query::cross_shard_sources::check_shard_sql_cross_shard(
+            db,
+            sql,
+            crate::query::lexer::SqlDialect::Standard,
+            "default",
+            role.or(principal.resolved_role.as_deref()),
+            &carrier,
+        )
+    {
+        return HttpResponse::error_json(400, &msg);
+    }
     let Some(permit) =
         global_query_governor().acquire_for_sql_timeout(sql, DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
     else {
@@ -8276,6 +8288,20 @@ fn handle_query_impl(
     } else {
         crate::query::lexer::SqlDialect::Standard
     };
+    if let Some(carrier) = parsed_json_opt
+        .as_ref()
+        .and_then(crate::query::cross_shard_sources::extract_carrier)
+        && let Err(msg) = crate::query::cross_shard_sources::check_shard_sql_cross_shard(
+            db,
+            &sql,
+            dialect,
+            scoped_db.unwrap_or("default"),
+            principal.resolved_role.as_deref(),
+            &carrier,
+        )
+    {
+        return HttpResponse::error_json(400, &msg);
+    }
     let receipt = match SqlWriteReceipt::begin(db, req, principal, &active_db, &sql, dialect) {
         Ok(receipt) => receipt,
         Err(response) => return response,
@@ -18025,6 +18051,22 @@ fn handle_internal_shuffle(
             let Some(table) = val.get("table").and_then(|v| v.as_str()) else {
                 return HttpResponse::error_json(400, "missing 'table' field in shuffle request");
             };
+            if let Some(carrier) = crate::query::cross_shard_sources::extract_carrier(&val) {
+                let active_db = resolve_clickhouse_http_database(req)
+                    .map(|(d, _)| d)
+                    .unwrap_or_else(|_| "default".to_string());
+                if let Err(msg) =
+                    crate::query::cross_shard_sources::check_shard_table_scan_cross_shard(
+                        db,
+                        table,
+                        &active_db,
+                        active_role,
+                        &carrier,
+                    )
+                {
+                    return HttpResponse::error_json(400, &msg);
+                }
+            }
             let cols: Option<Vec<String>> = val.get("columns").and_then(|v| v.as_array()).map(|a| {
                 a.iter()
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
