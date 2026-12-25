@@ -380,3 +380,213 @@ fn multi_raft_checks_all_voters_even_with_one_read_endpoint() {
     );
     c.check_repaired();
 }
+
+fn http_post(addr: &str, path: &str, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("http response");
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("http status");
+    (status, resp_body.to_string())
+}
+
+fn post_sql_url(url: &str, sql: &str) -> (u16, String) {
+    let addr = url.strip_prefix("http://").unwrap();
+    let body = JsonValue::Object(std::collections::BTreeMap::from([(
+        "query".to_string(),
+        JsonValue::String(sql.to_string()),
+    )]))
+    .to_canonical_string();
+    http_post(addr, "/api/v1/query", &body)
+}
+
+fn record_migration(coord_url: &str, version: &str, name: &str, statements: &[&str]) -> (u16, String) {
+    let addr = coord_url.strip_prefix("http://").unwrap();
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("version".to_string(), JsonValue::String(version.to_string()));
+    m.insert("name".to_string(), JsonValue::String(name.to_string()));
+    m.insert(
+        "checksum".to_string(),
+        JsonValue::String(format!("abcd{version}")),
+    );
+    m.insert(
+        "statements".to_string(),
+        JsonValue::Array(
+            statements
+                .iter()
+                .map(|s| JsonValue::String((*s).to_string()))
+                .collect(),
+        ),
+    );
+    http_post(
+        addr,
+        "/api/v1/admin/migrations/record",
+        &JsonValue::Object(m).to_canonical_string(),
+    )
+}
+
+fn single_cell_str(resp: &str) -> String {
+    let v = json::parse(resp).expect("parse query json");
+    let row = v
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+        .expect("expected 1 row");
+    if let Some(arr) = row.as_array() {
+        arr[0].as_str().unwrap_or_default().to_string()
+    } else if let Some(obj) = row.as_object() {
+        obj.values()
+            .next()
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        String::new()
+    }
+}
+
+#[test]
+fn migration_split_source() {
+    let c = Cluster::new(false);
+    let (st, body) = post_sql_url(
+        &c.coord,
+        "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+    );
+    assert_eq!(st, 200, "create accounts: {body}");
+    let (st, body) = post_sql_url(&c.coord, "INSERT INTO accounts VALUES ('u1','pro')");
+    assert_eq!(st, 200, "insert accounts: {body}");
+
+    let (st, body) = record_migration(
+        &c.coord,
+        "101",
+        "create_acc_dict",
+        &[
+            "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        ],
+    );
+    assert_eq!(
+        st, 400,
+        "migration creating dictionary over split table must return 400: {body}"
+    );
+    assert!(body.contains("accounts"), "error must name accounts: {body}");
+
+    for ep in &c.endpoints {
+        assert_eq!(
+            history_count(ep),
+            Some(0),
+            "nothing should be recorded on {ep}"
+        );
+        let (st, show) = post_sql_url(ep, "SHOW DICTIONARIES");
+        assert_eq!(st, 200, "SHOW DICTIONARIES on {ep}: {show}");
+        let rows = json::parse(&show)
+            .unwrap()
+            .get("rows")
+            .and_then(|r| r.as_array())
+            .map(|a| a.len())
+            .unwrap_or(99);
+        assert_eq!(rows, 0, "no dictionaries should exist on {ep}: {show}");
+    }
+}
+
+#[test]
+fn migration_seeded_source() {
+    let c = Cluster::new(false);
+
+    // 1. Single migration: CREATE TABLE + INSERT + CREATE DICTIONARY.
+    let (st, body) = record_migration(
+        &c.coord,
+        "201",
+        "seeded_one_migration",
+        &[
+            "CREATE TABLE seeded_one (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+            "INSERT INTO seeded_one VALUES ('u1','pro')",
+            "CREATE DICTIONARY dict_one (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'seeded_one')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        ],
+    );
+    assert_eq!(st, 200, "single seeded migration must succeed: {body}");
+    for ep in &c.endpoints {
+        let (st, resp) = post_sql_url(ep, "SELECT dictGetString('dict_one','plan','u1')");
+        assert_eq!(st, 200, "dictGetString on {ep}: {resp}");
+        assert_eq!(
+            single_cell_str(&resp),
+            "pro",
+            "shard {ep} must have dict_one populated: {resp}"
+        );
+    }
+
+    // 2. Two migrations: first seeds table, second creates dictionary.
+    let (st, body) = record_migration(
+        &c.coord,
+        "202",
+        "seeded_two_table",
+        &[
+            "CREATE TABLE seeded_two (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+            "INSERT INTO seeded_two VALUES ('u2','team')",
+        ],
+    );
+    assert_eq!(st, 200, "migration 202 must succeed: {body}");
+    let (st, body) = record_migration(
+        &c.coord,
+        "203",
+        "seeded_two_dict",
+        &[
+            "CREATE DICTIONARY dict_two (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'seeded_two')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        ],
+    );
+    assert_eq!(st, 200, "migration 203 over identical shards must succeed: {body}");
+    for ep in &c.endpoints {
+        let (st, resp) = post_sql_url(ep, "SELECT dictGetString('dict_two','plan','u2')");
+        assert_eq!(st, 200, "dictGetString dict_two on {ep}: {resp}");
+        assert_eq!(
+            single_cell_str(&resp),
+            "team",
+            "shard {ep} must have dict_two populated: {resp}"
+        );
+    }
+
+    // 3. Previously split table truncated and re-seeded inside the same migration before CREATE DICTIONARY.
+    let (st, body) = post_sql_url(
+        &c.coord,
+        "CREATE TABLE seeded_three (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+    );
+    assert_eq!(st, 200, "create seeded_three: {body}");
+    let (st, body) = post_sql_url(&c.coord, "INSERT INTO seeded_three VALUES ('old','stale')");
+    assert_eq!(st, 200, "split insert seeded_three: {body}");
+    let (st, body) = record_migration(
+        &c.coord,
+        "204",
+        "truncate_reseed_dict",
+        &[
+            "TRUNCATE TABLE seeded_three",
+            "INSERT INTO seeded_three VALUES ('u3','ent')",
+            "CREATE DICTIONARY dict_three (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'seeded_three')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        ],
+    );
+    assert_eq!(st, 200, "truncate+reseed migration must succeed: {body}");
+    for ep in &c.endpoints {
+        let (st, resp) = post_sql_url(ep, "SELECT dictGetString('dict_three','plan','u3')");
+        assert_eq!(st, 200, "dictGetString dict_three on {ep}: {resp}");
+        assert_eq!(
+            single_cell_str(&resp),
+            "ent",
+            "shard {ep} must have dict_three populated: {resp}"
+        );
+    }
+}

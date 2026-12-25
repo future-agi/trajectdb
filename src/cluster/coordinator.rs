@@ -19651,6 +19651,568 @@ fn is_cluster_schema_ddl(stmt: &crate::query::ast::Statement) -> bool {
     }
 }
 
+/// Normalize a table identifier the same way coordinator custom-table inserts normalize their
+/// target table: trim quotes/semicolons, take the bare table segment after any database qualifier,
+/// and ASCII-lowercase.
+fn normalize_dict_source_table(raw: &str) -> String {
+    let clean = raw
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == ';');
+    clean
+        .split('.')
+        .map(|p| p.trim_matches(|c| c == '`' || c == '"'))
+        .rfind(|p| !p.is_empty())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Extract `(database_lower, bare_table_lower)` from an optionally qualified table identifier,
+/// falling back to `default_db` when no database qualifier is present.
+fn split_dict_source_db_and_table(raw: &str, default_db: &str) -> (String, String) {
+    let clean = raw
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == ';');
+    let parts: Vec<&str> = clean
+        .split('.')
+        .map(|p| p.trim_matches(|c| c == '`' || c == '"'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [] => (default_db.to_ascii_lowercase(), String::new()),
+        [bare] => (default_db.to_ascii_lowercase(), bare.to_ascii_lowercase()),
+        [.., db, bare] => (db.to_ascii_lowercase(), bare.to_ascii_lowercase()),
+    }
+}
+
+/// Strip an optional leading `default.` database prefix from a dictionary name while preserving the
+/// dictionary name's exact case.
+fn strip_default_dict_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
+    if let Some((db, rest)) = trimmed.split_once('.') {
+        let db_clean = db.trim_matches(|c| c == '`' || c == '"');
+        if db_clean.eq_ignore_ascii_case("default") {
+            return rest.trim_matches(|c| c == '`' || c == '"');
+        }
+    }
+    trimmed
+}
+
+fn quote_sql_backtick_ident(ident: &str) -> String {
+    format!("`{}`", ident.replace('`', "``"))
+}
+
+fn quote_sql_table_ref(raw: &str) -> String {
+    let clean = raw
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == ';');
+    let parts: Vec<String> = clean
+        .split('.')
+        .map(|p| p.trim_matches(|c| c == '`' || c == '"'))
+        .filter(|p| !p.is_empty())
+        .map(quote_sql_backtick_ident)
+        .collect();
+    parts.join(".")
+}
+
+/// Return the normalized custom source table name when `stmt` is a `CREATE [OR REPLACE] DICTIONARY`
+/// backed by a table source whose rows may be split across shards.
+///
+/// Returns `None` for non-table sources, built-in span and score table names (which never load as
+/// dictionary table sources), and tables co-located with spans by the shard router: any primary
+/// key containing exact case-sensitive `trace_id`, or `traces` keyed by exact case-sensitive `id`.
+fn dictionary_split_source(stmt: &crate::query::ast::Statement) -> Option<String> {
+    use crate::query::ast::{ClickHouseDictSourceSpec, Statement};
+    let Statement::CreateDictionary {
+        primary_keys,
+        source: ClickHouseDictSourceSpec::Table(raw_table),
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    let source = normalize_dict_source_table(raw_table);
+    if source.is_empty() {
+        return None;
+    }
+    if matches!(
+        source.as_str(),
+        "spans"
+            | "observations"
+            | "tracer_observation_span"
+            | "tracer_observation_span_v2"
+            | "scores"
+            | "annotations"
+            | "eval_results"
+            | "tracer_eval_logger"
+            | "tracer_eval_logger_v2"
+            | "model_hub_score"
+    ) {
+        return None;
+    }
+    if primary_keys.iter().any(|k| k == "trace_id") {
+        return None;
+    }
+    if source == "traces" && primary_keys.iter().any(|k| k == "id") {
+        return None;
+    }
+    Some(source)
+}
+
+enum ShardSourceProbe {
+    Rows(u64, i128),
+    HttpError(u16, Vec<u8>),
+    TransportError(String),
+}
+
+fn is_missing_table_probe_response(code: u16, body: &[u8]) -> bool {
+    if code == 404 {
+        return true;
+    }
+    if code != 400 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body);
+    let msg = json::parse(&text)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+        .unwrap_or_else(|| text.into_owned());
+    let low = msg.to_ascii_lowercase();
+    low.starts_with("not found:")
+        && (low.contains("table") || low.contains("database") || low.contains("view"))
+}
+
+fn json_cell_to_u64(v: &JsonValue) -> Option<u64> {
+    match v {
+        JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
+        JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f as u64),
+        JsonValue::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn json_cell_to_i128(v: &JsonValue) -> Option<i128> {
+    match v {
+        JsonValue::Null => Some(0),
+        JsonValue::Int(i) => Some(*i as i128),
+        JsonValue::Float(f) if f.is_finite() => Some(f.round() as i128),
+        JsonValue::String(s) => s.trim().parse::<i128>().ok(),
+        _ => None,
+    }
+}
+
+/// Probe `(row_count, key_hash_sum)` once per distinct shard for a dictionary source table.
+/// A shard returning HTTP 404 (table absent) is recorded as `(0, 0)`.
+fn source_rows_by_shard(
+    state: &CoordinatorState,
+    shards: &[(u32, Vec<String>)],
+    fwd_hdrs: &[(String, String)],
+    raw_source_table: &str,
+    primary_keys: &[String],
+) -> Vec<ShardSourceProbe> {
+    let quoted_table = quote_sql_table_ref(raw_source_table);
+    let hash_expr = if primary_keys.is_empty() {
+        "0".to_string()
+    } else {
+        let key_cols = primary_keys
+            .iter()
+            .map(|k| quote_sql_backtick_ident(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("sum(cityHash64({key_cols}) % 1000003)")
+    };
+    let probe_sql = format!(
+        "SELECT count() AS _cnt, {hash_expr} AS _hash FROM {quoted_table} FINAL"
+    );
+    let payload = JsonValue::Object(BTreeMap::from([(
+        "query".to_string(),
+        JsonValue::String(probe_sql),
+    )]))
+    .to_canonical_string()
+    .into_bytes();
+    let payload_ref = payload.as_slice();
+
+    thread::scope(|scope| {
+        let handles: Vec<_> = shards
+            .iter()
+            .map(|(_, eps)| {
+                let eps = eps.clone();
+                scope.spawn(move || {
+                    match send_with_safe_failover(
+                        state,
+                        &eps,
+                        "POST",
+                        "/api/v1/query",
+                        payload_ref,
+                        fwd_hdrs,
+                        true,
+                        4 * 1024 * 1024,
+                    ) {
+                        Ok((code, body)) if is_missing_table_probe_response(code, &body) => {
+                            ShardSourceProbe::Rows(0, 0)
+                        }
+                        Ok((200..=299, body)) => {
+                            let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
+                                return ShardSourceProbe::HttpError(502, body);
+                            };
+                            let Some(rows) = v.get("rows").and_then(|x| x.as_array()) else {
+                                return ShardSourceProbe::HttpError(502, body);
+                            };
+                            let Some(first) = rows.first() else {
+                                return ShardSourceProbe::Rows(0, 0);
+                            };
+                            let (cnt_val, hash_val) = if let Some(arr) = first.as_array() {
+                                (arr.first(), arr.get(1))
+                            } else if let Some(obj) = first.as_object() {
+                                let cols = v.get("columns").and_then(|c| c.as_array());
+                                let c0 = cols
+                                    .and_then(|a| a.first())
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("_cnt");
+                                let c1 = cols
+                                    .and_then(|a| a.get(1))
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("_hash");
+                                (
+                                    obj.get("_cnt").or_else(|| obj.get(c0)),
+                                    obj.get("_hash").or_else(|| obj.get(c1)),
+                                )
+                            } else {
+                                (None, None)
+                            };
+                            let Some(cnt) = cnt_val.and_then(json_cell_to_u64) else {
+                                return ShardSourceProbe::HttpError(502, body);
+                            };
+                            if cnt == 0 {
+                                return ShardSourceProbe::Rows(0, 0);
+                            }
+                            let Some(hash) = hash_val.and_then(json_cell_to_i128) else {
+                                return ShardSourceProbe::HttpError(502, body);
+                            };
+                            ShardSourceProbe::Rows(cnt, hash)
+                        }
+                        Ok((code, body)) => ShardSourceProbe::HttpError(code, body),
+                        Err(e) => ShardSourceProbe::TransportError(e.to_string()),
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| ShardSourceProbe::TransportError("probe worker panicked".into()))
+            })
+            .collect()
+    })
+}
+
+/// Check whether `SHOW DICTIONARIES` on every target shard lists `dict_name` (exact match after
+/// stripping an optional leading `default.`).
+fn dictionary_exists_on_all_shards(
+    state: &CoordinatorState,
+    shards: &[(u32, Vec<String>)],
+    fwd_hdrs: &[(String, String)],
+    dict_name: &str,
+) -> bool {
+    let target = strip_default_dict_prefix(dict_name);
+    if target.is_empty() {
+        return false;
+    }
+    shards.iter().all(|(_, eps)| {
+        let Ok((200..=299, body)) = send_with_safe_failover(
+            state,
+            eps,
+            "POST",
+            "/api/v1/query",
+            br#"{"query":"SHOW DICTIONARIES"}"#,
+            fwd_hdrs,
+            true,
+            4 * 1024 * 1024,
+        ) else {
+            return false;
+        };
+        let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
+            return false;
+        };
+        let Some(rows) = v.get("rows").and_then(|x| x.as_array()) else {
+            return false;
+        };
+        let first_col = v
+            .get("columns")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|x| x.as_str())
+            .unwrap_or("name");
+        rows.iter().any(|r| {
+            let name_opt = if let Some(arr) = r.as_array() {
+                arr.first().and_then(|x| x.as_str())
+            } else if let Some(obj) = r.as_object() {
+                obj.get(first_col)
+                    .or_else(|| obj.get("name"))
+                    .and_then(|x| x.as_str())
+            } else {
+                None
+            };
+            name_opt.is_some_and(|n| strip_default_dict_prefix(n) == target)
+        })
+    })
+}
+
+fn split_dictionary_refusal_response(source: &str) -> HttpResponse {
+    HttpResponse::error_json(
+        400,
+        &format!(
+            "table '{source}' is not complete on every shard, so dictionary lookups would miss. \
+             Use an INLINE dictionary, or: export the rows, add {source} to --broadcast-dimension-tables, \
+             restart every coordinator, TRUNCATE and reload the table, then create the dictionary."
+        ),
+    )
+}
+
+fn shard_probe_error_response(code: u16, body: &[u8]) -> HttpResponse {
+    let text = String::from_utf8_lossy(body);
+    if let Ok(v) = json::parse(&text)
+        && let Some(err) = v.get("error").and_then(|e| e.as_str())
+    {
+        return HttpResponse::error_json(code, err);
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        HttpResponse::error_json(code, &format!("shard returned HTTP {code}"))
+    } else {
+        HttpResponse::error_json(code, trimmed)
+    }
+}
+
+fn evaluate_split_dictionary_probes(
+    state: &CoordinatorState,
+    source: &str,
+    probes: &[ShardSourceProbe],
+) -> std::result::Result<(), HttpResponse> {
+    if state.broadcast_dimension_tables.contains(source) {
+        let mut saw_non_empty = false;
+        let mut saw_empty = false;
+        for probe in probes {
+            if let ShardSourceProbe::Rows(cnt, _) = probe {
+                if *cnt > 0 {
+                    saw_non_empty = true;
+                } else {
+                    saw_empty = true;
+                }
+            }
+        }
+        if saw_non_empty && saw_empty {
+            return Err(split_dictionary_refusal_response(source));
+        }
+        return Ok(());
+    }
+
+    let mut counts_and_hashes: Vec<(u64, i128)> = Vec::with_capacity(probes.len());
+    for probe in probes {
+        match probe {
+            ShardSourceProbe::Rows(cnt, hash) => counts_and_hashes.push((*cnt, *hash)),
+            ShardSourceProbe::HttpError(code, body) => {
+                return Err(shard_probe_error_response(*code, body));
+            }
+            ShardSourceProbe::TransportError(msg) => {
+                return Err(HttpResponse::error_json(503, msg));
+            }
+        }
+    }
+    if let Some(&(first_cnt, first_hash)) = counts_and_hashes.first()
+        && first_cnt > 0
+        && counts_and_hashes
+            .iter()
+            .all(|&(cnt, hash)| cnt == first_cnt && hash == first_hash)
+    {
+        return Ok(());
+    }
+    Err(split_dictionary_refusal_response(source))
+}
+
+fn dedup_shards_by_id(shards: &[(u32, Vec<String>)]) -> Vec<(u32, Vec<String>)> {
+    let mut grouped: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for (sid, eps) in shards {
+        let entry = grouped.entry(*sid).or_default();
+        for ep in eps {
+            if !entry.contains(ep) {
+                entry.push(ep.clone());
+            }
+        }
+    }
+    grouped.into_iter().collect()
+}
+
+/// Refuse `CREATE [OR REPLACE] DICTIONARY` backed by a table source on a multi-shard coordinator
+/// unless every shard is guaranteed to load the complete source table (or `IF NOT EXISTS` without
+/// `OR REPLACE` is already a no-op across every shard).
+fn refuse_split_dictionary(
+    state: &CoordinatorState,
+    shards: &[(u32, Vec<String>)],
+    fwd_hdrs: &[(String, String)],
+    stmt: &crate::query::ast::Statement,
+) -> std::result::Result<(), HttpResponse> {
+    use crate::query::ast::{ClickHouseDictSourceSpec, Statement};
+    let distinct_shards = dedup_shards_by_id(shards);
+    if distinct_shards.len() <= 1 {
+        return Ok(());
+    }
+    let Some(source) = dictionary_split_source(stmt) else {
+        return Ok(());
+    };
+    let Statement::CreateDictionary {
+        name,
+        or_replace,
+        if_not_exists,
+        primary_keys,
+        source: ClickHouseDictSourceSpec::Table(raw_source),
+        ..
+    } = stmt
+    else {
+        return Ok(());
+    };
+    if *if_not_exists
+        && !*or_replace
+        && dictionary_exists_on_all_shards(state, &distinct_shards, fwd_hdrs, name)
+    {
+        return Ok(());
+    }
+    let probes = source_rows_by_shard(state, &distinct_shards, fwd_hdrs, raw_source, primary_keys);
+    evaluate_split_dictionary_probes(state, &source, &probes)
+}
+
+/// Check forward statements of a multi-shard migration for table-backed dictionaries whose source
+/// table is not complete on every shard. Skips when any shard/replica already records `version` so
+/// half-applied migrations can finish, and does not inspect `down` statements.
+fn check_migration_split_dictionaries(
+    state: &CoordinatorState,
+    shards: &[(u32, Vec<String>)],
+    recorded_check_groups: &[Vec<String>],
+    fwd_hdrs: &[(String, String)],
+    body: &[u8],
+    version: &str,
+    split_apply_level: u32,
+) -> Option<HttpResponse> {
+    use crate::query::ast::{ClickHouseDictSourceSpec, Statement};
+    let distinct_shards = dedup_shards_by_id(shards);
+    if distinct_shards.len() <= 1 {
+        return None;
+    }
+    let parsed = json::parse(std::str::from_utf8(body).ok()?).ok()?;
+    let sqls: Vec<String> = if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        let sql = parsed.get("sql").and_then(|v| v.as_str())?;
+        crate::storage::migrations::split_migration_sql_at(split_apply_level, sql).ok()?
+    };
+    let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
+    let stmts: Vec<Statement> = sqls
+        .iter()
+        .filter_map(|sql| crate::query::parser::parse_query_with_dialect(sql, sql_dialect).ok())
+        .collect();
+    if !stmts.iter().any(|s| dictionary_split_source(s).is_some()) {
+        return None;
+    }
+    let recorded_anywhere = recorded_check_groups.iter().any(|eps| {
+        fetch_shard_migration_recorded(state, eps, fwd_hdrs, version) == Some(true)
+    });
+    if recorded_anywhere {
+        return None;
+    }
+
+    let active_db = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+    let mut cleared_in_mig: HashSet<(String, String)> = HashSet::new();
+    let mut inserted_in_mig: HashSet<(String, String)> = HashSet::new();
+    let mut created_dicts_in_mig: HashSet<String> = HashSet::new();
+
+    for stmt in &stmts {
+        match stmt {
+            Statement::DropTable { database, name, .. }
+            | Statement::TruncateTable { database, name, .. } => {
+                let (parsed_db, bare) = split_dict_source_db_and_table(name, active_db);
+                let db = database
+                    .as_deref()
+                    .map(|d| d.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase())
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or(parsed_db);
+                if !bare.is_empty() {
+                    let key = (db, bare);
+                    cleared_in_mig.insert(key.clone());
+                    inserted_in_mig.remove(&key);
+                }
+            }
+            Statement::InsertInto {
+                database,
+                table,
+                values,
+                ..
+            } if !values.is_empty() => {
+                let (parsed_db, bare) = split_dict_source_db_and_table(table, active_db);
+                let db = database
+                    .as_deref()
+                    .map(|d| d.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase())
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or(parsed_db);
+                if !bare.is_empty() {
+                    inserted_in_mig.insert((db, bare));
+                }
+            }
+            Statement::CreateDictionary {
+                name,
+                or_replace,
+                if_not_exists,
+                primary_keys,
+                source: ClickHouseDictSourceSpec::Table(raw_source),
+                ..
+            } => {
+                let Some(source) = dictionary_split_source(stmt) else {
+                    continue;
+                };
+                let dict_key = strip_default_dict_prefix(name).to_string();
+                if *if_not_exists
+                    && !*or_replace
+                    && (created_dicts_in_mig.contains(&dict_key)
+                        || dictionary_exists_on_all_shards(state, &distinct_shards, fwd_hdrs, name))
+                {
+                    created_dicts_in_mig.insert(dict_key);
+                    continue;
+                }
+                let source_key = split_dict_source_db_and_table(raw_source, active_db);
+                let is_cleared = cleared_in_mig.contains(&source_key);
+                let is_inserted = inserted_in_mig.contains(&source_key);
+                if is_cleared {
+                    if is_inserted || state.broadcast_dimension_tables.contains(&source) {
+                        created_dicts_in_mig.insert(dict_key);
+                        continue;
+                    }
+                    return Some(split_dictionary_refusal_response(&source));
+                }
+                let probes =
+                    source_rows_by_shard(state, &distinct_shards, fwd_hdrs, raw_source, primary_keys);
+                let empty_everywhere = !probes.is_empty()
+                    && probes
+                        .iter()
+                        .all(|p| matches!(p, ShardSourceProbe::Rows(0, _)));
+                if is_inserted && empty_everywhere {
+                    created_dicts_in_mig.insert(dict_key);
+                    continue;
+                }
+                if let Err(resp) = evaluate_split_dictionary_probes(state, &source, &probes) {
+                    return Some(resp);
+                }
+                created_dicts_in_mig.insert(dict_key);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Broadcast a cluster DDL statement across every shard in the ring (replicating through
 /// Multi-Raft `ExecuteDdl` when attached, or parallel HTTP `POST /api/v1/query`).
 ///
@@ -19775,6 +20337,12 @@ fn broadcast_cluster_ddl(
     }
     if shards.is_empty() {
         return Err(HttpResponse::error_json(503, "coordinator has no shards configured"));
+    }
+    if shards.len() > 1
+        && let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
+        && let Err(resp) = refuse_split_dictionary(state, &shards, fwd_hdrs, &stmt)
+    {
+        return Err(resp);
     }
     let active_db = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
     if shards.len() > 1
@@ -24321,6 +24889,25 @@ fn broadcast_admin_all_replicas(
                 }
             }
         }
+        if shards.len() > 1 {
+            let dict_shards: Vec<(u32, Vec<String>)> = shards
+                .iter()
+                .map(|(sid, _, eps)| (*sid, eps.clone()))
+                .collect();
+            let recorded_groups: Vec<Vec<String>> =
+                shards.iter().map(|(_, _, eps)| eps.clone()).collect();
+            if let Some(refused) = check_migration_split_dictionaries(
+                state,
+                &dict_shards,
+                &recorded_groups,
+                fwd_hdrs,
+                stamped_body,
+                &mig_version,
+                cluster_apply_level,
+            ) {
+                return refused;
+            }
+        }
         type RaftBroadcastOutcome = (u32, usize, Result<(u16, Vec<u8>)>);
         let outcomes: Vec<RaftBroadcastOutcome> = thread::scope(|scope| {
             let handles: Vec<_> = shards
@@ -24545,6 +25132,25 @@ fn broadcast_admin_all_replicas(
                     &format!("migration preflight failed on replica {ep}"),
                 );
             }
+        }
+    }
+    {
+        let dict_shards: Vec<(u32, Vec<String>)> = endpoints
+            .iter()
+            .map(|(sid, ep)| (*sid, vec![ep.clone()]))
+            .collect();
+        let recorded_groups: Vec<Vec<String>> =
+            endpoints.iter().map(|(_, ep)| vec![ep.clone()]).collect();
+        if let Some(refused) = check_migration_split_dictionaries(
+            state,
+            &dict_shards,
+            &recorded_groups,
+            fwd_hdrs,
+            stamped_body,
+            &mig_version,
+            crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+        ) {
+            return refused;
         }
     }
     type ReplicaBroadcastOutcome = (u32, String, Result<(u16, Vec<u8>)>);
@@ -55803,6 +56409,123 @@ mod route_fence_cutover_tests {
         // Tableless subqueries are always allowed.
         let tableless = parse("DELETE FROM events WHERE user_id IN (SELECT 'u1')");
         assert!(!dml_subquery_reads_shard_rows(&tableless, "default", true));
+    }
+
+    #[test]
+    fn dictionary_split_source_classification() {
+        let parse = |sql: &str| {
+            crate::query::parser::parse_query(sql)
+                .unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"))
+        };
+
+        // Ordinary custom table sources are returned normalized to lowercase bare name.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id  SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("accounts".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE OR REPLACE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id  SOURCE(TRAJECTDB(TABLE 'default.Accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)"
+            )),
+            Some("accounts".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id  SOURCE(CLICKHOUSE(DB 'analytics' TABLE 'Model_Registry')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("model_registry".to_string())
+        );
+
+        // Non-table sources are never flagged.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (k String, v String) PRIMARY KEY k SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (k String, v String) PRIMARY KEY k SOURCE(FILE(PATH '/tmp/a.jsonl' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+
+        // Built-in span and score names never load as dictionary table sources.
+        for builtin in [
+            "spans",
+            "observations",
+            "tracer_observation_span",
+            "tracer_observation_span_v2",
+            "scores",
+            "annotations",
+            "eval_results",
+            "tracer_eval_logger",
+            "tracer_eval_logger_v2",
+            "model_hub_score",
+        ] {
+            let sql = format!(
+                "CREATE DICTIONARY d (k String, v String) PRIMARY KEY k  SOURCE(CLICKHOUSE(TABLE '{builtin}')) LAYOUT(HASHED()) LIFETIME(0)"
+            );
+            assert_eq!(
+                dictionary_split_source(&parse(&sql)),
+                None,
+                "built-in table {builtin} should return None"
+            );
+        }
+
+        // Co-located keys: exact case-sensitive `trace_id` (single or composite), or `traces` keyed by exact `id`.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (trace_id String, v String) PRIMARY KEY trace_id  SOURCE(CLICKHOUSE(TABLE 'trace_meta')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (project_id String, trace_id String, v String) PRIMARY KEY project_id, trace_id  SOURCE(CLICKHOUSE(TABLE 'trace_meta')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY trace_dict (id String, name String) PRIMARY KEY id  SOURCE(CLICKHOUSE(TABLE 'traces')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+
+        // Router key lookup is case-sensitive, and `id` only exempts `traces`.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (TRACE_ID String, v String) PRIMARY KEY TRACE_ID  SOURCE(CLICKHOUSE(TABLE 'trace_meta')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("trace_meta".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (ID String, name String) PRIMARY KEY ID  SOURCE(CLICKHOUSE(TABLE 'traces')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("traces".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (user_id String, name String) PRIMARY KEY user_id  SOURCE(CLICKHOUSE(TABLE 'traces')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("traces".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (id String, plan String) PRIMARY KEY id  SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("accounts".to_string())
+        );
+
+        // Non-dictionary statements return None.
+        assert_eq!(
+            dictionary_split_source(&parse("SELECT 1")),
+            None
+        );
     }
 
 }

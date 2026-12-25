@@ -1617,3 +1617,177 @@ fn multi_raft_two_replica_table_dictionary_no_unreplicated_refresh_divergence() 
         );
     }
 }
+
+#[test]
+fn multiraft_migration_split_source_and_seeded_source() {
+    let dir = make_temp_dir("mr_mig_split_dict");
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let mut http0 = String::new();
+    let mut http1 = String::new();
+    let mut raft0 = String::new();
+    let mut raft1 = String::new();
+    let _shards = spawn_and_wait_with_retries("2-shard Multi-Raft cluster", 5, |attempt| {
+        let ports = reserve_distinct_ports(4);
+        http0 = format!("127.0.0.1:{}", ports[0]);
+        raft0 = format!("127.0.0.1:{}", ports[1]);
+        http1 = format!("127.0.0.1:{}", ports[2]);
+        raft1 = format!("127.0.0.1:{}", ports[3]);
+
+        let spawn_mr_shard =
+            |name: &str, shard_id: &str, node_id: &str, http_addr: &str, raft_addr: &str| {
+                let peers = format!("{node_id}={raft_addr}");
+                let data_dir = Path::new(&dir.0).join(format!("{name}_{attempt}"));
+                let mut cmd = Command::new(bin);
+                cmd.args([
+                    "serve",
+                    "--bind",
+                    http_addr,
+                    "--data",
+                    data_dir.to_str().unwrap(),
+                    "--multi-raft-shard-id",
+                    shard_id,
+                    "--multi-raft-node-id",
+                    node_id,
+                    "--multi-raft-bind",
+                    raft_addr,
+                    "--multi-raft-peers",
+                    &peers,
+                    "--multi-raft-heartbeat-ms",
+                    "40",
+                    "--multi-raft-election-timeout-ms",
+                    "160",
+                ]);
+                ChildGuard::spawn(
+                    cmd,
+                    dir.0.join(format!("stderr_{name}_{attempt}.log")),
+                    "Multi-Raft shard",
+                )
+            };
+
+        let s0 = spawn_mr_shard("mr_s0", "0", "1", &http0, &raft0);
+        let s1 = spawn_mr_shard("mr_s1", "1", "2", &http1, &raft1);
+        vec![(http0.clone(), s0), (http1.clone(), s1)]
+    });
+
+    let mr_spec = format!("0=1@http://{http0}|{raft0},1=2@http://{http1}|{raft1}");
+    let coord_nodes = spawn_and_wait_with_retries("2-shard Multi-Raft coordinator", 5, |attempt| {
+        let coord_addr = format!("127.0.0.1:{}", reserve_distinct_ports(1)[0]);
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--multi-raft-shards",
+            &mr_spec,
+        ]);
+        let guard = ChildGuard::spawn(
+            cmd,
+            dir.0.join(format!("stderr_coord_mr_{attempt}.log")),
+            "Multi-Raft coordinator",
+        );
+        vec![(coord_addr, guard)]
+    });
+    let coord_addr = coord_nodes[0].0.clone();
+    let _coord = coord_nodes;
+
+    // Wait for both single-node Raft groups to elect leader via CREATE TABLE.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        let (st, _) = http_sql(
+            &coord_addr,
+            "CREATE TABLE IF NOT EXISTS accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+            &[],
+        );
+        if st == 200 {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    assert!(ready, "Multi-Raft coordinator failed to elect leaders");
+
+    let (st, body) = http_sql(&coord_addr, "INSERT INTO accounts VALUES ('u1','pro')", &[]);
+    assert_eq!(st, 200, "insert accounts: {body}");
+
+    let post_mig = |version: &str, name: &str, statements: &[&str]| -> (u16, String) {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("version".to_string(), JsonValue::String(version.to_string()));
+        m.insert("name".to_string(), JsonValue::String(name.to_string()));
+        m.insert(
+            "checksum".to_string(),
+            JsonValue::String(format!("abcd{version}")),
+        );
+        m.insert(
+            "statements".to_string(),
+            JsonValue::Array(
+                statements
+                    .iter()
+                    .map(|s| JsonValue::String((*s).to_string()))
+                    .collect(),
+            ),
+        );
+        let payload = JsonValue::Object(m).to_canonical_string();
+        http_raw(
+            &coord_addr,
+            "POST",
+            "/api/v1/admin/migrations/record",
+            &[],
+            payload.as_bytes(),
+        )
+    };
+
+    // Split source migration must return 400 and record nothing on either shard.
+    let (st, body) = post_mig(
+        "301",
+        "mr_split_acc_dict",
+        &[
+            "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        ],
+    );
+    assert_eq!(
+        st, 400,
+        "Multi-Raft migration creating dictionary over split table must return 400: {body}"
+    );
+    assert!(body.contains("accounts"), "error must name accounts: {body}");
+
+    for addr in [&http0, &http1] {
+        let (st, raw) = http_raw(addr, "GET", "/api/v1/admin/migrations", &[], &[]);
+        assert_eq!(st, 200);
+        let doc = json::parse(&raw).unwrap();
+        assert_eq!(
+            doc.get("count").and_then(|v| v.as_u64()),
+            Some(0),
+            "nothing must be recorded on {addr}"
+        );
+        let (st, show) = http_sql(addr, "SHOW DICTIONARIES", &[]);
+        assert_eq!(st, 200, "SHOW DICTIONARIES on {addr}: {show}");
+        assert!(
+            query_rows_from_json(&show).is_empty(),
+            "no dictionaries must exist on {addr}: {show}"
+        );
+    }
+
+    // Migration-seeded source on Multi-Raft must still succeed (both 1-step and 2-step).
+    let (st, body) = post_mig(
+        "302",
+        "mr_seeded_one",
+        &[
+            "CREATE TABLE mr_seeded (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+            "INSERT INTO mr_seeded VALUES ('u1','pro')",
+            "CREATE DICTIONARY mr_seeded_dict (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'mr_seeded')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        ],
+    );
+    assert_eq!(st, 200, "Multi-Raft seeded migration must succeed: {body}");
+    for addr in [&http0, &http1] {
+        let (st, resp) = http_sql(addr, "SELECT dictGetString('mr_seeded_dict','plan','u1')", &[]);
+        assert_eq!(st, 200, "dictGetString on {addr}: {resp}");
+        assert_eq!(
+            query_rows_from_json(&resp),
+            vec![vec!["pro".to_string()]],
+            "Multi-Raft shard {addr} must have mr_seeded_dict populated: {resp}"
+        );
+    }
+}

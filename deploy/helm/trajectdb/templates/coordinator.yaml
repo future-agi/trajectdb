@@ -51,10 +51,14 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "trajectdb.fullname" . }}-config
-          {{- if or .Values.multiRaft.enabled .Values.clickhouseTcp.enabled .Values.readers.enabled (not .Values.raft.enabled) }}
+          {{- if or .Values.multiRaft.enabled .Values.clickhouseTcp.enabled .Values.readers.enabled (not .Values.raft.enabled) .Values.coordinator.broadcastDimensionTables }}
           {{- $full := include "trajectdb.fullname" . }}
           {{- $ns := .Release.Namespace }}
           env:
+            {{- if .Values.coordinator.broadcastDimensionTables }}
+            - name: TRAJECTDB_BROADCAST_DIMENSION_TABLES
+              value: {{ join "," .Values.coordinator.broadcastDimensionTables | quote }}
+            {{- end }}
             {{- if not .Values.raft.enabled }}
             # Without Raft, rebalance state is persisted only in --state-dir. /tmp below is an
             # emptyDir that a pod replacement discards, so refuse live rebalance unless
