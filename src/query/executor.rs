@@ -19622,6 +19622,7 @@ impl TupleSubquerySet {
             }
             _ => None,
         };
+        let bool_num = crate::cluster::apply_level::bool_number_compare_active();
         let fallback_null = Expr::Literal(Literal::Null);
         for (i, (l_el, &rhs_mask)) in la.iter().zip(self.non_null_col_types.iter()).enumerate() {
             if (rhs_mask & TUPLE_COL_OTHER) != 0 {
@@ -19631,6 +19632,7 @@ impl TupleSubquerySet {
             let pos_needs = match l_el {
                 JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => {
                     (rhs_mask & TUPLE_COL_STR) != 0
+                        || (bool_num && (rhs_mask & TUPLE_COL_BOOL) != 0)
                 }
                 JsonValue::String(_) => {
                     let tid_normalized_in_hash =
@@ -19644,7 +19646,8 @@ impl TupleSubquerySet {
                                 || expr_is_temporal_in_ctx(l_e, ctx)))
                 }
                 JsonValue::Bool(_) => {
-                    (rhs_mask & TUPLE_COL_STR) != 0 && extract_attr_key(l_e).is_some()
+                    ((rhs_mask & TUPLE_COL_STR) != 0 && extract_attr_key(l_e).is_some())
+                        || (bool_num && (rhs_mask & TUPLE_COL_NUM) != 0)
                 }
                 JsonValue::Array(_) | JsonValue::Object(_) => true,
                 JsonValue::Null => false,
@@ -19797,6 +19800,11 @@ fn build_decorr_probe_qctx(qctx: &QueryExecutionContext) -> Option<(QueryExecuti
 
 #[inline]
 fn to_corr_group_key(v: &JsonValue, norm_trace_id: bool) -> TypedGroupKey {
+    if crate::cluster::apply_level::bool_number_compare_active()
+        && let JsonValue::Bool(b) = v
+    {
+        return TypedGroupKey::Int(i64::from(*b));
+    }
     if norm_trace_id
         && let JsonValue::String(s) = v
         && let Ok(tid) = TraceId::from_hex(s)
@@ -37948,7 +37956,10 @@ fn decorrelate_where_subqueries(
                             (Expr::Column(lc), Expr::Column(rc)) => {
                                 let (_, lcn, lk, l_ts) = resolve_col(lc)?;
                                 let (_, rcn, rk, r_ts) = resolve_col(rc)?;
-                                if matches!((lk, rk), (1 | 2, 4) | (4, 1 | 2)) {
+                                if matches!((lk, rk), (1 | 2, 4) | (4, 1 | 2))
+                                    || (crate::cluster::apply_level::bool_number_compare_active()
+                                        && matches!((lk, rk), (1 | 2, 3) | (3, 1 | 2)))
+                                {
                                     return None;
                                 }
                                 Some(VjBoolExpr::CmpColCol {
@@ -38500,6 +38511,8 @@ fn decorrelate_where_subqueries(
                             } else {
                                 val_raw.clone()
                             };
+                            let bool_num =
+                                crate::cluster::apply_level::bool_number_compare_active();
                             if let Some(ref mut k0s) = distinct_k0_ints {
                                 match row[0] {
                                     JsonValue::Int(v) => {
@@ -38510,11 +38523,28 @@ fn decorrelate_where_subqueries(
                                             }
                                         }
                                     }
+                                    JsonValue::Bool(b) if bool_num => {
+                                        let v = i64::from(b);
+                                        if seen_k0_ints.insert(v) {
+                                            k0s.push(v);
+                                            if k0s.len() > 50_000 {
+                                                distinct_k0_ints = None;
+                                            }
+                                        }
+                                    }
                                     _ => distinct_k0_ints = None,
                                 }
                             }
-                            let key_tuple: Vec<TypedGroupKey> =
-                                row[..n_keys].iter().map(to_group_key).collect();
+                            let key_tuple: Vec<TypedGroupKey> = row[..n_keys]
+                                .iter()
+                                .map(|cell| {
+                                    if bool_num && let JsonValue::Bool(b) = cell {
+                                        TypedGroupKey::Int(i64::from(*b))
+                                    } else {
+                                        to_group_key(cell)
+                                    }
+                                })
+                                .collect();
                             lookup_map.insert(key_tuple, scaled_val);
                         }
                     }
@@ -52682,6 +52712,36 @@ fn compare_sql_pred_exprs(
 }
 
 #[inline]
+fn is_span_attr_operand(expr: &Expr, sources: &ComparisonSources) -> bool {
+    match expr {
+        Expr::Column(name) => sources.promoted(name) || extract_dotted_attr_col(name).is_some(),
+        Expr::JsonExtract { column, .. } => is_attr_map_col(column),
+        _ => false,
+    }
+}
+
+#[inline]
+pub(crate) fn is_span_attr_num_vs_bool_lit(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    left: &Expr,
+    right: &Expr,
+    sources: &ComparisonSources,
+) -> bool {
+    let is_num = |v: &JsonValue| {
+        matches!(v, JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_))
+    };
+    (is_num(lv)
+        && is_span_attr_operand(left, sources)
+        && matches!(rv, JsonValue::Bool(_))
+        && matches!(right, Expr::Literal(Literal::Bool(_))))
+        || (is_num(rv)
+            && is_span_attr_operand(right, sources)
+            && matches!(lv, JsonValue::Bool(_))
+            && matches!(left, Expr::Literal(Literal::Bool(_))))
+}
+
+#[inline]
 fn compare_sql_pred_exprs_in_row(
     lv: &JsonValue,
     rv: &JsonValue,
@@ -52693,6 +52753,14 @@ fn compare_sql_pred_exprs_in_row(
 ) -> Option<SqlPredCmp> {
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
         return None;
+    }
+    if is_span_attr_num_vs_bool_lit(lv, rv, left, right, &ctx.comparison_sources) {
+        if !crate::cluster::apply_level::legacy_ieee_nan_comparisons_active()
+            && (is_json_nan(lv) || is_json_nan(rv))
+        {
+            return Some(SqlPredCmp::Unordered);
+        }
+        return Some(SqlPredCmp::Ordered(compare_json_total(lv, rv)));
     }
     let lt_ty = match row {
         Some(r) => expr_effective_temporal_type(left, r, ctx),
@@ -53120,6 +53188,11 @@ fn compare_predicate_values_with_scales(
     rhs_scale: OperandScale,
     equality: Option<(&Expr, &Expr, &ComparisonSources)>,
 ) -> Option<Ordering> {
+    if crate::cluster::apply_level::bool_number_compare_active()
+        && let Some((a, b)) = crate::codec::json::bool_as_number(lv, rv)
+    {
+        return Some(crate::query::spill::cmp_json_total(&a, &b));
+    }
     let any_declared_ts =
         lhs_scale == OperandScale::DeclaredTemporal || rhs_scale == OperandScale::DeclaredTemporal;
     let active_declared_ts =
@@ -53428,6 +53501,27 @@ fn in_subquery_matches(
     let key = to_group_key(value);
     if set.contains(&key) {
         return true;
+    }
+    if crate::cluster::apply_level::bool_number_compare_active() {
+        match value {
+            JsonValue::Bool(b) if set.contains(&TypedGroupKey::Int(i64::from(*b))) => {
+                return true;
+            }
+            JsonValue::Int(i @ (0 | 1))
+                if !is_span_attr_operand(lhs, &ctx.comparison_sources)
+                    && set.contains(&TypedGroupKey::Bool(*i != 0)) =>
+            {
+                return true;
+            }
+            JsonValue::Float(f)
+                if (*f == 0.0 || *f == 1.0)
+                    && !is_span_attr_operand(lhs, &ctx.comparison_sources)
+                    && set.contains(&TypedGroupKey::Bool(*f != 0.0)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
     }
     let Some(index) = ctx
         .extras
@@ -53947,7 +54041,14 @@ fn eval_literal_list(
             (JsonValue::String(_), Literal::Str(_)) => {
                 trace_id_json_eq(value, &ast_literal_to_json(item))
             }
-            _ => val_eq_sql(value, &ast_literal_to_json(item), lhs, &rhs_lit_expr, ctx),
+            _ => {
+                let item_expr = if matches!(item, Literal::Bool(_)) {
+                    Expr::Literal(item.clone())
+                } else {
+                    rhs_lit_expr.clone()
+                };
+                val_eq_sql(value, &ast_literal_to_json(item), lhs, &item_expr, ctx)
+            }
         };
         if hit {
             return JsonValue::Bool(!negated);
@@ -53967,6 +54068,8 @@ pub(crate) fn outside_attribute_range(
 ) -> bool {
     if !matches!(bound, Expr::Literal(Literal::Int(_) | Literal::Float(_)))
         || matches!(value, JsonValue::Int(_) | JsonValue::Float(_))
+        || (crate::cluster::apply_level::bool_number_compare_active()
+            && matches!(value, JsonValue::Bool(_)))
     {
         return false;
     }
@@ -53993,30 +54096,31 @@ fn eval_between(
 ) -> JsonValue {
     let (ge, le) = if ctx.is_legacy_temporal_eval() {
         let is_ts = legacy_expr_is_timestamp_col(expr);
-        (
+        let cmp_legacy = |bound: &JsonValue, bound_expr: &Expr| -> Option<SqlPredCmp> {
+            if is_span_attr_num_vs_bool_lit(value, bound, expr, bound_expr, &ctx.comparison_sources) {
+                if !crate::cluster::apply_level::legacy_ieee_nan_comparisons_active()
+                    && (is_json_nan(value) || is_json_nan(bound))
+                {
+                    return Some(SqlPredCmp::Unordered);
+                }
+                return Some(SqlPredCmp::Ordered(compare_json_total(value, bound)));
+            }
             compare_sql_pred(
                 value,
-                low,
+                bound,
                 is_ts,
                 OperandScale::Plain,
                 OperandScale::Plain,
                 None,
                 ctx,
             )
-            .map(|cmp| match cmp {
+        };
+        (
+            cmp_legacy(low, low_expr).map(|cmp| match cmp {
                 SqlPredCmp::Ordered(ord) => ord != Ordering::Less,
                 SqlPredCmp::Unordered => false,
             }),
-            compare_sql_pred(
-                value,
-                high,
-                is_ts,
-                OperandScale::Plain,
-                OperandScale::Plain,
-                None,
-                ctx,
-            )
-            .map(|cmp| match cmp {
+            cmp_legacy(high, high_expr).map(|cmp| match cmp {
                 SqlPredCmp::Ordered(ord) => ord != Ordering::Greater,
                 SqlPredCmp::Unordered => false,
             }),
@@ -57100,13 +57204,18 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 else {
                     return JsonValue::Null;
                 };
+                let bool_num = crate::cluster::apply_level::bool_number_compare_active();
                 let mut key: Vec<TypedGroupKey> = Vec::with_capacity(args.len() - 1);
                 for a in &args[1..] {
                     let v = eval_expr(a, row, ctx);
                     if matches!(v, JsonValue::Null) {
                         return JsonValue::Null;
                     }
-                    key.push(to_group_key(&v));
+                    if bool_num && let JsonValue::Bool(b) = v {
+                        key.push(TypedGroupKey::Int(i64::from(b)));
+                    } else {
+                        key.push(to_group_key(&v));
+                    }
                 }
                 table.get(&key).cloned().unwrap_or(JsonValue::Null)
             }
@@ -57121,6 +57230,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let k_opt = match kv {
                     JsonValue::Int(i) => Some(i),
+                    JsonValue::Bool(b) if crate::cluster::apply_level::bool_number_compare_active() => {
+                        Some(i64::from(b))
+                    }
                     JsonValue::Float(f)
                         if f.is_finite()
                             && f.fract() == 0.0
@@ -57157,7 +57269,18 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if matches!(kv, JsonValue::Null) || matches!(vv, JsonValue::Null) {
                     return JsonValue::Bool(negated);
                 }
-                let (Some(k), Some(v)) = (kv.as_i64(), vv.as_i64()) else {
+                let to_i64 = |val: &JsonValue| -> Option<i64> {
+                    val.as_i64().or_else(|| {
+                        if crate::cluster::apply_level::bool_number_compare_active()
+                            && let JsonValue::Bool(b) = val
+                        {
+                            Some(i64::from(*b))
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let (Some(k), Some(v)) = (to_i64(&kv), to_i64(&vv)) else {
                     return JsonValue::Bool(negated);
                 };
                 let Some(slot_id) = eval_expr(&args[2], row, ctx)
@@ -63688,6 +63811,14 @@ fn norm_f64(v: f64) -> f64 {
 #[inline]
 fn val_eq_sql(a: &JsonValue, b: &JsonValue, lhs: &Expr, rhs: &Expr, ctx: &EvalContext) -> bool {
     if ctx.is_legacy_temporal_eval() {
+        if is_span_attr_num_vs_bool_lit(a, b, lhs, rhs, &ctx.comparison_sources) {
+            if !crate::cluster::apply_level::legacy_ieee_nan_comparisons_active()
+                && (is_json_nan(a) || is_json_nan(b))
+            {
+                return false;
+            }
+            return compare_json_total(a, b) == Ordering::Equal;
+        }
         return compare_sql(
             a,
             b,
@@ -79624,10 +79755,16 @@ impl VjLit {
     // The typed join kernels have no runtime error channel. Convert once
     // when possible, otherwise defer to the checked SQL evaluator.
     fn for_column(lit: &Literal, kind: u8, is_ts: bool) -> Option<Self> {
+        let bool_num = crate::cluster::apply_level::bool_number_compare_active();
         Some(match lit {
             Literal::Null => VjLit::Null,
+            Literal::Bool(_) if bool_num && matches!(kind, 1 | 2) => return None,
             Literal::Bool(b) => VjLit::Bool(*b),
-            Literal::Int(_) | Literal::UInt(_) | Literal::Float(_) if kind == 4 => return None,
+            Literal::Int(_) | Literal::UInt(_) | Literal::Float(_)
+                if kind == 4 || (bool_num && kind == 3) =>
+            {
+                return None;
+            }
             Literal::Int(i) => VjLit::Int(*i),
             Literal::UInt(_) => return None,
             Literal::Float(f) => VjLit::Float(*f),
@@ -90566,7 +90703,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                         (Expr::Column(lc), Expr::Column(rc)) => {
                             let (lri, lcn, lk) = resolve_qual_col(lc)?;
                             let (rri, rcn, rk) = resolve_qual_col(rc)?;
-                            if matches!((lk, rk), (1 | 2, 4) | (4, 1 | 2)) {
+                            if matches!((lk, rk), (1 | 2, 4) | (4, 1 | 2))
+                                || (crate::cluster::apply_level::bool_number_compare_active()
+                                    && matches!((lk, rk), (1 | 2, 3) | (3, 1 | 2)))
+                            {
                                 return None;
                             }
                             let lcr = add_col_ref(lri, &lcn);
@@ -102315,7 +102455,12 @@ fn attr_probe_matches(
     use crate::query::spill::cmp_json_total;
     let ord = match (value, probe) {
         (JsonValue::String(text), _) => return attr_text_matches_number(text, op, probe),
-        (JsonValue::Bool(_), _) => return matches!(op, SimdCmpOp::Neq),
+        (JsonValue::Bool(b), _) => {
+            if crate::cluster::apply_level::bool_number_compare_active() {
+                return attr_probe_matches(&JsonValue::Int(i64::from(*b)), op, probe);
+            }
+            return matches!(op, SimdCmpOp::Neq);
+        }
         (JsonValue::Int(n), AttrProbe::SmallInt(target) | AttrProbe::WideInt(target)) => {
             n.cmp(&target)
         }
@@ -103036,6 +103181,16 @@ fn eval_vec_pred_bitmask(
             let mut mask = vec![0u64; words];
             if let Some(col) = shredded.get(key) {
                 match (&col.repr, *val) {
+                    (Repr::Bools { row_ids, vals }, _)
+                        if crate::cluster::apply_level::bool_number_compare_active() =>
+                    {
+                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                            let idx = rid as usize;
+                            if idx < n && attr_probe_matches(&JsonValue::Bool(v), *op, *val) {
+                                mask[idx / 64] |= 1u64 << (idx & 63);
+                            }
+                        }
+                    }
                     // Evaluate each dictionary value once, including wide integer
                     // comparisons. Preserve sparse row IDs and missing values.
                     (Repr::DictStr { .. } | Repr::DictStrRle { .. }
@@ -121350,7 +121505,11 @@ fn execute_grace_hash_join_rowmaps(
         }
     }
 
+    let bool_num_join_key = crate::cluster::apply_level::bool_number_compare_active();
     let normalize_key_cell = |v: &JsonValue, is_tid: bool| -> JsonValue {
+        if bool_num_join_key && let JsonValue::Bool(b) = v {
+            return JsonValue::Int(i64::from(*b));
+        }
         if is_tid && let JsonValue::String(s) = v {
             if s.len() == 32
                 && s.bytes()
@@ -121934,6 +122093,7 @@ fn execute_join(
                 .iter()
                 .map(|(lc, rc)| (lc.clone(), strip_r_pfx(rc)))
                 .collect();
+            let bool_num_asof_key = crate::cluster::apply_level::bool_number_compare_active();
             let make_eq_key = |row: &RowMap, cols: &[&str]| -> Option<String> {
                 if cols.is_empty() {
                     return Some(String::new());
@@ -121952,6 +122112,10 @@ fn execute_join(
                         return None;
                     }
                     match v {
+                        JsonValue::Bool(b) if bool_num_asof_key => {
+                            key.push('n');
+                            key.push(if *b { '1' } else { '0' });
+                        }
                         JsonValue::Int(i) => {
                             key.push('n');
                             key.push_str(&i.to_string());
@@ -122238,7 +122402,11 @@ fn execute_join(
                 oriented.push((l_col, r_col, r_bare, is_tid));
             }
 
+            let bool_num_join_key = crate::cluster::apply_level::bool_number_compare_active();
             let join_key_val = |v: &JsonValue, is_tid: bool| -> TypedGroupKey {
+                if bool_num_join_key && let JsonValue::Bool(b) = v {
+                    return TypedGroupKey::Int(i64::from(*b));
+                }
                 if is_tid && let JsonValue::String(s) = v {
                     if s.len() == 32
                         && s.bytes()
@@ -148534,6 +148702,362 @@ mod tests {
                 );
             });
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bool_number_levels() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::query::ast::{Literal, Statement};
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_bool_num_levels_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        // 1. Replicated DELETE ... WHERE ok != 1 across levels 1, 2, 3.
+        for (level, expected_ids) in [(1u32, vec![]), (2u32, vec![]), (3u32, vec![1i64])] {
+            let tbl = format!("t_del_l{level}");
+            db.query(&format!(
+                "CREATE TABLE {tbl} (id Int64, ok Bool) ENGINE = MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!("INSERT INTO {tbl} VALUES (1, 1), (2, 0)"))
+                .unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 100 + level as u64, || {
+                let _level = ApplyLevelScope::enter(level);
+                db.query(&format!("DELETE FROM {tbl} WHERE ok != 1"))
+                    .unwrap();
+            });
+            let surv: Vec<i64> = db
+                .query(&format!("SELECT id FROM {tbl} ORDER BY id"))
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(surv, expected_ids, "DELETE level {level}");
+        }
+
+        // 2. Typed-kernel join with `t.ok != 1`: verify kernel executes at levels 1 & 2 (0 rows)
+        // and declines at level 3 so row evaluator returns row 2.
+        db.query("CREATE TABLE t_vj (id Int64, ok Bool) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE j_vj (id Int64, v Int64, label String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t_vj VALUES (1, 1), (2, 0)").unwrap();
+        db.query("INSERT INTO j_vj VALUES (1, 1, 'a'), (2, 1, 'b')").unwrap();
+        db.custom_tables().flush_table("t_vj").unwrap();
+        db.custom_tables().flush_table("j_vj").unwrap();
+
+        let join_sql = "SELECT t.id, COUNT(*) FROM t_vj t INNER JOIN j_vj j ON t.id = j.id \
+                        WHERE t.ok != 1 GROUP BY t.id ORDER BY t.id";
+        let Statement::Select(join_stmt) = crate::query::parser::parse_query(join_sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        let empty_ctes: CteMap = CteMap::new();
+        let vj_ctx = EvalContext::default();
+
+        for level in [1u32, 2u32] {
+            let kernel_res = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                200 + level as u64,
+                || {
+                    let _level = ApplyLevelScope::enter(level);
+                    try_execute_vectorized_ctseg_join_agg(
+                        &db,
+                        &join_stmt,
+                        "t_vj",
+                        &empty_ctes,
+                        None,
+                        true,
+                        None,
+                        true,
+                        &[],
+                        &[],
+                        &vj_ctx,
+                        Instant::now(),
+                    )
+                    .unwrap()
+                    .expect("typed join kernel must run at levels 1 and 2")
+                },
+            );
+            assert!(
+                kernel_res.rows.is_empty(),
+                "level {level}: typed join kernel must return 0 rows, got {:?}",
+                kernel_res.rows
+            );
+            let q_rows = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                210 + level as u64,
+                || {
+                    let _level = ApplyLevelScope::enter(level);
+                    db.query(join_sql).unwrap().rows
+                },
+            );
+            assert!(q_rows.is_empty(), "level {level}: db.query must return 0 rows");
+        }
+
+        // Level 3: typed join kernel declines; row evaluator returns row 2.
+        let l3_kernel = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 203, || {
+            let _level = ApplyLevelScope::enter(3);
+            try_execute_vectorized_ctseg_join_agg(
+                &db,
+                &join_stmt,
+                "t_vj",
+                &empty_ctes,
+                None,
+                true,
+                None,
+                true,
+                &[],
+                &[],
+                &vj_ctx,
+                Instant::now(),
+            )
+            .unwrap()
+        });
+        assert!(
+            l3_kernel.is_none(),
+            "level 3: typed join kernel must decline Bool vs Int literal"
+        );
+        let l3_rows = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 213, || {
+            let _level = ApplyLevelScope::enter(3);
+            db.query(join_sql).unwrap().rows
+        });
+        assert_eq!(
+            l3_rows,
+            vec![vec![JsonValue::Int(2), JsonValue::Int(1)]],
+            "level 3: join with t.ok != 1 must return row 2"
+        );
+
+        // Also check column-vs-column Bool vs Int (`t.ok != j.v`) in `compile_vj_bool`:
+        // levels 1 & 2 run inline (0 rows); level 3 declines so row evaluator returns row 2.
+        let col_join_sql = "SELECT t.id, COUNT(*) FROM t_vj t INNER JOIN j_vj j ON t.id = j.id                             WHERE t.ok != j.v GROUP BY t.id ORDER BY t.id";
+        let Statement::Select(col_join_stmt) =
+            crate::query::parser::parse_query(col_join_sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+        for level in [1u32, 2u32] {
+            let kres = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                220 + level as u64,
+                || {
+                    let _level = ApplyLevelScope::enter(level);
+                    try_execute_vectorized_ctseg_join_agg(
+                        &db,
+                        &col_join_stmt,
+                        "t_vj",
+                        &empty_ctes,
+                        None,
+                        true,
+                        None,
+                        true,
+                        &[],
+                        &[],
+                        &vj_ctx,
+                        Instant::now(),
+                    )
+                    .unwrap()
+                    .expect("typed join kernel CmpColCol must run at levels 1 and 2")
+                },
+            );
+            assert!(
+                kres.rows.is_empty(),
+                "level {level}: CmpColCol Bool vs Int must return 0 rows"
+            );
+        }
+        let l3_col_kernel = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 223, || {
+            let _level = ApplyLevelScope::enter(3);
+            try_execute_vectorized_ctseg_join_agg(
+                &db,
+                &col_join_stmt,
+                "t_vj",
+                &empty_ctes,
+                None,
+                true,
+                None,
+                true,
+                &[],
+                &[],
+                &vj_ctx,
+                Instant::now(),
+            )
+            .unwrap()
+        });
+        assert!(
+            l3_col_kernel.is_none(),
+            "level 3: typed join kernel must decline Bool vs Int column comparison"
+        );
+        let l3_col_rows = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 224, || {
+            let _level = ApplyLevelScope::enter(3);
+            db.query(col_join_sql).unwrap().rows
+        });
+        assert_eq!(
+            l3_col_rows,
+            vec![vec![JsonValue::Int(2), JsonValue::Int(1)]],
+            "level 3: join with t.ok != j.v must return row 2"
+        );
+
+        // 3. Verify both caller thread and `morsel::run_scoped` pool workers at levels 1, 2, 3.
+        for level in [1u32, 2u32, 3u32] {
+            let expect_active = level >= 3;
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 300 + level as u64, || {
+                let _level = ApplyLevelScope::enter(level);
+                let caller_eq = compare_predicate_values(
+                    &JsonValue::Bool(true),
+                    &JsonValue::Int(1),
+                    false,
+                    None,
+                ) == Some(std::cmp::Ordering::Equal);
+                assert_eq!(caller_eq, expect_active, "caller compare level {level}");
+                assert_eq!(
+                    VjLit::for_column(&Literal::Int(1), 3, false).is_none(),
+                    expect_active,
+                    "caller VjLit level {level}"
+                );
+
+                let caller_tid = std::thread::current().id();
+                let saw_worker = AtomicBool::new(false);
+                let worker_ok = AtomicBool::new(true);
+                crate::query::morsel::run_scoped(32, |_| {
+                    if std::thread::current().id() != caller_tid {
+                        saw_worker.store(true, AtomicOrdering::Relaxed);
+                    }
+                    let eq = compare_predicate_values(
+                        &JsonValue::Bool(true),
+                        &JsonValue::Int(1),
+                        false,
+                        None,
+                    ) == Some(std::cmp::Ordering::Equal);
+                    let vj_declined = VjLit::for_column(&Literal::Int(1), 3, false).is_none();
+                    if eq != expect_active || vj_declined != expect_active {
+                        worker_ok.store(false, AtomicOrdering::Relaxed);
+                    }
+                });
+                assert!(
+                    worker_ok.load(AtomicOrdering::Relaxed),
+                    "pool worker mismatch at level {level}"
+                );
+                let _ = saw_worker.load(AtomicOrdering::Relaxed);
+            });
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bool_number_join_key() {
+        use crate::query::ast::Statement;
+        use crate::query::parser::parse_query;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_bool_num_join_key_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE t (id Int64, ok Bool, ts Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t VALUES (1, 1, 10), (2, 0, 10)")
+            .unwrap();
+        db.query("CREATE TABLE n (v Int64, x Int64) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        let vals: Vec<String> = (1..=100).map(|v| format!("({v}, 0)")).collect();
+        db.query(&format!("INSERT INTO n VALUES {}", vals.join(", ")))
+            .unwrap();
+
+        // 1. Equi-join on `t.ok = n.v` (hot and flushed), keeping Bool output value.
+        for phase in ["hot", "flushed"] {
+            if phase == "flushed" {
+                db.flush().unwrap();
+            }
+            let r = db
+                .query("SELECT t.id, t.ok, n.v FROM t INNER JOIN n ON t.ok = n.v")
+                .unwrap();
+            assert_eq!(
+                r.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Bool(true), JsonValue::Int(1)]],
+                "{phase}: hash join t.ok = n.v"
+            );
+
+            // 2. ASOF join on `t.ok = n.v AND t.ts >= n.x`.
+            let r_asof = db
+                .query("SELECT t.id, t.ok, n.v FROM t ASOF JOIN n ON t.ok = n.v AND t.ts >= n.x")
+                .unwrap();
+            assert_eq!(
+                r_asof.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Bool(true), JsonValue::Int(1)]],
+                "{phase}: ASOF join t.ok = n.v"
+            );
+        }
+
+        // 3. Spilled Grace-Hash join on `t.ok = n.v`, keeping Bool output value.
+        let spill_base = dir.join("spill");
+        let mut left_rows: Vec<RowMap> = Vec::new();
+        for i in 0..40i64 {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::Int(i + 1));
+            m.insert("ok".into(), JsonValue::Bool(i == 0));
+            m.insert("pad".into(), JsonValue::String("x".repeat(48)));
+            left_rows.push(m);
+        }
+        let mut right_rows: Vec<RowMap> = Vec::new();
+        for v in 1..=100i64 {
+            let mut m = BTreeMap::new();
+            m.insert("v".into(), JsonValue::Int(v));
+            m.insert("x".into(), JsonValue::Int(0));
+            m.insert("pad".into(), JsonValue::String("y".repeat(48)));
+            right_rows.push(m);
+        }
+        let mut tables: HashMap<String, (Vec<String>, Vec<RowMap>)> = HashMap::new();
+        tables.insert(
+            "spans".into(),
+            (vec!["id".into(), "ok".into(), "pad".into()], left_rows),
+        );
+        tables.insert(
+            "scores".into(),
+            (vec!["v".into(), "x".into(), "pad".into()], right_rows),
+        );
+        let Statement::Select(stmt) = parse_query(
+            "SELECT t.id, t.ok, n.v FROM spans t INNER JOIN scores n ON t.ok = n.v",
+        )
+        .unwrap() else {
+            panic!("expected Select");
+        };
+        let qctx_spill = QueryExecutionContext::new(None, 16 * 1024 * 1024, None)
+            .with_spill(spill_base.clone(), 256);
+        let r_spill = execute_select_over_table_rows_with_ctx(
+            stmt,
+            &tables,
+            Instant::now(),
+            Some(&qctx_spill),
+        )
+        .unwrap();
+        assert!(
+            qctx_spill
+                .exec_stats
+                .join_strategies
+                .lock()
+                .unwrap()
+                .contains(&"grace_hash"),
+            "spilled join test must execute via grace_hash strategy"
+        );
+        assert_eq!(
+            r_spill.rows,
+            vec![vec![JsonValue::Int(1), JsonValue::Bool(true), JsonValue::Int(1)]],
+            "spilled Grace-Hash join on Bool = Int must match row 1 and preserve Bool output"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

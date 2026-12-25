@@ -97,7 +97,7 @@ ORDER BY invoice_id;
 
 | Type | SQL Aliases | Size | Behavior & Encoding | ClickHouse TCP Wire |
 | :--- | :--- | :--- | :--- | :--- |
-| **`Bool`** | `BOOLEAN` | 1 byte | `true`/`false` (`1`/`0`). Nonzero finite numbers are true. Only trimmed `'1'` or case-insensitive `'true'` are true strings. `'yes'` is false. | `Bool` (1B `0`/`1`) |
+| **`Bool`** | `BOOLEAN` | 1 byte | `true`/`false` (`1`/`0`). Nonzero finite numbers are true. Only trimmed `'1'` or case-insensitive `'true'` are true strings. `'yes'` is false. Compares with numeric types (`Int`, `UInt`, `Float`, `Decimal`) as `1`/`0` in SQL predicates, `IN` lists, and join keys; row-level security policies still compare text (`'true'`/`'false'`, so a policy value of `'1'` on a `Bool` column hides every row). | `Bool` (1B `0`/`1`) |
 | **`String`** | `TEXT`, `VARCHAR`, `CHAR(N)` | Variable | Arbitrary-length UTF-8 string only (non-UTF-8 bytes are rejected fail-closed on Native TCP and HTTP `FORMAT Native`); dictionary/FSST/LZ4 compressed on disk. | `String` (LEB128 len + UTF-8 bytes) |
 | **`FixedString(N)`** | — | `N` bytes | Fixed `N`-byte UTF-8 string only (non-UTF-8 bytes are rejected fail-closed on Native TCP and HTTP `FORMAT Native`); trailing `\0` padding bytes are stripped on decode, shorter UTF-8 inputs are zero-padded (`\0`) on wire, and longer UTF-8 inputs are truncated at a UTF-8 char boundary to `<= N` bytes. | `FixedString(N)` |
 

@@ -2275,6 +2275,11 @@ fn split_and_conjuncts_shuffle(expr: &Expr, out: &mut Vec<Expr>) {
 
 #[inline]
 fn normalize_shuffle_key_cell(v: &JsonValue, is_tid: bool) -> JsonValue {
+    if crate::cluster::apply_level::bool_number_compare_active()
+        && let JsonValue::Bool(b) = v
+    {
+        return JsonValue::Int(i64::from(*b));
+    }
     if is_tid && let JsonValue::String(s) = v {
         if s.len() == 32
             && s.bytes()

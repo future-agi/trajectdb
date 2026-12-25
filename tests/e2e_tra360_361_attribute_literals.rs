@@ -181,3 +181,115 @@ fn tra360_inequality_counts_other_present_values_but_not_nulls() {
         assert_eq!(db.query(sql).unwrap().rows, vec![vec![Int(1)]], "{phase}");
     }
 }
+
+#[test]
+fn bool_attr_number() {
+    let dir = Store::new();
+    let db = dir.open();
+    ingest(
+        &db,
+        1,
+        r#"{"key":"b","value":{"boolValue":true}},{"key":"n","value":{"intValue":"1"}}"#,
+    );
+    ingest(
+        &db,
+        2,
+        r#"{"key":"b","value":{"boolValue":false}},{"key":"n","value":{"intValue":"0"}}"#,
+    );
+    ingest(&db, 3, "");
+
+    db.query("CREATE VIEW v_spans AS SELECT span_id, attributes FROM spans")
+        .unwrap();
+
+    // 1. Raw spans path (before any MV exists) and SQL view, both hot and cold.
+    for phase in ["hot", "cold"] {
+        if phase == "cold" {
+            db.flush().unwrap();
+        }
+        assert_eq!(
+            db.query("SELECT count() FROM spans WHERE attributes->'b' = 1")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: raw attributes->'b' = 1"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM spans WHERE attributes->'b' > 0")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: raw attributes->'b' > 0"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM spans WHERE attributes->'n' = true")
+                .unwrap()
+                .rows,
+            vec![vec![Int(0)]],
+            "{phase}: raw attributes->'n' = true keeps numeric-attr vs bool-literal rule"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM spans WHERE attributes->'n' IN (true)")
+                .unwrap()
+                .rows,
+            vec![vec![Int(0)]],
+            "{phase}: raw attributes->'n' IN (true)"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM v_spans WHERE attributes->'b' = 1")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: view attributes->'b' = 1"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM v_spans WHERE attributes->'b' > 0")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: view attributes->'b' > 0"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM v_spans WHERE attributes->'n' = true")
+                .unwrap()
+                .rows,
+            vec![vec![Int(0)]],
+            "{phase}: view attributes->'n' = true"
+        );
+    }
+
+    // 2. Transparent materialized view rewrite path (`mv_rewrite.rs::json_eq_loose_for_key`).
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_bool_attr POPULATE AS \
+         SELECT attributes->'b' AS b, attributes->'n' AS n, count(*) AS cnt \
+         FROM spans GROUP BY attributes->'b', attributes->'n'",
+    )
+    .unwrap();
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans WHERE attributes->'b' = 1")
+            .unwrap()
+            .rows,
+        vec![vec![Int(1)]],
+        "mv rewrite: attributes->'b' = 1"
+    );
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans WHERE attributes->'b' IN (1)")
+            .unwrap()
+            .rows,
+        vec![vec![Int(1)]],
+        "mv rewrite: attributes->'b' IN (1)"
+    );
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans WHERE attributes->'n' = true")
+            .unwrap()
+            .rows,
+        vec![vec![Int(0)]],
+        "mv rewrite: attributes->'n' = true"
+    );
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans WHERE attributes->'n' IN (true)")
+            .unwrap()
+            .rows,
+        vec![vec![Int(0)]],
+        "mv rewrite: attributes->'n' IN (true)"
+    );
+}

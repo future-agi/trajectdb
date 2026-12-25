@@ -274,10 +274,12 @@ enum MvWherePred {
     Eq {
         mv_key_name: String,
         val: JsonValue,
+        is_attr: bool,
     },
     In {
         mv_key_name: String,
         vals: Vec<JsonValue>,
+        is_attr: bool,
     },
     /// Aligned time-bucket range predicate on a `TimeBucket` MV key (stored as Unix ns i64).
     TimeRange {
@@ -417,6 +419,7 @@ fn match_where_for_mv(
                     preds.push(MvWherePred::Eq {
                         mv_key_name: mv_k.clone(),
                         val: literal_to_json(lit),
+                        is_attr: matches!(ck, CanonKey::Attr(_)),
                     });
                     continue;
                 }
@@ -433,6 +436,7 @@ fn match_where_for_mv(
                         .filter(|l| !matches!(l, Literal::Null))
                         .map(literal_to_json)
                         .collect(),
+                    is_attr: matches!(ck, CanonKey::Attr(_)),
                 });
             }
             Expr::Binary { left, op, right }
@@ -627,15 +631,38 @@ fn match_agg_for_mv(
     }
 }
 
-fn json_eq_loose(a: &JsonValue, b: &JsonValue) -> bool {
-    if matches!(a, JsonValue::Null) || matches!(b, JsonValue::Null) {
+#[cfg(test)]
+fn json_eq_loose(actual: &JsonValue, lit: &JsonValue) -> bool {
+    json_eq_loose_for_key(actual, lit, false)
+}
+
+fn json_eq_loose_for_key(actual: &JsonValue, lit: &JsonValue, is_attr: bool) -> bool {
+    if matches!(actual, JsonValue::Null) || matches!(lit, JsonValue::Null) {
         return false;
     }
-    match (a, b) {
+    if crate::cluster::apply_level::bool_number_compare_active() {
+        let attr_num_vs_bool = is_attr
+            && matches!(
+                actual,
+                JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_)
+            )
+            && matches!(lit, JsonValue::Bool(_));
+        if !attr_num_vs_bool
+            && let Some((a, b)) = crate::codec::json::bool_as_number(actual, lit)
+        {
+            if matches!(a, JsonValue::Float(f) if f.is_nan())
+                || matches!(b, JsonValue::Float(f) if f.is_nan())
+            {
+                return false;
+            }
+            return crate::query::spill::cmp_json_total(&a, &b) == Ordering::Equal;
+        }
+    }
+    match (actual, lit) {
         (JsonValue::Int(x), JsonValue::Float(y)) => (*x as f64 - *y).abs() <= f64::EPSILON,
         (JsonValue::Float(x), JsonValue::Int(y)) => (*x - *y as f64).abs() <= f64::EPSILON,
         (JsonValue::String(x), JsonValue::String(y)) => x == y,
-        _ => a == b,
+        _ => actual == lit,
     }
 }
 
@@ -1019,16 +1046,24 @@ pub fn try_transparent_mv_rewrite(
             let mut keep = true;
             for wp in &where_preds {
                 match wp {
-                    MvWherePred::Eq { mv_key_name, val } => {
+                    MvWherePred::Eq {
+                        mv_key_name,
+                        val,
+                        is_attr,
+                    } => {
                         let actual = mrow.group_keys.get(mv_key_name).unwrap_or(&JsonValue::Null);
-                        if !json_eq_loose(actual, val) {
+                        if !json_eq_loose_for_key(actual, val, *is_attr) {
                             keep = false;
                             break;
                         }
                     }
-                    MvWherePred::In { mv_key_name, vals } => {
+                    MvWherePred::In {
+                        mv_key_name,
+                        vals,
+                        is_attr,
+                    } => {
                         let actual = mrow.group_keys.get(mv_key_name).unwrap_or(&JsonValue::Null);
-                        if !vals.iter().any(|v| json_eq_loose(actual, v)) {
+                        if !vals.iter().any(|v| json_eq_loose_for_key(actual, v, *is_attr)) {
                             keep = false;
                             break;
                         }

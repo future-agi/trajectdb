@@ -1525,6 +1525,11 @@ fn cmp_u64_f64(a: u64, b: f64) -> Option<Ordering> {
 /// Exact total-order comparison for comparable `JsonValue` scalars (returning `None` for Null,
 /// NaN, or mismatched scalar families).
 fn cmp_json_values(a: &JsonValue, b: &JsonValue) -> Option<Ordering> {
+    if crate::cluster::apply_level::bool_number_compare_active()
+        && let Some((na, nb)) = crate::codec::json::bool_as_number(a, b)
+    {
+        return cmp_json_values(&na, &nb);
+    }
     match (a, b) {
         (JsonValue::Int(x), JsonValue::Int(y)) => Some(x.cmp(y)),
         (JsonValue::UInt(x), JsonValue::UInt(y)) => Some(x.cmp(y)),
@@ -3619,6 +3624,9 @@ impl DecimalBound {
                 formatted = f.to_string();
                 &formatted
             }
+            JsonValue::Bool(b) if crate::cluster::apply_level::bool_number_compare_active() => {
+                if *b { "1" } else { "0" }
+            }
             _ => return Ok(None),
         };
         let invalid = crate::query::executor::invalid_numeric_comparison;
@@ -3916,6 +3924,9 @@ fn cmp_f64_against_literal(v: f64, lit: &JsonValue) -> Option<Ordering> {
             }
         }
         JsonValue::Int(k) => cmp_i64_f64(*k, v).map(Ordering::reverse),
+        JsonValue::Bool(b) if crate::cluster::apply_level::bool_number_compare_active() => {
+            cmp_i64_f64(i64::from(*b), v).map(Ordering::reverse)
+        }
         _ => None,
     }
 }
@@ -8865,4 +8876,99 @@ mod tests {
             "oversized base64 bound must fail safe (None) rather than skipping delete file"
         );
     }
+    #[test]
+    fn bool_number_parquet() {
+        let bools = BooleanArray::from(vec![Some(true), Some(false), None]);
+        let mut bytes = 0;
+        assert_eq!(
+            eval_leaf_predicate_on_arrow_array_3vl(
+                &ExternalPredicate::eq("ok", JsonValue::Int(1)),
+                &bools,
+                &mut bytes,
+                1024,
+            )
+            .unwrap(),
+            [Some(true), Some(false), None],
+            "Boolean = 1"
+        );
+        assert_eq!(
+            eval_leaf_predicate_on_arrow_array_3vl(
+                &ExternalPredicate::ne("ok", JsonValue::Int(1)),
+                &bools,
+                &mut bytes,
+                1024,
+            )
+            .unwrap(),
+            [Some(false), Some(true), None],
+            "Boolean != 1"
+        );
+        assert_eq!(
+            eval_leaf_predicate_on_arrow_array_3vl(
+                &ExternalPredicate::gt("ok", JsonValue::Int(0)),
+                &bools,
+                &mut bytes,
+                1024,
+            )
+            .unwrap(),
+            [Some(true), Some(false), None],
+            "Boolean > 0"
+        );
+
+        let floats = Float64Array::from(vec![Some(1.0), Some(0.0), None]);
+        assert_eq!(
+            eval_leaf_predicate_on_arrow_array_3vl(
+                &ExternalPredicate::eq("f", JsonValue::Bool(true)),
+                &floats,
+                &mut bytes,
+                1024,
+            )
+            .unwrap(),
+            [Some(true), Some(false), None],
+            "Float64 1.0 = true"
+        );
+
+        let mut d_builder = arrow_array::builder::Decimal128Builder::with_capacity(3)
+            .with_data_type(DataType::Decimal128(10, 2));
+        d_builder.append_value(100);
+        d_builder.append_value(0);
+        d_builder.append_null();
+        let decimals = d_builder.finish();
+        assert_eq!(
+            eval_leaf_predicate_on_arrow_array_3vl(
+                &ExternalPredicate::eq("d", JsonValue::Bool(true)),
+                &decimals,
+                &mut bytes,
+                1024,
+            )
+            .unwrap(),
+            [Some(true), Some(false), None],
+            "Decimal128 1.00 = true"
+        );
+
+        // Level-2 apply scope preserves earlier non-coercing behavior.
+        let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+        assert_eq!(
+            eval_leaf_predicate_on_arrow_array_3vl(
+                &ExternalPredicate::eq("ok", JsonValue::Int(1)),
+                &bools,
+                &mut bytes,
+                1024,
+            )
+            .unwrap(),
+            [None, None, None],
+            "level 2: Boolean = 1"
+        );
+        assert_eq!(
+            eval_leaf_predicate_on_arrow_array_3vl(
+                &ExternalPredicate::eq("f", JsonValue::Bool(true)),
+                &floats,
+                &mut bytes,
+                1024,
+            )
+            .unwrap(),
+            [None, None, None],
+            "level 2: Float64 = true"
+        );
+    }
+
 }

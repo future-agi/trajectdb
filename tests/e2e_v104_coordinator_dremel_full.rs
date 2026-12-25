@@ -733,6 +733,22 @@ fn test_v104_coordinator_4shard_dremel_hybrid_explain_distinct_and_routing() {
         ));
         assert_eq!(dr[4], gr[4]);
     }
+    let q_eval_join_bool = q_eval_join.replace("COUNT_IF(sc.pass = 1)", "COUNT_IF(sc.pass = true)");
+    let g_ej_bool = gt_db.query(&q_eval_join_bool).unwrap().rows;
+    assert_eq!(d_ej.len(), g_ej_bool.len());
+    for (dr, br) in d_ej.iter().zip(g_ej_bool.iter()) {
+        assert_eq!(
+            dr[4], br[4],
+            "COUNT_IF(sc.pass = 1) must equal COUNT_IF(sc.pass = true) for model {:?}",
+            dr[0]
+        );
+        assert!(
+            dr[4].as_i64().unwrap_or(0) > 0,
+            "expected positive passed count for model {:?}, got {:?}",
+            dr[0],
+            dr[4]
+        );
+    }
 
     // ── 4. `SELECT DISTINCT` cross-shard merge (with and without ORDER BY + LIMIT/OFFSET) ──
     let q_dist_all =

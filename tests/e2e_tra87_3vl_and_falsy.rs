@@ -253,3 +253,189 @@ fn tra87_two_shard_numeric_flags_dominate_null_in_coordinator_or() {
         server.stop();
     }
 }
+
+#[test]
+fn bool_number_where() {
+    use JsonValue::Int;
+    let g = DirGuard(temp_dir("bool_num_where"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    db.query("CREATE TABLE t (id Int64, ok Bool, tags Array(String)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t VALUES (1, 1, ['x']), (2, 0, [])")
+        .unwrap();
+
+    for phase in ["hot", "flushed"] {
+        if phase == "flushed" {
+            db.flush().unwrap();
+        }
+        assert_eq!(
+            db.query("SELECT count() FROM t WHERE ok = 1").unwrap().rows,
+            vec![vec![Int(1)]],
+            "{phase}: ok = 1"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM t WHERE ok > 0").unwrap().rows,
+            vec![vec![Int(1)]],
+            "{phase}: ok > 0"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM t WHERE has(tags, 'x') = 1")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: has(tags, 'x') = 1"
+        );
+        assert_eq!(
+            db.query("SELECT countIf(ok = 0) FROM t").unwrap().rows,
+            vec![vec![Int(1)]],
+            "{phase}: countIf(ok = 0)"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM t WHERE (id > 1) = 1")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: (id > 1) = 1"
+        );
+    }
+}
+
+#[test]
+fn bool_number_delete() {
+    use JsonValue::Int;
+    let g = DirGuard(temp_dir("bool_num_delete"));
+    {
+        let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+        db.query("CREATE TABLE t (id Int64, ok Bool, tags Array(String)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t VALUES (1, 1, ['x']), (2, 0, [])")
+            .unwrap();
+        db.query("DELETE FROM t WHERE ok != 1").unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM t ORDER BY id").unwrap().rows,
+            vec![vec![Int(1)]],
+            "hot DELETE WHERE ok != 1 must keep row 1"
+        );
+
+        db.query("CREATE TABLE t_flushed (id Int64, ok Bool, tags Array(String)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t_flushed VALUES (1, 1, ['x']), (2, 0, [])")
+            .unwrap();
+        db.flush().unwrap();
+        db.query("DELETE FROM t_flushed WHERE ok != 1").unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM t_flushed ORDER BY id").unwrap().rows,
+            vec![vec![Int(1)]],
+            "flushed DELETE WHERE ok != 1 must keep row 1"
+        );
+
+        db.query("CREATE TABLE t2 (id Int64, ok Bool, tags Array(String)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t2 VALUES (1, 1, ['x']), (2, 0, [])")
+            .unwrap();
+        db.query("DELETE FROM t2 WHERE ok IN (SELECT 1)").unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM t2 ORDER BY id").unwrap().rows,
+            vec![vec![Int(2)]],
+            "DELETE WHERE ok IN (SELECT 1) must keep row 2"
+        );
+    }
+
+    // Reopen and verify persisted deletes survived recovery.
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM t ORDER BY id").unwrap().rows,
+        vec![vec![Int(1)]],
+        "reopen: t must still keep row 1"
+    );
+    assert_eq!(
+        db.query("SELECT id FROM t_flushed ORDER BY id").unwrap().rows,
+        vec![vec![Int(1)]],
+        "reopen: t_flushed must still keep row 1"
+    );
+    assert_eq!(
+        db.query("SELECT id FROM t2 ORDER BY id").unwrap().rows,
+        vec![vec![Int(2)]],
+        "reopen: t2 must still keep row 2"
+    );
+}
+
+#[test]
+fn bool_number_subquery() {
+    use JsonValue::Int;
+    let g = DirGuard(temp_dir("bool_num_subquery"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    db.query("CREATE TABLE t (id Int64, ok Bool, tags Array(String)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t VALUES (1, 1, ['x']), (2, 0, [])")
+        .unwrap();
+    db.query("CREATE TABLE n (v Int64, x Int64) ENGINE = MergeTree ORDER BY v")
+        .unwrap();
+    let vals: Vec<String> = (1..=100).map(|v| format!("({v}, 0)")).collect();
+    db.query(&format!("INSERT INTO n VALUES {}", vals.join(", ")))
+        .unwrap();
+
+    for phase in ["hot", "flushed"] {
+        if phase == "flushed" {
+            db.flush().unwrap();
+        }
+        assert_eq!(
+            db.query("SELECT count() FROM t WHERE ok IN (SELECT v FROM n)")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: ok IN (SELECT v FROM n)"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM t WHERE (ok, id) IN (SELECT 1, 1)")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: (ok, id) IN (SELECT 1, 1)"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM t WHERE t.id > (SELECT max(x) FROM n WHERE n.v = t.ok)")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: correlated scalar n.v = t.ok"
+        );
+    }
+}
+
+#[test]
+fn bool_number_names() {
+    use JsonValue::Int;
+    let g = DirGuard(temp_dir("bool_num_names"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    db.query("CREATE TABLE c (id Int64, cache_hit UInt8) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO c VALUES (1, 1), (2, 0)").unwrap();
+
+    for phase in ["hot", "flushed"] {
+        if phase == "flushed" {
+            db.flush().unwrap();
+        }
+        assert_eq!(
+            db.query("SELECT count() FROM c WHERE cache_hit = true")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: UInt8 cache_hit = true"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM c WHERE cache_hit = false")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: UInt8 cache_hit = false"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM c WHERE cache_hit != true")
+                .unwrap()
+                .rows,
+            vec![vec![Int(1)]],
+            "{phase}: UInt8 cache_hit != true"
+        );
+    }
+}

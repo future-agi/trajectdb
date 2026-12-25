@@ -36773,10 +36773,18 @@ fn eval_dremel_scalar_fn(
             if args.len() < 2 {
                 return args.into_iter().next().unwrap_or(JsonValue::Null);
             }
-            if !matches!(args[0], JsonValue::Null)
+            let eq = !matches!(args[0], JsonValue::Null)
                 && !matches!(args[1], JsonValue::Null)
-                && cell_sort_cmp(&args[0], &args[1]) == std::cmp::Ordering::Equal
-            {
+                && if crate::cluster::apply_level::bool_number_compare_active()
+                    && let Some((a, b)) = crate::codec::json::bool_as_number(&args[0], &args[1])
+                {
+                    !matches!(a, JsonValue::Float(f) if f.is_nan())
+                        && !matches!(b, JsonValue::Float(f) if f.is_nan())
+                        && crate::query::spill::cmp_json_total(&a, &b) == std::cmp::Ordering::Equal
+                } else {
+                    cell_sort_cmp(&args[0], &args[1]) == std::cmp::Ordering::Equal
+                };
+            if eq {
                 JsonValue::Null
             } else {
                 args.into_iter().next().unwrap_or(JsonValue::Null)
@@ -37071,6 +37079,20 @@ fn predicate_cmp(
                 | (JsonValue::String(_), JsonValue::Int(_) | JsonValue::Float(_))
         )
     {
+        if crate::cluster::apply_level::bool_number_compare_active()
+            && !equality.is_some_and(|(left, right)| {
+                crate::query::executor::is_span_attr_num_vs_bool_lit(
+                    a,
+                    b,
+                    left,
+                    right,
+                    &numeric.sources,
+                )
+            })
+            && let Some((na, nb)) = crate::codec::json::bool_as_number(a, b)
+        {
+            return Some(crate::query::spill::cmp_json_total(&na, &nb));
+        }
         return Some(cell_sort_cmp(a, b));
     }
     let equality = equality.map(|(left, right)| (left, right, &numeric.sources));
@@ -55803,6 +55825,91 @@ mod route_fence_cutover_tests {
         // Tableless subqueries are always allowed.
         let tableless = parse("DELETE FROM events WHERE user_id IN (SELECT 'u1')");
         assert!(!dml_subquery_reads_shard_rows(&tableless, "default", true));
+    }
+
+    #[test]
+    fn bool_number_shards() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_bool_num_shards_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ring = ConsistentHashRing::new(64);
+        let mut servers = Vec::new();
+        for (sid, rows_sql) in [(0u32, "(1, 1), (2, 0)"), (1u32, "(1, 0), (2, 0)")] {
+            let db = crate::TrajectDb::open(crate::DbConfig::new(dir.join(format!("shard_{sid}")))).unwrap();
+            db.query("CREATE TABLE t (id Int64, ok Bool) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(&format!("INSERT INTO t VALUES {rows_sql}")).unwrap();
+            let srv = crate::server::http::spawn_server(db, "127.0.0.1:0", 2).unwrap();
+            ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+            servers.push(srv);
+        }
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        let post_sql = |sql: &str, cols: &[&str]| -> Vec<Vec<JsonValue>> {
+            let mut obj = BTreeMap::new();
+            obj.insert("sql".into(), JsonValue::String(sql.into()));
+            let body = JsonValue::Object(obj).to_canonical_string();
+            let req = format!(
+                "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                coord.addr,
+                body.len()
+            );
+            let mut s = TcpStream::connect(&coord.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            let body_part = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed = crate::codec::json::parse(body_part)
+                .unwrap_or_else(|e| panic!("invalid JSON for `{sql}`: {e} ({resp})"));
+            parsed
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("no rows for `{sql}`: {parsed}"))
+                .iter()
+                .map(|r| {
+                    cols.iter()
+                        .enumerate()
+                        .map(|(i, col)| {
+                            r.as_object()
+                                .and_then(|m| m.get(*col))
+                                .or_else(|| r.as_array().and_then(|a| a.get(i)))
+                                .unwrap_or_else(|| panic!("missing col `{col}` in row {r}"))
+                                .clone()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        let hav = post_sql(
+            "SELECT id FROM t GROUP BY id HAVING max(ok) = 1 ORDER BY id",
+            &["id"],
+        );
+        assert_eq!(hav, vec![vec![JsonValue::Int(1)]], "HAVING max(ok) = 1");
+
+        let nul = post_sql(
+            "SELECT id, NULLIF(max(ok), 1) AS x FROM t GROUP BY id ORDER BY id",
+            &["id", "x"],
+        );
+        assert_eq!(
+            nul,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Null],
+                vec![JsonValue::Int(2), JsonValue::Bool(false)],
+            ],
+            "NULLIF(max(ok), 1)"
+        );
+
+        coord.stop();
+        for srv in servers {
+            srv.stop();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
