@@ -26953,31 +26953,64 @@ fn skip_leading_sql_ws_and_comments(mut s: &str) -> &str {
     }
 }
 
-fn sql_starts_with_kw(sql: &str, kw: &str) -> bool {
+fn strip_leading_sql_kw<'a>(sql: &'a str, kw: &str) -> Option<&'a str> {
     let s = skip_leading_sql_ws_and_comments(sql);
     let len = kw.len();
-    let Some(prefix) = s.get(..len) else {
-        return false;
-    };
+    let prefix = s.get(..len)?;
     if !prefix.eq_ignore_ascii_case(kw) {
-        return false;
+        return None;
     }
     match s.as_bytes().get(len) {
-        None => true,
-        Some(b) => !(b.is_ascii_alphanumeric() || *b == b'_'),
+        None => Some(&s[len..]),
+        Some(b) if !(b.is_ascii_alphanumeric() || *b == b'_') => Some(&s[len..]),
+        _ => None,
+    }
+}
+
+fn sql_starts_with_kw(sql: &str, kw: &str) -> bool {
+    strip_leading_sql_kw(sql, kw).is_some()
+}
+
+fn strip_leading_explain_wrappers(mut sql: &str) -> &str {
+    while let Some(after_explain) = strip_leading_sql_kw(sql, "EXPLAIN") {
+        sql = strip_leading_sql_kw(after_explain, "ESTIMATE")
+            .or_else(|| strip_leading_sql_kw(after_explain, "ANALYZE"))
+            .or_else(|| strip_leading_sql_kw(after_explain, "PLAN"))
+            .or_else(|| strip_leading_sql_kw(after_explain, "PIPELINE"))
+            .or_else(|| strip_leading_sql_kw(after_explain, "SYNTAX"))
+            .or_else(|| strip_leading_sql_kw(after_explain, "AST"))
+            .unwrap_or(after_explain);
+    }
+    sql
+}
+
+fn unwrap_explain_stmt(stmt: &crate::query::ast::Statement) -> &crate::query::ast::Statement {
+    let mut cur = stmt;
+    loop {
+        match cur {
+            crate::query::ast::Statement::Explain(child)
+            | crate::query::ast::Statement::ExplainAnalyze(child)
+            | crate::query::ast::Statement::ExplainEstimate(child) => {
+                cur = child;
+            }
+            _ => return cur,
+        }
     }
 }
 
 /// Leader pre-check for nested `POSITION`/`SUBSTRING`/`SUBSTR` calls in a replicated SQL text:
-/// - Fast path: texts with `<= 12` raw word occurrences of `position`/`substring`/`substr` pass
-///   without lexing.
-/// - Above 12 occurrences: checks exact nesting over the whole text and parser-extracted inner SQL
-///   (`sql_template`, `query_sql`), under both current and legacy escape rules for ClickHouse,
-///   failing closed if any tokenization fails. Below `LEVEL_POSITION_NEEDLE_DEPTH` (`3`), refuses
-///   nesting > `12` or unreadable texts with `mixed_version_gate_error`; at level 3+, returns
-///   `Ok(true)` so the leader pins `pre_check_apply_level`.
-/// - Follows chained `EXECUTE a` -> `EXECUTE b(...)` up to
-///   `TrajectDb::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH`, refusing deeper chains below level 3.
+/// - Fast path: non-`COPY` texts with `<= 12` raw call-site occurrences of
+///   `position`/`substring`/`substr` followed by `(` pass without lexing.
+/// - Otherwise: checks exact nesting over the whole text, parser-extracted inner SQL
+///   (`sql_template`, `query_sql`), and `COPY '<text>' TO` table expressions across all three
+///   dialect readings (Standard, ClickHouse current escapes, ClickHouse legacy escapes),
+///   failing closed if tokenization fails in the request's dialect. Below
+///   `LEVEL_POSITION_NEEDLE_DEPTH` (`3`), refuses nesting > `12` or unreadable texts with
+///   `mixed_version_gate_error`; at level 3+, returns `Ok(true)` so the leader pins
+///   `pre_check_apply_level`.
+/// - Unwraps `EXPLAIN`, `EXPLAIN ANALYZE`, and `EXPLAIN ESTIMATE` around `EXECUTE` on both the
+///   initial statement and each chained hop, following chained `EXECUTE` up to
+///   `TrajectDb::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH` and refusing deeper chains below level 3.
 #[allow(clippy::too_many_arguments)]
 fn pre_check_sql_nested_first_arg(
     db: &TrajectDb,
@@ -27036,17 +27069,22 @@ fn pre_check_sql_nested_first_arg(
 
     let mut needs_level3 = check_raw(sql, dialect)?;
 
-    let initial_exec: Option<(String, Vec<String>)> = match parsed_stmt {
+    let initial_exec: Option<(String, Vec<String>)> = match parsed_stmt.map(unwrap_explain_stmt) {
         Some(crate::query::ast::Statement::ExecutePrepared { name, params }) => {
             Some((name.clone(), params.clone()))
         }
         Some(_) => None,
-        None if sql_starts_with_kw(sql, "EXECUTE") => match parse_stmt_for_exec(sql, dialect) {
-            Ok(crate::query::ast::Statement::ExecutePrepared { name, params }) => {
-                Some((name, params))
+        None if sql_starts_with_kw(strip_leading_explain_wrappers(sql), "EXECUTE") => {
+            match parse_stmt_for_exec(sql, dialect) {
+                Ok(ref stmt) => match unwrap_explain_stmt(stmt) {
+                    crate::query::ast::Statement::ExecutePrepared { name, params } => {
+                        Some((name.clone(), params.clone()))
+                    }
+                    _ => None,
+                },
+                Err(_) => None,
             }
-            _ => None,
-        },
+        }
         None => None,
     };
 
@@ -27106,25 +27144,27 @@ fn pre_check_sql_nested_first_arg(
                 needs_level3 = true;
             }
 
-            if sql_starts_with_kw(trimmed_bound, "EXECUTE") {
-                if let Ok(crate::query::ast::Statement::ExecutePrepared { name, params }) =
-                    parse_stmt_for_exec(trimmed_bound, apply_dialect)
+            let unwrapped_bound = strip_leading_explain_wrappers(trimmed_bound);
+            if sql_starts_with_kw(unwrapped_bound, "EXECUTE") {
+                if let Ok(ref stmt) = parse_stmt_for_exec(trimmed_bound, apply_dialect)
+                    && let crate::query::ast::Statement::ExecutePrepared { name, params } =
+                        unwrap_explain_stmt(stmt)
                 {
-                    cur_name = name;
-                    cur_params = params;
+                    cur_name = name.clone();
+                    cur_params = params.clone();
                     depth += 1;
                     continue;
                 }
             } else if let Some(pending) = pending_prepared.as_deref_mut()
-                && (sql_starts_with_kw(trimmed_bound, "PREPARE")
-                    || sql_starts_with_kw(trimmed_bound, "DEALLOCATE"))
-                && let Ok(stmt) = parse_stmt_for_exec(trimmed_bound, apply_dialect)
+                && (sql_starts_with_kw(unwrapped_bound, "PREPARE")
+                    || sql_starts_with_kw(unwrapped_bound, "DEALLOCATE"))
+                && let Ok(ref stmt) = parse_stmt_for_exec(trimmed_bound, apply_dialect)
             {
-                match stmt {
+                match unwrap_explain_stmt(stmt) {
                     crate::query::ast::Statement::PrepareStmt { name, sql_template } => {
                         pending.insert(
                             name.to_ascii_lowercase(),
-                            Some((sql_template, apply_dialect)),
+                            Some((sql_template.clone(), apply_dialect)),
                         );
                     }
                     crate::query::ast::Statement::DeallocatePrepared { name } => {
@@ -74486,8 +74526,35 @@ mod routed_replication_tests {
             );
             db.prepare_statement_as_role("p_stored_13", &stored_deep_sql, None)
                 .unwrap();
+            let sub_s_13 = format!("{}s{}", "substring(".repeat(13), ",1)".repeat(13));
+            let ch_view_13 = format!(
+                "CREATE MATERIALIZED VIEW mv_ch_l{level} AS /*__CH__*/ SELECT 'a\\' || ' || {sub_s_13} -- '\nFROM t_gate"
+            );
+            let prep_ch_view_13 = format!("PREPARE p_ch_view_l{level} AS {ch_view_13}");
+            let prep_param_deep_13 = format!(
+                "PREPARE p_param_deep_l{level} AS UPDATE t_gate SET s = {}$1{} WHERE id = 1",
+                "substring(".repeat(13),
+                ",1)".repeat(13)
+            );
+            let copy_deep_13 = format!(
+                "COPY 't_gate WHERE {sub_s_13} = ''a''' TO '/tmp/gate_out.csv'"
+            );
+            let explain_copy_deep_13 = format!("EXPLAIN ANALYZE {copy_deep_13}");
+            let ch_hex_copy_deep_13 = format!(
+                "COPY 't_gate WHERE {}s{} = 1' TO '/tmp/gate_out.csv'",
+                r"\x73ubstring(".repeat(13),
+                ",1)".repeat(13)
+            );
+            db.prepare_statement_as_role("p_stored_ch_view", &ch_view_13, None)
+                .unwrap();
             db.prepare_statement_as_role("p_chain_a", "EXECUTE p_stored_13", None)
                 .unwrap();
+            db.prepare_statement_as_role(
+                "p_chain_explain",
+                "EXPLAIN ANALYZE EXECUTE p_stored_13",
+                None,
+            )
+            .unwrap();
             db.prepare_statement_as_role("p_exec_cycle", "EXECUTE p_exec_cycle", None)
                 .unwrap();
             for hop in 0..=TrajectDb::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH {
@@ -74548,7 +74615,42 @@ mod routed_replication_tests {
                 ("MV name comment cutout (--)", mv_comment_13.as_str()),
                 ("VIEW header escape cutout", view_esc_13.as_str()),
                 ("EXECUTE stored 13-deep", "EXECUTE p_stored_13"),
+                ("EXPLAIN EXECUTE p_stored_13", "EXPLAIN EXECUTE p_stored_13"),
+                (
+                    "EXPLAIN ANALYZE EXECUTE p_stored_13",
+                    "EXPLAIN ANALYZE EXECUTE p_stored_13",
+                ),
+                (
+                    "EXPLAIN ESTIMATE EXECUTE p_stored_13",
+                    "EXPLAIN ESTIMATE EXECUTE p_stored_13",
+                ),
                 ("EXECUTE chain a -> b", "EXECUTE p_chain_a"),
+                (
+                    "chained EXPLAIN ANALYZE EXECUTE hop",
+                    "EXECUTE p_chain_explain",
+                ),
+                (
+                    "EXPLAIN ESTIMATE around chained EXPLAIN ANALYZE EXECUTE hop",
+                    "EXPLAIN ESTIMATE EXECUTE p_chain_explain",
+                ),
+                ("view with /*__CH__*/ ClickHouse body x13", ch_view_13.as_str()),
+                (
+                    "PREPARE view with /*__CH__*/ ClickHouse body x13",
+                    prep_ch_view_13.as_str(),
+                ),
+                (
+                    "EXECUTE stored view with /*__CH__*/ ClickHouse body x13",
+                    "EXECUTE p_stored_ch_view",
+                ),
+                (
+                    "PREPARE template with 13 nested calls around $1",
+                    prep_param_deep_13.as_str(),
+                ),
+                ("COPY deep table expression TO", copy_deep_13.as_str()),
+                (
+                    "EXPLAIN ANALYZE COPY deep table expression TO",
+                    explain_copy_deep_13.as_str(),
+                ),
                 ("direct unclosed 200k", unclosed_200k.as_str()),
             ] {
                 for (transport, cmd) in [
@@ -74715,6 +74817,10 @@ mod routed_replication_tests {
                     "migration sql PREPARE 13-deep + EXECUTE",
                     mk_json_post_cmd("/api/v1/admin/migrations/record", mig_prep_sql_body),
                 ),
+                (
+                    r"ClickHouse COPY with \x73 hex-escaped substring x13",
+                    mk_ch_query_cmd(&ch_hex_copy_deep_13),
+                ),
             ] {
                 let err = g.propose_cmd_local(cmd, None).expect_err(&format!(
                     "level {level} {name} must be refused"
@@ -74838,6 +74944,73 @@ mod routed_replication_tests {
                 .rows;
             assert_eq!(ins_rows[0][0], JsonValue::String(long_lit.clone()));
             assert_eq!(ins_rows[0][1], JsonValue::Int(42));
+
+            // Positive control: PREPARE with 14 `joint_position_*` columns and `$1..$14`
+            // is stored and executed cleanly at levels 1 and 2, and a PREPARE with 14 sequential
+            // `substring($i, 1)` calls is also accepted.
+            let arm_col_defs = (1..=14)
+                .map(|i| format!("joint_position_{i} Int64"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            db.query(&format!(
+                "CREATE TABLE arm (id UInt64, {arm_col_defs}) ENGINE = MergeTree() ORDER BY id"
+            ))
+            .unwrap();
+            let arm_cols = (1..=14)
+                .map(|i| format!("joint_position_{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let arm_placeholders = (1..=14)
+                .map(|i| format!("${i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let arm_vals = (1..=14)
+                .map(|i| (i * 10).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let prep_arm_sql = format!(
+                "PREPARE ins_arm_l{level} AS INSERT INTO arm (id, {arm_cols}) VALUES (1, {arm_placeholders})"
+            );
+            let (idx_prep_arm, term_prep_arm, _) = g
+                .propose_cmd_local(mk_query_cmd(&prep_arm_sql), None)
+                .unwrap_or_else(|e| panic!("level {level} PREPARE 14 joint_position_* failed: {e:?}"))
+                .expect("leader accepted");
+            let rec_prep_arm = g
+                .wait_for_commit(idx_prep_arm, term_prep_arm, 1, Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(rec_prep_arm.http_status, Some(200));
+            let exec_arm_sql = format!("EXECUTE ins_arm_l{level}({arm_vals})");
+            let (idx_exec_arm, term_exec_arm, _) = g
+                .propose_cmd_local(mk_query_cmd(&exec_arm_sql), None)
+                .unwrap_or_else(|e| panic!("level {level} EXECUTE 14 joint_position_* failed: {e:?}"))
+                .expect("leader accepted");
+            let rec_exec_arm = g
+                .wait_for_commit(idx_exec_arm, term_exec_arm, 1, Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(rec_exec_arm.http_status, Some(200));
+            let arm_rows = db
+                .query("SELECT joint_position_1, joint_position_14 FROM arm WHERE id = 1")
+                .unwrap()
+                .rows;
+            assert_eq!(arm_rows.len(), 1);
+            assert_eq!(arm_rows[0][0], JsonValue::Int(10));
+            assert_eq!(arm_rows[0][1], JsonValue::Int(140));
+
+            let prep_seq_14_sql = format!(
+                "PREPARE p_seq14_l{level} AS SELECT {}",
+                (1..=14)
+                    .map(|i| format!("substring(${i}, 1)"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let (idx_seq14, term_seq14, _) = g
+                .propose_cmd_local(mk_query_cmd(&prep_seq_14_sql), None)
+                .unwrap_or_else(|e| panic!("level {level} PREPARE 14 sequential substring($i,1) failed: {e:?}"))
+                .expect("leader accepted");
+            let rec_seq14 = g
+                .wait_for_commit(idx_seq14, term_seq14, 1, Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(rec_seq14.http_status, Some(200));
 
             let ch_long_param_sql =
                 format!("INSERT INTO t_gate VALUES (3, concat({{v:String}}, '{long_lit}'), 43)");

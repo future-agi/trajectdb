@@ -9040,12 +9040,15 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
     Ok(item)
 }
 
-/// Fast, infallible raw-text word counter for `position`, `substring`, and `substr`
+/// Fast, infallible raw-text counter for `position`, `substring`, and `substr` call sites
 /// (any ASCII letter case, strings and comments included).
 ///
-/// Every token matching one of those names in `tokenize_query_with_dialect` appears as a
-/// contiguous ASCII-letter run in `sql`, so a text with at most `N` occurrences can never
-/// contain more than `N` nested calls under any dialect, escape rule, or parser cutout.
+/// Counts only occurrences followed by `(` (allowing an optional closing backtick and any
+/// intervening whitespace or SQL comments), so column or identifier lists such as
+/// `joint_position_1, ..., joint_position_14` do not trigger lexing. Every token matching
+/// one of those names directly before `(` in `tokenize_query_with_dialect` appears in this
+/// form, so a non-`COPY` text with at most `N` occurrences can never contain more than `N`
+/// nested calls under any dialect, escape rule, or parser cutout.
 #[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub(crate) fn count_first_arg_call_words(sql: &str) -> usize {
     let bytes = sql.as_bytes();
@@ -9064,13 +9067,125 @@ pub(crate) fn count_first_arg_call_words(sql: &str) -> usize {
                 || word.eq_ignore_ascii_case(b"substring")
                 || word.eq_ignore_ascii_case(b"substr")
             {
-                count += 1;
+                let mut rest = &sql[i..];
+                if let Some(after_bt) = rest.strip_prefix('`') {
+                    rest = after_bt;
+                }
+                if skip_ws_and_comments(rest).starts_with('(') {
+                    count += 1;
+                }
             }
         } else {
             i += 1;
         }
     }
     count
+}
+
+/// Returns `true` when `sql` (possibly wrapped in `PREPARE ... AS` and/or `EXPLAIN ...`)
+/// starts with `COPY`, so `nested_first_arg_call_depth_exceeds` always inspects `COPY '<text>' TO`
+/// expansion even when escapes hide raw function-name letters in the string literal.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn sql_may_contain_copy_to(sql: &str) -> bool {
+    let mut cur = sql;
+    for _ in 0..=8 {
+        let mut s = cur;
+        while let Some(after_explain) = eat_header_kw(s, "EXPLAIN") {
+            s = eat_header_kw(after_explain, "ESTIMATE")
+                .or_else(|| eat_header_kw(after_explain, "ANALYZE"))
+                .or_else(|| eat_header_kw(after_explain, "PLAN"))
+                .or_else(|| eat_header_kw(after_explain, "PIPELINE"))
+                .or_else(|| eat_header_kw(after_explain, "SYNTAX"))
+                .or_else(|| eat_header_kw(after_explain, "AST"))
+                .unwrap_or(after_explain);
+        }
+        if eat_header_kw(s, "COPY").is_some() {
+            return true;
+        }
+        match extract_parser_inner_sql(cur) {
+            Some((inner, true)) => cur = inner,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Replace `$1..$N` prepared-statement placeholders with `0` before lexing, matching
+/// [`crate::query::executor::parse_prepared_template_probe`].
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn substitute_prepared_placeholders_zero(text: &str) -> Result<std::borrow::Cow<'_, str>> {
+    let bytes = text.as_bytes();
+    let mut max_idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(idx) = text[start..end].parse::<usize>()
+                && idx <= 1024
+            {
+                max_idx = max_idx.max(idx);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    if max_idx == 0 {
+        return Ok(std::borrow::Cow::Borrowed(text));
+    }
+    let num_params = vec!["0".to_string(); max_idx];
+    Ok(std::borrow::Cow::Owned(
+        crate::security::bind_prepared_params(text, &num_params)?,
+    ))
+}
+
+/// Extract the table/query string from a tokenized `[EXPLAIN ...] COPY <table> TO ...` statement,
+/// matching [`Parser::parse_statement_inner`] and `Statement::CopyTo` (`SELECT * FROM {table}`).
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn extract_copy_to_table_from_tokens(tokens: &[Token]) -> Option<String> {
+    let mut idx = 0usize;
+    while matches!(tokens.get(idx), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("EXPLAIN")) {
+        idx += 1;
+        if let Some(Token::Ident(sub)) = tokens.get(idx)
+            && (sub.eq_ignore_ascii_case("ESTIMATE")
+                || sub.eq_ignore_ascii_case("ANALYZE")
+                || sub.eq_ignore_ascii_case("PLAN")
+                || sub.eq_ignore_ascii_case("PIPELINE")
+                || sub.eq_ignore_ascii_case("SYNTAX")
+                || sub.eq_ignore_ascii_case("AST"))
+        {
+            idx += 1;
+        }
+    }
+    if !matches!(tokens.get(idx), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("COPY")) {
+        return None;
+    }
+    idx += 1;
+    let first = match tokens.get(idx)? {
+        Token::Ident(s) | Token::QuotedIdent(s) | Token::StringLit(s) => s.as_str(),
+        _ => return None,
+    };
+    idx += 1;
+    let table = if matches!(tokens.get(idx), Some(Token::Dot)) {
+        idx += 1;
+        let second = match tokens.get(idx)? {
+            Token::Ident(s) | Token::QuotedIdent(s) | Token::StringLit(s) => s.as_str(),
+            _ => return None,
+        };
+        idx += 1;
+        format!("{first}.{second}")
+    } else {
+        first.to_string()
+    };
+    if matches!(tokens.get(idx), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("TO")) {
+        Some(table)
+    } else {
+        None
+    }
 }
 
 /// Extract inner SQL text cut out by `parse_query_inner` before tokenization (`PREPARE`
@@ -9215,36 +9330,76 @@ fn nested_first_arg_call_depth_in_tokens(tokens: &[Token]) -> usize {
     max_depth
 }
 
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+fn nested_first_arg_call_depth_exact_one(
+    text: &str,
+    request_dialect: SqlDialect,
+    allow_copy: bool,
+) -> Result<usize> {
+    const READINGS: [(SqlDialect, bool); 3] = [
+        (SqlDialect::Standard, false),
+        (SqlDialect::ClickHouse, false),
+        (SqlDialect::ClickHouse, true),
+    ];
+    let mut max_depth = 0usize;
+    for (d, legacy_ch) in READINGS {
+        let required = d == request_dialect;
+        let tokens = match tokenize_query_with_dialect_and_legacy_ch(text, d, legacy_ch) {
+            Ok(tokens) => tokens,
+            Err(err) if required => return Err(err),
+            Err(_) => continue,
+        };
+        let depth = nested_first_arg_call_depth_in_tokens(&tokens);
+        if depth > max_depth {
+            max_depth = depth;
+        }
+        if allow_copy && let Some(copy_table) = extract_copy_to_table_from_tokens(&tokens) {
+            let expanded = format!("SELECT * FROM {copy_table}");
+            match nested_first_arg_call_depth_exact_one(&expanded, SqlDialect::Standard, false) {
+                Ok(copy_depth) => {
+                    if copy_depth > max_depth {
+                        max_depth = copy_depth;
+                    }
+                }
+                Err(err) if required => return Err(err),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(max_depth)
+}
+
 /// Exact single-pass token-level counter of nested `POSITION` / `SUBSTRING` / `SUBSTR` calls.
 ///
 /// Walks the tokenized SQL once with an explicit bracket stack and counts every
 /// `POSITION` / `SUBSTRING` / `SUBSTR` identifier (unquoted or quoted, case-insensitive,
 /// bare or prefixed with `pg_catalog.`) standing directly before `(`, with no exception
-/// for `IN` or `FROM`. Checks both the whole text and any inner SQL extracted before
-/// tokenization (`PREPARE` `sql_template`, `CREATE VIEW` / `CREATE MATERIALIZED VIEW`
-/// `query_sql`), and for `SqlDialect::ClickHouse` evaluates under both current and legacy
-/// escape rules, returning the maximum depth observed. Fails closed (`Err`) if any of those
-/// tokenizations fails.
+/// for `IN` or `FROM`. Checks the whole text, any inner SQL extracted before tokenization
+/// (`PREPARE` `sql_template`, `CREATE VIEW` / `CREATE MATERIALIZED VIEW` `query_sql`), and
+/// any `COPY '<text>' TO` table expression (expanded into `SELECT * FROM ...`), substituting
+/// `$n` prepared placeholders with `0` for `PREPARE` texts. Evaluates every text under all
+/// three readings (`SqlDialect::Standard`, `SqlDialect::ClickHouse` current escapes, and
+/// `SqlDialect::ClickHouse` legacy escapes), returning the maximum depth observed. Tokenization
+/// errors in readings other than `dialect` are skipped; errors in `dialect` fail closed (`Err`).
 #[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub(crate) fn nested_first_arg_call_depth(sql: &str, dialect: SqlDialect) -> Result<usize> {
-    let exact_one = |text: &str| -> Result<usize> {
-        if dialect == SqlDialect::ClickHouse {
-            let cur_tokens = tokenize_query_with_dialect_and_legacy_ch(text, dialect, false)?;
-            let cur_depth = nested_first_arg_call_depth_in_tokens(&cur_tokens);
-            let leg_tokens = tokenize_query_with_dialect_and_legacy_ch(text, dialect, true)?;
-            let leg_depth = nested_first_arg_call_depth_in_tokens(&leg_tokens);
-            Ok(cur_depth.max(leg_depth))
-        } else {
-            let tokens = tokenize_query_with_dialect_and_legacy_ch(text, dialect, false)?;
-            Ok(nested_first_arg_call_depth_in_tokens(&tokens))
-        }
+    let first_inner = extract_parser_inner_sql(sql);
+    let in_prepare = matches!(first_inner, Some((_, true)));
+    let prepared_whole = if in_prepare {
+        substitute_prepared_placeholders_zero(sql)?
+    } else {
+        std::borrow::Cow::Borrowed(sql)
     };
-
-    let mut max_depth = exact_one(sql)?;
-    let mut cur = sql;
+    let mut max_depth = nested_first_arg_call_depth_exact_one(&prepared_whole, dialect, true)?;
     let mut remaining_layers = 8usize;
-    while let Some((inner, recurse)) = extract_parser_inner_sql(cur) {
-        let inner_depth = exact_one(inner)?;
+    let mut next_inner = first_inner;
+    while let Some((inner, recurse)) = next_inner {
+        let prepared_inner = if in_prepare {
+            substitute_prepared_placeholders_zero(inner)?
+        } else {
+            std::borrow::Cow::Borrowed(inner)
+        };
+        let inner_depth = nested_first_arg_call_depth_exact_one(&prepared_inner, dialect, true)?;
         if inner_depth > max_depth {
             max_depth = inner_depth;
         }
@@ -9257,7 +9412,7 @@ pub(crate) fn nested_first_arg_call_depth(sql: &str, dialect: SqlDialect) -> Res
             ));
         }
         remaining_layers -= 1;
-        cur = inner;
+        next_inner = extract_parser_inner_sql(inner);
     }
 
     Ok(max_depth)
@@ -9265,17 +9420,18 @@ pub(crate) fn nested_first_arg_call_depth(sql: &str, dialect: SqlDialect) -> Res
 
 /// Fast-path + fail-closed gate check for nested `POSITION` / `SUBSTRING` / `SUBSTR` calls.
 ///
-/// First counts raw word occurrences of `position`, `substring`, and `substr` (any case,
-/// strings and comments included). With `<= limit` occurrences, returns `Ok(false)` without
-/// lexing. With `> limit` occurrences, runs [`nested_first_arg_call_depth`] and returns
-/// `Ok(depth > limit)`, propagating any tokenization error so callers fail closed.
+/// First counts raw call-site occurrences of `position`, `substring`, and `substr` followed
+/// by `(` (any case, strings and comments included). For non-`COPY` statements with `<= limit`
+/// occurrences, returns `Ok(false)` without lexing. Otherwise runs [`nested_first_arg_call_depth`]
+/// and returns `Ok(depth > limit)`, propagating any tokenization error in `dialect` so callers
+/// fail closed.
 #[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub(crate) fn nested_first_arg_call_depth_exceeds(
     sql: &str,
     dialect: SqlDialect,
     limit: usize,
 ) -> Result<bool> {
-    if count_first_arg_call_words(sql) <= limit {
+    if !sql_may_contain_copy_to(sql) && count_first_arg_call_words(sql) <= limit {
         return Ok(false);
     }
     Ok(nested_first_arg_call_depth(sql, dialect)? > limit)
@@ -10647,20 +10803,150 @@ mod first_arg_linear_and_needle_depth_tests {
         )
         .unwrap());
 
-        // Positive control: many occurrences inside a string literal do not exceed depth 12.
+        // Positive control: many occurrences inside a string literal (with and without `(`)
+        // do not exceed depth 12.
         let long_str = "position substring substr ".repeat(20);
-        assert!(!nested_first_arg_call_depth_exceeds(
-            &format!("INSERT INTO t VALUES (1, '{long_str}')"),
-            SqlDialect::Standard,
-            12,
-        )
-        .unwrap());
-        assert!(!nested_first_arg_call_depth_exceeds(
-            &format!("INSERT INTO t VALUES (1, '{long_str}')"),
-            SqlDialect::ClickHouse,
-            12,
-        )
-        .unwrap());
+        let long_call_str = "position( substring( substr( ".repeat(20);
+        for lit in [&long_str, &long_call_str] {
+            assert!(!nested_first_arg_call_depth_exceeds(
+                &format!("INSERT INTO t VALUES (1, '{lit}')"),
+                SqlDialect::Standard,
+                12,
+            )
+            .unwrap());
+            assert!(!nested_first_arg_call_depth_exceeds(
+                &format!("INSERT INTO t VALUES (1, '{lit}')"),
+                SqlDialect::ClickHouse,
+                12,
+            )
+            .unwrap());
+        }
+
+        // All 3 readings are counted: a Standard-dialect CREATE MATERIALIZED VIEW whose
+        // `/*__CH__*/` body is flat under Standard SQL and 13-deep under ClickHouse still reports 13.
+        let sub_s_13 = format!("{}s{}", "substring(".repeat(13), ",1)".repeat(13));
+        let ch_view_sql = format!(
+            "CREATE MATERIALIZED VIEW mv_ch AS /*__CH__*/ SELECT 'a\\' || ' || {sub_s_13} -- '\nFROM t"
+        );
+        assert_eq!(
+            nested_first_arg_call_depth(&ch_view_sql, SqlDialect::Standard).unwrap(),
+            13
+        );
+        assert!(
+            nested_first_arg_call_depth_exceeds(&ch_view_sql, SqlDialect::Standard, 12).unwrap()
+        );
+
+        // Non-request-dialect tokenization errors are skipped (Standard `\xZZ` and ClickHouse `\'`).
+        let seq_14 = vec!["substring('a', 1)"; 14].join(", ");
+        assert_eq!(
+            nested_first_arg_call_depth(
+                &format!(r"SELECT '\xZZ', {seq_14}"),
+                SqlDialect::Standard,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            nested_first_arg_call_depth(
+                &format!(r"SELECT 'it\'s', {seq_14}"),
+                SqlDialect::ClickHouse,
+            )
+            .unwrap(),
+            1
+        );
+
+        // Word-followed-by-`(` and `$n -> 0` replacement in PREPARE:
+        // 14 `joint_position_*` columns with `$1..$14` stay at 0; 14 sequential `substring($i, 1)`
+        // stay at 1; 13 nested calls around `$1` report 13.
+        let arm_cols = (1..=14)
+            .map(|i| format!("joint_position_{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let arm_vals = (1..=14)
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let arm_prepare = format!("PREPARE ins AS INSERT INTO arm ({arm_cols}) VALUES ({arm_vals})");
+        assert_eq!(count_first_arg_call_words(&arm_prepare), 0);
+        assert_eq!(
+            nested_first_arg_call_depth(&arm_prepare, SqlDialect::Standard).unwrap(),
+            0
+        );
+        assert!(
+            !nested_first_arg_call_depth_exceeds(&arm_prepare, SqlDialect::Standard, 12).unwrap()
+        );
+
+        let prep_seq_14 = format!(
+            "PREPARE p_seq AS SELECT {}",
+            (1..=14)
+                .map(|i| format!("substring(${i}, 1)"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert_eq!(count_first_arg_call_words(&prep_seq_14), 14);
+        assert_eq!(
+            nested_first_arg_call_depth(&prep_seq_14, SqlDialect::Standard).unwrap(),
+            1
+        );
+        assert!(
+            !nested_first_arg_call_depth_exceeds(&prep_seq_14, SqlDialect::Standard, 12).unwrap()
+        );
+
+        let prep_deep_param = format!(
+            "PREPARE p_deep AS SELECT {}$1{}",
+            "substring(".repeat(13),
+            ",1)".repeat(13)
+        );
+        assert_eq!(
+            nested_first_arg_call_depth(&prep_deep_param, SqlDialect::Standard).unwrap(),
+            13
+        );
+        assert!(
+            nested_first_arg_call_depth_exceeds(&prep_deep_param, SqlDialect::Standard, 12)
+                .unwrap()
+        );
+
+        // Spaces/comments/backtick between function name and `(` are still counted.
+        let spaced_13 = format!(
+            "SELECT {}'a'{}",
+            "`substring` /* c */ (".repeat(13),
+            ",1)".repeat(13)
+        );
+        assert_eq!(count_first_arg_call_words(&spaced_13), 13);
+        assert_eq!(
+            nested_first_arg_call_depth(&spaced_13, SqlDialect::Standard).unwrap(),
+            13
+        );
+
+        // `COPY '<text>' TO` expands its table string into `SELECT * FROM ...` and counts it.
+        let copy_deep = format!("COPY 't WHERE {sub_s_13} = 1' TO '/tmp/out.csv'");
+        assert_eq!(
+            nested_first_arg_call_depth(&copy_deep, SqlDialect::Standard).unwrap(),
+            13
+        );
+        assert!(nested_first_arg_call_depth_exceeds(&copy_deep, SqlDialect::Standard, 12).unwrap());
+        let explain_copy_deep = format!("EXPLAIN ANALYZE {copy_deep}");
+        assert!(
+            nested_first_arg_call_depth_exceeds(&explain_copy_deep, SqlDialect::Standard, 12)
+                .unwrap()
+        );
+        let ch_hex_copy_deep = format!(
+            "COPY 't WHERE {}s{} = 1' TO '/tmp/out.csv'",
+            r"\x73ubstring(".repeat(13),
+            ",1)".repeat(13)
+        );
+        assert!(
+            nested_first_arg_call_depth_exceeds(&ch_hex_copy_deep, SqlDialect::ClickHouse, 12)
+                .unwrap()
+        );
+        assert!(
+            !nested_first_arg_call_depth_exceeds(
+                "COPY 't' TO '/tmp/out.csv'",
+                SqlDialect::Standard,
+                12
+            )
+            .unwrap()
+        );
     }
 
     #[test]
