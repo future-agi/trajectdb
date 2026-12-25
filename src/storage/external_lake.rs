@@ -3324,7 +3324,6 @@ impl BatchColLookup {
 /// Fast zero-allocation batch-level predicate evaluation directly over Arrow arrays using exact
 /// SQL 3-valued Kleene logic (`Some(true)` / `Some(false)` / `None` = UNKNOWN), keeping ONLY rows
 /// where the top-level predicate evaluates to `Some(true)` (RT4-P0-9, RT4-P1-8, RT4-P1-9).
-#[allow(clippy::too_many_arguments)]
 fn eval_predicate_on_record_batch(
     pred: &ExternalPredicate,
     batch: &RecordBatch,
@@ -3346,7 +3345,6 @@ fn eval_predicate_on_record_batch(
     Ok(mask_3vl.into_iter().map(|opt| opt == Some(true)).collect())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_predicate_on_record_batch_3vl(
     pred: &ExternalPredicate,
     batch: &RecordBatch,

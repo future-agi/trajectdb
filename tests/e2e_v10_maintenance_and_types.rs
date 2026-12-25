@@ -258,7 +258,7 @@ fn test_all_clickhouse_data_types_parse_roundtrip_coerce_and_disk_persistence() 
             JsonValue::Float(2.25)
         ])
     );
-    // TRA-308: JSON text for Array, Tuple and Map columns decodes like the parsed value.
+    // JSON text for Array, Tuple and Map columns decodes like the parsed value.
     for (ty, text) in [
         (CustomColType::Array(Box::new(CustomColType::Int32)), "[1,2]"),
         (
@@ -286,7 +286,7 @@ fn test_all_clickhouse_data_types_parse_roundtrip_coerce_and_disk_persistence() 
             "{text} is decodable JSON text"
         );
         // Text that `coerce_value` would keep as a plain string is reported, so inserts and
-        // updates can reject it (TRA-308).
+        // updates can reject it.
         for bad in ["abc", "[1,2", "['a','b']", "", "(7, 'x')"] {
             assert!(
                 ty.undecodable_container_text(&JsonValue::String(bad.into()))

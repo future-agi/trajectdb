@@ -486,7 +486,7 @@ impl RoleDef {
     /// Returns `true` iff this role is authorized to access `table` (case-insensitive).
     /// Only superusers bypass table allow-lists (`can_admin` non-superusers remain bound by
     /// `allowed_tables`). For non-superusers, an empty `allowed_tables` set grants NO tables
-    /// (fail-closed); only `"*"` or an explicit table match grants access (`TRA-46`).
+    /// (fail-closed); only `"*"` or an explicit table match grants access.
     pub fn allows_table(&self, table: &str) -> bool {
         if self.is_superuser {
             return true;
@@ -521,7 +521,7 @@ impl RoleDef {
     }
 
     /// Constant-time verification of a supplied plaintext API key against the stored BLAKE3 hash.
-    /// Always hashes `candidate` with domain-separated BLAKE3-256 (ZERO PBKDF2 on request path!)
+    /// Always hashes `candidate` with domain-separated BLAKE3-256 (zero PBKDF2 on request path!)
     /// so presenting the stored `b3$...` hash NEVER authenticates!
     pub fn matches_api_key(&self, candidate: &str) -> bool {
         let Some(expected) = self.api_key_b3_bytes() else {
@@ -619,7 +619,7 @@ impl RoleDef {
             .unwrap_or(false);
         let can_write = v.get("can_write").and_then(|x| x.as_bool()).unwrap_or(false);
         let can_admin = v.get("can_admin").and_then(|x| x.as_bool()).unwrap_or(false);
-        // Pre-v2 persisted storage migration (`TRA-46`): prior versions persisted an empty
+        // Pre-v2 persisted storage migration: prior versions persisted an empty
         // `allowed_tables` set to represent "all tables". Migrate legacy persisted storage records
         // (lacking `"table_acl_v": 2` and not public `to_json()` views) to explicit `"*"` with a
         // deduplicated (once per role per process) security warning so existing deployments do not
@@ -1890,7 +1890,7 @@ mod tests {
         assert!(sqli.starts_with("SELECT '日本語 $1'"));
         assert!(sqli.contains(r"'x\'' OR 1=1 --'"));
         assert!(sqli.ends_with("tag = 'NaN'"));
-        // Verify the lexer actually parses the bound SQL as ONE harmless string literal (ZERO SQL injection!)
+        // Verify the lexer actually parses the bound SQL as ONE harmless string literal (zero SQL injection!)
         let toks = crate::query::lexer::tokenize_query(&sqli).unwrap();
         assert!(
             toks.iter()
@@ -1937,7 +1937,7 @@ mod tests {
         assert_eq!(bound, "SELECT x$1, 7");
     }
 
-    /// TRA-399: `PREPARE ... end_ns-$1 ... AND user_id = $2` executed with a negative number must
+    /// `PREPARE... end_ns-$1... AND user_id = $2` executed with a negative number must
     /// not turn `-$1` into a `--` comment that hides the tenant filter after it.
     #[test]
     fn prepared_bind_keeps_minus_and_negative_param_apart() {

@@ -233,7 +233,7 @@ ALTER TABLE app_events MODIFY SETTING allow_extra_columns = 0;
 | `INDEX` | Supported `text` or `inverted` definitions on unencrypted string columns can materialize local index sidecars. Other declarations, such as `bloom_filter` here, do not guarantee a physical lookup. |
 | `PROJECTION` | Catalog metadata. Materializing it can flush data, without producing a projected copy or enabling query rewrites. |
 
-The relevant source is `parse_time_partition_spec`, `parse_and_validate_custom_table_ttl`, `materialize_index` and `materialize_projection` in `src/storage/custom_tables.rs`. The TTL cases are exercised by [the TTL integration suite](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra09_custom_table_ttl.rs).
+The relevant source is `parse_time_partition_spec`, `parse_and_validate_custom_table_ttl`, `materialize_index` and `materialize_projection` in `src/storage/custom_tables.rs`. The TTL cases are exercised by [the TTL integration suite](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_custom_table_ttl.rs).
 
 Declare inline inside `CREATE TABLE` or manage online via `ALTER TABLE`:
 

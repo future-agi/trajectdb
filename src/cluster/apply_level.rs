@@ -707,7 +707,7 @@ pub const LEVEL_DICTIONARY_LOOKUP_ERRORS: u32 = 2;
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
 /// or inverse fails with a deterministic error (an HTTP 5xx reply tagged `deterministic_client`)
 /// and advances on every replica, as for any other recorded client error. The client gets the
-/// statement's error and later writes keep applying (`TRA-15`). It is the lowest level, so every
+/// statement's error and later writes keep applying. It is the lowest level, so every
 /// entry this release applies, an unstamped one included, records such a failure: recording no
 /// longer waits for a higher apply level. A node-local fault (I/O, storage, corruption, a lock,
 /// any error class other than `deterministic_client`, or a locked key ring or read-only replica
@@ -2245,7 +2245,7 @@ mod tests {
     }
 
     /// Every level this build applies records migration statement errors
-    /// ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`): recording no longer waits for a higher
+    /// ([`LEVEL_MIGRATION_STATEMENT_ERRORS`]): recording no longer waits for a higher
     /// apply level, so an unstamped entry, a level-1 entry and an entry of the next release all
     /// record a deterministic migration failure instead of halting. Raising the constant would
     /// bring back the permanent apply halt this ticket removed.

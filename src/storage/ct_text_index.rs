@@ -1,7 +1,7 @@
 //! Custom-Table Text Inverted Index (`.ctidx` / `CTIX1`) & S3 Range-GET Search Engine.
 //!
 //! Engineered for sub-second S3-primary search across billion-row log corpora with zero full scans:
-//! - **Exact `splitByNonAlpha(lower(col))` tokenization** matching ClickHouse & SearchBench 100%.
+//! - **Exact `splitByNonAlpha(lower(col))` tokenization** matching ClickHouse & full-text 100%.
 //! - **Two-Tier Dictionary**:
 //!   - **Section 1 (Tier-0 Hot Dict, Zstd)**: All pure-alpha `[a-z]+` terms AND all terms with
 //!     `df >= 16`, cached on open (`< 200 KiB`/seg) so single-term `COUNT` hits **0 posting GETs**.
@@ -1174,7 +1174,7 @@ fn count_proximity_pair(pos0: &[u32], pos1: &[u32], slop: u32) -> u32 {
 }
 
 /// Fast exact 2-term proximity existence check (`slop > 0`) for zero-allocation `count_only`
-/// evaluation (`Q13`): short-circuits immediately on the first matching position pair!
+/// evaluation: short-circuits immediately on the first matching position pair!
 #[inline]
 fn has_proximity_pair(pos0: &[u32], pos1: &[u32], slop: u32) -> bool {
     if pos0.is_empty() || pos1.is_empty() {
@@ -2654,7 +2654,7 @@ impl Sec4SuperblockCache {
     /// terms in ONE `read_ranges_coalesced` call).
     ///
     /// - First 2 fetches (`sb_fetches < 2`, unless `force_bulk`) fetch ONLY the single requested
-    ///   superblock (zero waste for early-pruned queries like Q33 / `LIMIT 100`).
+    ///   superblock (zero waste for early-pruned queries like / `LIMIT 100`).
     /// - From the 3rd miss onward (or when `force_bulk` is true):
     ///   - If the entire term payload fits in `<= 4 MiB` (or `<= 8 MiB` under random-order BMW /
     ///     `force_bulk`), fetches ALL superblocks `[0..len)` in 1 GET -> 0 future GETs ever!
@@ -2801,7 +2801,7 @@ impl Sec4SuperblockCache {
 
     /// Ensure `cached_sb_buf` holds decompressed bytes for `sb_idx` from `source`.
     /// Retains all fetched adaptive 4 MiB / 8 MiB windows so random-order single-term BMW
-    /// (e.g. `Q52 error AND NOT cache`) never evicts or re-downloads any superblock!
+    /// ( error AND NOT cache`) never evicts or re-downloads any superblock!
     fn ensure_remote_superblock(
         &mut self,
         sb_idx: usize,
@@ -3088,7 +3088,7 @@ struct Sec6RawWindow {
 /// Query-local Section 6 `doc_len` cache with adaptive bulk prefetching.
 ///
 /// - First 3 misses (`miss_fetches < 3` and `< 8` missing tiles, unless `force_bulk`) fetch ONLY
-///   the exact requested tiles (preserving 10x byte savings on selective BM25 like Q46/Q50).
+///   the exact requested tiles (preserving 10x byte savings on selective BM25 like).
 /// - From the 3rd miss onward (or when `missing.len() >= 8` or `force_bulk` is true), fetches all
 ///   remaining Section 6 tiles (`<= 4 MiB`, ~1.5 MiB for a 15.6M-row segment!) in ONE single
 ///   Range-GET (combining directory + payload in 1 GET if the directory was cold!) and lazily
@@ -4613,7 +4613,7 @@ fn decode_section5_position_block_flat(
         Cow::Borrowed(slice)
     };
 
-    // Ultra-fast path for all-`tf == 1` blocks (90%+ of log blocks!): unpack positions DIRECTLY
+    // Fast path for all-`tf == 1` blocks (90%+ of log blocks!): unpack positions DIRECTLY
     // into `out.positions` with zero scratch copy, zero delta loop, and zero `pos_offsets` build!
     if total_pos == docs_and_tfs.len() && docs_and_tfs.iter().all(|&(_, tf)| tf == 1) {
         bitunpack_u32_lsb(&packed, total_pos, pos_bw, &mut out.positions)?;
@@ -8091,8 +8091,9 @@ where
             }
             let tier1_term_id = (block_idx * TIER1_BLOCK_TERMS + in_blk) as u32;
             if tlen >= 3 {
-                #[allow(clippy::absurd_extreme_comparisons)]
-                let index_in_sec3 = !is_pure_hex_bytes(tb) || tlen <= TRIGRAM_HEX_MAX_LEN;
+                let hex_within_limit =
+                    matches!(TRIGRAM_HEX_MAX_LEN, limit if limit > 0 && tlen <= limit);
+                let index_in_sec3 = !is_pure_hex_bytes(tb) || hex_within_limit;
                 if index_in_sec3 {
                     term_tris_dedup.clear();
                     for w in tb.windows(3) {
@@ -8792,6 +8793,15 @@ impl std::fmt::Debug for CtTextIndexReader {
             .finish()
     }
 }
+
+pub type FacetCountBucket = (Option<String>, u64);
+pub type TwoFacetCountBucket = (Option<String>, Option<String>, u64);
+type FacetSketchPlan<'a> = (
+    FxHashMap<(u32, usize), Arc<DecodedFacetSketchSb>>,
+    Vec<(&'a FacetSketchColumn, usize, FacetSketchSbEntry)>,
+    Vec<ByteRange>,
+);
+type WeightedTermEntry = (DictTermEntry, f64, Option<u32>);
 
 impl CtTextIndexReader {
     /// Update the local file path metadata after an O(1) parent table directory rename
@@ -9823,12 +9833,11 @@ impl CtTextIndexReader {
     /// Tier-0 entry (single term, mined 2-term phrase bigram, or wildcard/regex/fuzzy expanding
     /// to `0` or `1` Tier-0 term). Returns `Ok(None)` for multi-term `And`/`Or`/cold Tier-1 terms
     /// so callers fall back seamlessly to columnar `.ctseg` aggregation!
-    #[allow(clippy::type_complexity)]
     pub fn facet_counts_for_query(
         &self,
         col_id: u32,
         q: &CtTextQuery,
-    ) -> Result<Option<Vec<(Option<String>, u64)>>> {
+    ) -> Result<Option<Vec<FacetCountBucket>>> {
         let Some(col) = self.facet_histograms.iter().find(|c| c.col_id == col_id) else {
             return Ok(None);
         };
@@ -9858,12 +9867,11 @@ impl CtTextIndexReader {
             .collect()
     }
 
-    #[allow(clippy::type_complexity)]
     fn facet_counts_for_query_col(
         &self,
         col: &FacetColumnHistograms,
         q: &CtTextQuery,
-    ) -> Result<Option<Vec<(Option<String>, u64)>>> {
+    ) -> Result<Option<Vec<FacetCountBucket>>> {
         match q {
             CtTextQuery::Term(t) => {
                 let lower = normalize_query_lower(t);
@@ -9944,12 +9952,11 @@ impl CtTextIndexReader {
         }
     }
 
-    #[allow(clippy::type_complexity)]
     fn facet_counts_for_expanded(
         &self,
         col: &FacetColumnHistograms,
         expanded: &[DictTermEntry],
-    ) -> Result<Option<Vec<(Option<String>, u64)>>> {
+    ) -> Result<Option<Vec<FacetCountBucket>>> {
         if expanded.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -11630,7 +11637,7 @@ impl CtTextIndexReader {
 
     /// Zero-allocation document count for `Phrase` (`slop == 0`) or `Proximity` (`slop > 0`)
     /// over half-open `[lo, hi)`: avoids allocating `Vec<(u32, u32)>` / `Vec<u32>` on high-hit
-    /// sloppy proximity queries (`Q13`, 50M+ hits!).
+    /// sloppy proximity queries (50M+ hits!).
     fn eval_phrase_or_proximity_count(
         &self,
         terms_raw: &[String],
@@ -12807,7 +12814,7 @@ impl CtTextIndexReader {
     ///
     /// Intersects the deduplicated bigram Section-4 `(doc_id, stored_tf)` lists in ONE coalesced
     /// Wave-1 fetch and partitions surviving docs into:
-    /// - `certain_docs` (ALL bigrams have `stored_tf == 1`): **100% mathematically proven**
+    /// - `certain_docs` (ALL bigrams have `stored_tf == 1`): **sound**
     ///   exact contiguous match with `pf == 1` -> **0 Section-5 position GETs!**
     /// - `ambiguous_docs` (AT LEAST ONE bigram has `stored_tf >= 2`): verified with exact Section-5
     ///   positions via `eval_phrase_or_proximity_sec5(..., candidate_allow = Some(&ambiguous_docs))`!
@@ -13435,7 +13442,7 @@ impl CtTextIndexReader {
         }
 
         if ambiguous_docs.is_empty() {
-            // 100% mathematically proven by Unique-Interior-TF Zero-Position Theorem -> 0 Sec-5 GETs!
+            // sound by Unique-Interior-TF Zero-Position Theorem -> 0 Sec-5 GETs!
             return Ok(certain_docs.into_iter().map(|d| (d, 1)).collect());
         }
 
@@ -13522,7 +13529,7 @@ impl CtTextIndexReader {
         let (sec5_off, _) = self.header.section_range(4);
         let n_uniq = entries.len();
 
-        // ── Breakthrough #4: 1-Wave Coalesced High-DF 2-Term Proximity (`Q13`) ──
+        // ── 1-Wave Coalesced High-DF 2-Term Proximity ──
         // When `slop > 0 && terms.len() == 2` over the full segment with BOTH terms >= 2% DF and
         // Section-5 payloads within cap, coalesce BOTH Section-4 postings AND Section-5 positions
         // into ONE SINGLE `read_ranges_coalesced` Wave-1 call (eliminating 2 sequential RTT waves!).
@@ -14035,7 +14042,7 @@ impl CtTextIndexReader {
         };
 
         if let Some(lim) = limit {
-            // Streaming limited path (`Q79` matchPhrase + `LIMIT 100`): intersect terms lazily
+            // Streaming limited path ( matchPhrase + `LIMIT 100`): intersect terms lazily
             // block-by-block in small batches and stop after `lim` phrase hits (1-2 blocks!).
             let mut order: Vec<usize> = (0..n_uniq).collect();
             order.sort_unstable_by_key(|&i| entries[i].df);
@@ -14345,7 +14352,7 @@ impl CtTextIndexReader {
         Ok(self.match_doc_ids(q, row_range)?.len() as u64)
     }
 
-    /// V3 Breakthrough #3: Count documents matching `q` restricted to the union of half-open
+    /// Count documents matching `q` restricted to the union of half-open
     /// `row_ranges = &[(lo, hi)]` (e.g. from `facet_value_row_ranges`!).
     ///
     /// Uses 0-GET `df` fast path on full segment, chunked Zstd Doc-Bitset L1 popcount when any
@@ -14376,7 +14383,7 @@ impl CtTextIndexReader {
         Ok(self.match_doc_ids_in_ranges(q, &norm)?.len() as u64)
     }
 
-    /// V3 Breakthrough #3: Return strictly ascending, unique physical `row_idx: u32` IDs matching
+    /// Return strictly ascending, unique physical `row_idx: u32` IDs matching
     /// `q` restricted to the union of half-open `row_ranges = &[(lo, hi)]`.
     pub fn match_doc_ids_in_ranges(
         &self,
@@ -14426,17 +14433,16 @@ impl CtTextIndexReader {
         Ok(out)
     }
 
-    /// V3 Breakthrough #2: Compute exact `GROUP BY facet_col(col_id)` counts for ANY `CtTextQuery`
+    /// Compute exact `GROUP BY facet_col(col_id)` counts for ANY `CtTextQuery`
     /// and optional `row_ranges`, folding 128-doc bitmasks directly against either Mode-A
     /// Contiguous Run Tables (in RAM) or lazily fetched Mode-B 4-mode Bitplane Facet Sketches in
     /// **ONE SINGLE `read_ranges_coalesced` WAVE** alongside query bitsets/postings!
-    #[allow(clippy::type_complexity)]
     pub fn group_by_facet_blocks(
         &self,
         col_id: u32,
         q: &CtTextQuery,
         row_ranges: Option<&[(u32, u32)]>,
-    ) -> Result<Option<Vec<(Option<String>, u64)>>> {
+    ) -> Result<Option<Vec<FacetCountBucket>>> {
         let Some(col) = self.facet_sketches.iter().find(|c| c.col_id == col_id) else {
             if row_ranges.is_none() {
                 return self.facet_counts_for_query(col_id, q);
@@ -14563,17 +14569,16 @@ impl CtTextIndexReader {
         Ok(Some(out))
     }
 
-    /// V3 Breakthrough #2: Compute exact 2-column `GROUP BY (col_0, col_1)` counts for ANY
+    /// Compute exact 2-column `GROUP BY (col_0, col_1)` counts for ANY
     /// `CtTextQuery` and optional `row_ranges`, intersecting 128-doc bitplanes / Run Tables
     /// directly in **ONE SINGLE `read_ranges_coalesced` WAVE**!
-    #[allow(clippy::type_complexity)]
     pub fn group_by_two_facet_blocks(
         &self,
         col_id_0: u32,
         col_id_1: u32,
         q: &CtTextQuery,
         row_ranges: Option<&[(u32, u32)]>,
-    ) -> Result<Option<Vec<(Option<String>, Option<String>, u64)>>> {
+    ) -> Result<Option<Vec<TwoFacetCountBucket>>> {
         let Some(col0) = self.facet_sketches.iter().find(|c| c.col_id == col_id_0) else {
             return Ok(None);
         };
@@ -14731,16 +14736,11 @@ impl CtTextIndexReader {
 
     // ── V3 Facet Sketch Superblock Planning & Caching Helpers ──
 
-    #[allow(clippy::type_complexity)]
     fn plan_facet_sketch_sbs<'a>(
         &'a self,
         cols: &[&'a FacetSketchColumn],
         norm_ranges: &[(u32, u32)],
-    ) -> Result<(
-        FxHashMap<(u32, usize), Arc<DecodedFacetSketchSb>>,
-        Vec<(&'a FacetSketchColumn, usize, FacetSketchSbEntry)>,
-        Vec<ByteRange>,
-    )> {
+    ) -> Result<FacetSketchPlan<'a>> {
         let mut sb_map: FxHashMap<(u32, usize), Arc<DecodedFacetSketchSb>> = FxHashMap::default();
         let mut missing: Vec<(&'a FacetSketchColumn, usize, FacetSketchSbEntry)> = Vec::new();
         let mut ranges: Vec<ByteRange> = Vec::new();
@@ -15732,7 +15732,7 @@ impl CtTextIndexReader {
 
     /// Return up to `limit` strictly ascending, unique physical `row_idx: u32` IDs matching `q`
     /// within optional half-open `row_range = Some((lo, hi))`, stopping early after decoding ONLY
-    /// the blocks needed to satisfy `limit` (e.g., Block 0 for `Q76-Q83` `LIMIT 100`!).
+    /// the blocks needed to satisfy `limit` (e.g., Block 0 for `LIMIT 100`!).
     pub fn match_doc_ids_limited(
         &self,
         q: &CtTextQuery,
@@ -16107,7 +16107,7 @@ impl CtTextIndexReader {
                     return Ok(out);
                 }
 
-                // Unlimited `And` (Q15: `Phrase AND Term`!): partition into cheap non-position
+                // Unlimited `And` ( `Phrase AND Term`!): partition into cheap non-position
                 // clauses vs position clauses; evaluate cheap clauses FIRST to get `narrow_docs`
                 // and pass `candidate_allow = Some(&narrow_docs)` straight into Wave 1 of every
                 // `Phrase`/`Proximity` BEFORE Wave 2 fetches ANY Section-5 position superblocks!
@@ -16198,7 +16198,7 @@ impl CtTextIndexReader {
                 if sub.len() == 1 {
                     return self.match_doc_ids_limited(&sub[0], Some((lo, hi)), limit);
                 }
-                // Partition into cheap non-position clauses vs position clauses (Q14: `Phrase OR Term`!):
+                // Partition into cheap non-position clauses vs position clauses ( `Phrase OR Term`!):
                 // Evaluate cheap clauses FIRST -> `skip_docs`, then pass `candidate_exclude = Some(&skip_docs)`
                 // into `Phrase`/`Proximity` so docs already matched by cheap clauses are skipped
                 // BEFORE Wave 2 fetches/decodes ANY Section-5 positions!
@@ -16456,7 +16456,7 @@ impl CtTextIndexReader {
             }
         }
 
-        // V3 Doc-Bitset chunked word-popcount minute aggregation (`Q62, Q64` — zero Vec<u32>!).
+        // V3 Doc-Bitset chunked word-popcount minute aggregation ( — zero Vec<u32>!).
         if !self.doc_bitsets.is_empty()
             && let Some((expr, true)) = self.compile_chunk_bool_expr(q)?
         {
@@ -16968,7 +16968,7 @@ impl CtTextIndexReader {
                 )
             }
             CtTextQuery::AndNot(pos, neg) => {
-                // Fast Path (Q52 `error AND NOT cache`!): Lazy block-pruned AndNot BMW!
+                // Fast Path ( `error AND NOT cache`!): Lazy block-pruned AndNot BMW!
                 // Unwrap chained `AndNot(AndNot(p, n1), n2)` when every negative clause resolves
                 // to a small term list (`<= MAX_LAZY_NEG_TERMS` total) and `p` executes directly
                 // in `bmw_terms_query_with_neg` — ZERO upfront full download of `neg` postings
@@ -17071,7 +17071,7 @@ impl CtTextIndexReader {
                         row_filter,
                     );
                 }
-                // Fast Path 1 (V3 Q51!): All clauses are disjunctive term/wildcard queries OR V3
+                // Fast Path 1: All clauses are disjunctive term/wildcard queries OR V3
                 // mined template phrases with pairwise-distinct dictionary keys -> single unified
                 // Disjunctive BMW with Fast-Lane `θ_seed` and **0 Section-5 GETs**!
                 if let Some(weighted) = self.try_flatten_or_weighted_entries(
@@ -17089,7 +17089,7 @@ impl CtTextIndexReader {
                         None,
                     );
                 }
-                // Fast Path 2 (Q51: `Or([Phrase, Term])`): pick highest-DF `Term` clause for BMW
+                // Fast Path 2 ( `Or([Phrase, Term])`): pick highest-DF `Term` clause for BMW
                 // block-max pruning + lazy doc_len prefetch, combined with exact scores from the
                 // remaining clause(s) (e.g., streaming `Phrase`), avoiding full term materialization!
                 if k < (self.header.row_count as usize)
@@ -17202,14 +17202,13 @@ impl CtTextIndexReader {
 
     /// Flatten a disjunctive `Or(sub)` into pairwise-distinct weighted entries
     /// `(entry, weight_idf, tier0_idx)` supporting Term, AnyTerms, Wildcards/Regex/Fuzzy, AND
-    /// V3 mined template `Phrase`s (`Q51` -> unified Disjunctive BMW with 0 Section-5 GETs!).
-    #[allow(clippy::type_complexity)]
+    /// V3 mined template `Phrase`s (unified Disjunctive BMW with 0 Section-5 GETs!).
     fn try_flatten_or_weighted_entries(
         &self,
         sub: &[CtTextQuery],
         corpus_n: u64,
         global_dfs: &HashMap<String, u64>,
-    ) -> Result<Option<Vec<(DictTermEntry, f64, Option<u32>)>>> {
+    ) -> Result<Option<Vec<WeightedTermEntry>>> {
         let mut out: Vec<(DictTermEntry, f64, Option<u32>)> = Vec::new();
         let mut seen: FxHashSet<String> = FxHashSet::default();
         for sq in sub {
@@ -17360,7 +17359,7 @@ impl CtTextIndexReader {
         Ok(Some(out))
     }
 
-    // ── V3 Breakthrough #4: Zero-I/O Cross-Segment BM25 Scout Helpers ──
+    // ── Zero-I/O Cross-Segment BM25 Scout Helpers ──
 
     /// Returns `true` iff `q` is eligible for the 0-GET Impact Fast-Lane BM25 Top-K path
     /// (single Tier-0 term OR V3 mined template phrase with a stored Pareto Impact Fast-Lane).
@@ -17445,7 +17444,7 @@ impl CtTextIndexReader {
         bm25_idf(df, corpus_n) * (BM25_K1 + 1.0)
     }
 
-    /// V3 Breakthrough #4: **100% mathematically sound, 0-I/O** segment-level BM25 score upper
+    /// **exact, 0-I/O** segment-level BM25 score upper
     /// bound for `q`, enabling cross-segment best-first scheduling & segment pruning before
     /// issuing ANY remote posting/doc_len Range-GETs!
     pub fn bm25_query_upper_bound(
@@ -17796,7 +17795,7 @@ impl CtTextIndexReader {
         }
     }
 
-    /// V3 Breakthrough #4: **100% mathematically sound, 0-I/O** Impact Fast-Lane score lower-bound
+    /// **exact, 0-I/O** Impact Fast-Lane score lower-bound
     /// sampler for cross-segment Scout `θ_seed` bootstrapping! Every value pushed to `out`
     /// corresponds to a DISTINCT qualifying document `d` in this segment whose true BM25 score
     /// for `q` is `>= sample`.
@@ -18166,7 +18165,7 @@ impl CtTextIndexReader {
         global_dfs: &HashMap<String, u64>,
         row_filter: Option<&dyn Fn(u32) -> bool>,
     ) -> Result<Vec<(u32, f64)>> {
-        // Ultra-fast zero-HashMap path for a single Phrase/Proximity clause (Q51!).
+        // Fast zero-HashMap path for a single Phrase/Proximity clause.
         if clauses.len() == 1 {
             match clauses[0] {
                 CtTextQuery::Phrase(ts) => {
@@ -18255,7 +18254,7 @@ impl CtTextIndexReader {
         Ok(out)
     }
 
-    /// Exact Block-Max WAND for `base_scores + Term(entry)` (e.g., Q51 `Phrase OR Term`),
+    /// Exact Block-Max WAND for `base_scores + Term(entry)` ( `Phrase OR Term`),
     /// skipping dead term blocks & dead `doc_len` tiles while guaranteeing bit-exact Top-K parity!
     #[allow(clippy::too_many_arguments)]
     fn bm25_single_term_plus_base_bmw(
@@ -18599,7 +18598,7 @@ impl CtTextIndexReader {
         if sum_idf <= 0.0 {
             return Ok(Vec::new());
         }
-        // ── V3 Invention #6 (Q43, Q44) / V2 Invention #2: Mined Template / Hot Bigram BM25! ──
+        // ── V3 Invention #6 / V2 Invention #2: Mined Template / Hot Bigram BM25! ──
         if slop == 0
             && lower_terms.len() >= 2
             && let Some(ti) = self.resolve_exact_phrase_template_idx(&lower_terms)
@@ -18659,7 +18658,7 @@ impl CtTextIndexReader {
         Ok(heap.into_sorted_vec())
     }
 
-    /// Invention #2 (Q43): Exact Block-Max WAND over a mined 2-term hot bigram's Section-4
+    /// Invention #2: Exact Block-Max WAND over a mined 2-term hot bigram's Section-4
     /// postings (`decode_bigram_pf(stored_tf)`) with **0 Section-5 position GETs** and lazy
     /// Section-6 `doc_len` fetching!
     fn bmw_bigram_phrase_top_k(
@@ -19517,7 +19516,7 @@ impl CtTextIndexReader {
 
         let mut doc_len_cache = LocalDocLenCache::new();
 
-        // ── Ultra-Fast Single-Term BMW: Visit Blocks in Descending `block_max_score` Order! ──
+        // ── Fast Single-Term BMW: Visit Blocks in Descending `block_max_score` Order! ──
         if cursors.len() == 1 {
             let c = &mut cursors[0];
             let mut blk_order: Vec<usize> = (0..c.skips.len()).collect();
@@ -19548,7 +19547,7 @@ impl CtTextIndexReader {
 
                 // When filtering (`NegFilter`/`row_filter`) leaves Top-K unfilled past Block 0,
                 // or once a filtered BMW scan crosses into a 2nd superblock (or either side enters
-                // bulk mode), switch immediately to 1-GET bulk windowing so heavy-overlap Q52
+                // bulk mode), switch immediately to 1-GET bulk windowing so heavy-overlap
                 // finishes in <= 9 GETs instead of thousands (while 1-superblock queries stay
                 // 100% lazy)!
                 let neg_in_bulk = neg_filter.as_ref().is_some_and(|nf| nf.any_bulk_mode());
@@ -19673,7 +19672,7 @@ impl CtTextIndexReader {
                     continue;
                 }
 
-                // V3 Breakthrough #4: Tighten Block-Max upper bound using `shared_min_dl`!
+                // Tighten Block-Max upper bound using `shared_min_dl`!
                 // Any doc present in ALL current blocks satisfies `dl >= max_c block_min_dl`.
                 let shared_min_dl = cursors
                     .iter()
@@ -19725,7 +19724,7 @@ impl CtTextIndexReader {
                 }
 
                 // All cursors aligned on exact `target_doc`!
-                // V3 Breakthrough #4: Check exact-TF `doc_ub` with `shared_min_dl` BEFORE
+                // Check exact-TF `doc_ub` with `shared_min_dl` BEFORE
                 // touching `neg_filter` OR Section 6 `doc_len`!
                 let aligned_min_dl = cursors
                     .iter()
@@ -19876,7 +19875,7 @@ impl CtTextIndexReader {
             }
 
             // All cursors in `0..=p_end` are EXACTLY aligned at `pivot_doc`!
-            // V3 Breakthrough #4: Check exact-TF `doc_ub` with `shared_min_dl` BEFORE touching
+            // Check exact-TF `doc_ub` with `shared_min_dl` BEFORE touching
             // `neg_filter` OR Section 6 `doc_len`!
             if p_end + 1 >= min_req {
                 let shared_min_dl = active[..=p_end]
@@ -20844,8 +20843,8 @@ impl<'a> PhrasePosState<'a> {
                                     && touched.saturating_mul(4) >= sb_count)
                                     || (pos_len_u64 <= SINGLE_RTT_POS_MED_THRESHOLD
                                         && touched.saturating_mul(8) >= sb_count)));
-                        // When only Superblock 0 is needed (e.g., `Q79` LIMIT 100 or sparse early
-                        // `Q15`), piggyback up to 16 KiB after the Section 5 superblock header so
+                        // When only Superblock 0 is needed ( LIMIT 100 or sparse early
+                        // ), piggyback up to 16 KiB after the Section 5 superblock header so
                         // BOTH header and Superblock 0 arrive in ONE single RTT!
                         let only_sb0 = needed_sbs.as_slice() == [0];
                         let fetch_len = if fetch_full {
@@ -21622,7 +21621,7 @@ enum NegFetchKind {
     BitsetChunk { chunk_idx: usize },
 }
 
-/// Lazy block-skipping negative posting term for `AndNot` BMW (`Q52: error AND NOT cache`).
+/// Lazy block-skipping negative posting term for `AndNot` BMW ( error AND NOT cache`).
 /// Supports BOTH random-order block seeks (descending `block_max_score` Single-Term BMW) and
 /// O(1)-amortized forward streaming (Multi-Term Conjunctive/Disjunctive/MinShouldMatch BMW),
 /// using EITHER V3 lazy 64K-doc Zstd Doc-Bitsets OR adaptive `Sec4SuperblockCache` windows!
@@ -23485,7 +23484,7 @@ mod tests {
             }
         }
 
-        // Test row_filter + shared_threshold_bits (Q53 style)!
+        // Test row_filter + shared_threshold_bits ( style)!
         let filter = |d: u32| d.is_multiple_of(3);
         let q53 = CtTextQuery::Term("charge".into());
         let shared = AtomicU64::new(0);
@@ -23876,7 +23875,7 @@ mod tests {
             common_pos_len
         );
 
-        // 1b. Q76-Q83 `match_doc_ids_limited(..., Some(100))` reads ONLY skip header + Superblock 0!
+        // 1b. `match_doc_ids_limited(..., Some(100))` reads ONLY skip header + Superblock 0!
         reader.reset_io_stats();
         let lim100 = reader
             .match_doc_ids_limited(&CtTextQuery::Term("common".into()), None, Some(100))
@@ -24047,7 +24046,7 @@ mod tests {
         );
     }
 
-    /// TRA-12: the `.ctidx` hint parser (`parse_regex_atom`) must read `\xHH`, `\x{..}`, `\A`
+    /// the `.ctidx` hint parser (`parse_regex_atom`) must read `\xHH`, `\x{..}`, `\A`
     /// and `\z` exactly as `LinearRegex` does. `CompiledTokenRegex::compile` takes its
     /// `min_len` / `required_char_mask` / `required_prefix` pruning hints from that parser, and
     /// `expand_regex_terms` prunes dictionary terms with them BEFORE `LinearRegex` verifies a
@@ -24110,7 +24109,7 @@ mod tests {
         assert_eq!(ids(r"\Az+\z"), vec![4], r"\Az+\z control");
     }
 
-    // ── Red-Team P0 / P1 / P2 Verification Unit Tests ───────────────────────────────────────────
+    // ── Adversarial P0 / P1 / P2 Verification Unit Tests ───────────────────────────────────────────
 
     #[test]
     fn test_p0_1_exact_doc_len_bm25_above_250() {
@@ -24889,7 +24888,7 @@ mod tests {
             }
         }
 
-        // Verify Q51 `Or([Phrase, Term])` AND `Or([Term, Phrase])` AND `Or([Term, Term])` BM25 parity!
+        // Verify `Or([Phrase, Term])` AND `Or([Term, Phrase])` AND `Or([Term, Term])` BM25 parity!
         let gdfs: HashMap<String, u64> = oracle
             .postings
             .iter()
@@ -25114,7 +25113,7 @@ mod tests {
             Box::new(CtTextQuery::Term("cache".into())),
         );
 
-        // 1. Cold-cache heavy-overlap Q52 (`k = 10`): exact parity (< 1e-9) AND <= 10 Range-GETs!
+        // 1. Cold-cache heavy-overlap (`k = 10`): exact parity (< 1e-9) AND <= 10 Range-GETs!
         reader.reset_io_stats();
         let act10 = reader
             .bm25_top_k(&q52, 10, n_rows as u64, oracle.avgdl, &gdfs, None, None)
@@ -25240,7 +25239,7 @@ mod tests {
                     }
                 }
                 parts.push("coverall");
-                // Leave unmatched phrase candidates only in the first 300 rows (Superblock 0) for Q14b!
+                // Leave unmatched phrase candidates only in the first 300 rows (Superblock 0) for
                 if i >= 300 {
                     parts.push("covermost");
                 }
@@ -25286,7 +25285,7 @@ mod tests {
         let base_stats = reader.io_stats();
         assert_eq!(base_hits, oracle.match_doc_ids(&phrase_q, None));
 
-        // 1. Q15 (`And(Phrase, RareTerm)`): Wave-1 `candidate_allow` pre-prunes >80% of Wave 2!
+        // 1. (`And(Phrase, RareTerm)`): Wave-1 `candidate_allow` pre-prunes >80% of Wave 2!
         let q15 = CtTextQuery::And(vec![phrase_q.clone(), CtTextQuery::Term("raretag".into())]);
         reader.reset_io_stats();
         let q15_hits = reader.match_doc_ids(&q15, None).unwrap();
@@ -25304,7 +25303,7 @@ mod tests {
             base_stats.range_bytes
         );
 
-        // 1b. Q15 disjoint (`And(Phrase, DisjointTerm)`): 0 Section 5 GETs -> fewer Range-GETs!
+        // 1b. disjoint (`And(Phrase, DisjointTerm)`): 0 Section 5 GETs -> fewer Range-GETs!
         let failed_doc_len = match reader.lookup_tier0("failed").unwrap().loc {
             TermPostingLoc::External { doc_len, .. } => doc_len as u64,
             _ => 0,
@@ -25340,7 +25339,7 @@ mod tests {
             failed_doc_len + order_doc_len
         );
 
-        // 1c. Q15 limited parity (`limit = 1, 2, 10`).
+        // 1c. limited parity (`limit = 1, 2, 10`).
         let exp_q15 = oracle.match_doc_ids(&q15, None);
         for lim in [1usize, 2, 10] {
             assert_eq!(
@@ -25349,7 +25348,7 @@ mod tests {
             );
         }
 
-        // 2. Q14a (`Or(Phrase, CoverAll)`): `candidate_exclude` empties candidates BEFORE Wave 2 -> 0 Section 5 GETs!
+        // 2. (`Or(Phrase, CoverAll)`): `candidate_exclude` empties candidates BEFORE Wave 2 -> 0 Section 5 GETs!
         let q14_all = CtTextQuery::Or(vec![phrase_q.clone(), CtTextQuery::Term("coverall".into())]);
         let coverall_doc_len = match reader.lookup_tier0("coverall").unwrap().loc {
             TermPostingLoc::External { doc_len, .. } => doc_len as u64,
@@ -25371,7 +25370,7 @@ mod tests {
             "Q14a must skip 100% of Section 5 positions when Term already covers candidates!"
         );
 
-        // 2b. Q14b (`Or(Phrase, CoverMost)`): leaves unmatched candidates ONLY in Superblock 0!
+        // 2b. (`Or(Phrase, CoverMost)`): leaves unmatched candidates ONLY in Superblock 0!
         let q14_most = CtTextQuery::Or(vec![phrase_q.clone(), CtTextQuery::Term("covermost".into())]);
         let covermost_doc_len = match reader.lookup_tier0("covermost").unwrap().loc {
             TermPostingLoc::External { doc_len, .. } => doc_len as u64,
@@ -25404,7 +25403,7 @@ mod tests {
         //  - repeated tokens (`a a`, `a a a`, `a b a`, `a a b`, `b a a`, `x y z x`)
         //  - 9-term phrase (`terms.len() > 8` heap branch)
         //  - 2-term & 3-term proximity (`slop = 1, 2, 3`)
-        //  - Q51 additive BM25 scoring (`score(phrase) + score(charge)`)
+        //  - additive BM25 scoring (`score(phrase) + score(charge)`)
         let n_rows = 3_200usize;
         let mut docs = Vec::with_capacity(n_rows);
         let ts = vec![0i64; n_rows];
@@ -25522,7 +25521,7 @@ mod tests {
             }
         }
 
-        // Verify BM25 parity for repeated-token phrases & Q51 additive `Or([Phrase, Term])`!
+        // Verify BM25 parity for repeated-token phrases & additive `Or([Phrase, Term])`!
         let bm25_queries = vec![
             CtTextQuery::Phrase(vec!["a".into(), "a".into()]),
             CtTextQuery::Phrase(vec!["a".into(), "b".into(), "a".into()]),
@@ -25802,8 +25801,8 @@ mod tests {
         //   yet flips to #1 when queried with `avgdl_global = 2000.0`!
         // - `tied` (`df = 400`): 200 identical `(tf=3, dl=4)` docs forcing exact score tie with
         //   `tail_ub == worst_score` so strict `<` forces fallback and preserves `doc_id ASC`!
-        // - `error`, `alert` (`df > 6k`): multi-term Disjunctive seeding (`Q39–Q41`).
-        // - `rareneg` (inline `df=1`), `midneg` (`df=250`), `heavyneg` (`df=10k`): `AndNot` (`Q52`).
+        // - `error`, `alert` (`df > 6k`): multi-term Disjunctive seeding.
+        // - `rareneg` (inline `df=1`), `midneg` (`df=250`), `heavyneg` (`df=10k`): `AndNot`.
         let n_rows = 36_000usize;
         let mut docs: Vec<String> = Vec::with_capacity(n_rows);
         let ts: Vec<i64> = (0..n_rows as i64)
@@ -25946,7 +25945,7 @@ mod tests {
         let (sec4_start, sec4_end) = reader.header.section_range(3);
         let (sec6_start, sec6_end) = reader.header.section_range(5);
 
-        // 1. Single-Term BM25 (`Q33–Q35, Q47, Q53`): **0 Section-4 GETs AND 0 Section-6 GETs!**
+        // 1. Single-Term BM25: **0 Section-4 GETs AND 0 Section-6 GETs!**
         let q_timeout = CtTextQuery::Term("timeout".into());
         reader.reset_io_stats();
         tracker.reset_ranges();
@@ -25990,7 +25989,7 @@ mod tests {
         assert_bm25_exact_parity("inv1 single-term filtered", &act_filt, &exp_filt, 1e-12);
         assert_eq!(reader.io_stats().range_gets, 0);
 
-        // 2. `AndNot(Term, Neg)` (`Q52`):
+        // 2. `AndNot(Term, Neg)`:
         // 2a. Absent `neg` -> 0 GETs!
         let q_an_absent = CtTextQuery::AndNot(
             Box::new(CtTextQuery::Term("timeout".into())),
@@ -26080,7 +26079,7 @@ mod tests {
         let exp_tied = oracle.bm25_top_k(&q_tied, 15, n_rows as u64, oracle.avgdl, &gdfs, None);
         assert_bm25_exact_parity("inv1 exact score tie", &act_tied, &exp_tied, 1e-12);
 
-        // 4. Multi-Term Disjunctive BM25 (`Q39–Q41`) threshold seeding + shared_threshold_bits!
+        // 4. Multi-Term Disjunctive BM25 threshold seeding + shared_threshold_bits!
         let q_or3 = CtTextQuery::AnyTerms(vec![
             "timeout".into(),
             "error".into(),
@@ -26277,7 +26276,7 @@ mod tests {
             "Optimum-Tie Fast-Exit with 128 surviving prefix docs MUST hit 0 GETs!"
         );
 
-        // 3. `AndNot(Term("charge"), Term("cache"))` (`Q52` pattern): ~153 >= 100 optimum survivors
+        // 3. `AndNot(Term("charge"), Term("cache"))` ( pattern): ~153 >= 100 optimum survivors
         //    inside Top-256 -> **0 Section-6 doc_len GETs & 0 pos Section-4 GETs**!
         let q_andnot = CtTextQuery::AndNot(
             Box::new(CtTextQuery::Term("charge".into())),
@@ -26529,7 +26528,7 @@ mod tests {
         }
         let (sec5_pure_start, sec5_pure_end) = reader_pure.header.section_range(4);
 
-        // Q10: 2-term phrase `count_matches` -> **0 GETs!**
+        // 2-term phrase `count_matches` -> **0 GETs!**
         let q_p2 = CtTextQuery::Phrase(vec!["place".into(), "order".into()]);
         reader_pure.reset_io_stats();
         tracker_pure.reset_ranges();
@@ -26541,7 +26540,7 @@ mod tests {
             "Q10 2-term mined phrase count_matches MUST hit 0 GETs!"
         );
 
-        // Q10b: 2-term phrase `count_by_minute` -> **0 Section-5 GETs!**
+        // 2-term phrase `count_by_minute` -> **0 Section-5 GETs!**
         tracker_pure.reset_ranges();
         let cbm_p2 = reader_pure.count_by_minute(&q_p2).unwrap();
         assert_eq!(cbm_p2, oracle_pure.count_by_minute(&q_p2));
@@ -26551,7 +26550,7 @@ mod tests {
             "2-term mined phrase count_by_minute MUST read 0 Section-5 bytes!"
         );
 
-        // Q43: 2-term phrase `bm25_top_k` -> `< 1e-12` parity & **0 Section-5 GETs!**
+        // 2-term phrase `bm25_top_k` -> `< 1e-12` parity & **0 Section-5 GETs!**
         tracker_pure.reset_ranges();
         let bm25_p2 = reader_pure
             .bm25_top_k(&q_p2, 10, n_pure as u64, oracle_pure.avgdl, &gdfs_pure, None, None)
@@ -26565,7 +26564,7 @@ mod tests {
             "Q43 2-term mined phrase BM25 MUST read 0 Section-5 bytes!"
         );
 
-        // Q11: 4-term phrase `'failed to place order'` on unambiguous corpus -> **0 Section-5 GETs!**
+        // 4-term phrase `'failed to place order'` on unambiguous corpus -> **0 Section-5 GETs!**
         let q_p4 = CtTextQuery::Phrase(vec![
             "failed".into(),
             "to".into(),
@@ -26701,7 +26700,7 @@ mod tests {
             "leading-certain limited 4-term phrase MUST read 0 Section-5 bytes!"
         );
 
-        // Exact BM25 parity on mixed corpus: Q43 (2-term, 0 Sec-5!), Q44 (4-term, incl. pf=2!), Q51 (Or(Phrase, Term))!
+        // Exact BM25 parity on mixed corpus: (2-term, 0 Sec-5!) (4-term, incl. pf=2!) (Or(Phrase, Term))!
         tracker_mix.reset_ranges();
         let mix_bm25_p2 = reader_mix
             .bm25_top_k(&q_p2, 25, n_mix as u64, oracle_mix.avgdl, &gdfs_mix, None, None)
@@ -27404,7 +27403,7 @@ mod tests {
             "template count_matches & facet_exact_count_for_query must issue 0 GETs!"
         );
 
-        // 5. Verify 0 GETs on BM25 Top-K for BOTH Q43 (2-word) and Q44 (4-word) via template Impact Fast-Lane!
+        // 5. Verify 0 GETs on BM25 Top-K for BOTH (2-word) and (4-word) via template Impact Fast-Lane!
         let mut global_dfs = HashMap::new();
         for (t, list) in &oracle.postings {
             global_dfs.insert(t.clone(), list.len() as u64);
@@ -27444,7 +27443,7 @@ mod tests {
             }
         }
 
-        // 6. Verify Q51 `Or([Phrase(4-word template), Term("error")])` -> unified Disjunctive BMW,
+        // 6. Verify `Or([Phrase(4-word template), Term("error")])` -> unified Disjunctive BMW,
         //    exact parity to 1e-9, and 0 Section-5 GETs!
         let q51 = CtTextQuery::Or(vec![q44.clone(), CtTextQuery::Term("error".into())]);
         let (sec5_off, sec5_len) = reader.header.section_range(4);
@@ -27462,12 +27461,12 @@ mod tests {
                 e.1
             );
         }
-        // Verify Q51 matches & count_by_minute parity!
+        // Verify matches & count_by_minute parity!
         let got_min = reader.count_by_minute(&q44).unwrap();
         let exp_min = oracle.count_by_minute(&q44);
         assert_eq!(got_min, exp_min);
 
-        // Verify exact match_doc_ids parity on Q44, Q43, "gateway timeout", "ping pong", Q51!
+        // Verify exact match_doc_ids parity on, "gateway timeout", "ping pong"
         for q in [
             q43,
             q44,
@@ -27992,7 +27991,7 @@ mod tests {
             );
         }
 
-        // Verify Q52 `error AND NOT cache` BM25 Top-K using `BmwNegBitset`!
+        // Verify `error AND NOT cache` BM25 Top-K using `BmwNegBitset`!
         let mut global_dfs = HashMap::new();
         for (t, list) in &oracle.postings {
             global_dfs.insert(t.clone(), list.len() as u64);
@@ -28088,7 +28087,7 @@ mod tests {
         store.put("bt4.ctidx", &bytes).unwrap();
         let reader = CtTextIndexReader::open_remote("bt4.ctidx".to_string(), store).unwrap();
 
-        // 1. 1-Wave Coalesced High-DF Proximity (`Q13`): exact parity + <= 4 GETs (1 coalesced wave)!
+        // 1. 1-Wave Coalesced High-DF Proximity: exact parity + <= 4 GETs (1 coalesced wave)!
         let q13 = CtTextQuery::Proximity {
             terms: vec!["error".into(), "timeout".into()],
             slop: 2,

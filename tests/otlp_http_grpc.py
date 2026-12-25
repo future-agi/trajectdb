@@ -87,7 +87,7 @@ class Otlp(unittest.TestCase):
         self.assertEqual(code, 200, body)
         return json.loads(body)["rows"]
 
-    def test_tra126_string_ids(self):
+    def test_string_ids(self):
         expected = (
             "550e8400-e29b-41d4-a716-446655440000",
             "01J9Z4K8M2P5Q7R9S1T3V5W7X9",
@@ -136,7 +136,7 @@ class Otlp(unittest.TestCase):
         self.assertEqual(headers.get_content_type(), PROTO, body)
         return ExportTraceServiceResponse.FromString(body)
 
-    def test_tra190_standalone(self):
+    def test_standalone(self):
         addr, _ = self.start()
         trace_id = "44" * 16
         for ct in [PROTO, "application/octet-stream"]:
@@ -154,7 +154,7 @@ class Otlp(unittest.TestCase):
         coord, _ = self.start("coordinator", "--shards", f"0=http://{a},1=http://{b}")
         return coord, a, b, proc
 
-    def test_tra190_controls_and_errors(self):
+    def test_controls_and_errors(self):
         coord, shard, _, _ = self.coordinator()
         data = json.dumps({"resourceSpans": [{"scopeSpans": [{"spans": [{
             "traceId": "aa" * 16, "spanId": "bb" * 8, "name": "json",
@@ -194,7 +194,7 @@ class Otlp(unittest.TestCase):
         self.assertEqual(headers.get_content_type(), JSON)
         self.assertEqual(json.loads(body)["partialSuccess"], {})
 
-    def test_tra190_coordinator(self):
+    def test_coordinator(self):
         coord, a, b, proc = self.coordinator()
         with self.subTest(case="empty"):
             empty = request(coord, "/v1/traces", b"", PROTO)

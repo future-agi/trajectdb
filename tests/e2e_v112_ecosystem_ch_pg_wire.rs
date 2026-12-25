@@ -1,10 +1,10 @@
-//! End-to-End Integration Tests for TrajectDB v1.12.0 Track 3A:
-//! - HTTP transport request decompression (`gzip`, `deflate`, `zstd`, `413` zip-bomb cap, `400` corrupt, `415` unknown)
+//! End-to-End Integration Tests for TrajectDB v1.12.0 Wire & Transport Compatibility:
+//! - HTTP transport request decompression (`gzip`, `deflate`, `zstd`, `413` oversized-payload cap, `400` corrupt, `415` unknown)
 //! - HTTP response compression (`Accept-Encoding: gzip | zstd`, `?enable_http_compression=1`, `Vary: Accept-Encoding`, tiny-body skip)
 //! - `:8081 /metrics` Prometheus completeness (governor + lock-free `trajectdb_query_duration_seconds` histogram + `trajectdb_component_ready{role="shard"}`)
 //! - ClickHouse Native TCP (`:9000`) ZSTD (`0x90`) framing, HTTP `FORMAT Native` (`rev = 0`) codec, Decimal/single-quoted array/escape/whitespace/SETTINGS+FORMAT param fixes, and `begin_drain()`
 //! - PGwire (`:5432`) full binary wire encoding & parameter decoding, schema-aware `Describe('S')`, Startup GUCs, `ParameterStatus`, `RESET <param>`, transactions (`'I'`/`'T'`/`'E'`), `pg_catalog`/`information_schema` BI/ORM parity, and `begin_drain()`
-//! - Live OIDC JWKS auto-refresh, unknown-`kid` rotation with `>= 10s` DoS cooldown, SSRF defense, and stale-key fallback on IdP outage
+//! - Live OIDC JWKS auto-refresh, unknown-`kid` rotation with `>= 10s` refresh cooldown, destination URL validation, and stale-key fallback on IdP outage
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
@@ -126,7 +126,7 @@ fn gzip_decompress(data: &[u8]) -> Vec<u8> {
 }
 
 // ============================================================================
-// TEST 1: HTTP Compression (gzip/deflate/zstd, 413 zip-bomb, 400 corrupt, 415 unknown)
+// TEST 1: HTTP Compression (gzip/deflate/zstd, 413 oversized compressed payload, 400 corrupt, 415 unknown)
 //         + Response Compression + `:8081 /metrics` Completeness & Drain
 // ============================================================================
 
@@ -212,7 +212,7 @@ fn test_v112_http_compression_zip_bomb_and_health_metrics_completeness() {
     );
     assert_eq!(r415.status, 415, "unknown Content-Encoding must return 415");
 
-    // 6. Streaming Zstd zip-bomb (> 64 MiB uncompressed from ~4 KiB compressed!) -> 413 Payload Too Large!
+    // 6. Streaming Zstd oversized compressed payload (> 64 MiB uncompressed from ~4 KiB compressed!) -> 413 Payload Too Large!
     let bomb_uncomp = vec![0u8; MAX_DECOMPRESSED_HTTP_BODY_BYTES + 1024 * 1024];
     let bomb_zstd = zstd::stream::encode_all(bomb_uncomp.as_slice(), 1).unwrap();
     drop(bomb_uncomp);
@@ -401,7 +401,7 @@ fn ch_send_ping(stream: &mut TcpStream) {
 
 #[test]
 fn test_v112_clickhouse_zstd_native_codec_params_and_drain() {
-    // 1. ZSTD (`0x90`) frame roundtrip + CityHash128 tamper rejection + zip-bomb rejection!
+    // 1. ZSTD (`0x90`) frame roundtrip + CityHash128 tamper rejection + oversized compressed payload rejection!
     let payload = "TrajectDB ClickHouse ZSTD frame payload! ".repeat(500).into_bytes();
     let mut zframe = encode_clickhouse_zstd_frame(&payload);
     assert_eq!(zframe[16], 0x90, "expected ClickHouse ZSTD method byte 0x90");
@@ -521,7 +521,7 @@ fn test_v112_clickhouse_zstd_native_codec_params_and_drain() {
         "SELECT * FROM spans WHERE cost_usd <= 123.4567 AND model IN ('a, b', 'it''s', 'c''d') AND agent_name = 'planner' AND note != 'it\\'s {agent:String}' AND status IN () AND provider IN ('')"
     );
 
-    // Invalid Decimal rejected (SQL injection defense!)
+    // Invalid Decimal rejected (SQL literal escaping defense!)
     let mut bad_dec = BTreeMap::new();
     bad_dec.insert("p".into(), "1.0 OR 1=1".into());
     assert!(substitute_clickhouse_params("SELECT {p:Decimal(10, 2)}", &bad_dec).is_err());
@@ -1646,7 +1646,7 @@ fn test_v112_pgwire_binary_describe_gucs_transactions_catalog_and_drain() {
 
 // ============================================================================
 // TEST 4: Live OIDC JWKS Auto-Refresh, Unknown-`kid` Rotation, Rate-Limit
-//         Cooldown Guard, SSRF Block, & Stale-Key Fallback on Outage (`P0-5`)
+//         Cooldown Guard, destination-host validation Block, & Stale-Key Fallback on Outage (`P0-5`)
 // ============================================================================
 
 fn build_jwks_json(keys: &[(&str, &[u8])]) -> String {
@@ -1680,7 +1680,7 @@ fn make_oidc_claims(sub: &str, exp: i64) -> BTreeMap<String, JsonValue> {
 
 #[test]
 fn test_v112_oidc_live_jwks_auto_refresh_rotation_cooldown_ssrf_and_outage_fallback() {
-    // 1. SSRF Guard blocks IMDS, RFC 1918 private, plaintext non-loopback, AND loopback by default!
+    // 1. destination-host validation Guard blocks IMDS, RFC 1918 private, plaintext non-loopback, AND loopback by default!
     for blocked_uri in [
         "http://169.254.169.254/latest/meta-data/iam/security-credentials",
         "https://169.254.169.254/.well-known/jwks.json",
@@ -1770,7 +1770,7 @@ fn test_v112_oidc_live_jwks_auto_refresh_rotation_cooldown_ssrf_and_outage_fallb
     // Old `k1` is now evicted!
     assert!(verifier.verify_jwt_at(&jwt_v1, 1_800_000_000).is_err());
 
-    // 2c. DoS Guard: flooding 20 random unknown `kid`s within the 10s cooldown MUST trigger 0 extra HTTP fetches!
+    // 2c. resource-limit Guard: flooding 20 random unknown `kid`s within the 10s cooldown MUST trigger 0 extra HTTP fetches!
     for i in 0..20 {
         let bogus_kid = format!("attacker-kid-{i}");
         let bogus_jwt = sign_jwt_hs256(Some(&bogus_kid), &claims, b"wrong-secret");
@@ -1799,8 +1799,8 @@ fn test_v112_oidc_live_jwks_auto_refresh_rotation_cooldown_ssrf_and_outage_fallb
 }
 
 #[test]
-fn tra223_pgwire_statement_shape_ignores_layout() {
-    let dir = temp_dir("tra223");
+fn pgwire_statement_shape_ignores_layout() {
+    let dir = temp_dir("tdb");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     for model in ["alpha", "beta", "beta"] {
         db.ingest_span(Span {
@@ -1897,7 +1897,7 @@ fn tra223_pgwire_statement_shape_ignores_layout() {
 }
 
 #[test]
-fn tra225_pgwire_parameter_description_matches_binary_bind() {
+fn pgwire_parameter_description_matches_binary_bind() {
     fn parameters(s: &mut TcpStream, sql: &str, supplied: &[u32]) -> Vec<u32> {
         let mut parse = vec![0];
         parse.extend_from_slice(sql.as_bytes());
@@ -1933,7 +1933,7 @@ fn tra225_pgwire_parameter_description_matches_binary_bind() {
             }
         }
     }
-    let dir = temp_dir("tra225");
+    let dir = temp_dir("tdb");
     let mut cfg = DbConfig::new(&dir);
     cfg.auto_cost_estimation = false;
     let db = TrajectDb::open(cfg).unwrap();
@@ -2181,8 +2181,8 @@ fn pg_execute_binary_with_text_params(s: &mut TcpStream, stmt: &str, params: &[&
 }
 
 #[test]
-fn tra224_pgwire_described_binary_cells_use_the_announced_oids() {
-    let dir = temp_dir("tra224");
+fn pgwire_described_binary_cells_use_the_announced_oids() {
+    let dir = temp_dir("tdb");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     for length in [500_000, 1_000_000] {
         db.ingest_span(Span {
@@ -2499,8 +2499,8 @@ fn pg_execute_binary_param(
 /// replays that order on the raw wire, then decodes the array column with the introspected
 /// codec.
 #[test]
-fn tra224_pgwire_answers_asyncpg_type_introspection() {
-    let dir = temp_dir("tra224_intro");
+fn pgwire_answers_asyncpg_type_introspection() {
+    let dir = temp_dir("tdb_intro");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.query("CREATE TABLE emb (id Int64, v Array(Float32)) ENGINE = MergeTree ORDER BY id")
         .unwrap();
@@ -2665,8 +2665,8 @@ fn tra224_pgwire_answers_asyncpg_type_introspection() {
 }
 
 #[test]
-fn tra224_pgwire_portal_description_carries_the_executed_shape() {
-    let dir = temp_dir("tra224_shape");
+fn pgwire_portal_description_carries_the_executed_shape() {
+    let dir = temp_dir("tdb_shape");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.query("CREATE TABLE ja (id Int64, a String) ENGINE = MergeTree ORDER BY id")
         .unwrap();
@@ -2750,18 +2750,18 @@ fn tra224_pgwire_portal_description_carries_the_executed_shape() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// TRA-224: `DESCRIBE spans` and `DESCRIBE` of a custom table with an encrypted column. Describe('S')
+/// `DESCRIBE spans` and `DESCRIBE` of a custom table with an encrypted column. Describe('S')
 /// announces two and three text columns, and the rows an Execute sends without Describe('P')
 /// decode with that shape and equal the engine's rows.
 #[test]
-fn tra224_pgwire_describe_shapes_for_spans_and_encrypted_columns() {
-    let dir = temp_dir("tra224_describe");
+fn pgwire_describe_shapes_for_spans_and_encrypted_columns() {
+    let dir = temp_dir("tdb_describe");
     let mut cfg = DbConfig::new(&dir);
     cfg.key_ring = Some(trajectdb::crypto::aead::KeyRing::new(1, [0x29; 32]));
     let db = TrajectDb::open(cfg).unwrap();
-    db.query("CREATE ENCRYPTION KEY 'tra224'").unwrap();
+    db.query("CREATE ENCRYPTION KEY 'tdb'").unwrap();
     db.query(
-        "CREATE TABLE enc224 (id Int64, ssn String ENCRYPTED WITH KEY 'tra224') ENGINE = MergeTree ORDER BY id",
+        "CREATE TABLE enc224 (id Int64, ssn String ENCRYPTED WITH KEY 'tdb') ENGINE = MergeTree ORDER BY id",
     )
     .unwrap();
     let encrypted_rows = db.query("DESCRIBE TABLE enc224").unwrap().rows;
@@ -3164,8 +3164,8 @@ fn pgwire_join_star_chains_and_qualified_stars_are_described_or_refused() {
 }
 
 #[test]
-fn tra229_pgwire_sqlstate_is_independent_of_identifier_and_query_protocol() {
-    let dir = temp_dir("tra229");
+fn pgwire_sqlstate_is_independent_of_identifier_and_query_protocol() {
+    let dir = temp_dir("tdb");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.query("CREATE TABLE metrics (n Int64) ENGINE = MergeTree ORDER BY n").unwrap();
     let pg = spawn_pgwire_server_with_config(db, PgWireConfig::new("127.0.0.1:0")).unwrap();
@@ -3192,7 +3192,7 @@ fn tra229_pgwire_sqlstate_is_independent_of_identifier_and_query_protocol() {
         assert_eq!(refused.error_code.as_deref(), Some("0A000"));
         assert_eq!(refused.ready_status, b'E');
         assert_eq!(run("ROLLBACK").ready_status, b'I');
-        // TRA-23 (12 Dec psycopg 3 report): BEGIN / INSERT / ROLLBACK on a MergeTree table over
+        // (psycopg 3 regression): BEGIN / INSERT / ROLLBACK on a MergeTree table over
         // Parse/Bind/Execute must leave no row behind, not only report 0A000.
         assert_eq!(
             run("SELECT COUNT(*) FROM metrics").rows,
@@ -3206,7 +3206,7 @@ fn tra229_pgwire_sqlstate_is_independent_of_identifier_and_query_protocol() {
     let _ = std::fs::remove_dir_all(dir);
 }
 #[test]
-fn tra229_coordinator_pgwire_preserves_shard_sqlstates() {
+fn coordinator_pgwire_preserves_shard_sqlstates() {
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
 
@@ -3217,7 +3217,7 @@ fn tra229_coordinator_pgwire_preserves_shard_sqlstates() {
             let _ = self.0.wait();
         }
     }
-    let root = temp_dir("tra229_coord");
+    let root = temp_dir("tdb_coord");
     std::fs::create_dir_all(&root).unwrap();
     let listen = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let start = |args: &[&str], addr: &str| {
@@ -3259,8 +3259,8 @@ fn tra229_coordinator_pgwire_preserves_shard_sqlstates() {
     let _ = std::fs::remove_dir_all(root);
 }
 #[test]
-fn tra228_pgwire_reports_the_utc_calendar_used_for_day_and_week_boundaries() {
-    let dir = temp_dir("tra228");
+fn pgwire_reports_the_utc_calendar_used_for_day_and_week_boundaries() {
+    let dir = temp_dir("tdb");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let ingest = |start_ns| {
         db.ingest_span(Span {
@@ -3367,8 +3367,8 @@ fn tra228_pgwire_reports_the_utc_calendar_used_for_day_and_week_boundaries() {
 }
 
 #[test]
-fn tra227_pgwire_numeric_describe_and_binary_results() {
-    let dir = temp_dir("tra227");
+fn pgwire_numeric_describe_and_binary_results() {
+    let dir = temp_dir("tdb");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.query("CREATE TABLE costs (id Int64, amount Decimal(18,6), label String) ENGINE = MergeTree ORDER BY id").unwrap();
     db.query("INSERT INTO costs VALUES (1,12.5,'cost'), (2,-0.000001,'κόστος'), (3,0,'zero')").unwrap();
@@ -3409,10 +3409,10 @@ fn tra227_pgwire_numeric_describe_and_binary_results() {
 }
 
 #[test]
-fn tra118_pgwire_catalog_like_escape() {
-    // TRA-118: an ESCAPE clause on a catalog filter reaches the matcher over the wire, so `#_`
+fn pgwire_catalog_like_escape() {
+    // an ESCAPE clause on a catalog filter reaches the matcher over the wire, so `#_`
     // is a literal underscore and `axb` is not returned.
-    let dir = temp_dir("tra118_catalog");
+    let dir = temp_dir("tdb_catalog");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     for table in ["a_b", "axb"] {
         db.query(&format!("CREATE TABLE {table} (id Int64) ENGINE = MergeTree ORDER BY id"))

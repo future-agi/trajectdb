@@ -264,8 +264,8 @@ impl Plan {
                 }
             }
             if let Some((old, origin)) = existing.get(&name) {
-                // Stored grants belong to the role and survive restarts (TRA-340),
-                // including per-table write grants and exceptions (TRA-296).
+                // Stored grants belong to the role and survive restarts,
+                // including per-table write grants and exceptions.
                 role.definition.can_write = old.can_write;
                 role.definition.allowed_tables.clone_from(&old.allowed_tables);
                 role.write_tables.clone_from(&old.write_tables);

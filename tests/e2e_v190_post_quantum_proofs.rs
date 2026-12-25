@@ -1,4 +1,4 @@
-//! Track 3 (v1.9.0) End-to-End Test Suite:
+//! (v1.9.0) End-to-End Test Suite:
 //! Post-Quantum Hybrid Cryptography (`NIST FIPS 203 ML-KEM-768` + `RFC 7748 X25519`),
 //! `TAE3` Suite 6 (`PQ_HYBRID_MLKEM768_XCHACHA20`), and Verifiable Cryptographic Proofs
 //! (`TraceInclusionProof` & `CryptoErasureProof`).
@@ -709,7 +709,7 @@ fn test_7_trace_inclusion_proof_sizes_1_to_10000_and_json_roundtrip() {
 }
 
 // ============================================================================
-// Test 8: TraceInclusionProof Adversarial Forgery & Tamper Rejection
+// Test 8: TraceInclusionProof Hardening Forgery & Tamper Rejection
 // ============================================================================
 
 #[test]

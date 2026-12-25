@@ -602,7 +602,7 @@ fn match_agg_for_mv(
                         kind: QueryAggOutKind::Uniq,
                     })
                 }
-                // Note (`TRA-57`): `PERCENTILE_DISC_ASC` / `PERCENTILE_DISC_DESC` are intentionally
+                // Note: `PERCENTILE_DISC_ASC` / `PERCENTILE_DISC_DESC` are intentionally
                 // excluded here so discrete percentiles are NEVER served from interpolating/DDSketch MV states.
                 "QUANTILE" | "PERCENTILE" | "PERCENTILE_CONT" if args.len() == 2 => {
                     let (p, col_expr) = match (&args[0], &args[1]) {
@@ -756,7 +756,7 @@ pub fn try_transparent_mv_rewrite(
     }
 
     // O(1) Arc snapshot of candidate spans-MV definitions without taking `mvs.read()`,
-    // cloning definitions, or walking MV groups (`TRA-288`).
+    // cloning definitions, or walking MV groups.
     let cand_defs = db.mv_catalog().list_span_rewrite_defs();
     if cand_defs.is_empty() {
         return Ok(None);
@@ -917,7 +917,7 @@ pub fn try_transparent_mv_rewrite(
 
         // Non-retractable states (`min`/`max`/`uniq`/`quantile`) are wrong after any LWW
         // retraction. Pass this into the atomic check so a retracted MV is rejected BEFORE
-        // its groups are copied under the MV read lock (`TRA-288`).
+        // its groups are copied under the MV read lock.
         let needs_retraction_free = agg_specs.iter().any(|a| {
             matches!(
                 a,
@@ -935,7 +935,7 @@ pub fn try_transparent_mv_rewrite(
         // if this query groups/filters on a `Column("project_id")` key and any live MV row has
         // `""` (which conflates absent/NULL `project_id` with empty string), fall back safely!
         // `refs_pk` goes into the atomic check, which refuses such an MV BEFORE its groups are
-        // copied whenever the empty group would survive the caller's tenant filter (`TRA-288`).
+        // copied whenever the empty group would survive the caller's tenant filter.
         let coerced_project_key: Option<&str> = def
             .group_by_keys
             .iter()

@@ -1,0 +1,1124 @@
+//! Standalone regression suite (public APIs that predate the fix):
+//! Verifies that `DELETE`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE / UPDATE` precompute
+//! uncorrelated subqueries (across MergeTree, ReplacingMergeTree, legacy tables, and built-in
+//! `spans` — including cold-tiered remote segments), preserve SQL 3VL NULL semantics, normalize
+//! uppercase/dashed `trace_id` on unflushed spans, avoid `inner.read()`-under-`inner.write()`
+//! deadlocks for Merkle functions in DML, enforce RBAC & RLS on subquery tables, run owner checks
+//! before subquery execution, avoid stale subquery cache reuse across multi-action ALTER, abort
+//! atomically on subquery evaluation errors (0 rows modified), and fail closed on correlated DML
+//! subqueries (including self-aliased `ev.k` in `FROM ev e2` and unqualified outer columns in
+//! `spans`/CTE subqueries).
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use trajectdb::codec::json::JsonValue;
+use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::model::span::Span;
+use trajectdb::security::{RlsPolicy, RoleDef};
+use trajectdb::storage::columnar_seg::ColumnarStore;
+use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+use trajectdb::{DbConfig, TrajectDb};
+
+struct TempDirGuard(PathBuf);
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn col_ints(db: &TrajectDb, sql: &str) -> Vec<i64> {
+    let res = db.query(sql).unwrap_or_else(|e| panic!("SQL failed: {sql}: {e}"));
+    res.rows
+        .iter()
+        .map(|r| match &r[0] {
+            JsonValue::Int(i) => *i,
+            other => panic!("expected Int from {sql}, got {other:?}"),
+        })
+        .collect()
+}
+
+fn col_strings(db: &TrajectDb, sql: &str) -> Vec<String> {
+    let res = db.query(sql).unwrap_or_else(|e| panic!("SQL failed: {sql}: {e}"));
+    res.rows
+        .iter()
+        .map(|r| r[0].as_str().unwrap_or_else(|| panic!("expected String from {sql}, got {:?}", r[0])).to_string())
+        .collect()
+}
+
+fn mk_span(user: &str, name: &str, start_ns: u64) -> Span {
+    Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: name.to_string(),
+        start_ns,
+        end_ns: start_ns + 1_000,
+        user_id: user.to_string(),
+        ..Span::default()
+    }
+}
+
+fn mk_span_with_tid(tid: TraceId, user: &str, name: &str, start_ns: u64) -> Span {
+    Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        name: name.to_string(),
+        start_ns,
+        end_ns: start_ns + 1_000,
+        user_id: user.to_string(),
+        ..Span::default()
+    }
+}
+
+#[test]
+fn delete_not_in_and_update_subqueries_across_all_table_engines() {
+    let tmp = TempDirGuard::new("tdb_engines");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    // Shared keep table (MergeTree)
+    db.query("CREATE TABLE keep_ids (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO keep_ids VALUES (2), (4)").unwrap();
+
+    // 1. MergeTree custom table: DELETE WHERE id NOT IN (SELECT id FROM keep_ids)
+    db.query("CREATE TABLE mt (id Int64, val Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO mt VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)")
+        .unwrap();
+    db.query("DELETE FROM mt WHERE id NOT IN (SELECT id FROM keep_ids)")
+        .unwrap();
+    assert_eq!(
+        col_ints(&db, "SELECT id FROM mt ORDER BY id"),
+        vec![2, 4],
+        "MergeTree DELETE NOT IN must keep rows in subquery (must NOT delete every row!)"
+    );
+
+    // UPDATE with scalar subquery in SET and IN subquery in WHERE
+    db.query("UPDATE mt SET val = (SELECT MAX(id) FROM keep_ids) * 100 WHERE id IN (SELECT id FROM keep_ids WHERE id = 4)")
+        .unwrap();
+    assert_eq!(
+        col_ints(&db, "SELECT val FROM mt ORDER BY id"),
+        vec![20, 400],
+        "MergeTree UPDATE SET=(SELECT...) WHERE IN (SELECT...) must precompute both subqueries"
+    );
+
+    // ALTER TABLE ... UPDATE & ALTER TABLE ... DELETE WHERE with subqueries
+    db.query("ALTER TABLE mt UPDATE val = (SELECT MIN(id) FROM keep_ids) WHERE id = (SELECT MIN(id) FROM keep_ids)")
+        .unwrap();
+    assert_eq!(col_ints(&db, "SELECT val FROM mt ORDER BY id"), vec![2, 400]);
+
+    db.query("ALTER TABLE mt DELETE WHERE id NOT IN (SELECT id FROM keep_ids WHERE id = 2)")
+        .unwrap();
+    assert_eq!(col_ints(&db, "SELECT id FROM mt ORDER BY id"), vec![2]);
+
+    // Multi-action ALTER TABLE must NOT reuse stale cached subquery results across actions
+    // (action 1 also uses a subquery so the cache is populated before action 2 runs!).
+    db.query("CREATE TABLE multi_t (id Int64, val Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO multi_t VALUES (1, 0), (2, 0), (3, 0)")
+        .unwrap();
+    db.query(
+        "ALTER TABLE multi_t DELETE WHERE id = (SELECT MIN(id) FROM multi_t), UPDATE val = (SELECT COUNT(*) FROM multi_t) WHERE id = 2",
+    )
+    .unwrap();
+    assert_eq!(
+        col_ints(&db, "SELECT val FROM multi_t WHERE id = 2"),
+        vec![2],
+        "multi-action ALTER TABLE action 2 must see post-action-1 row count (2), not stale cache"
+    );
+
+    // Same subquery text in both actions: they share one cache key, so action 2 only sees the
+    // post-action-1 MIN if the cache is cleared between actions.
+    db.query("CREATE TABLE multi_same (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO multi_same VALUES (1), (2), (3)")
+        .unwrap();
+    db.query(
+        "ALTER TABLE multi_same DELETE WHERE id = (SELECT MIN(id) FROM multi_same), DELETE WHERE id = (SELECT MIN(id) FROM multi_same)",
+    )
+    .unwrap();
+    assert_eq!(
+        col_ints(&db, "SELECT id FROM multi_same ORDER BY id"),
+        vec![3],
+        "second action must recompute MIN after the first delete, not reuse the cached result"
+    );
+
+    // 2. ReplacingMergeTree custom table
+    db.query("CREATE TABLE rmt (id Int64, ver Int64) ENGINE = ReplacingMergeTree(ver) ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO rmt VALUES (1, 1), (2, 1), (3, 1), (4, 1)")
+        .unwrap();
+    db.query("DELETE FROM rmt WHERE id NOT IN (SELECT id FROM keep_ids)")
+        .unwrap();
+    assert_eq!(
+        col_ints(&db, "SELECT id FROM rmt FINAL ORDER BY id"),
+        vec![2, 4],
+        "ReplacingMergeTree DELETE NOT IN must preserve kept rows"
+    );
+
+    // 3. Legacy relational user table (CREATE TABLE without ENGINE)
+    db.query("CREATE TABLE legacy_t (id INT, val INT)").unwrap();
+    db.query("INSERT INTO legacy_t VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
+        .unwrap();
+    db.query("DELETE FROM legacy_t WHERE id NOT IN (SELECT id FROM keep_ids)")
+        .unwrap();
+    assert_eq!(
+        col_ints(&db, "SELECT id FROM legacy_t ORDER BY id"),
+        vec![2, 4],
+        "Legacy table DELETE NOT IN must preserve kept rows"
+    );
+    db.query("UPDATE legacy_t SET val = (SELECT MAX(id) FROM keep_ids) + 90 WHERE EXISTS (SELECT 1 FROM keep_ids WHERE id = 4) AND id = 2")
+        .unwrap();
+    assert_eq!(
+        col_ints(&db, "SELECT val FROM legacy_t ORDER BY id"),
+        vec![94, 40]
+    );
+    db.query("ALTER TABLE legacy_t DELETE WHERE id NOT IN (SELECT id FROM keep_ids WHERE id = 4)")
+        .unwrap();
+    assert_eq!(col_ints(&db, "SELECT id FROM legacy_t ORDER BY id"), vec![4]);
+
+    // 4. Built-in `spans` table (`DELETE FROM spans` and `ALTER TABLE spans DELETE WHERE`)
+    db.query("CREATE TABLE keep_users (uid String) ENGINE = MergeTree ORDER BY uid")
+        .unwrap();
+    db.query("INSERT INTO keep_users VALUES ('alice'), ('carol')")
+        .unwrap();
+    db.ingest_spans(vec![
+        mk_span("alice", "s_alice", 1000),
+        mk_span("bob", "s_bob", 2000),
+        mk_span("carol", "s_carol", 3000),
+        mk_span("dave", "s_dave", 4000),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+
+    db.query("DELETE FROM spans WHERE user_id NOT IN (SELECT uid FROM keep_users)")
+        .unwrap();
+    assert_eq!(
+        col_strings(&db, "SELECT user_id FROM spans ORDER BY user_id"),
+        vec!["alice", "carol"],
+        "DELETE FROM spans WHERE user_id NOT IN (SELECT ...) must preserve alice & carol"
+    );
+
+    db.query("ALTER TABLE spans DELETE WHERE user_id NOT IN (SELECT uid FROM keep_users WHERE uid = 'alice')")
+        .unwrap();
+    assert_eq!(
+        col_strings(&db, "SELECT user_id FROM spans ORDER BY user_id"),
+        vec!["alice"]
+    );
+}
+
+#[test]
+fn cold_tier_spans_delete_and_alter_delete_not_in_preserve_kept_users() {
+    let tmp = TempDirGuard::new("tdb_cold_spans");
+    let data_dir = tmp.0.join("db");
+    let cold_dir = tmp.0.join("cold_obj");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&cold_dir).unwrap();
+    let cold_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());
+
+    // Stage 4 spans into a flushed segment and tier that segment to cold remote object storage.
+    {
+        let segs_dir = data_dir.join("segments");
+        let mut store = ColumnarStore::open(&segs_dir).unwrap();
+        let spans = vec![
+            mk_span("alice", "cold_alice", 1_000),
+            mk_span("bob", "cold_bob", 2_000),
+            mk_span("carol", "cold_carol", 3_000),
+            mk_span("dave", "cold_dave", 4_000),
+        ];
+        let seg = store.flush_spans(&spans, 1, 4).unwrap();
+        let seg_id = seg.zonemap.segment_id;
+        let raw = fs::read(&seg.path).unwrap();
+        let rkey = "cold/seg_tdb.tseg".to_string();
+        cold_store.put(&rkey, &raw).unwrap();
+        store.mark_segment_cold(seg_id, rkey, cold_store.clone()).unwrap();
+    }
+
+    let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+    let mounted = db.attach_cold_object_store(cold_store.clone()).unwrap();
+    assert_eq!(mounted, 1, "expected 1 mounted cold segment");
+    assert_eq!(
+        col_strings(&db, "SELECT user_id FROM spans ORDER BY user_id"),
+        vec!["alice", "bob", "carol", "dave"]
+    );
+
+    db.query("CREATE TABLE keep_users (uid String) ENGINE = MergeTree ORDER BY uid")
+        .unwrap();
+    db.query("INSERT INTO keep_users VALUES ('alice'), ('carol')")
+        .unwrap();
+
+    // DELETE FROM spans on cold remote segment MUST use eval_ctx (precomputed NOT IN set),
+    // NOT eval_where_on_span (which drops ctx and deletes every cold span!).
+    db.query("DELETE FROM spans WHERE user_id NOT IN (SELECT uid FROM keep_users)")
+        .unwrap();
+    assert_eq!(
+        col_strings(&db, "SELECT user_id FROM spans ORDER BY user_id"),
+        vec!["alice", "carol"],
+        "cold-tier DELETE FROM spans NOT IN must preserve alice & carol"
+    );
+
+    // Tier a fresh cold remote segment in a clean DB and run ALTER TABLE spans DELETE NOT IN
+    // directly with no earlier DELETE so the remote cold-tier path is genuinely exercised!
+    let tmp2 = TempDirGuard::new("tdb_cold_alter");
+    let data_dir2 = tmp2.0.join("db");
+    let cold_dir2 = tmp2.0.join("cold_store");
+    fs::create_dir_all(&cold_dir2).unwrap();
+    let cold_store2: Arc<dyn ObjectStore> =
+        Arc::new(LocalFsObjectStore::new(&cold_dir2).unwrap());
+    {
+        let segs_dir2 = data_dir2.join("segments");
+        let mut store2 = ColumnarStore::open(&segs_dir2).unwrap();
+        let spans2 = vec![
+            mk_span("alice", "cold_alice", 10_000),
+            mk_span("bob", "cold_bob", 20_000),
+            mk_span("carol", "cold_carol", 30_000),
+            mk_span("dave", "cold_dave", 40_000),
+        ];
+        let seg2 = store2.flush_spans(&spans2, 1, 4).unwrap();
+        let seg_id2 = seg2.zonemap.segment_id;
+        let raw2 = fs::read(&seg2.path).unwrap();
+        let rkey2 = "cold/seg_tdb_alter.tseg".to_string();
+        cold_store2.put(&rkey2, &raw2).unwrap();
+        store2
+            .mark_segment_cold(seg_id2, rkey2, cold_store2.clone())
+            .unwrap();
+    }
+    let db2 = TrajectDb::open(DbConfig::new(&data_dir2)).unwrap();
+    let mounted2 = db2.attach_cold_object_store(cold_store2).unwrap();
+    assert_eq!(mounted2, 1, "expected 1 mounted cold segment for ALTER test");
+    db2.query("CREATE TABLE keep_users (uid String) ENGINE = MergeTree ORDER BY uid")
+        .unwrap();
+    db2.query("INSERT INTO keep_users VALUES ('alice'), ('carol')")
+        .unwrap();
+    db2.query("ALTER TABLE spans DELETE WHERE user_id NOT IN (SELECT uid FROM keep_users)")
+        .unwrap();
+    assert_eq!(
+        col_strings(&db2, "SELECT user_id FROM spans ORDER BY user_id"),
+        vec!["alice", "carol"],
+        "fresh cold-tier ALTER TABLE spans DELETE NOT IN must preserve alice & carol"
+    );
+}
+
+#[test]
+fn unflushed_span_trace_id_normalization_and_merkle_dml_no_deadlock() {
+    let tmp = TempDirGuard::new("tdb_traceid_merkle");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    let tid_upper = TraceId::new_random();
+    let tid_dashed = TraceId::new_random();
+    let tid_alter = TraceId::new_random();
+    let tid_keep = TraceId::new_random();
+
+    // Keep spans UNFLUSHED in memtable to test memtable pre-check trace_id normalization!
+    db.ingest_spans(vec![
+        mk_span_with_tid(tid_upper, "u1", "s_upper", 1_000),
+        mk_span_with_tid(tid_dashed, "u2", "s_dashed", 2_000),
+        mk_span_with_tid(tid_alter, "u3", "s_alter", 3_000),
+        mk_span_with_tid(tid_keep, "u4", "s_keep", 4_000),
+    ])
+    .unwrap();
+
+    let hex_upper = tid_upper.to_hex().to_ascii_uppercase();
+    let raw_dashed = tid_dashed.to_hex();
+    let uuid_dashed = format!(
+        "{}-{}-{}-{}-{}",
+        &raw_dashed[0..8],
+        &raw_dashed[8..12],
+        &raw_dashed[12..16],
+        &raw_dashed[16..20],
+        &raw_dashed[20..32],
+    );
+    let hex_alter = tid_alter.to_hex().to_ascii_uppercase();
+    let hex_keep = tid_keep.to_hex();
+
+    // 1. Uppercase trace_id DELETE FROM spans on unflushed span MUST match and flush
+    let d1 = db
+        .query(&format!("DELETE FROM spans WHERE trace_id = '{hex_upper}'"))
+        .unwrap();
+    assert_eq!(
+        d1.rows[0][1],
+        JsonValue::Int(1),
+        "DELETE FROM spans with uppercase trace_id must delete 1 unflushed span"
+    );
+
+    // 2. Dashed UUID trace_id DELETE FROM spans on unflushed span MUST match and flush
+    let d2 = db
+        .query(&format!("DELETE FROM spans WHERE trace_id = '{uuid_dashed}'"))
+        .unwrap();
+    assert_eq!(
+        d2.rows[0][1],
+        JsonValue::Int(1),
+        "DELETE FROM spans with dashed trace_id must delete 1 unflushed span"
+    );
+
+    // 3. ALTER TABLE spans DELETE WHERE with uppercase trace_id matches parity
+    let d3 = db
+        .query(&format!(
+            "ALTER TABLE spans DELETE WHERE trace_id = '{hex_alter}'"
+        ))
+        .unwrap();
+    assert_eq!(d3.rows[0][1], JsonValue::Int(1));
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["s_keep"]
+    );
+
+    // 4. MERKLE_LCA / DIVERGENCE_POINT / MERKLE_PREFIX_SHARE inside DML MUST fail closed
+    //    with InvalidArgument (never deadlock and never silently return NULL to delete rows!).
+    let tid_mem = TraceId::new_random();
+    db.ingest_spans(vec![mk_span_with_tid(tid_mem, "u5", "s_mem", 5_000)])
+        .unwrap();
+    let e_m1 = db
+        .query(&format!(
+            "DELETE FROM spans WHERE MERKLE_LCA(trace_id, '{hex_keep}') IS NULL"
+        ))
+        .expect_err("MERKLE_LCA in DELETE FROM spans must fail closed");
+    assert!(e_m1.to_string().contains("MERKLE_LCA"));
+    let e_m2 = db
+        .query(&format!(
+            "ALTER TABLE spans DELETE WHERE MERKLE_PREFIX_SHARE(trace_id, '{hex_keep}') > 0.5"
+        ))
+        .expect_err("MERKLE_PREFIX_SHARE in ALTER TABLE spans DELETE must fail closed");
+    assert!(e_m2.to_string().contains("MERKLE_PREFIX_SHARE"));
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["s_keep", "s_mem"],
+        "failed Merkle DML must leave all spans intact"
+    );
+
+    db.query("CREATE TABLE legacy_m (id INT, v INT)").unwrap();
+    db.query("INSERT INTO legacy_m VALUES (1, 10)").unwrap();
+    let e_m3 = db
+        .query(&format!(
+            "UPDATE legacy_m SET v = DIVERGENCE_POINT('{hex_keep}', '{}')",
+            tid_mem.to_hex()
+        ))
+        .expect_err("DIVERGENCE_POINT in UPDATE must fail closed");
+    assert!(e_m3.to_string().contains("DIVERGENCE_POINT"));
+    let e_m4 = db
+        .query(&format!(
+            "ALTER TABLE legacy_m UPDATE v = DIVERGENCE_POINT('{hex_keep}', '{}') WHERE id = 1",
+            tid_mem.to_hex()
+        ))
+        .expect_err("DIVERGENCE_POINT in ALTER UPDATE must fail closed");
+    assert!(e_m4.to_string().contains("DIVERGENCE_POINT"));
+    assert_eq!(col_ints(&db, "SELECT id FROM legacy_m"), vec![1]);
+}
+
+#[test]
+fn dml_subquery_3vl_null_errors_correlated_fail_closed_rbac_and_rls() {
+    let tmp = TempDirGuard::new("tdb_safety");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    db.query("CREATE TABLE items (id Int64, val Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO items VALUES (1, 10), (2, 20), (3, 30)")
+        .unwrap();
+    db.query("CREATE TABLE two_rows (v Int64) ENGINE = MergeTree ORDER BY v")
+        .unwrap();
+    db.query("INSERT INTO two_rows VALUES (10), (20)").unwrap();
+
+    // 1. SQL 3VL: NOT IN (subquery containing NULL) must evaluate to UNKNOWN -> delete 0 rows!
+    db.query("CREATE TABLE nullable_ids (id Nullable(Int64)) ENGINE = MergeTree ORDER BY tuple()")
+        .unwrap();
+    db.query("INSERT INTO nullable_ids VALUES (1), (NULL)")
+        .unwrap();
+    db.query("DELETE FROM items WHERE id NOT IN (SELECT id FROM nullable_ids)")
+        .unwrap();
+    assert_eq!(
+        col_ints(&db, "SELECT id FROM items ORDER BY id"),
+        vec![1, 2, 3],
+        "NOT IN subquery containing NULL must delete 0 rows per SQL 3VL"
+    );
+
+    // 2. Uncorrelated NOT EXISTS positive control
+    db.query("DELETE FROM items WHERE NOT EXISTS (SELECT 1 FROM two_rows WHERE v = 10)")
+        .unwrap();
+    assert_eq!(
+        col_ints(&db, "SELECT id FROM items ORDER BY id"),
+        vec![1, 2, 3],
+        "uncorrelated NOT EXISTS over non-empty subquery must delete 0 rows"
+    );
+    db.query("DELETE FROM items WHERE id = 3 AND NOT EXISTS (SELECT 1 FROM two_rows WHERE v = 999)")
+        .unwrap();
+    assert_eq!(col_ints(&db, "SELECT id FROM items ORDER BY id"), vec![1, 2]);
+    db.query("INSERT INTO items VALUES (3, 30)").unwrap();
+
+    // 3. Missing table in subquery MUST fail closed with 0 rows deleted!
+    let err = db
+        .query("DELETE FROM items WHERE id NOT IN (SELECT id FROM missing_table_xyz)")
+        .expect_err("missing table in DELETE subquery must error");
+    assert!(
+        err.to_string().contains("missing_table_xyz") || !err.to_string().is_empty(),
+        "unexpected error: {err}"
+    );
+    assert_eq!(col_ints(&db, "SELECT id FROM items ORDER BY id"), vec![1, 2, 3]);
+
+    // 4. Multi-row scalar subquery in DELETE & UPDATE must fail closed atomically (0 rows changed)
+    let err_del = db
+        .query("DELETE FROM items WHERE id = 1 OR val = (SELECT v FROM two_rows)")
+        .expect_err("multi-row scalar subquery in DELETE must error");
+    assert!(
+        err_del.to_string().contains("more than one row"),
+        "unexpected error: {err_del}"
+    );
+    assert_eq!(
+        col_ints(&db, "SELECT id FROM items ORDER BY id"),
+        vec![1, 2, 3],
+        "failed DELETE must modify 0 rows"
+    );
+
+    let err_upd = db
+        .query("UPDATE items SET val = 999 WHERE id = 1 OR val = (SELECT v FROM two_rows)")
+        .expect_err("multi-row scalar subquery in UPDATE WHERE must error");
+    assert!(
+        err_upd.to_string().contains("more than one row"),
+        "unexpected error: {err_upd}"
+    );
+    assert_eq!(
+        col_ints(&db, "SELECT val FROM items ORDER BY id"),
+        vec![10, 20, 30],
+        "failed UPDATE WHERE must modify 0 rows atomically"
+    );
+
+    let err_set = db
+        .query("UPDATE items SET val = (SELECT v FROM two_rows) WHERE id = 1")
+        .expect_err("multi-row scalar subquery in UPDATE SET must error");
+    assert!(
+        err_set.to_string().contains("more than one row"),
+        "unexpected error: {err_set}"
+    );
+    assert_eq!(
+        col_ints(&db, "SELECT val FROM items ORDER BY id"),
+        vec![10, 20, 30],
+        "failed UPDATE SET must modify 0 rows atomically"
+    );
+
+    // 5. Correlated subquery in DELETE & UPDATE must fail closed cleanly:
+    //    (a) explicit table-qualified correlation
+    let err_corr = db
+        .query("DELETE FROM items WHERE EXISTS (SELECT 1 FROM two_rows tw WHERE tw.v = items.val)")
+        .expect_err("correlated subquery in DELETE must fail closed");
+    assert!(
+        err_corr.to_string().to_ascii_lowercase().contains("correlated"),
+        "expected correlated error, got: {err_corr}"
+    );
+    assert_eq!(col_ints(&db, "SELECT id FROM items ORDER BY id"), vec![1, 2, 3]);
+
+    //    (b) self-aliased NOT EXISTS (`ev.k` in `FROM ev e2` — previously missed by alias set!)
+    db.query("CREATE TABLE ev (k Int64, ts Int64, outer_only Int64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO ev VALUES (1, 100, 7), (1, 200, 8), (2, 100, 9)")
+        .unwrap();
+    let err_self_alias = db
+        .query("DELETE FROM ev WHERE NOT EXISTS (SELECT 1 FROM ev e2 WHERE e2.k = ev.k AND e2.ts > ev.ts)")
+        .expect_err("self-aliased correlated NOT EXISTS in DELETE must fail closed");
+    assert!(
+        err_self_alias
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("correlated"),
+        "expected correlated error for self-aliased NOT EXISTS, got: {err_self_alias}"
+    );
+    assert_eq!(
+        col_ints(&db, "SELECT ts FROM ev ORDER BY k, ts"),
+        vec![100, 200, 100],
+        "self-aliased correlated NOT EXISTS must delete 0 rows"
+    );
+
+    //    (c) unqualified outer column inside spans subquery & CTE subquery
+    let err_spans_corr = db
+        .query("DELETE FROM ev WHERE EXISTS (SELECT 1 FROM spans WHERE step_index = outer_only)")
+        .expect_err("unqualified outer column in spans DML subquery must fail closed");
+    assert!(
+        err_spans_corr
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("correlated"),
+        "expected correlated error for unqualified outer col in spans subquery, got: {err_spans_corr}"
+    );
+    let err_cte_corr = db
+        .query("DELETE FROM ev WHERE EXISTS (WITH c AS (SELECT v FROM two_rows) SELECT v FROM c WHERE v = outer_only)")
+        .expect_err("unqualified outer column in CTE DML subquery must fail closed");
+    assert!(
+        err_cte_corr
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("correlated"),
+        "expected correlated error for unqualified outer col in CTE subquery, got: {err_cte_corr}"
+    );
+    assert_eq!(col_ints(&db, "SELECT ts FROM ev ORDER BY k, ts"), vec![100, 200, 100]);
+
+    let err_corr_upd = db
+        .query("UPDATE items SET val = 0 WHERE EXISTS (SELECT 1 FROM two_rows tw WHERE tw.v = items.val)")
+        .expect_err("correlated subquery in UPDATE must fail closed");
+    assert!(
+        err_corr_upd.to_string().to_ascii_lowercase().contains("correlated"),
+        "expected correlated error, got: {err_corr_upd}"
+    );
+    assert_eq!(col_ints(&db, "SELECT val FROM items ORDER BY id"), vec![10, 20, 30]);
+
+    // 6. RBAC enforcement on subquery table using a `limited_writer`-OWNED target table
+    //    so `check_owner_access` succeeds on the target and the error genuinely names `secret_tbl`!
+    db.query("CREATE TABLE secret_tbl (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO secret_tbl VALUES (1)").unwrap();
+
+    let mut allowed = HashSet::new();
+    allowed.insert("lw_items".into());
+    allowed.insert("lw_keep".into());
+    allowed.insert("items".into());
+    db.create_role_or_replace(RoleDef {
+        role_name: "limited_writer".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: allowed,
+        api_key: Some("key_lw".into()),
+        created_ns: 1,
+    })
+    .unwrap();
+
+    db.query_as_role(
+        "CREATE TABLE lw_items (id Int64, val Int64) ENGINE = MergeTree ORDER BY id",
+        Some("limited_writer"),
+    )
+    .unwrap();
+    db.query_as_role(
+        "INSERT INTO lw_items VALUES (1, 10), (2, 20), (3, 30)",
+        Some("limited_writer"),
+    )
+    .unwrap();
+    db.query_as_role(
+        "CREATE TABLE lw_keep (id Int64) ENGINE = MergeTree ORDER BY id",
+        Some("limited_writer"),
+    )
+    .unwrap();
+    db.query_as_role("INSERT INTO lw_keep VALUES (2)", Some("limited_writer"))
+        .unwrap();
+
+    // Target `lw_items` is owned by `limited_writer`, subquery `secret_tbl` is NOT allowed ->
+    // denial MUST explicitly name `secret_tbl`!
+    let rbac_err = db
+        .query_as_role(
+            "DELETE FROM lw_items WHERE id NOT IN (SELECT id FROM secret_tbl)",
+            Some("limited_writer"),
+        )
+        .expect_err("role without SELECT on secret_tbl must be denied in DELETE subquery");
+    let rbac_msg = rbac_err.to_string();
+    assert!(
+        rbac_msg.contains("secret_tbl")
+            && (rbac_msg.to_ascii_lowercase().contains("permission")
+                || rbac_msg.to_ascii_lowercase().contains("denied")),
+        "expected RBAC denial naming 'secret_tbl', got: {rbac_msg}"
+    );
+    assert_eq!(
+        col_ints(&db, "SELECT id FROM lw_items ORDER BY id"),
+        vec![1, 2, 3],
+        "RBAC-denied DELETE subquery must delete 0 rows"
+    );
+
+    // Owner check MUST run BEFORE subquery execution on admin-owned `items` (no secret_tbl leak!)
+    let owner_err = db
+        .query_as_role(
+            "DELETE FROM items WHERE id NOT IN (SELECT id FROM secret_tbl)",
+            Some("limited_writer"),
+        )
+        .expect_err("non-owner DELETE on admin-owned table must fail at owner check first");
+    assert!(
+        !owner_err.to_string().contains("secret_tbl"),
+        "owner check must run before subquery execution (must not leak secret_tbl): {owner_err}"
+    );
+
+    // Positive control: `limited_writer` CAN delete from `lw_items` using its allowed `lw_keep`
+    db.query_as_role(
+        "DELETE FROM lw_items WHERE id NOT IN (SELECT id FROM lw_keep)",
+        Some("limited_writer"),
+    )
+    .unwrap();
+    assert_eq!(col_ints(&db, "SELECT id FROM lw_items ORDER BY id"), vec![2]);
+
+    // 7. RLS policy on `keep_rls` subquery table: DELETE as tenant must see ONLY tenant's
+    //    RLS-filtered rows in `keep_rls`, matching the same-role SELECT count!
+    db.query("CREATE TABLE keep_rls (id Int64, tenant String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO keep_rls VALUES (1, 'tenant_a'), (2, 'tenant_b'), (3, 'tenant_a')")
+        .unwrap();
+
+    let mut tenant_allowed = HashSet::new();
+    tenant_allowed.insert("keep_rls".into());
+    tenant_allowed.insert("tenant_target".into());
+    db.create_role_or_replace(RoleDef {
+        role_name: "role_tenant_a".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: tenant_allowed,
+        api_key: Some("key_ta".into()),
+        created_ns: 2,
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "rls_keep_ta".into(),
+        table_name: "keep_rls".into(),
+        role_name: "role_tenant_a".into(),
+        filter_column: "tenant".into(),
+        filter_value: "tenant_a".into(),
+        created_ns: 2,
+    })
+    .unwrap();
+    db.query_as_role(
+        "CREATE TABLE tenant_target (id Int64) ENGINE = MergeTree ORDER BY id",
+        Some("role_tenant_a"),
+    )
+    .unwrap();
+    db.query_as_role(
+        "INSERT INTO tenant_target VALUES (1), (2), (3), (4)",
+        Some("role_tenant_a"),
+    )
+    .unwrap();
+
+    // Same-role SELECT sees rows matching `id NOT IN (SELECT id FROM keep_rls)`:
+    // Under RLS, `keep_rls` only exposes `{1, 3}` to `role_tenant_a`, so NOT IN matches `{2, 4}` (count = 2).
+    let expected_select_cnt = db
+        .query_as_role(
+            "SELECT id FROM tenant_target WHERE id NOT IN (SELECT id FROM keep_rls) ORDER BY id",
+            Some("role_tenant_a"),
+        )
+        .unwrap()
+        .rows
+        .len();
+    assert_eq!(expected_select_cnt, 2);
+
+    let del_rls = db
+        .query_as_role(
+            "DELETE FROM tenant_target WHERE id NOT IN (SELECT id FROM keep_rls)",
+            Some("role_tenant_a"),
+        )
+        .unwrap();
+    assert_eq!(
+        del_rls.rows[0][1],
+        JsonValue::Int(expected_select_cnt as i64),
+        "RLS-scoped DELETE affected count must match same-role SELECT count"
+    );
+    assert_eq!(
+        col_ints(&db, "SELECT id FROM tenant_target ORDER BY id"),
+        vec![1, 3],
+        "tenant_b's id=2 in keep_rls must NOT be visible to role_tenant_a's DELETE subquery"
+    );
+}
+
+
+#[test]
+fn nested_unqualified_derived_observations_service_name_oracle_and_default() {
+    let tmp = TempDirGuard::new("tdb_hardening");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    // 1. Unqualified outer column two levels down MUST fail closed with InvalidArgument, 2 rows left
+    db.query("CREATE TABLE ev (k Int64, outer_only Int64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO ev VALUES (1, 7), (2, 8)").unwrap();
+    db.query("CREATE TABLE a (k2 Int64) ENGINE = MergeTree ORDER BY k2")
+        .unwrap();
+    db.query("INSERT INTO a VALUES (1)").unwrap();
+    db.query("CREATE TABLE b (z Int64) ENGINE = MergeTree ORDER BY z")
+        .unwrap();
+    db.query("INSERT INTO b VALUES (7)").unwrap();
+
+    let e_nest = db
+        .query("DELETE FROM ev WHERE k NOT IN (SELECT k2 FROM a WHERE EXISTS (SELECT 1 FROM b WHERE z = outer_only))")
+        .expect_err("unqualified outer column 2 levels down must be rejected as correlated");
+    assert!(
+        e_nest.to_string().to_ascii_lowercase().contains("correlated"),
+        "unexpected nested-unqualified error: {e_nest}"
+    );
+    assert_eq!(col_ints(&db, "SELECT k FROM ev ORDER BY k"), vec![1, 2]);
+
+    // 2. Outer reference inside a derived table MUST fail closed with InvalidArgument, 2 rows left
+    let e_derived = db
+        .query("DELETE FROM ev WHERE k NOT IN (SELECT kk FROM (SELECT k2 AS kk FROM a WHERE a.k2 = ev.outer_only) d)")
+        .expect_err("outer ref inside derived table must be rejected as correlated");
+    assert!(
+        e_derived
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("correlated"),
+        "unexpected derived-table error: {e_derived}"
+    );
+    assert_eq!(col_ints(&db, "SELECT k FROM ev ORDER BY k"), vec![1, 2]);
+
+    // 3. Unflushed span `ALTER TABLE observations DELETE WHERE trace_id='<UPPER hex>'` deletes 1
+    let tid_obs = TraceId::new_random();
+    let tid_obs_keep = TraceId::new_random();
+    let mut sp_obs = mk_span_with_tid(tid_obs, "u1", "obs_del", 1_000);
+    sp_obs
+        .attributes
+        .insert("service_name".into(), JsonValue::String("api".into()));
+    let mut sp_keep = mk_span_with_tid(tid_obs_keep, "u2", "obs_keep", 2_000);
+    sp_keep
+        .attributes
+        .insert("service_name".into(), JsonValue::String("worker".into()));
+    db.ingest_spans(vec![sp_obs, sp_keep]).unwrap();
+    let upper_hex = tid_obs.to_hex().to_ascii_uppercase();
+    let d_obs = db
+        .query(&format!(
+            "ALTER TABLE observations DELETE WHERE trace_id = '{upper_hex}'"
+        ))
+        .unwrap();
+    assert_eq!(
+        d_obs.rows[0][1],
+        JsonValue::Int(1),
+        "ALTER TABLE observations DELETE must normalize uppercase trace_id"
+    );
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["obs_keep"]
+    );
+
+    // 4. `service_name` (and other span_to_row columns) in DML subquery MUST NOT be falsely flagged correlated
+    let tid_api = TraceId::new_random();
+    let mut sp_api = mk_span_with_tid(tid_api, "u3", "api_span", 3_000);
+    sp_api
+        .attributes
+        .insert("service_name".into(), JsonValue::String("api".into()));
+    db.ingest_spans(vec![sp_api]).unwrap();
+    db.flush().unwrap();
+    db.query("CREATE TABLE lbl (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+        .unwrap();
+    db.query(&format!(
+        "INSERT INTO lbl VALUES ('{}'), ('{}')",
+        tid_api.to_hex(),
+        tid_obs_keep.to_hex()
+    ))
+    .unwrap();
+    let expected_cnt = db
+        .query("SELECT count(*) FROM lbl WHERE trace_id IN (SELECT trace_id FROM spans WHERE service_name = 'api')")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(expected_cnt, 1);
+    let del_lbl = db
+        .query("DELETE FROM lbl WHERE trace_id IN (SELECT trace_id FROM spans WHERE service_name = 'api')")
+        .unwrap();
+    assert_eq!(del_lbl.rows[0][1], JsonValue::Int(expected_cnt));
+    assert_eq!(
+        col_strings(&db, "SELECT trace_id FROM lbl"),
+        vec![tid_obs_keep.to_hex()]
+    );
+
+    // 5. `ADD COLUMN .. DEFAULT (SELECT 1), DELETE WHERE ..` must fail BEFORE adding the column
+    db.query("CREATE TABLE add_def (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO add_def VALUES (1), (2)").unwrap();
+    let _ = db
+        .query("ALTER TABLE add_def ADD COLUMN c Int64 DEFAULT (SELECT 1), DELETE WHERE id = 1")
+        .expect_err("DEFAULT (SELECT 1) in ALTER ADD COLUMN must fail closed");
+    assert_eq!(
+        col_ints(&db, "SELECT id FROM add_def ORDER BY id"),
+        vec![1, 2],
+        "aborted ALTER ADD COLUMN DEFAULT must not execute subsequent DELETE"
+    );
+    let cols_after = db.custom_tables().describe_table("add_def").unwrap();
+    assert!(
+        !cols_after.columns.iter().any(|c| c.name == "c"),
+        "failed ADD COLUMN DEFAULT must not leave column 'c' added"
+    );
+
+    // 6. Schema oracle: denied table returns permission denied for both real and fake columns
+    db.query("CREATE TABLE secret_o (real_col Int64) ENGINE = MergeTree ORDER BY real_col")
+        .unwrap();
+    let mut allowed_dml = std::collections::HashSet::new();
+    allowed_dml.insert("r_own".to_string());
+    db.create_role_or_replace(RoleDef {
+        role_name: "dml_r".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: allowed_dml,
+        api_key: Some("key_dml_r".into()),
+        created_ns: 1,
+    })
+    .unwrap();
+    db.query_as_role(
+        "CREATE TABLE r_own (k Int64) ENGINE = MergeTree ORDER BY k",
+        Some("dml_r"),
+    )
+    .unwrap();
+    let e_real = db
+        .query_as_role(
+            "DELETE FROM r_own WHERE k IN (SELECT real_col FROM secret_o)",
+            Some("dml_r"),
+        )
+        .expect_err("denied table with real col must fail");
+    let e_fake = db
+        .query_as_role(
+            "DELETE FROM r_own WHERE k IN (SELECT nonexistent_col FROM secret_o)",
+            Some("dml_r"),
+        )
+        .expect_err("denied table with fake col must fail");
+    assert!(
+        e_real.to_string().to_ascii_lowercase().contains("permission denied")
+            && e_fake.to_string().to_ascii_lowercase().contains("permission denied"),
+        "denied table must return permission denied for both real and fake cols: real={e_real}, fake={e_fake}"
+    );
+}
+
+#[test]
+fn json_path_and_attributes_outer_refs_fail_closed() {
+    let tmp = TempDirGuard::new("tdb_json_attr");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+
+    // 1. `ev.meta->'x'` (a JSON path on the DML target) inside a derived table is an outer
+    //    reference: it must be rejected as correlated, not run as an empty NOT IN set.
+    db.query("CREATE TABLE ev (k Int64, meta String) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO ev VALUES (1, 'm1'), (2, 'm2')").unwrap();
+    db.query("CREATE TABLE a (k2 Int64) ENGINE = MergeTree ORDER BY k2")
+        .unwrap();
+    db.query("INSERT INTO a VALUES (1)").unwrap();
+    let e_json = db
+        .query("DELETE FROM ev WHERE k NOT IN (SELECT kk FROM (SELECT k2 AS kk FROM a WHERE a.k2 = ev.meta->'x') d)")
+        .expect_err("JSON path on the DML target inside a derived table must be rejected as correlated");
+    assert!(
+        e_json.to_string().to_ascii_lowercase().contains("correlated"),
+        "unexpected derived-table JSON path error: {e_json}"
+    );
+    assert_eq!(col_ints(&db, "SELECT k FROM ev ORDER BY k"), vec![1, 2]);
+
+    // 2. `attributes.tag` in a subquery over a table with no `attributes` column can only reach
+    //    the outer span row: it must be rejected as correlated and delete no span.
+    let mut sp_gone = mk_span("u1", "attr_gone", 1_000);
+    sp_gone
+        .attributes
+        .insert("tag".into(), JsonValue::String("gone".into()));
+    let mut sp_gone2 = mk_span("u2", "attr_gone2", 2_000);
+    sp_gone2
+        .attributes
+        .insert("tag".into(), JsonValue::String("gone2".into()));
+    let mut sp_keep = mk_span("u3", "attr_keep", 3_000);
+    sp_keep
+        .attributes
+        .insert("tag".into(), JsonValue::String("keep".into()));
+    let keep_tid = sp_keep.trace_id.to_hex();
+    db.ingest_spans(vec![sp_gone, sp_gone2, sp_keep]).unwrap();
+    db.flush().unwrap();
+    db.query("CREATE TABLE lbl (trace_id String, tag String) ENGINE = MergeTree ORDER BY trace_id")
+        .unwrap();
+    db.query(&format!("INSERT INTO lbl VALUES ('{keep_tid}', 'keep')"))
+        .unwrap();
+    let e_attr = db
+        .query("DELETE FROM spans WHERE trace_id NOT IN (SELECT trace_id FROM lbl WHERE lbl.tag = attributes.tag)")
+        .expect_err("attributes.<key> with no in-scope attributes column must be rejected as correlated");
+    assert!(
+        e_attr.to_string().to_ascii_lowercase().contains("correlated"),
+        "unexpected attributes error: {e_attr}"
+    );
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["attr_gone", "attr_gone2", "attr_keep"],
+        "a rejected DELETE must leave every span"
+    );
+
+    // 3. Positive controls: `attributes.<key>` and `attributes->'key'` against `FROM spans` bind
+    //    to the subquery's own span row, so these stay uncorrelated and run.
+    db.query("DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE attributes.tag = 'gone')")
+        .unwrap();
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["attr_gone2", "attr_keep"]
+    );
+    db.query("DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE attributes->'tag' = 'gone2')")
+        .unwrap();
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["attr_keep"]
+    );
+}
+
+/// Trace rows carry the merged span `attributes`, so a subquery over `traces` that reads
+/// `attributes->'k'` or `attributes.k` reads its own trace row. It is uncorrelated and must run
+/// for a custom-table target and for `spans`, not be rejected as correlated.
+#[test]
+fn traces_subquery_reading_attributes_is_not_rejected() {
+    let tmp = TempDirGuard::new("tdb_traces_attr");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+    let mut gone = mk_span("u1", "trace_attr_gone", 1_000);
+    gone.attributes
+        .insert("tag".into(), JsonValue::String("gone".into()));
+    let mut keep = mk_span("u2", "trace_attr_keep", 2_000);
+    keep.attributes
+        .insert("tag".into(), JsonValue::String("keep".into()));
+    let gone_tid = gone.trace_id.to_hex();
+    let keep_tid = keep.trace_id.to_hex();
+    db.ingest_spans(vec![gone, keep]).unwrap();
+    db.flush().unwrap();
+    db.query("CREATE TABLE lbl_tr (trace_id String, note String) ENGINE = MergeTree ORDER BY trace_id")
+        .unwrap();
+    db.query(&format!(
+        "INSERT INTO lbl_tr VALUES ('{gone_tid}', 'g'), ('{keep_tid}', 'k')"
+    ))
+    .unwrap();
+
+    // 1. `attributes->'tag'` over traces, custom-table target (which has no `attributes`).
+    db.query("DELETE FROM lbl_tr WHERE trace_id IN (SELECT trace_id FROM traces WHERE attributes->'tag' = 'gone')")
+        .unwrap_or_else(|e| panic!("traces subquery reading attributes->'tag' must run: {e}"));
+    assert_eq!(col_strings(&db, "SELECT note FROM lbl_tr ORDER BY note"), vec!["k"]);
+
+    // 2. `attributes.tag` over traces: not rejected, and it deletes exactly the rows whose trace
+    //    the same traces filter selects.
+    let count = |sql: &str| {
+        db.query(sql)
+            .unwrap_or_else(|e| panic!("SQL failed: {sql}: {e}"))
+            .rows[0][0]
+            .as_i64()
+            .unwrap_or_else(|| panic!("expected a count from {sql}"))
+    };
+    let selected = count("SELECT count() FROM traces WHERE attributes.tag = 'keep'");
+    let res = db
+        .query("DELETE FROM lbl_tr WHERE trace_id IN (SELECT trace_id FROM traces WHERE attributes.tag = 'keep')")
+        .unwrap_or_else(|e| panic!("traces subquery reading attributes.tag must run: {e}"));
+    assert_eq!(
+        res.rows[0][1].as_i64(),
+        Some(selected),
+        "affected rows must match the traces filter"
+    );
+    assert_eq!(count("SELECT count() FROM lbl_tr"), 1 - selected);
+
+    // 3. `attributes->'tag'` over traces with `spans` as the target.
+    db.query("DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM traces WHERE attributes->'tag' = 'gone')")
+        .unwrap_or_else(|e| panic!("traces subquery reading attributes->'tag' must run for spans: {e}"));
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["trace_attr_keep"]
+    );
+}
+
+/// The live P0 shape: a self-referencing `DELETE FROM spans ... NOT IN (SELECT trace_id FROM
+/// spans WHERE user_id = 'u1')` deletes only the non-`u1` spans, memtable-only and flushed, in
+/// both the `NOT IN` and `NOT (... IN ...)` forms, and the deletion survives a reopen.
+#[test]
+fn self_referencing_spans_not_in_memtable_flushed_and_reopen() {
+    let forms = [
+        "DELETE FROM spans WHERE trace_id NOT IN (SELECT trace_id FROM spans WHERE user_id = 'u1')",
+        "DELETE FROM spans WHERE NOT (trace_id IN (SELECT trace_id FROM spans WHERE user_id = 'u1'))",
+    ];
+    let users = ["u0", "u1", "u2"];
+    let total = 30usize;
+    let kept = (0..total).filter(|i| i % 3 == 1).count();
+    for sql in forms {
+        for flushed in [false, true] {
+            let tmp = TempDirGuard::new("tdb_p0_self_ref");
+            {
+                let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+                let spans: Vec<Span> = (0..total)
+                    .map(|i| mk_span(users[i % 3], &format!("p0_{i}"), 1_000 + 10 * i as u64))
+                    .collect();
+                db.ingest_spans(spans).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                let select_cnt = db
+                    .query("SELECT trace_id FROM spans WHERE trace_id NOT IN (SELECT trace_id FROM spans WHERE user_id = 'u1')")
+                    .unwrap()
+                    .rows
+                    .len();
+                assert_eq!(select_cnt, total - kept, "SELECT parity (flushed={flushed})");
+                let res = db
+                    .query(sql)
+                    .unwrap_or_else(|e| panic!("{sql} failed (flushed={flushed}): {e}"));
+                assert_eq!(
+                    res.rows[0][1],
+                    JsonValue::Int(select_cnt as i64),
+                    "affected count must equal the same SELECT count: {sql} (flushed={flushed})"
+                );
+                let left = col_strings(&db, "SELECT user_id FROM spans");
+                assert_eq!(left.len(), kept, "{sql} (flushed={flushed}) must keep every u1 span");
+                assert!(
+                    left.iter().all(|u| u == "u1"),
+                    "{sql} (flushed={flushed}) left non-u1 spans: {left:?}"
+                );
+            }
+            let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+            let left = col_strings(&db, "SELECT user_id FROM spans");
+            assert_eq!(
+                left.len(),
+                kept,
+                "{sql} (flushed={flushed}): deletion must hold after reopen"
+            );
+            assert!(
+                left.iter().all(|u| u == "u1"),
+                "{sql} (flushed={flushed}): non-u1 spans came back after reopen: {left:?}"
+            );
+        }
+    }
+}
+
+/// Migration statements run in replicated-apply mode, where the newer DML correlation checks are
+/// off, so `apply_migrations_dir` runs the full check before each statement. A migration with the
+/// derived-table JSON-path `DELETE` fails as correlated and deletes nothing; the same migration
+/// without the outer reference applies.
+#[test]
+fn migration_file_correlated_dml_fails_closed() {
+    let tmp = TempDirGuard::new("tdb_migration");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+    let mig_dir = tmp.0.join("migrations");
+    fs::create_dir_all(&mig_dir).unwrap();
+    fs::write(
+        mig_dir.join("0000_tables.sql"),
+        "CREATE TABLE ev (k Int64, meta String) ENGINE = MergeTree ORDER BY k;\n\
+         INSERT INTO ev VALUES (1, 'm1'), (2, 'm2');\n\
+         CREATE TABLE a (k2 Int64) ENGINE = MergeTree ORDER BY k2;\n\
+         INSERT INTO a VALUES (1);\n",
+    )
+    .unwrap();
+    db.apply_migrations_dir(&mig_dir, None)
+        .expect("the table migration applies");
+    assert_eq!(col_ints(&db, "SELECT k FROM ev ORDER BY k"), vec![1, 2]);
+
+    fs::write(
+        mig_dir.join("0001_purge.sql"),
+        "DELETE FROM ev WHERE k NOT IN \
+         (SELECT kk FROM (SELECT k2 AS kk FROM a WHERE a.k2 = ev.meta->'x') d);\n",
+    )
+    .unwrap();
+    let err = db
+        .apply_migrations_dir(&mig_dir, None)
+        .expect_err("a correlated migration DELETE must fail closed");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("correlated"),
+        "unexpected migration error: {err}"
+    );
+    assert_eq!(
+        col_ints(&db, "SELECT k FROM ev ORDER BY k"),
+        vec![1, 2],
+        "a refused migration DELETE must delete nothing"
+    );
+
+    // Positive control: without the outer reference the migration applies.
+    fs::remove_file(mig_dir.join("0001_purge.sql")).unwrap();
+    fs::write(
+        mig_dir.join("0001_purge_fixed.sql"),
+        "DELETE FROM ev WHERE k NOT IN \
+         (SELECT kk FROM (SELECT k2 AS kk FROM a WHERE a.k2 = 1) d);\n",
+    )
+    .unwrap();
+    db.apply_migrations_dir(&mig_dir, None)
+        .expect("an uncorrelated migration DELETE applies");
+    assert_eq!(col_ints(&db, "SELECT k FROM ev ORDER BY k"), vec![1]);
+}
