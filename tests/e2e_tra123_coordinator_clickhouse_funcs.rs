@@ -421,3 +421,133 @@ fn two_shard_derived_outer_rebucket_refused_across_protocols() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn coordinator_not_uint8_totypename_order_by_tuple_and_interval_parity() {
+    let dir = make_temp_dir("coord_not_uint8_parity");
+    let reference = TrajectDb::open(DbConfig::new(dir.join("reference"))).unwrap();
+    let mut shard_dbs = Vec::new();
+    let mut shard_srvs = Vec::new();
+    let mut spec_parts = Vec::new();
+    for sid in 0..2u32 {
+        let db = TrajectDb::open(DbConfig::new(dir.join(format!("shard_{sid}")))).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+        spec_parts.push(format!("{sid}=http://{}", srv.addr));
+        shard_dbs.push(db);
+        shard_srvs.push(srv);
+    }
+
+    let ddl = "CREATE TABLE flags (id Int64, grp String, is_deleted UInt8, maybe_flag Nullable(UInt8), ts Int64) ENGINE = MergeTree ORDER BY id";
+    reference.query(ddl).unwrap();
+    for db in &shard_dbs {
+        db.query(ddl).unwrap();
+    }
+
+    // Split rows across shard 0 and shard 1; reference holds the union.
+    let s0_ins = format!(
+        "INSERT INTO flags VALUES (1, 'alpha', 0, 0, {MIN_TS}), (2, 'beta', 1, 1, {MAX_TS})"
+    );
+    let s1_ins = format!(
+        "INSERT INTO flags VALUES (3, 'alpha', 0, NULL, {MIN_TS}), (4, 'gamma', 1, 0, {MAX_TS})"
+    );
+    shard_dbs[0].query(&s0_ins).unwrap();
+    shard_dbs[1].query(&s1_ins).unwrap();
+    reference.query(&s0_ins).unwrap();
+    reference.query(&s1_ins).unwrap();
+
+    let ring = parse_shard_spec(&spec_parts.join(",")).unwrap();
+    let coord =
+        spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let coord_addr = coord.addr.clone();
+
+    let run_sql = |sql: &str| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.into()).to_canonical_string()
+        );
+        http_request(&coord_addr, "POST", "/api/v1/query", &body)
+    };
+
+    // 1. NOT over a UInt8 (0/1) column across two shards: WHERE, projection, and HAVING.
+    let not_where_sql =
+        "SELECT id FROM (SELECT id, is_deleted FROM flags) WHERE NOT is_deleted ORDER BY id";
+    assert_eq!(
+        json_rows(&coord_addr, not_where_sql),
+        vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(3)]],
+        "WHERE NOT is_deleted across two shards"
+    );
+    assert_eq!(
+        json_rows(&coord_addr, not_where_sql),
+        reference.query(not_where_sql).unwrap().rows
+    );
+
+    let not_proj_sql = "SELECT id, NOT is_deleted AS active, NOT maybe_flag AS maybe_active FROM (SELECT id, is_deleted, maybe_flag FROM flags) ORDER BY id";
+    let not_proj_rows = json_rows(&coord_addr, not_proj_sql);
+    assert_eq!(
+        not_proj_rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Bool(true), JsonValue::Bool(true)],
+            vec![JsonValue::Int(2), JsonValue::Bool(false), JsonValue::Bool(false)],
+            vec![JsonValue::Int(3), JsonValue::Bool(true), JsonValue::Null],
+            vec![JsonValue::Int(4), JsonValue::Bool(false), JsonValue::Bool(true)],
+        ],
+        "SELECT NOT is_deleted / NOT maybe_flag across two shards"
+    );
+
+    let not_having_dremel_sql =
+        "SELECT grp, min(is_deleted) AS d FROM flags GROUP BY grp HAVING NOT min(is_deleted) ORDER BY grp";
+    assert_eq!(
+        json_rows(&coord_addr, not_having_dremel_sql),
+        vec![vec![JsonValue::String("alpha".into()), JsonValue::Int(0)]],
+        "Dremel HAVING NOT min(is_deleted)"
+    );
+
+    let not_having_derived_sql = "SELECT grp, min(is_deleted) AS d FROM (SELECT grp, is_deleted FROM flags) GROUP BY grp HAVING NOT min(is_deleted) ORDER BY grp";
+    assert_eq!(
+        json_rows(&coord_addr, not_having_derived_sql),
+        vec![vec![JsonValue::String("alpha".into()), JsonValue::Int(0)]],
+        "Derived HAVING NOT min(is_deleted)"
+    );
+
+    // 2. toTypeName(...) and ORDER BY tuple() over nested queries succeed.
+    for sql in [
+        "SELECT toTypeName(toUInt8(1)) AS t FROM (SELECT id FROM flags) LIMIT 1",
+        "SELECT toTypeName([lower(grp)]) AS t FROM (SELECT grp FROM flags) LIMIT 1",
+        "SELECT toTypeName(tuple(id, is_deleted)) AS t FROM (SELECT id, is_deleted FROM flags) LIMIT 1",
+        "SELECT id FROM (SELECT id FROM flags) ORDER BY tuple()",
+    ] {
+        let rows = json_rows(&coord_addr, sql);
+        assert!(!rows.is_empty(), "`{sql}` should return rows");
+    }
+
+    // 3. Unknown dateAdd unit (bare or string) and fractional calendar INTERVAL return 400.
+    for bad_sql in [
+        "SELECT dateAdd(fortnight, 1, ts) FROM (SELECT ts FROM flags)",
+        "SELECT dateAdd('fortnight', 1, ts) FROM (SELECT ts FROM flags)",
+        "SELECT ts + INTERVAL 1.5 MONTH FROM (SELECT ts FROM flags)",
+        "SELECT ts + INTERVAL (1 + 0.5) MONTH FROM (SELECT ts FROM flags)",
+    ] {
+        let (st, resp) = run_sql(bad_sql);
+        assert_eq!(st, 400, "expected 400 for `{bad_sql}`, got {st}: {resp}");
+    }
+
+    // 4. User-facing 400 errors do not leak internal parser placeholder names like __IN_EXPR_LIST__.
+    for bad_sql in [
+        "SELECT id IN (id + 1, id + 2) FROM (SELECT id FROM flags)",
+        "SELECT id NOT IN (id + 1, id + 2) FROM (SELECT id FROM flags)",
+    ] {
+        let (st, resp) = run_sql(bad_sql);
+        assert_eq!(st, 400, "expected 400 for `{bad_sql}`, got {st}: {resp}");
+        assert!(
+            !resp.contains("__"),
+            "400 error for `{bad_sql}` must not leak internal names: {resp}"
+        );
+    }
+
+    coord.stop();
+    for srv in shard_srvs {
+        srv.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
