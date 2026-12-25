@@ -4082,3 +4082,51 @@ fn quantified_regex_delete_aborts_on_cancel_and_deadline_without_mutating_rows()
         vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(3)]]
     );
 }
+
+#[test]
+fn test_clickhouse_native_tcp_uint64_minmax_above_int64_max() {
+    let dir = TempDir::new("ch_tcp_u64_minmax");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE t_u64_tcp (id Int64, d UInt64) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    let vals: Vec<String> = (0..=200i64)
+        .map(|id| format!("({id}, {})", 1000 + 20 * id))
+        .collect();
+    db.query(&format!("INSERT INTO t_u64_tcp VALUES {}", vals.join(", ")))
+        .unwrap();
+    db.custom_tables().flush_table("t_u64_tcp").unwrap();
+    db.query("INSERT INTO t_u64_tcp VALUES (999, 18446744073709551615)")
+        .unwrap();
+
+    let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
+    let (mut stream, rev) = ch_native_connect(tcp_srv.addr());
+
+    let got_mem = ch_native_select_u64_pairs(
+        &mut stream,
+        rev,
+        "SELECT min(d), max(d) FROM t_u64_tcp",
+    );
+    assert_eq!(
+        got_mem,
+        vec![(1000, u64::MAX)],
+        "Native TCP min/max(UInt64) with segments + memtable u64::MAX"
+    );
+
+    db.custom_tables().flush_table("t_u64_tcp").unwrap();
+    let got_flushed = ch_native_select_u64_pairs(
+        &mut stream,
+        rev,
+        "SELECT min(d), max(d) FROM t_u64_tcp",
+    );
+    assert_eq!(
+        got_flushed,
+        vec![(1000, u64::MAX)],
+        "Native TCP min/max(UInt64) after flush"
+    );
+
+    tcp_srv.stop();
+    drop(db);
+}

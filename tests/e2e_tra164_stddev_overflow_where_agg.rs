@@ -1129,3 +1129,58 @@ fn custom_table_minmax_int64_expr_preserves_precision_above_2_pow_53() {
         assert!(matches!(got_flt.rows[0][1], JsonValue::Float(_)), "{stage}: {got_flt:?}");
     }
 }
+
+#[test]
+fn coordinator_unsigned_min_max() {
+    let dir = TempDir::new("coord_uint_minmax");
+    let ddl = "CREATE TABLE t_coord_u (id Int64, tokens UInt32, d UInt64) ENGINE = MergeTree ORDER BY id";
+
+    let open_shard = |name: &str, base: i64, mem_tok: i64, mem_d: &str| {
+        let mut cfg = DbConfig::new(dir.0.join(name));
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(ddl).unwrap();
+        let vals: Vec<String> = (0..=200i64)
+            .map(|id| {
+                let v = base + 20 * id;
+                format!("({id}, {v}, {v})")
+            })
+            .collect();
+        db.query(&format!("INSERT INTO t_coord_u VALUES {}", vals.join(", ")))
+            .unwrap();
+        db.custom_tables().flush_table("t_coord_u").unwrap();
+        db.query(&format!(
+            "INSERT INTO t_coord_u VALUES (999, {mem_tok}, {mem_d})"
+        ))
+        .unwrap();
+        db
+    };
+
+    // Shard 0: 1000..=5000 flushed, 1500 in memtable.
+    let db0 = open_shard("shard0", 1000, 1500, "1500");
+    // Shard 1: 2000..=6000 flushed, 2500 (tokens) and u64::MAX (d) in memtable.
+    let db1 = open_shard("shard1", 2000, 2500, "18446744073709551615");
+
+    let srv0 =
+        spawn_server_with_config(db0.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let srv1 =
+        spawn_server_with_config(db1.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let ring =
+        parse_shard_spec(&format!("0=http://{},1=http://{}", srv0.addr, srv1.addr)).unwrap();
+    let coord =
+        spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+    let got = coordinator_rows(
+        &coord.addr,
+        "SELECT min(tokens) AS mn, max(tokens) AS mx, min(d) AS dmn, max(d) AS dmx FROM t_coord_u",
+    );
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(row_cell(&got[0], "mn", 0), &JsonValue::Int(1000), "{got:?}");
+    assert_eq!(row_cell(&got[0], "mx", 1), &JsonValue::Int(6000), "{got:?}");
+    assert_eq!(row_cell(&got[0], "dmn", 2), &JsonValue::Int(1000), "{got:?}");
+    assert_eq!(
+        row_cell(&got[0], "dmx", 3),
+        &JsonValue::UInt(u64::MAX),
+        "{got:?}"
+    );
+}

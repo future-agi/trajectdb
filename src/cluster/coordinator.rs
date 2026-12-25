@@ -33515,6 +33515,22 @@ fn merge_row_into_dremel_acc_cells(
                         (JsonValue::Bool(a), JsonValue::Bool(b)) => {
                             acc[ci] = DremelAcc::Cell(JsonValue::Bool(*a && *b));
                         }
+                        (
+                            a @ (JsonValue::UInt(_) | JsonValue::Int(_) | JsonValue::Float(_)),
+                            b @ (JsonValue::UInt(_) | JsonValue::Int(_) | JsonValue::Float(_)),
+                        ) if matches!(a, JsonValue::UInt(_))
+                            || matches!(b, JsonValue::UInt(_)) =>
+                        {
+                            let a_nan = matches!(a, JsonValue::Float(f) if f.is_nan());
+                            let b_nan = matches!(b, JsonValue::Float(f) if f.is_nan());
+                            if !b_nan
+                                && (a_nan
+                                    || crate::query::spill::cmp_json_total(b, a)
+                                        == std::cmp::Ordering::Less)
+                            {
+                                acc[ci] = DremelAcc::Cell(b.clone());
+                            }
+                        }
                         _ => {
                             if let (Some(a), Some(b)) =
                                 (acc[ci].as_cell().as_f64(), incoming.as_f64())
@@ -33552,6 +33568,22 @@ fn merge_row_into_dremel_acc_cells(
                         }
                         (JsonValue::Bool(a), JsonValue::Bool(b)) => {
                             acc[ci] = DremelAcc::Cell(JsonValue::Bool(*a || *b));
+                        }
+                        (
+                            a @ (JsonValue::UInt(_) | JsonValue::Int(_) | JsonValue::Float(_)),
+                            b @ (JsonValue::UInt(_) | JsonValue::Int(_) | JsonValue::Float(_)),
+                        ) if matches!(a, JsonValue::UInt(_))
+                            || matches!(b, JsonValue::UInt(_)) =>
+                        {
+                            let a_nan = matches!(a, JsonValue::Float(f) if f.is_nan());
+                            let b_nan = matches!(b, JsonValue::Float(f) if f.is_nan());
+                            if !b_nan
+                                && (a_nan
+                                    || crate::query::spill::cmp_json_total(b, a)
+                                        == std::cmp::Ordering::Greater)
+                            {
+                                acc[ci] = DremelAcc::Cell(b.clone());
+                            }
                         }
                         _ => {
                             if let (Some(a), Some(b)) =
@@ -47450,6 +47482,53 @@ mod tests {
         let legacy_row = [DremelCell::Json(JsonValue::String(legacy.to_wire_b64()))];
         merge_row_into_dremel_acc_cells(&mut acc, &legacy_row, &kinds, None);
         assert_eq!(acc[0].to_final_json(), JsonValue::Int(102));
+    }
+
+    #[test]
+    fn dremel_min_max_merge_preserves_exact_int_and_uint64() {
+        let kinds = [DremelAggKind::Min, DremelAggKind::Max];
+        let small_int = 1_733_900_000_123_456_789i64;
+
+        // Case A: Int accumulator, UInt(u64::MAX) incoming.
+        let mut acc = [
+            DremelAcc::Cell(JsonValue::Int(small_int)),
+            DremelAcc::Cell(JsonValue::Int(small_int)),
+        ];
+        let row = [
+            DremelCell::Json(JsonValue::UInt(u64::MAX)),
+            DremelCell::Json(JsonValue::UInt(u64::MAX)),
+        ];
+        merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds, None);
+        assert_eq!(acc[0].as_cell(), &JsonValue::Int(small_int));
+        assert_eq!(acc[1].as_cell(), &JsonValue::UInt(u64::MAX));
+
+        // Case B: UInt(u64::MAX) accumulator, Int incoming.
+        let mut acc = [
+            DremelAcc::Cell(JsonValue::UInt(u64::MAX)),
+            DremelAcc::Cell(JsonValue::UInt(u64::MAX)),
+        ];
+        let row = [
+            DremelCell::Json(JsonValue::Int(small_int)),
+            DremelCell::Json(JsonValue::Int(small_int)),
+        ];
+        merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds, None);
+        assert_eq!(acc[0].as_cell(), &JsonValue::Int(small_int));
+        assert_eq!(acc[1].as_cell(), &JsonValue::UInt(u64::MAX));
+
+        // Case C: UInt vs UInt above i64::MAX stays exact UInt.
+        let u_lo = (i64::MAX as u64) + 17;
+        let u_hi = u64::MAX - 3;
+        let mut acc = [
+            DremelAcc::Cell(JsonValue::UInt(u_hi)),
+            DremelAcc::Cell(JsonValue::UInt(u_lo)),
+        ];
+        let row = [
+            DremelCell::Json(JsonValue::UInt(u_lo)),
+            DremelCell::Json(JsonValue::UInt(u_hi)),
+        ];
+        merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds, None);
+        assert_eq!(acc[0].as_cell(), &JsonValue::UInt(u_lo));
+        assert_eq!(acc[1].as_cell(), &JsonValue::UInt(u_hi));
     }
 
     #[test]
