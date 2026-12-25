@@ -440,7 +440,7 @@ fn shuffle_join_preserves_like_escape_dialect() {
     let mut ring = ConsistentHashRing::new(16);
     for (sid, ids) in [(0u32, &[0usize, 2][..]), (1u32, &[1usize, 3][..])] {
         let db = TrajectDb::open(DbConfig::new(g.0.join(format!("shard_{sid}")))).unwrap();
-        tra118_seed(&db, ids);
+        tdb_seed(&db, ids);
         let addr = format!("127.0.0.1:{}", free_port());
         let srv = spawn_server_with_config(db, HttpServerConfig::new(addr.clone())).unwrap();
         ring.add_shard(sid, vec![format!("http://{addr}")]);

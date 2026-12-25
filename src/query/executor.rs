@@ -69453,6 +69453,7 @@ fn collect_order_limit_by_projected_names(
     Some(needed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_projection_with_source_scratch(
     stmt: &SelectStmt,
     default_cols: &[String],
@@ -136362,6 +136363,7 @@ fn try_execute_cbo_hybrid_search(
                         )),
                     );
                     prefilter_extra_json = Some(JsonValue::Object(meta));
+                }
             }
         }
 

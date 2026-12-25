@@ -60835,6 +60835,7 @@ Connection: close
         let row_refs: Vec<&[JsonValue]> = rows.iter().map(Vec::as_slice).collect();
         let ctx = DerivedEvalCtx {
             numeric: NumericComparisons::default(),
+            interval_err: AtomicBool::new(false),
             in_cols: &in_cols,
             from_alias: None,
             outer_projs: &[],

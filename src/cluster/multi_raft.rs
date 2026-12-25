@@ -69127,6 +69127,7 @@ mod tests {
             apply_level_min: min,
             apply_level_max: max,
             apply_halted_index: None,
+            snapshot_install_pending: false,
         };
 
         // Step 1 -> 2: peer 2 runs level 3, peer 3 runs level 2 (e.g. v1.13.2).

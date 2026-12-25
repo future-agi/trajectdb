@@ -1590,6 +1590,7 @@ pub(crate) fn legacy_span_policy_before_prefilter_active() -> bool {
 pub(crate) fn legacy_rls_on_column_aliases_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_RLS_BEFORE_COLUMN_ALIASES)
         || WORKER_LEGACY_RLS_ON_COLUMN_ALIASES.with(Cell::get)
+}
 
 #[inline]
 pub(crate) fn legacy_otlp_openllmetry_cache_aliases_active() -> bool {
@@ -1601,6 +1602,7 @@ pub(crate) fn legacy_otlp_openllmetry_cache_aliases_active() -> bool {
 pub(crate) fn legacy_optional_sensor_frame_pose_hz_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ)
         || WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ.with(Cell::get)
+}
 
 /// Returns `true` when SQL `ORDER BY` / `GROUP BY` ordinal and derived-table alias rewriting must
 /// preserve `v1.13.2` (level 1/2) behavior inside a Multi-Raft apply entry below
