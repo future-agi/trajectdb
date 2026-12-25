@@ -2097,6 +2097,162 @@ fn width_error_needs_all_shards() {
         resp_z512.contains("768") && resp_z512.contains("1024"),
         "512D error must name 768 and 1024: {resp_z512}"
     );
+
+    // 6. CREATE / REFRESH MATERIALIZED VIEW directly on a shard with TDBR must NOT swallow the
+    //    inner SELECT width error into an empty view.
+    let sql_create_mv = format!(
+        "CREATE MATERIALIZED VIEW mv_bad_vec AS SELECT name FROM spans ORDER BY cosineDistance(embedding, {q512}) ASC LIMIT 5"
+    );
+    let body_create_mv = format!(
+        r#"{{"query":{}}}"#,
+        JsonValue::String(sql_create_mv).to_canonical_string()
+    );
+    let (st_mv, _hdrs_mv, body_mv) = http_request_full(
+        &a0,
+        "POST",
+        "/api/v1/query",
+        &[("Accept", "application/x-trajectdb-bin")],
+        &body_create_mv,
+    );
+    assert_eq!(
+        st_mv,
+        400,
+        "CREATE MATERIALIZED VIEW with wrong width over TDBR must return 400, got ({st_mv}): {}",
+        String::from_utf8_lossy(&body_mv)
+    );
+    let (st_mv_sel, _) = run_sql_status(&a0, "SELECT * FROM mv_bad_vec");
+    assert_ne!(
+        st_mv_sel, 200,
+        "failed CREATE MATERIALIZED VIEW must not leave an empty view behind"
+    );
+
+    // Also verify REFRESH MATERIALIZED VIEW directly on a shard with TDBR returns 400 once wrong-width
+    // rows arrive.
+    let (_s_mv, a_mv) = spawn_shard(&dir, "s_mv");
+    let sql_mv_def = format!(
+        "CREATE MATERIALIZED VIEW mv_refresh_vec AS SELECT name FROM spans ORDER BY cosineDistance(embedding, {q512}) ASC LIMIT 5"
+    );
+    let _ = run_sql_ok(&a_mv, &sql_mv_def);
+    let tid_mv = format!("{:032x}", 0xC101usize);
+    let sid_mv = format!("{:016x}", 0x3101usize);
+    let emb_768 = vec_json(768, 1, 0.1);
+    let span_mv = format!(
+        r#"{{"trace_id":"{tid_mv}","span_id":"{sid_mv}","name":"mv_768","kind":"LLM","status":"OK","start_ns":1700000002000000000,"end_ns":1700000002000000500,"embedding":{emb_768}}}"#
+    );
+    let (st_in_mv, resp_in_mv) = http_request(&a_mv, "POST", "/api/v1/spans", &span_mv);
+    assert!(st_in_mv == 200 || st_in_mv == 201 || st_in_mv == 202, "ingest s_mv failed: {resp_in_mv}");
+    let body_refresh_mv = r#"{"query":"REFRESH MATERIALIZED VIEW mv_refresh_vec"}"#;
+    let (st_ref_mv, _, body_ref_mv) = http_request_full(
+        &a_mv,
+        "POST",
+        "/api/v1/query",
+        &[("Accept", "application/x-trajectdb-bin")],
+        body_refresh_mv,
+    );
+    assert_eq!(
+        st_ref_mv,
+        400,
+        "REFRESH MATERIALIZED VIEW with wrong width over TDBR must return 400, got ({st_ref_mv}): {}",
+        String::from_utf8_lossy(&body_ref_mv)
+    );
+
+    // 7. Real rebalance (`prune_source: false`) activating `X-TrajectDB-Exclude-Migrated-To` through
+    //    the coordinator: place 768D traces on s0 that migrate to new shard s2 and 1024D traces on
+    //    s1 that remain on s1. After rebalance with `prune_source: false`, s2 holds ONLY 768D rows
+    //    (emits `query=1024;matched=0;widths=768`) while s1 receives `X-TrajectDB-Exclude-Migrated-To`
+    //    (takes the generic scan path and emits NO width header). The coordinator must still succeed
+    //    for 1024D (using s1's rows) and return 400 for 512D.
+    let (_s_r0, a_r0) = spawn_shard(&dir, "s_r0");
+    let (_s_r1, a_r1) = spawn_shard(&dir, "s_r1");
+    let (_s_r2, a_r2) = spawn_shard(&dir, "s_r2");
+    let (_c_reb, coord_reb) = spawn_coordinator(&[a_r0.clone(), a_r1.clone()], &[]);
+
+    let mut ring3 = ConsistentHashRing::new(trajectdb::cluster::sharding::DEFAULT_VNODES_PER_SHARD);
+    ring3.add_shard(0, vec![format!("http://{a_r0}")]);
+    ring3.add_shard(1, vec![format!("http://{a_r1}")]);
+    ring3.add_shard(2, vec![format!("http://{a_r2}")]);
+
+    let mut migrated_768 = 0usize;
+    let mut stayed_1024 = 0usize;
+    let mut seq = 0u64;
+    while migrated_768 < 10 || stayed_1024 < 10 {
+        seq += 1;
+        let tid = format!("{:032x}", 0xD000_0000u64 + seq);
+        let target_sid = ring3.route_span(Some(&tid), None).unwrap().shard_id;
+        if target_sid == 2 && migrated_768 < 10 {
+            let sid = format!("{:016x}", 0x4000u64 + seq);
+            let emb = vec_json(768, 1, (migrated_768 as f32) * 0.02);
+            let body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"reb_768_{migrated_768:02}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{},"embedding":{emb}}}"#,
+                1_700_000_010_000_000_000u64 + seq * 1_000,
+                1_700_000_010_000_000_500u64 + seq * 1_000,
+            );
+            let (st, resp) = http_request(&a_r0, "POST", "/api/v1/spans", &body);
+            assert!(st == 200 || st == 201 || st == 202, "ingest reb s0 failed: {resp}");
+            migrated_768 += 1;
+        } else if target_sid == 1 && stayed_1024 < 10 {
+            let sid = format!("{:016x}", 0x5000u64 + seq);
+            let emb = vec_json(1024, 1, (stayed_1024 as f32) * 0.02);
+            let body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"reb_1024_{stayed_1024:02}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{},"embedding":{emb}}}"#,
+                1_700_000_011_000_000_000u64 + seq * 1_000,
+                1_700_000_011_000_000_500u64 + seq * 1_000,
+            );
+            let (st, resp) = http_request(&a_r1, "POST", "/api/v1/spans", &body);
+            assert!(st == 200 || st == 201 || st == 202, "ingest reb s1 failed: {resp}");
+            stayed_1024 += 1;
+        }
+    }
+
+    let rebal_req = format!(
+        r#"{{"shard_id":2,"endpoints":["http://{a_r2}"],"prune_source":false}}"#
+    );
+    let (st_reb, body_reb) = http_request(&coord_reb, "POST", "/api/v1/cluster/rebalance", &rebal_req);
+    assert_eq!(st_reb, 200, "prune_source=false rebalance failed ({st_reb}): {body_reb}");
+    assert!(
+        body_reb.contains(r#""phase":"COMMITTED""#),
+        "expected COMMITTED rebalance response, got: {body_reb}"
+    );
+
+    // Confirm s2 really holds migrated 768D spans and emits the width header for 1024D.
+    let (st_r2_chk, hdrs_r2_chk, _) = http_request_full(
+        &a_r2,
+        "POST",
+        "/api/v1/query",
+        &[("Accept", "application/x-trajectdb-bin")],
+        &body_1024,
+    );
+    assert_eq!(st_r2_chk, 200);
+    assert_eq!(
+        hdrs_r2_chk.get("x-trajectdb-vector-widths").map(String::as_str),
+        Some("query=1024;matched=0;widths=768"),
+        "migrated target shard s2 must report unmatched 768D width, got {hdrs_r2_chk:?}"
+    );
+
+    // Through coordinator: s1 has `X-TrajectDB-Exclude-Migrated-To` (no width header, 10 rows),
+    // s2 emits `query=1024;matched=0;widths=768` -> coordinator MUST succeed with 10 rows!
+    let doc_reb_1024 = run_sql_ok(&coord_reb, &sql_1024);
+    let rows_reb_1024 = extract_rows(&doc_reb_1024, &sql_1024);
+    assert_eq!(
+        rows_reb_1024.len(),
+        10,
+        "1024D query through coordinator with active Exclude-Migrated-To must return 10 rows"
+    );
+    assert!(
+        rows_reb_1024
+            .iter()
+            .all(|r| r[0].as_str().unwrap_or("").starts_with("reb_1024_")),
+        "expected reb_1024_* rows from s1: {rows_reb_1024:?}"
+    );
+    let (st_reb_512, resp_reb_512) = run_sql_status(&coord_reb, &sql_512);
+    assert_eq!(
+        st_reb_512, 400,
+        "512D query after prune_source=false rebalance must still return 400, got ({st_reb_512}): {resp_reb_512}"
+    );
+    assert!(
+        resp_reb_512.contains("512") && resp_reb_512.contains("768"),
+        "512D rebalance error must name 512 and 768: {resp_reb_512}"
+    );
 }
 
 #[test]

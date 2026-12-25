@@ -132825,6 +132825,7 @@ fn try_execute_cbo_hybrid_search(
         };
 
     let mut need_prefilter_fallback = !use_index_first;
+    let mut index_first_vec_matched: usize = 0;
     if use_index_first {
         // Exact-scan ONLY segments not listed in `ivf_covered_segs` (`TRA-79`, e.g., post-build
         // flushes, newly compacted/repacked segments, or pre-coverage `.tivf` builds) with a bounded
@@ -133045,6 +133046,7 @@ fn try_execute_cbo_hybrid_search(
 
             let leg_starved = (spec.bm25_query.is_some() && bm25_ver.is_empty())
                 || (spec.query_vector.is_some() && vec_ver.is_empty());
+            index_first_vec_matched = vec_ver.len();
 
             rrf_score_map.clear();
             bm25_score_map.clear();
@@ -133150,6 +133152,17 @@ fn try_execute_cbo_hybrid_search(
             } else {
                 need_prefilter_fallback = true;
             }
+        }
+        if !need_prefilter_fallback
+            && let Some(ref qvec) = spec.query_vector
+            && !qvec.is_empty()
+        {
+            check_or_report_vector_widths(
+                qvec.len(),
+                index_first_vec_matched,
+                &std::collections::BTreeSet::new(),
+                qctx,
+            )?;
         }
     }
 
@@ -148551,6 +148564,60 @@ mod tests {
                 );
             });
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cbo_prefilter_rank_empty_allowed_map_records_vector_width_report() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_cbo_empty_prefilter_width_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = crate::engine::DbConfig::new(&dir);
+        cfg.auto_sketch_embeddings = false;
+        let db = crate::engine::TrajectDb::open(cfg).unwrap();
+
+        let mut sp = Span::default();
+        sp.trace_id = TraceId::new_random();
+        sp.span_id = SpanId::new_random();
+        sp.name = "present_span".to_string();
+        sp.kind = crate::model::span::SpanKind::Llm;
+        sp.start_ns = 1_700_000_000_000_000_000;
+        sp.end_ns = 1_700_000_000_000_001_000;
+        sp.embedding = Some(vec![1.0, 0.0, 0.0, 0.0]);
+        db.ingest_span(sp).unwrap();
+
+        let sql = "SELECT name FROM spans WHERE name = nonexistent_span ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 5";
+        let crate::query::ast::Statement::Select(stmt) =
+            crate::query::parser::parse_query(sql).unwrap()
+        else {
+            panic!("expected Select");
+        };
+
+        let report = Arc::new(std::sync::Mutex::new(VectorWidthReport::default()));
+        let mut qctx = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
+        qctx.vector_width_report = Some(Arc::clone(&report));
+        let mut eval_ctx = EvalContext::default();
+        let res = try_execute_cbo_hybrid_search(
+            &db,
+            &stmt,
+            &mut eval_ctx,
+            &[],
+            true,
+            std::time::Instant::now(),
+            &qctx,
+        )
+        .expect("empty prefilter rank with width report must succeed")
+        .expect("query must execute on CBO hybrid route");
+        assert!(res.rows.is_empty());
+        assert_eq!(
+            report.lock().unwrap().format_header_value(),
+            Some("query=8;matched=0;widths=".to_string()),
+            "empty allowed_map early return in run_prefilter_rank must still record query_dim and matched=0"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

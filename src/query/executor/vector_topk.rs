@@ -39,13 +39,14 @@ impl VectorWidthReport {
         matched_rows: usize,
         mismatched_dims: &BTreeSet<usize>,
     ) {
-        if matched_rows == 0 {
-            if !self.has_unmatched {
+        let same_dim = self.query_dim == Some(query_dim);
+        if self.query_dim.is_none() || same_dim {
+            self.query_dim = Some(query_dim);
+            self.matched = self.matched.saturating_add(matched_rows);
+            if self.matched > 0 {
+                self.has_unmatched = false;
+            } else if matched_rows == 0 {
                 self.has_unmatched = true;
-                self.query_dim = Some(query_dim);
-                self.matched = 0;
-            } else if self.query_dim.is_none() {
-                self.query_dim = Some(query_dim);
             }
             for &d in mismatched_dims {
                 if self.widths.len() >= MAX_REPORTED_VECTOR_WIDTHS {
@@ -53,12 +54,16 @@ impl VectorWidthReport {
                 }
                 self.widths.insert(d);
             }
-        } else if !self.has_unmatched {
-            if self.query_dim.is_none() {
-                self.query_dim = Some(query_dim);
-            }
-            if self.query_dim == Some(query_dim) {
-                self.matched = self.matched.saturating_add(matched_rows);
+        } else if matched_rows == 0 && !self.has_unmatched {
+            self.has_unmatched = true;
+            self.query_dim = Some(query_dim);
+            self.matched = 0;
+            self.widths.clear();
+            for &d in mismatched_dims {
+                if self.widths.len() >= MAX_REPORTED_VECTOR_WIDTHS {
+                    break;
+                }
+                self.widths.insert(d);
             }
         }
     }
@@ -2405,5 +2410,56 @@ mod rrf_window_tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vector_width_report_same_dim_union_and_header_roundtrip() {
+        let mut d768 = BTreeSet::new();
+        d768.insert(768);
+        let empty = BTreeSet::new();
+
+        // Same-dimension multi-leg: unmatched branch followed by matched branch must preserve matched > 0.
+        let mut r1 = VectorWidthReport::default();
+        r1.note(1024, 0, &d768);
+        r1.note(1024, 5, &empty);
+        assert_eq!(
+            r1.format_header_value().as_deref(),
+            Some("query=1024;matched=5;widths=768")
+        );
+        assert_eq!(
+            parse_vector_width_report_header("query=1024;matched=5;widths=768"),
+            Some((1024, 5, vec![768]))
+        );
+        // Legacy header without matched= defaults matched to 0.
+        assert_eq!(
+            parse_vector_width_report_header("query=1024;widths=768,512"),
+            Some((1024, 0, vec![768, 512]))
+        );
+
+        // Same-dimension multi-leg reversed: matched branch followed by unmatched branch preserves matched > 0.
+        let mut r2 = VectorWidthReport::default();
+        r2.note(1024, 5, &empty);
+        r2.note(1024, 0, &d768);
+        assert_eq!(
+            r2.format_header_value().as_deref(),
+            Some("query=1024;matched=5;widths=768")
+        );
+
+        // Different-dimension multi-leg: unmatched 512D leg takes precedence over matched 1024D leg in both orders.
+        let mut r3 = VectorWidthReport::default();
+        r3.note(512, 0, &d768);
+        r3.note(1024, 20, &empty);
+        assert_eq!(
+            r3.format_header_value().as_deref(),
+            Some("query=512;matched=0;widths=768")
+        );
+
+        let mut r4 = VectorWidthReport::default();
+        r4.note(1024, 20, &empty);
+        r4.note(512, 0, &d768);
+        assert_eq!(
+            r4.format_header_value().as_deref(),
+            Some("query=512;matched=0;widths=768")
+        );
     }
 }
