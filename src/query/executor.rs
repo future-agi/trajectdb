@@ -4493,12 +4493,15 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
             {
                 // Validate literal DATE_TRUNC units up front so 0-row tables fail closed (`TRA-10`).
                 trunc_ns_by_unit_checked(0, &unit.to_ascii_lowercase())?;
-                if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active() {
+                if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
+                    && !stored_ttl_allow_non_utc_tz_active()
+                {
                     validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
                 }
             } else if matches!(name.as_str(), "TOSTARTOFWEEK" | "TOLASTDAYOFWEEK") {
                 parse_week_mode_and_tz_args(name, args)?;
             } else if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
+                && !stored_ttl_allow_non_utc_tz_active()
                 && (temporal_fn_tz_arg_index(&name.to_ascii_uppercase(), args).is_some()
                     || name.eq_ignore_ascii_case("TODAYOFWEEK"))
             {
@@ -56367,6 +56370,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             let fn_upper = name.to_ascii_uppercase();
             if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
                 && crate::cluster::apply_level::forwarded_apply_level().is_none()
+                && !stored_ttl_allow_non_utc_tz_active()
                 && !matches!(fn_upper.as_str(), "TODATETIME" | "TODATETIME64")
                 && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
                 && let Some(tz_arg) = args.get(tz_idx)
@@ -58968,6 +58972,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let v = eval_expr(a, row, ctx);
                 if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
                     && crate::cluster::apply_level::forwarded_apply_level().is_none()
+                    && !stored_ttl_allow_non_utc_tz_active()
                     && !matches!(v, JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_))
                     && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
                     && let Some(tz_arg) = args.get(tz_idx)
@@ -66707,6 +66712,156 @@ fn parse_week_mode_and_tz_args(fn_name: &str, args: &[Expr]) -> Result<bool> {
         }
     }
     Ok(mode % 2 != 0)
+}
+
+thread_local! {
+    /// Dedicated thread-local flag set only while parsing or evaluating an already-persisted
+    /// custom-table TTL delete rule so rules stored by earlier releases with non-UTC timezone
+    /// arguments remain readable without affecting week functions or apply-level flags.
+    static STORED_TTL_ALLOW_NON_UTC_TZ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+fn stored_ttl_allow_non_utc_tz_active() -> bool {
+    STORED_TTL_ALLOW_NON_UTC_TZ.with(std::cell::Cell::get)
+}
+
+/// Run `f` with the dedicated stored-TTL timezone compatibility flag enabled, restoring the
+/// previous state on return or unwind.
+pub(crate) fn with_stored_ttl_allow_non_utc_tz<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STORED_TTL_ALLOW_NON_UTC_TZ.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(STORED_TTL_ALLOW_NON_UTC_TZ.with(|c| c.replace(true)));
+    f()
+}
+
+/// Enforce strict timezone validation for newly defined `TTL ... DELETE WHERE` rules: when
+/// non-UTC timezone refusal is active (direct DDL or apply level 3+), a temporal function's
+/// timezone argument must be omitted, `NULL`, or a pure constant evaluating to `NULL` or a UTC
+/// timezone name. Column-dependent or non-constant timezone arguments are refused so new delete
+/// rules cannot silently delete the wrong rows.
+pub(crate) fn validate_new_ttl_where_expr_tz(expr: &Expr) -> Result<()> {
+    if crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
+        || stored_ttl_allow_non_utc_tz_active()
+    {
+        return Ok(());
+    }
+    validate_new_ttl_where_expr_tz_rec(expr)
+}
+
+fn validate_new_ttl_where_expr_tz_rec(expr: &Expr) -> Result<()> {
+    match expr {
+        Expr::Binary { left, right, .. } => {
+            validate_new_ttl_where_expr_tz_rec(left)?;
+            validate_new_ttl_where_expr_tz_rec(right)?;
+        }
+        Expr::Function { name, args } => {
+            for a in args {
+                validate_new_ttl_where_expr_tz_rec(a)?;
+            }
+            let fn_upper = name.to_ascii_uppercase();
+            let tz_idx = match temporal_fn_tz_arg_index(&fn_upper, args) {
+                Some(idx) => Some(idx),
+                None if fn_upper == "TODAYOFWEEK" && args.len() == 2 => {
+                    if let Some(arg1) = args.get(1) {
+                        match eval_pure_constant_expr(arg1) {
+                            Some(Ok(JsonValue::String(_))) => Some(1),
+                            Some(Err(err)) => return Err(err),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            if let Some(tz_idx) = tz_idx
+                && let Some(tz_arg) = args.get(tz_idx)
+            {
+                match tz_arg {
+                    Expr::Literal(Literal::Null) => {}
+                    Expr::Literal(Literal::Str(tz)) if is_utc_timezone_name(tz) => {}
+                    Expr::Literal(_) => {
+                        return Err(DbError::InvalidArgument(format!(
+                            "{name} non-UTC timezone argument is not supported"
+                        )));
+                    }
+                    other => match eval_pure_constant_expr(other) {
+                        Some(Ok(JsonValue::Null)) => {}
+                        Some(Ok(JsonValue::String(s))) if is_utc_timezone_name(&s) => {}
+                        Some(Ok(_)) => {
+                            return Err(DbError::InvalidArgument(format!(
+                                "{name} non-UTC timezone argument is not supported"
+                            )));
+                        }
+                        Some(Err(err)) => return Err(err),
+                        None => {
+                            return Err(DbError::InvalidArgument(format!(
+                                "{name} non-UTC or dynamic timezone argument is not supported in TTL DELETE WHERE"
+                            )));
+                        }
+                    },
+                }
+            }
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::Lambda { body: e, .. } => {
+            validate_new_ttl_where_expr_tz_rec(e)?;
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            validate_new_ttl_where_expr_tz_rec(expr)?;
+            validate_new_ttl_where_expr_tz_rec(low)?;
+            validate_new_ttl_where_expr_tz_rec(high)?;
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                validate_new_ttl_where_expr_tz_rec(op)?;
+            }
+            for (c, v) in branches {
+                validate_new_ttl_where_expr_tz_rec(c)?;
+                validate_new_ttl_where_expr_tz_rec(v)?;
+            }
+            if let Some(e) = else_expr {
+                validate_new_ttl_where_expr_tz_rec(e)?;
+            }
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                validate_new_ttl_where_expr_tz_rec(a)?;
+            }
+            for pe in partition_by_exprs {
+                validate_new_ttl_where_expr_tz_rec(pe)?;
+            }
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    validate_new_ttl_where_expr_tz_rec(e)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[inline]

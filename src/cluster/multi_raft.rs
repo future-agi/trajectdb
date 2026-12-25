@@ -88262,6 +88262,223 @@ mod routed_replication_tests {
     }
 
     #[test]
+    fn ttl_delete_rules_stored_level2_compat_and_new_rule_timezone_validation() {
+        let dir = temp_dir("ttl_stored_and_new_tz");
+
+        // 1. Direct (single-server) CREATE TABLE ... TTL and ALTER TABLE ... MODIFY TTL:
+        //    written, calculated, and column-dependent non-UTC zones are all refused;
+        //    no zone, NULL, constant UTC, and toStartOfWeek(..., 'GMT') are accepted.
+        {
+            let db = TrajectDb::open(DbConfig::new(dir.join("direct_ttl"))).unwrap();
+            db.query(
+                "CREATE TABLE t_base (id Int64, ts DateTime, tz String, a String) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+
+            for bad_where in [
+                "toHour(ts, 'America/New_York') = 3",
+                "toHour(ts, concat('America/', 'New_York')) = 3",
+                "toHour(ts, tz) = 3",
+                "toHour(ts, concat(tz, '')) = 3",
+            ] {
+                let create_sql = format!(
+                    "CREATE TABLE t_bad (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE {bad_where}"
+                );
+                assert!(
+                    db.query(&create_sql).is_err(),
+                    "direct CREATE TABLE TTL must refuse `{bad_where}`"
+                );
+                let modify_sql = format!(
+                    "ALTER TABLE t_base MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE {bad_where}"
+                );
+                assert!(
+                    db.query(&modify_sql).is_err(),
+                    "direct MODIFY TTL must refuse `{bad_where}`"
+                );
+            }
+
+            for ok_where in [
+                "toHour(ts) = 3",
+                "toHour(ts, NULL) = 3",
+                "toHour(ts, 'UTC') = 3",
+                "toHour(ts, concat('Etc/', 'UTC')) = 3",
+                "toStartOfWeek(ts, 0, 'GMT') >= 0",
+            ] {
+                let modify_sql = format!(
+                    "ALTER TABLE t_base MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE {ok_where}"
+                );
+                db.query(&modify_sql)
+                    .unwrap_or_else(|e| panic!("direct MODIFY TTL must accept `{ok_where}`: {e}"));
+            }
+        }
+
+        // 2. Level-3 replicated entry: CREATE TABLE ... TTL and MODIFY TTL with written,
+        //    calculated, and column-dependent zones are refused.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("l3_ttl"))).unwrap());
+            db.query(
+                "CREATE TABLE t_l3_mod (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19995".to_string())]),
+                dir.join("l3_ttl_raft"),
+                db.clone(),
+            ))
+            .unwrap();
+
+            let bad_stmts = [
+                "CREATE TABLE t_l3_lit (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, 'America/New_York') = 3",
+                "CREATE TABLE t_l3_calc (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, concat('America/', 'New_York')) = 3",
+                "CREATE TABLE t_l3_col (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, tz) = 3",
+                "ALTER TABLE t_l3_mod MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, 'America/New_York') = 3",
+                "ALTER TABLE t_l3_mod MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, concat('America/', 'New_York')) = 3",
+                "ALTER TABLE t_l3_mod MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, tz) = 3",
+            ];
+            let entries: Vec<RaftLogEntry> = bad_stmts
+                .iter()
+                .enumerate()
+                .map(|(i, sql)| RaftLogEntry {
+                    index: (i + 1) as u64,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, (*sql).into(), None).to_log_bytes(3),
+                })
+                .collect();
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                leader_commit: entries.len() as u64,
+                entries,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            group.apply_committed().unwrap();
+            assert!(!db.is_multi_raft_apply_halted());
+
+            for tbl in ["t_l3_lit", "t_l3_calc", "t_l3_col"] {
+                assert!(
+                    db.query(&format!("SELECT count(*) FROM {tbl}")).is_err(),
+                    "level-3 CREATE TABLE {tbl} with invalid TTL zone must be refused"
+                );
+            }
+            assert!(
+                db.custom_tables().describe_table("t_l3_mod").unwrap().ttl.is_none(),
+                "level-3 MODIFY TTL with invalid zone must leave table TTL unset"
+            );
+            drop(group);
+        }
+
+        // 3. A table created at level 2 with `TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, 'America/New_York') = 3`:
+        //    after upgrade (level 3 / direct), catalog reopen, OPTIMIZE, VACUUM, RENAME COLUMN a,
+        //    and DROP COLUMN a all succeed, while dropping/renaming referenced column `ts` stays refused.
+        //    Also verify a stored rule with `toStartOfWeek(ts, 0, 'GMT')` stays valid on OPTIMIZE.
+        {
+            let db_dir = dir.join("l2_stored_ttl");
+            {
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19994".to_string())]),
+                    dir.join("l2_stored_ttl_raft"),
+                    db.clone(),
+                );
+                cfg.apply_level_max_override = Some(2);
+                let group = ShardRaftGroup::open(cfg).unwrap();
+
+                let entry = RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "CREATE TABLE t_legacy_ttl (id Int64, ts DateTime, a String, b String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, 'America/New_York') = 3".into(),
+                        None,
+                    )
+                    .to_log_bytes(2),
+                };
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![entry],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply);
+                group.apply_committed().unwrap();
+                assert!(!db.is_multi_raft_apply_halted());
+                drop(group);
+
+                // Insert two expired rows (year 2020): id=1 has hour 03 UTC (matches), id=2 has hour 05 UTC (kept).
+                db.query(
+                    "INSERT INTO t_legacy_ttl VALUES (1, '2020-01-01 03:00:00', 'x', 'y'), (2, '2020-01-01 05:00:00', 'u', 'v')",
+                )
+                .unwrap();
+
+                // Also create a table with a valid `toStartOfWeek(ts, 0, 'GMT')` TTL rule at level 3.
+                db.query(
+                    "CREATE TABLE t_week_gmt_ttl (id Int64, ts DateTime, a String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toStartOfWeek(ts, 0, 'GMT') >= 0",
+                )
+                .unwrap();
+                db.query("INSERT INTO t_week_gmt_ttl VALUES (1, '2020-01-01 03:00:00', 'k')")
+                    .unwrap();
+                db.flush().unwrap();
+            }
+
+            // Reopen catalog (exercises load_catalog_entries at 44946).
+            let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+            db.query("OPTIMIZE TABLE t_legacy_ttl FINAL")
+                .unwrap_or_else(|e| panic!("OPTIMIZE on level-2 stored TTL table must succeed: {e}"));
+            let remaining = db
+                .query("SELECT id FROM t_legacy_ttl ORDER BY id")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                remaining,
+                vec![vec![JsonValue::Int(2)]],
+                "OPTIMIZE must expire only the matching hour-3 row"
+            );
+
+            db.query("VACUUM TABLE t_legacy_ttl")
+                .unwrap_or_else(|e| panic!("VACUUM TABLE on level-2 stored TTL table must succeed: {e}"));
+            db.query("VACUUM")
+                .unwrap_or_else(|e| panic!("VACUUM on level-2 stored TTL table must succeed: {e}"));
+
+            // RENAME COLUMN a and DROP COLUMN on non-TTL columns succeed; referenced `ts` stays protected.
+            db.query("ALTER TABLE t_legacy_ttl RENAME COLUMN a TO a_renamed")
+                .unwrap_or_else(|e| panic!("RENAME COLUMN a must succeed with stored TTL: {e}"));
+            db.query("ALTER TABLE t_legacy_ttl DROP COLUMN a_renamed")
+                .unwrap_or_else(|e| panic!("DROP COLUMN a_renamed must succeed with stored TTL: {e}"));
+            assert!(
+                db.query("ALTER TABLE t_legacy_ttl DROP COLUMN ts").is_err(),
+                "DROP COLUMN ts referenced by stored TTL must still be refused"
+            );
+            assert!(
+                db.query("ALTER TABLE t_legacy_ttl RENAME COLUMN ts TO ts2").is_err(),
+                "RENAME COLUMN ts referenced by stored TTL must still be refused"
+            );
+
+            // Stored `toStartOfWeek(ts, 0, 'GMT')` rule must still work on OPTIMIZE/VACUUM/ALTER!
+            db.query("OPTIMIZE TABLE t_week_gmt_ttl FINAL")
+                .unwrap_or_else(|e| panic!("OPTIMIZE on toStartOfWeek GMT TTL must succeed: {e}"));
+            let week_rem = db.query("SELECT id FROM t_week_gmt_ttl").unwrap().rows;
+            assert!(week_rem.is_empty(), "expired row matching toStartOfWeek GMT TTL must be deleted");
+            db.query("ALTER TABLE t_week_gmt_ttl DROP COLUMN a")
+                .unwrap_or_else(|e| panic!("DROP COLUMN a with toStartOfWeek GMT TTL must succeed: {e}"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn enum_validation_level3_gate_independent_of_strict_write_values_and_leader_precheck() {
         let dir = temp_dir("enum_validation_l3_and_leader_precheck");
 
