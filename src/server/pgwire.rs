@@ -950,7 +950,12 @@ fn handle_pg_session(
         .as_deref()
         .or(requested_user.as_deref())
         .unwrap_or("trajectdb");
-    let is_super = if db.is_role_superuser(role_name.as_deref()) {
+    let login_rights = db.resolve_login_control_rights(role_name.as_deref());
+    let _login_rights_guard =
+        crate::engine::audit::CallerControlRightsGuard::enter(login_rights.clone());
+    let is_super = if login_rights.as_ref().is_some_and(|r| r.is_superuser)
+        || db.is_role_superuser(role_name.as_deref())
+    {
         "on"
     } else {
         "off"

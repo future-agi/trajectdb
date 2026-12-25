@@ -941,7 +941,7 @@ pub fn handle_request_with_principal(
     req: &HttpRequest,
     principal: AuthenticatedPrincipal,
 ) -> HttpResponse {
-    let _audit_request = crate::engine::audit::AuditRequest::enter(&principal);
+    let _audit_request = crate::engine::audit::AuditRequest::enter_with_db(db, &principal);
     let is_clickhouse_sql = req.path == "/"
         && (req.method == "POST"
             || (req.method == "GET" && parse_query_param(&req.query, "query").is_some()));

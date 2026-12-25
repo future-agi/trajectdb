@@ -10008,7 +10008,7 @@ fn dispatch_grpc_stream(
         }
     };
     w.mark_authenticated();
-    let _audit = crate::engine::audit::AuditRequest::enter(&principal);
+    let _audit = crate::engine::audit::AuditRequest::enter_with_db(db, &principal);
     let resolved_role = principal.resolved_role.clone();
     let is_admin = principal.is_admin;
     let oidc_col = db

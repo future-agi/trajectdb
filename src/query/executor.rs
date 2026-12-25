@@ -4756,11 +4756,101 @@ fn custom_table_compaction_reports_json(
 /// Enforce statement-level RBAC (`can_admin`/`is_superuser` for DCL/DDL/COPY/admin ops,
 /// target WRITE for DML/table mutations) whenever executing under an explicit RBAC role.
 /// Prevents any tenant/analyst key from self-granting superuser, creating policies, or writing data!
+fn enforce_process_control_privileges(db: &TrajectDb, active_role: Option<&str>) -> Result<()> {
+    let Some(role_name) = active_role else {
+        return Ok(());
+    };
+    let role = db
+        .lookup_process_control_rights(role_name)?
+        .ok_or_else(|| {
+            DbError::InvalidArgument(format!("permission denied: unknown role '{role_name}'"))
+        })?;
+    if role.is_superuser {
+        return Ok(());
+    }
+    if !role.can_admin {
+        return Err(DbError::InvalidArgument(format!(
+            "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
+        )));
+    }
+    if !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+    ) && role.is_rls_bound.unwrap_or(true)
+    {
+        let display_role = role.role_name.as_deref().unwrap_or(role_name);
+        return Err(DbError::PermissionDenied(format!(
+            "permission denied: active query inspection and cancellation are not filtered by row-level security; role '{display_role}' requires a superuser or an unscoped admin role"
+        )));
+    }
+    Ok(())
+}
+
+fn execute_show_processes(db: &TrajectDb, start: Instant) -> Result<QueryResult> {
+    let procs = db.list_active_queries();
+    let rows = procs
+        .into_iter()
+        .map(|p| {
+            vec![
+                JsonValue::String(p.query_id),
+                JsonValue::String(p.user),
+                JsonValue::String(p.query),
+                JsonValue::Float(p.elapsed_ms / 1000.0),
+                JsonValue::Bool(p.is_cancelled),
+            ]
+        })
+        .collect();
+    Ok(QueryResult {
+        columns: vec![
+            "query_id".into(),
+            "user".into(),
+            "query".into(),
+            "elapsed".into(),
+            "is_cancelled".into(),
+        ],
+        rows,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        segments_scanned: 0,
+        segments_pruned: 0,
+        text_output: None,
+        extra_json: None,
+    })
+}
+
+fn execute_kill_query(db: &TrajectDb, query_id: String, start: Instant) -> Result<QueryResult> {
+    let cancelled = db.cancel_query(&query_id);
+    let status = if cancelled { "CANCELLED" } else { "NOT_FOUND" };
+    Ok(QueryResult {
+        columns: vec!["query_id".into(), "status".into()],
+        rows: vec![vec![
+            JsonValue::String(query_id),
+            JsonValue::String(status.into()),
+        ]],
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        segments_scanned: 0,
+        segments_pruned: 0,
+        text_output: None,
+        extra_json: None,
+    })
+}
+
 fn enforce_statement_privileges(
     db: &TrajectDb,
     stmt: &Statement,
     active_role: Option<&str>,
 ) -> Result<()> {
+    // Recurse through EXPLAIN / EXPLAIN ANALYZE wrappers and handle process control statements
+    // before acquiring `db.inner.read()`.
+    match stmt {
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => {
+            return enforce_statement_privileges(db, inner, active_role);
+        }
+        Statement::ShowProcesses | Statement::KillQuery { .. } => {
+            return enforce_process_control_privileges(db, active_role);
+        }
+        _ => {}
+    }
     let Some(role_name) = active_role else {
         return Ok(());
     };
@@ -4779,13 +4869,7 @@ fn enforce_statement_privileges(
         return Ok(());
     }
 
-    // Recurse through EXPLAIN / EXPLAIN ANALYZE wrappers so privileged statements can NEVER slip past RBAC!
     match stmt {
-        Statement::Explain(inner)
-        | Statement::ExplainAnalyze(inner)
-        | Statement::ExplainEstimate(inner) => {
-            return enforce_statement_privileges(db, inner, active_role);
-        }
         Statement::ShowQueries { .. } => {
             let has_explicit_query_log_grant = role.allowed_tables.contains("query_log");
             if !role.can_admin && !has_explicit_query_log_grant {
@@ -4801,23 +4885,6 @@ fn enforce_statement_privileges(
             {
                 return Err(DbError::PermissionDenied(format!(
                     "permission denied: SHOW QUERIES is not filtered by row-level security; role '{}' requires a superuser or an unscoped admin role",
-                    role.role_name
-                )));
-            }
-            return Ok(());
-        }
-        Statement::ShowProcesses | Statement::KillQuery { .. } => {
-            if !role.can_admin {
-                return Err(DbError::InvalidArgument(format!(
-                    "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
-                )));
-            }
-            if !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
-            ) && db.role_is_rls_bound(&role.role_name)?
-            {
-                return Err(DbError::PermissionDenied(format!(
-                    "permission denied: active query inspection and cancellation are not filtered by row-level security; role '{}' requires a superuser or an unscoped admin role",
                     role.role_name
                 )));
             }
@@ -9911,6 +9978,20 @@ fn execute_statement_inner_body(
         qctx.check()?;
     }
     ensure_sql_writable_if_mutating(db, &stmt, qctx)?;
+    // Handle `SHOW PROCESSLIST` / `SHOW PROCESSES` and `KILL QUERY` before anything that takes
+    // the store lock (including `has_key_ring()`, transaction checks, namespace binding, and
+    // store-backed role lookup) so operators can inspect and cancel long write statements.
+    if matches!(
+        stmt,
+        Statement::ShowProcesses | Statement::KillQuery { .. }
+    ) {
+        enforce_process_control_privileges(db, active_role)?;
+        return match stmt {
+            Statement::ShowProcesses => execute_show_processes(db, start),
+            Statement::KillQuery { query_id, .. } => execute_kill_query(db, query_id, start),
+            _ => unreachable!(),
+        };
+    }
     // Statements on the read-only list (`SHOW ATTESTATION PUBLIC KEY`, `PROVE TRACE`, `VERIFY
     // PROOF`, ...) may only use attestation keys that already exist when they run as a read-only
     // request or on a read-only replica; they never generate or persist key material (`TRA-74`).
@@ -16296,58 +16377,8 @@ fn execute_statement_inner_body(
             }
             Ok(ok_status_res(&format!("USE {name}"), 0, start))
         }
-        Statement::ShowProcesses => {
-            let caller = resolve_caller_identity(db, active_role)?;
-            if !caller.is_admin {
-                return Err(DbError::PermissionDenied(
-                    "SHOW PROCESSES requires admin privileges".into(),
-                ));
-            }
-            let procs = db.list_active_queries();
-            let rows = procs
-                .into_iter()
-                .map(|p| {
-                    vec![
-                        JsonValue::String(p.query_id),
-                        JsonValue::String(p.user),
-                        JsonValue::String(p.query),
-                        JsonValue::Float(p.elapsed_ms / 1000.0),
-                        JsonValue::Bool(p.is_cancelled),
-                    ]
-                })
-                .collect();
-            Ok(QueryResult {
-                columns: vec![
-                    "query_id".into(),
-                    "user".into(),
-                    "query".into(),
-                    "elapsed".into(),
-                    "is_cancelled".into(),
-                ],
-                rows,
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                segments_scanned: 0,
-                segments_pruned: 0,
-                text_output: None,
-                extra_json: None,
-            })
-        }
-        Statement::KillQuery { query_id, .. } => {
-            let cancelled = db.cancel_query(&query_id);
-            let status = if cancelled { "CANCELLED" } else { "NOT_FOUND" };
-            Ok(QueryResult {
-                columns: vec!["query_id".into(), "status".into()],
-                rows: vec![vec![
-                    JsonValue::String(query_id),
-                    JsonValue::String(status.into()),
-                ]],
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                segments_scanned: 0,
-                segments_pruned: 0,
-                text_output: None,
-                extra_json: None,
-            })
-        }
+        Statement::ShowProcesses => execute_show_processes(db, start),
+        Statement::KillQuery { query_id, .. } => execute_kill_query(db, query_id, start),
         Statement::SystemCmd(cmd) => {
             let caller = resolve_caller_identity(db, active_role)?;
             if !caller.is_admin {
